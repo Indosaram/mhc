@@ -16,6 +16,7 @@ use crate::rpc_client::{
     ListSessionsOptions, RpcClient, RpcClientError, RpcClientOptions, is_transport_gone_error,
     prompt_disposition_name,
 };
+use maho_ai::types::ModelThinkingLevel;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
@@ -25,6 +26,7 @@ use std::time::Duration;
 pub struct HostSessionModel {
     pub provider: String,
     pub id: String,
+    pub thinking: Option<ModelThinkingLevel>,
 }
 
 /// senpi `HostSessionOpen`: what an `open` asks for.
@@ -406,18 +408,33 @@ async fn act(
         HostSessionAction::Model { model, .. } => {
             // set_model also persists the GLOBAL default. Smaller contexts may defer the switch.
             client.set_model(&model.provider, &model.id).await?;
-            let state = client.get_state().await?;
+            let mut state = client.get_state().await?;
+            if let Some(level) = model.thinking
+                && state["pendingModelSwitch"].is_null()
+                && state["model"]["provider"] == model.provider.as_str()
+                && state["model"]["id"] == model.id.as_str()
+            {
+                client
+                    .set_thinking_level(level.as_str(), Some("turn"))
+                    .await?;
+                state = client.get_state().await?;
+            }
             let current = match state.get("model").filter(|model| model.is_object()) {
                 Some(model) => json!({"provider": model["provider"], "id": model["id"]}),
                 None => Value::Null,
             };
-            ok(json!({
+            let mut payload = json!({
                 "action": "model",
                 "sessionId": sid,
                 "requested": {"provider": model.provider, "id": model.id},
                 "model": current,
                 "pendingModelSwitch": state.get("pendingModelSwitch").cloned().unwrap_or(Value::Null),
-            }))
+            });
+            if let Some(level) = model.thinking {
+                payload["requested"]["thinkingLevel"] = level.as_str().into();
+                payload["thinkingLevel"] = state["thinkingLevel"].clone();
+            }
+            ok(payload)
         }
         HostSessionAction::List => {
             let sessions = client
@@ -560,6 +577,9 @@ pub async fn open_host_session(
     if let Some(model) = &request.model {
         options["provider"] = model.provider.as_str().into();
         options["modelId"] = model.id.as_str().into();
+        if let Some(level) = model.thinking {
+            options["thinkingLevel"] = level.as_str().into();
+        }
     }
     let opened = client.open_session(options).await?;
     let state = &opened["state"];
@@ -719,7 +739,8 @@ mod tests {
         attachments: u64,
         streaming: bool,
         steering: Vec<String>,
-        model: &'static str,
+        model: String,
+        thinking_level: String,
     }
 
     /// A scripted multi-session host on a real socket path: every runner request is a new connection.
@@ -746,7 +767,8 @@ mod tests {
                 attachments,
                 streaming: false,
                 steering: Vec::new(),
-                model: "mock-claude-rpc",
+                model: "mock-claude-rpc".into(),
+                thinking_level: "off".into(),
             });
         }
         fn row(session: &FakeSession) -> Value {
@@ -756,6 +778,7 @@ mod tests {
         fn state(session: &FakeSession) -> Value {
             json!({"isStreaming": session.streaming, "sessionId": session.durable, "sessionFile": session.path,
                 "cwd": session.cwd, "model": {"provider": "anthropic", "id": session.model},
+                "thinkingLevel": session.thinking_level,
                 "pendingModelSwitch": null, "steering": session.steering, "followUp": [], "ordered": [],
                 "pendingMessageCount": session.steering.len()})
         }
@@ -876,11 +899,17 @@ mod tests {
                 }
                 "set_model" => {
                     let model = match command["modelId"].as_str() {
-                        Some("mock-claude-rpc") => "mock-claude-rpc",
-                        Some("mock-claude-rpc-2") => "mock-claude-rpc-2",
+                        Some(
+                            id @ ("mock-claude-rpc" | "mock-claude-rpc-2" | "group/nested-model"),
+                        ) => id,
                         _ => return vec![refuse("model_not_found", Some("model_not_found"))],
                     };
-                    self.sessions[session.expect("session index")].model = model;
+                    self.sessions[session.expect("session index")].model = model.into();
+                    vec![ok(json!({}))]
+                }
+                "set_thinking_level" => {
+                    let level = command["level"].as_str().unwrap_or("off");
+                    self.sessions[session.expect("session index")].thinking_level = level.into();
                     vec![ok(json!({}))]
                 }
                 "unload_session" => vec![ok(self.unload_answer.clone())],
@@ -1202,6 +1231,7 @@ mod tests {
                 model: HostSessionModel {
                     provider: "anthropic".into(),
                     id: id.into(),
+                    thinking: None,
                 },
             })
         };
@@ -1226,6 +1256,52 @@ mod tests {
         let refused = abort().await;
         assert_eq!(refused.exit_code, 3);
         assert_eq!(refused.payload["reason"], "abort_refused");
+    }
+
+    #[tokio::test]
+    async fn nested_model_selector_forwards_thinking_level_on_open_and_model_switch() {
+        let rig = Rig::new(|fake| fake.seed("rpc-1", None, 0));
+        let client = RpcClient::connect(std::path::Path::new(&rig.target.socket))
+            .await
+            .unwrap();
+        let open = HostSessionOpen {
+            cwd: "/work".into(),
+            model: Some(HostSessionModel {
+                provider: "anthropic".into(),
+                id: "group/nested-model".into(),
+                thinking: Some(ModelThinkingLevel::High),
+            }),
+            ..Default::default()
+        };
+        let opened = open_host_session(&client, &open, &rig.target.socket, None)
+            .await
+            .unwrap();
+        assert_eq!(opened.exit_code, HOST_EXIT_OK, "{}", opened.payload);
+        let open_cmd = rig.seen("open_session");
+        assert_eq!(open_cmd.len(), 1);
+        assert_eq!(open_cmd[0]["provider"], "anthropic");
+        assert_eq!(open_cmd[0]["modelId"], "group/nested-model");
+        assert_eq!(open_cmd[0]["thinkingLevel"], "high");
+        client.stop().await;
+
+        let switched = rig
+            .run(HostSessionAction::Model {
+                reference: reference("rpc-1"),
+                model: HostSessionModel {
+                    provider: "anthropic".into(),
+                    id: "group/nested-model".into(),
+                    thinking: Some(ModelThinkingLevel::Medium),
+                },
+            })
+            .await;
+        assert_eq!(switched.exit_code, HOST_EXIT_OK, "{}", switched.payload);
+        assert_eq!(switched.payload["model"]["id"], "group/nested-model");
+        assert_eq!(switched.payload["requested"]["thinkingLevel"], "medium");
+        assert_eq!(switched.payload["thinkingLevel"], "medium");
+        let thinking_cmds = rig.seen("set_thinking_level");
+        assert_eq!(thinking_cmds.len(), 1);
+        assert_eq!(thinking_cmds[0]["level"], "medium");
+        assert_eq!(thinking_cmds[0]["scope"], "turn");
     }
 
     #[tokio::test]
