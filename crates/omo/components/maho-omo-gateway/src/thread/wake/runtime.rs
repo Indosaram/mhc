@@ -12,7 +12,9 @@ use super::super::same_device_wake::{CarrierWakeFn, SameDeviceWake};
 use super::super::store::{GatewayStoreOptions, create_gateway_store};
 use super::super::store_api::GatewayStoreApi;
 use super::carrier::{Carrier, CarrierEvaluation, CarrierOptions, CarrierWakeOutcome};
-use super::carrier_connection::{CarrierHostConnection, UnixCarrierHostConnection};
+use super::carrier_connection::CarrierHostConnection;
+#[cfg(unix)]
+use super::carrier_connection::UnixCarrierHostConnection;
 use super::consumer_start::{ConsumerStartInput, ServingConsumer, start_delivery_consumer};
 use super::engine_minimum::{MIN_WAKE_ENGINE_VERSION, engine_drops_retained_record};
 use super::host_ensure::{EngineHostEnsureOptions, engine_host_ensure};

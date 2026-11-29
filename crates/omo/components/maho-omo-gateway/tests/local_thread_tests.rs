@@ -12,6 +12,7 @@ use maho_ext_api::{
 };
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tokio::sync::{Notify, mpsc, oneshot};
 
@@ -1345,6 +1346,7 @@ fn native_thread_component_registers_on_brain_only_with_eval_exposure() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn live_unix_socket_drives_thread_create_list_send_read_rename_set_model_and_close() {
     let tmp = tempfile::tempdir().expect("tempdir");
