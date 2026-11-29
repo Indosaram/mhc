@@ -5260,6 +5260,7 @@ dependencies = [
  "icu_collator",
  "libc",
  "loro",
+ "notify",
  "pkcs8",
  "pretty_assertions",
  "regex",
