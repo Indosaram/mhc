@@ -263,25 +263,6 @@ mod tests {
             previous,
         );
     }
-    /// The activity probe reports `Busy` for a hold that is still being published by a close, so
-    /// wait for the idle observation instead of racing the kernel's bookkeeping.
-    fn wait_until_idle(repo: &Path) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if matches!(
-                super::super::git_activity_lock::probe_git_activity_idle(repo),
-                super::super::git_activity_lock::GitActivityProbe::Idle { .. }
-            ) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the activity lock never became idle"
-            );
-            std::thread::yield_now();
-        }
-    }
-
     #[test]
     fn explicit_unlock_removes_only_the_inspected_lock_while_users_remain_proof() {
         let _serial = serial_guard();
@@ -317,7 +298,6 @@ mod tests {
             Err("cannot prove that the repository and lock have no active users".into())
         );
         assert!(lock.exists(), "a live user must keep the lock");
-        wait_until_idle(&repo);
         unlock_stranded_git_lock(&repo, &lock, &inspected, &scans).expect("unlock");
         assert!(!lock.exists(), "the inspected lock is removed");
         assert_eq!(
@@ -355,7 +335,10 @@ mod tests {
         assert_eq!(report.kept[0].reason, "repo-in-use");
         assert_eq!(report.removed.len(), 0);
         drop(_hold);
-        wait_until_idle(&repo);
+        assert!(matches!(
+            super::super::git_activity_lock::probe_git_activity_idle(&repo),
+            super::super::git_activity_lock::GitActivityProbe::Idle { .. }
+        ));
     }
     #[test]
     fn blind_scans_require_local_kernel_proof_and_previous_capability() {

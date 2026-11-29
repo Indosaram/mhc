@@ -144,24 +144,19 @@ pub fn probe_git_activity_idle(repo: &Path) -> GitActivityProbe {
 mod tests {
     use super::*;
 
-    /// A close publishes the released lock asynchronously, so a probe right after `drop` may still
-    /// see the old hold. Retry the observation instead of assuming the kernel has caught up.
-    fn wait_until_idle(repo: &Path) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            if matches!(probe_git_activity_idle(repo), GitActivityProbe::Idle { .. }) {
-                return;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the released activity lock never became idle"
-            );
-            std::thread::yield_now();
-        }
+    /// The inherited-descriptor test below may have a child still holding the flock when this
+    /// module's tests run in parallel; serialize both through one guard so the child is joined
+    /// before a probe asserts idle.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     #[test]
     fn shared_holds_exclude_probe_until_last_close() {
+        let _serial = serial_guard();
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("agents/a/repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -177,10 +172,14 @@ mod tests {
             GitActivityProbe::Busy
         ));
         drop(second);
-        wait_until_idle(&repo);
+        assert!(matches!(
+            probe_git_activity_idle(&repo),
+            GitActivityProbe::Idle { .. }
+        ));
     }
     #[test]
     fn inherited_descriptor_survives_original_owner_close() {
+        let _serial = serial_guard();
         use std::io::{BufRead, BufReader};
         use std::os::{fd::AsRawFd, unix::process::CommandExt};
         use std::process::{Command, Stdio};
@@ -225,6 +224,9 @@ mod tests {
         ));
         drop(child.stdin.take());
         child.wait().unwrap();
-        wait_until_idle(&repo);
+        assert!(matches!(
+            probe_git_activity_idle(&repo),
+            GitActivityProbe::Idle { .. }
+        ));
     }
 }
