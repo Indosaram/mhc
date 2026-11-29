@@ -2,6 +2,8 @@
 # Usage: scripts/release-all.sh <version> [--build-only]
 #
 # Builds the three release targets on their own hosts, then signs and publishes.
+# MHC_RELEASE_RUN reuses an existing run directory and skips all three build stages,
+# for finishing a run that stopped after the assets were produced.
 # Host-specific failure modes live in docs/release.md, not here.
 #
 # Nothing host-specific is tracked: the ssh destinations, the remote base directories and
@@ -16,6 +18,7 @@ set -euo pipefail
 version="${1:?usage: release-all.sh <version> [--build-only]}"
 mode="${2:-}"
 version="${version#v}"
+reuse_run="${MHC_RELEASE_RUN:-}"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo"
 
@@ -38,6 +41,9 @@ case "$mode" in
   "" | --build-only) ;;
   *) die "unknown mode '$mode' (expected --build-only)" ;;
 esac
+if [ -n "$reuse_run" ] && [ "$mode" = "--build-only" ]; then
+  die "MHC_RELEASE_RUN cannot be combined with --build-only"
+fi
 # The version reaches remote shells and PowerShell string literals; keep it to characters
 # that need no quoting anywhere.
 printf '%s' "$version" | grep -Eq '^[0-9A-Za-z]+([._-][0-9A-Za-z]+)*$' \
@@ -83,7 +89,16 @@ export CARGO_TARGET_DIR="$release_target"
 out_base="${MHC_RELEASE_OUT:-$HOME/.cache/mhc-release}"
 mkdir -p "$out_base"
 out_base="$(cd "$out_base" && pwd)"
-out_run="$(mktemp -d "$out_base/$version-XXXXXXXX")"
+if [ -n "$reuse_run" ]; then
+  [ -d "$reuse_run" ] || die "MHC_RELEASE_RUN=$reuse_run does not exist"
+  case "$reuse_run" in
+    "$out_base"/*) out_run="$(cd "$reuse_run" && pwd)" ;;
+    *) die "refusing to reuse $reuse_run: it is not inside $out_base" ;;
+  esac
+  echo "    reusing $out_run (build stages skipped)"
+else
+  out_run="$(mktemp -d "$out_base/$version-XXXXXXXX")"
+fi
 run_name="rel-${out_run##*/}"
 linux_src="$out_run/linux-src"
 unix_dir="$out_run/unix"
@@ -137,6 +152,14 @@ omowright_commit=$(git show "$release_commit:assets/omo-latest/manifest.json" \
 printf '%s' "$omowright_commit" | grep -Eq '^[0-9a-f]{40}$' \
   || die "assets/omo-latest/manifest.json at $version_commit has no browserRuntime.dependency.commit"
 echo "    omowright $omowright_commit"
+
+if [ -n "$reuse_run" ]; then
+  for asset in "$unix_dir"/*.tar.gz "$unix_dir"/*.sha256 "$win_dir"/*.zip "$win_dir"/*.sha256; do
+    [ -e "$asset" ] || die "reuse run is missing $asset"
+  done
+  echo
+  echo "=== build stages skipped (MHC_RELEASE_RUN)"
+else
 
 step "linux-x86_64 (local)"
 git init -q "$linux_src"
@@ -272,7 +295,12 @@ else
   die "$mac_host is unreachable over ssh; host details and routing live in the private build-host note AGENTS.md names (docs/release.md)"
 fi
 
+fi # end of build stages
+
 step "checksums"
+for reuse_asset in "$unix_dir"/*.tar.gz "$win_dir"/*.zip; do
+  [ -e "$reuse_asset" ] || die "missing build asset: $reuse_asset"
+done
 for f in "$unix_dir"/*.tar.gz "$win_dir"/*.zip; do
   [ -e "$f" ] || continue
   (cd "$(dirname "$f")" && sha256sum "$(basename "$f")" > "$(basename "$f").sha256")
@@ -287,10 +315,24 @@ fi
 
 step "sign"
 key="${MHC_RELEASE_KEY:-$HOME/.config/mhc-release/mhc-release.key}"
+password_file="${MHC_RELEASE_PASSWORD_FILE:-$HOME/.config/mhc-release/password}"
 [ -f "$key" ] || die "release key not found: $key"
+# minisign 0.12 reads an encrypted key's password from the terminal only. Feeding the
+# owner's password file on stdin makes signing non-interactive without touching the key.
+sign_one() {
+  local f=$1
+  if [ -f "$password_file" ]; then
+    cat "$password_file" | minisign -S -s "$key" -m "$f" -x "$f.minisig" \
+      || die "signing failed: $f"
+  else
+    minisign -S -s "$key" -m "$f" -x "$f.minisig" || die "signing failed: $f"
+  fi
+  minisign -V -p "${MHC_RELEASE_PUBKEY:-$HOME/.config/mhc-release/mhc-release.pub}" \
+    -m "$f" -x "$f.minisig" -q || die "signature verification failed: $f"
+}
 for f in "$unix_dir"/*.tar.gz "$win_dir"/*.zip; do
   [ -e "$f" ] || continue
-  minisign -S -s "$key" -m "$f" -x "$f.minisig" || die "signing failed: $f"
+  sign_one "$f"
 done
 cp "${MHC_RELEASE_PUBKEY:-$HOME/.config/mhc-release/mhc-release.pub}" "$out_run/mhc-release.pub" 2>/dev/null || true
 
@@ -317,10 +359,14 @@ published_after=$(remote_tag_commit) || die "could not read refs/tags/$tag from 
 gh release view "$tag" --repo Indosaram/mhc --json tagName,assets -q '.tagName, (.assets[].name)'
 
 step "cleanup"
-case "$out_run" in
-  "$out_base"/*) rm -rf "$out_run" ;;
-  *) die "refusing to remove $out_run: it is not inside $out_base" ;;
-esac
+if [ -n "$reuse_run" ]; then
+  echo "    kept $out_run (reuse run; delete after verifying the release)"
+else
+  case "$out_run" in
+    "$out_base"/*) rm -rf "$out_run" ;;
+    *) die "refusing to remove $out_run: it is not inside $out_base" ;;
+  esac
+fi
 if [ -n "$win_base" ]; then
   win_cleanup="$win_scratch/cleanup.ps1"
   printf '%s\n' \

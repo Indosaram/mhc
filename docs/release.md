@@ -44,6 +44,8 @@ local directory, so the real values cannot be committed.
 | `MHC_RELEASE_TMPDIR` | scratch space on this machine; default `$TMPDIR`, then `/var/tmp` |
 | `MHC_RELEASE_CACHE` | parent of the reusable Linux cargo cache; default `~/.cache/mhc-release-build` |
 | `MHC_RELEASE_KEY`, `MHC_RELEASE_PUBKEY` | minisign private and public key |
+| `MHC_RELEASE_PASSWORD_FILE` | password for an encrypted minisign key; defaults to `~/.config/mhc-release/password`, fed on stdin so signing is non-interactive |
+| `MHC_RELEASE_RUN` | existing run directory to reuse: skips all three build stages and finishes signing/publishing |
 | `MHC_RELEASE_SKIP_MIT` | `1` builds only the default profile, on every target |
 | `MHC_RELEASE_ENV` | file holding the above; sourced when set |
 
@@ -207,6 +209,9 @@ an existing tag that already points at the commit it built.
 `release-all.sh` removes the run directory it created, which holds the clean Linux clone,
 and the per-run source copies and staging directories on both remote hosts. Shared compile
 caches stay unless disk is short. A `--build-only` run keeps its run directory and its clone
-and prints where they are; delete those by hand. Remote trees use `rel-` followed by the
+and prints where they are; delete those by hand. A run that failed after the assets were
+built can be resumed with `MHC_RELEASE_RUN=<run directory>`; that run still signs and
+publishes the assets, but unlike the normal path its directory is not removed automatically,
+so delete it once the release is verified. Remote trees use `rel-` followed by the
 unique run directory name under `MHC_WIN_BASE` and `MHC_MAC_BASE`. After a failure during
 publishing, check the release and tag before retrying.
