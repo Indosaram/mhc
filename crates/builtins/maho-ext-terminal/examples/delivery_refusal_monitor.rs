@@ -52,7 +52,10 @@ async fn wait_until(done: impl Fn() -> bool) {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Virtual time: every retry window elapses deterministically instead of in real seconds.
+    tokio::time::pause();
     let settings = maho_ext_terminal::settings::TERMINAL_SETTINGS_DEFAULTS.monitor;
+    let retry_window_ms = settings.rate_limit_ms;
     let below_cap = (MONITOR_DELIVERY_ATTEMPTS - 1) as usize;
     let (send, attempts, accepted) = sender(below_cap);
     let notifier = MonitorNotifier::with_pacing(settings.clone(), || true, None, None, send, None);
@@ -75,7 +78,15 @@ async fn main() {
         .notify_event(line("qa-b2", "dropped after the cap"))
         .expect("queue the wake");
     wait_until(|| attempts.load(Ordering::SeqCst) >= MONITOR_DELIVERY_ATTEMPTS as usize).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // Advance several retry windows: a still-scheduled retry would fire here, so an unchanged
+    // attempt count proves the wake was dropped rather than merely paused.
+    tokio::time::advance(std::time::Duration::from_secs_f64(
+        retry_window_ms * 3.0 / 1000.0,
+    ))
+    .await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     println!(
         "F3-b2 attempts={} accepted={}",
         attempts.load(Ordering::SeqCst),

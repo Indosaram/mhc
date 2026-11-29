@@ -847,8 +847,10 @@ impl ReadOnlyAuthStorage {
         let Some(key) = credential_key(&credential) else {
             return Ok(Some(credential));
         };
+        // senpi `read`: a command reference is returned unresolved (it would execute a shell),
+        // everything else resolves through `resolveConfigValue`.
         if credential_kind(&credential) != Some(CredentialKind::ApiKey)
-            || !is_command_config_value(key)
+            || is_command_config_value(key)
         {
             return Ok(Some(credential));
         }

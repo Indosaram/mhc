@@ -40,6 +40,8 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Syst
 
 [dev-dependencies]
 filetime.workspace = true
+# Watches the mirror's ref directory so the background push is awaited as an event, not polled.
+notify = "=8.2.0"
 pretty_assertions.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "test-util"] }
 

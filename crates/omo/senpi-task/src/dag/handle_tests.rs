@@ -184,9 +184,20 @@ struct Harness {
     store: Arc<DagFileStore>,
     journal: Arc<crate::dag::journal::DagJournal<DagRunRecordV1>>,
     surface: DagWaitSurface,
+    registered: mpsc::Receiver<()>,
 }
 
 impl Harness {
+    /// Blocks until `count` waiters registered on this surface. The surface's own subscription hook
+    /// is the registration event, so this is deterministic instead of a fixed delay.
+    fn await_registrations(&self, count: usize) {
+        for index in 0..count {
+            recv_within(
+                &self.registered,
+                &format!("waiter registration {}/{count}", index + 1),
+            );
+        }
+    }
     fn settle(&self, nodes: Vec<DagNode>, status: DagRunStatus, reason: Option<&str>) {
         let current = self.journal.snapshot();
         self.store
@@ -241,11 +252,14 @@ fn fixture_with_cancel(nodes: Vec<DagNode>, cancel: Option<DagCancel>) -> Harnes
     })
     .expect("journal");
     let journal_for_subscribe = Arc::clone(&journal);
+    let (registered_tx, registered) = mpsc::channel();
     let subscribe: DagSubscribe = Arc::new(move |subscribed_run_id, listener| {
         if subscribed_run_id != &run_id() {
             return Box::new(|| {});
         }
-        journal_for_subscribe.subscribe(listener)
+        let unsubscribe = journal_for_subscribe.subscribe(listener);
+        let _ = registered_tx.send(());
+        unsubscribe
     });
     let surface = create_dag_wait_surface(DagWaitSurfaceOptions {
         store: Arc::clone(&store),
@@ -257,6 +271,7 @@ fn fixture_with_cancel(nodes: Vec<DagNode>, cancel: Option<DagCancel>) -> Harnes
         store,
         journal,
         surface,
+        registered,
     }
 }
 
@@ -344,7 +359,7 @@ fn given_a_two_node_run_when_both_nodes_complete_then_wait_resolves_with_each_no
         .expect("write build result");
 
     let rx = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    harness.await_registrations(1);
     harness.settle(
         vec![
             build_node(NodeSpec {
@@ -419,7 +434,7 @@ fn given_a_failed_node_with_a_dependent_when_the_run_ends_failed_then_wait_resol
     ]);
 
     let rx = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    harness.await_registrations(1);
     harness.settle(
         vec![
             build_node(NodeSpec {
@@ -469,7 +484,7 @@ fn given_a_cancelled_run_when_wait_is_pending_then_it_resolves_rather_than_rejec
     ]);
 
     let rx = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    harness.await_registrations(1);
     harness.settle(
         vec![
             build_node(NodeSpec {
@@ -598,7 +613,8 @@ fn given_an_attached_handle_when_done_resolves_then_it_equals_the_wait_result_an
         rx
     };
     let wait_rx = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    // The attached handle's `done()` and the blocking `wait` each register one waiter.
+    harness.await_registrations(2);
     harness.settle(
         vec![build_node(NodeSpec {
             state: DagNodeState::Completed,
@@ -675,7 +691,7 @@ fn given_a_caller_that_abandons_its_wait_when_the_run_later_completes_then_the_r
         .expect("write result");
 
     let abandoned_rx = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    harness.await_registrations(1);
     harness.settle(
         vec![build_node(NodeSpec {
             state: DagNodeState::Completed,
@@ -728,7 +744,7 @@ fn given_many_waiters_on_one_run_when_every_waiter_detaches_but_one_then_the_sur
     let abandoned_first = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
     let abandoned_second = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
     let survivor = wait_in_background(&harness.surface, run_id(), PARENT_SESSION_ID);
-    std::thread::sleep(Duration::from_millis(50));
+    harness.await_registrations(3);
     harness.settle(
         vec![build_node(NodeSpec {
             state: DagNodeState::Completed,

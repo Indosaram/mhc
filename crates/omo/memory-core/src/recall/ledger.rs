@@ -28,6 +28,38 @@ pub fn recall_ledger_disk_reads() -> u64 {
     LEDGER_DISK_READS.load(Ordering::Relaxed)
 }
 
+/// Per-file parse counts, so a test measures its own ledger without counting the parses other
+/// tests' files force through the shared cache.
+static LEDGER_DISK_READS_BY_PATH: Mutex<Option<Vec<(String, u64)>>> = Mutex::new(None);
+
+/// Diagnostic: parses of the ledger file at `path` since process start (asserted in tests).
+pub fn recall_ledger_disk_reads_for(path: &Path) -> u64 {
+    let key = path_key(path);
+    let guard = LEDGER_DISK_READS_BY_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|(entry, _)| *entry == key)
+                .map(|(_, count)| *count)
+        })
+        .unwrap_or(0)
+}
+
+fn record_disk_read(path: &str) {
+    let mut guard = LEDGER_DISK_READS_BY_PATH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entries = guard.get_or_insert_with(Vec::new);
+    match entries.iter_mut().find(|(entry, _)| entry == path) {
+        Some((_, count)) => *count += 1,
+        None => entries.push((path.to_string(), 1)),
+    }
+}
+
 /// One path marked as surfaced, with the content hash recorded at that moment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecallSurfacedEntry {
@@ -220,6 +252,7 @@ impl RecallLedger {
         let raw = match resilient::read_to_string(&target) {
             Ok(raw) => {
                 LEDGER_DISK_READS.fetch_add(1, Ordering::Relaxed);
+                record_disk_read(&key);
                 raw
             }
             Err(_) => {

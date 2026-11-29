@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 const KIMI_CLIENT_PLATFORM: &str = "kimi_cli";
 const KIMI_CLIENT_VERSION: &str = "1.0";
@@ -156,20 +156,28 @@ fn read_or_mint_device_id() -> String {
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
-static CACHED_DEVICE_ID: Mutex<Option<String>> = Mutex::new(None);
+/// Device ids memoized per agent directory. The cache is keyed by directory because each agent
+/// dir holds its own `kimi-device-id` file: keying by process alone would hand one directory's
+/// id to another.
+static CACHED_DEVICE_ID: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn device_id() -> String {
+    let directory = agent_dir();
     let mut cached = CACHED_DEVICE_ID.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(existing) = cached.clone() {
-        return existing;
+    if let Some(existing) = cached.get(&directory) {
+        return existing.clone();
     }
     let minted = read_or_mint_device_id();
-    *cached = Some(minted.clone());
+    cached.insert(directory, minted.clone());
     minted
 }
 
 pub fn reset_kimi_device_id_for_tests() {
-    *CACHED_DEVICE_ID.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    CACHED_DEVICE_ID
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clear();
 }
 
 pub fn kimi_code_identity_headers() -> Vec<(String, String)> {

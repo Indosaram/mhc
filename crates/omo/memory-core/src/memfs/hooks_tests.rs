@@ -665,9 +665,26 @@ mod hook_behaviour {
 
     #[test]
     fn given_default_background_push_when_commit_lands_then_mirror_receives_it_without_blocking() {
+        use notify::Watcher;
+
         let (_tmp, dir) = create_repo();
         let (_mtmp, mirror) = create_mirror();
         configure_mirror(&dir, &mirror);
+
+        // The push runs detached from the commit, so the test subscribes to the mirror's ref
+        // directory first and then awaits the one event that proves the push landed. git publishes
+        // a ref by renaming its lockfile into place, so the `main` entry only appears once the new
+        // value is already readable - no polling and no fixed delay is needed.
+        let refs = mirror.join("refs").join("heads");
+        std::fs::create_dir_all(&refs).expect("refs dir");
+        let (events_tx, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(move |event| {
+            let _sent = events_tx.send(event);
+        })
+        .expect("watcher");
+        watcher
+            .watch(&refs, notify::RecursiveMode::NonRecursive)
+            .expect("watch mirror refs");
 
         let result = commit(
             &dir,
@@ -679,15 +696,18 @@ mod hook_behaviour {
         assert_eq!(result.code, 0);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let log = std::fs::read_to_string(log_path(&dir)).unwrap_or_default();
-            if log.contains("exit=0") {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "the mirror never received the push");
+            let event = events.recv_timeout(remaining).expect("a mirror ref event");
+            let landed = event.is_ok_and(|event| {
+                event
+                    .paths
+                    .iter()
+                    .any(|path| path.file_name().and_then(|name| name.to_str()) == Some("main"))
+            });
+            if landed {
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "push never completed: {log}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(
             run(&["git", "show", "main:system/persona.md"], &mirror, &[]).stdout,

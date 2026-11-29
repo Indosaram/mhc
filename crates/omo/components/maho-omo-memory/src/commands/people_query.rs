@@ -46,12 +46,17 @@ pub fn resolve_person_query(nodes: &[PalacePeopleNode], query: &str) -> PersonQu
 
 fn close_slugs(nodes: &[PalacePeopleNode], needle: &str) -> Vec<String> {
     let collapsed = collapse(needle);
-    let mut scored: Vec<(i64, String)> = nodes
+    let mut scored: Vec<(f64, String)> = nodes
         .iter()
         .map(|node| (closeness(node, needle, &collapsed), node.slug.clone()))
-        .filter(|(score, _)| *score > 0)
+        .filter(|(score, _)| *score > 0.0)
         .collect();
-    scored.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    scored.sort_by(|left, right| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
     scored
         .into_iter()
         .take(MAX_CLOSE_SLUGS)
@@ -59,21 +64,23 @@ fn close_slugs(nodes: &[PalacePeopleNode], needle: &str) -> Vec<String> {
         .collect()
 }
 
-fn closeness(node: &PalacePeopleNode, needle: &str, collapsed: &str) -> i64 {
+/// Upstream keeps the ratio fractional (`1 + shared / max(len)`), so the score stays an `f64` here:
+/// integer division would truncate every partial match to the same `1`.
+fn closeness(node: &PalacePeopleNode, needle: &str, collapsed: &str) -> f64 {
     let slug = node.slug.to_lowercase();
     let flat = collapse(&slug);
     if slug.contains(needle) || needle.contains(&slug) {
-        return 3;
+        return 3.0;
     }
     if flat.contains(collapsed) || collapsed.contains(&flat) {
-        return 3;
+        return 3.0;
     }
     let shared = shared_prefix(&flat, collapsed);
     if shared >= MIN_SHARED_PREFIX {
-        let denominator = flat.len().max(collapsed.len()).max(1) as i64;
-        return 1 + (shared as i64) / denominator;
+        let denominator = flat.len().max(collapsed.len()).max(1) as f64;
+        return 1.0 + shared as f64 / denominator;
     }
-    0
+    0.0
 }
 
 fn collapse(value: &str) -> String {

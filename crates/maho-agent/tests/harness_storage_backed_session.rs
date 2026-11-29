@@ -633,38 +633,31 @@ async fn exposes_explicit_branch_scans_through_the_session_and_callback_scoped_m
         vec![ENTRY_ID, child_id]
     );
 
-    let captured: Arc<
-        Mutex<Option<Arc<dyn maho_agent::harness::session::types::SessionMutation>>>,
-    > = Arc::new(Mutex::new(None));
     session
         .mutate(
-            Arc::new({
-                let _captured = captured.clone();
-                move |mutator, _context| {
-                    Box::pin(async move {
-                        let limited = mutator
-                            .scan_branch(
-                                maho_agent::harness::session::types::StorageBranchScan {
-                                    limit: Some(1),
-                                    ..maho_agent::harness::session::types::StorageBranchScan::new(
-                                        child_id,
-                                    )
-                                },
-                                &BACKGROUND_CONTEXT,
-                            )
-                            .await
-                            .expect("mutator scan");
-                        assert_eq!(limited.len(), 1);
-                        assert_eq!(limited[0].id, child_id);
-                        Ok(serde_json::Value::Null)
-                    })
-                }
+            Arc::new(move |mutator, _context| {
+                Box::pin(async move {
+                    let limited = mutator
+                        .scan_branch(
+                            maho_agent::harness::session::types::StorageBranchScan {
+                                limit: Some(1),
+                                ..maho_agent::harness::session::types::StorageBranchScan::new(
+                                    child_id,
+                                )
+                            },
+                            &BACKGROUND_CONTEXT,
+                        )
+                        .await
+                        .expect("mutator scan");
+                    assert_eq!(limited.len(), 1);
+                    assert_eq!(limited[0].id, child_id);
+                    Ok(serde_json::Value::Null)
+                })
             }),
             &BACKGROUND_CONTEXT,
         )
         .await
         .expect("mutate");
-    assert!(captured.lock().expect("captured").is_none());
     session.close(&BACKGROUND_CONTEXT).await;
 }
 

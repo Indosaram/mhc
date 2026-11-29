@@ -4478,6 +4478,34 @@ async fn retained_kernel_tools_invoke_scope_returns_false_on_invalidated_context
     })
     .await;
 }
+
+/// `invoke_scope` asks a yes/no question, so a retained context whose kernel-tools scope has
+/// ended answers `false`. It used to `expect("bound kernel tools")` and panic the host instead.
+#[tokio::test]
+async fn retained_kernel_tools_invoke_scope_is_false_after_the_scope_ends() {
+    use maho_ext_host::kernel_tools_context::{current_kernel_tools, with_kernel_tools};
+    let mut runner = runner(vec![]);
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let context = runner.create_context().unwrap();
+    let tools = with_kernel_tools(Arc::new(KernelCapabilities(true)), async {
+        context.kernel_tools().unwrap().unwrap()
+    })
+    .await;
+
+    assert!(current_kernel_tools().is_none(), "the scope has ended");
+    assert!(context.kernel_tools().unwrap().is_none());
+    assert!(
+        !tools.invoke_scope(),
+        "an unbound retained context reports no invoke scope instead of panicking"
+    );
+}
 impl ExtensionKernelTools for KernelCapabilities {
     fn invoke_scope(&self) -> bool {
         self.0

@@ -852,6 +852,9 @@ impl ThemeSubmenu {
         let callbacks_for_preview = Rc::clone(&self.callbacks);
         let done_for_select = Rc::clone(&self.done);
         let state_for_preview = Rc::clone(&self.state);
+        let callbacks_for_cancel = Rc::clone(&self.callbacks);
+        let done_for_cancel = Rc::clone(&self.done);
+        let original_theme_setting = self.original_theme_setting.clone();
         let menu = SelectSubmenu::new(
             &self.theme,
             "Theme",
@@ -866,7 +869,14 @@ impl ThemeSubmenu {
                     done_for_select(Some(value.to_owned()), None);
                 }
             }),
-            Box::new(|| {}),
+            // senpi's single-mode menu cancels with `this.cancel()`: restore the preview to the
+            // setting that was active on open, then close without committing.
+            Box::new(move || {
+                if let Some(callback) = &mut callbacks_for_cancel.borrow_mut().on_theme_preview {
+                    callback(original_theme_setting.clone());
+                }
+                done_for_cancel(None, None);
+            }),
             Some(Box::new(move |value| {
                 let preview = if value == AUTOMATIC_THEME_VALUE {
                     let state = state_for_preview.borrow();

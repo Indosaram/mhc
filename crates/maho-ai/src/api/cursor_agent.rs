@@ -7264,6 +7264,10 @@ mod tests {
 
     #[test]
     fn reports_the_conversation_cache_shape() {
+        // The cache is process-global, so another test's cached conversation would otherwise be
+        // counted here and break the empty-cache expectation below.
+        conversations().blobs.clear();
+        conversations().state.clear();
         let stats = get_cursor_conversation_cache_stats();
         assert_eq!(stats.keys.len(), stats.conversations);
         assert_eq!(stats.blob_bytes, 0);

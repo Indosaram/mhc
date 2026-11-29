@@ -1017,6 +1017,9 @@ pub enum PendingAction {
     ToggleSort,
     ToggleNameFilter,
     Rename(String),
+    TogglePath(bool),
+    DeleteConfirmationChange(Option<String>),
+    Error(String),
 }
 
 pub type SessionSelectHandler = SessionPathHandler;
@@ -1188,7 +1191,7 @@ impl SessionSelectorComponent {
             *pending_cancel.borrow_mut() = Some(PendingAction::Cancel);
         }));
         // senpi wires the list's toggle/rename callbacks to the component's own handlers
-        // (`session-selector.ts:749-752`); without them Tab, sort, named-filter and rename are
+        // (`session-selector.ts:804-814`); without them Tab, sort, named-filter and rename are
         // unreachable keys.
         let pending_scope = Rc::clone(&self.pending);
         list.on_toggle_scope = Some(Box::new(move || {
@@ -1206,6 +1209,23 @@ impl SessionSelectorComponent {
         list.on_rename_session = Some(Box::new(move |path| {
             *pending_rename.borrow_mut() = Some(PendingAction::Rename(path.to_owned()));
         }));
+        // The header owns the path toggle, the delete confirmation and the error line; the list only
+        // reports that they changed. senpi wires these straight to the header
+        // (`session-selector.ts:817-828`), and without them the header never leaves its defaults.
+        let pending_path = Rc::clone(&self.pending);
+        list.on_toggle_path = Some(Box::new(move |show_path| {
+            *pending_path.borrow_mut() = Some(PendingAction::TogglePath(show_path));
+        }));
+        let pending_confirm = Rc::clone(&self.pending);
+        list.on_delete_confirmation_change = Some(Box::new(move |path| {
+            *pending_confirm.borrow_mut() = Some(PendingAction::DeleteConfirmationChange(
+                path.map(str::to_owned),
+            ));
+        }));
+        let pending_error = Rc::clone(&self.pending);
+        list.on_error = Some(Box::new(move |message| {
+            *pending_error.borrow_mut() = Some(PendingAction::Error(message.to_owned()));
+        }));
     }
 
     fn drain_pending(&mut self) {
@@ -1216,6 +1236,11 @@ impl SessionSelectorComponent {
             Some(PendingAction::ToggleScope) => self.toggle_scope(),
             Some(PendingAction::ToggleSort) => self.toggle_sort_mode(),
             Some(PendingAction::ToggleNameFilter) => self.toggle_name_filter(),
+            Some(PendingAction::TogglePath(show_path)) => self.set_show_path(show_path),
+            Some(PendingAction::DeleteConfirmationChange(path)) => {
+                self.set_confirming_delete_path(path)
+            }
+            Some(PendingAction::Error(message)) => self.set_error_status(&message),
             Some(PendingAction::Rename(path)) => {
                 // senpi only enters rename while the scope's load is settled.
                 if self.load_inflight(self.scope) || !self.can_rename {
@@ -1688,5 +1713,83 @@ mod tests {
             "later frame did not apply the loader result: {loaded}"
         );
         assert!(!loaded.contains("Loading"), "{loaded}");
+    }
+
+    /// senpi's `wireListEvents` forwards the list's path toggle, delete confirmation and error
+    /// callbacks to the header (`session-selector.ts:817-828`). Without the wiring those three
+    /// header states can never change from their defaults.
+    #[test]
+    fn list_events_reach_the_header_through_the_pending_channel() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            idle_loader(),
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        component.wait_for_load();
+        assert!(
+            component.render(120).join("\n").contains("path (off)"),
+            "path hint must start off"
+        );
+
+        component
+            .session_list()
+            .borrow_mut()
+            .on_toggle_path
+            .as_mut()
+            .expect("toggle-path wired")(true);
+        component.handle_input("\u{0}");
+        assert!(
+            component.render(120).join("\n").contains("path (on)"),
+            "a list path toggle must reach the header"
+        );
+
+        component
+            .session_list()
+            .borrow_mut()
+            .on_delete_confirmation_change
+            .as_mut()
+            .expect("delete-confirmation wired")(Some("/s/loaded.jsonl"));
+        component.handle_input("\u{0}");
+        assert!(
+            component.render(120).join("\n").contains("Delete session?"),
+            "a delete confirmation must reach the header"
+        );
+
+        // The confirmation outranks the status line in the header, so clear it before asserting
+        // that an error reaches the status line.
+        component
+            .session_list()
+            .borrow_mut()
+            .on_delete_confirmation_change
+            .as_mut()
+            .expect("delete-confirmation wired")(None);
+        component.handle_input("\u{0}");
+        component
+            .session_list()
+            .borrow_mut()
+            .on_error
+            .as_mut()
+            .expect("error wired")("CANNOT-DELETE-ACTIVE");
+        component.handle_input("\u{0}");
+        assert!(
+            component
+                .render(120)
+                .join("\n")
+                .contains("CANNOT-DELETE-ACTIVE"),
+            "a list error must reach the header status line"
+        );
     }
 }

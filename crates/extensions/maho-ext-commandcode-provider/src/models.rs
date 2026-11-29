@@ -132,7 +132,17 @@ pub async fn fetch_models(
         command_code_models_from_api_response(&body, crate::contract::DEFAULT_PROVIDER_API_BASE)
     };
     tokio::select! {
-        _ = async { if let Some(c) = &cancel { while !c.is_cancelled() { tokio::task::yield_now().await; } } else { std::future::pending::<()>().await } } => Err("The operation was aborted".into()),
+        _ = async {
+            if let Some(c) = &cancel {
+                // Cancel is a bare atomic flag with no waker: poll it on a timer so waiting for
+                // the abort does not burn a core in a yield_now loop.
+                while !c.is_cancelled() {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err("The operation was aborted".into()),
         result = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), work) => match result { Ok(r) => r, Err(_) => Err(format!("Command Code model discovery timed out after {timeout_ms}ms")) }
     }
 }

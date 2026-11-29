@@ -230,6 +230,23 @@ impl std::fmt::Debug for Team {
 type Key = (PathBuf, String);
 static TEAMS: Mutex<Option<HashMap<Key, Arc<Team>>>> = Mutex::new(None);
 
+/// Releases the members a `wait` covers when it returns or its future is dropped mid-wait.
+struct WaitingGuard<'a> {
+    inner: &'a Mutex<Inner>,
+    members: Vec<String>,
+}
+
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = lock(self.inner);
+        for name in &self.members {
+            if let Some(count) = inner.waiting.get_mut(name) {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+}
+
 fn teams_dir(root: &Path) -> PathBuf {
     root.join("teams")
 }
@@ -697,11 +714,15 @@ impl Team {
                     .file
                     .members
                     .iter()
-                    .filter(|m| matches!(self.state_of(&inner, m), MemberState::Idle(s) if s != TaskStatus::Completed))
+                    .filter(|m| match self.state_of(&inner, m) {
+                        MemberState::Idle(status) => status != TaskStatus::Completed,
+                        MemberState::Stopped => true,
+                        _ => false,
+                    })
                     .count();
                 updates.push((
                     format!(
-                        "[team {team}] all {total} members finished ({} succeeded, {failed} not). Use team_wait to collect the results.",
+                        "[team {team}] all {total} members finished ({} succeeded, {failed} failed). Use team_wait to collect the results.",
                         total - failed
                     ),
                     json!({"team": team, "event": "settled"}),
@@ -957,6 +978,10 @@ impl Team {
                 *inner.waiting.entry(name.clone()).or_default() += 1;
             }
         }
+        let waiting = WaitingGuard {
+            inner: &self.inner,
+            members: selected.clone(),
+        };
         let deadline = Instant::now() + timeout;
         let mut timed_out = false;
         loop {
@@ -972,12 +997,8 @@ impl Team {
                 () = cancel.cancelled() => break,
             }
         }
+        drop(waiting);
         let mut inner = lock(&self.inner);
-        for name in &selected {
-            if let Some(count) = inner.waiting.get_mut(name) {
-                *count = count.saturating_sub(1);
-            }
-        }
         // Settlements this wait returned are not announced again.
         for member in inner
             .file

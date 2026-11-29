@@ -74,18 +74,33 @@ fn test_given_no_release_engine_for_win32_arm64_then_diagnostic_names_unsupporte
 
 #[test]
 fn test_given_compiled_runtime_stamped_manifest_when_resolved_then_version_names_release() {
+    let package_dir = tempfile::tempdir().expect("tempdir");
+    let omo_dir = package_dir.path().join("omo");
+    std::fs::create_dir_all(&omo_dir).expect("omo dir");
+    std::fs::write(omo_dir.join("package.json"), r#"{"version":"5.1.52"}"#).expect("manifest");
     let mut env = BTreeMap::new();
-    env.insert("OMO_PACKAGE_DIR".to_string(), "/tmp".to_string());
-    let ver = omo_release_version(&env);
-    assert!(ver.is_none() || ver.is_some());
+    env.insert(
+        "OMO_PACKAGE_DIR".to_string(),
+        package_dir.path().to_string_lossy().into_owned(),
+    );
+    assert_eq!(omo_release_version(&env), Some("5.1.52".to_string()));
 }
 
 #[test]
 fn test_given_npm_launcher_omo_ai_package_when_resolved_then_version_names_release() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let bin_dir = root.path().join("bin");
+    let omo_ai_dir = root.path().join("omo-ai");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    std::fs::create_dir_all(&omo_ai_dir).expect("omo-ai dir");
+    std::fs::write(bin_dir.join("omo.js"), "").expect("launcher");
+    std::fs::write(omo_ai_dir.join("package.json"), r#"{"version":"5.1.35"}"#).expect("manifest");
     let mut env = BTreeMap::new();
-    env.insert("OMO_BIN".to_string(), "/usr/local/bin/omo.js".to_string());
-    let ver = omo_release_version(&env);
-    assert!(ver.is_none() || ver.is_some());
+    env.insert(
+        "OMO_BIN".to_string(),
+        bin_dir.join("omo.js").to_string_lossy().into_owned(),
+    );
+    assert_eq!(omo_release_version(&env), Some("5.1.35".to_string()));
 }
 
 #[test]

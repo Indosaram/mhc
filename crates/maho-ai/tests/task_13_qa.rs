@@ -27,10 +27,9 @@ use std::time::Duration;
 
 const PROVIDER_ID: &str = "chatgpt-subscription";
 const ACCOUNT_ID: &str = "acct_qa_13";
+/// Bound on the browser legs; the tests await the exact channel event, never a fixed delay.
 #[cfg(unix)]
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
-#[cfg(unix)]
-const POLL_ATTEMPTS: usize = 1000;
+const REDIRECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// senpi writes these five keys for a stored OAuth credential:
 /// `packages/ai/src/auth/types.ts` (`OAuthCredential extends OAuthCredentials`) plus the
@@ -193,8 +192,8 @@ impl OAuthTransport for MockServerTransport {
 #[cfg(unix)]
 struct BrowserInteraction {
     signal: AbortSignal,
-    authorize_url: Arc<Mutex<Option<String>>>,
-    redirect: Arc<Mutex<Option<String>>>,
+    authorize_url: tokio::sync::watch::Sender<Option<String>>,
+    redirect: tokio::sync::watch::Sender<Option<String>>,
 }
 
 #[async_trait]
@@ -210,18 +209,20 @@ impl AuthInteraction for BrowserInteraction {
         match prompt.kind {
             AuthPromptKind::Select { .. } => Ok("browser".into()),
             AuthPromptKind::ManualCode { .. } => {
-                for _ in 0..POLL_ATTEMPTS {
-                    if let Some(value) = self
-                        .redirect
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone()
-                    {
-                        return Ok(value);
+                let mut redirect = self.redirect.subscribe();
+                tokio::time::timeout(REDIRECT_TIMEOUT, async move {
+                    loop {
+                        let current = { redirect.borrow().clone() };
+                        if let Some(value) = current {
+                            return Ok(value);
+                        }
+                        if redirect.changed().await.is_err() {
+                            anyhow::bail!("the redirect channel closed before a URL arrived");
+                        }
                     }
-                    tokio::time::sleep(POLL_INTERVAL).await;
-                }
-                anyhow::bail!("the browser leg never produced a redirect URL")
+                })
+                .await
+                .unwrap_or_else(|_| anyhow::bail!("the browser leg never produced a redirect URL"))
             }
             other => anyhow::bail!("unexpected prompt: {other:?}"),
         }
@@ -229,20 +230,26 @@ impl AuthInteraction for BrowserInteraction {
 
     fn notify(&self, event: AuthEvent) {
         if let AuthEvent::AuthUrl { url, .. } = event {
-            *self.authorize_url.lock().unwrap_or_else(|p| p.into_inner()) = Some(url);
+            self.authorize_url.send_replace(Some(url));
         }
     }
 }
 
 #[cfg(unix)]
-async fn wait_for_authorize_url(url: &Arc<Mutex<Option<String>>>) -> String {
-    for _ in 0..POLL_ATTEMPTS {
-        if let Some(value) = url.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-            return value;
+async fn wait_for_authorize_url(mut url: tokio::sync::watch::Receiver<Option<String>>) -> String {
+    tokio::time::timeout(REDIRECT_TIMEOUT, async move {
+        loop {
+            let current = { url.borrow().clone() };
+            if let Some(value) = current {
+                return value;
+            }
+            if url.changed().await.is_err() {
+                panic!("the authorize channel closed before a URL arrived");
+            }
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-    panic!("the flow never notified an authorize URL");
+    })
+    .await
+    .expect("the flow never notified an authorize URL")
 }
 
 #[tokio::test]
@@ -252,21 +259,21 @@ async fn pkce_login_against_a_mock_authorization_server_writes_senpis_auth_json_
     let (base, server) = start_mock_authorization_server(state.clone()).await;
     let oauth = ChatGptSubscriptionOAuth::new(Arc::new(MockServerTransport { base: base.clone() }));
 
-    let authorize_url = Arc::new(Mutex::new(None));
-    let redirect = Arc::new(Mutex::new(None));
+    let (authorize_tx, authorize_rx) = tokio::sync::watch::channel(None::<String>);
+    let (redirect_tx, _redirect_rx) = tokio::sync::watch::channel(None::<String>);
     let signal = AbortController::new().signal();
     let interaction = ProviderAuthInteraction::new(
         signal.clone(),
         Arc::new(BrowserInteraction {
             signal: signal.clone(),
-            authorize_url: authorize_url.clone(),
-            redirect: redirect.clone(),
+            authorize_url: authorize_tx.clone(),
+            redirect: redirect_tx.clone(),
         }),
     );
 
     let login = tokio::spawn(async move { oauth.login(&interaction).await });
 
-    let url = wait_for_authorize_url(&authorize_url).await;
+    let url = wait_for_authorize_url(authorize_rx).await;
     let parsed = url::Url::parse(&url).expect("authorize url");
     let params: HashMap<String, String> = parsed
         .query_pairs()
@@ -305,8 +312,9 @@ async fn pkce_login_against_a_mock_authorization_server_writes_senpis_auth_json_
         .expect("state")
         .to_string();
     let redirect_uri = params.get("redirect_uri").expect("redirect_uri").clone();
-    *redirect.lock().unwrap_or_else(|p| p.into_inner()) =
-        Some(format!("{redirect_uri}?code={code}&state={state_param}"));
+    redirect_tx.send_replace(Some(format!(
+        "{redirect_uri}?code={code}&state={state_param}"
+    )));
 
     let credential = login.await.expect("join").expect("login completes");
 

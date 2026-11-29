@@ -282,12 +282,10 @@ mod tests {
 
     #[test]
     fn the_tool_set_covers_send_report_and_bindings() {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
         let store: Arc<dyn GatewayStoreApi> = super::super::store::create_gateway_store(
             super::super::store::GatewayStoreOptions::new(
-                std::env::temp_dir()
-                    .join("maho-component-test")
-                    .to_string_lossy()
-                    .into_owned(),
+                agent_dir.path().to_string_lossy().into_owned(),
             ),
         )
         .expect("store");

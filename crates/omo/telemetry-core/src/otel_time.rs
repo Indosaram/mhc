@@ -61,7 +61,7 @@ pub fn to_unix_nanos(input: Option<TimeInput>, clock: &OtelClock) -> UnixNanos {
             if rounded <= 0.0 {
                 0
             } else {
-                (rounded as UnixNanos) * 1_000
+                (rounded as UnixNanos) * 1_000_000
             }
         }
         TimeInput::HrTime(seconds, nanos) => seconds

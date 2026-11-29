@@ -131,12 +131,21 @@ fn signalling_notifier() -> (Notifier, Inbox, NoticeSignal) {
 
 /// Fires when the manager records a task as cancelled. The observer hook runs after the manager has
 /// saved the status, so a woken test reads the committed value rather than racing the write.
+/// The flag makes a cancellation that lands before the test waits still visible: `notify_waiters`
+/// drops its notification when no waiter is registered yet.
 #[derive(Clone, Default)]
-struct CancelledSignal(Arc<tokio::sync::Notify>);
+struct CancelledSignal(Arc<tokio::sync::Notify>, Arc<std::sync::atomic::AtomicBool>);
 
 impl CancelledSignal {
     async fn wait(&self) {
-        let waited = tokio::time::timeout(Duration::from_secs(5), self.0.notified()).await;
+        let notified = self.0.notified();
+        // Register before reading the flag, so a cancellation between the two is not lost.
+        let mut notified = std::pin::pin!(notified);
+        notified.as_mut().enable();
+        if self.1.load(Ordering::SeqCst) {
+            return;
+        }
+        let waited = tokio::time::timeout(Duration::from_secs(5), notified).await;
         assert!(waited.is_ok(), "timed out waiting for a cancellation");
     }
 }
@@ -144,6 +153,7 @@ impl CancelledSignal {
 impl TaskObserver for CancelledSignal {
     fn finished_in(&self, record: &TaskRecord, _state: &StateDir) {
         if record.status == TaskStatus::Cancelled {
+            self.1.store(true, Ordering::SeqCst);
             self.0.notify_waiters();
         }
     }
@@ -222,7 +232,7 @@ async fn parallel_limit_updates_and_settled_notice() {
         "{updates:?}"
     );
     assert!(
-        updates.iter().any(|t| t.contains("2 succeeded, 1 not")),
+        updates.iter().any(|t| t.contains("2 succeeded, 1 failed")),
         "{updates:?}"
     );
     assert!(

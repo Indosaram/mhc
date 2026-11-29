@@ -228,7 +228,9 @@ pub fn slot_blocked(
     let from_sidecar = sidecar_block(sidecar, now);
     let from_slot = live_block(
         slot.get("blockReason").and_then(Value::as_str),
-        slot.get("blockedUntil").and_then(Value::as_u64),
+        slot.get("blockedUntil")
+            .and_then(Value::as_f64)
+            .map(|until| until.max(0.0) as u64),
         now,
     );
     // A disabled account outranks a timed block from the other source: it never lifts on its own.

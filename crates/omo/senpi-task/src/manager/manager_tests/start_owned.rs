@@ -164,6 +164,54 @@ fn given_existing_owner_with_same_fingerprint_when_started_again_then_reuses_one
     );
 }
 
+/// A start that races into an existing owner never reaches `start_resolved`, so nothing else
+/// releases the admission lease it acquired on the way in. `HeldLease::drop` only stops the
+/// renewal thread, so a leaked lease file keeps blocking the parent session until it goes stale.
+#[test]
+fn given_owned_start_that_reuses_an_existing_owner_when_it_returns_then_no_lease_is_left_held() {
+    let harness = make_manager(HarnessOptions {
+        customize: Some(Box::new(|options: &mut TaskManagerOptions| {
+            options.admit = Some(Arc::new(|_parent: &str| SpawnAdmission::Admitted));
+        })),
+        ..HarnessOptions::default()
+    });
+    let lease_path = crate::lifecycle::admission_lease::admission_lease_path(
+        harness.manager.state_dir(),
+        &base_spec().parent_session_id,
+    );
+
+    let first = harness.manager.start_owned(&base_spec(), &owner());
+    let (first_id, first_reused) = started_fresh(&first);
+    assert!(!first_reused);
+    assert!(
+        !lease_path.exists(),
+        "a freshly started owner consumes its lease"
+    );
+
+    let second = harness.manager.start_owned(&base_spec(), &owner());
+
+    let (second_id, second_reused) = started_fresh(&second);
+    assert!(second_reused);
+    assert_eq!(second_id, first_id);
+    assert!(
+        !lease_path.exists(),
+        "a reused owner must not leave the admission lease behind"
+    );
+
+    let conflict = harness.manager.start_owned(
+        &base_spec(),
+        &DagTaskOwner {
+            fingerprint: "fingerprint-2".to_string(),
+            ..owner()
+        },
+    );
+    assert!(matches!(conflict, OwnedStartResult::OwnerConflict { .. }));
+    assert!(
+        !lease_path.exists(),
+        "a conflicting owner must not leave the admission lease behind"
+    );
+}
+
 #[test]
 fn given_existing_owner_with_different_fingerprint_when_started_again_then_owner_conflict() {
     let harness = make_manager(HarnessOptions::default());

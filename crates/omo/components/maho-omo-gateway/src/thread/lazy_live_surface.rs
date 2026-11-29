@@ -9,11 +9,12 @@ use super::adapter::{GatewayEndpointPort, ReleaseSessionReply, UiAnswer, UiAnswe
 use super::live_surface::LiveThreadSurface;
 
 type Loader = Arc<dyn Fn() -> Result<Arc<LiveThreadSurface>, String> + Send + Sync>;
+type Loaded = Arc<Mutex<Option<Arc<LiveThreadSurface>>>>;
 
 pub struct LazyLiveThreadSurface {
     socket: String,
     load: Loader,
-    loaded: Mutex<Option<Arc<LiveThreadSurface>>>,
+    loaded: Loaded,
 }
 
 impl LazyLiveThreadSurface {
@@ -21,7 +22,7 @@ impl LazyLiveThreadSurface {
         Self {
             socket: socket.into(),
             load,
-            loaded: Mutex::new(None),
+            loaded: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -32,20 +33,7 @@ impl LazyLiveThreadSurface {
     /// Concurrent callers share one attempt; a failed attempt is not cached, so a transient failure
     /// does not last until restart.
     pub fn surface(&self) -> Result<Arc<LiveThreadSurface>, String> {
-        if let Ok(loaded) = self.loaded.lock()
-            && let Some(surface) = loaded.as_ref()
-        {
-            return Ok(surface.clone());
-        }
-        match (*self.load)() {
-            Ok(surface) => {
-                if let Ok(mut loaded) = self.loaded.lock() {
-                    *loaded = Some(surface.clone());
-                }
-                Ok(surface)
-            }
-            Err(_error) => Err(format!("host_unavailable:{}", self.socket)),
-        }
+        resolve(&self.socket, &self.load, &self.loaded)
     }
 
     /// The gateway port, resolved lazily on every call so a rebuilt surface is picked up.
@@ -125,23 +113,43 @@ impl LazyLiveThreadSurface {
         Arc::new(LazyHandle {
             socket: self.socket.clone(),
             load: self.load.clone(),
-            loaded: self.loaded.lock().ok().and_then(|loaded| loaded.clone()),
+            loaded: Arc::clone(&self.loaded),
         })
+    }
+}
+
+/// Shared by every handle of one surface, so the instance the first caller builds is the instance
+/// the gateway ports use too (upstream keeps a single `runtime` promise in the closure).
+fn resolve(
+    socket: &str,
+    load: &Loader,
+    loaded: &Mutex<Option<Arc<LiveThreadSurface>>>,
+) -> Result<Arc<LiveThreadSurface>, String> {
+    if let Ok(cached) = loaded.lock()
+        && let Some(surface) = cached.as_ref()
+    {
+        return Ok(surface.clone());
+    }
+    match load() {
+        Ok(surface) => {
+            if let Ok(mut slot) = loaded.lock() {
+                *slot = Some(surface.clone());
+            }
+            Ok(surface)
+        }
+        Err(_error) => Err(format!("host_unavailable:{socket}")),
     }
 }
 
 struct LazyHandle {
     socket: String,
     load: Loader,
-    loaded: Option<Arc<LiveThreadSurface>>,
+    loaded: Loaded,
 }
 
 impl LazyHandle {
     fn surface(&self) -> Result<Arc<LiveThreadSurface>, String> {
-        if let Some(surface) = &self.loaded {
-            return Ok(surface.clone());
-        }
-        (*self.load)().map_err(|_| format!("host_unavailable:{}", self.socket))
+        resolve(&self.socket, &self.load, &self.loaded)
     }
 }
 

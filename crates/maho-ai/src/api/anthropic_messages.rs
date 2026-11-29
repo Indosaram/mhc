@@ -1490,10 +1490,14 @@ fn convert_messages(
                 }
                 // The TS loop assigns `i = j - 1` so the loop's own `i++` lands on the message after
                 // the run; assigning `j` here would skip it.
-                index = next - 1;
                 if tool_results.is_empty() {
+                    // `continue` skips the `index += 1` below; advance by hand past the run so a
+                    // fully discarded tool-result block cannot spin forever (the TS `for` did this
+                    // with its own `i++`).
+                    index = next;
                     continue;
                 }
+                index = next - 1;
                 let mut blocks = tool_results;
                 blocks.extend(sibling_content);
                 append_user_blocks(&mut params, blocks);

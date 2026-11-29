@@ -153,7 +153,16 @@ pub fn create_reflection_worktree(
     };
 
     let common_dir_res = match exec.run_in(&repo.dir, &["rev-parse", "--git-common-dir"]) {
-        Ok(res) => res,
+        Ok(res) if res.code == 0 => res,
+        Ok(res) => {
+            let _ = discard_reflection_worktree(repo, &dir, &branch, exec);
+            let stderr = res.stderr.trim();
+            return Err(WorktreeError::Git(if stderr.is_empty() {
+                "git rev-parse --git-common-dir failed".to_string()
+            } else {
+                stderr.to_string()
+            }));
+        }
         Err(err) => {
             let _ = discard_reflection_worktree(repo, &dir, &branch, exec);
             return Err(WorktreeError::Git(err.to_string()));

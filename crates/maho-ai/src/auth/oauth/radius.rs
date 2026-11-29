@@ -25,8 +25,8 @@ const OAUTH_CLIENT_ID: &str = "pi-gateway";
 const OAUTH_SCOPE: &str = "gateway offline_access";
 const OAUTH_DEVICE_CODE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
-fn callback_redirect_uri() -> String {
-    format!("http://{CALLBACK_HOST}:{CALLBACK_PORT}{CALLBACK_PATH}")
+fn callback_redirect_uri(port: u16) -> String {
+    format!("http://{CALLBACK_HOST}:{port}{CALLBACK_PATH}")
 }
 
 fn normalize_gateway_url(value: &str) -> String {
@@ -246,11 +246,12 @@ async fn login_with_browser(
     transport: Arc<dyn OAuthTransport>,
     gateway: &str,
     authorization_endpoint: &str,
+    callback_port: u16,
     interaction: &ProviderAuthInteraction,
 ) -> anyhow::Result<OAuthCredential> {
     let pkce = generate_pkce();
     let state = uuid::Uuid::new_v4().to_string();
-    let redirect_uri = callback_redirect_uri();
+    let redirect_uri = callback_redirect_uri(callback_port);
     let mut authorize_url = Url::parse(authorization_endpoint)?;
     let query = {
         let mut serializer = url::form_urlencoded::Serializer::new(String::new());
@@ -273,7 +274,7 @@ async fn login_with_browser(
         super::callback_server::OAuthCallbackServerOptions {
             provider_name: "Radius".into(),
             host: CALLBACK_HOST.into(),
-            port: CALLBACK_PORT,
+            port: callback_port,
             path: CALLBACK_PATH.into(),
             redirect_host: None,
             state: Some(state),
@@ -562,6 +563,7 @@ impl OAuthAuth for RadiusOAuth {
                 self.transport.clone(),
                 &self.gateway,
                 &discovery.authorization_endpoint,
+                self.callback_port,
                 interaction,
             )
             .await;

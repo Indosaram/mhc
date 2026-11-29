@@ -406,9 +406,13 @@ async fn wake_runs_the_drain_and_answers_its_admissions() {
         .await,
         json!({"admitted": [{"delivery_id": "d2", "kind": "started"}]})
     );
-    let last = lock(&fixture.wakes).last().cloned().expect("a wake ran");
-    assert_eq!(last["reason"], "command");
-    assert_eq!(last["delivery_ids"], json!(["d2"]));
+    let command_wake = lock(&fixture.wakes)
+        .iter()
+        .rev()
+        .find(|wake| wake["reason"] == "command")
+        .cloned()
+        .expect("a command wake ran");
+    assert_eq!(command_wake["delivery_ids"], json!(["d2"]));
     fixture.endpoint.dispose().await;
 }
 

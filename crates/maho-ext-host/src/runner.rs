@@ -122,7 +122,30 @@ impl ExtensionActions for GatedActions {
         message: CustomMessage,
         options: SendMessageOptions,
     ) -> Result<MessageDeliveryReceipt, ExtensionFailure> {
-        self.inner.send_message_with_receipt(message, options)
+        if !options.trigger_turn {
+            return self.inner.send_message_with_receipt(message, options);
+        }
+        // senpi gates `sendMessage` on `triggerTurn` (`runner.ts:647-650`), so the receipt variant
+        // must hold the turn too. The receipt settles from wherever the admitted send lands.
+        let receipt = MessageDeliveryReceipt::pending();
+        let settled = receipt.clone();
+        let inner = Arc::clone(&self.inner);
+        self.gate.admit(Box::new(move || {
+            match inner.send_message_with_receipt(message, options) {
+                Ok(actual) => {
+                    actual.on_settled(move |outcome| match outcome {
+                        Ok(()) => settled.resolve_delivered(),
+                        Err(reason) => settled.resolve_failed(reason),
+                    });
+                    Ok(())
+                }
+                Err(error) => {
+                    settled.resolve_failed(error.message.clone());
+                    Err(error)
+                }
+            }
+        }))?;
+        Ok(receipt)
     }
 }
 
@@ -420,8 +443,7 @@ impl ExtensionKernelTools for ContextSessionManager {
         current
             .as_deref()
             .or_else(|| self.actions.kernel_tools())
-            .expect("bound kernel tools")
-            .invoke_scope()
+            .is_some_and(|tools| tools.invoke_scope())
     }
     fn describe<'a>(&'a self, names: &'a [String]) -> ExtensionFuture<'a, JsonValue> {
         Box::pin(async move {
@@ -2275,7 +2297,17 @@ impl ExtensionRunner {
             .collect()
     }
 
-    pub async fn emit(
+    pub async fn emit(&mut self, event: ExtensionEvent) -> Result<EventResult, ExtensionFailure> {
+        // Turns a session_start handler requests stay held until every handler has returned
+        // (senpi extensions/runner.js:1329-1331).
+        if event.kind() == EventKind::SessionStart {
+            let gate = std::sync::Arc::clone(&self.session_start_turns);
+            return gate.dispatch(self.dispatch_emit(event)).await;
+        }
+        self.dispatch_emit(event).await
+    }
+
+    async fn dispatch_emit(
         &mut self,
         mut event: ExtensionEvent,
     ) -> Result<EventResult, ExtensionFailure> {
@@ -3339,5 +3371,140 @@ fn hook_status_message(path: &str, hook_name: ToolHookName) -> String {
             let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
             bounded_status(&format!("running {name}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Records every send that actually reaches the wrapped actions.
+    #[derive(Default)]
+    struct RecordingActions {
+        sends: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ExtensionActions for RecordingActions {
+        fn send_message(
+            &self,
+            message: CustomMessage,
+            _options: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            self.sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(message.custom_type);
+            Ok(())
+        }
+        fn send_message_with_receipt(
+            &self,
+            message: CustomMessage,
+            _options: SendMessageOptions,
+        ) -> Result<MessageDeliveryReceipt, ExtensionFailure> {
+            self.send_message(message, SendMessageOptions::default())?;
+            Ok(MessageDeliveryReceipt::delivered())
+        }
+        fn send_user_message(
+            &self,
+            _content: UserMessageContent,
+            _options: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(
+            &self,
+            _custom_type: &str,
+            _data: Option<JsonValue>,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn message() -> CustomMessage {
+        CustomMessage {
+            custom_type: "lead-poll".into(),
+            content: Vec::new(),
+            display: false,
+            details: None,
+        }
+    }
+
+    /// senpi gates `sendMessage` on `triggerTurn` (`runner.ts:647-650`). The receipt variant
+    /// forwarded straight through, so a `session_start` handler could start a turn immediately
+    /// instead of having it held until every handler returned.
+    #[tokio::test]
+    async fn receipt_send_with_trigger_turn_waits_for_dispatch_to_end() {
+        let inner = Arc::new(RecordingActions::default());
+        let sends = Arc::clone(&inner.sends);
+        let gate = Arc::new(crate::session_start_turn_gate::SessionStartTurnGate::new(
+            Arc::new(|_error| {}),
+        ));
+        let actions = GatedActions {
+            inner,
+            gate: Arc::clone(&gate),
+        };
+        let trigger_turn = SendMessageOptions {
+            trigger_turn: true,
+            ..SendMessageOptions::default()
+        };
+
+        let receipt = gate
+            .dispatch(async {
+                let receipt = actions
+                    .send_message_with_receipt(message(), trigger_turn)
+                    .expect("admission succeeds while holding");
+                assert!(
+                    sends
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty(),
+                    "a trigger_turn send must not reach the host during dispatch"
+                );
+                assert_eq!(receipt.outcome(), None, "the held send has not settled yet");
+                receipt
+            })
+            .await;
+
+        assert_eq!(
+            sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "dispatch end releases the held send"
+        );
+        assert_eq!(
+            receipt.outcome(),
+            Some(Ok(())),
+            "the receipt settles from the send"
+        );
+    }
+
+    /// A send that does not trigger a turn never waits: it is not a turn start.
+    #[tokio::test]
+    async fn receipt_send_without_trigger_turn_forwards_immediately() {
+        let inner = Arc::new(RecordingActions::default());
+        let sends = Arc::clone(&inner.sends);
+        let gate = Arc::new(crate::session_start_turn_gate::SessionStartTurnGate::new(
+            Arc::new(|_error| {}),
+        ));
+        let actions = GatedActions { inner, gate };
+
+        let receipt = actions
+            .send_message_with_receipt(message(), SendMessageOptions::default())
+            .expect("a non-triggering send is not gated");
+
+        assert_eq!(
+            sends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1
+        );
+        assert_eq!(receipt.outcome(), Some(Ok(())));
     }
 }

@@ -224,6 +224,7 @@ fn served_devin_lanes(lanes: &[&str]) -> String {
     let rendered: Vec<String> = lanes.iter().map(|lane| format!("devin/{lane}")).collect();
     match rendered.split_last() {
         None => String::new(),
+        Some((last, [])) => last.clone(),
         Some((last, rest)) => format!("{} or {}", rest.join(", "), last),
     }
 }

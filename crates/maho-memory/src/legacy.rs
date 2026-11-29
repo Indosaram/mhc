@@ -679,6 +679,12 @@ fn import_history(
                 .unwrap_or_else(|| imported_at.to_owned());
             for (block_index, block) in parsed.blocks.iter().enumerate() {
                 let content_text = &block.text;
+                let description = parsed
+                    .frontmatter
+                    .as_ref()
+                    .and_then(|fm| fm.get("description"))
+                    .and_then(Value::as_str);
+                let content = human_prefixed(&rel, description, content_text);
                 let base = revision_id(&memory_path, block_index, content_text, revision);
                 let id = if revision.sha == WORKTREE_REVISION || !written.insert(base.clone()) {
                     sha256_hex16(&format!("{base}\0{}", revision.sha))
@@ -712,7 +718,7 @@ fn import_history(
                         "revision_subject": revision.subject,
                     });
                     store.remember(
-                        content_text,
+                        &content,
                         &RememberOptions {
                             source: "import".into(),
                             importance: kind.importance,
@@ -758,6 +764,19 @@ fn revision_id(memory_path: &str, block_index: usize, text: &str, revision: &Rev
         "{memory_path}\0{block_index}\0{text}\0{}",
         revision.committed_at_millis
     ))
+}
+
+/// The text a `system/human.md` block is stored under: its frontmatter `description` names the
+/// person, so a bare fact reads as `About the user (Indo): …`. Both import passes go through here so
+/// a fact's working-tree row and its history rows read the same way.
+fn human_prefixed(rel: &str, description: Option<&str>, text: &str) -> String {
+    let name = description.map(str::trim).filter(|name| !name.is_empty());
+    match name {
+        Some(name) if rel.ends_with("system/human.md") && text != name => {
+            format!("About the user ({name}): {text}")
+        }
+        _ => text.to_owned(),
+    }
 }
 
 /// When a revision stops being true: at its successor, or at its own `expires`, whichever is first.
@@ -1195,8 +1214,6 @@ fn import_file(
         .as_ref()
         .and_then(|fm| fm.get("description"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
         .map(str::to_owned);
     let timestamp = month_hint(&rel)
         .or_else(|| modified_iso(path))
@@ -1208,12 +1225,7 @@ fn import_file(
             report.skipped_existing += 1;
             continue;
         }
-        let content = match (&description, rel.as_str()) {
-            (Some(name), _) if rel.ends_with("system/human.md") && block.text != *name => {
-                format!("About the user ({name}): {}", block.text)
-            }
-            _ => block.text.clone(),
-        };
+        let content = human_prefixed(&rel, description.as_deref(), &block.text);
         imported_any = true;
         report.blocks_imported += 1;
         if options.dry_run {

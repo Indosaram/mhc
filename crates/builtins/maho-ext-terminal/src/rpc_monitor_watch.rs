@@ -244,9 +244,9 @@ impl WatchInner {
             for row in &matched {
                 state.task_sessions.insert(session_key(&socket, row));
             }
-            // An explicit id names one session: an endpoint whose snapshot did not match it is dropped.
-            if !matches!(target, RpcTarget::All | RpcTarget::Children { .. }) && matched.is_empty()
-            {
+            // An explicit id names one session: an endpoint whose snapshot did not match it is
+            // dropped. A Task target filters rows and stays subscribed after an empty snapshot.
+            if matches!(target, RpcTarget::Id { .. }) && matched.is_empty() {
                 state.observers.remove(&socket);
                 drop(state);
                 close();

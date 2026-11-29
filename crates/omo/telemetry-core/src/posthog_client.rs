@@ -272,7 +272,10 @@ fn get_shared_properties(input: &CreateTelemetryClientInput<'_>) -> TelemetryCap
 
 /// The login shell's path often contains the user's name (`/home/<user>/.nix-profile/bin/zsh`), so
 /// only the program name is sent: the last path segment, without a Windows `.exe` suffix.
-fn get_shell_name(shell_path: Option<&str>) -> Option<String> {
+///
+/// Public so the telemetry contract test asserts against this implementation instead of
+/// re-deriving the same rule inline and drifting from it (it missed the `.exe` case once).
+pub fn get_shell_name(shell_path: Option<&str>) -> Option<String> {
     let last = shell_path?.rsplit(['/', '\\']).next()?;
     let name = match last.len().checked_sub(4).and_then(|at| last.get(at..)) {
         Some(tail) if tail.eq_ignore_ascii_case(".exe") => &last[..last.len() - 4],

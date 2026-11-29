@@ -173,7 +173,13 @@ async fn run_child(
             }
             let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
             if stdout.len() > MAX_OUTPUT_BYTES {
-                stdout.truncate(MAX_OUTPUT_BYTES);
+                // Upstream slices a JS string by UTF-16 length, which can never split a code point;
+                // walk back to a char boundary so the Rust truncation cannot panic.
+                let mut end = MAX_OUTPUT_BYTES;
+                while !stdout.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stdout.truncate(end);
             }
             let answer = stdout.trim().to_owned();
             if answer.is_empty() {

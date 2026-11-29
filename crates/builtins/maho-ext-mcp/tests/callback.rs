@@ -30,9 +30,10 @@ async fn valid_redirect_delivers_code_and_closes_listener() {
         }
     );
     assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
+        tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .is_err()
+            .is_ok(),
+        "the listener must be released once the callback is delivered"
     );
 }
 #[tokio::test]

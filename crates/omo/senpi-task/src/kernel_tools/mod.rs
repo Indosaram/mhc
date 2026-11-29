@@ -421,7 +421,12 @@ mod nested_host_scope_tests {
             ..Default::default()
         };
         assert_eq!(escalating_host_tools(&r), vec!["bash", "edit", "write"]);
-        r.tool_denylist = Some(vec!["web_search".into()]);
+        // A denylist naming only a read-only tool never escalates, but that guard only applies
+        // when no allowlist narrows the child; reusing `r` above would keep `Some(["read"])`.
+        let r = NestedHostScopeRequest {
+            tool_denylist: Some(vec!["web_search".into()]),
+            ..Default::default()
+        };
         assert_eq!(escalating_host_tools(&r), Vec::<String>::new());
     }
 }

@@ -27,7 +27,7 @@ pub fn export_session_to_jsonl(
     session_manager: &dyn ExportSessionManager,
     output_path: Option<&str>,
     create_trailing_entries: Option<CreateTrailingEntries<'_>>,
-) -> String {
+) -> std::io::Result<String> {
     let cwd = std::env::current_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| ".".to_owned());
@@ -73,8 +73,8 @@ pub fn export_session_to_jsonl(
         }
     }
 
-    let _ = std::fs::write(&file_path, format!("{}\n", lines.join("\n")));
-    file_path
+    std::fs::write(&file_path, format!("{}\n", lines.join("\n")))?;
+    Ok(file_path)
 }
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ mod tests {
                 json!({ "type": "message", "id": "b" }),
             ],
         };
-        let path = export_session_to_jsonl(&manager, Some(&out), None);
+        let path = export_session_to_jsonl(&manager, Some(&out), None).expect("export");
         let content = std::fs::read_to_string(&path).expect("read");
         let lines: Vec<Value> = content
             .lines()
@@ -129,7 +129,7 @@ mod tests {
         let create = |parent: Option<&str>, _timestamp: &str| {
             vec![json!({ "type": "custom", "parentId": parent })]
         };
-        let path = export_session_to_jsonl(&manager, Some(&out), Some(&create));
+        let path = export_session_to_jsonl(&manager, Some(&out), Some(&create)).expect("export");
         let content = std::fs::read_to_string(&path).expect("read");
         let lines: Vec<Value> = content
             .lines()

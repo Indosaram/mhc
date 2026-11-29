@@ -498,13 +498,11 @@ mod tests {
 
     #[test]
     fn a_steer_without_an_expected_turn_is_refused_before_resolution() {
+        let agent_dir = tempfile::tempdir().expect("agent dir");
         let store: Arc<dyn crate::thread::store_api::GatewayStoreApi> =
             crate::thread::store::create_gateway_store(
                 crate::thread::store::GatewayStoreOptions::new(
-                    std::env::temp_dir()
-                        .join("maho-engine-test")
-                        .to_string_lossy()
-                        .into_owned(),
+                    agent_dir.path().to_string_lossy().into_owned(),
                 ),
             )
             .expect("store");

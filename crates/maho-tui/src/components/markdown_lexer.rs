@@ -1387,11 +1387,8 @@ impl Lexer {
     fn tokenizer_paragraph(&mut self, src: &str) -> Option<Token> {
         let captures = R_PARAGRAPH.exec(src)?;
         let group = captures.group_or(1, "");
-        let text = if group.ends_with('\n') {
-            drop_utf16(group, utf16_len(group) - 1).to_string()
-        } else {
-            group.to_string()
-        };
+        // marked's `cap[1].slice(0, -1)`: drop the trailing newline, not a leading character.
+        let text = group.strip_suffix('\n').unwrap_or(group).to_string();
         let tokens = self.inline(&text);
         Some(Token::Paragraph {
             raw: captures.whole().to_string(),

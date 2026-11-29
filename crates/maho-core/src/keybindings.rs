@@ -15,7 +15,7 @@ use crate::config::get_agent_dir;
 use crate::text::strip_bom;
 
 /// `AppKeybindings`: the core application keybinding ids, in declaration order.
-pub const APP_KEYBINDING_IDS: [&str; 48] = [
+pub const APP_KEYBINDING_IDS: [&str; 49] = [
     "app.interrupt",
     "app.clear",
     "app.exit",
@@ -64,6 +64,7 @@ pub const APP_KEYBINDING_IDS: [&str; 48] = [
     "app.tree.filter.labeledOnly",
     "app.tree.filter.all",
     "app.tree.filter.cycleForward",
+    "app.tree.filter.cycleBackward",
 ];
 
 /// `QUESTION_ANSWER_PRIMARY_KEY`.

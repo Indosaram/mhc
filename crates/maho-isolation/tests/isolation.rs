@@ -26,6 +26,8 @@ fn repo() -> tempfile::TempDir {
     git(dir.path(), &["config", "user.email", "t@example.com"]);
     git(dir.path(), &["config", "user.name", "T"]);
     git(dir.path(), &["config", "commit.gpgsign", "false"]);
+    git(dir.path(), &["config", "core.autocrlf", "false"]);
+    git(dir.path(), &["config", "core.eol", "lf"]);
     std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").expect("write");
     std::fs::write(dir.path().join(".gitignore"), "target/\n").expect("write");
     std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
@@ -280,7 +282,6 @@ async fn plain_directory_copy_and_write_back() {
     // A parent edit made meanwhile blocks the write-back and keeps the copy.
     let ws = iso.prepare("Plain2", src.path()).await.expect("prepare");
     std::fs::write(ws.cwd.join("keep.txt"), "child\n").expect("write");
-    std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(src.path().join("keep.txt"), "parent edit\n").expect("write");
     let note = iso.finish(&ws, true).await.expect("finish").expect("note");
     assert!(note.contains("changed meanwhile (keep.txt)"), "{note}");

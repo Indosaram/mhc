@@ -10,9 +10,14 @@ pub struct StoreMutation {
     pub previous_status: Option<TaskStatus>,
 }
 pub type MutationListener = Arc<dyn Fn(&StoreMutation) + Send + Sync>;
+/// The layer this store wraps, when the chain has one: a transition must pass through it (its
+/// terminal notification) before the mutation is announced.
+pub type TransitionDelegate =
+    Arc<dyn Fn(&str, &TaskTransition) -> Result<TaskTransitionResult, StoreError> + Send + Sync>;
 pub struct MutationNotifyingStore {
     backing: TaskRecordStore,
     on_mutation: Arc<dyn Fn(StoreMutation) + Send + Sync>,
+    transition_delegate: Option<TransitionDelegate>,
 }
 pub fn create_mutation_notifying_store(
     backing: TaskRecordStore,
@@ -21,6 +26,7 @@ pub fn create_mutation_notifying_store(
     MutationNotifyingStore {
         backing,
         on_mutation,
+        transition_delegate: None,
     }
 }
 impl Deref for MutationNotifyingStore {
@@ -30,6 +36,12 @@ impl Deref for MutationNotifyingStore {
     }
 }
 impl MutationNotifyingStore {
+    /// Route `transition` through the wrapped layer instead of the bare store, so its terminal
+    /// notification fires before the mutation is announced (the JS chain's inner-first order).
+    pub fn with_transition_delegate(mut self, delegate: TransitionDelegate) -> Self {
+        self.transition_delegate = Some(delegate);
+        self
+    }
     fn notify(&self, id: &str, record: Option<TaskRecord>) {
         (self.on_mutation)(StoreMutation {
             task_id: id.into(),
@@ -66,7 +78,10 @@ impl MutationNotifyingStore {
         id: &str,
         transition: &TaskTransition,
     ) -> Result<TaskTransitionResult, StoreError> {
-        let result = self.backing.transition(id, transition)?;
+        let result = match &self.transition_delegate {
+            Some(delegate) => delegate(id, transition)?,
+            None => self.backing.transition(id, transition)?,
+        };
         let record = if result.applied {
             Some(result.record.clone())
         } else {

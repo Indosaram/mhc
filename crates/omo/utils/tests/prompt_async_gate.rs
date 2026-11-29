@@ -370,14 +370,20 @@ async fn test_concurrent_prompt_async_calls_only_one_accepted() {
     let prompt_calls_clone = prompt_calls.clone();
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
 
     let client = TestClient::default()
         .with_status(|| Ok(json!({ "data": { "ses_race": { "type": "idle" } } })))
         .with_prompt_async_fut(move |_| {
             let calls = prompt_calls_clone.clone();
             let gate_rx_clone = gate_rx.clone();
+            let entered_tx_clone = entered_tx.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = entered_tx_clone.lock().await.take() {
+                    let _ = tx.send(());
+                }
                 if let Some(rx) = gate_rx_clone.lock().await.take() {
                     let _ = rx.await;
                 }
@@ -408,7 +414,12 @@ async fn test_concurrent_prompt_async_calls_only_one_accepted() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The first dispatch reserves the session before it reaches the gated prompt call, so once
+    // that call is entered the reservation is observable without guessing a delay.
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the first dispatch enters its prompt call")
+        .expect("the entry signal is sent");
 
     let second = dispatch_internal_prompt(InternalPromptDispatchArgs {
         mode: InternalPromptDispatchMode::Async,
@@ -804,8 +815,8 @@ async fn test_dispatch_timeout_releases_reservation_for_next_caller() {
     let client = TestClient::default().with_prompt_async_fut(move |_| {
         prompt_calls_clone.fetch_add(1, Ordering::SeqCst);
         async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(json!({ "ok": true }))
+            // Never resolves: the dispatch attempt can only end through its own timeout.
+            std::future::pending::<Result<Value, String>>().await
         }
     });
 

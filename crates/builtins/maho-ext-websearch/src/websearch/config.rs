@@ -1,4 +1,7 @@
-use super::{provider_endpoints::is_allowed_provider_base_url, types::*};
+use super::{
+    provider_endpoints::{is_allowed_provider_base_url, is_allowed_searxng_base_url},
+    types::*,
+};
 use serde_json::{Map, Value, value::RawValue};
 use std::path::Path;
 // RawValue validates JSON without converting overflow literals to bounded numbers.
@@ -195,10 +198,17 @@ pub fn validate_provider_config(
     if config.timeout_ms.is_some_and(|timeout| timeout <= 0.) {
         return invalid("Provider timeoutMs must be greater than 0.");
     }
+    // A SearXNG instance is normally local and may be plain http on a LAN host, so it uses the
+    // narrower validator; every public provider stays HTTPS-only.
+    let base_url_allowed = if config.provider == SearchProvider::Searxng {
+        is_allowed_searxng_base_url
+    } else {
+        is_allowed_provider_base_url
+    };
     if config
         .base_url
         .as_ref()
-        .is_some_and(|url| !url.is_empty() && !is_allowed_provider_base_url(url))
+        .is_some_and(|url| !url.is_empty() && !base_url_allowed(url))
     {
         return Err((
             ConfigLoadFailureReason::InvalidConfig,

@@ -6,11 +6,9 @@ pub use crate::daemon_client::{
 };
 pub use crate::runtime_contract::{
     DaemonRuntime, DaemonRuntimeDefaults, Env, InvalidRuntimeOverrideError, OMO_LSP_DAEMON_CLI,
-    OMO_LSP_DAEMON_VERSION,
+    OMO_LSP_DAEMON_DIR, OMO_LSP_DAEMON_VERSION,
 };
 use crate::runtime_contract::{DaemonRuntimeError, InvalidRuntimeOverrideReason};
-
-pub const OMO_LSP_DAEMON_DIR: &str = "OMO_LSP_DAEMON_DIR";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientRuntimeError {

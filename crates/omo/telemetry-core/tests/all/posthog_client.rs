@@ -254,10 +254,7 @@ async fn codex_daily_active_payload_matches_current_contract() {
         ("timezone", iana_time_zone::get_timezone().ok()),
         (
             "shell",
-            std::env::var("SHELL")
-                .ok()
-                .and_then(|path| path.rsplit(['/', '\\']).next().map(str::to_owned))
-                .filter(|name| !name.is_empty()),
+            telemetry_core::get_shell_name(std::env::var("SHELL").ok().as_deref()),
         ),
         (
             "terminal",

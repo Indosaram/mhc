@@ -54,7 +54,8 @@ fn token_budget(value: Option<&Value>, name: &str) -> Result<Option<i64>, String
         return Ok(None);
     };
     match value.as_f64() {
-        Some(number) if number.fract() == 0.0 && number.abs() <= MAX_SAFE_INTEGER => {
+        // "non-negative": a negative value must be rejected, not merely bounded by its magnitude.
+        Some(number) if number >= 0.0 && number.fract() == 0.0 && number <= MAX_SAFE_INTEGER => {
             Ok(Some(number as i64))
         }
         _ => Err(format!(

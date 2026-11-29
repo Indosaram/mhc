@@ -981,8 +981,8 @@ async fn test_given_another_tool_activated_then_no_activation_emitted() {
     api.events
         .emit("tool_activated", &json!({ "toolNames": ["read", "bash"] }));
 
-    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-
+    // The handler returns before spawning when the activated names do not match, so the empty
+    // observation set is settled as soon as the synchronous emit returns.
     let evs = events.lock().expect("test value").clone();
     assert!(evs.is_empty());
 }

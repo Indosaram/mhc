@@ -311,7 +311,7 @@ async fn start(
         .lock()
         .map_err(|error| ExtensionFailure::new(error.to_string()))?
         .context = Some(ctx.clone());
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = maho_core::config::home_dir();
     let settings = maho_core::settings_manager::SettingsManager::create(
         &ctx.cwd.to_string_lossy(),
         &ctx.agent_dir.to_string_lossy(),

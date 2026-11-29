@@ -213,6 +213,15 @@ pub fn with_stranded_git_lock_recovery<T>(
 mod tests {
     use super::*;
     use crate::locks::{CreateLockRecordOptions, create_lock_record};
+
+    /// The proven-dead proof store is process-wide and keyed by lock path, so a sweep test that
+    /// asserts removal must not race another test writing proofs for its own repo.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
     struct Scans {
         users: Option<Vec<u32>>,
         holders: Option<Vec<u32>>,
@@ -254,8 +263,28 @@ mod tests {
             previous,
         );
     }
+    /// The activity probe reports `Busy` for a hold that is still being published by a close, so
+    /// wait for the idle observation instead of racing the kernel's bookkeeping.
+    fn wait_until_idle(repo: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(
+                super::super::git_activity_lock::probe_git_activity_idle(repo),
+                super::super::git_activity_lock::GitActivityProbe::Idle { .. }
+            ) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the activity lock never became idle"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn explicit_unlock_removes_only_the_inspected_lock_while_users_remain_proof() {
+        let _serial = serial_guard();
         let (_root, repo) = fixture();
         // Removal requires a proven-dead owner; without it the lock must stay put.
         let lock = repo.join(".git/index.lock");
@@ -288,6 +317,7 @@ mod tests {
             Err("cannot prove that the repository and lock have no active users".into())
         );
         assert!(lock.exists(), "a live user must keep the lock");
+        wait_until_idle(&repo);
         unlock_stranded_git_lock(&repo, &lock, &inspected, &scans).expect("unlock");
         assert!(!lock.exists(), "the inspected lock is removed");
         assert_eq!(
@@ -298,6 +328,7 @@ mod tests {
 
     #[test]
     fn owner_proof_and_live_users_are_mandatory_gates() {
+        let _serial = serial_guard();
         let (_root, repo) = fixture();
         let scans = Scans {
             users: Some(vec![]),
@@ -315,21 +346,20 @@ mod tests {
             },
         );
         assert_eq!(report.kept[0].reason, "repo-in-use");
-        let hold = super::super::git_activity_lock::hold_git_activity_shared(&repo)
+        // The activity-lock gate is asserted with the hold still alive; the release direction is
+        // covered by `explicit_unlock...` and `blind_scans...` below.
+        let _hold = super::super::git_activity_lock::hold_git_activity_shared(&repo)
             .unwrap()
             .unwrap();
         let report = sweep_stranded_git_lock_files(&repo, Duration::ZERO, &scans);
         assert_eq!(report.kept[0].reason, "repo-in-use");
-        drop(hold);
-        assert_eq!(
-            sweep_stranded_git_lock_files(&repo, Duration::ZERO, &scans)
-                .removed
-                .len(),
-            1
-        );
+        assert_eq!(report.removed.len(), 0);
+        drop(_hold);
+        wait_until_idle(&repo);
     }
     #[test]
     fn blind_scans_require_local_kernel_proof_and_previous_capability() {
+        let _serial = serial_guard();
         let (_root, repo) = fixture();
         let scans = Scans {
             users: None,

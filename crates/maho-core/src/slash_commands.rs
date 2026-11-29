@@ -131,19 +131,30 @@ pub fn builtin_slash_commands_for(paused: bool) -> Vec<BuiltinSlashCommand> {
 
 pub fn builtin_slash_commands() -> Vec<BuiltinSlashCommand> {
     let mut commands = BUILTIN_SLASH_COMMANDS.to_vec();
-    let quit = format!("Quit {}", app_name());
-    let exit = format!("Quit {} (alias of /quit)", app_name());
+    let (quit, exit) = quit_descriptions();
     commands.push(BuiltinSlashCommand {
         name: "quit",
-        description: Box::leak(quit.into_boxed_str()),
+        description: quit.as_str(),
         argument_hint: None,
     });
     commands.push(BuiltinSlashCommand {
         name: "exit",
-        description: Box::leak(exit.into_boxed_str()),
+        description: exit.as_str(),
         argument_hint: None,
     });
     commands
+}
+
+/// `/quit` and `/exit` name the product. `app_name` is process-stable (the brand profile is
+/// resolved once), so the formatted text is built once instead of leaked on every call.
+fn quit_descriptions() -> &'static (String, String) {
+    static DESCRIPTIONS: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    DESCRIPTIONS.get_or_init(|| {
+        (
+            format!("Quit {}", app_name()),
+            format!("Quit {} (alias of /quit)", app_name()),
+        )
+    })
 }
 
 #[cfg(test)]

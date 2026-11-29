@@ -189,10 +189,12 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
     assert_eq!(session.artifacts_dir, root.path().join("session-artifacts"));
     let port = session.manager.bridge_endpoint().unwrap().0;
     session.manager.dispose().await.unwrap();
+    // A refused connect would also happen when the port is free but nothing listens; rebinding
+    // proves the listener is gone without depending on what another test does with that port.
     assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", port))
+        tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
-            .is_err()
+            .is_ok()
     );
 }
 

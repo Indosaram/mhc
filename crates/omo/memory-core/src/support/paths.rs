@@ -37,8 +37,15 @@ pub fn normalize(path: &Path) -> PathBuf {
             Component::RootDir => out.push(Component::RootDir.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
+                // `pop` succeeds on a trailing `..`, which would cancel leading parents in pairs
+                // and let "/.." escape the root the doc comment promises to hold.
+                match out.components().next_back() {
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    Some(Component::ParentDir) => out.push(".."),
+                    Some(_) => {
+                        out.pop();
+                    }
+                    None => out.push(".."),
                 }
             }
             Component::Normal(segment) => out.push(segment),

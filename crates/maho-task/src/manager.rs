@@ -984,11 +984,26 @@ mod tests {
 
     /// Writes `echo:<prompt>` as the output; prompts starting with `fail` exit 3, `wait` blocks
     /// until cancelled.
-    #[derive(Default)]
     struct FakeRunner {
         running: AtomicUsize,
         peak: AtomicUsize,
         specs: Mutex<Vec<RunSpec>>,
+        /// One permit per run that reached the runner, so a test can await the runs it started.
+        started: tokio::sync::Semaphore,
+        /// When set, a finishing run waits for a permit here and keeps its concurrency slot.
+        gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    }
+
+    impl Default for FakeRunner {
+        fn default() -> Self {
+            Self {
+                running: AtomicUsize::default(),
+                peak: AtomicUsize::default(),
+                specs: Mutex::default(),
+                started: tokio::sync::Semaphore::new(0),
+                gate: Mutex::default(),
+            }
+        }
     }
 
     impl TaskRunner for FakeRunner {
@@ -1003,6 +1018,7 @@ mod tests {
                 on_start(Some(1));
                 let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(now, Ordering::SeqCst);
+                self.started.add_permits(1);
                 let outcome = if spec.prompt.starts_with("wait") {
                     cancel.cancelled().await;
                     RunOutcome {
@@ -1010,7 +1026,10 @@ mod tests {
                         ..RunOutcome::default()
                     }
                 } else {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let gate = lock(&self.gate).clone();
+                    if let Some(gate) = gate {
+                        let _ = gate.acquire().await;
+                    }
                     std::fs::write(&spec.output_path, format!("echo:{}", spec.prompt))
                         .expect("out");
                     let code = if spec.prompt.starts_with("fail") {
@@ -1102,6 +1121,8 @@ mod tests {
             assert!(text.contains(&record.id));
             lock(&sink).push(record.id.clone());
         })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
         let ids: Vec<String> = (0..4)
             .map(|i| {
                 manager
@@ -1111,6 +1132,20 @@ mod tests {
             })
             .collect();
         assert_eq!(ids, ["Job", "Job-2", "Job-3", "Job-4"]);
+        // Both slots are parked inside the runner, so the observed peak is deterministic. The
+        // permits are held for the rest of the test: dropping one returns it to the semaphore, which
+        // would let a single run satisfy both awaits.
+        let mut reached = Vec::new();
+        for _ in 0..2 {
+            reached.push(
+                tokio::time::timeout(Duration::from_secs(5), runner.started.acquire())
+                    .await
+                    .expect("two runs reached the runner")
+                    .expect("started permit"),
+            );
+        }
+        assert_eq!(runner.peak.load(Ordering::SeqCst), 2);
+        gate.add_permits(4);
         for id in &ids {
             let record = manager
                 .wait(id, Some(Duration::from_secs(5)))
@@ -1118,10 +1153,7 @@ mod tests {
                 .expect("record");
             assert_eq!(record.status, TaskStatus::Completed);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(runner.peak.load(Ordering::SeqCst), 2);
         assert_eq!(lock(&delivered).len(), 4);
-
         let session = manager.get("Job").expect("record").session_id;
         let resumed = manager.resume("Job", Some("more"), false).expect("resume");
         assert_eq!(resumed.runs, 2);
@@ -1140,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn failure_cancel_and_isolation() {
         let dir = tempfile::tempdir().expect("tmp");
-        let (manager, _runner) = manager(dir.path(), 0);
+        let (manager, runner) = manager(dir.path(), 0);
         let text = manager
             .run(
                 request(dir.path(), "fail now", false),
@@ -1149,11 +1181,19 @@ mod tests {
             .await
             .expect("run");
         assert!(text.contains("failed (exit 3)"), "{text}");
+        // Consume the foreground run's permit so the wait below can only be satisfied by the
+        // background run reaching the runner. The permit is held, not dropped, or the background
+        // acquire would immediately take it back.
+        let _foreground_permit = runner.started.try_acquire().expect("foreground run permit");
 
         let record = manager
             .start(request(dir.path(), "wait forever", true))
             .expect("start");
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _background_permit =
+            tokio::time::timeout(Duration::from_secs(5), runner.started.acquire())
+                .await
+                .expect("the run reached the runner")
+                .expect("started permit");
         assert!(manager.resume(&record.id, None, false).is_err());
         assert!(manager.cancel(&record.id).starts_with("Cancelling"));
         let record = manager
@@ -1234,7 +1274,6 @@ mod tests {
                 .await
                 .expect("record");
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(*lock(&delivered), ["Job"]);
         let record = manager.get("Quiet").expect("record");
         assert_eq!(record.group.as_deref(), Some("crew"));

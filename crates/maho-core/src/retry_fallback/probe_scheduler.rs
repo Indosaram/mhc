@@ -179,4 +179,30 @@ mod tests {
         assert!(ticket.signal.aborted());
         assert!(scheduler.finish_probe(&ticket, true).is_empty());
     }
+    /// A probe that timed out is a failed probe: finishing it with `ok = false` must release the
+    /// active ticket and announce the deadline attempt. senpi `_runProbe` announces probe 2 from
+    /// the probe-1 failure branch, so the timeout path may not skip `finish_probe`.
+    #[test]
+    fn a_failed_first_probe_clears_the_ticket_and_announces_the_deadline_attempt() {
+        let mut scheduler = ProbeBackScheduler::default();
+        scheduler.arm(ProbeBackPlan {
+            selector: "p/m".into(),
+            first_at_ms: 50.0,
+            deadline_ms: 100.0,
+        });
+        let first = scheduler.begin_due_probe(50.0, true).0.expect("first");
+        let events = scheduler.finish_probe(&first, false);
+        assert_eq!(events.len(), 1, "the deadline attempt is announced");
+        assert!(matches!(
+            &events[0],
+            ProbeBackEvent::Scheduled { probe_index: 2, at_ms, .. } if *at_ms == 100.0
+        ));
+        assert!(
+            scheduler.active(),
+            "the plan survives to the deadline attempt"
+        );
+        let second = scheduler.begin_due_probe(100.0, true).0.expect("second");
+        assert_eq!(scheduler.finish_probe(&second, false).len(), 1);
+        assert!(!scheduler.active());
+    }
 }

@@ -220,7 +220,13 @@ pub fn lexical_resolve(path: &str) -> String {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !out.pop() {
+                // `PathBuf::pop` removes a trailing `..` and reports success, so popping blindly
+                // makes leading `..` segments cancel in pairs ("../../x" -> "x").
+                let trailing_parent = matches!(
+                    out.components().next_back(),
+                    Some(std::path::Component::ParentDir)
+                );
+                if trailing_parent || !out.pop() {
                     out.push("..");
                 }
             }

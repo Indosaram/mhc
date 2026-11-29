@@ -311,9 +311,7 @@ fn a_dead_owner_lock_is_reclaimed_and_the_expired_dir_pruned() {
     let encoded = encode_session("s-dead");
     let lock_path = sidecar_owner_lock(&fixture.locks, &encoded);
     // A child that has already exited: its recorded pid cannot be alive.
-    let mut child = std::process::Command::new("true").spawn().unwrap();
-    let dead_pid = child.id();
-    child.wait().unwrap();
+    let dead_pid = maho_test_support::process::dead_pid();
     let record = memory_core::locks::lock_record::LockRecord {
         pid: dead_pid,
         process_start: "0".to_string(),
@@ -361,7 +359,10 @@ fn a_live_owner_lock_makes_the_claim_silent_and_keeps_the_dir() {
     );
 }
 
+// Windows `rename` replaces an existing file, so an occupied tombstone path cannot make the claim
+// fail there; the premise this test asserts only exists on Unix.
 #[test]
+#[cfg(unix)]
 fn a_failed_claim_warns_and_leaves_the_dir_in_place() {
     let fixture = Fixture::new();
     let dir = fixture.sidecar("s-stuck", 30 * DAY_MS);

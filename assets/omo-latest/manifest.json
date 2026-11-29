@@ -104,8 +104,8 @@
     "ast-grep": [
       {
         "path": "AGENTS.md",
-        "bytes": 3162,
-        "sha256": "fe729ef4bee79d8752041b2d981bf18a296a8ea31964ff7ed69be65330851d48",
+        "bytes": 3159,
+        "sha256": "9b7c761b14ad1683ff7f926de34bec1179e619ff6800c8ba3c044852a9cc5a79",
         "source": "lazycodex@75b01747:plugins/omo/skills/ast-grep/AGENTS.md (MIT)"
       },
       {
@@ -300,8 +300,8 @@
     "coding-agent-sessions": [
       {
         "path": "AGENTS.md",
-        "bytes": 4332,
-        "sha256": "f3db8a4b41c8d5732f038bfb52304f887052d1f8bab62f68d098e8dfd0f01f64",
+        "bytes": 4329,
+        "sha256": "ff641bf93fee161b57b34dfee2afa20c5c5e3d74d0df2f2aa725f9bc444cdfb1",
         "source": "lazycodex@e809c369:plugins/omo/skills/coding-agent-sessions/AGENTS.md (MIT)"
       },
       {
@@ -4924,8 +4924,8 @@
     "visual-qa": [
       {
         "path": "AGENTS.md",
-        "bytes": 3231,
-        "sha256": "9c86f577c70bab98213c45f17de1c30ad0a018c3cd2fd973a8b38772fb614bb7",
+        "bytes": 3228,
+        "sha256": "7fb0c36af5e3b2fadd736c207d6d206af3bb00e7c7166af23b66be6933dd4cd7",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/AGENTS.md"
       },
       {

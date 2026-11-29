@@ -89,17 +89,64 @@ fn printed_template_filled_validates() {
         ),
     )
     .unwrap();
-    let mut gate = x.quality_gate_template;
-    gate["manualQa"]["evidence"] = serde_json::json!("e");
-    gate["gateReview"]["evidence"] = serde_json::json!("e");
-    gate["iteration"]["evidence"] = serde_json::json!("e");
-    gate["criteriaCoverage"]["totalCriteria"] = serde_json::json!(1);
-    gate["criteriaCoverage"]["passCount"] = serde_json::json!(1);
-    gate["criteriaCoverage"]["originalIntent"] = serde_json::json!("i");
-    gate["criteriaCoverage"]["desiredOutcome"] = serde_json::json!("o");
-    gate["criteriaCoverage"]["userOutcomeReview"] = serde_json::json!("r");
-    let out = validate_quality_gate(&gate, None);
-    assert!(out.is_err());
+    let gate = fill_placeholders(&x.quality_gate_template);
+    let artifacts = gate["manualQa"]["artifactRefs"]
+        .as_array()
+        .expect("artifact refs")
+        .iter()
+        .map(|artifact| artifact["path"].as_str().expect("artifact path").to_owned())
+        .chain(std::iter::once(
+            gate["gateReview"]["reportPath"]
+                .as_str()
+                .expect("gate review path")
+                .to_owned(),
+        ));
+    for path in artifacts {
+        let absolute = t.path().join(&path);
+        fs::create_dir_all(absolute.parent().expect("artifact parent")).unwrap();
+        fs::write(&absolute, "evidence").unwrap();
+    }
+    let validated = validate_quality_gate(
+        &gate,
+        Some(&ulw_loop_core::quality_gate::ValidateQualityGateOptions {
+            repo_root: Some(t.path()),
+            fs: Some(&RealQualityGateFs),
+            current_attempt_dir: None,
+            reviewer_surface: Some(UlwLoopToolkitSurface::OmoSenpi),
+        }),
+    )
+    .expect("a filled template must validate");
+    assert_eq!(validated.gate_review.recommendation, "APPROVE");
+}
+
+/// Replaces every `<replace:...>` placeholder the way an author filling the template would.
+fn fill_placeholders(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            let mut filled = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("<replace:") {
+                let Some(len) = rest[start..].find('>') else {
+                    break;
+                };
+                filled.push_str(&rest[..start]);
+                filled.push_str("plausible evidence");
+                rest = &rest[start + len + 1..];
+            }
+            filled.push_str(rest);
+            serde_json::Value::String(filled)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(fill_placeholders).collect())
+        }
+        serde_json::Value::Object(fields) => serde_json::Value::Object(
+            fields
+                .iter()
+                .map(|(key, item)| (key.clone(), fill_placeholders(item)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 #[test]
 fn v2_explicit_goal_emits_senpi_skeleton() {

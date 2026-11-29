@@ -298,7 +298,15 @@ fn try_acquire(dir: &Path) -> std::io::Result<()> {
                     .unwrap_or(false)
             {
                 reclaim_stale_lock(dir)?;
-                return std::fs::create_dir(dir);
+                // Another process may have taken the lock between the reclaim and this create; that is
+                // contention like any other, so it must map to WouldBlock and keep the caller retrying.
+                return match std::fs::create_dir(dir) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
+                        std::io::Error::new(std::io::ErrorKind::WouldBlock, "ELOCKED"),
+                    ),
+                    Err(error) => Err(error),
+                };
             }
             Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,

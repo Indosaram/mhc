@@ -10,8 +10,9 @@ use memory_core::identity::{layout::build_identity_paths, resolve::MemoryIdentit
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    // nextest enumerates every test target with `--list`; this helper has no tests to report.
-    if std::env::args().any(|arg| arg == "--list") {
+    // nextest and cargo enumerate every test target with `--list`, and a plain `cargo test` run
+    // invokes this helper with no arguments at all; this helper has no tests to report either way.
+    if std::env::args().any(|arg| arg == "--list") || std::env::args().len() <= 1 {
         return;
     }
     let Some(root) = std::env::args().nth(1) else {

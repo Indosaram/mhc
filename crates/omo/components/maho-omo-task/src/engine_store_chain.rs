@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use senpi_task::{
     completion::{CompletionNotifier, ParentState},
-    state::{TaskRecord, TaskStatus},
+    state::{TaskRecord, TaskStatus, TaskTransition},
     store::TaskRecordStore,
 };
 
@@ -70,7 +70,7 @@ impl TaskStoreChain {
 }
 
 pub fn create_task_store_chain(deps: TaskStoreChainDeps) -> TaskStoreChain {
-    let observing = create_completion_observing_store(
+    let observing = Arc::new(create_completion_observing_store(
         deps.base_store,
         CompletionBridgeDeps {
             notifier: deps.notifier,
@@ -78,10 +78,13 @@ pub fn create_task_store_chain(deps: TaskStoreChainDeps) -> TaskStoreChain {
             was_background: deps.was_background,
             on_terminal: deps.on_terminal,
         },
-    );
+    ));
     let listeners: Arc<std::sync::Mutex<Vec<MutationListener>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let dispatch = Arc::clone(&listeners);
+    // The transition delegate keeps the observing layer in the chain: it must still see the
+    // terminal transition (parent notification, member liveness) before the mutation is announced.
+    let transitioned = Arc::clone(&observing);
     let store = create_mutation_notifying_store(
         observing.backing_store(),
         Arc::new(move |change: StoreMutation| {
@@ -93,7 +96,10 @@ pub fn create_task_store_chain(deps: TaskStoreChainDeps) -> TaskStoreChain {
                 listener(&change);
             }
         }),
-    );
+    )
+    .with_transition_delegate(Arc::new(move |id: &str, transition: &TaskTransition| {
+        transitioned.transition(id, transition)
+    }));
     TaskStoreChain { store, listeners }
 }
 

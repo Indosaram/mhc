@@ -681,6 +681,11 @@ impl MonitorRegistry {
                 else {
                     return;
                 };
+                // The firing lines reach listeners before the ended event: a settle that both
+                // reports output and ends must not announce completion first.
+                for event in events {
+                    emit(event);
+                }
                 if settled {
                     let snapshot = snapshots
                         .lock()
@@ -697,9 +702,6 @@ impl MonitorRegistry {
                     }
                 }
                 publish_snapshot(&records, &snapshots, &rpc_slot, &transitions);
-                for event in events {
-                    emit(event);
-                }
                 if settled {
                     return;
                 }
@@ -1538,10 +1540,13 @@ mod registry_tests {
                 ended_sender.send(event).unwrap();
             },
         );
+        // The session deadline must fire only after the monitor is registered, or no Summary is
+        // ever emitted: under a full-suite run the PTY start can take seconds. The outer wait stays
+        // far above the deadline so a slow timer cannot turn a correct result into a panic.
         let runtime = crate::runtime_session::TerminalRuntimeSession::start(
             "sleep",
-            crate::shared::test_sh_options("stty -echo; sleep 30")
-                .timeout(std::time::Duration::from_millis(200)),
+            crate::shared::test_sh_options("stty -echo; sleep 60")
+                .timeout(std::time::Duration::from_secs(5)),
         )
         .unwrap();
         registry
@@ -1557,7 +1562,7 @@ mod registry_tests {
                 ),
             )
             .unwrap();
-        let summary = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let summary = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 if let Some(MonitorEvent::Summary { summary, .. }) = events.recv().await {
                     return summary;

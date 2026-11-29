@@ -49,12 +49,12 @@ impl ActiveReflectionRuns {
     }
 
     /// Drops the runs this session launched. A run with no recorded conversations keeps the legacy
-    /// behaviour of belonging to whoever is bound.
+    /// behaviour of belonging to whoever is bound, so every session keeps seeing it.
     pub fn clear_session(&mut self, session: &str) {
         self.by_identity.retain(|_, runs| {
             runs.retain(|run| {
-                !run.details.conversation_ids.is_empty()
-                    && !run.details.conversation_ids.iter().any(|id| id == session)
+                run.details.conversation_ids.is_empty()
+                    || !run.details.conversation_ids.iter().any(|id| id == session)
             });
             !runs.is_empty()
         });
@@ -176,5 +176,33 @@ mod tests {
         runs.start("agent-test", "run-0", details());
         runs.start("agent-test", "run-1", details());
         assert_eq!(runs.current("agent-test").unwrap().run_id, "run-1");
+    }
+
+    fn scoped(conversations: &[&str]) -> ActiveReflectionRunDetails {
+        ActiveReflectionRunDetails {
+            conversation_ids: conversations.iter().map(|id| (*id).to_owned()).collect(),
+            ..details()
+        }
+    }
+
+    #[test]
+    fn clear_session_drops_this_sessions_runs_and_keeps_unscoped_and_other_sessions() {
+        let mut runs = ActiveReflectionRuns::default();
+        runs.start("agent-test", "unscoped", details());
+        runs.start("agent-test", "mine", scoped(&["session-1"]));
+        runs.start("agent-test", "theirs", scoped(&["session-2"]));
+        runs.clear_session("session-1");
+        let remaining: Vec<&str> = runs
+            .by_identity
+            .get("agent-test")
+            .expect("identity kept")
+            .iter()
+            .map(|run| run.run_id.as_str())
+            .collect();
+        assert_eq!(
+            remaining,
+            vec!["unscoped", "theirs"],
+            "an unscoped run belongs to whoever is bound, so every session keeps seeing it"
+        );
     }
 }

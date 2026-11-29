@@ -86,12 +86,13 @@ fn is_run_outcome(value: &serde_json::Value, run_id: &str) -> bool {
             .is_some_and(|attempt| attempt.fract() == 0.0 && attempt > 0.0),
     };
     let code_ok = match child_exit.and_then(|exit| exit.get("code")) {
-        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Null) => true,
         Some(code) => code.is_number(),
+        None => false,
     };
     let signal_ok = match child_exit.and_then(|exit| exit.get("signal")) {
-        None | Some(serde_json::Value::Null) => true,
-        Some(signal) => signal.is_string(),
+        Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => true,
+        Some(_) | None => false,
     };
     fields.get("version").and_then(serde_json::Value::as_f64) == Some(1.0)
         && fields.get("runId").and_then(serde_json::Value::as_str) == Some(run_id)

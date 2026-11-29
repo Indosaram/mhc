@@ -88,15 +88,6 @@ fn collect_schema_errors(
             "must be equal to one of the allowed values".to_owned(),
         ));
     }
-    if root
-        .get("appearance")
-        .is_some_and(|appearance| !matches!(appearance.as_str(), Some("dark" | "light")))
-    {
-        errors.push((
-            "/appearance".to_owned(),
-            "must be equal to one of the allowed values".to_owned(),
-        ));
-    }
     let mut record = |key: &str, required: &[&str], optional_keys: Option<&[&str]>| {
         let Some(entry) = root.get(key) else { return };
         let Some(object) = entry.as_object() else {

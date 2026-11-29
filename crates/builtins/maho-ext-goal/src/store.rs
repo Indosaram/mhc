@@ -199,6 +199,12 @@ pub fn archive_goal(reference: &GoalStoreRef, goal: &Goal) -> Result<(), GoalErr
         .map_err(|e| GoalError::Io(e.to_string()))?;
     writeln!(file, "{line}").map_err(|e| GoalError::Io(e.to_string()))
 }
+/// `nowSeconds()`: upstream stamps `lastStartedAt` with whole epoch seconds.
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
 fn write_full_objective_text(reference: &GoalStoreRef, objective: &str) -> Result<(), GoalError> {
     fs::create_dir_all(&reference.base_dir)
         .and_then(|()| fs::write(objective_full_text_file_path(reference), objective))
@@ -243,6 +249,11 @@ pub async fn account_goal_usage(
             .saturating_add(usage.output)
             .min(9_007_199_254_740_991);
         goal.time_used_seconds += elapsed_seconds.trunc().max(0.0);
+        // Upstream `accountGoalUsage` restarts the elapsed window each pass; without it the later
+        // stop re-adds the whole goal duration from the original start.
+        if goal.status == GoalStatus::Active && goal.last_started_at.is_some() {
+            goal.last_started_at = Some(now);
+        }
         goal.updated_at = now.max(goal.updated_at.saturating_add(1));
         held.write(Some(&goal))?;
         Ok(Some(goal))
@@ -279,6 +290,11 @@ pub async fn record_continuation_delivered(
         );
         goal.last_continuation_signature = Some(signature.into());
         goal.continuation_stopped_at = None;
+        // Upstream `recordContinuationDelivered` restarts the elapsed window of an active goal, so a
+        // stop after a cleared window charges only the interval since this delivery.
+        if goal.status == GoalStatus::Active && goal.last_started_at.is_none() {
+            goal.last_started_at = Some(now_seconds());
+        }
         held.write(Some(&goal))?;
         Ok(Some(goal))
     })
@@ -310,6 +326,10 @@ pub async fn reset_continuation_streak_with_progress(
         }
         goal.last_continuation_signature = None;
         goal.continuation_stopped_at = None;
+        // Upstream `resetContinuationStreak` restarts the elapsed window on human input only.
+        if unattended && goal.status == GoalStatus::Active && goal.last_started_at.is_none() {
+            goal.last_started_at = Some(now_seconds());
+        }
         held.write(Some(&goal))?;
         Ok(Some(goal))
     })
@@ -731,6 +751,56 @@ mod tests {
         assert_eq!(resumed.continuation_stopped_at, None);
         assert!(resumed.last_started_at.is_some());
         assert_eq!(read_goal(&reference).unwrap(), Some(resumed));
+    }
+    #[tokio::test]
+    async fn elapsed_window_restarts_on_delivery_and_human_reset_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = reference(&dir);
+        let goal = create_goal(&reference, "work", None, 1).await.unwrap();
+        assert_eq!(goal.last_started_at, Some(1));
+        let (stopped, recorded) = record_goal_continuation_stopped(&reference, &goal, 5_000, None)
+            .await
+            .unwrap();
+        assert!(recorded);
+        let stopped = stopped.unwrap();
+        assert_eq!(stopped.last_started_at, None);
+        assert!((stopped.time_used_seconds - 4.0).abs() < f64::EPSILON);
+        let narration = reset_continuation_streak(&reference, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            narration.last_started_at, None,
+            "a narration reset must not restart the elapsed window"
+        );
+        let human = reset_continuation_streak(&reference, true)
+            .await
+            .unwrap()
+            .unwrap();
+        let restarted = human
+            .last_started_at
+            .expect("human input restarts the elapsed window");
+        assert!(restarted > 1);
+        let (stopped_again, recorded) =
+            record_goal_continuation_stopped(&reference, &human, 9_000, None)
+                .await
+                .unwrap();
+        assert!(recorded);
+        let stopped_again = stopped_again.unwrap();
+        assert_eq!(stopped_again.last_started_at, None);
+        assert!(
+            (stopped_again.time_used_seconds - 4.0).abs() < f64::EPSILON,
+            "the second stop must not re-add the first window: {}",
+            stopped_again.time_used_seconds
+        );
+        let delivered = record_continuation_delivered(&reference, "next", Some(&goal.id), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            delivered.last_started_at.is_some(),
+            "a delivery restarts the elapsed window of an active goal"
+        );
     }
     #[tokio::test]
     async fn token_accounting_saturates_at_javascript_safe_integer_boundary() {

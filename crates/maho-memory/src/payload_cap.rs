@@ -260,8 +260,9 @@ fn waited_ms(entry: &FactsBatch, now_millis: i64) -> i64 {
     parse_millis(&entry.enqueued_at).map_or(0, |enqueued| now_millis - enqueued)
 }
 
-/// Order conversation buckets for fairness: starved conversations first, longest wait first; then
-/// everything else, longest wait first.
+/// Order conversation buckets for fairness: starved conversations first, oldest wait first; then
+/// everything else, newest wait first, so a fresh conversation is still extracted promptly while
+/// the backlog drains.
 ///
 /// The starved comparison is intentionally reversed. Among starved buckets the *oldest* must win, so
 /// the ordering is `right.cmp(left)`, not `left.cmp(right)`.

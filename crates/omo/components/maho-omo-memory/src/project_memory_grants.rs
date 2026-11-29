@@ -132,7 +132,8 @@ mod tests {
     #[test]
     fn given_granted_project_repo_when_note_is_read_then_allowed() {
         let root = tempfile::tempdir().unwrap();
-        let own = fixture_context(root.path(), "agent-own");
+        // The grant registry is process-wide and keyed by identity, so each test needs its own.
+        let own = fixture_context(root.path(), "agent-granted-note");
         let foreign_repo = root.path().join("foreign").join("repo");
         let foreign_note = foreign_repo.join("reference").join("deploy.md");
         std::fs::create_dir_all(foreign_note.parent().unwrap()).unwrap();
@@ -157,7 +158,8 @@ mod tests {
     #[test]
     fn a_missing_note_under_an_existing_directory_is_granted_but_not_under_a_file() {
         let root = tempfile::tempdir().unwrap();
-        let own = fixture_context(root.path(), "agent-own");
+        // The grant registry is process-wide and keyed by identity, so each test needs its own.
+        let own = fixture_context(root.path(), "agent-missing-note");
         let foreign_repo = root.path().join("foreign").join("repo");
         let note = foreign_repo.join("reference").join("note.md");
         std::fs::create_dir_all(note.parent().unwrap()).unwrap();

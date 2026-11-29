@@ -68,8 +68,7 @@ pub fn renderers() -> maho_ext_api::ToolRenderers<(), serde_json::Value> {
     maho_ext_api::ToolRenderers {
         render_call: Some(Arc::new(move |args, source, _| {
             let theme = theme(source);
-            let args: LookAtArgs = serde_json::from_value(args.clone())
-                .unwrap_or_else(|error| std::panic::panic_any(error));
+            let args: LookAtArgs = serde_json::from_value(args.clone()).unwrap_or_default();
             let sources = source_labels(&args);
             let summary = if sources.is_empty() {
                 "no sources".into()

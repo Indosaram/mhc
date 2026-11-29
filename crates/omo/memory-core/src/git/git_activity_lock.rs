@@ -143,6 +143,23 @@ pub fn probe_git_activity_idle(repo: &Path) -> GitActivityProbe {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A close publishes the released lock asynchronously, so a probe right after `drop` may still
+    /// see the old hold. Retry the observation instead of assuming the kernel has caught up.
+    fn wait_until_idle(repo: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if matches!(probe_git_activity_idle(repo), GitActivityProbe::Idle { .. }) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released activity lock never became idle"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn shared_holds_exclude_probe_until_last_close() {
         let root = tempfile::tempdir().unwrap();
@@ -160,10 +177,7 @@ mod tests {
             GitActivityProbe::Busy
         ));
         drop(second);
-        assert!(matches!(
-            probe_git_activity_idle(&repo),
-            GitActivityProbe::Idle { .. }
-        ));
+        wait_until_idle(&repo);
     }
     #[test]
     fn inherited_descriptor_survives_original_owner_close() {
@@ -211,9 +225,6 @@ mod tests {
         ));
         drop(child.stdin.take());
         child.wait().unwrap();
-        assert!(matches!(
-            probe_git_activity_idle(&repo),
-            GitActivityProbe::Idle { .. }
-        ));
+        wait_until_idle(&repo);
     }
 }

@@ -91,21 +91,19 @@ pub async fn get_vertex_adc_access(
         }
     }
     if resolve_projects(project, env, &credentials, discovered.clone()).is_err() {
-        let response = http
+        // Best effort: off GCE the metadata host does not resolve, and that must not replace the
+        // actionable "set a project ID" error `resolve_projects` reports below.
+        if let Ok(response) = http
             .get("http://metadata.google.internal/computeMetadata/v1/project/project-id")
             .header("Metadata-Flavor", "Google")
             .timeout(std::time::Duration::from_secs(3))
             .send()
             .await
-            .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
-        if response.status().is_success() {
-            let value = response
-                .text()
-                .await
-                .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
-            if !value.is_empty() {
-                discovered = Some(value);
-            }
+            && response.status().is_success()
+            && let Ok(value) = response.text().await
+            && !value.is_empty()
+        {
+            discovered = Some(value);
         }
     }
     let (project, quota_project) = resolve_projects(project, env, &credentials, discovered)?;

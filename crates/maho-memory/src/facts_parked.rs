@@ -109,9 +109,16 @@ impl ParkedMigration {
         }
         match fs::read_to_string(&layout.failures_path) {
             Ok(raw) => {
-                if let Ok(failures) = Failures::parse(&raw) {
-                    move_parked_entries(layout, &failures.entries, false)?;
-                }
+                // An unreadable ledger is not "nothing to migrate": the parked records are unknown, so
+                // the mark must stay unset and the sweep must try again instead of skipping this queue
+                // directory for the life of the process.
+                let failures = Failures::parse(&raw).map_err(|error| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failures.json is not a failure ledger: {error}"),
+                    )
+                })?;
+                move_parked_entries(layout, &failures.entries, false)?;
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -326,6 +333,27 @@ mod tests {
         let mut migration = ParkedMigration::default();
         assert!(migration.run(&layout).is_err());
         assert!(migration.run(&layout).is_err(), "must be attempted again");
+    }
+
+    #[test]
+    fn a_corrupt_ledger_is_retried_rather_than_marked_done() {
+        let dir = TempDir::new().expect("tmp");
+        let layout = layout(&dir);
+        fs::write(&layout.failures_path, b"{ not json").expect("ledger");
+        let mut migration = ParkedMigration::default();
+        let error = migration.run(&layout).expect_err("corrupt ledger fails");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        // The mark stayed unset, so a repaired ledger still migrates on the next sweep.
+        let name = file_name("c1", "m1", "2026-10-23T00:00:00.000Z");
+        write(&layout.queue_dir, &name);
+        let failures = Failures {
+            version: 1,
+            updated_at: "2026-10-23T00:00:00.000Z".to_owned(),
+            entries: vec![parked("c1", "m1")],
+        };
+        fs::write(&layout.failures_path, failures.render().expect("renders")).expect("ledger");
+        assert!(migration.run(&layout).expect("runs"));
+        assert!(layout.parked_dir.join(&name).exists());
     }
 
     #[test]

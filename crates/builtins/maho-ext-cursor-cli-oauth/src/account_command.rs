@@ -129,7 +129,7 @@ pub fn register_with_router(
                         let selected=record.as_ref().map(|record|record.account_name.clone()).or_else(||crate::affinity::select_account(&accounts,&crate::affinity::CursorAffinityOptions {session_id:Some(session),pinned_account:pin,account_order:order.as_deref(),..Default::default()},(oauth.now)() as f64).ok().map(|slot|slot.name));
                         let mut lines=vec!["Cursor CLI (OAuth) status:".into(),"  Auth lane: file-store".into(),"  Context owner: senpi".into(),format!("  Selected account: {}",selected.as_deref().map(|name|if Some(name)==pin {format!("{name} (pinned)")}else {name.into()}).unwrap_or_else(||"none".into())),format!("  Chat id: {}",record.as_ref().map_or("none (no turns yet on this session)",|record|record.chat_id.as_str())),format!("  Last model: {}",record.as_ref().map_or("none",|record|record.last_model.as_str()))];
                         drop(router);
-                        let environment=std::env::vars().collect();let home=std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap_or_else(||ctx.cwd.clone());
+                        let environment=std::env::vars().collect();let home=maho_core::config::home_dir_path();
                         match crate::executable::resolve_default(&environment,settings.executable_path.as_deref(),&home) {
                             Ok(executable)=> {
                                 lines.push(format!("  Executable: {executable}"));
@@ -154,7 +154,7 @@ pub fn register_with_router(
                     },
                     AccountAction::ImportLocal=> {
                         let environment=std::env::vars().collect();
-                        let home=std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or_else(||anyhow::anyhow!("No local Cursor OAuth credential found"))?;
+                        let home=maho_core::config::home_dir_path();
                         let imported=crate::oauth_login::read_local_credential(&environment,&home,(oauth.now)()).await?;
                         runtime.assert_active()?;
                         let ui=ctx.ui.clone();let has_ui=ctx.has_ui;

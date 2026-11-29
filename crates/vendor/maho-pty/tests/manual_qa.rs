@@ -30,11 +30,15 @@ fn manual_cat_resize_kill_transcript() {
     let mut resized = PtySession::start(
         PtySessionOptions::new("sh")
             .arg("-lc")
-            .arg("sleep 0.2; stty size"),
+            .arg("printf 'ready\\n'; read _; stty size"),
         move |chunk| resize_seen.lock().unwrap().extend_from_slice(chunk),
     )
     .unwrap();
+    wait_until(Duration::from_secs(5), "resize shell ready", || {
+        text(&resize_output).contains("ready")
+    });
     resized.resize(123, 42).unwrap();
+    resized.write(b"\n").unwrap();
     let resize_exit = resized.wait().unwrap();
     let resize_text = text(&resize_output);
     eprintln!("resize bytes: {:?}", resize_text);

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::{
-    RecallLedger, RecallSurfacedEntry, recall_ledger_disk_reads, sanitize_session_filename,
+    RecallLedger, RecallSurfacedEntry, recall_ledger_disk_reads_for, sanitize_session_filename,
 };
 
 fn entry(path: &str, hash: &str) -> RecallSurfacedEntry {
@@ -198,25 +198,29 @@ fn given_no_entries_when_marking_then_nothing_is_written() {
 fn given_an_unchanged_session_file_when_read_twice_then_the_file_is_parsed_once() {
     let dir = TempDir::new().expect("temp dir");
     let ledger = RecallLedger::new(dir.path());
+    let session_file = dir.path().join("session-1.json");
     fs::write(
-        dir.path().join("session-1.json"),
+        &session_file,
         "{\n  \"version\": 1,\n  \"surfaced\": {\n    \"reference/a.md\": {\n      \"hash\": \"aaaa\",\n      \"at\": \"2026-09-16T00:00:00.000Z\"\n    }\n  }\n}\n",
     )
     .expect("write");
-    let before = recall_ledger_disk_reads();
+    // Per-file count: the shared cache is process-wide, so a global delta would also count the
+    // parses other tests' ledgers force through it.
+    let before = recall_ledger_disk_reads_for(&session_file);
 
     let first = ledger.surfaced_paths("session-1");
     let second = ledger.surfaced_paths("session-1");
 
     assert_eq!(first, BTreeSet::from(["reference/a.md".to_string()]));
     assert_eq!(second, first);
-    assert_eq!(recall_ledger_disk_reads() - before, 1);
+    assert_eq!(recall_ledger_disk_reads_for(&session_file) - before, 1);
 }
 
 #[test]
 fn given_this_instances_own_mark_when_surfaced_paths_are_read_then_the_write_updated_the_cache() {
     let dir = TempDir::new().expect("temp dir");
     let ledger = RecallLedger::new(dir.path());
+    let session_file = dir.path().join("session-1.json");
     ledger
         .mark_surfaced("session-1", &[entry("reference/a.md", "aaaa")])
         .expect("first mark");
@@ -225,14 +229,14 @@ fn given_this_instances_own_mark_when_surfaced_paths_are_read_then_the_write_upd
     ledger
         .mark_surfaced("session-1", &[entry("notes/b.md", "bbbb")])
         .expect("second mark");
-    let before = recall_ledger_disk_reads();
+    let before = recall_ledger_disk_reads_for(&session_file);
     let surfaced = ledger.surfaced_paths("session-1");
 
     assert_eq!(
         surfaced,
         BTreeSet::from(["reference/a.md".to_string(), "notes/b.md".to_string()])
     );
-    assert_eq!(recall_ledger_disk_reads() - before, 0);
+    assert_eq!(recall_ledger_disk_reads_for(&session_file) - before, 0);
 }
 
 #[test]

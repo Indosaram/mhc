@@ -305,8 +305,9 @@ async fn move_path(from: &Path, to: &Path) -> Result<(), std::io::Error> {
     }
     match tokio::fs::rename(from, to).await {
         Ok(()) => Ok(()),
-        // EXDEV: a rename across devices; copy, then remove the source.
-        Err(error) if error.raw_os_error() == Some(18) => {
+        // Cross-device rename: copy, then remove the source. `ErrorKind::CrossesDevices` keeps this
+        // platform-portable (raw errno 18 is Linux-only).
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
             copy_tree(from, to).await?;
             if tokio::fs::metadata(from).await?.is_dir() {
                 tokio::fs::remove_dir_all(from).await

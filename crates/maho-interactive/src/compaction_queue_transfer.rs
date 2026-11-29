@@ -151,7 +151,11 @@ where
                 }
             }
             changed = changes.changed() => {
-                if changed.is_err() { return std::future::pending().await; }
+                // The sender side is gone: no disposition can arrive, so report the prompt as ended
+                // instead of parking the transfer forever.
+                if changed.is_err() {
+                    return Err(PromptAdmissionError::TaskEnded);
+                }
             }
         }
     }

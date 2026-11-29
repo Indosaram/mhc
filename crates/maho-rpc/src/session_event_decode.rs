@@ -60,6 +60,7 @@ fn service_tier(value: &str) -> Option<ServiceTier> {
         "auto" => ServiceTier::Auto,
         "flex" => ServiceTier::Flex,
         "priority" => ServiceTier::Priority,
+        "ultrafast" => ServiceTier::Ultrafast,
         _ => return None,
     })
 }
@@ -424,6 +425,23 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             id: get(record, "id"),
             delta: get(record, "delta")?,
         }),
+        "session_paused" => Some(E::SessionPaused {
+            pause_seq: get(record, "pauseSeq")?,
+            kind: get(record, "kind")?,
+            at: get(record, "at")?,
+            notice_count: get(record, "noticeCount")?,
+            persisted: get(record, "persisted")?,
+        }),
+        "session_resumed" => Some(E::SessionResumed {
+            pause_seq: get(record, "pauseSeq")?,
+            cause: get(record, "cause")?,
+            at: get(record, "at")?,
+        }),
+        "session_notice" => Some(E::SessionNotice {
+            notice_ids: get(record, "noticeIds")?,
+            notice_count: get(record, "noticeCount")?,
+            disposition: get(record, "disposition")?,
+        }),
         _ => agent(record),
     }
 }
@@ -579,6 +597,23 @@ mod tests {
                 backup_path: "/s.jsonl.torn".into(),
                 dropped_bytes: 12,
                 notice: "repaired".into(),
+            },
+            AgentSessionEvent::SessionPaused {
+                pause_seq: 4,
+                kind: "interrupted-run".into(),
+                at: "2026-01-01T00:00:00Z".into(),
+                notice_count: 2,
+                persisted: true,
+            },
+            AgentSessionEvent::SessionResumed {
+                pause_seq: 4,
+                cause: "resume".into(),
+                at: "2026-01-01T00:00:05Z".into(),
+            },
+            AgentSessionEvent::SessionNotice {
+                notice_ids: vec!["n_1".into(), "n_2".into()],
+                notice_count: 2,
+                disposition: "delivered".into(),
             },
         ];
         for event in events {

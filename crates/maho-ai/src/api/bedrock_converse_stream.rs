@@ -1041,12 +1041,13 @@ async fn run_stream(
     sink: AssistantMessageEventStream,
 ) {
     let mut output = create_output(&model);
-    let outcome = drive(&model, &context, &options, &mut output, &sink).await;
+    let mut blocks: Vec<BlockMeta> = Vec::new();
+    let outcome = drive(&model, &context, &options, &mut output, &mut blocks, &sink).await;
     if let Err(failure) = outcome {
         for (index, block) in output.content.iter_mut().enumerate() {
-            let mut meta = BlockMeta::default();
-            let _ = index;
-            finalize_streaming_block(&mut meta, block);
+            if let Some(meta) = blocks.get_mut(index) {
+                finalize_streaming_block(meta, block);
+            }
         }
         output.stop_reason = if options
             .request
@@ -1080,6 +1081,7 @@ async fn drive(
     context: &Context,
     options: &StreamOptions,
     output: &mut AssistantMessage,
+    blocks: &mut Vec<BlockMeta>,
     sink: &AssistantMessageEventStream,
 ) -> Result<(), BedrockFailure> {
     let resolved_context = crate::types::transcript::resolve_provider_context(context, false);
@@ -1376,7 +1378,7 @@ async fn drive(
         });
     }
 
-    let mut blocks: Vec<BlockMeta> = Vec::new();
+    blocks.clear();
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     use futures::StreamExt;
@@ -1397,7 +1399,7 @@ async fn drive(
                 failure.request_id = request_id.clone();
                 return Err(failure);
             }
-            handle_event(&frame, &mut blocks, output, model, sink)?;
+            handle_event(&frame, blocks, output, model, sink)?;
         }
     }
 

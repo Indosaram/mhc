@@ -145,11 +145,16 @@ pub fn spawn_cursor_cli(
                     aborted=true;
                     #[cfg(unix)]
                     { failure=signal_group(group,Signal::SIGTERM).err(); deadline.as_mut().reset(tokio::time::Instant::now()+Duration::from_millis(CURSOR_CLI_ABORT_GRACE_MS)); }
+                    // No process group to signal here: leave the loop and kill the child below.
+                    #[cfg(not(unix))]
+                    { break; }
                 }
                 _ = requested.cancelled(), if !aborted => {
                     aborted=true;
                     #[cfg(unix)]
                     { failure=signal_group(group,Signal::SIGTERM).err(); deadline.as_mut().reset(tokio::time::Instant::now()+Duration::from_millis(CURSOR_CLI_ABORT_GRACE_MS)); }
+                    #[cfg(not(unix))]
+                    { break; }
                 }
                 _ = &mut deadline, if cfg!(unix) && aborted && !escalated => { #[cfg(unix)] { failure=signal_group(group,Signal::SIGKILL).err(); escalated=true; } }
                 read=stdout.read(&mut out), if out_open => {
@@ -164,6 +169,22 @@ pub fn spawn_cursor_cli(
             }
             if status.is_some() && !out_open && !err_open {
                 break;
+            }
+        }
+        // An abort on a target without process groups must still stop the child: kill it and reap it,
+        // otherwise cursor-agent keeps running after the caller gave up on it.
+        #[cfg(not(unix))]
+        if aborted && status.is_none() {
+            match child.start_kill() {
+                Ok(()) => match child.wait().await {
+                    Ok(value) => status = Some(value),
+                    Err(error) => {
+                        failure.get_or_insert(TransportError::Io(error));
+                    }
+                },
+                Err(error) => {
+                    failure.get_or_insert(TransportError::Io(error));
+                }
             }
         }
         if let Some(error) = failure {

@@ -1,4 +1,5 @@
-//! Translated from migration/agent-names, migration/config-migration and migration/migrations-sidecar tests.
+//! Translated from migration/agent-names, migration/config-migration, migration/migrations-sidecar
+//! and migration/model-versions tests.
 
 use std::collections::HashSet;
 use std::fs;
@@ -155,6 +156,40 @@ fn migrate_config_preserves_migrations_field_when_sidecar_write_fails() {
     assert_eq!(Value::Object(raw), expected);
     assert_eq!(read_json(&config_path), expected);
     assert!(get_sidecar_path(&config_path).is_dir());
+}
+
+#[test]
+fn migrate_model_versions_source_keyed_skip_keeps_a_user_reverted_model() {
+    // A user auto-migrated 4-4 -> 4-8 under the old key, then deliberately put 4-4 back. The new
+    // 4-4 -> 5-5 key is not in the sidecar, so a target-keyed skip would rewrite their choice; the
+    // source-keyed skip must not.
+    let configs = obj(json!({"oracle": {"model": "anthropic/claude-opus-4-4"}}));
+    let applied: HashSet<String> =
+        ["model-version:anthropic/claude-opus-4-4->anthropic/claude-opus-4-8".to_string()]
+            .into_iter()
+            .collect();
+
+    let result = migrate_model_versions(&configs, Some(&applied));
+
+    assert!(!result.changed);
+    assert_eq!(
+        Value::Object(result.migrated),
+        json!({"oracle": {"model": "anthropic/claude-opus-4-4"}})
+    );
+    assert!(result.new_migrations.is_empty());
+}
+
+#[test]
+fn migrate_model_versions_without_history_moves_to_the_current_target() {
+    let configs = obj(json!({"oracle": {"model": "anthropic/claude-opus-4-4"}}));
+
+    let result = migrate_model_versions(&configs, Some(&HashSet::new()));
+
+    assert!(result.changed);
+    assert_eq!(
+        Value::Object(result.migrated),
+        json!({"oracle": {"model": "anthropic/claude-opus-5-5"}})
+    );
 }
 
 #[test]

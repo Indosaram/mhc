@@ -339,14 +339,18 @@ enum UpdateFailureKind {
 
 fn classify_update_failure(name: &str) -> Option<UpdateFailureKind> {
     match name {
-        "TeamTaskAlreadyClaimedError" | "TaskAlreadyClaimedError" => {
+        // `team_core::TeamCoreError::name()` returns the TypeScript class names verbatim, so the
+        // unprefixed variants are what production actually reports.
+        "AlreadyClaimedError" | "TeamTaskAlreadyClaimedError" | "TaskAlreadyClaimedError" => {
             Some(UpdateFailureKind::AlreadyClaimed)
         }
-        "TeamTaskBlockedByError" | "TaskBlockedByError" => Some(UpdateFailureKind::BlockedBy),
-        "TeamTaskInvalidTransitionError"
-        | "TaskInvalidTransitionError"
-        | "InvalidTaskTransitionError" => Some(UpdateFailureKind::InvalidTransition),
-        "TeamTaskCrossOwnerUpdateError" | "TaskCrossOwnerUpdateError" => {
+        "BlockedByError" | "TeamTaskBlockedByError" | "TaskBlockedByError" => {
+            Some(UpdateFailureKind::BlockedBy)
+        }
+        "InvalidTaskTransitionError"
+        | "TeamTaskInvalidTransitionError"
+        | "TaskInvalidTransitionError" => Some(UpdateFailureKind::InvalidTransition),
+        "CrossOwnerUpdateError" | "TeamTaskCrossOwnerUpdateError" | "TaskCrossOwnerUpdateError" => {
             Some(UpdateFailureKind::CrossOwner)
         }
         _ => None,

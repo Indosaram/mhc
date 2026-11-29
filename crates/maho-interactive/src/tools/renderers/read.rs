@@ -53,10 +53,16 @@ fn format_read_line_range(args: Option<&Value>, theme: &Theme) -> String {
     }
     let start_line = offset.unwrap_or(1);
     match limit {
-        Some(limit) => theme.fg(
-            ThemeColor::Warning,
-            &format!(":{start_line}-{}", start_line + limit - 1),
-        ),
+        // Upstream (`read.ts` `formatReadLineRange`) computes the end line with JS numbers, so
+        // `limit: 0` yields `startLine - 1` and never throws; saturate to keep the port panic-free.
+        Some(limit) => {
+            let end_line = start_line.saturating_add(limit).saturating_sub(1);
+            if end_line == 0 {
+                theme.fg(ThemeColor::Warning, &format!(":{start_line}"))
+            } else {
+                theme.fg(ThemeColor::Warning, &format!(":{start_line}-{end_line}"))
+            }
+        }
         None => theme.fg(ThemeColor::Warning, &format!(":{start_line}")),
     }
 }

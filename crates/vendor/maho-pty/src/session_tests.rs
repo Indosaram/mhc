@@ -193,12 +193,17 @@ fn pty_session_resizes_reported_terminal_size() {
     let mut session = PtySession::start(
         PtySessionOptions::new("sh")
             .arg("-lc")
-            .arg("sleep 0.2; stty size"),
+            .arg("printf 'ready\\n'; read _; stty size"),
         move |chunk| seen.lock().unwrap().extend_from_slice(chunk),
     )
     .unwrap();
 
+    // Resize only after the shell announced itself, so the size it reports is the resized one.
+    wait_until(Duration::from_secs(2), "shell ready", || {
+        String::from_utf8_lossy(&output.lock().unwrap()).contains("ready")
+    });
     session.resize(101, 33).unwrap();
+    session.write(b"\n").unwrap();
     let exit = session.wait().unwrap();
     assert_eq!(exit.exit_code, Some(0));
     assert!(String::from_utf8_lossy(&output.lock().unwrap()).contains("33 101"));
@@ -212,7 +217,7 @@ fn pty_session_sends_signal_to_process_group() {
     let mut session = PtySession::start(
         PtySessionOptions::new("sh")
             .arg("-lc")
-            .arg("trap 'echo got-term; exit 7' TERM; echo ready; sleep 30 & wait"),
+            .arg("trap 'echo got-term; exit 7' TERM; echo ready; while :; do sleep 1; done"),
         move |chunk| seen.lock().unwrap().extend_from_slice(chunk),
     )
     .unwrap();

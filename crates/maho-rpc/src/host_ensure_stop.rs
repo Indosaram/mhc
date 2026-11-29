@@ -321,12 +321,7 @@ mod tests {
         }
     }
     fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn dead child");
-        let pid = child.id();
-        child.wait().expect("wait for dead child");
-        pid
+        maho_test_support::process::dead_pid()
     }
 
     #[test]

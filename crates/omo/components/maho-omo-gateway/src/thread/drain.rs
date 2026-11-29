@@ -9,9 +9,7 @@ pub type OnAdmittedCallback = Option<Arc<dyn Fn(&str, &str) + Send + Sync>>;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use super::adapter::{
-    Admission, DrainWakeEvent, GatewayAdmissionKind, SessionRuntimePort, WakeReason,
-};
+use super::adapter::{DrainWakeEvent, GatewayAdmissionKind, SessionRuntimePort, WakeReason};
 use super::decision::{DeliveryDecision, RefusalKind, TargetState, decide_delivery};
 use super::provenance::{delivery_provenance_line, delivery_sender, render_delivery_text};
 use super::store_api::GatewayStoreApi;
@@ -20,9 +18,11 @@ use super::types::{
     ProcessIdentity, ReconcileRequest, RecordOutcomeRequest, RefusalReason,
 };
 
+/// One entry per row the pass settled, carrying the gateway's own kind so a `not_steerable` refusal
+/// stays distinguishable from a `turn_conflict` (upstream pushes `decision.reason` verbatim).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InboxDrainResult {
-    pub admitted: Vec<Admission>,
+    pub admitted: Vec<(String, GatewayAdmissionKind)>,
 }
 
 /// The notice a session shows when a delivery waits behind its running turn or the user's draft.
@@ -148,7 +148,7 @@ impl InboxDrain {
                 self.options.durable_id
             ));
         }
-        let mut admitted: Vec<Admission> = Vec::new();
+        let mut admitted: Vec<(String, GatewayAdmissionKind)> = Vec::new();
         {
             let queued_ids: Vec<String> = reconciled
                 .queued
@@ -177,10 +177,7 @@ impl InboxDrain {
                     held.insert(row.delivery_id.clone(), gate.editor_revision);
                 }
                 self.notice_queued(row);
-                admitted.push(Admission {
-                    delivery_id: row.delivery_id.clone(),
-                    kind: super::adapter::ExternalAdmissionKind::HeldDraft,
-                });
+                admitted.push((row.delivery_id.clone(), GatewayAdmissionKind::HeldDraft));
                 break;
             }
             if let Ok(mut held) = self.held.lock() {
@@ -195,19 +192,22 @@ impl InboxDrain {
             let deliver_as = match decision {
                 DeliveryDecision::Admit { deliver_as, .. } => deliver_as,
                 DeliveryDecision::Refuse { reason } => {
-                    let refusal = if reason == RefusalKind::NotSteerable {
-                        RefusalReason::NotSteerable
+                    let (refusal, kind) = if reason == RefusalKind::NotSteerable {
+                        (
+                            RefusalReason::NotSteerable,
+                            GatewayAdmissionKind::NotSteerable,
+                        )
                     } else {
-                        RefusalReason::TurnConflict
+                        (
+                            RefusalReason::TurnConflict,
+                            GatewayAdmissionKind::TurnConflict,
+                        )
                     };
                     let _ = self
                         .options
                         .store
                         .refuse_queued(self.now(), &row.delivery_id, refusal);
-                    admitted.push(Admission {
-                        delivery_id: row.delivery_id.clone(),
-                        kind: super::adapter::ExternalAdmissionKind::TurnConflict,
-                    });
+                    admitted.push((row.delivery_id.clone(), kind));
                     continue;
                 }
                 DeliveryDecision::QueuedOffline => GatewayDeliveryMode::FollowUp,
@@ -268,10 +268,7 @@ impl InboxDrain {
                     );
                 }
                 self.notice_queued(row);
-                admitted.push(Admission {
-                    delivery_id: row.delivery_id.clone(),
-                    kind: result.kind,
-                });
+                admitted.push((row.delivery_id.clone(), gateway_kind(result.kind)));
                 break;
             }
             if result.kind == super::adapter::ExternalAdmissionKind::Queued {
@@ -320,10 +317,7 @@ impl InboxDrain {
             {
                 on_admitted(&row.delivery_id, kind_label(result.kind));
             }
-            admitted.push(Admission {
-                delivery_id: row.delivery_id.clone(),
-                kind: result.kind,
-            });
+            admitted.push((row.delivery_id.clone(), gateway_kind(result.kind)));
         }
         Ok(InboxDrainResult { admitted })
     }

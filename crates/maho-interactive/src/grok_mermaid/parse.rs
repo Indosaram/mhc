@@ -302,7 +302,9 @@ fn parse_statement(s: &str, g: &mut Graph) {
             for &t0 in &to {
                 let rev = lf == Head::Arrow && rt != Head::Arrow;
                 let (f, t, hf, ht) = if rev {
-                    (t0, f0, Head::Arrow, rt)
+                    // Reversing swaps the endpoints, so the heads swap with them: the left head
+                    // points at the new `to` and the right side becomes the source head.
+                    (t0, f0, rt, lf)
                 } else {
                     (f0, t0, lf, rt)
                 };

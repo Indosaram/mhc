@@ -253,6 +253,7 @@ pub async fn kill_tree(
 ) -> std::io::Result<ReapAction> {
     let target = runtime
         .process_group_id
+        .filter(|group| *group > 0)
         .map_or(i64::from(runtime.pid), |group| -i64::from(group));
     let kill = |target, signal| match &options.kill {
         Some(kill) => kill(target, signal),
@@ -551,6 +552,28 @@ mod tests {
             kill_tree(&identity, &options).await.unwrap(),
             ReapAction::Killed
         );
+        assert_eq!(*killed.lock().unwrap(), vec![(4242, Signal::Term)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn kill_tree_treats_a_zero_group_as_no_group() {
+        let mut identity = runtime(&["x"]);
+        identity.process_group_id = Some(0);
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let log = killed.clone();
+        let options = KillTreeOptions {
+            grace_ms: Some(5),
+            is_process_alive: Some(Box::new(|_: u32| false)),
+            kill: Some(Box::new(move |target: i64, signal: Signal| {
+                log.lock().unwrap().push((target, signal));
+                Ok(())
+            })),
+        };
+        assert_eq!(
+            kill_tree(&identity, &options).await.unwrap(),
+            ReapAction::Killed
+        );
+        // `kill(0, …)` would signal this process's own group, not the child's.
         assert_eq!(*killed.lock().unwrap(), vec![(4242, Signal::Term)]);
     }
 

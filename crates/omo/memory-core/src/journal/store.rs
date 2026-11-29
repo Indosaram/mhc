@@ -240,16 +240,18 @@ impl TranscriptJournal {
     ) -> Result<(), JournalError> {
         let mut derived = derive_state_with_total(state, total_completed_steps);
         let (entries, raw) = self.read_entries_and_raw_unlocked()?;
-        derived.unreflected_bytes = Some(
-            raw.len()
-                .saturating_sub(derived.reflected_through_byte_offset.unwrap_or(0)),
-        );
+        // Backfill the offset from the message id BEFORE measuring, otherwise an unset offset makes
+        // every byte of the transcript look unreflected and re-triggers pressure reflection.
         if derived.reflected_through_byte_offset.is_none() {
             derived.reflected_through_byte_offset = derived
                 .reflected_through_message_id
                 .as_deref()
                 .map(|id| crate::journal::cursor::reflected_through_byte_offset(&entries, id));
         }
+        derived.unreflected_bytes = Some(
+            raw.len()
+                .saturating_sub(derived.reflected_through_byte_offset.unwrap_or(0)),
+        );
         let temp_filename = format!(
             "{}.tmp-{}",
             self.state_path

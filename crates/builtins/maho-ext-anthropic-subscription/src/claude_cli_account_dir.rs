@@ -127,7 +127,12 @@ pub fn ensure_account_dir(
                 if resolved_location(&account_dir.join(&linked)) == resolved_location(&target) {
                     continue;
                 }
-                std::fs::remove_file(&path)?;
+                // `remove_file` unlinks a symlink on Unix, and on Windows it only handles file
+                // symlinks; a directory symlink there needs `remove_dir`. Try the plain unlink first
+                // and fall back, so a genuine failure still surfaces as an error.
+                if std::fs::remove_file(&path).is_err() {
+                    std::fs::remove_dir(&path)?;
+                }
             }
             Ok(_) => continue,
             Err(_) => {}

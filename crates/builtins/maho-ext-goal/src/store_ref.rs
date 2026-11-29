@@ -15,6 +15,12 @@ pub fn context_goal_store_ref(context: &maho_ext_api::ExtensionContext) -> GoalS
         context
             .session_manager
             .get_session_dir()
+            .or_else(|| {
+                context
+                    .session_manager
+                    .session_file()
+                    .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
+            })
             .unwrap_or_else(|| panic!("persisted goal context requires the session directory"))
             .join("extensions/goal")
     };

@@ -299,7 +299,7 @@ pub fn evaluate_transitions(mut state: MachineState, event: ReflectionEvent) -> 
                     .state
                     .unreflected_bytes
                     .is_some_and(|bytes| bytes as u64 >= budget)
-                && !contains_trigger(&state.reservation, ReflectionTrigger::StepCount);
+                && !contains_trigger(&state.reservation, ReflectionTrigger::Dream);
             if pressure_ready {
                 let mut request = make_request(
                     &state.journal,

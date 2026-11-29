@@ -763,7 +763,8 @@ async fn d8_reused_pid_is_not_signalled() {
 }
 
 /// D8 test 2: the real child (its command line carries `--session-id <id>`) is signalled.
-#[cfg(unix)]
+/// Linux-only: the pre-exec wait reads `/proc/<pid>/cmdline`, which no other Unix provides.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d8_real_child_is_signalled() {
     let fx = Fixture::new();

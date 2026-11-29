@@ -520,8 +520,22 @@ pub fn cancel_paused_dag_node(
         let mut state = pauses.read(run_id).map_err(|error| {
             DagNodeControlError::new(DagNodeControlErrorCode::InvalidArguments, error.to_string())
         })?;
+        // Keep the reason the checkpoint recorded: only a `user_stop` pause accepts paused
+        // controls, and a shutdown pause resumes by itself. Rewriting it as `user_stop` would let a
+        // shutdown-paused run be cancelled as if the user had stopped it.
+        let reason = match pause.reason.as_str() {
+            "user_stop" => DagRunPauseReason::UserStop,
+            "session_shutdown" => DagRunPauseReason::SessionShutdown,
+            other => {
+                return Err(DagNodeControlError::new(
+                    DagNodeControlErrorCode::RunNotUserPaused,
+                    format!("dag run \"{run_id}\" carries unknown pause reason \"{other}\""),
+                )
+                .with_run_id(run_id.clone()));
+            }
+        };
         state.pause = Some(DagRunPause {
-            reason: DagRunPauseReason::UserStop,
+            reason,
             pause_seq: Some(pause.pause_seq),
         });
         pauses.write(run_id, &state).map_err(|error| {

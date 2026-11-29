@@ -3,9 +3,11 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Slice bytes, not `s`: `i + 1` may land inside a multi-byte char, which would panic.
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
         {
             out.push(b);
             i += 3;
@@ -44,6 +46,11 @@ mod tests {
     fn uri_decodes_spaces() {
         assert_eq!(uri_to_path("file:///tmp/a%20b.ts").unwrap(), "/tmp/a b.ts");
         assert!(uri_to_path("https://example.org/x").is_err());
+    }
+    #[test]
+    fn percent_decode_survives_multibyte_after_percent() {
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("%4"), "%4");
     }
     #[test]
     fn shorten_uses_upstream_budget() {

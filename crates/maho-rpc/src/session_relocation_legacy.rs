@@ -232,7 +232,8 @@ impl RpcSessionRelocation {
             connection: connection.into(),
             aborted: false,
         });
-        json!({"status":"scheduled","target":target,"moveId":id})
+        // The integrated core result type is snake_case (RelocationRequestResult::Scheduled).
+        json!({"status":"scheduled","target":target,"move_id":id})
     }
     pub fn respond(&self, frame: &Value, connection: &str) -> HostResponseOutcome {
         let mut state = self
@@ -394,7 +395,8 @@ mod tests {
                 );
             })
             .await;
-        assert_eq!(answer["moveId"], "m1");
+        assert_eq!(answer["move_id"], "m1");
+        assert_eq!(answer["status"], "scheduled");
         assert!(
             relocation
                 .announce_when_releasable(Some("app"), true)

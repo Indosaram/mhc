@@ -52,7 +52,13 @@ fn test_rejects_modifying_or_writing_readonly_files() {
 
     let patch2 = "*** Begin Patch\n*** Add File: system/new_ro.md\n+---\n+description: Test\n+read_only: true\n+---\n+body\n*** End Patch";
     let (_temp2, repo2) = create_patch_fixture(&[]);
-    let _ = memory_apply_patch(&repo2, &test_params("add readonly", patch2));
+    memory_apply_patch(&repo2, &test_params("add readonly", patch2))
+        .expect("an added file may declare read_only; only later edits are refused");
+    assert!(
+        fs::read_to_string(repo2.dir.join("system/new_ro.md"))
+            .expect("added file")
+            .contains("read_only: true")
+    );
 }
 
 #[test]

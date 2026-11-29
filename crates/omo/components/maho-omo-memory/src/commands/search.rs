@@ -32,6 +32,11 @@ fn highlight(snippet: &str, needles: &[String]) -> String {
 fn highlight_insensitive(haystack: &str, needle: &str) -> String {
     let lower_haystack = haystack.to_lowercase();
     let lower_needle = needle.to_lowercase();
+    // Lowercasing can change a string's byte length (e.g. 'İ' -> "i̇"), so indices found in the
+    // lowered copy are not valid in the original. Fall back to an exact match in that case.
+    if lower_haystack.len() != haystack.len() || lower_needle.len() != needle.len() {
+        return haystack.replace(needle, &format!("**{needle}**"));
+    }
     let mut out = String::new();
     let mut cursor = 0;
     while let Some(relative) = lower_haystack[cursor..].find(&lower_needle) {

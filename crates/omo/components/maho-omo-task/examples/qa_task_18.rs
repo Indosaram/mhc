@@ -241,19 +241,19 @@ fn main() {
     );
     assert_eq!(amend_out.details.as_ref().unwrap()["kind"], "amended");
 
-    // 6. detach action
-    println!("Step 6: detach action");
-    let detach_input: DagToolInput = serde_json::from_value(json!({
-        "action": "detach",
+    // 6. wait action (no wait surface is wired, so it reports the current status)
+    println!("Step 6: wait action");
+    let wait_input: DagToolInput = serde_json::from_value(json!({
+        "action": "wait",
         "run_id": run_id
     }))
     .unwrap();
-    let detach_out = run_dag_tool(&deps, detach_input).expect("detach success");
+    let wait_out = run_dag_tool(&deps, wait_input).expect("wait success");
     println!(
-        "  detach result: kind={}",
-        detach_out.details.as_ref().unwrap()["kind"]
+        "  wait result: kind={}",
+        wait_out.details.as_ref().unwrap()["kind"]
     );
-    assert_eq!(detach_out.details.as_ref().unwrap()["kind"], "detached");
+    assert_eq!(wait_out.details.as_ref().unwrap()["kind"], "waited");
 
     // 7. cancel
     println!("Step 7: cancel workflow");
@@ -303,9 +303,20 @@ fn main() {
         "run_id": run_id
     }))
     .unwrap();
-    let invalid_err = run_dag_tool(&deps, invalid_input).expect_err("invalid action returns error");
-    println!("  invalid action error: {invalid_err}");
-    assert!(invalid_err.to_string().contains("invalid dag action"));
+    let invalid_out =
+        run_dag_tool(&deps, invalid_input).expect("invalid action returns ok ToolResult");
+    let invalid_details = invalid_out.details.as_ref().unwrap();
+    println!(
+        "  invalid action error: code={}, message={}",
+        invalid_details["error"]["code"], invalid_details["error"]["message"]
+    );
+    assert_eq!(invalid_details["kind"], "error");
+    assert_eq!(invalid_details["error"]["code"], "invalid_arguments");
+    assert!(
+        invalid_details["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown action=invalid_action"))
+    );
 
     // 3. zero orphan child processes
     println!("Step 10: verify zero orphan child processes");

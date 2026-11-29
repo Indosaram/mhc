@@ -8,33 +8,27 @@ use std::sync::{Arc, Mutex};
 
 use maho_agent::harness::session::MutationLine;
 use maho_agent::harness::session::session::{SessionError, SessionErrorKind};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
-/// Poll `condition` until it holds, bounded by a wall-clock deadline (never a fixed sleep).
-async fn wait_until<F: Fn() -> bool>(condition: F) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !condition() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "condition was never satisfied"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-    }
-}
+/// Bound on the hand-off below; the test awaits the exact event, never a fixed delay.
+const START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[tokio::test]
 async fn serializes_every_session_mutation() {
     let line = MutationLine::new();
     let gate = Arc::new(Semaphore::new(0));
     let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new(Notify::new());
 
     let first = {
         let line = line.clone();
         let gate = gate.clone();
         let order = order.clone();
+        let started = started.clone();
         tokio::spawn(async move {
             line.run(|| async {
                 order.lock().expect("order").push("first:start".to_owned());
+                started.notify_one();
                 if let Ok(permit) = gate.acquire().await {
                     permit.forget();
                 }
@@ -56,8 +50,10 @@ async fn serializes_every_session_mutation() {
         })
     };
 
-    let order_for_wait = order.clone();
-    wait_until(move || !order_for_wait.lock().expect("order").is_empty()).await;
+    // `notify_one` stores a permit, so a notification raised before this await is not lost.
+    tokio::time::timeout(START_TIMEOUT, started.notified())
+        .await
+        .expect("the first job never started");
     assert_eq!(
         order.lock().expect("order").clone(),
         vec!["first:start".to_owned()]

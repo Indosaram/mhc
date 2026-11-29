@@ -282,11 +282,20 @@ async fn daemon_reuses_idle_server_and_caches_initialize() {
             .await
             .expect("exit");
         drop(write);
+        // The daemon calls `release` (which parks the server as idle) before it drops the link, so
+        // the link's EOF is the exact event that lets the next connect reuse that server.
+        let closed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut reader))
+                .await
+                .expect("the daemon closes the link after exit");
+        assert!(
+            matches!(closed, Ok(None)),
+            "the link ends without another frame: {closed:?}"
+        );
         link_results.push((
             handshake["result"].clone(),
             init["result"]["serverInfo"]["version"].clone(),
         ));
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(link_results[0].0["spawned"], true);
     assert_eq!(link_results[1].0["spawned"], false);

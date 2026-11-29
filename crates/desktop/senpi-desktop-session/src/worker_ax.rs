@@ -162,6 +162,9 @@ impl Worker {
         self.mutate(&mutation, cancelled, |worker| {
             let handle = worker.registry.resolve(reference)?;
             worker.ax_parts()?.0.set_value(&handle, value)?;
+            mutation
+                .text_delivered
+                .set(u32::try_from(value.chars().count()).unwrap_or(u32::MAX));
             Ok(Response::Unit)
         })
     }

@@ -319,19 +319,25 @@ impl OutputAccumulator {
                 .iter()
                 .take_while(|byte| **byte & 0xc0 == 0x80)
                 .count();
+        // Bytes of the straddling sequence that live past the head and must be emitted with it.
+        let mut head_extra_used = 0;
         if width > available {
             head_end = sequence_start;
+        } else {
+            head_extra_used = width.saturating_sub(head_len - sequence_start);
         }
+        let mut head_bytes = head[..head_end].to_vec();
+        head_bytes.extend_from_slice(&head_extra[..head_extra_used]);
         let mut tail_start = 0;
         while tail_start < tail.len() && (tail[tail_start] & 0xc0) == 0x80 {
             tail_start += 1;
         }
         let omitted = size
-            .saturating_sub(head_end as u64)
+            .saturating_sub((head_end + head_extra_used) as u64)
             .saturating_sub((tail.len() - tail_start) as u64);
         let content = format!(
             "{}\n\n[... {omitted} bytes omitted ...]\n\n{}",
-            String::from_utf8_lossy(&head[..head_end]),
+            String::from_utf8_lossy(&head_bytes),
             String::from_utf8_lossy(&tail[tail_start..])
         );
         Ok(FullOutput {

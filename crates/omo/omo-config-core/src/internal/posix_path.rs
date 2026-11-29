@@ -226,29 +226,27 @@ pub fn platform_join(segments: &[&str], windows: bool) -> String {
 }
 
 pub fn platform_dirname(path: &str, windows: bool) -> String {
-    if windows {
-        let normalized = to_posix_path(path);
-        let trimmed = normalized.trim_end_matches('/');
-        if trimmed.is_empty() {
-            return "\\".to_string();
-        }
-        if let Some(index) = trimmed[1..].find('/') {
-            let head = &trimmed[..index + 1];
-            if head.is_empty() {
-                return "\\".to_string();
-            }
-            let head = head.trim_end_matches('/');
-            if head.chars().nth(1) == Some(':') {
-                return head.to_string();
-            }
-            return head.to_string();
-        }
-        if trimmed.chars().nth(1) == Some(':') {
-            return trimmed.to_string();
-        }
-        ".".to_string()
-    } else {
-        posix_dirname(path)
+    if !windows {
+        return posix_dirname(path);
+    }
+    // Node's `path.win32.dirname` splits at the LAST separator, so a nested path keeps every
+    // parent segment instead of collapsing onto the drive. This module stays in posix space, so
+    // separators in the result are `/`.
+    let normalized = to_posix_path(path);
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return "\\".to_string();
+    }
+    let is_drive = trimmed.chars().nth(1) == Some(':');
+    if is_drive && trimmed.len() == 2 && normalized.ends_with('/') {
+        return format!("{trimmed}/");
+    }
+    match trimmed.rfind('/') {
+        None if is_drive => trimmed[..2].to_string(),
+        None => ".".to_string(),
+        Some(0) => "\\".to_string(),
+        Some(index) if is_drive && index == 2 => format!("{}/", &trimmed[..2]),
+        Some(index) => trimmed[..index].to_string(),
     }
 }
 
@@ -378,6 +376,29 @@ mod tests {
 
         assert_eq!(posix_resolve(&["/home/alice"]), "/home/alice");
         assert_eq!(posix_resolve(&["/base", "sub"]), "/base/sub");
+    }
+
+    #[test]
+    fn platform_dirname_splits_windows_paths_at_the_last_separator() {
+        assert_eq!(
+            platform_dirname("C:/Users/me/.omo/omo.jsonc", true),
+            "C:/Users/me/.omo"
+        );
+        assert_eq!(
+            platform_dirname(r"C:\Users\me\file.txt", true),
+            "C:/Users/me"
+        );
+        assert_eq!(platform_dirname("C:/Users/me", true), "C:/Users");
+        assert_eq!(platform_dirname("C:/Users", true), "C:/");
+        assert_eq!(platform_dirname("C:/", true), "C:/");
+        assert_eq!(platform_dirname("C:file.txt", true), "C:");
+        assert_eq!(
+            platform_dirname("//server/share/file.txt", true),
+            "//server/share"
+        );
+        assert_eq!(platform_dirname("file.txt", true), ".");
+        assert_eq!(platform_dirname("\\\\", true), "\\");
+        assert_eq!(platform_dirname("/home/user/file.txt", false), "/home/user");
     }
 
     #[cfg(not(windows))]

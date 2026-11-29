@@ -804,7 +804,10 @@ fn find_repo_root() -> PathBuf {
         if let Some(parent) = dir.parent() {
             dir = parent.to_path_buf();
         } else {
-            return PathBuf::from("/home/indo/T9-Mac/maho-code");
+            panic!(
+                "faux-harness.mjs not found from {}; run tests from inside the mhc checkout",
+                std::env::current_dir().map_or_else(|_| "?".into(), |d| d.display().to_string())
+            );
         }
     }
     dir

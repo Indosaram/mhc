@@ -305,6 +305,9 @@ async fn wait_handles(
     let unique_count = unique.len();
     let result=async {
         for snapshot in initial { if absorb_snapshot(snapshot,&mut revisions,&mut terminal,&options,mode).await? && mode=="any" { return wait_result(&refs,mode,&terminal); } }
+        // A zero timeout returns whatever the initial snapshots already settled; only a still-pending
+        // handle makes it a timeout, so the settle check must come first.
+        if terminal.len()==unique_count{return wait_result(&refs,mode,&terminal);}
         if timeout==Some(0.0){return Err(wait_timeout(0.0,settled_slots(&refs,&terminal),refs.len()));}
         loop {
             if terminal.len()==unique_count{return wait_result(&refs,mode,&terminal);}

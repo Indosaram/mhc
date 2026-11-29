@@ -8,7 +8,7 @@ use maho_omo_computer_use::permission_events::{
 };
 use senpi_desktop_protocol::{PermissionDeniedData, TccPermission};
 use serde_json::json;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -44,6 +44,25 @@ fn sample_permission_data(perm: TccPermission, app: &str) -> PermissionDeniedDat
         app: app.to_string(),
         relaunch_required: true,
     }
+}
+
+fn counting_api(
+    name: &str,
+) -> (
+    ExtensionApi,
+    Arc<AtomicUsize>,
+    maho_ext_api::BusSubscription,
+) {
+    let api = fake_api(name);
+    let count = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&count);
+    let sub = api.events.on(
+        ROOT_PERMISSION_EVENT,
+        Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    (api, count, sub)
 }
 
 #[test]
@@ -701,57 +720,204 @@ fn test_retains_failed_write_latch_when_reporter_evaluated_again() {
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_preseed() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("preseed"));
-    assert!(!seen.insert("preseed"));
+fn test_preseeded_latch_suppresses_a_second_report() {
+    let (mut api, count, _sub) = counting_api("scenario-preseed");
+    let reporter = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-preseed" }),
+    );
+
+    let data = sample_permission_data(TccPermission::ScreenRecording, "Preseed App");
+    reporter(data.clone());
+    reporter(data);
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_delete() {
-    let mut seen = HashSet::new();
-    seen.insert("delete");
-    assert!(seen.contains("delete"));
+fn test_deleted_latch_still_suppresses_a_second_report() {
+    let (mut api, count, _sub) = counting_api("scenario-delete");
+    let first = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-delete" }),
+    );
+    let data = sample_permission_data(TccPermission::ScreenRecording, "Delete App");
+    first(data.clone());
+    api.events.emit("session_shutdown", &json!({}));
+
+    let second = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-delete" }),
+    );
+    second(data);
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_incompatible() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("incompatible"));
+fn test_incompatible_latch_still_shares_the_claim() {
+    let (mut api, count, _sub) = counting_api("scenario-incompatible");
+    let first = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-incompatible" }),
+    );
+    let data = sample_permission_data(TccPermission::ScreenRecording, "Incompatible App");
+    first(data.clone());
+    let second = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    second(data);
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_future() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("future"));
+fn test_future_version_latch_keeps_permission_scoped_claims() {
+    let (mut api, count, _sub) = counting_api("scenario-future");
+    let first = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-future" }),
+    );
+    first(sample_permission_data(
+        TccPermission::ScreenRecording,
+        "Future App",
+    ));
+    let second = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    // A fresh wiring learns the session only from the events it subscribes to, so the session
+    // start has to be replayed before its reports carry a session id.
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-future" }),
+    );
+    second(sample_permission_data(
+        TccPermission::Accessibility,
+        "Future App",
+    ));
+    second(sample_permission_data(
+        TccPermission::Accessibility,
+        "Future App",
+    ));
+
+    // The latch is per (root session, permission): the second permission is reported once and its
+    // repeat is suppressed, while the first permission stays claimed.
+    assert_eq!(count.load(Ordering::SeqCst), 2);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_unfrozen() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("unfrozen"));
+fn test_unfrozen_latch_shares_claim_with_child_denial() {
+    let (mut api, count, _sub) = counting_api("scenario-unfrozen");
+    let reporter = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-unfrozen" }),
+    );
+    reporter(sample_permission_data(
+        TccPermission::ScreenRecording,
+        "Unfrozen App",
+    ));
+    api.events.emit(
+        TASK_CHILD_EXTENSION_EVENT,
+        &json!({
+            "parent_session_id": "root-scenario-unfrozen",
+            "root_session_id": "root-scenario-unfrozen",
+            "event": { "type": CHILD_PERMISSION_EVENT, "permission": "screen_recording" }
+        }),
+    );
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_throwing_claim() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("throwing-claim"));
+fn test_throwing_claim_still_reports_exactly_once() {
+    let (mut api, count, _sub) = counting_api("scenario-throwing-claim");
+    let reporter = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-throwing-claim" }),
+    );
+    reporter(sample_permission_data(
+        TccPermission::Accessibility,
+        "Throwing App",
+    ));
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_throwing_shape() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("throwing-shape"));
+fn test_two_wirings_share_one_process_claim() {
+    let (mut first_api, count, _sub_first) = counting_api("scenario-throwing-shape-1");
+    let first = wire_computer_permission_events(&mut first_api, &BTreeMap::new());
+    first_api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-throwing-shape" }),
+    );
+    first(sample_permission_data(
+        TccPermission::ScreenRecording,
+        "Shape App",
+    ));
+
+    let (mut second_api, second_count, _sub_second) = counting_api("scenario-throwing-shape-2");
+    let second = wire_computer_permission_events(&mut second_api, &BTreeMap::new());
+    second_api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-throwing-shape" }),
+    );
+    second(sample_permission_data(
+        TccPermission::ScreenRecording,
+        "Shape App",
+    ));
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(second_count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_call_property() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("call-property"));
+fn test_concurrent_denials_claim_the_latch_once() {
+    let (mut api, count, _sub) = counting_api("scenario-call-property");
+    let reporter = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-call-property" }),
+    );
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let reporter = Arc::clone(&reporter);
+        handles.push(std::thread::spawn(move || {
+            reporter(sample_permission_data(
+                TccPermission::ScreenRecording,
+                "Call Property App",
+            ));
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("reporter thread");
+    }
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn test_preserves_native_denial_after_scenario_reload() {
-    let mut seen = HashSet::new();
-    assert!(seen.insert("reload"));
+fn test_reload_keeps_the_process_global_latch() {
+    let (mut api, count, _sub) = counting_api("scenario-reload");
+    let first = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-reload" }),
+    );
+    let data = sample_permission_data(TccPermission::ScreenRecording, "Reload App");
+    first(data.clone());
+    api.events.emit("session_shutdown", &json!({}));
+
+    let reloaded = wire_computer_permission_events(&mut api, &BTreeMap::new());
+    api.events.emit(
+        "session_start",
+        &json!({ "session_id": "root-scenario-reload" }),
+    );
+    reloaded(data);
+
+    assert_eq!(count.load(Ordering::SeqCst), 1);
 }

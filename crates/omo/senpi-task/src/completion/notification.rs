@@ -70,11 +70,10 @@ pub fn build_completion_details(
         requested_model: record.requested_model.clone(),
         fallback_models: record.fallback_models.clone(),
         resolved_model: record.resolved_model.clone(),
-        // `record.parent_model` / `record.parent_model_fallback` are carried on the task record in
-        // upstream `state/record-types.ts`; the Rust record has no such fields yet, so a completion
-        // built from a record cannot report the parent-model note.
-        parent_model: None,
-        parent_model_fallback: None,
+        // The task record carries both fields (TS `TaskRecord.parentModel` / `parentModelFallback`),
+        // so a completion reports the parent-model note exactly as the record observed it.
+        parent_model: record.parent_model.clone(),
+        parent_model_fallback: record.parent_model_fallback.clone(),
         duration_ms: duration_ms(record),
         tokens,
         run_stats,

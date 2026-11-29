@@ -768,7 +768,9 @@ async fn failed_conversion_preserves_source_and_state() {
         )
         .await
         .expect("entries");
-    let _ = st
+    let staged = format!("{path}.tmp");
+    std::fs::create_dir(&staged).expect("block the staging path");
+    let failed = st
         .commit(
             vec![maho_agent::harness::session::types::Write::Value(
                 maho_agent::harness::session::values::set_value(
@@ -779,8 +781,44 @@ async fn failed_conversion_preserves_source_and_state() {
             &BACKGROUND_CONTEXT,
         )
         .await;
-    assert!(!before.is_empty());
-    assert!(std::fs::read_to_string(path).expect("read").len() >= content.len());
+    assert!(failed.is_err(), "conversion must report the failed publish");
+    // The failed publish removes its staging path itself, so the blocker is gone by now; that
+    // cleanup is part of the contract being asserted.
+    assert!(
+        !std::path::Path::new(&staged).exists(),
+        "the failed publish must clean up its staging path"
+    );
+    assert_eq!(
+        st.scan_entries(
+            EntryScan {
+                order: Some(ScanOrder::Asc),
+                ..Default::default()
+            },
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("entries after failure"),
+        before,
+        "a failed conversion must not change the in-memory state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        content,
+        "a failed conversion must leave the source file untouched"
+    );
+    assert_eq!(
+        st.scan_entries(
+            EntryScan {
+                order: Some(ScanOrder::Asc),
+                ..Default::default()
+            },
+            &BACKGROUND_CONTEXT,
+        )
+        .await
+        .expect("entries still readable"),
+        before,
+        "the storage must stay usable after the failed conversion"
+    );
     st.close(&BACKGROUND_CONTEXT).await;
     std::fs::remove_dir_all(r).expect("cleanup")
 }

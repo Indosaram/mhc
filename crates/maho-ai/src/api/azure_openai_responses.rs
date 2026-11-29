@@ -541,7 +541,9 @@ async fn drive(
                 client.post(&url).headers(headers).body(body).send(),
             )
             .await
-            .map_err(|_| ResponsesApiError::Message(String::from("Request was aborted")))?
+            .map_err(|_| {
+                ResponsesApiError::Message(format!("Request timed out after {timeout_ms}ms"))
+            })?
             .map_err(super::openai_responses::responses_transport_error)?;
             if !response.status().is_success() {
                 let status_code = response.status().as_u16();

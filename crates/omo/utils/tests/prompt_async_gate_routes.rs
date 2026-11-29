@@ -334,14 +334,20 @@ async fn test_two_sync_prompt_calls_race_only_one_accepted() {
     let prompt_calls_clone = prompt_calls.clone();
     let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let gate_rx = Arc::new(tokio::sync::Mutex::new(Some(gate_rx)));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Arc::new(tokio::sync::Mutex::new(Some(entered_tx)));
 
     let client = TestClient::default()
         .with_status(|| Ok(json!({ "data": { "ses_prompt_race": { "type": "idle" } } })))
         .with_prompt_fut(move |_| {
             let calls = prompt_calls_clone.clone();
             let gate_rx_clone = gate_rx.clone();
+            let entered_tx_clone = entered_tx.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = entered_tx_clone.lock().await.take() {
+                    let _ = tx.send(());
+                }
                 if let Some(rx) = gate_rx_clone.lock().await.take() {
                     let _ = rx.await;
                 }
@@ -372,7 +378,12 @@ async fn test_two_sync_prompt_calls_race_only_one_accepted() {
         .await
     });
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The first dispatch reserves the session before it reaches the gated prompt call, so once
+    // that call is entered the reservation is observable without guessing a delay.
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("the first dispatch enters its prompt call")
+        .expect("the entry signal is sent");
 
     let second = dispatch_internal_prompt(InternalPromptDispatchArgs {
         mode: InternalPromptDispatchMode::Sync,
@@ -518,8 +529,8 @@ async fn test_session_status_never_resolves_times_out_and_dispatches() {
 
     let client = TestClient::default()
         .with_status_fut(|| async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(json!({ "data": { "ses_status_hang": { "type": "idle" } } }))
+            // Never resolves: the status check can only end through its own timeout.
+            std::future::pending::<Result<Value, String>>().await
         })
         .with_prompt_async(move |_| {
             prompt_calls_clone.fetch_add(1, Ordering::SeqCst);
@@ -559,8 +570,8 @@ async fn test_session_status_hangs_forever_dispatches_after_timeout() {
 
     let client = TestClient::default()
         .with_status_fut(|| async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(json!({}))
+            // Never resolves: the status check can only end through its own timeout.
+            std::future::pending::<Result<Value, String>>().await
         })
         .with_prompt_async(move |_| {
             prompt_calls_clone.fetch_add(1, Ordering::SeqCst);
@@ -746,8 +757,8 @@ async fn test_latest_message_fetch_hangs_no_prompt_sent() {
     let client = TestClient::default()
         .with_status(|| Ok(json!({ "data": { "ses_messages_hang": { "type": "idle" } } })))
         .with_messages_fut(|_, _| async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            Ok(json!({ "data": [] }))
+            // Never resolves: the message fetch can only end through its own timeout.
+            std::future::pending::<Result<Value, String>>().await
         })
         .with_prompt_async(move |_| {
             prompt_calls_clone.fetch_add(1, Ordering::SeqCst);

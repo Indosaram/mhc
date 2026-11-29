@@ -1072,7 +1072,7 @@ impl AgentSessionRuntime {
         let mut settings = crate::settings_manager::SettingsManager::create(
             &cwd,
             &self.services.agent_dir,
-            &std::env::var("HOME").unwrap_or_default(),
+            &crate::config::home_dir(),
             project_trusted,
         );
         settings.set_trust_from_full_access(trust_from_full_access);
@@ -1183,6 +1183,9 @@ impl AgentSessionRuntime {
         }
         self.session.dispose().await;
         self.session_disposed = true;
+        // The disposed session no longer owns its file: release the hold here so every error path
+        // below (replacement build or extension rebind) cannot strand the lease.
+        self.release_session_hold();
         #[cfg(test)]
         if std::mem::take(&mut self.fail_replacement_after_teardown) {
             return Err("replacement build failed".to_owned());

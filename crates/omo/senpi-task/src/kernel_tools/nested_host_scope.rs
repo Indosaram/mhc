@@ -41,10 +41,11 @@ pub fn child_effective_tool_names(r: &NestedHostScopeRequest) -> Vec<String> {
         .collect()
 }
 pub fn escalating_host_tools(r: &NestedHostScopeRequest) -> Vec<String> {
-    if (r.tool_allowlist.is_none() && r.tool_denylist.as_ref().is_none_or(Vec::is_empty))
-        || r.tool_denylist.as_ref().is_some_and(|items| {
-            !items.is_empty() && items.iter().all(|name| !is_write_capable_host_tool(name))
-        })
+    if r.tool_allowlist.is_none()
+        && (r.tool_denylist.as_ref().is_none_or(Vec::is_empty)
+            || r.tool_denylist
+                .as_ref()
+                .is_some_and(|items| items.iter().all(|name| !is_write_capable_host_tool(name))))
     {
         return vec![];
     }

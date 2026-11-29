@@ -35,6 +35,8 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 /// The command that cancels a task interactively (task-control.md §3).
 pub const KILL_COMMAND: &str = "task-kill";
+/// How long a cancelled tool call keeps its handler running so it can stop what it started.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// `custom_type` of a delivered background result.
 pub const RESULT_MESSAGE_TYPE: &str = "task-result";
 
@@ -649,10 +651,14 @@ fn define(
             Box::pin(async move {
                 let cancel = CancelToken::default();
                 let future = handler(shared, params, info, cancel.clone());
+                tokio::pin!(future);
                 tokio::select! {
-                    result = future => result,
+                    result = &mut future => result,
                     () = signal.cancelled() => {
                         cancel.cancel();
+                        // Dropping the future here would skip the handler's own cancellation branch,
+                        // leaving the children it started running; give it a bounded grace to stop.
+                        let _ = tokio::time::timeout(CANCEL_GRACE, &mut future).await;
                         Err(ToolError::Aborted)
                     }
                 }

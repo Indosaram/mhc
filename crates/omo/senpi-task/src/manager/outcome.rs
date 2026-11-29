@@ -512,13 +512,22 @@ pub(crate) mod test_barrier {
     }
 
     /// Blocks until every spawned queue grant has finished launching its child.
+    ///
+    /// The counter is process-wide, so a grant leaked by another test in the same process would
+    /// otherwise hang this wait forever with no diagnostic. Fail loudly instead.
     pub(crate) fn wait_until_grants_idle() {
         let mut grants = grants();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         while *grants > 0 {
-            grants = state()
+            let (next, timeout) = state()
                 .grants_cv
-                .wait(grants)
+                .wait_timeout(grants, std::time::Duration::from_secs(5))
                 .unwrap_or_else(PoisonError::into_inner);
+            grants = next;
+            assert!(
+                !timeout.timed_out() || std::time::Instant::now() < deadline,
+                "queue grants never became idle; {grants} grant(s) leaked their completion"
+            );
         }
     }
 

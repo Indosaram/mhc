@@ -31,10 +31,12 @@ async fn live_listener_returns_reply_and_releases_port_idempotently() {
     assert_eq!(body["value"]["toolName"], "echo");
     server.close().await;
     server.close().await;
+    // Binding is the direct proof that the listener is gone: a connect can fail for reasons that
+    // have nothing to do with the server, such as a busy ephemeral range.
     assert!(
-        tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+        tokio::net::TcpListener::bind(("127.0.0.1", server.port))
             .await
-            .is_err()
+            .is_ok()
     );
 }
 

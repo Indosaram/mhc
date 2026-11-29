@@ -34,14 +34,14 @@ pub fn registered_renderers() -> maho_ext_api::ToolRenderers<(), serde_json::Val
         render_call: Some(std::sync::Arc::new(move |args, colors, _| {
             let params = SearchParams {
                 query: args["query"].as_str().unwrap_or("").into(),
-                allowed_domains: args.get("allowed_domains").map(|value| {
-                    serde_json::from_value(value.clone())
-                        .unwrap_or_else(|error| std::panic::panic_any(error))
-                }),
-                blocked_domains: args.get("blocked_domains").map(|value| {
-                    serde_json::from_value(value.clone())
-                        .unwrap_or_else(|error| std::panic::panic_any(error))
-                }),
+                // A renderer paints whatever the model sent: malformed arguments degrade to no
+                // filter instead of unwinding the interactive process.
+                allowed_domains: args
+                    .get("allowed_domains")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
+                blocked_domains: args
+                    .get("blocked_domains")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok()),
             };
             Box::new(render_search_call(&params, &theme(colors)))
         })),
@@ -49,10 +49,7 @@ pub fn registered_renderers() -> maho_ext_api::ToolRenderers<(), serde_json::Val
             let details = if result.details.is_null() {
                 None
             } else {
-                Some(
-                    serde_json::from_value(result.details.clone())
-                        .unwrap_or_else(|error| std::panic::panic_any(error)),
-                )
+                serde_json::from_value(result.details.clone()).ok()
             };
             let text = result.content.iter().find_map(|block| match block {
                 maho_ext_api::ContentBlock::Text(text) => Some(text.text.as_str()),

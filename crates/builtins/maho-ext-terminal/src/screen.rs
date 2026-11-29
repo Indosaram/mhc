@@ -68,7 +68,10 @@ impl TerminalScreen {
         let rows = normalize_dimension(usize::from(rows), usize::from(current_rows));
         let mut parser = vt100::Parser::new(dimension(rows), dimension(cols), self.scrollback);
         for chunk in &self.history {
-            parser.process(chunk.as_bytes());
+            // The parser never sees U+FFFD (feed maps it to U+E000 first); replaying history raw
+            // would let vt100 drop those cells the live path kept.
+            let for_parser = chunk.replace('\u{fffd}', "\u{E000}");
+            parser.process(for_parser.as_bytes());
         }
         self.parser = parser;
     }

@@ -391,3 +391,30 @@ fn given_the_factory_when_built_then_it_names_the_tool_task_update() {
         "task_update"
     );
 }
+
+/// `team_core::TeamCoreError::name()` reports the TypeScript class names verbatim
+/// (`AlreadyClaimedError`, not `TeamTaskAlreadyClaimedError`), and the production service maps a
+/// core error straight through `core_error` without renaming it. Each classification must accept
+/// both spellings, so this walks the exact names the real service emits.
+#[test]
+fn given_core_error_names_when_update_runs_then_each_classifies() {
+    for (name, expected) in [
+        ("AlreadyClaimedError", "already_claimed"),
+        ("BlockedByError", "blocked_by"),
+        ("InvalidTaskTransitionError", "invalid_transition"),
+        ("CrossOwnerUpdateError", "cross_owner"),
+    ] {
+        let service = create_fake_team_service(FakeTeamServiceOverrides {
+            update_task: Some(Box::new(move |_| Err(named_error(name, "failed")))),
+            ..Default::default()
+        });
+        let result = run_team_task_update(
+            &service,
+            &update_input(
+                json!({ "team_run_id": "run-1", "task_id": "task-1", "status": "claimed" }),
+            ),
+        )
+        .expect("classified failure stays a tool result");
+        assert_eq!(result.details.kind(), expected, "for {name}");
+    }
+}

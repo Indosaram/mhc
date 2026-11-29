@@ -122,7 +122,7 @@ mod tests {
         .expect("evidence");
         let refused = refuse_if_stalled(&paths, "g", "/s", None).expect_err("stalled");
         assert_eq!(refused.reason, HostRefusalReason::HostStalled);
-        let mut dead = std::process::Command::new("true").spawn().expect("spawn");
+        let mut dead = maho_test_support::process::spawn_exited_child().expect("spawn");
         let pid = dead.id();
         dead.wait().expect("wait");
         std::fs::write(

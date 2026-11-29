@@ -9003,9 +9003,12 @@ impl InteractiveMode {
             .collect::<Vec<_>>();
         let count = queued.len();
         if count > 0 {
-            let current = self.editor.editor.get_text();
+            // senpi `restoreQueuedMessagesToEditor` reads and writes `this.editor`, the *active*
+            // editor (`interactive-mode.ts:7036`), so an extension-installed custom editor must
+            // receive the restored text instead of the hidden default one.
+            let current = self.expanded_editor_text();
             let queued = queued.join("\n\n");
-            self.editor.editor.set_text(
+            self.set_active_editor_text(
                 &[queued.as_str(), current.as_str()]
                     .into_iter()
                     .filter(|text| !text.trim().is_empty())
@@ -13476,8 +13479,17 @@ impl InteractiveMode {
                     }
                 }
             }
-            UiRequest::EditorText(text) => self.editor.editor.set_text(&text),
-            UiRequest::Paste(text) => self.editor.editor.insert_text_at_cursor(&text),
+            // senpi routes both through `this.editor`, the active editor
+            // (`interactive-mode.ts:3670-3671`), so an extension-installed custom editor keeps the
+            // text the extension set.
+            UiRequest::EditorText(text) => self.set_active_editor_text(&text),
+            UiRequest::Paste(text) => match &mut self.custom_editor {
+                Some(editor) => {
+                    editor.insert_text_at_cursor(&text);
+                    self.custom_draft.set(!editor.get_text().trim().is_empty());
+                }
+                None => self.editor.editor.insert_text_at_cursor(&text),
+            },
             UiRequest::Header(factory) => {
                 let header = factory.map(|factory| -> HeaderSlot {
                     let component: Box<dyn Component> = factory(&maho_ext_api::ExtensionUi::theme(

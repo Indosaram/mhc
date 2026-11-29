@@ -1,7 +1,7 @@
 use crate::{Child, ChildKiller, ExitStatus};
 use anyhow::Context as _;
 use std::io::{Error as IoError, Result as IoResult};
-use std::os::windows::io::{AsRawHandle, RawHandle};
+use std::os::windows::io::AsRawHandle;
 use std::pin::Pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll};
@@ -132,16 +132,16 @@ impl std::future::Future for WinChild {
             Ok(Some(status)) => Poll::Ready(Ok(status)),
             Err(err) => Poll::Ready(Err(err).context("Failed to retrieve process exit status")),
             Ok(None) => {
-                struct PassRawHandleToWaiterThread(pub RawHandle);
-                unsafe impl Send for PassRawHandleToWaiterThread {}
-
+                // Keep the handle alive inside the waiter thread: dropping it here would close the
+                // process handle while the wait is in flight, and `WaitForSingleObject` would then
+                // fail immediately and wake us into a thread-spawning busy loop.
                 let proc = self.proc.lock().unwrap().try_clone()?;
-                let handle = PassRawHandleToWaiterThread(proc.as_raw_handle());
-
                 let waker = cx.waker().clone();
                 std::thread::spawn(move || {
+                    // SAFETY: `proc` owns a valid process handle for the whole call, and
+                    // `WaitForSingleObject` only reads it.
                     unsafe {
-                        WaitForSingleObject(handle.0 as _, INFINITE);
+                        WaitForSingleObject(proc.as_raw_handle() as _, INFINITE);
                     }
                     waker.wake();
                 });

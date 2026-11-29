@@ -345,16 +345,38 @@ pub(crate) mod test_support {
     /// context files, the nearest parent config dir and project trust never escape into the
     /// developer's home directory. `tempfile`'s default honours `TMPDIR`, which a verification
     /// harness may point inside HOME; anchoring on `/tmp` keeps every ancestor marker-free.
+    /// On Windows the default temp dir is `%LOCALAPPDATA%\Temp`, itself inside `%USERPROFILE%`,
+    /// so the root moves to `%SystemRoot%\Temp` instead.
     pub(crate) fn isolated_tempdir() -> tempfile::TempDir {
         let mut builder = tempfile::Builder::new();
         builder.prefix("maho-core-isolated-");
-        if cfg!(windows) {
-            builder.tempdir().expect("isolated temp root")
-        } else {
-            builder
-                .tempdir_in("/tmp")
-                .expect("isolated temp root under /tmp")
+        let root = isolated_temp_root();
+        builder
+            .tempdir_in(root)
+            .expect("isolated temp root outside HOME")
+    }
+
+    /// A directory that is writable and provably outside the user's home directory.
+    fn isolated_temp_root() -> std::path::PathBuf {
+        let outside_home = |candidate: std::path::PathBuf| -> Option<std::path::PathBuf> {
+            if !candidate.is_dir() {
+                return None;
+            }
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+            let home = std::path::PathBuf::from(home);
+            let candidate = candidate.canonicalize().ok()?;
+            let home = home.canonicalize().ok()?;
+            (!candidate.starts_with(&home)).then_some(candidate)
+        };
+        if let Some(root) = std::env::var_os("SystemRoot")
+            .map(|root| std::path::PathBuf::from(root).join("Temp"))
+            .and_then(outside_home)
+        {
+            return root;
         }
+        outside_home(std::path::PathBuf::from("/tmp"))
+            .or_else(|| outside_home(std::env::temp_dir()))
+            .unwrap_or_else(std::env::temp_dir)
     }
 }
 

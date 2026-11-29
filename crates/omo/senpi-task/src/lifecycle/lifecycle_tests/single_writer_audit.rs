@@ -14,6 +14,9 @@ const INVOCATION_ALLOWLIST: &[&str] = &[
     // Hosted runner handle delegation and pre-admission cleanup equivalents.
     "src/runners/rpc_host/handle.rs",
     "src/runners/rpc_host/session_open.rs",
+    // Cloud child handles delegate to the wrapped RPC child and add workspace release; the
+    // lifecycle port stays the only writer that creates and tears down runs.
+    "src/runners/remote_cloud.rs",
     "src/manager/child_handle.rs",
 ];
 const FORBIDDEN_PATTERNS: &[&str] = &[".dispose(", ".terminate(", "libc::kill(", ".kill("];

@@ -125,11 +125,13 @@ struct ProvisionalTheme(std::cell::RefCell<Vec<crate::tools::render::ThemeColor>
 #[cfg(unix)]
 #[test]
 fn failed_provisional_write_still_confirms_and_settles_the_terminal_waiter() {
-    use std::os::unix::fs::PermissionsExt;
-    struct RestorePermissions(std::path::PathBuf, std::fs::Permissions);
-    impl Drop for RestorePermissions {
+    // A directory squatting on the record's lock name fails every locked write with a plain IO
+    // error, whatever uid runs the test; a read-only parent directory would still accept a write
+    // from root, so the fixture assertion below would flip on the runner's identity.
+    struct ClearWriteBlocker(std::path::PathBuf);
+    impl Drop for ClearWriteBlocker {
         fn drop(&mut self) {
-            std::fs::set_permissions(&self.0, self.1.clone()).expect("restore task directory");
+            std::fs::remove_dir(&self.0).expect("clear the write blocker");
         }
     }
     let now = Arc::new(AtomicI64::new(1_000));
@@ -154,13 +156,13 @@ fn failed_provisional_write_still_confirms_and_settles_the_terminal_waiter() {
     *lock(&h.in_process.child_pid) = Some(4242);
     let task = started(h.manager.start(&base_spec()));
     let handle = h.in_process.handle(&task.task_id).expect("started handle");
-    let directory = h.store.state_dir().join("tasks");
-    let permissions = std::fs::metadata(&directory)
-        .expect("tasks metadata")
-        .permissions();
-    let restore = RestorePermissions(directory.clone(), permissions);
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))
-        .expect("refuse writes");
+    let blocker = ClearWriteBlocker(
+        h.store
+            .state_dir()
+            .join("tasks")
+            .join(format!("{}.json.lock", task.task_id)),
+    );
+    std::fs::create_dir(&blocker.0).expect("block record writes");
     handle.settle(RunnerOutcome::Error {
         failure: RunnerFailure::new(RunnerFailureKind::ChildTurnFailed, "exit-fixture").with_exit(
             RunnerExit {
@@ -183,8 +185,10 @@ fn failed_provisional_write_still_confirms_and_settles_the_terminal_waiter() {
         pending.provisional_exit, None,
         "fixture must reject the provisional write"
     );
-    drop(restore);
-    release.send(()).expect("confirm after restoring storage");
+    drop(blocker);
+    release
+        .send(())
+        .expect("confirm after clearing the write blocker");
     assert_eq!(
         wait_terminal(&h.manager, &task.task_id).status,
         TaskStatus::Error

@@ -2,6 +2,45 @@ use std::path::Path;
 
 use tempfile::tempdir;
 use utils::{PathContainmentOptions, contained_relative_path, is_path_inside};
+use utils::{contains_path, is_within_project};
+
+#[test]
+fn contains_path_accepts_descendants_and_rejects_outside_and_prefix_siblings() {
+    let root = tempdir().unwrap();
+    let inside = root.path().join("a").join("b.txt");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::write(&inside, "x").unwrap();
+
+    assert!(contains_path(root.path(), &inside));
+    assert!(contains_path(root.path(), root.path()));
+    assert!(!contains_path(
+        root.path(),
+        root.path().join("..").join("outside.txt")
+    ));
+
+    // A sibling whose name merely starts with the root's name must not be contained.
+    let sibling = root.path().with_file_name(format!(
+        "{}-sibling",
+        root.path().file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!contains_path(root.path(), sibling.join("file.txt")));
+
+    assert!(is_within_project(&inside, root.path()));
+    assert!(!is_within_project(
+        root.path().join("..").join("x"),
+        root.path()
+    ));
+}
+
+#[test]
+fn contains_path_falls_back_to_the_resolved_ancestor_for_a_missing_candidate() {
+    let root = tempdir().unwrap();
+    let missing = root.path().join("missing").join("file.txt");
+
+    // No ancestor below the root exists, so canonicalization must fall back to the nearest
+    // existing ancestor instead of failing the containment check.
+    assert!(contains_path(root.path(), &missing));
+}
 
 #[test]
 fn canonical_containment_accepts_parent_and_descendants() {

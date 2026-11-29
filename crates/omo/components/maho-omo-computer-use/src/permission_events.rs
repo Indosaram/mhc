@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use maho_ext_api::{BusSubscription, ComponentLogger, ExtensionApi, JsonValue};
 use senpi_desktop_protocol::{PermissionDeniedData, TccPermission};
@@ -105,13 +105,28 @@ pub type ReportPermissionFn = Arc<dyn Fn(PermissionDeniedData) + Send + Sync>;
 type InternalReportFn =
     Arc<dyn Fn(String, Option<String>, Option<Arc<dyn ComponentLogger>>) + Send + Sync>;
 
+/// Process-global permission latches: one claim per `(root session, permission)` for the
+/// lifetime of the process, shared by every wiring of this extension (including reloads).
+///
+/// Upstream keeps this on `Symbol.for("omo.computer.permissionLatches")` so that a reloaded
+/// module still sees the earlier claims; a Rust process has exactly one copy of this module, so
+/// a process-global static is the faithful equivalent. A hostile or poisoned latch must never
+/// replace the caller's native permission denial, so every lock tolerates poisoning.
+static PERMISSION_LATCHES: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+
+/// Claims `permission` for `root`; `false` when this process already reported it.
+fn claim_root_permission(root: &str, permission: &str) -> bool {
+    let latches = PERMISSION_LATCHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = latches.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(root.to_string())
+        .or_default()
+        .insert(permission.to_string())
+}
+
 pub fn wire_computer_permission_events(
     api: &mut ExtensionApi,
     env: &BTreeMap<String, String>,
 ) -> ReportPermissionFn {
-    let latches = Arc::new(Mutex::new(
-        std::collections::HashSet::<(String, String)>::new(),
-    ));
     let current_session_id = Arc::new(Mutex::new(Option::<String>::None));
     let unsubscribe_slot: Arc<Mutex<Option<BusSubscription>>> = Arc::new(Mutex::new(None));
     let env_captured = env.clone();
@@ -144,7 +159,6 @@ pub fn wire_computer_permission_events(
         let env_captured = env_captured.clone();
         let api_appender = Arc::clone(&api_appender);
         let logger_slot_reporter = Arc::clone(&logger_slot);
-        let latches_clone = Arc::clone(&latches);
 
         Arc::new(
             move |permission: String,
@@ -173,13 +187,8 @@ pub fn wire_computer_permission_events(
                     return;
                 }
 
-                {
-                    let mut map = latches_clone.lock().unwrap_or_else(|e| e.into_inner());
-                    let key = (session_id.clone(), permission.clone());
-                    if map.contains(&key) {
-                        return;
-                    }
-                    map.insert(key);
+                if !claim_root_permission(&session_id, &permission) {
+                    return;
                 }
 
                 let mut data = serde_json::Map::new();

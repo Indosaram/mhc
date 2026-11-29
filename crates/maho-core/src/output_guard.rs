@@ -420,8 +420,18 @@ mod tests {
         guard.visible_stderr = None;
     }
 
+    /// Serializes the tests that take over the process-wide stdout/stderr, because a takeover
+    /// installed by one test would otherwise redirect another test's diagnostics.
+    fn serial_guard() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     #[test]
     fn stdout_takeover_is_idempotent_and_restorable() {
+        let _serial = serial_guard();
         reset();
         assert!(!is_stdout_taken_over());
         take_over_stdout();
@@ -435,6 +445,7 @@ mod tests {
 
     #[test]
     fn hidden_diagnostics_are_redirected_and_failures_fall_back() {
+        let _serial = serial_guard();
         reset();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let capture = Arc::clone(&seen);
@@ -466,6 +477,7 @@ mod tests {
 
     #[test]
     fn visible_stderr_observers_are_notified_and_detached_on_drop() {
+        let _serial = serial_guard();
         reset();
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observer = {

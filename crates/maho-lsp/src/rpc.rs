@@ -102,6 +102,7 @@ pub struct Connection {
     next_id: AtomicI64,
     closed: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
+    closed_signal: Arc<tokio::sync::Notify>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
 }
 
@@ -134,9 +135,11 @@ impl Connection {
             next_id: AtomicI64::new(1),
             closed: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(tokio::sync::Notify::new()),
+            closed_signal: Arc::new(tokio::sync::Notify::new()),
             diagnostics: Arc::default(),
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let shutdown = Arc::clone(&connection.shutdown);
         tokio::spawn(async move {
@@ -153,9 +156,11 @@ impl Connection {
             let _flushed = writer.shutdown().await;
             drop(writer);
             closed.store(true, Ordering::SeqCst);
+            closed_signal.notify_waiters();
             lock(&pending).clear();
         });
         let closed = Arc::clone(&connection.closed);
+        let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let diagnostics = Arc::clone(&connection.diagnostics);
         tokio::spawn(async move {
@@ -166,6 +171,7 @@ impl Connection {
                 dispatch(message, &pending, &diagnostics, &outgoing);
             }
             closed.store(true, Ordering::SeqCst);
+            closed_signal.notify_waiters();
             lock(&pending).clear();
         });
         connection
@@ -174,7 +180,21 @@ impl Connection {
     /// Stops writing (closing the write half) after already queued messages are flushed best-effort.
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.closed_signal.notify_waiters();
         self.shutdown.notify_one();
+    }
+
+    /// Resolves once the peer is closed. The flag is checked before parking so a close that already
+    /// happened is never missed.
+    pub async fn wait_closed(&self) {
+        if self.is_closed() {
+            return;
+        }
+        let notified = self.closed_signal.notified();
+        if self.is_closed() {
+            return;
+        }
+        notified.await;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -399,7 +419,9 @@ mod tests {
             Err(RequestError::Timeout)
         );
         drop(server_side);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(1), connection.wait_closed())
+            .await
+            .expect("the connection reports its close");
         assert!(connection.is_closed());
         assert_eq!(
             connection.request("x", None, Duration::from_secs(1)).await,

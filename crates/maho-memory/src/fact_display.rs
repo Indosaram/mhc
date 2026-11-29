@@ -158,6 +158,9 @@ fn parse_source_body(body: &str) -> Option<ClaimReceipt> {
     if body.starts_with("user replied \"") && body.contains("; a record, not the user's approval") {
         let quote_start = body.find('"')? + 1;
         let quote_end = body.rfind("\" to proposal ")?;
+        if quote_end < quote_start {
+            return None;
+        }
         let approves = body[quote_end + "\" to proposal ".len()..]
             .split(';')
             .next()?

@@ -8055,6 +8055,9 @@ impl AgentSession {
             {
                 self.release_tool_barrier(&spec.id);
             }
+            // senpi settles the run before rethrowing: without this the run-active flag stays set
+            // and every later prompt is refused as an interrupted run.
+            heap_future(|| self.emit_agent_settled()).await;
             return Err(error);
         }
         let transcript_failure = lock(&self.transcript_write_failures).take_report();
@@ -11406,13 +11409,16 @@ impl AgentSession {
                     .await
                     {
                         Ok(result) => result.ok(),
+                        // A timed-out probe is a failed probe, not a skipped one: falling through lets
+                        // `finish_probe` clear the active ticket and announce probe 2, as senpi's
+                        // `_runProbe` does when probe 1 returns false.
                         Err(_) => {
                             if let Err(error) = request.cancel().await {
                                 session.emit_probe_events(vec![crate::retry_fallback::probe_scheduler::ProbeBackEvent::Result {
                                     selector: format!("{}/{}", model.provider, model.id), ok: false, error_message: Some(error.message),
                                 }]);
                             }
-                            continue;
+                            None
                         }
                     }
                 } else {

@@ -452,11 +452,14 @@ pub fn encode_cursor(seq: i64, binding_id: &str) -> String {
 pub fn decode_cursor(cursor: &str) -> Option<(i64, String)> {
     let (seq, encoded) = cursor.split_once(':')?;
     let seq: i64 = seq.parse().ok()?;
-    if encoded.len() % 2 != 0 {
+    let bytes = encoded.as_bytes();
+    if bytes.len() % 2 != 0 {
         return None;
     }
-    let bytes: Option<Vec<u8>> = (0..encoded.len() / 2)
-        .map(|index| u8::from_str_radix(&encoded[index * 2..index * 2 + 2], 16).ok())
+    // Hex-decode over bytes: `&encoded[i * 2..]` would panic on a non-ASCII cursor.
+    let bytes: Option<Vec<u8>> = bytes
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
         .collect();
     Some((seq, String::from_utf8(bytes?).ok()?))
 }

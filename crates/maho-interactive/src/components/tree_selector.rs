@@ -31,6 +31,8 @@ pub type LabelChangeHandler = Box<dyn FnMut(&str, Option<&str>)>;
 
 /// One entry of the recompute stack used by [`TreeList::recalculate_visual_structure`].
 type RecalcStackItem = (String, usize, bool, bool, bool, Vec<GutterInfo>, bool);
+/// A pending label edit: the message id plus the label it is being given (`None` clears it).
+type PendingLabelEdit = (String, Option<String>);
 
 /// Gutter info: position (displayIndent where connector was) and whether to show the bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2049,6 +2051,11 @@ pub struct TreeSelectorComponent {
     on_cancel: VoidHandler,
     /// Set by the tree list's cancel callback and drained in handle_input.
     cancel_pending: Rc<std::cell::Cell<bool>>,
+    /// Callbacks raised by the tree list, drained in handle_input: the list lives inside the
+    /// component and cannot borrow it to reach these handlers.
+    copy_pending: Rc<RefCell<Vec<Option<String>>>>,
+    edit_pending: Rc<RefCell<Vec<String>>>,
+    label_edit_pending: Rc<RefCell<Option<PendingLabelEdit>>>,
     focused: bool,
     pub on_copy: Option<OptionalTextHandler>,
     pub on_edit_message: Option<EntrySelectHandler>,
@@ -2085,6 +2092,22 @@ impl TreeSelectorComponent {
         let cancel_pending = Rc::new(std::cell::Cell::new(false));
         let cancel_signal = Rc::clone(&cancel_pending);
         tree_list.on_cancel = Some(Box::new(move || cancel_signal.set(true)));
+        let copy_pending = Rc::new(RefCell::new(Vec::new()));
+        let copy_signal = Rc::clone(&copy_pending);
+        tree_list.on_copy = Some(Box::new(move |text| {
+            copy_signal.borrow_mut().push(text.map(str::to_owned));
+        }));
+        let edit_pending = Rc::new(RefCell::new(Vec::new()));
+        let edit_signal = Rc::clone(&edit_pending);
+        tree_list.on_edit_message = Some(Box::new(move |entry_id| {
+            edit_signal.borrow_mut().push(entry_id.to_owned());
+        }));
+        let label_edit_pending = Rc::new(RefCell::new(None));
+        let label_signal = Rc::clone(&label_edit_pending);
+        tree_list.on_label_edit = Some(Box::new(move |entry_id, current_label| {
+            *label_signal.borrow_mut() =
+                Some((entry_id.to_owned(), current_label.map(str::to_owned)));
+        }));
         let search_line = SearchLine::new(theme, tree_list.search_query().to_owned());
         Self {
             theme: theme.clone(),
@@ -2095,6 +2118,9 @@ impl TreeSelectorComponent {
             on_label_change,
             on_cancel,
             cancel_pending,
+            copy_pending,
+            edit_pending,
+            label_edit_pending,
             focused: false,
             on_copy: None,
             on_edit_message: None,
@@ -2180,6 +2206,22 @@ impl Component for TreeSelectorComponent {
         self.tree_list.borrow_mut().handle_input(data);
         if self.cancel_pending.replace(false) {
             (self.on_cancel)();
+        }
+        let copies = std::mem::take(&mut *self.copy_pending.borrow_mut());
+        for text in copies {
+            if let Some(callback) = &mut self.on_copy {
+                callback(text.as_deref());
+            }
+        }
+        let edits = std::mem::take(&mut *self.edit_pending.borrow_mut());
+        for entry_id in edits {
+            if let Some(callback) = &mut self.on_edit_message {
+                callback(&entry_id);
+            }
+        }
+        let pending_label = self.label_edit_pending.borrow_mut().take();
+        if let Some((entry_id, label)) = pending_label {
+            self.show_label_input(&entry_id, label.as_deref());
         }
     }
 

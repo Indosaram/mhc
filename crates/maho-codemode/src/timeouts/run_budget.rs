@@ -43,8 +43,8 @@ pub struct RunBudget {
 
 impl RunBudget {
     pub fn new(cell_id: String, budget_ms: u64) -> Self {
-        let budget_ms = budget_ms.max(1);
-        let budget = Duration::from_millis(budget_ms);
+        // 0 disables the budget: the cell then only ends at its hard limit.
+        let budget = (budget_ms > 0).then(|| Duration::from_millis(budget_ms));
         let state = Arc::new(Mutex::new(State {
             charged: Duration::ZERO,
             running_since: Some(Instant::now()),
@@ -65,9 +65,11 @@ impl RunBudget {
                     if state.settled {
                         return;
                     }
-                    state
-                        .running_since
-                        .map(|since| since + budget.saturating_sub(state.charged))
+                    budget.and_then(|budget| {
+                        state
+                            .running_since
+                            .map(|since| since + budget.saturating_sub(state.charged))
+                    })
                 };
                 if let Some(deadline) = deadline {
                     tokio::select! {
@@ -82,14 +84,14 @@ impl RunBudget {
                 if state.settled {
                     return;
                 }
-                if state.pause_depth > 0 || state.consumed() < budget {
+                if state.pause_depth > 0 || budget.is_some_and(|budget| state.consumed() < budget) {
                     continue;
                 }
                 state.charged = state.consumed();
                 state.running_since = None;
                 state.settled = true;
                 sender.send_replace(Some(RunBudgetEvent {
-                    error: run_budget_error(&cell_id, budget.as_secs_f64()),
+                    error: run_budget_error(&cell_id, budget_ms as f64 / 1000.0),
                     cell_id,
                     budget_ms,
                 }));
