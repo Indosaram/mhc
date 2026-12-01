@@ -249,15 +249,28 @@ fn acquire_broker_lease(
     let Some(config) = broker_config() else {
         return Ok(None);
     };
-    let write_key = broker_target(path, &config);
-    let key = write_key
+    acquire_broker_lease_with(&config, path, budget_ms)
+}
+
+/// `Ok(None)` means the broker does not arbitrate this target and the caller must take the host lock.
+#[cfg(unix)]
+fn acquire_broker_lease_with(
+    config: &FactsLockBrokerConfig,
+    path: &str,
+    budget_ms: u64,
+) -> Result<Option<LockGuard>, CredentialStoreBusyError> {
+    let write_key = broker_target(path, config);
+    // The broker only arbitrates the credential and settings targets it was bound to. Every other
+    // lock target (session files, model config, pool state) keeps using the host lock: the broker
+    // is an optional coordination layer, not a replacement for the file lock contract.
+    let Some(key) = write_key
         .map(str::to_owned)
-        .or_else(|| broker_refresh_target(path, &config))
-        .ok_or_else(|| {
-            CredentialStoreBusyError::new(format!("{path}: unsupported facts lock target"), 0)
-        })?;
+        .or_else(|| broker_refresh_target(path, config))
+    else {
+        return Ok(None);
+    };
     let started = Instant::now();
-    let mut stream = UnixStream::connect(config.endpoint)
+    let mut stream = UnixStream::connect(&config.endpoint)
         .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
     let timeout = Duration::from_millis(budget_ms.max(1));
     stream
@@ -579,6 +592,49 @@ mod tests {
                 .starts_with("Credential store is busy: lock ")
         );
         assert!(error.message().contains("was held for"));
+    }
+
+    /// The broker only arbitrates the credential and settings files it was bound to. Any other
+    /// lock target must fall back to the host lock -- reporting it as an unsupported target would
+    /// fail every unrelated lock (session files, model config, pool state) whenever a facts child
+    /// has a broker installed.
+    #[cfg(unix)]
+    #[test]
+    fn targets_outside_the_broker_binding_fall_back_to_the_host_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = FactsLockBrokerConfig {
+            endpoint: tmp.path().join("broker.sock"),
+            auth_path: tmp.path().join("auth.json"),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let unrelated = tmp.path().join("sessions.json");
+        let unrelated = unrelated.to_string_lossy().into_owned();
+        assert!(
+            acquire_broker_lease_with(&config, &unrelated, 0)
+                .expect("unknown target is not broker-arbitrated")
+                .is_none()
+        );
+    }
+
+    /// A target the broker does arbitrate must still be routed to it, so the fallback above does
+    /// not silently bypass broker coordination.
+    #[cfg(unix)]
+    #[test]
+    fn targets_inside_the_broker_binding_are_still_arbitrated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let auth = tmp.path().join("auth.json");
+        let config = FactsLockBrokerConfig {
+            endpoint: tmp.path().join("broker.sock"),
+            auth_path: auth.clone(),
+            settings_path: tmp.path().join("settings.json"),
+        };
+        let auth = auth.to_string_lossy().into_owned();
+        let error = acquire_broker_lease_with(&config, &auth, 0)
+            .expect_err("a bound target never falls back to the host lock");
+        assert!(error.message().contains(&auth), "{}", error.message());
+        // The decisive part: no host lock was created, so the target really went to the broker
+        // instead of being quietly re-routed to the file lock.
+        assert!(!lock_dir(&auth).exists());
     }
 }
 
