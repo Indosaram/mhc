@@ -625,7 +625,9 @@ impl FooterComponent {
             .map(|v| sanitize_status(v))
             .filter(|v| !v.is_empty());
         if entries.is_empty() && memory.is_none() {
-            return Vec::new();
+            // Reserve a stable status row so transient status appearance/disappearance
+            // (e.g. repeated memory reflection) does not change footer height and shift the transcript.
+            return vec![" ".repeat(width)];
         }
         let gap = gap_for(width);
         // Animated statuses lead, each on the first row: the spinner has to stay visible when the

@@ -808,7 +808,15 @@ async fn native_footer_reflects_session_name_and_selected_model() {
     assert_eq!(snapshot.session_name.as_deref(), Some("footer-name"));
     assert_eq!(snapshot.model_id.as_deref(), Some("faux-1"));
     let lines = mode.render(120);
-    assert!(lines.last().expect("footer").contains("faux-1"));
+    // The footer is the dock's last two rows: the summary line plus a status row that is
+    // always reserved (blank when nothing is reporting), so scan both rather than only the last.
+    assert!(
+        lines
+            .iter()
+            .rev()
+            .take(2)
+            .any(|line| line.contains("faux-1"))
+    );
 }
 
 #[test]

@@ -67,14 +67,28 @@ fn compact_cwd_shortens_windows_paths_by_component() {
 fn footer_wide_session_stays_within_budget() {
     let mut s = snapshot();
     s.session_name = Some("中文".repeat(30));
-    assert!(maho_tui::utils::visible_width(&plain(&s, 93)) <= 93);
+    for line in FooterComponent::new(s.clone())
+        .render(93, &theme())
+        .expect("valid test fixture and successful operation")
+        .iter()
+        .map(|l| maho_tui::utils::strip_terminal_sequences(l))
+    {
+        assert!(maho_tui::utils::visible_width(&line) <= 93);
+    }
 }
 #[test]
 fn footer_wide_model_and_provider_stay_within_budget() {
     let mut s = snapshot();
     s.model_id = Some("模".repeat(30));
     s.provider = Some("供應商".into());
-    assert!(maho_tui::utils::visible_width(&plain(&s, 60)) <= 60);
+    for line in FooterComponent::new(s.clone())
+        .render(60, &theme())
+        .expect("valid test fixture and successful operation")
+        .iter()
+        .map(|l| maho_tui::utils::strip_terminal_sequences(l))
+    {
+        assert!(maho_tui::utils::visible_width(&line) <= 60);
+    }
 }
 #[test]
 fn footer_model_context_and_ellipsis_survive_narrow_layout() {
@@ -136,7 +150,14 @@ fn wide_fast_mode_includes_glyph_in_budget() {
     let mut s = snapshot();
     s.fast_mode = true;
     s.model_id = Some("模".repeat(30));
-    assert!(maho_tui::utils::visible_width(&plain(&s, 60)) <= 60);
+    for line in FooterComponent::new(s.clone())
+        .render(60, &theme())
+        .expect("valid test fixture and successful operation")
+        .iter()
+        .map(|l| maho_tui::utils::strip_terminal_sequences(l))
+    {
+        assert!(maho_tui::utils::visible_width(&line) <= 60);
+    }
 }
 #[test]
 fn footer_cache_threshold_retains_ten_percent() {

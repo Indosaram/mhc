@@ -1,12 +1,12 @@
 use maho_interactive::{
     components::footer::{FooterComponent, FooterSnapshot},
     streaming_reveal::StreamingRevealController,
-    streaming_reveal_content::{BlockUnitCounter, build_display_message, visible_units},
+    streaming_reveal_content::{build_display_message, visible_units, BlockUnitCounter},
     theme::{ColorMode, Theme, ThemeColor},
     tool_args_reveal::ToolArgsRevealController,
     tool_result_reveal::ToolResultRevealController,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 fn theme() -> Theme {
     Theme::builtin("dark", ColorMode::Truecolor)
         .expect("valid test fixture and successful operation")
@@ -41,16 +41,22 @@ fn footer_matches_pinned_output_at_all_widths_and_themes() {
                 env!("CARGO_MANIFEST_DIR")
             ))
             .expect("valid test fixture and successful operation");
-            let actual = footer
+            let rendered = footer
                 .render(width, &theme)
-                .expect("valid test fixture and successful operation")
-                .join("\n");
+                .expect("valid test fixture and successful operation");
+            let actual = rendered.join("\n");
             assert_eq!(
                 actual.lines().collect::<Vec<_>>(),
                 expected.lines().collect::<Vec<_>>(),
                 "{name} at {width}"
             );
-            assert_eq!(maho_tui::utils::visible_width(&actual), width);
+            for line in &rendered {
+                assert_eq!(
+                    maho_tui::utils::visible_width(line),
+                    width,
+                    "{name} at {width}"
+                );
+            }
         }
     }
 }
@@ -266,7 +272,7 @@ fn tool_result_finishes_full_content_without_losing_details() {
 }
 #[test]
 fn theme_cache_roundtrips_and_rejects_invalid_documents() {
-    use maho_interactive::theme::{TerminalTheme, terminal_theme_cache::*};
+    use maho_interactive::theme::{terminal_theme_cache::*, TerminalTheme};
     let dir = tempfile::tempdir().expect("valid test fixture and successful operation");
     assert_eq!(read_terminal_theme_hint(dir.path()), None);
     write_terminal_theme_hint(TerminalTheme::Light, dir.path())
