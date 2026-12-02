@@ -402,7 +402,13 @@ impl LspManager {
                 client.stop().await;
             });
         }
-        while set.join_next().await.is_some() {}
+        while let Some(result) = set.join_next().await {
+            if let Err(error) = result
+                && error.is_panic()
+            {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
     }
 }
 

@@ -740,17 +740,30 @@ pub(crate) fn load_entries_from_file_prepared(
     entries
 }
 
-pub fn read_session_header(file_path: &str) -> Option<Value> {
-    let mut file = std::fs::File::open(file_path).ok()?;
+enum HeaderProbe {
+    Found(Value),
+    Invalid,
+    Inconclusive,
+}
+
+fn probe_session_header(file_path: &str) -> HeaderProbe {
+    let Ok(mut file) = std::fs::File::open(file_path) else {
+        return HeaderProbe::Invalid;
+    };
     let mut scanned = 0usize;
     let mut chunk = vec![0u8; SESSION_HEADER_READ_BUFFER_SIZE];
     let mut pending: Vec<u8> = Vec::new();
     while scanned < MAX_SESSION_HEADER_SCAN_BYTES {
         let read_length = chunk.len().min(MAX_SESSION_HEADER_SCAN_BYTES - scanned);
-        let bytes_read = file.read(&mut chunk[..read_length]).ok()?;
+        let Ok(bytes_read) = file.read(&mut chunk[..read_length]) else {
+            return HeaderProbe::Invalid;
+        };
         if bytes_read == 0 {
             let line = String::from_utf8_lossy(&pending).into_owned();
-            return header_candidate(&line).unwrap_or(None);
+            return match header_candidate(&line) {
+                Some(Some(header)) => HeaderProbe::Found(header),
+                _ => HeaderProbe::Invalid,
+            };
         }
         scanned += bytes_read;
         pending.extend_from_slice(&chunk[..bytes_read]);
@@ -758,16 +771,60 @@ pub fn read_session_header(file_path: &str) -> Option<Value> {
             let line: Vec<u8> = pending.drain(..=newline).collect();
             let line = String::from_utf8_lossy(&line).into_owned();
             if let Some(candidate) = header_candidate(line.trim_end_matches(['\n', '\r'])) {
-                return candidate;
+                return match candidate {
+                    Some(header) => HeaderProbe::Found(header),
+                    None => HeaderProbe::Invalid,
+                };
             }
         }
     }
     let mut probe = [0u8; 1];
-    if file.read(&mut probe).ok()? == 0 {
-        let line = String::from_utf8_lossy(&pending).into_owned();
-        return header_candidate(&line).unwrap_or(None);
+    match file.read(&mut probe) {
+        Ok(0) => {
+            let line = String::from_utf8_lossy(&pending).into_owned();
+            match header_candidate(&line) {
+                Some(Some(header)) => HeaderProbe::Found(header),
+                _ => HeaderProbe::Invalid,
+            }
+        }
+        Ok(_) => HeaderProbe::Inconclusive,
+        Err(_) => HeaderProbe::Invalid,
     }
-    None
+}
+
+pub fn read_session_header(file_path: &str) -> Option<Value> {
+    match probe_session_header(file_path) {
+        HeaderProbe::Found(header) => Some(header),
+        HeaderProbe::Invalid | HeaderProbe::Inconclusive => None,
+    }
+}
+
+/// Reads the session header using the bounded 1 MiB probe first, falling back to a streaming
+/// line-by-line scan only when the probe is inconclusive (e.g. >1 MiB of leading blank/malformed
+/// lines or an oversized header). Stops on the very first parsable record without loading the rest
+/// of the file.
+pub fn read_session_header_streaming(file_path: &str) -> Option<Value> {
+    match probe_session_header(file_path) {
+        HeaderProbe::Found(header) => return Some(header),
+        HeaderProbe::Invalid => return None,
+        HeaderProbe::Inconclusive => {}
+    }
+    let file = std::fs::File::open(file_path).ok()?;
+    let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_until(b'\n', &mut buffer) {
+            Ok(0) => return None,
+            Ok(_) => {
+                let line = String::from_utf8_lossy(&buffer);
+                if let Some(candidate) = header_candidate(line.trim_end_matches(['\n', '\r'])) {
+                    return candidate;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 fn header_candidate(line: &str) -> Option<Option<Value>> {
@@ -819,7 +876,7 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
 }
 
 fn header_candidate_file(path: &str) -> Option<Option<Value>> {
-    read_session_header(path).map(Some)
+    read_session_header_streaming(path).map(Some)
 }
 
 pub fn resolve_moved_session_path(path: &str) -> String {
@@ -1539,8 +1596,7 @@ impl SessionManager {
         // PERF-DIVERGENCE(senpi session-manager.ts): like upstream's readSessionHeader, open reads only the
         // header for its cwd and hold; set_session_file below is the one full load (the port used to parse
         // the whole file twice). A header past the scan limit falls back to a full read, as upstream does.
-        let header = read_session_header(&resolved_path)
-            .or_else(|| load_entries_from_file(&resolved_path).into_iter().next());
+        let header = read_session_header_streaming(&resolved_path);
         let header_cwd = header
             .as_ref()
             .and_then(|header| header.get("cwd"))
@@ -3922,11 +3978,19 @@ impl SessionManager {
     }
 
     /// Visits every entry on the current branch in root-to-leaf order without materializing
-    /// spilled string payloads.
+    /// spilled string payloads. Falls back to the full on-disk history (still unmaterialized) when
+    /// the in-memory mirror is trimmed so pre-compaction branch entries are never missed.
     pub fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         let Some(leaf_id) = self.leaf_id.as_deref() else {
             return;
         };
+        if self.mirror_trimmed && self.session_file.is_some() {
+            let full = self.load_full_history_entries();
+            for entry in build_session_path(&full, Some(leaf_id)) {
+                visit(&entry);
+            }
+            return;
+        }
         for entry in self.resident_path_refs(Some(leaf_id)) {
             visit(entry);
         }

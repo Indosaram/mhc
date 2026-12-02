@@ -16313,11 +16313,7 @@ pub fn missing_session_cwd_issue(
     if !std::path::Path::new(path).exists() {
         return None;
     }
-    let header = maho_core::session_manager::read_session_header(path).or_else(|| {
-        maho_core::session_manager::load_entries_from_file(path)
-            .into_iter()
-            .next()
-    })?;
+    let header = maho_core::session_manager::read_session_header_streaming(path)?;
     let session_cwd = header
         .get("cwd")
         .and_then(serde_json::Value::as_str)?

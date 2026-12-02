@@ -98,6 +98,7 @@ pub async fn run(
     migrated_providers: Vec<String>,
     model_fallback_message: Option<String>,
     startup_benchmark: bool,
+    retention_warning_task: Option<tokio::task::JoinHandle<Option<String>>>,
 ) -> Result<(), String> {
     use maho_interactive::{
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
@@ -110,6 +111,14 @@ pub async fn run(
             let _ = version_sender.send(StartupNotice::NewVersion(release));
         }
     });
+    if let Some(task) = retention_warning_task {
+        let retention_sender = notice_sender.clone();
+        tokio::spawn(async move {
+            if let Ok(Some(warning)) = task.await {
+                let _ = retention_sender.send(StartupNotice::Warning(warning));
+            }
+        });
+    }
     let theme_setting = parsed
         .use_theme
         .clone()

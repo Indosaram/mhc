@@ -134,6 +134,7 @@ impl<'de> de::Deserialize<'de> for ContentTextBlock {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut kind: Option<String> = None;
                 let mut text: Option<String> = None;
+                let mut skipped_text = false;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "type" => {
@@ -141,12 +142,19 @@ impl<'de> de::Deserialize<'de> for ContentTextBlock {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                            if skipped_text && kind.as_deref() == Some("text") {
+                                return Err(de::Error::custom("duplicate type after skipped text"));
+                            }
                         }
                         "text" if kind.as_deref().is_none_or(|kind| kind == "text") => {
                             text = match map.next_value::<Value>()? {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                        }
+                        "text" => {
+                            skipped_text = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
@@ -208,6 +216,7 @@ impl<'de> de::Deserialize<'de> for RawMessage {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut role: Option<String> = None;
                 let mut has_content = false;
+                let mut skipped_content = false;
                 let mut text = String::new();
                 let mut timestamp: Option<i64> = None;
                 while let Some(key) = map.next_key::<String>()? {
@@ -217,12 +226,22 @@ impl<'de> de::Deserialize<'de> for RawMessage {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                            if skipped_content
+                                && matches!(role.as_deref(), Some("user" | "assistant"))
+                            {
+                                return Err(de::Error::custom(
+                                    "duplicate role after skipped content",
+                                ));
+                            }
                         }
                         "content" => {
                             has_content = true;
                             let collect_text = role
                                 .as_deref()
                                 .is_none_or(|role| role == "user" || role == "assistant");
+                            if !collect_text {
+                                skipped_content = true;
+                            }
                             text = map.next_value_seed(MessageContentExtractor { collect_text })?;
                         }
                         "timestamp" => {
@@ -331,6 +350,10 @@ impl<'de> de::Deserialize<'de> for FastLineRecord {
                 let mut name: Option<String> = None;
                 let mut entry_timestamp: Option<String> = None;
                 let mut message: Option<RawMessage> = None;
+                let mut skipped_data = false;
+                let mut skipped_name = false;
+                let mut skipped_timestamp = false;
+                let mut skipped_message = false;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "type" => {
@@ -338,12 +361,27 @@ impl<'de> de::Deserialize<'de> for FastLineRecord {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                            if (skipped_data && kind.as_deref() == Some("custom"))
+                                || (skipped_name && kind.as_deref() == Some("session_info"))
+                                || ((skipped_timestamp || skipped_message)
+                                    && kind.as_deref() == Some("message"))
+                            {
+                                return Err(de::Error::custom(
+                                    "duplicate type after skipped payload",
+                                ));
+                            }
                         }
                         "customType" => {
                             custom_type = match map.next_value::<Value>()? {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                            if skipped_data && custom_type.as_deref() == Some("repository-identity")
+                            {
+                                return Err(de::Error::custom(
+                                    "duplicate customType after skipped data",
+                                ));
+                            }
                         }
                         "data"
                             if kind.as_deref().is_none_or(|kind| kind == "custom")
@@ -353,11 +391,19 @@ impl<'de> de::Deserialize<'de> for FastLineRecord {
                         {
                             data = Some(map.next_value::<Value>()?);
                         }
+                        "data" => {
+                            skipped_data = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
                         "name" if kind.as_deref().is_none_or(|kind| kind == "session_info") => {
                             name = match map.next_value::<Value>()? {
                                 Value::String(value) => Some(value),
                                 _ => None,
                             };
+                        }
+                        "name" => {
+                            skipped_name = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                         "timestamp" if kind.as_deref().is_none_or(|kind| kind == "message") => {
                             entry_timestamp = match map.next_value::<Value>()? {
@@ -365,8 +411,16 @@ impl<'de> de::Deserialize<'de> for FastLineRecord {
                                 _ => None,
                             };
                         }
+                        "timestamp" => {
+                            skipped_timestamp = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
                         "message" if kind.as_deref().is_none_or(|kind| kind == "message") => {
                             message = Some(map.next_value::<RawMessage>()?);
+                        }
+                        "message" => {
+                            skipped_message = true;
+                            let _ = map.next_value::<IgnoredAny>()?;
                         }
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
@@ -642,5 +696,22 @@ mod tests {
         assert_eq!(summary.first_user_message, "asked");
         assert_eq!(summary.all_messages_text, "asked answered");
         assert_eq!(summary.last_activity_time, Some(25));
+    }
+
+    #[test]
+    fn streaming_decoder_falls_back_on_duplicate_keys_matching_value_last_key_wins() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let content = [
+            json!({ "type": "session", "id": "s1", "cwd": "/w" }).to_string(),
+            // Duplicate "role": toolResult skips content on first pass, then later "role":"user"
+            // triggers fallback to Value decoding so last-key-wins semantics are preserved.
+            r#"{"type":"message","message":{"role":"toolResult","content":"recovered","role":"user","timestamp":42}}"#.to_owned(),
+        ]
+        .join("\n");
+        let summary = read_session_summary(&write(tmp.path(), &content)).expect("summary");
+        assert_eq!(summary.message_count, 1);
+        assert_eq!(summary.first_user_message, "recovered");
+        assert_eq!(summary.all_messages_text, "recovered");
+        assert_eq!(summary.last_activity_time, Some(42));
     }
 }

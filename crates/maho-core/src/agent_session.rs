@@ -12732,11 +12732,7 @@ impl AgentSession {
         path: &str,
         cwd_override: Option<&str>,
     ) -> Result<bool, SessionSwitchFailure> {
-        let header = crate::session_manager::read_session_header(path).or_else(|| {
-            crate::session_manager::load_entries_from_file(path)
-                .into_iter()
-                .next()
-        });
+        let header = crate::session_manager::read_session_header_streaming(path);
         if header
             .as_ref()
             .and_then(|entry| entry.get("type"))
@@ -21139,16 +21135,6 @@ impl AgentSession {
         }
         self.with_session_manager_mut(|manager| manager.dispose());
         maho_tool_child::allocator::reclaim_unused_heap();
-    }
-
-    /// Awaits any background tool-child and in-process dispatcher close started by [`Self::dispose`],
-    /// so bounded quit teardown can finish child shutdown within its budget instead of leaving it to
-    /// the post-session blocking grace.
-    pub async fn wait_for_tool_child_closed(&self) {
-        let closed = lock(&self.tool_child_closed).clone();
-        if let Some(closed) = closed {
-            closed.await;
-        }
     }
 
     /// Reserve a global order for input temporarily owned outside the native queues.

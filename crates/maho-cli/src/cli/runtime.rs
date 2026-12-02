@@ -506,41 +506,28 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     );
     // Opt-in retention: only the default sessions root is pruned, never a custom --session-dir.
     // Validate synchronously so invalid settings emit startup diagnostics, then offload the
-    // directory walk to a blocking worker so startup never stalls on thousands of session files.
-    if session_dir.is_none() {
-        match maho_core::session_manager::parse_retention_days(
+    // directory walk to a blocking worker and still surface operational failures via runtime
+    // diagnostics or the live warning channel.
+    let mut retention_task = if session_dir.is_none() {
+        let root = std::path::PathBuf::from(maho_core::config::get_agent_dir()).join("sessions");
+        match spawn_startup_retention_prune(
             settings.get_number("sessionRetentionDays"),
+            manager.session_file(),
+            root,
         ) {
-            Ok(Some(days)) => {
-                let keep = manager.session_file().map(str::to_owned);
-                let root =
-                    std::path::PathBuf::from(maho_core::config::get_agent_dir()).join("sessions");
-                tokio::task::spawn_blocking(move || {
-                    let keep_path = keep.as_deref().unwrap_or_default();
-                    match maho_core::session_manager::prune_sessions(
-                        &root,
-                        days,
-                        std::path::Path::new(keep_path),
-                        std::time::SystemTime::now(),
-                    ) {
-                        Ok(count) => maho_core::hidden_stdout_log::append_debug_note(&format!(
-                            "session retention pruned {count} session file(s) older than {days} day(s)"
-                        )),
-                        Err(error) => {
-                            maho_core::hidden_stdout_log::append_debug_note(&format!(
-                                "Session retention failed for {}: {error}",
-                                root.display()
-                            ));
-                        }
-                    }
-                });
+            Ok(task) => task,
+            Err(warning) => {
+                runtime_diagnostics.push(
+                    maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(
+                        warning,
+                    ),
+                );
+                None
             }
-            Ok(None) => {}
-            Err(warning) => runtime_diagnostics.push(
-                maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(warning),
-            ),
         }
-    }
+    } else {
+        None
+    };
     if let Some(warning) = manager.retention_lock_error() {
         runtime_diagnostics
             .push(maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(warning));
@@ -664,6 +651,15 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
             error.extension_path, error.error
         ))
     }));
+    if retention_task
+        .as_ref()
+        .is_some_and(tokio::task::JoinHandle::is_finished)
+        && let Some(task) = retention_task.take()
+        && let Ok(Some(warning)) = task.await
+    {
+        runtime_diagnostics
+            .push(maho_core::settings_diagnostics::AgentSessionRuntimeDiagnostic::warning(warning));
+    }
     if mode != AppMode::Interactive {
         runtime_diagnostics.extend(
             collect_auth_diagnostics(
@@ -1025,6 +1021,15 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         };
         start_usage_polling(&agent_dir, report);
     }
+    if mode != AppMode::Interactive
+        && let Some(task) = retention_task.take()
+    {
+        tokio::spawn(async move {
+            if let Ok(Some(warning)) = task.await {
+                maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
+            }
+        });
+    }
     let run = async {
         // `--print-prompt-sizes` is a report-and-exit flag: it composes the prompt with extensions
         // bound in sizes-only mode and prints a JSON measurement, never opening a turn. It is handled
@@ -1194,6 +1199,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                     migrations.migrated_auth_providers.clone(),
                     model_fallback_message.clone(),
                     startup_benchmark,
+                    retention_task.take(),
                 )
                 .await
                 .map(|()| 0)
@@ -1239,7 +1245,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     let quit_cleanup = async {
         session.emit_session_shutdown_for_quit(true).await;
         session.dispose().await;
-        session.wait_for_tool_child_closed().await;
+        session.when_tool_child_closed().await;
     };
     if !run_bounded_quit_cleanup_within(quit_cleanup_cap, quit_cleanup).await {
         maho_core::hidden_stdout_log::append_debug_note(&format!(
@@ -1268,55 +1274,76 @@ pub enum ResolvedSession {
     NotFound(String),
 }
 
+/// Validates `sessionRetentionDays` synchronously and spawns the directory walk on a blocking
+/// worker so startup never stalls on large session directories, while returning any operational
+/// failure warning for runtime diagnostics / live UI delivery.
+fn spawn_startup_retention_prune(
+    setting: Option<f64>,
+    keep: Option<&str>,
+    root: std::path::PathBuf,
+) -> Result<Option<tokio::task::JoinHandle<Option<String>>>, String> {
+    let Some(days) = maho_core::session_manager::parse_retention_days(setting)? else {
+        return Ok(None);
+    };
+    let keep = keep.map(str::to_owned);
+    Ok(Some(tokio::task::spawn_blocking(move || {
+        let keep_path = keep.as_deref().unwrap_or_default();
+        match maho_core::session_manager::prune_sessions(
+            &root,
+            days,
+            std::path::Path::new(keep_path),
+            std::time::SystemTime::now(),
+        ) {
+            Ok(count) => {
+                maho_core::hidden_stdout_log::append_debug_note(&format!(
+                    "session retention pruned {count} session file(s) older than {days} day(s)"
+                ));
+                None
+            }
+            Err(error) => {
+                let message = format!("Session retention failed for {}: {error}", root.display());
+                maho_core::hidden_stdout_log::append_debug_note(&message);
+                Some(message)
+            }
+        }
+    })))
+}
+
 /// senpi `findLocalSessionByExactId`.
 pub fn find_local_session_by_exact_id(
     session_id: &str,
     cwd: &str,
     session_dir: Option<&str>,
 ) -> Option<String> {
+    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
     let options = maho_core::paths::PathInputOptions::default();
-    let (dirs, filter_cwd) = match session_dir {
-        Some(dir) => (
-            vec![std::path::PathBuf::from(maho_core::paths::normalize_path(
-                dir, &options,
-            ))],
-            None,
-        ),
+    let scopes = match session_dir {
+        Some(dir) => vec![SessionLookupScope {
+            dir: std::path::PathBuf::from(maho_core::paths::normalize_path(dir, &options)),
+            filter_cwd: None,
+            is_shared: false,
+        }],
         None => {
-            let mut dirs = vec![std::path::PathBuf::from(
-                maho_core::session_manager::get_default_session_dir(cwd),
-            )];
-            dirs.extend(
+            let mut scopes = vec![SessionLookupScope {
+                dir: std::path::PathBuf::from(maho_core::session_manager::get_default_session_dir(
+                    cwd,
+                )),
+                filter_cwd: None,
+                is_shared: false,
+            }];
+            scopes.extend(
                 maho_core::shared_session_stores::shared_session_store_dirs(None)
                     .into_iter()
-                    .map(std::path::PathBuf::from),
+                    .map(|dir| SessionLookupScope {
+                        dir: std::path::PathBuf::from(dir),
+                        filter_cwd: Some(cwd.to_owned()),
+                        is_shared: true,
+                    }),
             );
-            (dirs, Some(cwd))
+            scopes
         }
     };
-    if let Some(dir) = dirs.first()
-        && filter_cwd.is_some()
-        && let Some((path, _)) = maho_core::session_discovery::find_session_by_id_in_dirs(
-            std::slice::from_ref(dir),
-            session_id,
-            true,
-            None,
-        )
-    {
-        return Some(path);
-    }
-    let search_dirs = if filter_cwd.is_some() {
-        &dirs[1..]
-    } else {
-        &dirs[..]
-    };
-    maho_core::session_discovery::find_session_by_id_in_dirs(
-        search_dirs,
-        session_id,
-        true,
-        filter_cwd,
-    )
-    .map(|(path, _)| path)
+    find_session_by_id_in_scopes(&scopes, session_id, true).map(|(path, _)| path)
 }
 
 /// senpi `resolveSessionPath`: a path is resolved against `cwd`; otherwise the argument is an id or
@@ -1326,6 +1353,7 @@ pub fn resolve_session_path(
     cwd: &str,
     session_dir: Option<&str>,
 ) -> ResolvedSession {
+    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
     if session_arg.contains('/') || session_arg.contains('\\') || session_arg.ends_with(".jsonl") {
         return ResolvedSession::Path(maho_core::paths::resolve_path(
             session_arg,
@@ -1339,64 +1367,66 @@ pub fn resolve_session_path(
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
     let filter_cwd = session_dir.is_some()
         && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
-    if let Some((path, _)) = maho_core::session_discovery::find_session_by_id_in_dirs(
-        &[std::path::PathBuf::from(&local_dir)],
-        session_arg,
-        false,
-        filter_cwd.then_some(cwd),
-    ) {
-        return ResolvedSession::Local(path);
-    }
+    let mut local_scopes = vec![SessionLookupScope {
+        dir: std::path::PathBuf::from(&local_dir),
+        filter_cwd: filter_cwd.then(|| cwd.to_owned()),
+        is_shared: false,
+    }];
     if !filter_cwd {
-        let store_dirs: Vec<std::path::PathBuf> =
+        local_scopes.extend(
             maho_core::shared_session_stores::shared_session_store_dirs(None)
                 .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect();
-        if !store_dirs.is_empty()
-            && let Some((path, _)) = maho_core::session_discovery::find_session_by_id_in_dirs(
-                &store_dirs,
-                session_arg,
-                false,
-                Some(cwd),
-            )
-        {
-            return ResolvedSession::Local(path);
-        }
+                .map(|dir| SessionLookupScope {
+                    dir: std::path::PathBuf::from(dir),
+                    filter_cwd: Some(cwd.to_owned()),
+                    is_shared: true,
+                }),
+        );
     }
-    let global_dirs: Vec<std::path::PathBuf> = match session_dir {
-        Some(dir) => vec![std::path::PathBuf::from(maho_core::paths::normalize_path(
-            dir, &options,
-        ))],
+    if let Some((path, _)) = find_session_by_id_in_scopes(&local_scopes, session_arg, false) {
+        return ResolvedSession::Local(path);
+    }
+    let global_scopes: Vec<SessionLookupScope> = match session_dir {
+        Some(dir) => vec![SessionLookupScope {
+            dir: std::path::PathBuf::from(maho_core::paths::normalize_path(dir, &options)),
+            filter_cwd: None,
+            is_shared: false,
+        }],
         None => {
-            let mut dirs: Vec<std::path::PathBuf> =
+            let mut scopes: Vec<SessionLookupScope> =
                 std::fs::read_dir(maho_core::config::get_sessions_dir())
                     .map(|entries| {
                         entries
                             .filter_map(Result::ok)
                             .map(|entry| entry.path())
                             .filter(|path| path.is_dir())
+                            .map(|dir| SessionLookupScope {
+                                dir,
+                                filter_cwd: None,
+                                is_shared: false,
+                            })
                             .collect()
                     })
                     .unwrap_or_default();
-            let seen: std::collections::HashSet<String> = dirs
+            let seen: std::collections::HashSet<String> = scopes
                 .iter()
-                .map(|path| path.to_string_lossy().into_owned())
+                .map(|scope| scope.dir.to_string_lossy().into_owned())
                 .collect();
             for dir in maho_core::shared_session_stores::shared_session_store_dirs(None) {
                 if !seen.contains(&dir) {
-                    dirs.push(std::path::PathBuf::from(dir));
+                    scopes.push(SessionLookupScope {
+                        dir: std::path::PathBuf::from(dir),
+                        filter_cwd: None,
+                        is_shared: true,
+                    });
                 }
             }
-            dirs
+            scopes
         }
     };
-    if let Some((path, session_cwd)) = maho_core::session_discovery::find_session_by_id_in_dirs(
-        &global_dirs,
-        session_arg,
-        false,
-        None,
-    ) {
+    if let Some((path, session_cwd)) =
+        find_session_by_id_in_scopes(&global_scopes, session_arg, false)
+    {
         return ResolvedSession::Global {
             path,
             cwd: session_cwd,
@@ -1652,5 +1682,22 @@ mod quit_cleanup_tests {
     async fn a_finished_teardown_is_reported_as_finished() {
         let finished = run_bounded_quit_cleanup_within(Duration::from_secs(30), async {}).await;
         assert!(finished);
+    }
+
+    #[tokio::test]
+    async fn background_retention_prune_surfaces_operational_failure_warning() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_root = tmp.path().join("does-not-exist");
+        let task = super::spawn_startup_retention_prune(Some(30.0), None, missing_root.clone())
+            .expect("valid retention setting")
+            .expect("prune task spawned");
+        let warning = task
+            .await
+            .expect("blocking task completed")
+            .expect("failure warning surfaced");
+        assert!(
+            warning.contains("Session retention failed for"),
+            "unexpected warning: {warning}"
+        );
     }
 }
