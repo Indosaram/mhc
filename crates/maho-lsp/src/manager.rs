@@ -396,9 +396,13 @@ impl LspManager {
             .drain()
             .map(|(_, slot)| slot.client)
             .collect();
+        let mut set = tokio::task::JoinSet::new();
         for client in clients {
-            client.stop().await;
+            set.spawn(async move {
+                client.stop().await;
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 }
 

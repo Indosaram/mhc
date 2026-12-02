@@ -154,6 +154,9 @@ impl SessionSummaryIndex {
     /// appended one line each; the file is rewritten instead when it is unusable, or when its entry bytes
     /// exceed twice the live entries' bytes (superseded, torn, removed and over-budget lines are dead).
     pub fn persist(&mut self, present_files: &[String]) {
+        if self.loaded.is_none() && !self.recorded.is_empty() {
+            let _ = self.loaded();
+        }
         let Some(loaded) = self.loaded.take() else {
             return;
         };

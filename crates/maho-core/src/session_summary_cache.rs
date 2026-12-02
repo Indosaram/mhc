@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chrono::{DateTime, Utc};
 
 use crate::session_summary::{SessionSummary, read_session_summary};
+use crate::session_summary_index::SessionSummaryIndex;
 use crate::session_summary_lru::{FileStamp, SessionSummaryLru, SummaryCacheBudget, SummaryEntry};
 
 pub const SESSION_SUMMARY_CACHE_LIMIT: usize = 4096;
@@ -47,6 +48,16 @@ fn mtime_of(metadata: &std::fs::Metadata) -> DateTime<Utc> {
 /// Exact summary of one session file, reusing the cached summary when the file's size and mtime are
 /// unchanged since it was read. A file that cannot be stat'ed or read drops its cache entry.
 pub fn read_cached_session_summary(file_path: &str) -> Option<CachedSessionSummary> {
+    read_cached_session_summary_with_index(file_path, None)
+}
+
+/// Same as [`read_cached_session_summary`], checking a per-directory on-disk
+/// [`SessionSummaryIndex`] as the L2 cache behind the in-memory LRU and recording misses back into
+/// it.
+pub fn read_cached_session_summary_with_index(
+    file_path: &str,
+    index: Option<&Mutex<SessionSummaryIndex>>,
+) -> Option<CachedSessionSummary> {
     let key = std::fs::canonicalize(file_path)
         .map(crate::paths::strip_verbatim_prefix)
         .map(|path| path.to_string_lossy().into_owned())
@@ -80,7 +91,31 @@ pub fn read_cached_session_summary(file_path: &str) -> Option<CachedSessionSumma
         });
     }
 
+    if let Some(index) = index
+        && let Some(indexed) = index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(file_path, stamp)
+    {
+        let summary = Arc::new(indexed);
+        lock().retain(
+            &key,
+            SummaryEntry {
+                stamp,
+                summary: Arc::clone(&summary),
+                mtime,
+            },
+        );
+        return Some(CachedSessionSummary { summary, mtime });
+    }
+
     let summary = Arc::new(read_session_summary(file_path)?);
+    if let Some(index) = index {
+        index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(file_path, stamp, (*summary).clone());
+    }
     lock().retain(
         &key,
         SummaryEntry {

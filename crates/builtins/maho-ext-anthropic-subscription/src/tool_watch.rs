@@ -177,9 +177,28 @@ pub fn register(
                     if event.kind() == EventKind::SessionShutdown {
                         watch.delete_session(&session);
                     } else {
-                        let entries: Vec<_> = ctx
-                            .session_manager
-                            .get_branch()
+                        // `ToolWatch::track` retains at most 256 distinct tool executions, so
+                        // stop materializing once the newest 256 distinct tool ids are covered.
+                        let mut seen_ids = std::collections::HashSet::<String>::new();
+                        let (_, tail) = ctx.session_manager.get_branch_tail(0, &mut |data| {
+                            let id = if data["type"] == "message"
+                                && data["message"]["role"] == "toolResult"
+                            {
+                                data["message"]["toolCallId"].as_str()
+                            } else if data["type"] == "custom"
+                                && data["customType"] == TOOL_WATCH_CUSTOM_TYPE
+                                && data["data"]["type"] == "tool_execution_end"
+                            {
+                                data["data"]["toolCallId"].as_str()
+                            } else {
+                                None
+                            };
+                            if let Some(id) = id {
+                                seen_ids.insert(id.to_owned());
+                            }
+                            seen_ids.len() >= 256
+                        });
+                        let entries: Vec<_> = tail
                             .into_iter()
                             .map(|entry| {
                                 let mut data = entry.data;

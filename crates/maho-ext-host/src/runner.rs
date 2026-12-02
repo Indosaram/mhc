@@ -2428,53 +2428,15 @@ impl ExtensionRunner {
     ) -> Result<EventResult, ExtensionFailure> {
         self.runtime.assert_active()?;
         let kind = event.kind();
+        if kind == EventKind::SessionShutdown {
+            return Box::pin(self.dispatch_session_shutdown(event)).await;
+        }
         let mut result = EventResult::None;
         let mut boundary = maho_ext_api::BoundaryResult::default();
-        if kind == EventKind::SessionShutdown
-            && self.has_handlers(kind)
-            && let Some(resolve) = &self.shutdown_budget
-        {
-            (self.shutdown_warn_ms, self.shutdown_timeout_ms) = resolve();
-        }
-        let quit_deadline = match &event {
-            ExtensionEvent::SessionShutdown(shutdown) if shutdown.reason == SessionReason::Quit => {
-                let requested = self
-                    .process_exit_requested_at
-                    .lock()
-                    .ok()
-                    .and_then(|requested| *requested);
-                let total = self
-                    .shutdown_quit_budget
-                    .as_ref()
-                    .map_or(2_000, |resolve| resolve());
-                requested.filter(|_| total > 0).map(|requested| {
-                    shutdown_quit_budget::QuitDeadline::new(
-                        total,
-                        std::time::Instant::now,
-                        requested,
-                    )
-                })
-            }
-            _ => None,
-        };
-        let (base_warn_ms, base_timeout_ms) = (self.shutdown_warn_ms, self.shutdown_timeout_ms);
         let budgeted = self.handler_budget_for(kind);
         for (path, handler) in self.handlers(kind) {
             let context = self.create_context_for_extension(Some(&path))?;
-            let mut ends_at_quit_deadline = false;
-            if let Some(deadline) = &quit_deadline {
-                let quit = deadline.budget_for(shutdown_quit_budget::HandlerBudget {
-                    warn_ms: base_warn_ms,
-                    timeout_ms: base_timeout_ms,
-                });
-                (self.shutdown_warn_ms, self.shutdown_timeout_ms) =
-                    (quit.budget.warn_ms, quit.budget.timeout_ms);
-                ends_at_quit_deadline = quit.ends_at_quit_deadline;
-            }
-            let handled = if kind == EventKind::SessionShutdown {
-                self.run_shutdown(&path, &mut event, &context, &handler, ends_at_quit_deadline)
-                    .await
-            } else if let Some((budget, waits, scope)) = &budgeted {
+            let handled = if let Some((budget, waits, scope)) = &budgeted {
                 let outcome = handler_budget::run_budgeted_handler(
                     &path,
                     kind.as_str(),
@@ -2537,9 +2499,6 @@ impl ExtensionRunner {
                 Err(error) => self.report(&path, kind, error),
             }
         }
-        if quit_deadline.is_some() {
-            (self.shutdown_warn_ms, self.shutdown_timeout_ms) = (base_warn_ms, base_timeout_ms);
-        }
         if let ExtensionEvent::AgentBeforeSettle {
             entries,
             should_continue,
@@ -2562,6 +2521,122 @@ impl ExtensionRunner {
         }
         Ok(result)
     }
+    async fn dispatch_session_shutdown(
+        &mut self,
+        event: ExtensionEvent,
+    ) -> Result<EventResult, ExtensionFailure> {
+        let kind = EventKind::SessionShutdown;
+        if self.has_handlers(kind)
+            && let Some(resolve) = &self.shutdown_budget
+        {
+            (self.shutdown_warn_ms, self.shutdown_timeout_ms) = resolve();
+        }
+        let quit_deadline = match &event {
+            ExtensionEvent::SessionShutdown(shutdown) if shutdown.reason == SessionReason::Quit => {
+                let requested = self
+                    .process_exit_requested_at
+                    .lock()
+                    .ok()
+                    .and_then(|requested| *requested);
+                let total = self
+                    .shutdown_quit_budget
+                    .as_ref()
+                    .map_or(2_000, |resolve| resolve());
+                requested.filter(|_| total > 0).map(|requested| {
+                    shutdown_quit_budget::QuitDeadline::new(
+                        total,
+                        std::time::Instant::now,
+                        requested,
+                    )
+                })
+            }
+            _ => None,
+        };
+        let (base_warn_ms, base_timeout_ms) = (self.shutdown_warn_ms, self.shutdown_timeout_ms);
+        let mut groups: Vec<(String, Vec<ExtensionHandler>)> = Vec::new();
+        for (path, handler) in self.handlers(kind) {
+            if let Some((_, list)) = groups.iter_mut().find(|(existing, _)| *existing == path) {
+                list.push(handler);
+            } else {
+                groups.push((path, vec![handler]));
+            }
+        }
+        let mut prepared = Vec::with_capacity(groups.len());
+        for (path, handlers) in groups {
+            let context = self.create_context_for_extension(Some(&path))?;
+            prepared.push((path, context, handlers));
+        }
+        let warning_listener = self.warning_listener.clone();
+        let runtime = self.runtime.clone();
+        let futures: Vec<ShutdownGroupFuture<'_>> = prepared
+            .into_iter()
+            .map(|(path, context, handlers)| {
+                let warning_listener = warning_listener.clone();
+                let runtime = runtime.clone();
+                let quit_deadline = quit_deadline.as_ref();
+                let mut group_event = event.clone();
+                let future: ShutdownGroupFuture<'_> = Box::pin(async move {
+                    let mut group_warnings = Vec::new();
+                    let mut group_errors = Vec::new();
+                    for handler in handlers {
+                        let (warn_ms, timeout_ms, ends_at_quit_deadline) = if let Some(deadline) =
+                            quit_deadline
+                        {
+                            let quit = deadline.budget_for(shutdown_quit_budget::HandlerBudget {
+                                warn_ms: base_warn_ms,
+                                timeout_ms: base_timeout_ms,
+                            });
+                            (
+                                quit.budget.warn_ms,
+                                quit.budget.timeout_ms,
+                                quit.ends_at_quit_deadline,
+                            )
+                        } else {
+                            (base_warn_ms, base_timeout_ms, false)
+                        };
+                        let outcome = Box::pin(run_shutdown_handler(
+                            &path,
+                            &mut group_event,
+                            &context,
+                            &handler,
+                            warn_ms,
+                            timeout_ms,
+                            ends_at_quit_deadline,
+                            warning_listener.as_ref(),
+                            &mut group_warnings,
+                        ))
+                        .await;
+                        if let Err(active_err) = runtime.assert_active() {
+                            return (path, group_warnings, group_errors, Err(active_err));
+                        }
+                        if let Err(error) = outcome {
+                            group_errors.push(error);
+                        }
+                    }
+                    (path, group_warnings, group_errors, Ok(()))
+                });
+                future
+            })
+            .collect();
+        let results = join_all_pinned(futures).await;
+        let mut active_failure: Option<ExtensionFailure> = None;
+        for (path, warnings, errors, active) in results {
+            self.warnings.extend(warnings);
+            for error in errors {
+                self.report(&path, kind, error);
+            }
+            if active_failure.is_none()
+                && let Err(err) = active
+            {
+                active_failure = Some(err);
+            }
+        }
+        if let Some(error) = active_failure {
+            return Err(error);
+        }
+        self.runtime.assert_active()?;
+        Ok(EventResult::None)
+    }
     async fn run_shutdown(
         &mut self,
         path: &str,
@@ -2570,47 +2645,18 @@ impl ExtensionRunner {
         handler: &ExtensionHandler,
         ends_at_quit_deadline: bool,
     ) -> Result<EventResult, ExtensionFailure> {
-        let started_at = std::time::Instant::now();
-        let signal = AbortSignal::default();
-        match event {
-            ExtensionEvent::SessionShutdown(shutdown) => shutdown.signal = Some(signal.clone()),
-            ExtensionEvent::SessionMoveExport {
-                signal: current, ..
-            }
-            | ExtensionEvent::SessionMoveImport {
-                signal: current, ..
-            } => *current = signal.clone(),
-            _ => {}
-        }
-        let future = handler(event, context);
-        tokio::pin!(future);
-        let warn = tokio::time::sleep(Duration::from_millis(self.shutdown_warn_ms));
-        tokio::pin!(warn);
-        let cap = tokio::time::sleep(Duration::from_millis(self.shutdown_timeout_ms));
-        tokio::pin!(cap);
-        let mut warned = false;
-        loop {
-            tokio::select! {
-                result = &mut future => return result,
-                () = &mut warn, if self.shutdown_warn_ms > 0 && !warned => {
-                    warned = true;
-                    let cap_note = if self.shutdown_timeout_ms > 0 { format!(" (hard cap {}ms)", self.shutdown_timeout_ms) } else { String::new() };
-                    let message = format!("Extension {path} is still running its session_shutdown handler after {}ms{cap_note}.", self.shutdown_warn_ms);
-                    if let Some(listener) = &self.warning_listener { listener(&message); }
-                    self.warnings.push(message);
-                }
-                () = &mut cap, if self.shutdown_timeout_ms > 0 => {
-                    signal.abort();
-                    if ends_at_quit_deadline {
-                        let message = format!("Extension {path} session_shutdown handler overran the quit budget after {}ms; quitting without it.", started_at.elapsed().as_millis());
-                        if let Some(listener) = &self.warning_listener { listener(&message); }
-                        self.warnings.push(message);
-                        return Ok(EventResult::None);
-                    }
-                    return Err(ExtensionFailure::new(format!("handler timed out after {}ms", self.shutdown_timeout_ms)));
-                }
-            }
-        }
+        run_shutdown_handler(
+            path,
+            event,
+            context,
+            handler,
+            self.shutdown_warn_ms,
+            self.shutdown_timeout_ms,
+            ends_at_quit_deadline,
+            self.warning_listener.as_ref(),
+            &mut self.warnings,
+        )
+        .await
     }
     pub async fn emit_session_move(
         &mut self,
@@ -3827,6 +3873,92 @@ fn hook_status_message(path: &str, hook_name: ToolHookName) -> String {
                 .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path));
             let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
             bounded_status(&format!("running {name}"))
+        }
+    }
+}
+
+type ShutdownGroupOutcome = (
+    String,
+    Vec<String>,
+    Vec<ExtensionFailure>,
+    Result<(), ExtensionFailure>,
+);
+type ShutdownGroupFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ShutdownGroupOutcome> + Send + 'a>>;
+
+async fn join_all_pinned(mut pinned: Vec<ShutdownGroupFuture<'_>>) -> Vec<ShutdownGroupOutcome> {
+    let mut outputs: Vec<Option<ShutdownGroupOutcome>> = (0..pinned.len()).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for (future, slot) in pinned.iter_mut().zip(outputs.iter_mut()) {
+            if slot.is_none() {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => *slot = Some(value),
+                    std::task::Poll::Pending => all_done = false,
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_shutdown_handler(
+    path: &str,
+    event: &mut ExtensionEvent,
+    context: &ExtensionContext,
+    handler: &ExtensionHandler,
+    warn_ms: u64,
+    timeout_ms: u64,
+    ends_at_quit_deadline: bool,
+    warning_listener: Option<&WarningListener>,
+    warnings: &mut Vec<String>,
+) -> Result<EventResult, ExtensionFailure> {
+    let started_at = std::time::Instant::now();
+    let signal = AbortSignal::default();
+    match event {
+        ExtensionEvent::SessionShutdown(shutdown) => shutdown.signal = Some(signal.clone()),
+        ExtensionEvent::SessionMoveExport {
+            signal: current, ..
+        }
+        | ExtensionEvent::SessionMoveImport {
+            signal: current, ..
+        } => *current = signal.clone(),
+        _ => {}
+    }
+    let future = handler(event, context);
+    tokio::pin!(future);
+    let warn = tokio::time::sleep(Duration::from_millis(warn_ms));
+    tokio::pin!(warn);
+    let cap = tokio::time::sleep(Duration::from_millis(timeout_ms));
+    tokio::pin!(cap);
+    let mut warned = false;
+    loop {
+        tokio::select! {
+            result = &mut future => return result,
+            () = &mut warn, if warn_ms > 0 && !warned => {
+                warned = true;
+                let cap_note = if timeout_ms > 0 { format!(" (hard cap {timeout_ms}ms)") } else { String::new() };
+                let message = format!("Extension {path} is still running its session_shutdown handler after {warn_ms}ms{cap_note}.");
+                if let Some(listener) = warning_listener { listener(&message); }
+                warnings.push(message);
+            }
+            () = &mut cap, if timeout_ms > 0 => {
+                signal.abort();
+                if ends_at_quit_deadline {
+                    let message = format!("Extension {path} session_shutdown handler overran the quit budget after {}ms; quitting without it.", started_at.elapsed().as_millis());
+                    if let Some(listener) = warning_listener { listener(&message); }
+                    warnings.push(message);
+                    return Ok(EventResult::None);
+                }
+                return Err(ExtensionFailure::new(format!("handler timed out after {timeout_ms}ms")));
+            }
         }
     }
 }

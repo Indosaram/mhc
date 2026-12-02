@@ -526,29 +526,31 @@ pub async fn load_resources(
     load_resources_with_refresh(cwd, agent_dir, settings, inputs, false).await
 }
 
-/// Resolution refresh for an explicit reload signal when package manifests may have changed.
-pub async fn load_resources_with_refresh(
+/// Shared host-memoized package and CLI extension-source resolution so startup phases
+/// (`user_extensions`, `load_resources`, HTML/TUI startup themes) reuse one resolution pass
+/// instead of rescanning packages and auto-resource directories multiple times.
+pub async fn resolve_package_paths_memoized(
     cwd: &str,
     agent_dir: &str,
-    settings: SettingsManager,
-    inputs: &ResourceLoaderInputs,
+    settings: &SettingsManager,
+    additional_extension_paths: &[String],
     refresh: bool,
-) -> Result<LoadedResources, String> {
+) -> Result<(ResolvedPaths, ResolvedPaths), String> {
     let key = resolved_paths_memo_key(&ResolvedPathsMemoKeyInput {
         agent_dir: resolve_path(agent_dir, cwd, &PathInputOptions::default()),
         cwd: resolve_path(cwd, cwd, &PathInputOptions::default()),
         project_trusted: settings.is_project_trusted(),
         global_settings: serde_json::Value::Object(settings.get_global().clone()),
         project_settings: serde_json::Value::Object(settings.get_project().clone()),
-        additional_extension_paths: inputs.additional_extension_paths.clone(),
+        additional_extension_paths: additional_extension_paths.to_vec(),
     });
     let cwd_owned = cwd.to_owned();
     let agent_dir_owned = agent_dir.to_owned();
-    let sources = inputs.additional_extension_paths.clone();
-    let (resolved, cli) = memoize_resolved_paths(
+    let sources = additional_extension_paths.to_vec();
+    let mut snapshot = snapshot_settings(settings);
+    memoize_resolved_paths(
         key,
         move || async move {
-            let mut snapshot = snapshot_settings(&settings);
             let manager = DefaultPackageManager::new(PackageManagerOptions {
                 cwd: &cwd_owned,
                 agent_dir: &agent_dir_owned,
@@ -576,6 +578,24 @@ pub async fn load_resources_with_refresh(
         },
         refresh,
     )
+    .await
+}
+
+/// Resolution refresh for an explicit reload signal when package manifests may have changed.
+pub async fn load_resources_with_refresh(
+    cwd: &str,
+    agent_dir: &str,
+    settings: SettingsManager,
+    inputs: &ResourceLoaderInputs,
+    refresh: bool,
+) -> Result<LoadedResources, String> {
+    let (resolved, cli) = Box::pin(resolve_package_paths_memoized(
+        cwd,
+        agent_dir,
+        &settings,
+        &inputs.additional_extension_paths,
+        refresh,
+    ))
     .await?;
 
     let mut metadata_by_path: HashMap<String, PathMetadata> = HashMap::new();

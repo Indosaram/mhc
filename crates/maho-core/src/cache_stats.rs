@@ -160,6 +160,61 @@ pub fn collect_cache_misses<'a>(
 ) -> Result<Vec<(&'a Value, CacheMiss)>, serde_json::Error> {
     Ok(scan(entries, prices)?.misses)
 }
+
+/// Collects `(timestamp, model, CacheMiss)` tuples by streaming borrowed entries (such as
+/// `SessionManager::visit_history_unmaterialized`), avoiding full history materialization and
+/// cloning.
+pub fn collect_cache_misses_visiting(
+    visit: impl FnOnce(&mut dyn FnMut(&Value)),
+    prices: &dyn ModelPriceSource,
+) -> Result<Vec<(Value, Value, CacheMiss)>, serde_json::Error> {
+    let mut previous: Option<PreviousRequest> = None;
+    let mut misses = Vec::new();
+    let mut error: Option<serde_json::Error> = None;
+    visit(&mut |entry| {
+        if error.is_some() {
+            return;
+        }
+        match entry.get("type").and_then(Value::as_str) {
+            Some("compaction" | "branch_summary") => previous = None,
+            Some("message") => {
+                let Some(message) = entry
+                    .get("message")
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                else {
+                    return;
+                };
+                let request = match Request::deserialize(message) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        error = Some(err);
+                        return;
+                    }
+                };
+                if let Some(miss) = detect_miss(previous.as_ref(), &request, prices) {
+                    misses.push((message["timestamp"].clone(), message["model"].clone(), miss));
+                }
+                let usage = &request.usage;
+                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                if prompt_tokens > 0.0 {
+                    previous = Some(PreviousRequest {
+                        prompt_tokens,
+                        model_key: format!("{}/{}", request.provider, request.model),
+                        timestamp: request.timestamp,
+                        reported_cache: previous.as_ref().is_some_and(|p| p.reported_cache)
+                            || usage.cache_read + usage.cache_write > 0.0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(misses)
+}
+
 pub fn detect_cache_miss(
     entries: &[Value],
     message: &Value,
@@ -167,6 +222,60 @@ pub fn detect_cache_miss(
 ) -> Result<Option<CacheMiss>, serde_json::Error> {
     Ok(detect_miss(
         scan(entries, prices)?.previous.as_ref(),
+        &Request::deserialize(message)?,
+        prices,
+    ))
+}
+
+/// Same as [`detect_cache_miss`], streaming borrowed unmaterialized entries without cloning the
+/// session history.
+pub fn detect_cache_miss_visiting(
+    visit: impl FnOnce(&mut dyn FnMut(&Value)),
+    message: &Value,
+    prices: &dyn ModelPriceSource,
+) -> Result<Option<CacheMiss>, serde_json::Error> {
+    let mut previous: Option<PreviousRequest> = None;
+    let mut error: Option<serde_json::Error> = None;
+    visit(&mut |entry| {
+        if error.is_some() {
+            return;
+        }
+        match entry.get("type").and_then(Value::as_str) {
+            Some("compaction" | "branch_summary") => previous = None,
+            Some("message") => {
+                let Some(msg) = entry
+                    .get("message")
+                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                else {
+                    return;
+                };
+                let request = match Request::deserialize(msg) {
+                    Ok(request) => request,
+                    Err(err) => {
+                        error = Some(err);
+                        return;
+                    }
+                };
+                let usage = &request.usage;
+                let prompt_tokens = usage.input + usage.cache_read + usage.cache_write;
+                if prompt_tokens > 0.0 {
+                    previous = Some(PreviousRequest {
+                        prompt_tokens,
+                        model_key: format!("{}/{}", request.provider, request.model),
+                        timestamp: request.timestamp,
+                        reported_cache: previous.as_ref().is_some_and(|p| p.reported_cache)
+                            || usage.cache_read + usage.cache_write > 0.0,
+                    });
+                }
+            }
+            _ => {}
+        }
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok(detect_miss(
+        previous.as_ref(),
         &Request::deserialize(message)?,
         prices,
     ))

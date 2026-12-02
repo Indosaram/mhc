@@ -75,6 +75,29 @@ impl SessionManager for SessionView {
             })
         })
     }
+    fn get_branch_tail(
+        &self,
+        min_entries: usize,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> (usize, Vec<SessionEntry>) {
+        (self.session)().map_or_else(
+            || (0, Vec::new()),
+            |session| {
+                session.with_session_manager(|manager| {
+                    let (len, tail) = manager.current_branch_tail(min_entries, satisfied);
+                    (len, tail.into_iter().map(entry).collect())
+                })
+            },
+        )
+    }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+        if let Some(session) = (self.session)() {
+            session.with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));
+        }
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<maho_ext_api::AgentMessage>> {
+        (self.session)().map(|session| session.messages())
+    }
     fn get_leaf_id(&self) -> Option<String> {
         (self.session)().and_then(|session| {
             session.with_session_manager(|manager| manager.leaf_id().map(str::to_owned))

@@ -478,16 +478,46 @@ impl Extension for HandoffHint {
                     match event {
                         ExtensionEvent::SessionStart(_) => {
                             shared.disarm();
-                            let branch = ctx.session_manager.get_branch();
+                            let mut dismissed = false;
+                            let mut last_reply_ms: Option<i64> = None;
+                            ctx.session_manager
+                                .visit_branch_unmaterialized(&mut |data| match data
+                                    .get("type")
+                                    .and_then(Value::as_str)
+                                {
+                                    Some("custom")
+                                        if !dismissed
+                                            && data.get("customType").and_then(Value::as_str)
+                                                == Some(HANDOFF_HINT_ENTRY_TYPE)
+                                            && data
+                                                .get("data")
+                                                .and_then(|inner| inner.get("phase"))
+                                                .and_then(Value::as_str)
+                                                == Some("dismissed") =>
+                                    {
+                                        dismissed = true;
+                                    }
+                                    Some("message") => {
+                                        if let Some(message) = data.get("message")
+                                            && message.get("role").and_then(Value::as_str)
+                                                == Some("assistant")
+                                            && let Some(ts) =
+                                                message.get("timestamp").and_then(Value::as_i64)
+                                        {
+                                            last_reply_ms = Some(ts);
+                                        }
+                                    }
+                                    _ => {}
+                                });
                             {
                                 let mut state = lock(&shared.state);
                                 state.ctx = Some(ctx.clone());
                                 state.visible = None;
                                 state.shown_this_crossing = false;
-                                state.dismissed = was_dismissed(&branch);
+                                state.dismissed = dismissed;
                                 // A session opened with history belongs to whoever opened it, and its
                                 // cache aged from the last reply: arm from there.
-                                state.last_request_at_ms = last_reply_at_ms(&branch);
+                                state.last_request_at_ms = last_reply_ms;
                                 state.human_started_turn = state.last_request_at_ms.is_some();
                             }
                             arm(&shared);

@@ -275,6 +275,8 @@ pub async fn run(
         let binding = mode.start_extension_binding();
         tokio::pin!(binding);
         let clock = std::time::Instant::now();
+        let mut last_size = (terminal.columns(), terminal.rows());
+        let mut first_bind_frame = true;
         loop {
             tokio::select! { biased; () = &mut binding => break, () = tokio::task::yield_now() => {} }
             if binding_error.is_some() || mode.shutdown_requested {
@@ -298,15 +300,37 @@ pub async fn run(
                     binding_error = Some(error);
                 }
             }
-            if fullscreen {
-                let (document, dock) = mode.render_split(usize::from(terminal.columns()));
-                *document_lines.borrow_mut() = document;
-                *dock_lines.borrow_mut() = dock;
-            } else {
-                rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
+            let size = (terminal.columns(), terminal.rows());
+            let resized = size != last_size;
+            last_size = size;
+            let host_requested = host.render.replace(false);
+            let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
+            let mut content_changed = false;
+            if first_bind_frame || had_input || resized || host_requested || mode_requested {
+                first_bind_frame = false;
+                if fullscreen {
+                    let (document, dock) = mode.render_split(usize::from(terminal.columns()));
+                    if *document_lines.borrow() != document {
+                        *document_lines.borrow_mut() = document;
+                        content_changed = true;
+                    }
+                    if *dock_lines.borrow() != dock {
+                        *dock_lines.borrow_mut() = dock;
+                        content_changed = true;
+                    }
+                } else {
+                    let lines = mode.render(usize::from(terminal.columns()));
+                    let mut rendered = rendered.borrow_mut();
+                    if rendered.0 != lines {
+                        rendered.0 = lines;
+                        content_changed = true;
+                    }
+                }
             }
             if had_input {
                 screen.base_mut().request_render_from(false, "input", now);
+            } else if content_changed || resized || host_requested {
+                screen.base_mut().request_render(false, now);
             }
             if screen.base_mut().take_due_render(now) {
                 screen.do_render(&mut terminal);
@@ -904,16 +928,17 @@ async fn resolve_interactive_startup_theme(
     // `--no-themes` limits discovery to the explicit CLI theme paths (resource-loader.ts:758-760).
     let mut theme_paths: Vec<PathBuf> = Vec::new();
     if !parsed.no_themes {
-        let mut settings = startup_theme_settings_manager(session);
-        let manager = maho_core::package_manager::DefaultPackageManager::new(
-            maho_core::package_manager::PackageManagerOptions {
-                cwd: &cwd,
-                agent_dir: &agent_dir,
-                settings_manager: &mut settings,
-            },
-        );
-        match manager.resolve(None).await {
-            Ok(paths) => theme_paths.extend(
+        let settings = startup_theme_settings_manager(session);
+        match maho_core::resource_loader::resolve_package_paths_memoized(
+            &cwd,
+            &agent_dir,
+            &settings,
+            &[],
+            false,
+        )
+        .await
+        {
+            Ok((paths, _)) => theme_paths.extend(
                 paths
                     .themes
                     .into_iter()

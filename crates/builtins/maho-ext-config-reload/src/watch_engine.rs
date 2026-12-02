@@ -49,6 +49,7 @@ pub fn normalize_relative_path(filename: &Path) -> Option<PathBuf> {
     }
     (!normalized.as_os_str().is_empty()).then_some(normalized)
 }
+#[derive(Clone)]
 pub struct WatchTarget {
     pub id: String,
     pub kind: WatchKind,

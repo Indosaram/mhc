@@ -740,7 +740,7 @@ pub(crate) fn load_entries_from_file_prepared(
     entries
 }
 
-fn read_session_header(file_path: &str) -> Option<Value> {
+pub fn read_session_header(file_path: &str) -> Option<Value> {
     let mut file = std::fs::File::open(file_path).ok()?;
     let mut scanned = 0usize;
     let mut chunk = vec![0u8; SESSION_HEADER_READ_BUFFER_SIZE];
@@ -791,7 +791,15 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
         if path.extension().and_then(|extension| extension.to_str()) != Some("jsonl") {
             continue;
         }
-        let path_string = path.to_string_lossy().into_owned();
+        let modified = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        if let Some(modified) = modified {
+            candidates.push((modified, path.to_string_lossy().into_owned()));
+        }
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    for (_, path_string) in candidates {
         let Some(Some(header)) = header_candidate_file(&path_string) else {
             continue;
         };
@@ -805,15 +813,9 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
                 continue;
             }
         }
-        let modified = std::fs::metadata(&path)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if let Some(modified) = modified {
-            candidates.push((modified, path_string));
-        }
+        return Some(path_string);
     }
-    candidates.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    candidates.into_iter().next().map(|(_, path)| path)
+    None
 }
 
 fn header_candidate_file(path: &str) -> Option<Option<Value>> {
@@ -1589,18 +1591,32 @@ impl SessionManager {
     /// senpi `continueRecent`: the cwd filter applies only to a custom session dir, and a resumed
     /// session keeps the launch cwd; set_session_file settles its final line like every append-open path (senpi#4295).
     pub fn continue_recent(cwd: &str, session_dir: Option<&str>) -> Result<Self, String> {
+        match Self::recent_session_file(cwd, session_dir) {
+            Some(path) => Self::continue_recent_file(cwd, session_dir, &path),
+            None => {
+                let dir = match session_dir {
+                    Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
+                    None => get_default_session_dir(cwd),
+                };
+                Ok(Self::create(cwd, Some(&dir), None))
+            }
+        }
+    }
+
+    /// Opens an already-resolved recent session file with `continue_recent`'s launch-cwd semantics,
+    /// avoiding a duplicate directory scan when the caller already located `path`.
+    pub fn continue_recent_file(
+        cwd: &str,
+        session_dir: Option<&str>,
+        path: &str,
+    ) -> Result<Self, String> {
         let dir = match session_dir {
             Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
             None => get_default_session_dir(cwd),
         };
-        match Self::recent_session_file(cwd, session_dir) {
-            Some(path) => {
-                let mut manager = Self::build(cwd, &dir, true);
-                manager.set_session_file(&path, None)?;
-                Ok(manager)
-            }
-            None => Ok(Self::create(cwd, Some(&dir), None)),
-        }
+        let mut manager = Self::build(cwd, &dir, true);
+        manager.set_session_file(path, None)?;
+        Ok(manager)
     }
 
     /// The file `continue_recent` would open, found without loading it.
@@ -3905,6 +3921,17 @@ impl SessionManager {
         )
     }
 
+    /// Visits every entry on the current branch in root-to-leaf order without materializing
+    /// spilled string payloads.
+    pub fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        let Some(leaf_id) = self.leaf_id.as_deref() else {
+            return;
+        };
+        for entry in self.resident_path_refs(Some(leaf_id)) {
+            visit(entry);
+        }
+    }
+
     /// senpi `getBranch()` with no argument: the path to the current leaf. A null leaf (after
     /// `reset_leaf`) is empty rather than the path of the last-appended entry.
     pub fn current_branch(&self) -> Vec<Value> {
@@ -4299,9 +4326,21 @@ impl SessionManager {
                         .collect();
                 let mut all_dirs = project_dirs.clone();
                 all_dirs.extend(store_dirs.clone());
+                let mut index_dirs = HashMap::with_capacity(all_dirs.len());
+                for dir in &project_dirs {
+                    index_dirs.insert(dir.clone(), None);
+                }
+                for dir in &store_dirs {
+                    let summary_dir = crate::shared_session_stores::shared_store_summary_dir(
+                        &dir.to_string_lossy(),
+                        None,
+                    );
+                    index_dirs.insert(dir.clone(), Some(summary_dir));
+                }
                 let files = crate::session_discovery::session_files_newest_first(&all_dirs);
-                let listed = crate::session_discovery::list_session_files(
+                let listed = crate::session_discovery::list_session_files_with_index_dirs(
                     &files,
+                    Some(&index_dirs),
                     on_progress,
                     0,
                     files.len(),

@@ -2197,6 +2197,89 @@ async fn shutdown_error_preserves_extension_error_shape() {
     assert_eq!(runner.errors[0].event, "session_shutdown");
     assert_eq!(runner.errors[0].stack.as_deref(), Some("test-stack"));
 }
+#[tokio::test(start_paused = true)]
+async fn shutdown_runs_distinct_extensions_concurrently_without_starving_later_ones() {
+    let hung: ExtensionHandler = Arc::new(|_, _| Box::pin(async { std::future::pending().await }));
+    let fast_completed = Arc::new(Mutex::new(false));
+    let capture = Arc::clone(&fast_completed);
+    let fast: ExtensionHandler = Arc::new(move |_, _| {
+        let capture = Arc::clone(&capture);
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            *capture.lock().unwrap() = true;
+            Ok(EventResult::None)
+        })
+    });
+    let mut runner = runner(vec![
+        extension("hung", EventKind::SessionShutdown, hung),
+        extension("fast", EventKind::SessionShutdown, fast),
+    ]);
+    runner.shutdown_warn_ms = 0;
+    runner.shutdown_timeout_ms = 1_000;
+    runner.set_shutdown_quit_budget_resolver(Arc::new(|| 100));
+    let started = tokio::time::Instant::now();
+    runner
+        .emit_session_shutdown_event(
+            SessionShutdownEvent {
+                reason: SessionReason::Quit,
+                target_session_file: None,
+                signal: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        *fast_completed.lock().unwrap(),
+        "a slow/hung earlier extension must not starve a later extension under QuitDeadline"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(120),
+        "distinct extensions must shut down concurrently rather than summing durations (elapsed: {:?})",
+        started.elapsed()
+    );
+}
+#[tokio::test]
+async fn shutdown_keeps_same_extension_handlers_sequential() {
+    let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+    let first_order = Arc::clone(&order);
+    let second_order = Arc::clone(&order);
+    let mut ext = maho_ext_api::LoadedExtension::new(
+        "<test:multi>",
+        std::path::PathBuf::from("/tmp"),
+        Default::default(),
+    );
+    ext.handlers.insert(
+        EventKind::SessionShutdown,
+        vec![
+            Arc::new(move |_, _| {
+                let order = Arc::clone(&first_order);
+                Box::pin(async move {
+                    tokio::task::yield_now().await;
+                    order.lock().unwrap().push(1);
+                    Ok(EventResult::None)
+                })
+            }),
+            Arc::new(move |_, _| {
+                let order = Arc::clone(&second_order);
+                Box::pin(async move {
+                    order.lock().unwrap().push(2);
+                    Ok(EventResult::None)
+                })
+            }),
+        ],
+    );
+    let mut runner = runner(vec![ext]);
+    runner
+        .emit(ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+            reason: SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+}
 #[test]
 fn extension_error_runtime_with_event() {
     assert_eq!(

@@ -4743,14 +4743,13 @@ impl InteractiveMode {
     /// in their transcript position among the context messages; messages without a matching entry
     /// follow in order. `skip_compaction` drops compaction entries (senpi's compaction_end path
     /// appends the latest summary below instead). Cache-miss notices are re-derived from the full
-    /// entry list and compaction/branch-summary cost notices follow their summary.
+    /// entry list without materializing spilled payloads, and compaction/branch-summary cost
+    /// notices follow their summary.
     fn render_session_entries(&mut self, skip_compaction: bool) {
-        // A fork to a pre-compaction leaf can discard the compaction without clearing the
-        // trimmed flag. Keep entries() (the full disk history when trimmed) authoritative.
-        let (all_entries, entries) = self
+        let entries = self
             .session
-            .with_session_manager(Self::local_replay_entries);
-        self.history_cache_misses = self.collect_history_cache_misses(&all_entries);
+            .with_session_manager(Self::local_replay_context_entries);
+        self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
             if entry["type"] == "custom" {
@@ -4779,12 +4778,18 @@ impl InteractiveMode {
         self.history_cache_misses.clear();
     }
 
-    fn local_replay_entries(
+    fn local_replay_context_entries(
         manager: &maho_core::session_manager::SessionManager,
-    ) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
-        let all = manager.entries();
-        let context = maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
-        (all, context)
+    ) -> Vec<serde_json::Value> {
+        // A fork to a pre-compaction leaf can discard the compaction without clearing the
+        // trimmed flag; only when the in-memory mirror is trimmed do we need the full disk
+        // history. Freshly opened/resumed sessions are untrimmed and materialize only the active
+        // context entries.
+        if manager.entries_after(0).is_none() {
+            let all = manager.entries();
+            return maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
+        }
+        manager.current_context_entries()
     }
 
     /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
@@ -4798,10 +4803,10 @@ impl InteractiveMode {
     }
 
     /// senpi `collectCacheMisses` (only when `showCacheMissNotices` is on), keyed by the assistant
-    /// message's timestamp and model.
-    fn collect_history_cache_misses(
+    /// message's timestamp and model. Streams unmaterialized history entries so spilled blobs are
+    /// never rehydrated during startup or resume.
+    fn collect_history_cache_misses_from_session(
         &self,
-        entries: &[serde_json::Value],
     ) -> Vec<(
         serde_json::Value,
         serde_json::Value,
@@ -4814,14 +4819,12 @@ impl InteractiveMode {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        maho_core::cache_stats::collect_cache_misses(entries, &prices)
-            .map(|misses| {
-                misses
-                    .into_iter()
-                    .map(|(message, miss)| {
-                        (message["timestamp"].clone(), message["model"].clone(), miss)
-                    })
-                    .collect()
+        self.session
+            .with_session_manager(|manager| {
+                maho_core::cache_stats::collect_cache_misses_visiting(
+                    |visit| manager.visit_history_unmaterialized(visit),
+                    &prices,
+                )
             })
             .unwrap_or_default()
     }
@@ -4841,23 +4844,28 @@ impl InteractiveMode {
         let Ok(value) = serde_json::to_value(message) else {
             return;
         };
-        let entries: Vec<serde_json::Value> = self
-            .session
-            .with_session_manager(|manager| manager.entries())
-            .into_iter()
-            .filter(|entry| {
-                !(entry["type"] == "message"
-                    && entry["message"]["role"] == "assistant"
-                    && entry["message"]["timestamp"] == value["timestamp"]
-                    && entry["message"]["model"] == value["model"])
-            })
-            .collect();
         let prices = |provider: &str, model: &str| {
             self.host_find_model(provider, model)
                 .map(|model| model.cost.cache_read)
         };
-        if let Ok(Some(miss)) = maho_core::cache_stats::detect_cache_miss(&entries, &value, &prices)
-        {
+        let miss = self.session.with_session_manager(|manager| {
+            maho_core::cache_stats::detect_cache_miss_visiting(
+                |visit| {
+                    manager.visit_history_unmaterialized(&mut |entry| {
+                        if !(entry["type"] == "message"
+                            && entry["message"]["role"] == "assistant"
+                            && entry["message"]["timestamp"] == value["timestamp"]
+                            && entry["message"]["model"] == value["model"])
+                        {
+                            visit(entry);
+                        }
+                    });
+                },
+                &value,
+                &prices,
+            )
+        });
+        if let Ok(Some(miss)) = miss {
             self.add_cache_miss_notice(&miss);
         }
     }
@@ -16305,10 +16313,13 @@ pub fn missing_session_cwd_issue(
     if !std::path::Path::new(path).exists() {
         return None;
     }
-    let entries = maho_core::session_manager::load_entries_from_file(path);
-    let session_cwd = entries
-        .first()
-        .and_then(|header| header.get("cwd"))
+    let header = maho_core::session_manager::read_session_header(path).or_else(|| {
+        maho_core::session_manager::load_entries_from_file(path)
+            .into_iter()
+            .next()
+    })?;
+    let session_cwd = header
+        .get("cwd")
         .and_then(serde_json::Value::as_str)?
         .to_owned();
     if session_cwd.is_empty() || std::path::Path::new(&session_cwd).exists() {
@@ -16461,7 +16472,7 @@ mod tests {
         assert!(manager.create_branched_session(id).expect("fork").is_some());
         let expected = build_context_entries(&manager.entries(), manager.leaf_id());
 
-        let (_, replay) = InteractiveMode::local_replay_entries(&manager);
+        let replay = InteractiveMode::local_replay_context_entries(&manager);
 
         assert_eq!(replay, expected);
     }

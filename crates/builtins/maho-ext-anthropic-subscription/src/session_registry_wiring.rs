@@ -46,10 +46,36 @@ pub fn register(api: &mut ExtensionApi, registry: Arc<tokio::sync::Mutex<Session
                                 crate::session_binding_store::delete_binding(path).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?;
                                 registry.bindings.remember_invalidation(&session, Some("fork"));
                             } else if event.reason != maho_ext_api::SessionReason::New {
-                                let branch: Vec<_> = ctx.session_manager.get_branch().into_iter().map(|entry| { let mut value = entry.data; value["id"] = serde_json::json!(entry.id); value["type"] = serde_json::json!(entry.kind); value }).collect();
-                                registry.bindings.remember_invalidation(&session, crate::session_binding::invalidation_reason_from_branch(&branch));
+                                let mut newest_invalidation: Option<Option<String>> = None;
+                                ctx.session_manager.visit_branch_unmaterialized(&mut |entry| {
+                                    if entry["type"] == "custom"
+                                        && entry["customType"]
+                                            == crate::session_binding::BINDING_ENTRY_TYPE
+                                    {
+                                        let reason = if entry["data"]["invalidated"] == true {
+                                            entry["data"]["reason"].as_str().map(str::to_owned)
+                                        } else {
+                                            None
+                                        };
+                                        newest_invalidation = Some(reason);
+                                    }
+                                });
+                                let invalidation = newest_invalidation.flatten();
+                                registry
+                                    .bindings
+                                    .remember_invalidation(&session, invalidation.as_deref());
                                 if let Some(stored) = crate::session_binding_store::read_binding(path).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))? {
-                                    if stored.session_id == session && let Some(binding) = crate::session_binding::binding_from_stored_branch(&branch, &stored) { registry.bindings.remember(&session, &binding); }
+                                    let binding = if stored.session_id == session {
+                                        let marker_id = stored.marker_entry_id.clone();
+                                        let (_, tail) = ctx.session_manager.get_branch_tail(0, &mut |entry| {
+                                            entry["id"].as_str() == Some(marker_id.as_str())
+                                        });
+                                        let branch: Vec<_> = tail.into_iter().map(|entry| { let mut value = entry.data; value["id"] = serde_json::json!(entry.id); value["type"] = serde_json::json!(entry.kind); value }).collect();
+                                        crate::session_binding::binding_from_stored_branch(&branch, &stored)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(binding) = binding { registry.bindings.remember(&session, &binding); }
                                     else { crate::session_binding_store::delete_binding(path).map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?; }
                                 }
                             }

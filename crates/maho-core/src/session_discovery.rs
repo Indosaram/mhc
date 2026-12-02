@@ -1,13 +1,19 @@
 //! Port of senpi packages/coding-agent/src/core/session-discovery.ts.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::session_summary_cache::read_cached_session_summary;
+use crate::paths::{PathInputOptions, resolve_path};
+use crate::session_summary_cache::{
+    read_cached_session_summary, read_cached_session_summary_with_index,
+};
+use crate::session_summary_index::SessionSummaryIndex;
 
 /// senpi `SessionListProgress`: `(loaded, total, rows)` as each session file is read. senpi passes
 /// the sorted cumulative partial list at each publication; here `rows` carries only the rows
@@ -60,7 +66,18 @@ pub fn build_session_info(file_path: &str) -> Option<SessionInfo> {
 }
 
 fn build_session_info_with_text(file_path: &str, include_text: bool) -> Option<SessionInfo> {
-    let cached = read_cached_session_summary(file_path)?;
+    build_session_info_with_text_and_index(file_path, include_text, None)
+}
+
+fn build_session_info_with_text_and_index(
+    file_path: &str,
+    include_text: bool,
+    index: Option<&Mutex<SessionSummaryIndex>>,
+) -> Option<SessionInfo> {
+    let cached = match index {
+        Some(index) => read_cached_session_summary_with_index(file_path, Some(index))?,
+        None => read_cached_session_summary(file_path)?,
+    };
     let header = &cached.summary.header;
     let created = header
         .get("timestamp")
@@ -121,6 +138,15 @@ pub fn list_session_infos(
 fn list_session_infos_with_text(
     files: &[String],
     include_text: bool,
+    on_loaded: impl FnMut(Option<&SessionInfo>),
+) -> Vec<SessionInfo> {
+    list_session_infos_with_text_and_indexes(files, include_text, None, on_loaded)
+}
+
+fn list_session_infos_with_text_and_indexes(
+    files: &[String],
+    include_text: bool,
+    indexes: Option<&HashMap<PathBuf, Mutex<SessionSummaryIndex>>>,
     mut on_loaded: impl FnMut(Option<&SessionInfo>),
 ) -> Vec<SessionInfo> {
     let mut results: Vec<Option<SessionInfo>> = (0..files.len()).map(|_| None).collect();
@@ -133,8 +159,14 @@ fn list_session_infos_with_text(
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(index) else { break };
+                    let dir_index = indexes.and_then(|map| {
+                        Path::new(file).parent().and_then(|parent| map.get(parent))
+                    });
                     if sender
-                        .send((index, build_session_info_with_text(file, include_text)))
+                        .send((
+                            index,
+                            build_session_info_with_text_and_index(file, include_text, dir_index),
+                        ))
                         .is_err()
                     {
                         break;
@@ -156,14 +188,43 @@ fn list_session_infos_with_text(
 /// publication points).
 pub fn list_session_files(
     files: &[String],
+    on_progress: Option<SessionListProgress<'_>>,
+    progress_offset: usize,
+    total: usize,
+    interval: usize,
+) -> Vec<SessionInfo> {
+    list_session_files_with_index_dirs(files, None, on_progress, progress_offset, total, interval)
+}
+
+/// Same as [`list_session_files`], backing each directory in `index_dirs` with its on-disk
+/// [`SessionSummaryIndex`] (stored in the mapped override dir when `Some`, or the sessions dir
+/// itself when `None`) and persisting newly discovered summaries on completion.
+pub fn list_session_files_with_index_dirs(
+    files: &[String],
+    index_dirs: Option<&HashMap<PathBuf, Option<String>>>,
     mut on_progress: Option<SessionListProgress<'_>>,
     progress_offset: usize,
     total: usize,
     interval: usize,
 ) -> Vec<SessionInfo> {
+    let indexes: Option<HashMap<PathBuf, Mutex<SessionSummaryIndex>>> = index_dirs.map(|dirs| {
+        dirs.iter()
+            .map(|(dir, index_dir)| {
+                let dir_str = dir.to_string_lossy();
+                (
+                    dir.clone(),
+                    Mutex::new(SessionSummaryIndex::with_index_dir(
+                        &dir_str,
+                        None,
+                        index_dir.as_deref(),
+                    )),
+                )
+            })
+            .collect()
+    });
     let mut loaded = 0usize;
     let mut pending = Vec::new();
-    list_session_infos(files, |info| {
+    let rows = list_session_infos_with_text_and_indexes(files, true, indexes.as_ref(), |info| {
         loaded += 1;
         let Some(progress) = on_progress.as_deref_mut() else {
             return;
@@ -172,7 +233,26 @@ pub fn list_session_files(
         let done = progress_offset + loaded;
         let publish = done == 1 || done.is_multiple_of(interval.max(1)) || done == total;
         progress(done, total, publish.then(|| std::mem::take(&mut pending)));
-    })
+    });
+    if let Some(indexes) = indexes {
+        let mut by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
+        for file in files {
+            if let Some(parent) = Path::new(file).parent() {
+                by_dir
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push(file.clone());
+            }
+        }
+        for (dir, index) in indexes {
+            let present = by_dir.remove(&dir).unwrap_or_default();
+            index
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .persist(&present);
+        }
+    }
+    rows
 }
 
 /// Builds picker rows for every .jsonl file in one session directory.
@@ -192,12 +272,16 @@ pub fn list_sessions_from_dir_with_index_dir(
     on_progress: Option<SessionListProgress<'_>>,
     progress_offset: usize,
     progress_total: Option<usize>,
-    _index_dir: Option<&str>,
+    index_dir: Option<&str>,
 ) -> Vec<SessionInfo> {
-    let files = session_files_newest_first(&[PathBuf::from(dir)]);
+    let dir_path = PathBuf::from(dir);
+    let files = session_files_newest_first(std::slice::from_ref(&dir_path));
     let total = progress_total.unwrap_or(files.len());
-    list_session_files(
+    let mut index_dirs = HashMap::with_capacity(1);
+    index_dirs.insert(dir_path, index_dir.map(str::to_owned));
+    list_session_files_with_index_dirs(
         &files,
+        Some(&index_dirs),
         on_progress,
         progress_offset,
         total,
@@ -208,11 +292,88 @@ pub fn list_sessions_from_dir_with_index_dir(
 /// Same rows as [`list_sessions_from_dir`] with `all_messages_text` left empty, for callers that
 /// never search transcript text and should not copy it out of the summary cache.
 pub fn list_sessions_from_dir_without_text(dir: &str) -> Vec<SessionInfo> {
-    list_session_infos_with_text(
-        &session_files_newest_first(&[PathBuf::from(dir)]),
-        false,
-        |_| {},
-    )
+    let dir_path = PathBuf::from(dir);
+    let files = session_files_newest_first(std::slice::from_ref(&dir_path));
+    let mut indexes = HashMap::with_capacity(1);
+    indexes.insert(
+        dir_path.clone(),
+        Mutex::new(SessionSummaryIndex::with_index_dir(dir, None, None)),
+    );
+    let rows = list_session_infos_with_text_and_indexes(&files, false, Some(&indexes), |_| {});
+    if let Some(index) = indexes.remove(&dir_path) {
+        index
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist(&files);
+    }
+    rows
+}
+
+/// Header-only session lookup by exact id, filename id, or (when `!exact_only`) id prefix.
+/// Checks filename matches first so standard `<timestamp>_<id>.jsonl` sessions resolve by reading
+/// a single header line without scanning transcript bodies across the directory.
+pub fn find_session_by_id_in_dirs(
+    dirs: &[PathBuf],
+    query: &str,
+    exact_only: bool,
+    filter_cwd: Option<&str>,
+) -> Option<(String, String)> {
+    let files = session_files_newest_first(dirs);
+    let options = PathInputOptions::default();
+    let resolved_filter = filter_cwd.map(|cwd| resolve_path(cwd, cwd, &options));
+    let matches_cwd = |header: &Value| -> bool {
+        let Some(expected) = resolved_filter.as_deref() else {
+            return true;
+        };
+        let cwd = header
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        !cwd.is_empty() && resolve_path(cwd, cwd, &options) == expected
+    };
+    let read_header = |file: &str| -> Option<(String, String)> {
+        let header = crate::session_manager::read_session_header(file)?;
+        if !matches_cwd(&header) {
+            return None;
+        }
+        let id = header.get("id").and_then(Value::as_str)?.to_owned();
+        let cwd = header
+            .get("cwd")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Some((id, cwd))
+    };
+
+    // Fast path 1: filename id matches `query` exactly.
+    let mut filename_match: Option<(String, String)> = None;
+    for file in &files {
+        if crate::session_manager::session_file_name_id(file).as_deref() == Some(query)
+            && let Some((id, cwd)) = read_header(file)
+        {
+            if id == query {
+                return Some((file.clone(), cwd));
+            }
+            if filename_match.is_none() {
+                filename_match = Some((file.clone(), cwd));
+            }
+        }
+    }
+
+    // Fast path 2: scan headers for exact id match (recording prefix hits along the way).
+    let mut prefix_match: Option<(String, String)> = None;
+    for file in &files {
+        if let Some((id, cwd)) = read_header(file) {
+            if id == query {
+                return Some((file.clone(), cwd));
+            }
+            if !exact_only && prefix_match.is_none() && id.starts_with(query) {
+                prefix_match = Some((file.clone(), cwd));
+            }
+        }
+    }
+
+    filename_match.or(prefix_match)
 }
 
 /// Every .jsonl file directly inside `dirs`, newest modification time first.
@@ -366,5 +527,66 @@ mod tests {
     #[test]
     fn listing_a_missing_directory_is_empty() {
         assert!(list_sessions_from_dir("/definitely/not/here", None, 0, None).is_empty());
+    }
+
+    #[test]
+    fn listing_persists_and_reuses_on_disk_summary_index() {
+        crate::session_summary_cache::clear_session_summary_cache();
+        crate::session_summary_index::forget_session_summary_index_snapshots();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write(
+            tmp.path(),
+            "2026-01-01T00-00-00Z_s1.jsonl",
+            &session_content(),
+        );
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let first = list_sessions_from_dir(&dir, None, 0, None);
+        assert_eq!(first.len(), 1);
+        let index_path = tmp
+            .path()
+            .join(crate::session_summary_index::SESSION_SUMMARY_INDEX_FILE);
+        assert!(
+            index_path.exists(),
+            "summary index should be persisted on disk"
+        );
+
+        // Cold process simulation: clear in-memory LRU and snapshots; listing must still succeed
+        // with identical rows from the on-disk index.
+        crate::session_summary_cache::clear_session_summary_cache();
+        crate::session_summary_index::forget_session_summary_index_snapshots();
+        let second = list_sessions_from_dir(&dir, None, 0, None);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn find_session_by_id_matches_exact_and_prefix_without_reading_bodies() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let a = write(
+            tmp.path(),
+            "2026-01-01T00-00-00Z_alpha-1234.jsonl",
+            &json!({ "type": "session", "id": "alpha-1234", "cwd": "/proj/a" }).to_string(),
+        );
+        write(tmp.path(), "corrupt.jsonl", "not valid json");
+        let dirs = [tmp.path().to_path_buf()];
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, None),
+            Some((a.clone(), "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-", false, None),
+            Some((a.clone(), "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-", true, None),
+            None
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/other")),
+            None
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, Some("/proj/a")),
+            Some((a, "/proj/a".to_owned()))
+        );
     }
 }

@@ -14,6 +14,31 @@ pub(crate) async fn resume_dangling_questions(
     sender: std::sync::Arc<maho_ext_api::ExtensionApi>,
     ctx: &maho_ext_api::ExtensionContext,
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
+    let mut has_question_call = false;
+    ctx.session_manager
+        .visit_branch_unmaterialized(&mut |entry| {
+            if has_question_call
+                || entry["type"] != "message"
+                || entry["message"]["role"] != "assistant"
+            {
+                return;
+            }
+            if let Some(blocks) = entry["message"]["content"].as_array()
+                && blocks.iter().any(|block| {
+                    block["type"] == "toolCall"
+                        && block["incomplete"] != true
+                        && matches!(
+                            block["name"].as_str(),
+                            Some("request_user_input" | "ask_user_question")
+                        )
+                })
+            {
+                has_question_call = true;
+            }
+        });
+    if !has_question_call {
+        return Ok(());
+    }
     let entries = ctx
         .session_manager
         .get_branch()

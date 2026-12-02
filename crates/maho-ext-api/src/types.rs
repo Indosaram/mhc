@@ -1506,6 +1506,19 @@ pub trait SessionManager: ToolSessionManager {
         }
         (len, branch.split_off(start))
     }
+    /// Visits every entry on the current branch in root-to-leaf order without materializing large
+    /// spilled string payloads. Callers that only inspect types, custom records, roles, timestamps
+    /// or metadata avoid rehydrating giant tool outputs and images.
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+        for entry in self.get_branch() {
+            visit(&entry.data);
+        }
+    }
+    /// Returns the already-deserialized live context messages held by the host agent when
+    /// available, avoiding a second JSON materialization and deserialization pass at startup.
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        None
+    }
     fn get_leaf_id(&self) -> Option<String>;
     fn get_session_name(&self) -> Option<String>;
     fn is_child_session(&self) -> bool {
