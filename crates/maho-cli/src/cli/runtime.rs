@@ -1024,10 +1024,8 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     if mode != AppMode::Interactive
         && let Some(task) = retention_task.take()
     {
-        tokio::spawn(async move {
-            if let Ok(Some(warning)) = task.await {
-                maho_core::output_guard::maho_write_stderr(&format!("Warning: {warning}\n"));
-            }
+        forward_non_interactive_retention_warning(task, |line| {
+            maho_core::output_guard::maho_write_stderr(&line);
         });
     }
     let run = async {
@@ -1272,6 +1270,18 @@ pub enum ResolvedSession {
     Local(String),
     Global { path: String, cwd: String },
     NotFound(String),
+}
+
+/// Forwards a background retention prune failure to stderr in non-interactive modes.
+fn forward_non_interactive_retention_warning(
+    task: tokio::task::JoinHandle<Option<String>>,
+    write_stderr: impl FnOnce(String) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Ok(Some(warning)) = task.await {
+            write_stderr(format!("Warning: {warning}\n"));
+        }
+    })
 }
 
 /// Validates `sessionRetentionDays` synchronously and spawns the directory walk on a blocking
@@ -1699,5 +1709,26 @@ mod quit_cleanup_tests {
             warning.contains("Session retention failed for"),
             "unexpected warning: {warning}"
         );
+    }
+
+    #[tokio::test]
+    async fn non_interactive_retention_warning_forwards_to_stderr_sink() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_root = tmp.path().join("does-not-exist");
+        let task = super::spawn_startup_retention_prune(Some(30.0), None, missing_root)
+            .expect("valid retention setting")
+            .expect("prune task spawned");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        super::forward_non_interactive_retention_warning(task, move |line| {
+            let _ = tx.send(line);
+        })
+        .await
+        .expect("forward task");
+        let line = rx.await.expect("stderr warning emitted");
+        assert!(
+            line.starts_with("Warning: Session retention failed for "),
+            "unexpected stderr line: {line}"
+        );
+        assert!(line.ends_with('\n'));
     }
 }

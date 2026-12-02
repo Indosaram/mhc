@@ -714,4 +714,75 @@ mod tests {
         assert_eq!(summary.all_messages_text, "recovered");
         assert_eq!(summary.last_activity_time, Some(42));
     }
+
+    #[test]
+    fn streaming_decoder_matches_reference_value_accumulator_on_edge_cases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let lines = vec![
+            json!({ "type": "session", "id": "diff-1", "cwd": "/repo", "timestamp": "2026-01-01T00:00:00Z" }).to_string(),
+            // Duplicate keys across entry, message, and content block
+            r#"{"type":"custom","customType":"other","data":{"rootCommits":["r1"]},"customType":"repository-identity"}"#.to_owned(),
+            r#"{"type":"other","name":"  Named  ","type":"session_info"}"#.to_owned(),
+            r#"{"type":"session_info","name":"   "}"#.to_owned(),
+            r#"{"type":"session_info","name":"Final Name"}"#.to_owned(),
+            r#"{"type":"message","timestamp":"2026-01-02T00:00:00Z","message":{"role":"user","content":[{"type":"image","text":"hello","type":"text"}]}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"assistant","content":null,"timestamp":12345}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"assistant","timestamp":99999}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"toolResult","content":"ignored","timestamp":888888}}"#.to_owned(),
+            r#"{"type":"message","message":{"role":"assistant","content":"reply","timestamp":123.5}}"#.to_owned(),
+            "not json at all".to_owned(),
+        ];
+        let content = lines.join("\n");
+        let actual = read_session_summary(&write(tmp.path(), &content)).expect("streaming summary");
+
+        // Reference Value-based fold matching the original implementation
+        let mut expected = SummaryAccumulator::default();
+        for line in &lines {
+            let Some(entry) = parse_entry_line(line) else {
+                continue;
+            };
+            if expected.header.is_none() {
+                expected.header = Some(entry);
+                continue;
+            }
+            if entry.get("type").and_then(Value::as_str) == Some("custom")
+                && entry.get("customType").and_then(Value::as_str) == Some("repository-identity")
+            {
+                expected.repository_identity = entry.get("data").cloned();
+                continue;
+            }
+            if let Some(info_name) = session_info_name(&entry) {
+                expected.name = info_name;
+                continue;
+            }
+            if entry.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            expected.message_count += 1;
+            let Some(visible) = visible_message(&entry) else {
+                continue;
+            };
+            if let Some(time) = visible.time {
+                expected.last_activity_time =
+                    Some(expected.last_activity_time.unwrap_or(0).max(time));
+            }
+            if visible.text.is_empty() {
+                continue;
+            }
+            if expected.first_user_message.is_empty() && visible.role == "user" {
+                expected.first_user_message = visible.text.clone();
+            }
+            expected.texts.push(visible.text);
+        }
+        let expected_summary = SessionSummary {
+            header: expected.header.expect("header"),
+            name: expected.name,
+            first_user_message: expected.first_user_message,
+            message_count: expected.message_count,
+            last_activity_time: expected.last_activity_time,
+            all_messages_text: expected.texts.join(" "),
+            repository_identity: expected.repository_identity,
+        };
+        assert_eq!(actual, expected_summary);
+    }
 }

@@ -112,12 +112,7 @@ pub async fn run(
         }
     });
     if let Some(task) = retention_warning_task {
-        let retention_sender = notice_sender.clone();
-        tokio::spawn(async move {
-            if let Ok(Some(warning)) = task.await {
-                let _ = retention_sender.send(StartupNotice::Warning(warning));
-            }
-        });
+        forward_retention_warning_notice(task, notice_sender.clone());
     }
     let theme_setting = parsed
         .use_theme
@@ -720,6 +715,19 @@ enum StartupNotice {
     Warning(String),
 }
 
+/// Forwards an operational warning from the background startup retention task into the interactive
+/// notice channel so the event loop displays it through `mode.show_warning`.
+fn forward_retention_warning_notice(
+    task: tokio::task::JoinHandle<Option<String>>,
+    sender: tokio::sync::mpsc::UnboundedSender<StartupNotice>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Ok(Some(warning)) = task.await {
+            let _ = sender.send(StartupNotice::Warning(warning));
+        }
+    })
+}
+
 /// The renderer the interactive loop draws into, with its mounted root and, in fullscreen, the
 /// transcript scroll view.
 struct MountedScreen {
@@ -1160,5 +1168,27 @@ mod tests {
         );
         drop(guard);
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
+    }
+
+    #[tokio::test]
+    async fn retention_warning_task_delivers_startup_warning_notice() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let failed_task =
+            tokio::spawn(async { Some("Session retention failed for /tmp: boom".to_owned()) });
+        super::forward_retention_warning_notice(failed_task, tx.clone())
+            .await
+            .expect("forward task");
+        match rx.try_recv() {
+            Ok(super::StartupNotice::Warning(message)) => {
+                assert_eq!(message, "Session retention failed for /tmp: boom");
+            }
+            _ => panic!("expected StartupNotice::Warning"),
+        }
+
+        let clean_task = tokio::spawn(async { None });
+        super::forward_retention_warning_notice(clean_task, tx)
+            .await
+            .expect("forward task");
+        assert!(rx.try_recv().is_err());
     }
 }

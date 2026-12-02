@@ -1595,7 +1595,8 @@ impl SessionManager {
         crate::session_write_reservation::reserve_session_write(&resolved_path);
         // PERF-DIVERGENCE(senpi session-manager.ts): like upstream's readSessionHeader, open reads only the
         // header for its cwd and hold; set_session_file below is the one full load (the port used to parse
-        // the whole file twice). A header past the scan limit falls back to a full read, as upstream does.
+        // the whole file twice). A header past the bounded scan limit falls back to streaming line-by-line
+        // until the first parsable record, without loading the rest of the file.
         let header = read_session_header_streaming(&resolved_path);
         let header_cwd = header
             .as_ref()
