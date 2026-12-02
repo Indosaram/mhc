@@ -5,6 +5,7 @@ use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
@@ -36,6 +37,30 @@ fn read_prefix(file: &mut File, cancel: &CancelToken) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Opens a candidate without ever blocking on a FIFO: a path that was a regular
+/// file when enumerated can be replaced by a named pipe afterwards, and a plain
+/// `File::open` would then wait for a writer forever, past cancellation and the
+/// read timeout. The descriptor is verified to be a regular file by the caller.
+fn open_candidate(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        // `O_NONBLOCK` is a stable part of the Linux/macOS ABI; using the raw value
+        // keeps this crate free of a new dependency.
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path)
+    }
+}
+
 fn search_file(
     candidate: &Candidate,
     options: &GrepOptions,
@@ -43,7 +68,7 @@ fn search_file(
     cancel: &CancelToken,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
-    let mut file = File::open(&candidate.path)?;
+    let mut file = open_candidate(&candidate.path)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
@@ -65,7 +90,7 @@ fn search_file(
                 return Ok(FileResult {
                     skipped_oversized: true,
                     ..FileResult::default()
-                })
+                });
             }
         }
     }

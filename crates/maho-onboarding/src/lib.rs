@@ -1,4 +1,4 @@
-//! First-run setup of mhc's MIT profile (spec `docs/cleanroom/specs/onboarding.md`): versioned
+//! First-run setup of mhc (spec `docs/cleanroom/specs/onboarding.md`): versioned
 //! steps and their gates (ported from MIT oh-my-pi's setup wizard), an interactive line-prompt
 //! flow, the non-interactive `mhc setup` path, and the `omo.jsonc` model profile edit.
 

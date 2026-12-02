@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): skill support from `maho-skills`, mounted as
+//! Skill support from `maho-skills`, mounted as
 //! `<builtin:skills>`. The senpi skill loader in `maho-core` still discovers, validates and lists
 //! skills; this adds the bundled skill root (`MAHO_SKILLS_ROOT`, else `skills/` beside the
 //! executable) through `resources_discover`, the `disabled_skills` denylist from `omo.jsonc`, the

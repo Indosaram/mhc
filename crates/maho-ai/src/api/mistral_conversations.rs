@@ -1003,11 +1003,25 @@ pub fn stream(
     let stream = crate::utils::event_stream::AssistantMessageEventStream::with_capture_blocks(true);
     let model = model.clone();
     let context = context.clone();
-    let options = options.unwrap_or_default();
+    let mut options = options.unwrap_or_default();
+    let controller = crate::utils::abort::AbortController::new();
+    let combined = crate::utils::abort_signals::combine_abort_signals(&[
+        options.request.signal.take(),
+        Some(controller.signal()),
+    ]);
+    options.request.signal = combined.signal.clone();
+    stream.set_cancellation_handler(Box::new(move || {
+        Box::pin(async move {
+            controller.abort(None);
+            Ok(())
+        })
+    }));
     let sink = stream.clone();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         run_stream(model, context, options, sink).await;
+        combined.cleanup();
     });
+    stream.set_cancellation_task(task);
     stream
 }
 
@@ -1019,7 +1033,23 @@ async fn run_stream(
 ) {
     let mut output = create_output(&model);
 
-    let outcome = drive(&model, &context, &options, &mut output, &sink).await;
+    let mut state = StreamState {
+        output: output.clone(),
+        current_block: None,
+        tool_blocks_by_key: std::collections::HashMap::new(),
+        partial_args: std::collections::HashMap::new(),
+        partial_args_parsed_len: std::collections::HashMap::new(),
+    };
+    let operation = drive(&model, &context, &options, &mut output, &mut state, &sink);
+    let outcome = if let Some(signal) = &options.request.signal {
+        tokio::select! {
+            biased;
+            () = signal.cancelled() => Err(MistralError::Message("Request was aborted".into())),
+            result = operation => result,
+        }
+    } else {
+        operation.await
+    };
     if let Err(error) = outcome {
         output.stop_reason = if options
             .request
@@ -1027,6 +1057,7 @@ async fn run_stream(
             .as_ref()
             .is_some_and(|signal| signal.aborted())
         {
+            output = state.output;
             StopReason::Aborted
         } else {
             StopReason::Error
@@ -1053,6 +1084,7 @@ async fn drive(
     context: &Context,
     options: &StreamOptions,
     output: &mut AssistantMessage,
+    state: &mut StreamState,
     sink: &AssistantMessageEventStream,
 ) -> Result<(), MistralError> {
     let resolved_context = crate::types::transcript::resolve_provider_context(
@@ -1153,21 +1185,14 @@ async fn drive(
         partial: output.clone(),
     });
 
-    let mut state = StreamState {
-        output: output.clone(),
-        current_block: None,
-        tool_blocks_by_key: std::collections::HashMap::new(),
-        partial_args: std::collections::HashMap::new(),
-        partial_args_parsed_len: std::collections::HashMap::new(),
-    };
-
     let mut body = response.bytes_stream();
     use futures::StreamExt;
     let mut buffer = String::new();
+    let mut decoder = crate::utils::utf8_stream::Utf8ChunkDecoder::default();
     let mut saw_done = false;
     while let Some(chunk) = body.next().await {
         let chunk = chunk.map_err(|error| MistralError::Message(error.to_string()))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        decoder.push(&chunk, &mut buffer);
 
         while let Some((index, length)) = find_mistral_event_boundary(&buffer) {
             let raw: String = buffer[..index].to_owned();
@@ -1182,7 +1207,7 @@ async fn drive(
                         .observe_provider_stream_event(&chunk, model)
                         .await
                         .map_err(MistralError::Message)?;
-                    consume_chunk(&mut state, model, &chunk, sink);
+                    consume_chunk(state, model, &chunk, sink);
                 }
                 MistralEvent::Empty => {}
             }
@@ -1192,6 +1217,7 @@ async fn drive(
         }
     }
 
+    decoder.finish(&mut buffer);
     if !saw_done
         && !buffer.trim().is_empty()
         && let MistralEvent::Chunk(chunk) = parse_mistral_event(&buffer)?
@@ -1200,11 +1226,11 @@ async fn drive(
             .observe_provider_stream_event(&chunk, model)
             .await
             .map_err(MistralError::Message)?;
-        consume_chunk(&mut state, model, &chunk, sink);
+        consume_chunk(state, model, &chunk, sink);
     }
 
     if let Some(index) = state.current_block.take() {
-        finish_current_block(&mut state, sink, Some(index));
+        finish_current_block(state, sink, Some(index));
     }
     let mut tool_indices: Vec<usize> = state.tool_blocks_by_key.values().copied().collect();
     tool_indices.sort_unstable();

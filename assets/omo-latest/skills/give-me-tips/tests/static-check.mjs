@@ -46,8 +46,6 @@ const allowList = [
   "omo-fallback-architect:notice",
   "omo-kibitzer:nudged",
   "~/.omo/agent/",
-  "crates/omo/components/maho-omo-memory/",
-  "crates/omo/components/",
 ];
 let scrubbed = skill;
 for (const id of allowList) scrubbed = scrubbed.split(id).join(" ");

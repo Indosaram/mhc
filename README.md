@@ -6,7 +6,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Indosaram/mhc?style=flat-square)](https://github.com/Indosaram/mhc/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/Indosaram/mhc/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Indosaram/mhc/actions/workflows/ci.yml)
-[![License: MIT + SUL-1.0](https://img.shields.io/badge/license-MIT%20%2B%20SUL--1.0-blue?style=flat-square)](#许可证)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#许可证)
 
 **简体中文** · [English](README.en.md)
 
@@ -124,9 +124,8 @@ mhc 仍在积极开发中，与上游的一致性尚未全部完成。上游版�
 
 ## 许可证
 
-各部分沿用其所移植项目的许可证：
+本仓库采用 **MIT**（[LICENSES/MIT.txt](LICENSES/MIT.txt)）。
 
-- `crates/maho-*`、`crates/builtins`、`crates/extensions`、`crates/desktop`、`crates/vendor` 移植自 [senpi](https://github.com/code-yeongyu/senpi)，采用 **MIT**（[LICENSES/MIT.txt](LICENSES/MIT.txt)）。
-- `crates/omo/**` 移植自 [oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent)，采用 **Sustainable Use License 1.0**（[LICENSES/SUL-1.0.md](LICENSES/SUL-1.0.md)）：允许用于自身内部业务目的或非商业/个人用途的使用、复制、修改及制作衍生作品；仅限免费用于非商业目的的分发；必须保留许可声明与版权声明。
+- `crates/maho-*`、`crates/builtins`、`crates/extensions`、`crates/desktop`、`crates/vendor` 移植自 [senpi](https://github.com/code-yeongyu/senpi)，采用 **MIT**。
 
-本软件是上述两个项目的修改衍生作品（其 TypeScript 源码的 Rust 重新实现），此声明为 Sustainable Use License 所要求。
+本软件是 senpi 的修改衍生作品（其 TypeScript 源码的 Rust 重新实现）。第三方组件的许可与声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

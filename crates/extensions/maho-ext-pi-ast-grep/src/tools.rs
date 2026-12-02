@@ -105,6 +105,12 @@ fn tool_definition(
                         || ".".to_owned(),
                         |ctx| ctx.cwd().to_string_lossy().into_owned(),
                     ));
+                } else if let Some(ctx) = call.context {
+                    for path in &mut paths {
+                        if std::path::Path::new(path).is_relative() {
+                            *path = ctx.cwd().join(&*path).to_string_lossy().into_owned();
+                        }
+                    }
                 }
                 let dry_run = call.params.get("dryRun") != Some(&Value::Bool(false));
                 let options = RunSgOptions {

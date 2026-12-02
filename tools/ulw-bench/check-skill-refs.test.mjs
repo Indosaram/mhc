@@ -57,9 +57,9 @@ describe("check-skill-refs rules", () => {
 	}
 
 	it("rule (b): accepts sibling-qualified skill path", () => {
-		const f1 = checkLine("documented in `frontend/references/perfection/detect.md`", 1, visualQaContext)
+		const f1 = checkLine("documented in `frontend/references/perfection/craft-floor.md`", 1, visualQaContext)
 		assert.deepEqual(f1, [])
-		const f2 = checkLine("bun <frontend skill dir>/scripts/detect/cli.ts --json <url>", 2, visualQaContext)
+		const f2 = checkLine("bun <frontend skill dir>/scripts/perfection/check-draft-guard.ts --json <dir>", 2, visualQaContext)
 		assert.deepEqual(f2, [])
 	})
 

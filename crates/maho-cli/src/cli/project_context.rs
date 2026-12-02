@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): hierarchical project context files from
+//! Hierarchical project context files from
 //! `maho-context-files` (docs/cleanroom/specs/init-deep.md), mounted as
 //! `<builtin:context-files>` (`/init-deep [update]` and a once-per-repository suggestion at session
 //! start in TUI/RPC/app-server sessions), and `mhc init-deep`, which writes each `AGENTS.md` with a

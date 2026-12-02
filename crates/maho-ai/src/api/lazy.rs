@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::types::{
     AssistantMessageEventStream, BoxFuture, Context, DeferredCancelOptions, DeferredFetchOptions,
-    DeferredHandle, ErrorReason, Model, ProviderStreams, SimpleStreamOptions, StreamOptions,
+    DeferredHandle, ErrorReason, Model, ProviderStreams, SimpleStreamFunction, SimpleStreamOptions,
+    StreamFunction, StreamOptions,
 };
 use crate::utils::event_stream::create_assistant_message_event_stream;
 #[cfg(test)]
@@ -182,9 +183,66 @@ pub struct LazyApiCapabilities {
 
 type LoadModule = Arc<dyn Fn() -> Result<Arc<dyn ProviderStreams>, String> + Send + Sync>;
 
+/// Wraps `stream` and `stream_simple` functions as `ProviderStreams`.
+pub struct FunctionStreams {
+    stream: StreamFunction,
+    stream_simple: SimpleStreamFunction,
+}
+
+impl FunctionStreams {
+    pub fn shared(
+        stream: StreamFunction,
+        stream_simple: SimpleStreamFunction,
+    ) -> Arc<dyn ProviderStreams> {
+        Arc::new(Self {
+            stream,
+            stream_simple,
+        })
+    }
+}
+
+impl ProviderStreams for FunctionStreams {
+    fn stream(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: Option<StreamOptions>,
+    ) -> AssistantMessageEventStream {
+        (self.stream)(model, context, options)
+    }
+
+    fn stream_simple(
+        &self,
+        model: &Model,
+        context: &Context,
+        options: Option<SimpleStreamOptions>,
+    ) -> AssistantMessageEventStream {
+        (self.stream_simple)(model, context, options)
+    }
+}
+
 /// Wraps a module loader as `ProviderStreams`. The module loads on first stream call; the cached
 /// result deduplicates loads. Load failures terminate the returned stream with an error event.
 pub fn lazy_api(load: LoadModule, capabilities: LazyApiCapabilities) -> Arc<dyn ProviderStreams> {
+    lazy_api_with_capabilities(load, capabilities)
+}
+
+/// Wraps a statically linked `stream`/`stream_simple` pair without a runtime setup boundary.
+pub fn lazy_api_with_functions(
+    stream: StreamFunction,
+    stream_simple: SimpleStreamFunction,
+) -> Arc<dyn ProviderStreams> {
+    let module = FunctionStreams::shared(stream, stream_simple);
+    lazy_api_with_capabilities(
+        Arc::new(move || Ok(module.clone())),
+        LazyApiCapabilities::default(),
+    )
+}
+
+pub fn lazy_api_with_capabilities(
+    load: LoadModule,
+    capabilities: LazyApiCapabilities,
+) -> Arc<dyn ProviderStreams> {
     Arc::new(LazyApiProvider {
         load,
         capabilities,

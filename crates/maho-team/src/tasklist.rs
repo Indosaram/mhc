@@ -347,6 +347,11 @@ impl Tasklist {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(io(error)),
         };
+        for &blocker in &blocked_by {
+            if blocker > last || self.get(blocker).is_none() {
+                return Err(format!("no existing blocker {blocker} in this tasklist"));
+            }
+        }
         let id = last + 1;
         write_atomic(&next_path, id.to_string().as_bytes()).map_err(io)?;
         let now = now_ms();
@@ -796,10 +801,9 @@ mod tests {
     fn blockers() {
         let (_dir, list) = list();
         let blocker = list.create("first", "", Vec::new()).expect("create").id;
-        let blocked = list
-            .create("second", "", vec![blocker, 77])
-            .expect("create")
-            .id;
+        assert!(list.create("second", "", vec![blocker, 77]).is_err());
+        assert!(list.create("second", "", vec![blocker + 1]).is_err());
+        let blocked = list.create("second", "", vec![blocker]).expect("create").id;
         let refusal = status(&list, blocked, ItemStatus::Claimed, "m1").expect_err("blocked");
         assert_eq!(
             refusal,
@@ -815,8 +819,7 @@ mod tests {
         let item = status(&list, blocked, ItemStatus::Claimed, "m1").expect("claim");
         assert_eq!(item.owner.as_deref(), Some("m1"));
 
-        let free = list.create("third", "", vec![1234]).expect("create").id;
-        assert!(status(&list, free, ItemStatus::Claimed, "m1").is_ok());
+        assert_eq!(blocked, blocker + 1);
     }
 
     /// Acceptance test 14.

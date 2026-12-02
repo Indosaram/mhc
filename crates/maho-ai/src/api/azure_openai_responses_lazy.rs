@@ -3,44 +3,20 @@
 use std::sync::Arc;
 
 use crate::api::azure_openai_responses;
-use crate::api::lazy::{LazyApiCapabilities, lazy_api};
-use crate::types::{
-    AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions,
-    StreamOptions,
-};
-
-struct AzureOpenAiResponsesModule;
-
-impl ProviderStreams for AzureOpenAiResponsesModule {
-    fn stream(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<StreamOptions>,
-    ) -> AssistantMessageEventStream {
-        azure_openai_responses::stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<SimpleStreamOptions>,
-    ) -> AssistantMessageEventStream {
-        azure_openai_responses::stream_simple(model, context, options)
-    }
-}
+use crate::api::lazy::lazy_api_with_functions;
+use crate::types::ProviderStreams;
 
 pub fn azure_openai_responses_api() -> Arc<dyn ProviderStreams> {
-    lazy_api(
-        Arc::new(|| Ok(Arc::new(AzureOpenAiResponsesModule) as Arc<dyn ProviderStreams>)),
-        LazyApiCapabilities::default(),
+    lazy_api_with_functions(
+        Arc::new(azure_openai_responses::stream),
+        Arc::new(azure_openai_responses::stream_simple),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Context;
 
     #[tokio::test]
     async fn lazy_wrapper_forwards_to_the_concrete_module() {

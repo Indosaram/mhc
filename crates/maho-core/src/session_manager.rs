@@ -305,7 +305,13 @@ fn session_path_refs<'a>(entries: &'a [Value], leaf_id: Option<&str>) -> Vec<&'a
         Some(id) => index.get(id).copied().or_else(|| entries.last()),
     };
     let mut path = Vec::new();
+    let mut visited = std::collections::HashSet::new();
     while let Some(current) = leaf {
+        if let Some(id) = current.get("id").and_then(Value::as_str)
+            && !visited.insert(id)
+        {
+            break;
+        }
         path.push(current);
         leaf = current
             .get("parentId")
@@ -3872,7 +3878,13 @@ impl SessionManager {
             Some(id) => lookup(id).or_else(last),
         };
         let mut path = Vec::new();
+        let mut visited = std::collections::HashSet::new();
         while let Some(current) = leaf {
+            if let Some(id) = current.get("id").and_then(Value::as_str)
+                && !visited.insert(id)
+            {
+                break;
+            }
             path.push(current);
             leaf = current
                 .get("parentId")

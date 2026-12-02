@@ -5,12 +5,12 @@
 **Branch:** main
 
 ## OVERVIEW
-Rust native port of senpi + oh-my-openagent (maho). File-for-file translation preserving senpi ANSI terminal component model, differential renderer, and agent runtime. Config is shared with omo on disk (`~/.omo/agent`, `~/.omo/omo.jsonc`); env vars keep the `MAHO_` prefix (`crates/maho-core/src/brand.rs` `standalone_brand_profile`). User docs: `README.md` (zh), `README.en.md`, `docs/` (cli, configuration, parity), `CONTRIBUTING.md`.
+Rust native port of senpi (maho). File-for-file translation preserving senpi ANSI terminal component model, differential renderer, and agent runtime. Config is shared with omo on disk (`~/.omo/agent`, `~/.omo/omo.jsonc`); env vars keep the `MAHO_` prefix (`crates/maho-core/src/brand.rs` `standalone_brand_profile`). User docs: `README.md` (zh), `README.en.md`, `docs/` (cli, configuration, parity), `CONTRIBUTING.md`.
 
 ## STRUCTURE
 ```
 crates/
-├── maho-cli/            # mhc binary: CLI routing, subcommands (install/auth/doctor/host/import-omo), migrations
+├── maho-cli/            # mhc binary: CLI routing, subcommands (install/auth/doctor/host), migrations
 ├── maho-core/           # senpi coding-agent core: sessions, settings, auth, model runtime, brand/config paths
 ├── maho-agent/          # Core agent loop, execution harness, state machine
 ├── maho-ai/             # Multi-provider LLM abstraction layer & model clients (build.rs needs protoc)
@@ -29,14 +29,8 @@ crates/
 ├── builtins/            # 43 builtin extensions (maho-ext-*)
 ├── extensions/          # 14 native ports of user extensions (see PINS.md)
 ├── vendor/              # maho-grep, maho-pty
-├── desktop/             # senpi-desktop-*: computer-use engine and platform backends (MIT; tool layer is in omo/)
-└── omo/                 # oh-my-openagent port (SUL-1.0)
-    ├── maho-omo/        # omo composition root: registers the components
-    ├── components/      # 33 omo feature components (maho-omo-*: task, memory, lsp, ultrawork, ...)
-    ├── senpi-task/      # Multi-agent DAG workflow runner, supervisor, category dispatch
-    ├── memory-core/     # Git-backed persistent memory filesystem, identity profiles
-    ├── omo-config-core/ # omo.json(c) schema, loader, migrations
-    └── ...              # *-core libraries, boulder-state, get-worker, utils; sibling binaries lsp-daemon, ast-grep-mcp, git-bash-mcp
+├── desktop/             # senpi-desktop-*: computer-use engine and platform backends (MIT)
+└── ...
 tools/                   # parity audit, golden fixtures, packaging, QA drivers (bun)
 assets/                  # omo-latest skill overlay, omo.schema.json, readme images
 ```
@@ -46,14 +40,14 @@ assets/                  # omo-latest skill overlay, omo.schema.json, readme ima
 |------|----------|-------|
 | CLI commands & flags | `crates/maho-cli/` | `src/main.rs` dispatch, `src/cli/help.txt` |
 | Config paths, settings, auth | `crates/maho-core/` | `config.rs`, `brand.rs`, `settings_manager.rs`, `auth_storage.rs` |
-| omo config (agents/categories) | `crates/omo/omo-config-core/` | `loader/paths.rs` resolves `~/.omo/omo.jsonc` + project `.omo/` |
+| omo config (agents/categories) | `crates/maho-config/` | `paths.rs` resolves `~/.omo/omo.jsonc` + project `.omo/` |
 | Agent loop & harness | `crates/maho-agent/` | Event stream parsing, tool execution |
 | Provider integrations | `crates/maho-ai/` | Anthropic, OpenAI, Bedrock, Gemini |
 | Terminal presentation | `crates/maho-interactive/` | ANSI differential renderer, streaming widgets |
-| Background tasks & DAG | `crates/omo/senpi-task/` | Task supervisor, dependency scheduling |
-| Memory & identity | `crates/omo/memory-core/` | Markdown block store, git auto-commit |
+| Background tasks & DAG | `crates/maho-task/`, `crates/maho-ultrawork/` | Task supervisor, dependency scheduling |
+| Memory & identity | `crates/maho-memory/` | Markdown block store, git auto-commit |
 | Parity ledgers & goldens | `crates/*/parity.d/`, `tools/` | `docs/parity.md`, `tools/PARITY-FORMAT.md` |
-| Packaging | `tools/package-native.mjs` | `--skill-source latest` uses `assets/omo-latest` |
+| Packaging | `tools/package-native.mjs` | stages `assets/omo-latest` as the skill overlay |
 
 ## PORT RULES & CONVENTIONS
 - senpi is upstream. Port file-for-file: one TS file maps to one Rust module, keeping names and order.
@@ -102,4 +96,4 @@ When the user asks to (re)install mhc, run `scripts/install-dev.sh` from the che
 GitHub Actions is disabled repository-wide, so no workflow builds a binary for an install: every build runs on this machine (or another host the user names explicitly) and is started only when they ask for it.
 
 ## RELEASES
-GitHub Actions is disabled repository-wide, so `release.yml` no longer builds anything automatically. Releases are built locally on each target host (linux-x86_64, macos-aarch64, windows-x86_64) and published from here; `release.yml` stays in the tree, disabled, only as a record of the previous pipeline. Packaging remains `tools/package-native.mjs --skill-source latest`, and asset names still carry no version so `releases/latest/download/mhc-<target>.tar.gz` resolves for `install.sh` and `install.ps1`.
+GitHub Actions is disabled repository-wide, so `release.yml` no longer builds anything automatically. Releases are built locally on each target host (linux-x86_64, macos-aarch64, windows-x86_64) and published from here; `release.yml` stays in the tree, disabled, only as a record of the previous pipeline. Packaging remains `tools/package-native.mjs` (which always stages the `assets/omo-latest` overlay), and asset names still carry no version so `releases/latest/download/mhc-<target>.tar.gz` resolves for `install.sh` and `install.ps1`.

@@ -1,5 +1,5 @@
-//! Subprocess QA for the MIT profile's memory command (`mhc memory ...`), the only memory surface the
-//! default build ships.
+//! Subprocess QA for the shipped memory command (`mhc memory ...`), the only memory surface
+//! this build ships.
 //!
 //! Every other memory test in this workspace exercises a library function directly, so a break in the
 //! wiring between `run_memory_entry` and the store would pass all of them. These tests only ever talk

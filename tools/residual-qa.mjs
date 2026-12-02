@@ -90,14 +90,6 @@ function startRecordingLoopback() {
 	return { server, baseUrl: `http://127.0.0.1:${server.port}/v1`, requests };
 }
 
-/** Reads the pinned builtin skill name set from the native telemetry crate source. */
-function pinnedBuiltinSkills(repo) {
-	const src = readFileSync(join(repo, "crates", "omo", "components", "maho-omo-telemetry", "src", "product_identity.rs"), "utf8");
-	const match = src.match(/BUILTIN_SKILL_NAMES\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\]/);
-	if (!match) throw new Error("could not read BUILTIN_SKILL_NAMES from product_identity.rs");
-	return [...match[1].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
-}
-
 /** Spawns a command with a hard timeout. On timeout the child is SIGKILLed and its exit is still
  *  awaited, so no process is left behind. Returns { exitCode, stdout, stderr, timedOut }. */
 async function run(command, argv, { cwd, env, timeoutMs = 120_000, stdin } = {}) {
@@ -424,15 +416,15 @@ async function scenarioInstall(ctx) {
 	const stageDir = dirname(ctx.installed);
 	const verify = await run("bun", [join(REPO, "tools", "package-native.mjs"), "--verify-only", stageDir], {
 		cwd: REPO,
-		env: { PATH: process.env.PATH, OMO_SRC: process.env.OMO_SRC ?? "/home/indo/code/oh-my-openagent" },
+		env: { PATH: process.env.PATH },
 		timeoutMs: 120_000,
 	});
 	writeFileSync(join(ctx.qaRoot, "install-verify.log"), verify.stdout + verify.stderr);
 	artifacts.push("install-verify.log");
 
 	// Real surface (plan task 3): verify the staged runtime against its verified manifest provenance.
-	// We read the verified manifest to derive the exact selected skill vocabulary (whether pinned baseline
-	// or selected latest overlay), asserting all declared skills are present on disk.
+	// We read the verified manifest to derive the exact selected skill vocabulary of the staged
+	// overlay, asserting all declared skills are present on disk.
 	let skillNames = [];
 	let manifestParseOk = false;
 	const manifestPath = join(stageDir, "manifest.json");
@@ -450,7 +442,7 @@ async function scenarioInstall(ctx) {
 	const skillsDir = join(stageDir, "skills");
 	const missingSkills = skillNames.filter((name) => !existsSync(join(skillsDir, name, "SKILL.md")));
 
-	const helper = join(stageDir, "ast-grep-mcp");
+	const helper = join(stageDir, "mhc-ast-grep");
 	const hadHelper = existsSync(helper);
 	let handshakeOk = false;
 	if (hadHelper) {
@@ -520,12 +512,12 @@ async function scenarioInstall(ctx) {
 	let detail = "";
 	try {
 		cpSync(stageDir, scratch, { recursive: true });
-		const scratchHelper = join(scratch, "ast-grep-mcp");
+		const scratchHelper = join(scratch, "mhc-ast-grep");
 		if (existsSync(scratchHelper)) rmSync(scratchHelper, { force: true });
 		const negative = await run("bun", [join(REPO, "tools", "package-native.mjs"), "--verify-only", scratch], { cwd: REPO, env: { PATH: process.env.PATH }, timeoutMs: 120_000 });
 		writeFileSync(join(ctx.qaRoot, "install-missing-helper.log"), negative.stdout + negative.stderr);
 		artifacts.push("install-missing-helper.log");
-		const diagnosed = negative.exitCode !== 0 && /ast-grep-mcp|missing|helper/i.test(negative.stdout + negative.stderr);
+		const diagnosed = negative.exitCode !== 0 && /ast-grep|missing|helper/i.test(negative.stdout + negative.stderr);
 		ok = verify.exitCode === 0 && manifestParseOk && skillNames.length > 0 && missingSkills.length === 0 && hadHelper && handshakeOk && diagnosed;
 		detail = `verifyExit=${verify.exitCode} manifestParseOk=${manifestParseOk} skills=${skillNames.length - missingSkills.length}/${skillNames.length} helper=${hadHelper} handshake=${handshakeOk} diagnosed=${diagnosed}`;
 	} finally {

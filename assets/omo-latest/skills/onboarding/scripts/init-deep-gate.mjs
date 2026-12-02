@@ -14,7 +14,8 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
 
-// Must equal crates/omo/components/maho-omo-init-deep-advisor/src/constants.rs
+// These are this gate's own policy constants. They used to mirror the OmO init-deep advisor's
+// constants.rs, which was removed with the OmO composition root; nothing in mhc reads them back.
 export const CANDIDATE_MAX_DEPTH = 3;
 export const CANDIDATE_MIN_FILES = 8;
 export const CANDIDATE_MIN_LOC = 500;

@@ -313,10 +313,10 @@ fn runtime_override_wins_when_socket_is_requested() {
     assert!(resolve_session_runtime(&value) == SessionRuntime::Worker);
 }
 #[test]
-fn listen_remains_extension_flag_when_rpc_mode_is_not_yet_selected() {
+fn listen_is_parsed_regardless_of_where_mode_is_given() {
     let value = parse(&["--listen", "unix://", "--mode", "rpc"]);
-    assert!(value.listen.is_none());
-    assert!(value.unknown_flags.contains_key("listen"));
+    assert_eq!(value.listen.as_deref(), Some("unix://"));
+    assert!(!value.unknown_flags.contains_key("listen"));
 }
 #[test]
 fn unknown_values_preserve_equals_and_boolean_forms() {

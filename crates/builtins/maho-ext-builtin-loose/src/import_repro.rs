@@ -305,8 +305,8 @@ impl Extension for ImportRepro {
         let session_dir = self.session_dir.clone();
         let fetch = self.fetch.clone();
         api.register_command_with_context("ir",Some("Import a CI issue-analysis session from a gist ID, share URL, or issue URL and switch to it".into()),None,Arc::new(move|args,ctx|{let session_dir=session_dir.clone();let fetch=fetch.clone();Box::pin(async move{
-            if !ctx.is_idle()||ctx.is_compacting(){ctx.ui.notify("/ir is unavailable while the agent is working",NotificationType::Warning);return Ok(());}
-            let reference=args.trim();if reference.is_empty(){ctx.ui.notify("Usage: /ir <gist-id | gist-url | pi.dev/session URL | issue URL>",NotificationType::Error);return Ok(());}
+            if !ctx.is_idle()||ctx.is_compacting(){let error=ExtensionFailure::new("/ir is unavailable while the agent is working");ctx.ui.notify(&error.message,NotificationType::Warning);return Err(error);}
+            let reference=args.trim();if reference.is_empty(){let error=ExtensionFailure::new("Usage: /ir <gist-id | gist-url | pi.dev/session URL | issue URL>");ctx.ui.notify(&error.message,NotificationType::Error);return Err(error);}
             let outcome=async{
                 let directory=session_dir(ctx)?;let parsed=parse_ref(reference,&ctx.cwd).map_err(ExtensionFailure::new)?;
                 ctx.ui.notify(&format!("Importing repro session from {reference}..."),NotificationType::Info);
@@ -335,7 +335,7 @@ impl Extension for ImportRepro {
                 ctx.switch_session(&destination.to_string_lossy(),SwitchSessionOptions{with_session:Some(with_session)}).await?;
                 Ok::<(),ExtensionFailure>(())
             }.await;
-            if let Err(error)=outcome{ctx.ui.notify(&format!("ir: {}",error.message),NotificationType::Error);}Ok(())
+            if let Err(error)=&outcome{ctx.ui.notify(&format!("ir: {}",error.message),NotificationType::Error);}outcome
         })}));
     }
 }

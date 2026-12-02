@@ -83,10 +83,7 @@ fn builtin_apis() -> Vec<(&'static str, Arc<dyn ProviderStreams>)> {
             "openai-codex-responses",
             api::openai_codex_responses_lazy::openai_codex_responses_api(),
         ),
-        (
-            "cursor-agent",
-            Arc::new(api::cursor_agent_lazy::cursor_agent_api()),
-        ),
+        ("cursor-agent", api::cursor_agent_lazy::cursor_agent_api()),
         ("devin-agent", api::devin_agent_lazy::devin_agent_api()),
         (
             "azure-openai-responses",

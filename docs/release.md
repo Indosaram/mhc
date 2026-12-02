@@ -15,12 +15,8 @@ Never build or publish `linux-aarch64` or `macos-x86_64`. They are not release
 targets even though `.github/workflows/release.yml` lists them. Check the previous
 release's asset list before building.
 
-Each target ships two profiles: the default (`mhc-<target>`) and the MIT profile
-(`mhc-<target>-mit`, built with `--no-default-features`). Each per-target script
-builds both; set `MHC_RELEASE_SKIP_MIT=1` (or `-SkipMit` on Windows) to build only
-the default profile. `release-all.sh` forwards that switch to all three targets, so
-a run cannot ship the MIT profile from two hosts and omit it from the third. Asset
-names carry no version so `releases/latest/download/<name>` always resolves.
+Each target ships one package, `mhc-<target>`; there is no second profile and no variant
+suffix. Asset names carry no version so `releases/latest/download/<name>` always resolves.
 
 ## Configuration
 
@@ -46,7 +42,6 @@ local directory, so the real values cannot be committed.
 | `MHC_RELEASE_KEY`, `MHC_RELEASE_PUBKEY` | minisign private and public key |
 | `MHC_RELEASE_PASSWORD_FILE` | password for an encrypted minisign key; defaults to `~/.config/mhc-release/password`, fed on stdin so signing is non-interactive |
 | `MHC_RELEASE_RUN` | existing run directory to reuse: skips all three build stages and finishes signing/publishing |
-| `MHC_RELEASE_SKIP_MIT` | `1` builds only the default profile, on every target |
 | `MHC_RELEASE_ENV` | file holding the above; sourced when set |
 
 The driver itself needs `bash`, `git`, `node`, `bun`, `gh`, `minisign`, `ssh` and

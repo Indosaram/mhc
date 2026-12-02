@@ -2,36 +2,17 @@
 
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::api::lazy::{LazyApiCapabilities, lazy_api};
+use crate::api::lazy::{FunctionStreams, LazyApiCapabilities, lazy_api_with_capabilities};
 use crate::types::ProviderStreams;
 
 /// The statically bundled concrete module. senpi's lazy wrapper imports `./devin-agent.ts` through a
 /// variable specifier so bundlers cannot follow the Node-only Connect transport into a browser
 /// build; Rust has no such boundary, so the module is held here once and handed out on every load.
 static CONCRETE_MODULE: LazyLock<Arc<dyn ProviderStreams>> = LazyLock::new(|| {
-    struct DevinAgentModule;
-
-    impl ProviderStreams for DevinAgentModule {
-        fn stream(
-            &self,
-            model: &crate::types::Model,
-            context: &crate::types::Context,
-            options: Option<crate::types::StreamOptions>,
-        ) -> crate::types::AssistantMessageEventStream {
-            crate::api::devin_agent::stream(model, context, options)
-        }
-
-        fn stream_simple(
-            &self,
-            model: &crate::types::Model,
-            context: &crate::types::Context,
-            options: Option<crate::types::SimpleStreamOptions>,
-        ) -> crate::types::AssistantMessageEventStream {
-            crate::api::devin_agent::stream_simple(model, context, options)
-        }
-    }
-
-    Arc::new(DevinAgentModule)
+    FunctionStreams::shared(
+        Arc::new(crate::api::devin_agent::stream),
+        Arc::new(crate::api::devin_agent::stream_simple),
+    )
 });
 
 static MODULE_OVERRIDE: Mutex<Option<Arc<dyn ProviderStreams>>> = Mutex::new(None);
@@ -55,7 +36,7 @@ pub fn load_devin_agent_module() -> Arc<dyn ProviderStreams> {
 
 /// `devinAgentApi`.
 pub fn devin_agent_api() -> Arc<dyn ProviderStreams> {
-    lazy_api(
+    lazy_api_with_capabilities(
         Arc::new(|| Ok(load_devin_agent_module())),
         LazyApiCapabilities::default(),
     )

@@ -1,8 +1,8 @@
-//! MIT-profile skill support (`docs/cleanroom/specs/skills.md`).
+//! Skill support (`docs/cleanroom/specs/skills.md`).
 //!
 //! Discovery, front matter validation, the `<available_skills>` prompt listing and `/skill:<name>`
 //! expansion come from the senpi skill loader already ported into `maho-core`. This crate adds
-//! what the MIT profile lacked once the omo glue was compiled out:
+//! what the engine's own loader does not provide:
 //!
 //! - the bundled skill root ([`bundled_skills_root`]), contributed through `resources_discover`;
 //! - the `disabled_skills` denylist from `omo.jsonc` ([`disabled_skills`], [`filter_prompt`]);

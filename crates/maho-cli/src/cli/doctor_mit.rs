@@ -1,4 +1,4 @@
-//! `mhc doctor` in the MIT profile (`--no-default-features`): a read-only report of the harness
+//! `mhc doctor`: a read-only report of the harness
 //! configuration (sources, load diagnostics, config profile) and of the session-start model
 //! profile resolution, built on the clean-room `maho-config` and `maho-model-select` crates.
 //! The `omo` build keeps its own `doctor` module.

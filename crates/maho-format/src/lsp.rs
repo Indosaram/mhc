@@ -113,7 +113,9 @@ impl LspFormat for LspPoolFormatter {
                     let Ok(before) = std::fs::read_to_string(path) else {
                         return LspAnswer::Other;
                     };
-                    let after = apply_text_edits(&before, &edits);
+                    let Ok(after) = apply_text_edits(&before, &edits) else {
+                        return LspAnswer::Other;
+                    };
                     if after == before || std::fs::write(path, &after).is_err() {
                         return LspAnswer::Other;
                     }

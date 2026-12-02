@@ -4,7 +4,8 @@ pub const MAX_PENDING_SESSION_EVENTS: usize = 512;
 pub const MAX_PENDING_SESSION_EVENT_BYTES: usize = 1024 * 1024;
 #[cfg(unix)]
 pub struct RpcSocketClient {
-    stream: tokio::net::UnixStream,
+    stream: Option<tokio::net::UnixStream>,
+    replies: VecDeque<Value>,
     pub frames: RpcClientFrames,
     reader: crate::jsonl::JsonlLineReader,
     lines: VecDeque<crate::jsonl::LineRecord>,
@@ -35,7 +36,8 @@ impl RpcSocketClient {
     }
     pub fn from_stream(stream: tokio::net::UnixStream) -> Self {
         Self {
-            stream,
+            stream: Some(stream),
+            replies: VecDeque::new(),
             frames: RpcClientFrames::for_socket(),
             reader: crate::jsonl::JsonlLineReader::default(),
             lines: VecDeque::new(),
@@ -84,7 +86,7 @@ impl RpcSocketClient {
         tokio::time::timeout(timeout, async {
             let mut events = Vec::new();
             loop {
-                match self.receive().await? {
+                match self.receive_wire().await? {
                     Some(ClientFrame::Event(event)) => {
                         let settled = event["type"] == "agent_settled";
                         events.push(event);
@@ -92,7 +94,8 @@ impl RpcSocketClient {
                             return Ok(events);
                         }
                     }
-                    Some(ClientFrame::Response(_) | ClientFrame::Ignored) => {}
+                    Some(ClientFrame::Response(reply)) => self.replies.push_back(reply),
+                    Some(ClientFrame::Ignored) => {}
                     None => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::BrokenPipe,
@@ -117,9 +120,10 @@ impl RpcSocketClient {
         expect_response: bool,
     ) -> std::io::Result<Value> {
         use tokio::io::AsyncWriteExt;
+        let stream = self.stream.as_mut().ok_or_else(transport_gone)?;
         let command = self.frames.command(command, route, expect_response);
         let line = crate::jsonl::serialize_json_line(&command)?;
-        if let Err(error) = self.stream.write_all(line.as_bytes()).await {
+        if let Err(error) = stream.write_all(line.as_bytes()).await {
             if let Some(id) = command["id"].as_str() {
                 self.frames.pending.remove(id);
             }
@@ -142,12 +146,13 @@ impl RpcSocketClient {
             .to_owned();
         let response = tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match self.receive().await? {
+                match self.receive_wire().await? {
                     Some(ClientFrame::Response(response))
                         if response["id"].as_str() == Some(&id) =>
                     {
                         return Ok(response);
                     }
+                    Some(ClientFrame::Response(reply)) => self.replies.push_back(reply),
                     Some(ClientFrame::Event(event)) => on_event(event),
                     Some(_) => {}
                     None => {
@@ -171,7 +176,14 @@ impl RpcSocketClient {
         Ok(response)
     }
     pub async fn receive(&mut self) -> std::io::Result<Option<ClientFrame>> {
+        if let Some(reply) = self.replies.pop_front() {
+            return Ok(Some(ClientFrame::Response(reply)));
+        }
+        self.receive_wire().await
+    }
+    async fn receive_wire(&mut self) -> std::io::Result<Option<ClientFrame>> {
         use tokio::io::AsyncReadExt;
+        let stream = self.stream.as_mut().ok_or_else(transport_gone)?;
         loop {
             if let Some(record) = self.lines.pop_front() {
                 if let crate::jsonl::LineRecord::Line(line) = record {
@@ -180,7 +192,7 @@ impl RpcSocketClient {
                 continue;
             }
             let mut bytes = [0; 8192];
-            let count = self.stream.read(&mut bytes).await?;
+            let count = stream.read(&mut bytes).await?;
             if count == 0 {
                 self.lines.extend(self.reader.finish());
                 if self.lines.is_empty() {
@@ -202,10 +214,18 @@ impl RpcSocketClient {
                 "An open_session request is already in flight",
             ));
         }
-        self.frames.pending_open_session = true;
         options["type"] = "open_session".into();
-        let response = self.request(options, false, &mut on_event, |_| {}).await;
-        self.frames.pending_open_session = false;
+        self.frames.pending_open_session = true;
+        let mut open = SocketOpenGuard {
+            client: self,
+            settled: false,
+        };
+        let response = open
+            .client
+            .request(options, false, &mut on_event, |_| {})
+            .await;
+        open.settled = response.is_ok();
+        drop(open);
         match response {
             Ok(response) if response["success"] == true => {
                 let data = response["data"].clone();
@@ -241,7 +261,7 @@ impl RpcSocketClient {
         else {
             return Ok(());
         };
-        if let Err(error) = self
+        match self
             .request(
                 serde_json::json!({"type":"close_session","sessionId":session_id}),
                 false,
@@ -249,14 +269,18 @@ impl RpcSocketClient {
                 |_| {},
             )
             .await
-            && !matches!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::NotConnected
-            )
         {
-            return Err(error);
+            Ok(response) => {
+                get_data(&response).map_err(std::io::Error::other)?;
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::NotConnected
+                ) => {}
+            Err(error) => return Err(error),
         }
         if self.frames.session_id.as_deref() == Some(&session_id) {
             self.frames.session_id = None;
@@ -264,6 +288,29 @@ impl RpcSocketClient {
         Ok(())
     }
 }
+#[cfg(unix)]
+struct SocketOpenGuard<'a> {
+    client: &'a mut RpcSocketClient,
+    settled: bool,
+}
+#[cfg(unix)]
+impl Drop for SocketOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.client.frames.pending_open_session = false;
+        if !self.settled {
+            self.client.stream.take();
+            self.client.frames.session_id = None;
+            self.client.frames.reject_pending();
+            self.client.frames.flush_pending_session_events();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn transport_gone() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "RPC transport is gone")
+}
+
 #[cfg(not(unix))]
 impl RpcSocketClient {
     pub async fn connect(_path: &std::path::Path) -> std::io::Result<Self> {
@@ -733,7 +780,9 @@ impl RpcClient {
 
     /// Drop the transport. Listeners are retained so a caller can `start` again.
     pub async fn stop(&self) {
-        *self.inner.write.lock().await = None;
+        self.inner.mark_closed();
+        let mut write = self.inner.write.lock().await;
+        *write = None;
         self.inner.abort_reader();
         self.inner.fail_pending(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
@@ -747,11 +796,11 @@ impl RpcClient {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             frames.session_id = None;
             frames.pending_open_session = false;
+            frames.open_id = None;
             frames.pending.clear();
             frames.events.clear();
             frames.event_bytes = 0;
         }
-        self.inner.mark_closed();
     }
 
     /// Subscribe to every subsequent event record.
@@ -824,13 +873,23 @@ impl RpcClient {
             .unwrap_or_default()
             .to_owned();
         let (id, line) = self.assign_frame(command, route)?;
+        self.request_frame(id, line, &kind, None).await
+    }
+
+    async fn request_frame(
+        &self,
+        id: String,
+        line: String,
+        kind: &str,
+        open: Option<&mut MuxOpenGuard<'_>>,
+    ) -> RpcClientResult<(Value, u64)> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.inner
             .pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id.clone(), tx);
-        if let Err(error) = self.write_line(line.as_bytes()).await {
+        if let Err(error) = self.write_line(line.as_bytes(), open).await {
             self.inner
                 .pending
                 .lock()
@@ -868,7 +927,7 @@ impl RpcClient {
 
     async fn fire_and_forget(&self, command: Value, route: bool) -> RpcClientResult<()> {
         let (_id, line) = self.assign_frame(command, route)?;
-        self.write_line(line.as_bytes()).await?;
+        self.write_line(line.as_bytes(), None).await?;
         Ok(())
     }
 
@@ -898,10 +957,14 @@ impl RpcClient {
     /// Write one frame. The tokio permit stays held across `WouldBlock` / `writable()` waits so a
     /// second command cannot append bytes into the middle of this line. It is not held across the
     /// reply oneshot.
-    async fn write_line(&self, line: &[u8]) -> std::io::Result<()> {
+    async fn write_line(
+        &self,
+        line: &[u8],
+        open: Option<&mut MuxOpenGuard<'_>>,
+    ) -> std::io::Result<()> {
         #[cfg(not(unix))]
         {
-            let _ = line;
+            let _ = (line, open);
             Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
             ))
@@ -909,19 +972,27 @@ impl RpcClient {
         #[cfg(unix)]
         {
             let mut guard = self.inner.write.lock().await;
-            let mut offset = 0;
+            let socket = guard
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("RPC transport is not writable."))?;
+            if let Some(open) = open {
+                open.socket = Some(socket.try_clone()?);
+            }
+            let mut frame = PartialFrame { socket, offset: 0 };
             loop {
-                let cloned = {
-                    let Some(socket) = guard.as_mut() else {
-                        return Err(std::io::Error::other("RPC transport is not writable."));
-                    };
-                    if try_write_line(socket, line, &mut offset)? {
-                        return Ok(());
-                    }
-                    socket.try_clone()?
-                };
-                let waiter = tokio::net::UnixStream::from_std(cloned)?;
-                waiter.writable().await?;
+                let notified = self.inner.notify.notified();
+                if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(transport_gone());
+                }
+                if try_write_line(frame.socket, line, &mut frame.offset)? {
+                    frame.offset = 0;
+                    return Ok(());
+                }
+                let waiter = tokio::net::UnixStream::from_std(frame.socket.try_clone()?)?;
+                tokio::select! {
+                    ready = waiter.writable() => ready?,
+                    _ = notified => {},
+                }
             }
         }
     }
@@ -941,6 +1012,8 @@ impl RpcClient {
 
     /// `options` passes through verbatim, so `{"attended": false}` opens observationally (senpi `openSession`).
     pub async fn open_session(&self, mut options: Value) -> RpcClientResult<Value> {
+        options["type"] = "open_session".into();
+        let (id, line) = self.assign_frame(options, false)?;
         {
             let mut frames = self
                 .inner
@@ -953,56 +1026,22 @@ impl RpcClient {
                 );
             }
             frames.pending_open_session = true;
+            frames.open_id = Some(id.clone());
         }
-        options["type"] = "open_session".into();
-        let response = self
-            .request_marked(options, false)
-            .await
-            .map(|(value, _)| value);
-        // Set the lease and clear the buffer flag under one lock so the reader cannot observe a
-        // gap where other-session events are neither buffered nor delivered.
-        let mut frames = self
-            .inner
-            .frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        frames.pending_open_session = false;
-        match response {
-            Ok(response) if response["success"] == true => {
-                let data = response.get("data").cloned().unwrap_or(Value::Null);
-                frames.session_id = data
-                    .get("sessionId")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let flushed = frames.flush_pending_session_events();
-                drop(frames);
-                for event in flushed {
-                    dispatch_event(&self.inner, &event);
-                }
-                Ok(data)
-            }
-            Ok(response) => {
-                frames.events.clear();
-                frames.event_bytes = 0;
-                // A refusal keeps the host's typed code (senpi `getData`), so a caller can tell
-                // `host_stopping` or `invalid_path` from a lost transport.
-                Err(RpcCommandError {
-                    message: response["error"]
-                        .as_str()
-                        .filter(|message| !message.is_empty())
-                        .unwrap_or("RPC open_session failed")
-                        .into(),
-                    error_code: response["errorCode"].as_str().map(str::to_owned),
-                    error_data: response.get("errorData").cloned(),
-                }
-                .into())
-            }
-            Err(error) => {
-                frames.events.clear();
-                frames.event_bytes = 0;
-                Err(error)
-            }
+        let mut open = MuxOpenGuard {
+            inner: &self.inner,
+            id: &id,
+            #[cfg(unix)]
+            socket: None,
+        };
+        let (mut response, _) = self
+            .request_frame(id.clone(), line, "open_session", Some(&mut open))
+            .await?;
+        if response["success"] != true && response["error"].as_str().unwrap_or_default().is_empty()
+        {
+            response["error"] = "RPC open_session failed".into();
         }
+        get_data(&response)
     }
 
     pub async fn close_session(&self, session_id: Option<&str>) -> RpcClientResult<()> {
@@ -1020,7 +1059,9 @@ impl RpcClient {
             )
             .await
         {
-            Ok(_) => {}
+            Ok((response, _)) => {
+                get_data(&response)?;
+            }
             Err(RpcClientError::Transport(error))
                 if matches!(
                     error.kind(),
@@ -1879,13 +1920,38 @@ fn on_line(inner: &RpcMux, line: &str) {
         return;
     };
     if value.get("type").and_then(Value::as_str) == Some("response") {
-        if let Some(id) = value.get("id").and_then(Value::as_str)
-            && let Some(tx) = inner
+        if let Some(id) = value.get("id").and_then(Value::as_str) {
+            let replay = {
+                let mut frames = inner
+                    .frames
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if frames.open_id.as_deref() == Some(id) {
+                    frames.open_id = None;
+                    frames.pending_open_session = false;
+                    if value["success"] == true {
+                        frames.session_id = value["data"]["sessionId"].as_str().map(str::to_owned);
+                        frames.flush_pending_session_events()
+                    } else {
+                        frames.events.clear();
+                        frames.event_bytes = 0;
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            for event in replay {
+                dispatch_event(inner, &event);
+            }
+            let Some(tx) = inner
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id)
-        {
+            else {
+                return;
+            };
             let seq = inner.dispatch_seq.load(std::sync::atomic::Ordering::SeqCst);
             let _ = tx.send(Ok((value, seq)));
         }
@@ -1960,6 +2026,55 @@ fn skip_stream_event(event: &Value) -> bool {
         )
 }
 
+struct MuxOpenGuard<'a> {
+    inner: &'a RpcMux,
+    id: &'a str,
+    #[cfg(unix)]
+    socket: Option<RpcWriteHalf>,
+}
+
+impl Drop for MuxOpenGuard<'_> {
+    fn drop(&mut self) {
+        let mut frames = self
+            .inner
+            .frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if frames.open_id.as_deref() == Some(self.id) {
+            #[cfg(unix)]
+            if let Some(socket) = &self.socket {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                self.inner.mark_closed();
+                frames.session_id = None;
+            }
+            frames.open_id = None;
+            frames.pending_open_session = false;
+            frames.events.clear();
+            frames.event_bytes = 0;
+            self.inner
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(self.id);
+        }
+    }
+}
+
+#[cfg(unix)]
+struct PartialFrame<'a> {
+    socket: &'a mut RpcWriteHalf,
+    offset: usize,
+}
+
+#[cfg(unix)]
+impl Drop for PartialFrame<'_> {
+    fn drop(&mut self) {
+        if self.offset != 0 {
+            let _ = self.socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 #[cfg(unix)]
 fn try_write_line(
     socket: &mut RpcWriteHalf,
@@ -2023,6 +2138,7 @@ pub struct RpcClientFrames {
     pending: BTreeSet<String>,
     pub session_id: Option<String>,
     pub pending_open_session: bool,
+    open_id: Option<String>,
     events: VecDeque<(String, Value, usize)>,
     event_bytes: usize,
     /// senpi rpc-client.ts `originHost`: the host generation this client runs in, stamped on every socket request.

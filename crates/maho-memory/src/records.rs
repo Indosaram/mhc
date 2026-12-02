@@ -133,6 +133,9 @@ pub struct FactFile {
     pub facts: Vec<Fact>,
     /// Lines that are not facts, preserved so a rewrite does not drop them.
     pub trailing: Vec<String>,
+    /// Number of preceding facts for each preserved line.
+    line_positions: Vec<usize>,
+    missing_final_newline: bool,
 }
 
 impl FactFile {
@@ -141,17 +144,41 @@ impl FactFile {
         let (fields, body) = split_frontmatter(source);
         let mut facts = Vec::new();
         let mut trailing = Vec::new();
-        for line in body.lines() {
-            match Fact::parse(line) {
-                Some(fact) => facts.push(fact),
-                None if line.trim().is_empty() => {}
-                None => trailing.push(line.to_owned()),
+        let mut line_positions = Vec::new();
+        let mut fence = None;
+        for line in body.split_terminator('\n') {
+            let trimmed = line.trim_start_matches(' ');
+            let marker = trimmed.as_bytes().first().copied();
+            if line.len() - trimmed.len() <= 3
+                && let Some(ch @ (b'`' | b'~')) = marker
+            {
+                let len = trimmed.bytes().take_while(|b| *b == ch).count();
+                let rest = &trimmed[len..];
+                match fence {
+                    Some((open, width)) if open == ch && len >= width && rest.trim().is_empty() => {
+                        fence = None;
+                    }
+                    None if len >= 3 && (ch != b'`' || !rest.contains('`')) => {
+                        fence = Some((ch, len));
+                    }
+                    _ => {}
+                }
+            }
+            if fence.is_none()
+                && let Some(fact) = Fact::parse(line)
+            {
+                facts.push(fact);
+            } else {
+                line_positions.push(facts.len());
+                trailing.push(line.to_owned());
             }
         }
         Self {
             description: frontmatter_value(&fields, "description"),
             facts,
             trailing,
+            line_positions,
+            missing_final_newline: !body.is_empty() && !body.ends_with('\n'),
         }
     }
 
@@ -172,6 +199,11 @@ impl FactFile {
             .iter()
             .position(|existing| existing.date < fact.date)
             .unwrap_or(self.facts.len());
+        for index in &mut self.line_positions {
+            if *index > position || (*index == position && position == self.facts.len()) {
+                *index += 1;
+            }
+        }
         self.facts.insert(position, fact);
     }
 
@@ -182,12 +214,22 @@ impl FactFile {
             fields.push(("description".to_owned(), description.clone()));
         }
         let mut out = render_frontmatter(&fields);
-        for fact in &self.facts {
+        let mut lines = self.trailing.iter().enumerate().peekable();
+        for (index, fact) in self.facts.iter().enumerate() {
+            while let Some((_, line)) =
+                lines.next_if(|(i, _)| self.line_positions.get(*i).is_some_and(|pos| *pos <= index))
+            {
+                out.push_str(line);
+                out.push('\n');
+            }
             out.push_str(&fact.render());
         }
-        for line in &self.trailing {
+        for (_, line) in lines {
             out.push_str(line);
             out.push('\n');
+        }
+        if self.missing_final_newline && out.ends_with('\n') {
+            out.pop();
         }
         out
     }
@@ -528,6 +570,14 @@ description: Observations - Indosaram
                 .expect("fact");
         assert_eq!(fact.text, "Ran cargo nextest (workspace) cleanly.");
         assert_eq!(fact.source.as_deref(), Some("agent"));
+    }
+
+    #[test]
+    fn fenced_examples_and_prose_stay_between_facts() {
+        let body = "# Notes\n\n- [2026-10-18] First\n~~~~md\n~~~\n- [2026-10-12] Example\n~~~~\n- [2026-10-06] Second\nEnd";
+        let file = FactFile::parse(body);
+        assert_eq!(file.facts.len(), 2);
+        assert_eq!(file.render(), body);
     }
 
     #[test]

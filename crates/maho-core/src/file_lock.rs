@@ -40,6 +40,7 @@ pub struct HeldFileLock {
     token_path: PathBuf,
     token: String,
     released: Arc<AtomicBool>,
+    heartbeat: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     loss: Arc<Mutex<Option<FileLockLostError>>>,
     on_lost: OnLostCallbackState,
 }
@@ -53,13 +54,21 @@ impl HeldFileLock {
             token_path,
             token,
             released: Arc::new(AtomicBool::new(false)),
+            heartbeat: Arc::default(),
             loss: Arc::new(Mutex::new(None)),
             on_lost: Arc::new(Mutex::new(on_lost)),
         })
     }
     pub fn start_heartbeat(&self) {
+        let mut heartbeat = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if heartbeat.is_some() || self.released.load(Ordering::SeqCst) {
+            return;
+        }
         let held = self.clone();
-        std::thread::spawn(move || {
+        *heartbeat = Some(std::thread::spawn(move || {
             while !held.released.load(Ordering::SeqCst) && !held.lost() {
                 std::thread::park_timeout(std::time::Duration::from_millis(
                     crate::lockfile_policy::FILE_STORAGE_LOCK_UPDATE_MS,
@@ -77,7 +86,7 @@ impl HeldFileLock {
                     held.report_compromised(error.to_string());
                 }
             }
-        });
+        }));
     }
 
     pub fn report_compromised(&self, cause: String) {
@@ -149,6 +158,14 @@ impl HeldFileLock {
     }
     pub fn release(&self) {
         self.released.store(true, Ordering::SeqCst);
+        if let Some(heartbeat) = self
+            .heartbeat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            heartbeat.thread().unpark();
+        }
     }
     /// senpi `lockWithLossHandling({ onLost })` for a lock acquired elsewhere: replaces the callback
     /// the next loss reports to.

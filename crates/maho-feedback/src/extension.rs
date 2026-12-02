@@ -31,8 +31,8 @@ pub struct FeedbackExtension {
     pub store: Arc<Store>,
     /// Intake transport; [`http_transport`] by default.
     pub transport: Transport,
-    /// Stored CLI sign-in of the service API origin. `None` (the MIT profile) keeps the
-    /// caller-supplied token or none.
+    /// Stored CLI sign-in of the service API origin. `None` keeps the caller-supplied
+    /// token or none.
     pub sign_in: Option<Arc<dyn SignInStore>>,
 }
 

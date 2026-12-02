@@ -53,12 +53,12 @@ Written by implementers who were given only a functional spec and the MIT base
 
 ## Still SUL-1.0
 
-No whole skill under `assets/omo-latest/skills` is SUL-1.0. One subtree is: `frontend/scripts/detect/**` and `frontend/references/perfection/detect.md` (the detect SDK) are copied unchanged from oh-my-openagent v5.1.52 (`354bcf9fc4`) and stay SUL-1.0 (`frontend/scripts/detect/LICENSE.md`, `frontend/ATTRIBUTION.md` section 7). The MIT profile (`package-native --mit`) stages no skills, so they never ship there. Out of scope
-for this file: the runtime crates under `crates/omo/**` (for example
-`maho-omo-skill-pointers`,
-`maho-omo-onboarding`, `maho-omo-init-deep-advisor`) remain
-`LicenseRef-SUL-1.0`, as does the pool-root developer doc
-`assets/omo-latest/skills/AGENTS.md` (`poolDocs`), which is not a skill.
+Nothing. The last SUL-1.0 portion of this bundle, the `frontend` detect SDK
+(`frontend/scripts/detect/**`, `frontend/references/perfection/detect.md`, a byte-for-byte copy
+of oh-my-openagent v5.1.52), is removed. No whole skill and no subtree under
+`assets/omo-latest/skills` is SUL-1.0, and the removed `crates/omo/**` runtime crates took the
+remainder with them. The pool-root developer doc `assets/omo-latest/skills/AGENTS.md`
+(`poolDocs`) is a developer doc, not a skill, and is not a licence exception.
 
 ## Sync to omo v5.1.52 (2026-10-30)
 

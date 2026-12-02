@@ -20,6 +20,13 @@ pub struct CallbackServer {
     port: u16,
     state: String,
     receiver: oneshot::Receiver<Result<String, String>>,
+    task: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl Drop for CallbackServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl CallbackServer {
@@ -28,21 +35,18 @@ impl CallbackServer {
     }
 
     pub async fn start_in_range(start_port: u16, range: u16) -> std::io::Result<Self> {
-        let state = state_token();
+        let state = state_token()?;
         let listener = bind_available(start_port, range).await?;
         let port = listener.local_addr()?.port();
         let (sender, receiver) = oneshot::channel();
         let sender = Arc::new(Mutex::new(Some(sender)));
         let expected = state.clone();
-        tokio::spawn(async move {
-            if let Err(error) = serve(listener, expected, sender).await {
-                let _ = error;
-            }
-        });
+        let task = tokio::spawn(serve(listener, expected, sender));
         Ok(Self {
             port,
             state,
             receiver,
+            task,
         })
     }
 
@@ -58,9 +62,13 @@ impl CallbackServer {
         )
     }
 
-    pub async fn wait(self, timeout: std::time::Duration) -> Result<String, String> {
-        match tokio::time::timeout(timeout, self.receiver).await {
-            Err(_) => Err("Browser authentication timed out".to_owned()),
+    pub async fn wait(mut self, timeout: std::time::Duration) -> Result<String, String> {
+        match tokio::time::timeout(timeout, &mut self.receiver).await {
+            Err(_) => {
+                self.task.abort();
+                let _ = (&mut self.task).await;
+                Err("Browser authentication timed out".to_owned())
+            }
             Ok(Err(_)) => Err("Command Code callback server stopped".to_owned()),
             Ok(Ok(result)) => result,
         }
@@ -79,17 +87,15 @@ async fn bind_available(start_port: u16, range: u16) -> std::io::Result<TcpListe
     Err(last.unwrap_or_else(|| std::io::Error::other("no free callback port")))
 }
 
-fn state_token() -> String {
+fn state_token() -> std::io::Result<String> {
+    // UUID v4 uses the OS CSPRNG and panics if it cannot obtain entropy.
     let mut bytes = [0u8; 32];
-    if getrandom_fill(&mut bytes).is_err() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        for (index, slot) in bytes.iter_mut().enumerate() {
-            *slot = (now >> (index % 16 * 8)) as u8;
-        }
+    for chunk in bytes.chunks_exact_mut(16) {
+        let id = std::panic::catch_unwind(uuid::Uuid::new_v4)
+            .map_err(|_| std::io::Error::other("browser login randomness unavailable"))?;
+        chunk.copy_from_slice(id.as_bytes());
     }
-    url_safe_base64(&bytes)
+    Ok(url_safe_base64(&bytes))
 }
 
 fn url_safe_base64(bytes: &[u8]) -> String {
@@ -109,12 +115,6 @@ fn url_safe_base64(bytes: &[u8]) -> String {
         }
     }
     out
-}
-
-fn getrandom_fill(bytes: &mut [u8]) -> Result<(), ()> {
-    use std::io::Read;
-    let mut source = std::fs::File::open("/dev/urandom").map_err(|_| ())?;
-    source.read_exact(bytes).map_err(|_| ())
 }
 
 async fn serve(
@@ -181,6 +181,10 @@ async fn handle(mut stream: TcpStream, expected: &str, sender: &CallbackSender) 
         respond_json(&mut stream, 400, "Invalid JSON", &cors).await;
         return Outcome::Retry;
     };
+    if parsed.get("state").and_then(|value| value.as_str()) != Some(expected) {
+        respond_json(&mut stream, 403, "Invalid state token", &cors).await;
+        return Outcome::Retry;
+    }
     if let Some(error) = parsed.get("error").and_then(|value| value.as_str()) {
         let description = parsed
             .get("error_description")
@@ -210,24 +214,14 @@ async fn handle(mut stream: TcpStream, expected: &str, sender: &CallbackSender) 
             .unwrap_or_default()
             .to_owned()
     };
-    let (api_key, state, user_id, user_name, key_name) = (
+    let (api_key, user_id, user_name, key_name) = (
         field("apiKey"),
-        field("state"),
         field("userId"),
         field("userName"),
         field("keyName"),
     );
-    if api_key.is_empty()
-        || state.is_empty()
-        || user_id.is_empty()
-        || user_name.is_empty()
-        || key_name.is_empty()
-    {
+    if api_key.is_empty() || user_id.is_empty() || user_name.is_empty() || key_name.is_empty() {
         respond_json(&mut stream, 400, "Missing required fields", &cors).await;
-        return Outcome::Retry;
-    }
-    if state != expected {
-        respond_json(&mut stream, 403, "Invalid state token", &cors).await;
         return Outcome::Retry;
     }
     respond_json(&mut stream, 200, "", &cors).await;
@@ -400,15 +394,11 @@ mod tests {
         let server = CallbackServer::start_in_range(52330, 1)
             .await
             .expect("start");
+        let payload = serde_json::json!({"state":server.state,"error":"access_denied","error_description":"nope"}).to_string();
         let port = server.port;
         let waiter =
             tokio::spawn(async move { server.wait(std::time::Duration::from_secs(5)).await });
-        let response = post(
-            port,
-            "/callback",
-            "{\"error\":\"access_denied\",\"error_description\":\"nope\"}",
-        )
-        .await;
+        let response = post(port, "/callback", &payload).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         assert_eq!(waiter.await.expect("join").expect_err("denied"), "nope");
     }

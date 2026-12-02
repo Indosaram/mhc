@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): first-run setup from `maho-onboarding`
+//! First-run setup from `maho-onboarding`
 //! (docs/cleanroom/specs/onboarding.md) — `mhc setup` and the gate that runs the setup prompts
 //! before the first interactive session when no model is usable yet. The provider/model catalog
 //! and credentials come from the senpi model runtime (`models.json` + `auth.json`, offline); the

@@ -1,4 +1,4 @@
-//! The per-user agent home of mhc's MIT profile (spec `docs/cleanroom/specs/agent-home.md`):
+//! The per-user agent home (spec `docs/cleanroom/specs/agent-home.md`):
 //! where the user configuration, the agent dir and its subdirectories live, a bootstrap that
 //! creates the missing directories, a privacy check of `auth.json`, and the first-run setup state.
 

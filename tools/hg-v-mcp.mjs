@@ -140,7 +140,7 @@ async function runScenario(ctx, name) {
 		cleanup.pids.push(host.pid);
 		outDrain = drain(host.stdout, (chunk) => { stdout += chunk; stdoutChunks.push(chunk); });
 		errDrain = drain(host.stderr, (chunk) => { stderr += chunk; stderrChunks.push(chunk); });
-		if (!await appeared) throw new Error(`host readiness socket absent after ${TIMEOUT_MS}ms; contract: tools/latest-omo-host-qa.mjs mounted-skills scenario binds --mode rpc --listen unix://<socket>`);
+		if (!await appeared) throw new Error(`host readiness socket absent after ${TIMEOUT_MS}ms; contract: the mounted-skills host scenario binds --mode rpc --listen unix://<socket>`);
 		rpc = await connectHost(socketPath);
 		const opened = await rpcRequest(rpc, { type: "open_session", cwd });
 		sessionId = opened?.data?.sessionId;

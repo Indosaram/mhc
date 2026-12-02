@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): the read-only git tools from `maho-git` (ported from the
+//! The read-only git tools from `maho-git` (ported from the
 //! MIT oh-my-pi agentic-commit tools), mounted as `<builtin:git>`: `git_overview`,
 //! `git_file_diff`, `git_hunk` and `recent_commits`. They work in the session's repository and
 //! never write to it. The `omo` build does not mount them.

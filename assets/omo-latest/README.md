@@ -139,7 +139,6 @@ the overlay file set is exactly what a distribution would carry.
 ## Provenance and license
 
 Files here are byte copies of the immutable latest checkout at `commit`, under the same terms as the
-rest of the skill set: omo-derived assets ship under `LicenseRef-SUL-1.0`
-(`LICENSES/SUL-1.0.md`). `browser/ATTRIBUTION.md` carries the skill's own third-party notices; no
-third-party license text is stripped or rewritten. `PROVENANCE.md` and `authoring/assets.md` record
-the provenance.
+rest of the skill set: the overlay is MIT throughout. `browser/ATTRIBUTION.md` carries the skill's
+own third-party notices; no third-party license text is stripped or rewritten. `PROVENANCE.md` and
+`authoring/assets.md` record the provenance.

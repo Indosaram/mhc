@@ -30,25 +30,6 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-    #[cfg(feature = "omo")]
-    {
-        let hook_args: Vec<String> = std::env::args().skip(1).collect();
-        if hook_args.first().is_some_and(|arg| arg == "--memory-hook") {
-            let cwd = match std::env::current_dir() {
-                Ok(cwd) => cwd,
-                Err(error) => {
-                    eprintln!("{error}");
-                    std::process::exit(1);
-                }
-            };
-            std::process::exit(
-                maho_omo_memory::worker::spawn_supervisor_support::run_memory_hook(
-                    &hook_args[1..],
-                    &cwd,
-                ),
-            );
-        }
-    }
     // senpi `internal-role.ts`: a process the engine started as a tool child becomes one before anything else runs.
     maho_cli::internal_role::run_internal_role();
     maho_cli::open_file_limit::raise_open_file_limit();
@@ -57,17 +38,7 @@ fn main() {
     // transport). An `Err` only means a provider is already installed.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
-    // back (Windows inherits every inheritable handle; see `private_stdio`). A failure only loses
-    // that guarantee, so it is reported and startup continues.
-    #[cfg(feature = "omo")]
-    if let Err(error) = maho_cli::private_stdio::keep_std_handles_private() {
-        use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr(),
-            "Warning: could not keep stdio private from child processes: {error}"
-        );
-    }
-    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
+    // back    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
     // thread only waits in `join`, so the process stays effectively single-threaded through the
     // startup environment edits `run()` makes before it starts any other thread.
     let entry = std::thread::Builder::new()
@@ -203,17 +174,9 @@ fn run() -> Result<(), String> {
         &startup_env,
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
-    // Before the root `--help`/`--version` fast path, so `mhc ulw-loop --help` reports the entry is
-    // missing instead of printing the root help.
-    #[cfg(not(feature = "omo"))]
-    if let Some(code) = omo_entry_unavailable(&argv) {
-        std::process::exit(code);
-    }
-    #[cfg(not(feature = "omo"))]
     if let Some(result) = run_memory_entry(&argv) {
         return result;
     }
-    #[cfg(not(feature = "omo"))]
     if argv.first().map(String::as_str) == Some("gateway") {
         let code = maho_cli::cli::session_gateway::run_gateway_command(&argv[1..]);
         if code != 0 {
@@ -221,11 +184,9 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    #[cfg(not(feature = "omo"))]
     if let Some(result) = run_mit_home_entry(&argv) {
         return result;
     }
-    #[cfg(not(feature = "omo"))]
     if argv.first().map(String::as_str) == Some("usage") {
         return maho_cli::cli::usage_stats::run_usage_command(&argv[1..]).map(|code| {
             if code != 0 {
@@ -255,10 +216,6 @@ fn run() -> Result<(), String> {
     maho_tui::native_platform::register_builtin_native_platform_helper();
     maho_tools::managed_tools::set_managed_tool_resolver(std::sync::Arc::new(ensure_managed_tool));
     register_ultrawork_keywords();
-    #[cfg(feature = "omo")]
-    if let Some(result) = run_omo_entry(&argv) {
-        return result;
-    }
     use maho_cli::experimental::process::{
         INTERNAL_PROCESS_ENV, InternalProcessRole, parse_internal_process_role,
     };
@@ -291,93 +248,6 @@ fn run() -> Result<(), String> {
     }
     if maho_cli::cli::auth_command::is_auth_command_help(&argv) {
         return output(maho_cli::cli::auth_command::auth_command_help());
-    }
-    if argv.first().is_some_and(|arg| arg == "import-omo") {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or("HOME or USERPROFILE must be set")?;
-        let mut from = PathBuf::from(&home).join(".omo/agent");
-        let mut from_given = false;
-        let to = PathBuf::from(maho_core::config::get_agent_dir());
-        let mut force = false;
-        let mut args = argv.iter().skip(1);
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--from" => {
-                    from = PathBuf::from(args.next().ok_or("--from requires a directory")?);
-                    from_given = true;
-                }
-                "--force" => force = true,
-                "--help" | "-h" => {
-                    println!(
-                        "Usage: mhc import-omo [--from <directory>] [--force]\nUse --force to overwrite existing destination entries."
-                    );
-                    return Ok(());
-                }
-                _ => return Err(format!("Unknown import option: {arg}")),
-            }
-        }
-        // SAFETY-DIVERGENCE(packages/coding-agent/src/commands/import-omo.ts): upstream's default import copies ~/.omo/agent onto itself and fails; mhc prints that it already reads the directory and exits 0 unless --from is given.
-        if !from_given
-            && (from == to
-                || std::fs::canonicalize(&from)
-                    .ok()
-                    .zip(std::fs::canonicalize(&to).ok())
-                    .is_some_and(|(a, b)| a == b))
-        {
-            println!(
-                "mhc already reads ~/.omo/agent directly; nothing to import. Use --from <dir> to import from another directory."
-            );
-            return Ok(());
-        }
-        let copied =
-            maho_cli::import_omo::import_omo(&from, &to, force).map_err(|e| e.to_string())?;
-        println!("Imported {} entries into {}", copied.len(), to.display());
-        return Ok(());
-    }
-    #[cfg(feature = "omo")]
-    if argv.first().is_some_and(|arg| arg == "senpi-install") {
-        let action = argv
-            .get(1)
-            .map(String::as_str)
-            .ok_or("Expected positional action install|uninstall")?;
-        if !matches!(action, "install" | "uninstall") {
-            return Err("Expected positional action install|uninstall".into());
-        }
-        let home_dir = PathBuf::from(maho_core::config::home_dir());
-        let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
-        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let plugin_path = std::env::var_os("OMO_SENPI_PLUGIN_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| cwd.join("packages/omo-senpi/plugin"));
-        let options = maho_cli::senpi_install::InstallOptions {
-            home_dir,
-            agent_dir,
-            repo_root: cwd,
-            plugin_path,
-            cli_path: std::env::current_exe().map_err(|error| error.to_string())?,
-            validate_artifacts: true,
-        };
-        let result = if action == "install" {
-            maho_cli::senpi_install::install(&options)
-        } else {
-            maho_cli::senpi_install::uninstall(&options)
-        };
-        match result {
-            Ok(result) => {
-                return output(&format!(
-                    "{}\n",
-                    serde_json::to_string(&result).map_err(|error| error.to_string())?
-                ));
-            }
-            Err(error) => {
-                return output(&format!(
-                    "{}\n",
-                    serde_json::to_string(&serde_json::json!({"ok":false,"error":error}))
-                        .map_err(|error| error.to_string())?
-                ));
-            }
-        }
     }
     let env = maho_core::config::current_env();
     let grok = maho_cli::cli::grok_neo_gate::is_grok_neo_enabled(&env);
@@ -999,8 +869,7 @@ fn run() -> Result<(), String> {
             maho_cli::cli::list_models::list_models(&runtime, Some(search))
         ));
     }
-    // MIT profile: first-run setup prompts before the first interactive session on a terminal.
-    #[cfg(not(feature = "omo"))]
+    // First-run setup prompts before the first interactive session on a terminal.
     maho_cli::cli::first_run::first_run_gate(&parsed);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1053,64 +922,6 @@ fn register_ultrawork_keywords() {
         "mass_ulw",
     ]);
 }
-/// Entries served by the oh-my-openagent port (crates/omo, `omo` feature): `mhc ulw-loop`, the
-/// memory MCP stdio server, and the memory supervisor / child-bootstrap roles. `None` means argv
-/// names none of them.
-#[cfg(feature = "omo")]
-fn run_omo_entry(argv: &[String]) -> Option<Result<(), String>> {
-    if argv.first().is_some_and(|arg| arg == "ulw-loop") {
-        let code = ulw_loop_core::cli::main_cli(argv);
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Some(Ok(()));
-    }
-    let memory_role = argv.first().map(String::as_str);
-    if memory_role == Some(maho_omo_memory::mcp_memory_server::MEMORY_MCP_ENTRY_FLAG) {
-        return Some(maho_omo_memory::mcp_memory_server::run_memory_mcp_stdio_entry());
-    }
-    if memory_role == Some("--memory-supervisor") || memory_role == Some("--child-bootstrap") {
-        return Some((|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|error| error.to_string())?;
-            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-            let args: &[String] = if memory_role == Some("--memory-supervisor") {
-                &argv[1..]
-            } else {
-                argv
-            };
-            runtime.block_on(maho_omo_memory::worker::memory_run_supervisor::run_entry(
-                args,
-                &executable,
-                &[],
-                memory_terminal_gate,
-            ))
-        })());
-    }
-    None
-}
-
-/// The MIT profile (no `omo` feature) links none of the omo entries; asking for one prints why and
-/// exits non-zero instead of falling through to an interactive session.
-#[cfg(not(feature = "omo"))]
-fn omo_entry_unavailable(argv: &[String]) -> Option<i32> {
-    let entry = argv.first().map(String::as_str)?;
-    let name = match entry {
-        "ulw-loop" => "mhc ulw-loop",
-        "senpi-install" => "mhc senpi-install",
-        "--memory-supervisor" | "--child-bootstrap" => "the memory supervisor",
-        _ => return None,
-    };
-    maho_core::output_guard::maho_write_stderr(&format!(
-        "{name} is not available in this build (MIT profile, built without the `omo` feature).\n"
-    ));
-    Some(1)
-}
-/// MIT profile entries for the agent home (`mhc home`), first-run setup (`mhc setup`) and project
-/// context files (`mhc init-deep`). `None` means argv names none of them.
-#[cfg(not(feature = "omo"))]
 fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
     let (entry, rest) = argv.split_first()?;
     let code = match entry.as_str() {
@@ -1125,9 +936,6 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
         }
     }))
 }
-/// MIT profile memory entries (`maho-memory`): `mhc memory ...` and the memory MCP stdio server
-/// (`--memory-mcp`, or the legacy `--omo-memory-mcp` name). `None` means argv names neither.
-#[cfg(not(feature = "omo"))]
 fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
     use maho_cli::cli::long_term_memory as memory;
     let first = argv.first().map(String::as_str)?;
@@ -1142,32 +950,6 @@ fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
             std::process::exit(code);
         }
     }))
-}
-#[cfg(feature = "omo")]
-fn memory_terminal_gate(
-    directory: &std::path::Path,
-    operation: &mut dyn FnMut() -> Result<(), String>,
-) -> Result<(), String> {
-    let record = memory_core::locks::create_lock_record("reflection-finalize", Default::default())
-        .map_err(|error| error.to_string())?;
-    let path = directory.join("terminalization.lock");
-    loop {
-        match memory_core::locks::acquire_lock(
-            &path,
-            &record,
-            &memory_core::locks::AcquireLockOptions {
-                wait_timeout_ms: Some(60_000),
-                ..Default::default()
-            },
-        ) {
-            Ok(()) => break,
-            Err(memory_core::locks::AcquireLockError::Contention(_)) => continue,
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let result = operation();
-    memory_core::locks::release_lock(&path, &record).map_err(|error| error.to_string())?;
-    result
 }
 #[cfg(unix)]
 fn run_coordinator_entry(argv: &[String]) -> Result<(), String> {

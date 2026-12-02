@@ -1,15 +1,15 @@
-//! MIT profile (`--no-default-features`): browser automation and computer use from `maho-browser`
+//! Browser automation and computer use from `maho-browser`
 //! (ported from the MIT omowright, pi-cua-integration and oh-my-pi sources). Mounts
 //! `<builtin:browser>`: the `browser` tool (Chromium over the DevTools protocol: navigation,
 //! accessibility snapshots with element refs, clicks, typing, screenshots, JavaScript) and the
 //! `computer` tool (coordinate-level control of a browser viewport or, through the vendored desktop
 //! daemon, the host desktop or a Cua sandbox). The browser and the daemon start on first use and
-//! stop at session shutdown. The `omo` build does not mount these tools.
+//! stop at session shutdown.
 use maho_browser::BrowserExtension;
 
 /// The browser/computer extension configured from the environment (`$MAHO_BROWSER_PATH`,
 /// `$MAHO_BROWSER_HEADLESS`, `$MAHO_BROWSER_CDP_URL`, `$MAHO_BROWSER_TRANSPORT`,
-/// `$MAHO_COMPUTER_PYTHON`; see docs/MIT-PROFILE.md).
+/// `$MAHO_COMPUTER_PYTHON`).
 pub fn extension() -> BrowserExtension {
     let mut settings = BrowserExtension::from_env();
     settings.daemon_dir =

@@ -1,5 +1,8 @@
 #!/usr/bin/env bun
-// Audit repository crates, metadata, and staged packages for license consistency with SUL-1.0.
+// Audit repository crates, metadata, and staged packages for license consistency.
+//
+// One product ships: the MIT-licensed native port. Every crate is MIT or Apache-2.0, no SUL-1.0
+// text exists in the tree, and a staged package carries exactly the MIT and third-party notices.
 //
 //   bun tools/license-audit.mjs [--root <dir>]
 //   bun tools/license-audit.mjs --package <staging-dir> [--root <dir>]
@@ -7,31 +10,21 @@
 //
 // Exit 0 = pass, 1 = failure, 2 = usage error.
 
-import { existsSync, readdirSync, readFileSync, statSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join, relative, resolve, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
+import { LICENSE_FILES } from "./package-native.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = resolve(join(here, ".."));
 
-export const REQUIRED_PACKAGE_LICENSES = [
-	{ name: "MIT.txt", source: "LICENSES/MIT.txt" },
-	{ name: "SUL-1.0.md", source: "LICENSES/SUL-1.0.md" },
-	{ name: "LICENSE", source: "LICENSE" },
-	{ name: "THIRD_PARTY_LICENSES.md", source: "THIRD_PARTY_LICENSES.md" },
-	{ name: "maho-ext-webfetch-LICENSE-READABILITY.txt", source: "crates/builtins/maho-ext-webfetch/LICENSE-READABILITY.txt" },
-	{ name: "maho-ext-webfetch-LICENSE-TURNDOWN.txt", source: "crates/builtins/maho-ext-webfetch/LICENSE-TURNDOWN.txt" },
-	{ name: "maho-ext-webfetch-LICENSE-HTMLPARSER2.txt", source: "crates/builtins/maho-ext-webfetch/LICENSE-HTMLPARSER2.txt" },
-	{ name: "maho-ext-omo-zcode-oauth-LICENSE", source: "crates/extensions/maho-ext-omo-zcode-oauth/LICENSE" },
-	{ name: "maho-ext-pi-webfetch-THIRD_PARTY_NOTICES.md", source: "crates/extensions/maho-ext-pi-webfetch/THIRD_PARTY_NOTICES.md" },
-	{ name: "maho-ext-pi-rules-THIRD_PARTY_NOTICES.md", source: "crates/extensions/maho-ext-pi-rules/THIRD_PARTY_NOTICES.md" },
-	{ name: "frontend-LICENSE-Apache-2.0.txt", source: "assets/omo-latest/skills/frontend/LICENSE-Apache-2.0.txt" },
-	{ name: "ast-grep-LICENSE", source: "assets/omo-latest/skills/ast-grep/LICENSE" },
-	{ name: "node-omowright-LICENSE", source: "LICENSES/node/omowright-LICENSE" },
-	{ name: "node-ws-LICENSE", source: "LICENSES/node/ws-LICENSE" },
-	{ name: "node-zod-LICENSE", source: "LICENSES/node/zod-LICENSE" },
-];
+// The staged licence set is owned by the packager: import it so the audit can never drift from what
+// is actually shipped.
+export const REQUIRED_PACKAGE_LICENSES = LICENSE_FILES;
+
+// Every licence a crate may declare. SUL-1.0 is gone with crates/omo.
+const ALLOWED_CRATE_LICENSES = new Set(["MIT", "Apache-2.0", "MIT OR Apache-2.0", "MIT AND Apache-2.0", "MIT/Apache-2.0"]);
 
 function usage() {
 	console.log(`usage: bun tools/license-audit.mjs [--root <dir>]
@@ -133,34 +126,20 @@ export function auditCrates(repoRoot) {
 
 	const omoDir = join(cratesDir, "omo");
 	if (existsSync(omoDir)) {
-		const omoCargoFiles = collectFiles(omoDir, (_, name) => name === "Cargo.toml");
-		for (const cargoPath of omoCargoFiles) {
-			const content = readFileSync(cargoPath, "utf8");
-			const { name, license } = parseCargoPackage(content);
-			if (!name) continue;
-
-			const relCrate = relative(cratesDir, dirname(cargoPath)).replaceAll("\\", "/");
-			if (license !== "LicenseRef-SUL-1.0") {
-				errors.push(`crate ${name} (${relCrate}) under crates/omo/ must have license = "LicenseRef-SUL-1.0", found "${license ?? "<none>"}" (MIT crates live outside crates/omo, e.g. crates/desktop)`);
-			}
-		}
+		errors.push(`crates/omo exists: the SUL-licensed tree is removed and every crate must be MIT or Apache-2.0`);
 	}
 
-	// crates/desktop/** holds the MIT senpi-desktop-* ports of senpi's Rust engine (moved out of
-	// crates/omo so path-based SUL checks over crates/omo stay exact). The computer-use tool layer
-	// (senpi-desktop-{protocol,prelude,service,run,tool}) ports omo packages and lives in crates/omo.
-	const desktopDir = join(cratesDir, "desktop");
-	if (existsSync(desktopDir)) {
-		const desktopCargoFiles = collectFiles(desktopDir, (_, name) => name === "Cargo.toml");
-		for (const cargoPath of desktopCargoFiles) {
-			const content = readFileSync(cargoPath, "utf8");
-			const { name, license } = parseCargoPackage(content);
-			if (!name) continue;
-
-			const relCrate = relative(cratesDir, dirname(cargoPath)).replaceAll("\\", "/");
-			if (license !== "MIT") {
-				errors.push(`crate ${name} (${relCrate}) under crates/desktop/ must have license = "MIT", found "${license ?? "<none>"}"`);
-			}
+	// Every workspace crate must declare an acceptable license; none may still reference SUL-1.0.
+	for (const cargoPath of collectFiles(cratesDir, (_, name) => name === "Cargo.toml")) {
+		const { name, license } = parseCargoPackage(readFileSync(cargoPath, "utf8"));
+		if (!name) continue;
+		const relCrate = relative(cratesDir, dirname(cargoPath)).replaceAll("\\", "/");
+		if (license === null || license === undefined) {
+			errors.push(`crate ${name} (${relCrate}) declares no license`);
+		} else if (/SUL/i.test(license)) {
+			errors.push(`crate ${name} (${relCrate}) still declares the removed SUL license (${license})`);
+		} else if (!ALLOWED_CRATE_LICENSES.has(license)) {
+			errors.push(`crate ${name} (${relCrate}) must be MIT or Apache-2.0, found "${license}"`);
 		}
 	}
 
@@ -263,15 +242,15 @@ export async function runSelfTest() {
 	try {
 		// Fixture 1: Happy path repo
 		const happyRepo = join(testDir, "happy-repo");
-		mkdirSync(join(happyRepo, "crates/omo/some-sul-crate"), { recursive: true });
-		writeFileSync(
-			join(happyRepo, "crates/omo/some-sul-crate/Cargo.toml"),
-			`[package]\nname = "some-sul-crate"\nversion = "0.1.0"\nlicense = "LicenseRef-SUL-1.0"\n`
-		);
 		mkdirSync(join(happyRepo, "crates/desktop/senpi-desktop-core"), { recursive: true });
 		writeFileSync(
 			join(happyRepo, "crates/desktop/senpi-desktop-core/Cargo.toml"),
 			`[package]\nname = "senpi-desktop-core"\nversion = "0.1.0"\nlicense = "MIT"\n`
+		);
+		mkdirSync(join(happyRepo, "crates/maho-core"), { recursive: true });
+		writeFileSync(
+			join(happyRepo, "crates/maho-core/Cargo.toml"),
+			`[package]\nname = "maho-core"\nversion = "0.1.0"\nlicense = "MIT OR Apache-2.0"\n`
 		);
 		mkdirSync(join(happyRepo, "crates/builtins/maho-ext-webfetch"), { recursive: true });
 		writeFileSync(
@@ -286,30 +265,30 @@ export async function runSelfTest() {
 		const happyErrors = auditCrates(happyRepo);
 		check("happy path crate audit passes", happyErrors.length === 0);
 
-		// Fixture 2: Crates under omo with non-SUL license fail
-		const badOmoRepo = join(testDir, "bad-omo-repo");
-		mkdirSync(join(badOmoRepo, "crates/omo/bad-sul-crate"), { recursive: true });
+		// Fixture 2: A crate still declaring the removed SUL license fails
+		const badSulRepo = join(testDir, "bad-sul-repo");
+		mkdirSync(join(badSulRepo, "crates/maho-core"), { recursive: true });
 		writeFileSync(
-			join(badOmoRepo, "crates/omo/bad-sul-crate/Cargo.toml"),
-			`[package]\nname = "bad-sul-crate"\nversion = "0.1.0"\nlicense = "MIT"\n`
+			join(badSulRepo, "crates/maho-core/Cargo.toml"),
+			`[package]\nname = "maho-core"\nversion = "0.1.0"\nlicense = "LicenseRef-SUL-1.0"\n`
 		);
-		const badOmoErrors = auditCrates(badOmoRepo);
+		const badSulErrors = auditCrates(badSulRepo);
 		check(
-			"omo crate with MIT license fails",
-			badOmoErrors.length > 0 && badOmoErrors.some((e) => e.includes("bad-sul-crate") && e.includes("LicenseRef-SUL-1.0"))
+			"crate still declaring SUL fails",
+			badSulErrors.length > 0 && badSulErrors.some((e) => e.includes("maho-core") && e.includes("SUL"))
 		);
 
-		// Fixture 3: senpi-desktop crate with non-MIT license fails
-		const badDesktopRepo = join(testDir, "bad-desktop-repo");
-		mkdirSync(join(badDesktopRepo, "crates/desktop/senpi-desktop-core"), { recursive: true });
+		// Fixture 3: The removed SUL tree must not come back
+		const omoTreeRepo = join(testDir, "omo-tree-repo");
+		mkdirSync(join(omoTreeRepo, "crates/omo/maho-omo-task"), { recursive: true });
 		writeFileSync(
-			join(badDesktopRepo, "crates/desktop/senpi-desktop-core/Cargo.toml"),
-			`[package]\nname = "senpi-desktop-core"\nversion = "0.1.0"\nlicense = "LicenseRef-SUL-1.0"\n`
+			join(omoTreeRepo, "crates/omo/maho-omo-task/Cargo.toml"),
+			`[package]\nname = "maho-omo-task"\nversion = "0.1.0"\nlicense = "MIT"\n`
 		);
-		const badDesktopErrors = auditCrates(badDesktopRepo);
+		const omoTreeErrors = auditCrates(omoTreeRepo);
 		check(
-			"senpi-desktop crate with SUL license fails",
-			badDesktopErrors.length > 0 && badDesktopErrors.some((e) => e.includes("senpi-desktop-core") && e.includes("MIT"))
+			"a reappearing crates/omo tree fails",
+			omoTreeErrors.length > 0 && omoTreeErrors.some((e) => e.includes("crates/omo exists"))
 		);
 
 		// Fixture 4: Bundled Apache-2.0 notice missing from Cargo license fails naming crate
@@ -329,7 +308,20 @@ export async function runSelfTest() {
 			mismatchErrors.length > 0 && mismatchErrors.some((e) => e.includes("maho-ext-webfetch") && e.includes("Apache-2.0"))
 		);
 
-		// Fixture 5: Staged package happy path
+		// Fixture 5: A license the audit does not accept fails
+		const badLicenseRepo = join(testDir, "bad-license-repo");
+		mkdirSync(join(badLicenseRepo, "crates/maho-core"), { recursive: true });
+		writeFileSync(
+			join(badLicenseRepo, "crates/maho-core/Cargo.toml"),
+			`[package]\nname = "maho-core"\nversion = "0.1.0"\nlicense = "GPL-3.0-only"\n`
+		);
+		const badLicenseErrors = auditCrates(badLicenseRepo);
+		check(
+			"a non-MIT crate license fails",
+			badLicenseErrors.length > 0 && badLicenseErrors.some((e) => e.includes("maho-core") && e.includes("GPL-3.0-only"))
+		);
+
+		// Fixture 6: Staged package happy path
 		const happyStaging = join(testDir, "happy-staging");
 		mkdirSync(join(happyStaging, "licenses"), { recursive: true });
 		const manifestLicenses = [];
@@ -344,7 +336,7 @@ export async function runSelfTest() {
 		const happyPkgErrors = auditPackage(happyStaging);
 		check("staged package with all licenses passes", happyPkgErrors.length === 0);
 
-		// Fixture 6: Staged package missing a license file fails
+		// Fixture 7: Staged package missing a license file fails
 		const missingFileStaging = join(testDir, "missing-file-staging");
 		mkdirSync(join(missingFileStaging, "licenses"), { recursive: true });
 		const partialLicenses = manifestLicenses.filter((l) => !l.path.includes("node-ws-LICENSE"));
@@ -363,7 +355,7 @@ export async function runSelfTest() {
 			missingFileErrors.length > 0 && missingFileErrors.some((e) => e.includes("node-ws-LICENSE"))
 		);
 
-		// Fixture 7: Staged package with file on disk but omitted from manifest fails
+		// Fixture 8: Staged package with file on disk but omitted from manifest fails
 		const omittedManifestStaging = join(testDir, "omitted-manifest-staging");
 		mkdirSync(join(omittedManifestStaging, "licenses"), { recursive: true });
 		for (const req of REQUIRED_PACKAGE_LICENSES) {
@@ -377,6 +369,14 @@ export async function runSelfTest() {
 		check(
 			"staged package with file omitted from manifest fails",
 			omittedManifestErrors.length > 0 && omittedManifestErrors.some((e) => e.includes("manifest.json missing"))
+		);
+
+		// Fixture 9: A staged package still carrying SUL-1.0 text is not a required licence, so a
+		// manifest entry for it is tolerated by the required-set check but never produced by us;
+		// the real guarantee is that the packager never stages the file. Assert the negative here.
+		check(
+			"the staged licence set contains no SUL-1.0 text",
+			!REQUIRED_PACKAGE_LICENSES.some((license) => /SUL/i.test(license.name))
 		);
 
 	} finally {

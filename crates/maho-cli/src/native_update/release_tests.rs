@@ -1,12 +1,8 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The archive name this build's own profile publishes. `latest_from_endpoint` resolves assets with
-/// `asset_name_for_target`, which follows the build profile, so a MIT-profile test binary must serve
-/// `-mit` names or every lookup fails before the assertion under test is reached.
 fn own_asset(target: &str) -> String {
-    asset_name_for_target_in_profile(target, crate::native_update::signature::PROFILE)
-        .expect("own asset name")
+    asset_name_for_target(target).expect("own asset name")
 }
 
 #[test]
@@ -56,46 +52,26 @@ fn target_mapping_covers_known_platforms_and_rejects_unknown() {
 #[test]
 fn asset_names_map_to_expected_package_archives() {
     assert_eq!(
-        asset_name_for_target_in_profile("linux-x86_64", "sul"),
+        asset_name_for_target("linux-x86_64"),
         Ok("mhc-linux-x86_64.tar.gz".to_string())
     );
     assert_eq!(
-        asset_name_for_target_in_profile("macos-aarch64", "sul"),
+        asset_name_for_target("macos-aarch64"),
         Ok("mhc-macos-aarch64.tar.gz".to_string())
     );
     assert_eq!(
-        asset_name_for_target_in_profile("linux-aarch64", "sul"),
+        asset_name_for_target("linux-aarch64"),
         Ok("mhc-linux-aarch64.tar.gz".to_string())
     );
     assert_eq!(
-        asset_name_for_target_in_profile("macos-x86_64", "sul"),
+        asset_name_for_target("macos-x86_64"),
         Ok("mhc-macos-x86_64.tar.gz".to_string())
     );
     assert_eq!(
-        asset_name_for_target_in_profile("windows-x86_64", "sul"),
+        asset_name_for_target("windows-x86_64"),
         Ok("mhc-windows-x86_64.zip".to_string())
     );
-    assert!(asset_name_for_target_in_profile("freebsd-x86_64", "sul").is_err());
-}
-
-/// The MIT profile publishes under its own asset names; an update from an MIT install must resolve
-/// the MIT archive, never the default one, or the license profile would silently change on update.
-#[test]
-fn asset_names_distinguish_the_mit_profile() {
-    assert_eq!(
-        asset_name_for_target_in_profile("linux-x86_64", "mit"),
-        Ok("mhc-linux-x86_64-mit.tar.gz".to_string())
-    );
-    assert_eq!(
-        asset_name_for_target_in_profile("windows-x86_64", "mit"),
-        Ok("mhc-windows-x86_64-mit.zip".to_string())
-    );
-    assert_eq!(
-        asset_name_for_target_in_profile("macos-aarch64", "sul"),
-        Ok("mhc-macos-aarch64.tar.gz".to_string())
-    );
-    assert!(asset_name_for_target_in_profile("linux-x86_64", "enterprise").is_err());
-    assert!(asset_name_for_target_in_profile("freebsd-x86_64", "mit").is_err());
+    assert!(asset_name_for_target("freebsd-x86_64").is_err());
 }
 
 #[test]

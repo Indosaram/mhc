@@ -314,10 +314,17 @@ impl TaskManager {
             .clone()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| name_from_task(&request.task));
-        let id = lock(&self.ids).allocate(&base);
         let state = &self.options.state;
         std::fs::create_dir_all(&state.root)
             .map_err(|error| format!("cannot create {}: {error}", state.root.display()))?;
+        let id = loop {
+            let candidate = lock(&self.ids).allocate(&base);
+            match std::fs::File::create_new(state.record_path(&candidate)) {
+                Ok(_) => break candidate,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(format!("cannot reserve task id {candidate}: {error}")),
+            }
+        };
         let mut system = request.agent.system_prompt.clone();
         if let Some(append) = request.choice.prompt_append.as_deref() {
             system.push_str("\n\n");
@@ -390,9 +397,11 @@ impl TaskManager {
         prompt: Option<&str>,
         background: bool,
     ) -> Result<TaskRecord, String> {
-        let Some(record) = self.get(id) else {
+        let _io = lock(&self.io);
+        let Some(mut record) = self.options.state.load(id) else {
             return Err(format!("Unknown task \"{id}\""));
         };
+        reconcile(&mut record, self.is_live(id));
         if record.status.is_active() {
             return Err(format!(
                 "Task \"{id}\" is still {}; wait for it or cancel it first",
@@ -412,17 +421,18 @@ impl TaskManager {
         // Messages left over from an earlier parent process run first, then the new prompt; steers
         // the child's transcript already holds are not sent again (task.md Delta D7).
         let transcript = self.transcript(&record);
-        let (record, prompt) = self.update(&record.id, |record| {
-            drop_admitted(&mut record.pending_messages, transcript.as_ref());
-            let mut texts: Vec<String> = std::mem::take(&mut record.pending_messages)
-                .into_iter()
-                .map(|message| message.text)
-                .collect();
-            texts.push(prompt);
-            prepare_next_run(record, background);
-            texts.join("\n\n")
-        })?;
-        self.launch(record.clone(), prompt, None);
+        drop_admitted(&mut record.pending_messages, transcript.as_ref());
+        let mut texts: Vec<String> = std::mem::take(&mut record.pending_messages)
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        texts.push(prompt);
+        prepare_next_run(&mut record, background);
+        self.options
+            .state
+            .save(&record)
+            .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.launch(record.clone(), texts.join("\n\n"), None);
         Ok(record)
     }
 

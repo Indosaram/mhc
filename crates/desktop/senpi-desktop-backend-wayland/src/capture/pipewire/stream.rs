@@ -6,6 +6,10 @@
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
 
 use image::RgbaImage;
 
@@ -19,6 +23,9 @@ use super::pixels::to_rgba;
 use super::pod::{enum_format, parse_format, Negotiated};
 
 const STREAM_PROPERTIES: &CStr = c"media.type=Video media.category=Capture media.role=Screen";
+
+/// How long a connected stream may stay paused before capture reports a timeout.
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Grab {
     pipewire: &'static PipeWire,
@@ -212,11 +219,46 @@ unsafe fn run_stream(
             (pipewire.stream_destroy)(stream);
             return Err(format!("pw_stream_connect failed ({connected})"));
         }
+        // A stream that connects but stays paused never invokes a callback that quits the loop, so a
+        // first-frame watchdog quits it at the deadline instead; the teardown below stays the single
+        // normal path. The sender drops as soon as the loop returns, which ends the wait at once, and
+        // the thread is joined before `pw_main_loop_destroy`, so it can never touch a dead loop.
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (stop, waiting) = mpsc::channel::<()>();
+        let watchdog = {
+            let timed_out = Arc::clone(&timed_out);
+            let quit = pipewire.main_loop_quit;
+            let handle = main_loop as usize;
+            std::thread::Builder::new()
+                .name("pw-first-frame".into())
+                .spawn(move || {
+                    if let Err(RecvTimeoutError::Timeout) =
+                        waiting.recv_timeout(FIRST_FRAME_TIMEOUT)
+                    {
+                        timed_out.store(true, Ordering::SeqCst);
+                        // `main_loop` stays live here: the caller joins this thread before
+                        // `pw_main_loop_destroy`, and quitting is safe from any thread.
+                        quit(handle as *mut PwMainLoop);
+                    }
+                })
+                .ok()
+        };
         (pipewire.main_loop_run)(main_loop);
+        drop(stop);
+        if let Some(watchdog) = watchdog {
+            let _ = watchdog.join();
+        }
         (pipewire.stream_destroy)(stream);
         drop(hook);
-        grab.result
-            .take()
-            .unwrap_or_else(|| Err("PipeWire stream ended before producing a frame".to_owned()))
+        grab.result.take().unwrap_or_else(|| {
+            if timed_out.load(Ordering::SeqCst) {
+                Err(format!(
+                    "PipeWire produced no frame within {}s (capture timeout)",
+                    FIRST_FRAME_TIMEOUT.as_secs()
+                ))
+            } else {
+                Err("PipeWire stream ended before producing a frame".to_owned())
+            }
+        })
     }
 }

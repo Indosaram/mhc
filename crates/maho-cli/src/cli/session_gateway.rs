@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): the session gateway from `maho-gateway`
+//! The session gateway from `maho-gateway`
 //! (docs/cleanroom/specs/gateway.md), mounted as `<builtin:gateway>`. Long-lived sessions (TUI,
 //! RPC, app server) register in `<agent dir>/gateway` (or `$MAHO_GATEWAY_DIR`) and receive
 //! messages from their inbox as `session_control_delivery` messages; every session gets the

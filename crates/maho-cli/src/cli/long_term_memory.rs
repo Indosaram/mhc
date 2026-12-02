@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): long-term memory from `maho-memory` (a port of the MIT
+//! Long-term memory from `maho-memory` (a port of the MIT
 //! mnemopi engine). Mounts `<builtin:memory>` (the `retain`, `recall`, `memory_get` and
 //! `memory_forget` tools, the memory prompt section, first-turn auto-recall, `/memory`), serves the
 //! memory MCP server (`mhc memory mcp`, `--memory-mcp`, and the legacy `--omo-memory-mcp` entry),

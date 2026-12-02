@@ -138,6 +138,96 @@ fn positional(result: &mut Args, value: &str) {
         result.messages.push(value.to_owned());
     }
 }
+fn string_option(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--provider"
+            | "--model"
+            | "--api-key"
+            | "--system-prompt"
+            | "--append-system-prompt"
+            | "--session"
+            | "--session-id"
+            | "--fork"
+            | "--rebind"
+            | "--session-dir"
+            | "--models"
+            | "--tools"
+            | "-t"
+            | "--exclude-tools"
+            | "-xt"
+            | "--thinking"
+            | "--export"
+            | "--extension"
+            | "-e"
+            | "--skill"
+            | "--prompt-template"
+            | "--theme"
+    )
+}
+fn requires_value(arg: &str) -> bool {
+    string_option(arg)
+        || matches!(
+            arg,
+            "--mode"
+                | "--name"
+                | "-n"
+                | "--listen"
+                | "--use-theme"
+                | "--session-runtime"
+                | "--tool-runtime"
+                | "--tui-mode"
+                | "--mcp-presenter-fd"
+                | "--spawned-by"
+        )
+}
+fn recognized_option(arg: &str, grok_neo_enabled: bool) -> bool {
+    requires_value(arg)
+        || (arg == "--grok-neo" && grok_neo_enabled)
+        || arg.starts_with("--attach=")
+        || matches!(
+            arg,
+            "--" | "--help"
+                | "-h"
+                | "--version"
+                | "-v"
+                | "--continue"
+                | "-c"
+                | "--resume"
+                | "-r"
+                | "--no-session"
+                | "--no-tools"
+                | "-nt"
+                | "--no-builtin-tools"
+                | "-nbt"
+                | "--no-extensions"
+                | "-ne"
+                | "--no-skills"
+                | "-ns"
+                | "--no-prompt-templates"
+                | "-np"
+                | "--no-themes"
+                | "--no-context-files"
+                | "-nc"
+                | "--verbose"
+                | "--approve"
+                | "-a"
+                | "--no-approve"
+                | "-na"
+                | "--offline"
+                | "--multi-session"
+                | "--hand"
+                | "--headless"
+                | "--mcp-presenter-enforcement"
+                | "--auto-title-sessions"
+                | "--print-prompt-sizes"
+                | "--list-tips"
+                | "--print"
+                | "-p"
+                | "--list-models"
+                | "--attach"
+        )
+}
 pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, String> {
     let mut result = Args::default();
     if args.first().is_some_and(|arg| arg == "app-server") {
@@ -148,6 +238,11 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
     while i < args.len() {
         let arg = args[i].as_str();
         let next = args.get(i + 1).map(String::as_str);
+        if requires_value(arg) && next.is_none_or(|v| recognized_option(v, grok_neo_enabled)) {
+            result.diagnostic(true, format!("{arg} requires a value"));
+            i += 1;
+            continue;
+        }
         match arg {
             "--" => {
                 for value in &args[i + 1..] {
@@ -261,7 +356,7 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
                     None => result.diagnostic(true, "--tool-runtime must be in-process or child"),
                 }
             }
-            "--listen" if result.mode == Some(Mode::Rpc) || result.hand || result.headless => {
+            "--listen" => {
                 if let Some(value) = next.filter(|v| !v.starts_with("--")) {
                     result.listen = Some(value.to_owned());
                     result.multi_session = true;
@@ -277,30 +372,7 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
                     i += 1;
                 }
             }
-            "--provider"
-            | "--model"
-            | "--api-key"
-            | "--system-prompt"
-            | "--append-system-prompt"
-            | "--session"
-            | "--session-id"
-            | "--fork"
-            | "--rebind"
-            | "--session-dir"
-            | "--models"
-            | "--tools"
-            | "-t"
-            | "--exclude-tools"
-            | "-xt"
-            | "--thinking"
-            | "--export"
-            | "--extension"
-            | "-e"
-            | "--skill"
-            | "--prompt-template"
-            | "--theme"
-                if next.is_some() =>
-            {
+            _ if string_option(arg) => {
                 if let Some(value) = next {
                     i += 1;
                     match arg {
@@ -413,6 +485,10 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
             _ => positional(&mut result, arg),
         }
         i += 1;
+    }
+    if result.listen.is_some() && result.mode != Some(Mode::Rpc) && !result.hand && !result.headless
+    {
+        result.diagnostic(true, "--listen requires --mode rpc or --headless");
     }
     super::attach_args::apply_attach_args(&mut result);
     super::engine_mode_args::apply_engine_mode_args(&mut result);

@@ -46,7 +46,6 @@ const ALL_SUBCOMMANDS: &[&str] = &[
     "host",
     "auth",
     "doctor",
-    "import-omo",
     "ulw-loop",
     "schedule",
     "models discover",

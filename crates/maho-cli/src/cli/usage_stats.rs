@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): telemetry from `maho-telemetry` (ported from the MIT
+//! Telemetry from `maho-telemetry` (ported from the MIT
 //! oh-my-pi telemetry export and stats sources; opt-outs, ledger and `mhc usage` per
 //! docs/cleanroom/specs/telemetry.md). Mounts `<builtin:telemetry>`, which appends one line per
 //! model call to the local usage ledger (`<agent dir>/stats/usage.jsonl`) and, only when the user

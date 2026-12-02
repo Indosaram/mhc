@@ -135,30 +135,33 @@ mod tests {
 
     #[test]
     fn another_live_writer_is_detected_and_then_removed() {
-        let self_owner = writer(Some("/s.jsonl"), true);
-        let other = writer(Some("/s.jsonl"), true);
+        let path = "/another-live-writer.jsonl";
+        let self_owner = writer(Some(path), true);
+        let other = writer(Some(path), true);
         register_session_writer(&other);
-        assert!(has_other_live_session_writer("/s.jsonl", &self_owner));
+        assert!(has_other_live_session_writer(path, &self_owner));
         unregister_session_writer(&other);
-        assert!(!has_other_live_session_writer("/s.jsonl", &self_owner));
+        assert!(!has_other_live_session_writer(path, &self_owner));
     }
 
     #[test]
     fn the_self_owner_is_not_counted_as_another() {
-        let self_owner = writer(Some("/s.jsonl"), true);
+        let path = "/self-writer.jsonl";
+        let self_owner = writer(Some(path), true);
         register_session_writer(&self_owner);
-        assert!(!has_other_live_session_writer("/s.jsonl", &self_owner));
+        assert!(!has_other_live_session_writer(path, &self_owner));
         unregister_session_writer(&self_owner);
     }
 
     #[test]
     fn a_dropped_writer_is_pruned() {
-        let self_owner = writer(Some("/s.jsonl"), true);
+        let path = "/dropped-writer.jsonl";
+        let self_owner = writer(Some(path), true);
         {
-            let other = writer(Some("/s.jsonl"), true);
+            let other = writer(Some(path), true);
             register_session_writer(&other);
         }
-        assert!(!has_other_live_session_writer("/s.jsonl", &self_owner));
+        assert!(!has_other_live_session_writer(path, &self_owner));
     }
 
     #[test]

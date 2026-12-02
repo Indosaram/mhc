@@ -3247,20 +3247,64 @@ async fn faux_screen_hi_matches_pinned_interactive_cells() {
             serde_json::to_string(&terminal.writes).expect("ANSI evidence")
         );
         mounted.stop(&mut terminal, true).expect("restore terminal");
-        assert_footer_divergent_screen_matches(&actual, &expected);
+        assert_footer_divergent_screen_matches(&actual, &expected, 0);
     }
 }
-/// Every row matches the pinned senpi screen except the last, the footer, which diverges by
-/// design (docs/divergences.md UX-2) and is checked for the v7 layout instead.
+/// The native dock is one row taller than senpi's: the footer reserves a blank status row so a
+/// transient extension status never shifts the transcript, and the footer itself renders the v7 HUD
+/// instead of senpi's line (docs/divergences.md UX-2).
+///
+/// The taller dock shortens the transcript region by one row, so everything senpi drew still has to
+/// appear in order with identical cells, except the dock's own footer line. A transcript that fills
+/// the viewport loses its topmost row (`clipped_top_rows` is one); a transcript that keeps blank
+/// padding at the bottom keeps every row (`clipped_top_rows` is zero). Blank rows are skipped
+/// because the shifted dock moves them, so this compares every rendered row's cells in order.
 fn assert_footer_divergent_screen_matches(
     actual: &maho_test_support::vterm::Screen,
     expected: &maho_test_support::vterm::Screen,
+    clipped_top_rows: usize,
 ) {
-    let footer = actual.cells.len() - 1;
+    fn is_ink(row: &[maho_test_support::vterm::Cell]) -> bool {
+        row.iter().any(|cell| !cell.ch.trim().is_empty())
+    }
+    fn ink_body(
+        screen: &maho_test_support::vterm::Screen,
+    ) -> (usize, Vec<&[maho_test_support::vterm::Cell]>) {
+        let footer = screen
+            .cells
+            .iter()
+            .rposition(|row| is_ink(row))
+            .expect("a rendered screen holds a footer row");
+        let body = screen.cells[..footer]
+            .iter()
+            .filter(|row| is_ink(row))
+            .map(Vec::as_slice)
+            .collect();
+        (footer, body)
+    }
+    let (footer, actual_body) = ink_body(actual);
+    let (_, expected_body) = ink_body(expected);
+    assert!(
+        clipped_top_rows < expected_body.len(),
+        "the pinned screen holds rows above the clipped ones"
+    );
     assert_eq!(
-        actual.cells[..footer],
-        expected.cells[..footer],
+        actual_body,
+        &expected_body[clipped_top_rows..],
         "native viewport: {:?}",
+        actual.viewport
+    );
+    assert_eq!(
+        footer + 2,
+        actual.cells.len(),
+        "exactly one reserved status row follows the footer: {:?}",
+        actual.viewport
+    );
+    assert!(
+        actual.cells[footer + 1]
+            .iter()
+            .all(|cell| cell.ch.trim().is_empty()),
+        "the reserved status row stays blank: {:?}",
         actual.viewport
     );
     let row = actual.viewport[footer].trim_end();
@@ -3315,7 +3359,9 @@ async fn faux_screen_slash_hotkeys_matches_pinned_cells() {
         serde_json::to_string(&terminal.writes).expect("ANSI evidence")
     );
     mounted.stop(&mut terminal, true).expect("restore terminal");
-    assert_footer_divergent_screen_matches(&actual, &expected);
+    // The `/hotkeys` panel is sized to the whole transcript region, so the dock's extra reserved
+    // row is one panel row the senpi capture had room for: its top rule scrolls off.
+    assert_footer_divergent_screen_matches(&actual, &expected, 1);
 }
 
 impl maho_tui::terminal::Terminal for ScreenTerminal {

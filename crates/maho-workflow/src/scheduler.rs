@@ -108,6 +108,7 @@ pub struct LiveRun {
     pub(crate) waker: Mutex<Option<Waker>>,
     /// Driven (scheduled) by this process.
     pub(crate) driven: AtomicBool,
+    ownership: Mutex<Option<std::fs::File>>,
 }
 
 type Notice = (Notifier, String, Value);
@@ -179,6 +180,10 @@ impl WorkflowScheduler {
         for handle in lock(&self.tasks).drain(..) {
             handle.abort();
         }
+        for live in lock(&self.live).values() {
+            let _run = lock(&live.run);
+            lock(&live.ownership).take();
+        }
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -236,15 +241,25 @@ impl WorkflowScheduler {
         lock(&self.live).get(run_id).cloned()
     }
 
-    pub(crate) fn insert_live(&self, run: WorkflowRun, driven: bool) -> Arc<LiveRun> {
+    pub(crate) fn loaded_run(
+        run: WorkflowRun,
+        driven: bool,
+        ownership: Option<std::fs::File>,
+    ) -> Arc<LiveRun> {
         let terminal = run.status.is_terminal();
-        let live = Arc::new(LiveRun {
+        Arc::new(LiveRun {
             settled: tokio::sync::watch::channel(terminal).0,
-            run: Mutex::new(run.clone()),
+            run: Mutex::new(run),
             waker: Mutex::default(),
             driven: AtomicBool::new(driven),
-        });
-        lock(&self.live).insert(run.run_id, Arc::clone(&live));
+            ownership: Mutex::new(ownership),
+        })
+    }
+
+    fn insert_live(&self, run: WorkflowRun, ownership: std::fs::File) -> Arc<LiveRun> {
+        let id = run.run_id.clone();
+        let live = Self::loaded_run(run, true, Some(ownership));
+        lock(&self.live).insert(id, Arc::clone(&live));
         live
     }
 
@@ -395,6 +410,10 @@ impl WorkflowScheduler {
             owner_pid: Some(std::process::id()),
             lease_at: now,
         };
+        let ownership = self
+            .store
+            .lock_run(&run_id)
+            .map_err(|e| WorkflowError::new("start_failed", format!("cannot lock run: {e}")))?;
         self.persist(&mut run);
         self.store
             .save_key(&KeyEntry {
@@ -414,7 +433,7 @@ impl WorkflowScheduler {
             None,
             json!({"key": run.key, "nodes": run.nodes.len()}),
         );
-        let live = self.insert_live(run, true);
+        let live = self.insert_live(run, ownership);
         self.pump(&live);
         let run = lock(&live.run).clone();
         Ok(StartOutcome {
@@ -706,13 +725,16 @@ impl WorkflowScheduler {
                         finished_at: now,
                     };
                     if let Err(error) = self.store.write_result(&run_id, node_id, &output, &stats) {
-                        maho_ext_api::diagnostic(&format!(
-                            "workflow {run_id}: cannot store the result of {node_id}: {error}"
+                        node.error = Some(NodeError::new(
+                            "result_storage_failed",
+                            format!("cannot store node result: {error}"),
                         ));
+                        node.state = NodeState::Failed;
+                    } else {
+                        node.output_preview = Some(preview(&output));
+                        node.output_bytes = Some(output.len());
+                        node.state = NodeState::Completed;
                     }
-                    node.output_preview = Some(preview(&output));
-                    node.output_bytes = Some(output.len());
-                    node.state = NodeState::Completed;
                 }
                 ChildOutcome::Failed {
                     message,
@@ -813,14 +835,52 @@ impl WorkflowScheduler {
             {
                 continue;
             }
-            recovered.push(run.run_id.clone());
-            self.adopt(run);
+            if self.claim(&run.run_id, parent_session, false).is_ok() {
+                recovered.push(run.run_id);
+            }
         }
         recovered
     }
 
-    pub(crate) fn adopt(self: &Arc<Self>, run: WorkflowRun) -> Arc<LiveRun> {
-        let live = self.insert_live(run, true);
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        id: &str,
+        session: &str,
+        allow_terminal: bool,
+    ) -> Result<Arc<LiveRun>, WorkflowError> {
+        let ownership = self.store.lock_run(id).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::WouldBlock {
+                "run_owned_elsewhere"
+            } else {
+                "run_unavailable"
+            };
+            WorkflowError::new(code, format!("cannot claim {id}: {e}"))
+        })?;
+        let mut run = self
+            .store
+            .load(id)
+            .ok_or_else(|| WorkflowError::new("run_not_found", format!("no run {id}")))?;
+        if run.parent_session != session {
+            return Err(WorkflowError::new(
+                "run_not_owned",
+                "run belongs to another session",
+            ));
+        }
+        if run.status.is_terminal() && allow_terminal {
+            return Ok(self.insert_live(run, ownership));
+        }
+        if run.status.is_terminal() || !self.owner_gone(&run) {
+            return Err(WorkflowError::new(
+                "run_owned_elsewhere",
+                "run is settled or has a live owner",
+            ));
+        }
+        run.owner_pid = Some(std::process::id());
+        run.lease_at = now_ms();
+        self.store.save(&run).map_err(|e| {
+            WorkflowError::new("run_unavailable", format!("cannot save ownership: {e}"))
+        })?;
+        let live = self.insert_live(run, ownership);
         let mut settled = Vec::new();
         {
             let mut run = lock(&live.run);
@@ -878,7 +938,7 @@ impl WorkflowScheduler {
             self.on_child_settled(&live, &id, &task_id, outcome);
         }
         self.pump(&live);
-        live
+        Ok(live)
     }
 
     /// Refreshes the lease of every run driven here (call every `task.dag.heartbeat_ms`).

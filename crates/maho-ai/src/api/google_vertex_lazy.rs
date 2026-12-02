@@ -3,44 +3,20 @@
 use std::sync::Arc;
 
 use crate::api::google_vertex;
-use crate::api::lazy::{LazyApiCapabilities, lazy_api};
-use crate::types::{
-    AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions,
-    StreamOptions,
-};
-
-struct GoogleVertexModule;
-
-impl ProviderStreams for GoogleVertexModule {
-    fn stream(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<StreamOptions>,
-    ) -> AssistantMessageEventStream {
-        google_vertex::stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<SimpleStreamOptions>,
-    ) -> AssistantMessageEventStream {
-        google_vertex::stream_simple(model, context, options)
-    }
-}
+use crate::api::lazy::lazy_api_with_functions;
+use crate::types::ProviderStreams;
 
 pub fn google_vertex_api() -> Arc<dyn ProviderStreams> {
-    lazy_api(
-        Arc::new(|| Ok(Arc::new(GoogleVertexModule) as Arc<dyn ProviderStreams>)),
-        LazyApiCapabilities::default(),
+    lazy_api_with_functions(
+        Arc::new(google_vertex::stream),
+        Arc::new(google_vertex::stream_simple),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Context;
 
     #[tokio::test]
     async fn lazy_wrapper_forwards_to_the_concrete_module() {

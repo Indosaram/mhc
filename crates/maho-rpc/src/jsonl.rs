@@ -148,6 +148,12 @@ pub struct JsonlLineReaderTask {
 impl JsonlLineReaderTask {
     /// Stop the reader without waiting for the stream to end (senpi's returned detach function).
     pub fn detach(self) {
+        drop(self);
+    }
+}
+
+impl Drop for JsonlLineReaderTask {
+    fn drop(&mut self) {
         self.task.abort();
     }
 }

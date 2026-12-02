@@ -55,12 +55,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    std::fs::write(&temp, bytes)?;
+    let mut file = std::fs::File::create_new(&temp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
     let attempts = if cfg!(windows) { 5 } else { 1 };
     let mut last = None;
     for attempt in 0..attempts {
         match std::fs::rename(&temp, path) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+                    std::fs::File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+                }
+                return Ok(());
+            }
             Err(error) => {
                 last = Some(error);
                 if attempt + 1 < attempts {
@@ -235,6 +248,24 @@ impl WorkflowStore {
             return None;
         }
         std::fs::read_to_string(self.result_path(run_id, node_id)).ok()
+    }
+
+    /// Kernel-managed ownership lock. Keep the inode in place so every contender locks
+    /// the same file; process exit releases the lock without stale-file reclamation.
+    pub(crate) fn lock_run(&self, id: &str) -> std::io::Result<std::fs::File> {
+        if !valid_component(id) {
+            return Err(std::io::Error::other("invalid run id"));
+        }
+        let dir = self.root.join("locks");
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("run-{id}.lock")))?;
+        file.try_lock()?;
+        Ok(file)
     }
 
     /// Takes the lock `name` (create-new file holding this pid). A lock older than `stale_after`

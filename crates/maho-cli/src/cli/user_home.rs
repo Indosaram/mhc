@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): `mhc home` from `maho-agent-home`
+//! `mhc home` from `maho-agent-home`
 //! (docs/cleanroom/specs/agent-home.md) — the agent home layout over the senpi agent dir, its
 //! bootstrap and the `auth.json` privacy check. The `omo` build does not use this.
 

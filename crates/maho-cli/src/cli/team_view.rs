@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): team runs and task panes from `maho-team`, attached to
+//! Team runs and task panes from `maho-team`, attached to
 //! `<builtin:task>`: the `team_create`, `team_members`, `team_message`, `team_wait` and
 //! `team_stop` tools and `/team`, plus a task observer that follows delegated tasks in tmux/cmux
 //! panes (`MAHO_TEAM_PANES=auto|all|off`, `MAHO_TEAM_MUX`, `MAHO_TEAM_PANE_LAYOUT`,

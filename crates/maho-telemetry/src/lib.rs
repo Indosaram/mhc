@@ -1,4 +1,4 @@
-//! Opt-out-respecting telemetry for mhc (MIT profile).
+//! Opt-out-respecting telemetry for mhc.
 //!
 //! - [`settings`]: who may record what — `MAHO_TELEMETRY`, `DO_NOT_TRACK`, `OTEL_SDK_DISABLED`,
 //!   `MAHO_USAGE_STATS` and the `telemetry.*` config keys, plus the `OTEL_*` per-signal rules.

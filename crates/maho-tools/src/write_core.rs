@@ -241,7 +241,7 @@ pub fn create_core_write_tool_definition(
                 Box::new(move || {
                     Box::pin(async move {
                         call.signal.check()?;
-                        if let Some(checker) = policy.as_ref() {
+                        let may_read = if let Some(checker) = policy.as_ref() {
                             let canonical = canonicalize_path(fut_path.clone()).await?;
                             check_filesystem_policy(
                                 Some(checker),
@@ -251,8 +251,20 @@ pub fn create_core_write_tool_definition(
                             )
                             .await?;
                             call.signal.check()?;
-                        }
-                        let baseline = if let Some(reader) = &read_baseline {
+                            read_baseline.is_some()
+                                && check_filesystem_policy(
+                                    Some(checker),
+                                    &canonical,
+                                    FilesystemOperation::Read,
+                                    "write",
+                                )
+                                .await
+                                .is_ok()
+                        } else {
+                            true
+                        };
+                        call.signal.check()?;
+                        let baseline = if may_read && let Some(reader) = &read_baseline {
                             reader(fut_path.clone()).await
                         } else {
                             WriteBaseline::Unavailable

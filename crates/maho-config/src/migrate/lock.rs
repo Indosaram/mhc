@@ -51,6 +51,25 @@ fn guard_path(lock: &Path) -> PathBuf {
     PathBuf::from(format!("{}.guard", lock.display()))
 }
 
+// The lease and its reclaim guard can both be replaced. Lock a stable sibling inode
+// for the short compare-and-mutate operation, not for the lifetime of the lease.
+fn operation_lock(path: &Path, wait: bool) -> io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".mutex");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    if wait {
+        file.lock()?;
+    } else {
+        file.try_lock().map_err(io::Error::from)?;
+    }
+    Ok(file)
+}
+
 fn reclaimable(text: &str, env: &MigrationEnv, lease_ms: i64) -> bool {
     let Some(record) = LockRecord::parse(text) else {
         return true;
@@ -109,6 +128,11 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
     if let Some(parent) = lock.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let _operation = match operation_lock(lock, false) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(e) => return Err(e),
+    };
     for _ in 0..ATTEMPTS {
         let content = LockRecord {
             lease_expires_at: (env.now_ms)() + env.lease_ms,
@@ -141,6 +165,7 @@ pub fn acquire(lock: &Path, env: &MigrationEnv) -> io::Result<Option<HeldLock>> 
 impl HeldLock {
     /// Extends the lease (before each file operation).
     pub fn renew(&mut self, env: &MigrationEnv) -> io::Result<()> {
+        let _operation = operation_lock(&self.path, true)?;
         let current = std::fs::read_to_string(&self.path)?;
         if current != self.content {
             return Err(io::Error::other(
@@ -163,6 +188,8 @@ impl HeldLock {
 
 impl Drop for HeldLock {
     fn drop(&mut self) {
-        let _ = remove_if_content(&self.path, &self.content);
+        if let Ok(_operation) = operation_lock(&self.path, true) {
+            let _ = remove_if_content(&self.path, &self.content);
+        }
     }
 }

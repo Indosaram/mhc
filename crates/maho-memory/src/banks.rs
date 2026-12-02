@@ -57,20 +57,29 @@ impl Banks {
 
     /// `<data>/mnemopi.db` for the default bank, `<data>/banks/<name>/mnemopi.db` otherwise.
     pub fn db_path(&self, name: &str) -> Result<PathBuf, String> {
-        if name.is_empty() || name == DEFAULT_BANK {
-            return Ok(self.data_dir.join(DB_FILENAME));
+        let mut path = self.data_dir.clone();
+        if !name.is_empty() && name != DEFAULT_BANK {
+            validate_name(name)?;
+            path = path.join("banks").join(name);
         }
-        validate_name(name)?;
-        Ok(self.data_dir.join("banks").join(name).join(DB_FILENAME))
+        path.push(DB_FILENAME);
+        reject_symlinks(&path)?;
+        Ok(path)
     }
 
     /// `default` plus every bank directory, sorted.
     pub fn list(&self) -> Vec<String> {
         let mut banks = vec![DEFAULT_BANK.to_owned()];
-        if let Ok(entries) = std::fs::read_dir(self.data_dir.join("banks")) {
+        let dir = self.data_dir.join("banks");
+        if reject_symlinks(&dir).is_ok()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if entry.path().is_dir() && name != DEFAULT_BANK && validate_name(&name).is_ok() {
+                if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    && name != DEFAULT_BANK
+                    && self.db_path(&name).is_ok()
+                {
                     banks.push(name);
                 }
             }
@@ -78,6 +87,22 @@ impl Banks {
         banks.sort();
         banks
     }
+}
+
+fn reject_symlinks(path: &Path) -> Result<(), String> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component);
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(format!("symlink in memory bank path: {}", prefix.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}: {error}", prefix.display())),
+        }
+    }
+    Ok(())
 }
 
 /// Bank names are 1-64 characters of `[A-Za-z0-9_-]`.

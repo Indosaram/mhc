@@ -1,4 +1,4 @@
-//! Hierarchical project context files (`AGENTS.md`) for mhc's MIT profile (spec
+//! Hierarchical project context files (`AGENTS.md`) for mhc (spec
 //! `docs/cleanroom/specs/init-deep.md`): analysis, directory choice, plan, prompts, generation
 //! through a model runner, the `/init-deep` command and the session-start advisor.
 

@@ -42,24 +42,6 @@ The verdict is per page. One failing page fails the whole surface, so "most page
 
 Every gate runs on captures produced AFTER the last edit to the rendered source. If any screenshot, PDF, capture, or QA JSON is older than the source file it claims to verify, it is stale and invalid - regenerate it before trusting it. Never report a PASS from an artifact you did not just produce against the current build. Between review rounds, re-capture only the pages a fix touched; the final approving round always judges a complete fresh set. The one deliberately old artifact is the `before` set of Step 6, which is dated to the pre-edit build on purpose.
 
-### Machine pre-check - run the detect SDK before any reviewer
-
-Web surfaces only. Before a single reviewer is dispatched, run the `frontend` skill's detect SDK on every enumerated page (documented in `frontend/references/perfection/detect.md`):
-
-```
-detectPage({ kind: "url", url }, { reflow: true })
-```
-
-or from a shell:
-
-```
-bun <frontend skill dir>/scripts/detect/cli.ts --reflow --json <url>
-```
-
-What it inspects is the page as the browser painted it, never the source files: contrast measured against the background that is really painted behind the text; the type scale and the order of headings; overflow at every width from 320 to 1440 px with an unbroken stress string injected; and decoration and copy tells.
-
-Every error or warning is a FAIL on the matching checklist item before any reviewer sees the page: contrast maps to E2, type scale to B8, layout to A9 or A13, surfaces and scaffolds to F8/F9, wrapping to C4. Fix the source and run it again. Keep the JSON output beside the captures and paste it into both reviewer prompts as evidence. Advisories are not FAILs; carry them into the verdict as taste findings.
-
 ### Capture hygiene - validate before dispatching reviewers
 
 Before any reviewer sees an image, verify each capture yourself: the file signature matches its extension (a JPEG named `.png` is invalid), the frame is fully composited (no black or missing regions from the screenshot compositor), dimensions match the requested viewport, and the frame holds only the page - a capture showing the browser's tabs or address bar, or the capture tool's own UI, is a window grab, not evidence. A defective capture wastes an entire review round on the pipeline instead of the product - fix the capture tooling and re-shoot before dispatch, and record the tooling defect in the QA log instead of looping the reviewer on it.

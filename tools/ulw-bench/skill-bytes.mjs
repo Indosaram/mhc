@@ -68,7 +68,6 @@ export async function calculateSkillBytes(rootDir = process.cwd()) {
   // Check candidate contract file paths
   const candidateContracts = [
     path.join(resolvedRoot, "crates/maho-ultrawork/contract/core.md"),
-    path.join(resolvedRoot, "crates/omo/components/maho-omo-ultrawork/src/directive.txt"),
   ];
 
   const mahoContractRefsDir = path.join(resolvedRoot, "crates/maho-ultrawork/contract/references");

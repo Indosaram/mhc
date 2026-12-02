@@ -9,10 +9,13 @@ use crate::types::{
     OpContext,
 };
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
+use tokio::process::Child;
 
 pub type KillTreeFn = Arc<dyn Fn(u32) + Send + Sync>;
 
@@ -140,6 +143,54 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Owns everything `run_exec` must tear down when its future is cancelled: the child, its process
+/// group and the scope token. The timeout and abort signal are driven inside `run_exec`'s own
+/// future, so dropping the call kills the group and reaps the child instead of leaving a watcher
+/// behind that would later signal a bare, possibly reused, pid.
+struct ExecSupervisor {
+    child: Option<Child>,
+    kill: Arc<dyn Fn() + Send + Sync>,
+    scope_file: Option<PathBuf>,
+}
+
+impl ExecSupervisor {
+    /// Hands the child to the normal path and disarms [`Drop`].
+    fn take_child(&mut self) -> Option<Child> {
+        self.scope_file = None;
+        self.child.take()
+    }
+}
+
+impl Drop for ExecSupervisor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            (self.kill)();
+            let _ = child.start_kill();
+            // `wait` is async and `drop` cannot block: reap off this task, so the group kill above
+            // cannot leave a zombie. The task holds the `Child` itself, never a bare pid.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = child.wait().await;
+                });
+            }
+        }
+        if let Some(scope_file) = self.scope_file.take() {
+            // The token file must not outlive the call. The registry's leader entry for the token is
+            // pruned by the next `release`/`sweep`, both of which compare recorded start times
+            // before signalling, so a stale entry can never reach a reused pid.
+            let _ = std::fs::remove_file(scope_file);
+        }
+    }
+}
+
+/// Waits for the pinned sleep, or forever when the call has no timeout.
+async fn armed_sleep(sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep {
+        Some(sleep) => sleep.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Run one command in its own process group (with a scope token when a registry is configured),
 /// capped capture, a timeout and abort.
 pub async fn run_exec(
@@ -249,43 +300,47 @@ pub async fn run_exec(
     let stderr_pipe = child.stderr.take();
 
     let killed_signal = AbortSignal::default();
-    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let aborted = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let trigger_kill = {
         let kill_tree = Arc::clone(kill_tree);
         let killed_signal = killed_signal.clone();
-        move || {
+        Arc::new(move || {
             if let Some(pid) = pid {
                 kill_tree(pid);
             }
             killed_signal.abort();
-        }
-    };
-
-    // Watch ctx.signal and timeout concurrently while wait_child_with_stdio runs.
-    let abort_watcher = {
-        let ctx_signal = ctx.signal.clone();
-        let aborted = Arc::clone(&aborted);
-        let trigger_kill = trigger_kill.clone();
-        tokio::spawn(async move {
-            ctx_signal.cancelled().await;
-            aborted.store(true, std::sync::atomic::Ordering::SeqCst);
-            trigger_kill();
         })
     };
 
-    let timeout_watcher = effective_timeout_ms.map(|ms| {
-        let timed_out = Arc::clone(&timed_out);
-        let trigger_kill = trigger_kill.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
-            trigger_kill();
-        })
-    });
+    // One supervisor owns the child, the process group and the scope token; the timeout and abort
+    // signal stay in this future. Cancelling the call therefore tears all of that down here rather
+    // than detaching watchers that would later signal a bare pid.
+    let mut supervisor = ExecSupervisor {
+        child: Some(child),
+        kill: {
+            let kill_tree = Arc::clone(kill_tree);
+            Arc::new(move || {
+                if let Some(pid) = pid {
+                    kill_tree(pid);
+                }
+            })
+        },
+        scope_file: match (scopes, token.as_deref()) {
+            (Some(scopes), Some(tok)) => Some(scopes.token_path(tok)),
+            _ => None,
+        },
+    };
 
-    if ctx.signal.is_aborted() {
+    let mut kill_after: Option<Pin<Box<tokio::time::Sleep>>> =
+        effective_timeout_ms.map(|ms| Box::pin(tokio::time::sleep(Duration::from_millis(ms))));
+
+    // Timeout and caller cancellation are watched inside this future while the child drains below.
+    let aborting = ctx.signal.clone();
+    let mut fired_timeout = false;
+    let mut fired_abort = ctx.signal.is_aborted();
+    if fired_abort {
         aborted.store(true, std::sync::atomic::Ordering::SeqCst);
         trigger_kill();
     }
@@ -294,8 +349,12 @@ pub async fn run_exec(
     let mut stderr_buf = CappedBuffer::new(ctx.limits.exec_stderr_max_bytes);
     let mut callback_error: Option<MachineOpError> = None;
 
-    let waited_res = wait_child_with_stdio(
-        &mut child,
+    let mut waiting = Box::pin(wait_child_with_stdio(
+        // `Some` from construction until `take_child` below.
+        supervisor
+            .child
+            .as_mut()
+            .expect("the supervisor owns the child"),
         stdout_pipe,
         stderr_pipe,
         WaitForChildProcessOptions {
@@ -321,29 +380,47 @@ pub async fn run_exec(
                 trigger_kill();
             }
         },
-    )
-    .await;
+    ));
 
-    abort_watcher.abort();
-    if let Some(tw) = timeout_watcher {
-        tw.abort();
-    }
+    let waited_res = loop {
+        tokio::select! {
+            // Completion is polled first: a child that already exited must never be "killed" by a
+            // timer that became ready in the same poll, since its process group may be reused.
+            biased;
 
-    let child_already_exited = matches!(child.try_wait(), Ok(Some(_)))
+            result = &mut waiting => break result,
+            () = armed_sleep(&mut kill_after), if !fired_timeout => {
+                fired_timeout = true;
+                timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                trigger_kill();
+            }
+            () = aborting.cancelled(), if !fired_abort => {
+                fired_abort = true;
+                aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+                trigger_kill();
+            }
+        }
+    };
+    drop(waiting);
+
+    let mut child = supervisor.take_child();
+    let exited = child
+        .as_mut()
+        .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
         || waited_res
             .as_ref()
             .is_ok_and(|w| w.exit_code.is_some() || w.signal.is_some());
-
-    if let (Some(pid), Some(on_exit)) = (pid, req.on_exit.clone()) {
-        if child_already_exited {
+    if exited {
+        if let (Some(pid), Some(on_exit)) = (pid, req.on_exit.clone()) {
             on_exit(pid);
-        } else {
-            // Child survived the kill grace period: fire `on_exit` once it actually exits.
-            tokio::spawn(async move {
-                let _ = child.wait().await;
-                on_exit(pid);
-            });
         }
+    } else if let (Some(child), Some(on_exit), Some(pid)) = (child, req.on_exit.clone(), pid) {
+        // Child survived the kill grace period: fire `on_exit` once it actually exits.
+        tokio::spawn(async move {
+            let mut child = child;
+            let _ = child.wait().await;
+            on_exit(pid);
+        });
     }
 
     if let (Some(scopes), Some(tok)) = (scopes, token.as_deref()) {

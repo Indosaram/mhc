@@ -238,9 +238,19 @@ pub async fn perform_provider_search(
         if let Some(body) = &built.body {
             builder = builder.json(body);
         }
-        let response = builder.send().await.map_err(|error| error.to_string())?;
+        let mut response = builder.send().await.map_err(|error| error.to_string())?;
         let status = response.status();
-        let text = response.text().await.map_err(|error| error.to_string())?;
+        const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(format!(
+                    "Search response exceeds {MAX_RESPONSE_BYTES} bytes"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok::<_, String>((status, text))
     };
     let cancellation = async {

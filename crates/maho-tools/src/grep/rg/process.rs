@@ -1,6 +1,34 @@
 use crate::{definition::AbortSignal, grep::engine::GrepEngineError};
 use std::{path::Path, time::Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+
+async fn bounded_output(
+    mut pipe: impl AsyncRead + Unpin,
+    limit: usize,
+    listing: bool,
+) -> Result<Vec<u8>, GrepEngineError> {
+    let mut bytes = Vec::new();
+    let mut paths = 0;
+    let mut chunk = [0; 8192];
+    loop {
+        let n = pipe
+            .read(&mut chunk)
+            .await
+            .map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        if listing {
+            paths += chunk[..n].iter().filter(|&&b| b == 0).count();
+        }
+        if n > limit - bytes.len() || paths > 65536 {
+            return Err(GrepEngineError::EngineUnavailable(
+                "ripgrep output resource limit exceeded".into(),
+            ));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+}
 pub fn check(deadline: Instant, signal: &AbortSignal) -> Result<(), GrepEngineError> {
     if signal.is_aborted() {
         return Err(GrepEngineError::Aborted);
@@ -66,10 +94,22 @@ pub async fn run(
             Ok(())
         };
         let reader = async {
-            child
-                .wait_with_output()
+            let stdout = child.stdout.take().expect("piped rg stdout");
+            let stderr = child.stderr.take().expect("piped rg stderr");
+            let listing = args.first().is_some_and(|arg| arg == "--files");
+            let (stdout, stderr) = tokio::try_join!(
+                bounded_output(stdout, if listing { 8 << 20 } else { usize::MAX }, listing),
+                bounded_output(stderr, 64 << 10, false),
+            )?;
+            let status = child
+                .wait()
                 .await
-                .map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))
+                .map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))?;
+            Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            })
         };
         let (_, output) = tokio::try_join!(writer, reader)?;
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();

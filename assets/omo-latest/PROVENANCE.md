@@ -27,9 +27,9 @@ files. This does not advance the overlay-wide pin or its historical `mc:H` inven
 
 ## License
 
-omo-derived assets ship under `LicenseRef-SUL-1.0` (`LICENSES/SUL-1.0.md`).
-`skills/browser/ATTRIBUTION.md` and the other per-skill `ATTRIBUTION.md` files carry their own
-third-party notices; no third-party license text was stripped or rewritten.
+Every asset in this overlay is MIT. `skills/browser/ATTRIBUTION.md` and the other per-skill
+`ATTRIBUTION.md` files carry their own third-party notices; no third-party license text was
+stripped or rewritten.
 
 The browser engine runtime is materialized from the pinned `omowright` git dependency and carries
 its own `manifest.json` (version, source digest, per-file sha256, immutable commit). It is not

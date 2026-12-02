@@ -2,45 +2,21 @@
 
 use std::sync::Arc;
 
-use crate::api::lazy::{LazyApiCapabilities, lazy_api};
+use crate::api::lazy::lazy_api_with_functions;
 use crate::api::mistral_conversations;
-use crate::types::{
-    AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions,
-    StreamOptions,
-};
-
-struct MistralConversationsModule;
-
-impl ProviderStreams for MistralConversationsModule {
-    fn stream(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<StreamOptions>,
-    ) -> AssistantMessageEventStream {
-        mistral_conversations::stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<SimpleStreamOptions>,
-    ) -> AssistantMessageEventStream {
-        mistral_conversations::stream_simple(model, context, options)
-    }
-}
+use crate::types::ProviderStreams;
 
 pub fn mistral_conversations_api() -> Arc<dyn ProviderStreams> {
-    lazy_api(
-        Arc::new(|| Ok(Arc::new(MistralConversationsModule) as Arc<dyn ProviderStreams>)),
-        LazyApiCapabilities::default(),
+    lazy_api_with_functions(
+        Arc::new(mistral_conversations::stream),
+        Arc::new(mistral_conversations::stream_simple),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Context;
 
     #[tokio::test]
     async fn lazy_wrapper_forwards_to_the_concrete_module() {

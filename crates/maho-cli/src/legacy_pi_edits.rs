@@ -178,6 +178,33 @@ fn backup_suffix(now: SystemTime) -> io::Result<String> {
     ))
 }
 
+fn stage_copy(source: &Path, staged: &Path, credential: bool) -> io::Result<()> {
+    if !credential {
+        return fs::copy(source, staged).map(|_| ());
+    }
+    #[cfg(windows)]
+    {
+        // The auth writer creates its staging file with an owner-only DACL.
+        maho_core::auth_storage::write_auth_file(
+            &staged.to_string_lossy(),
+            &fs::read_to_string(source)?,
+        )
+        .map_err(io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.write(true).create_new(true).open(staged)?;
+        io::copy(&mut fs::File::open(source)?, &mut output)?;
+        output.sync_all()
+    }
+}
+
 fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<LegacyPiImported> {
     if !LEGACY_PI_CONFIG_FILES.contains(&file) {
         return Err(io::Error::new(
@@ -194,14 +221,20 @@ fn import_one(file: &str, agent: &Path, pi: &Path, suffix: &str) -> io::Result<L
         ));
     }
     fs::create_dir_all(agent)?;
+    let staging = tempfile::tempdir_in(agent)?;
+    let staged = staging.path().join("new");
+    let credential = file == "auth.json";
+    stage_copy(&from, &staged, credential)?;
     let backup_path = if file_stat(&to)?.is_some() {
         let backup = agent.join(format!("{file}.bak-{suffix}"));
-        fs::copy(&to, &backup)?;
+        let original = staging.path().join("original");
+        stage_copy(&to, &original, credential)?;
+        fs::hard_link(original, &backup)?;
         Some(backup)
     } else {
         None
     };
-    fs::copy(&from, &to)?;
+    fs::rename(staged, &to)?;
     Ok(LegacyPiImported {
         file: file.to_owned(),
         from,
@@ -238,7 +271,11 @@ pub fn import_legacy_pi_config(
         files.to_vec()
     };
     let suffix = backup_suffix(now)?;
+    let mut seen = std::collections::HashSet::new();
     for file in requested {
+        if !seen.insert(file.clone()) {
+            continue;
+        }
         match import_one(&file, agent, &pi, &suffix) {
             Ok(imported) => result.imported.push(imported),
             Err(error) => result.failures.push(LegacyPiImportFailure {

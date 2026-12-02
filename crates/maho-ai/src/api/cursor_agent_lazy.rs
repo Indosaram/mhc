@@ -6,8 +6,10 @@
 //! Rust has no bundler to guard against, so this module is the direct
 //! ProviderStreams entry point the lazy wrapper would have produced.
 
-use crate::types::{Context, Model, ProviderStreams, SimpleStreamOptions, StreamOptions};
-use crate::utils::event_stream::AssistantMessageEventStream;
+use std::sync::Arc;
+
+use crate::api::lazy::FunctionStreams;
+use crate::types::ProviderStreams;
 
 use super::cursor_agent::{self, CursorDiscoveredModel, FetchCursorUsableModelsOptions};
 
@@ -19,28 +21,9 @@ pub fn fetch_cursor_usable_models(
     cursor_agent::fetch_cursor_usable_models(options)
 }
 
-pub struct CursorAgentApi;
-
-impl ProviderStreams for CursorAgentApi {
-    fn stream(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<StreamOptions>,
-    ) -> AssistantMessageEventStream {
-        cursor_agent::stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<SimpleStreamOptions>,
-    ) -> AssistantMessageEventStream {
-        cursor_agent::stream_simple(model, context, options)
-    }
-}
-
-pub fn cursor_agent_api() -> CursorAgentApi {
-    CursorAgentApi
+pub fn cursor_agent_api() -> Arc<dyn ProviderStreams> {
+    FunctionStreams::shared(
+        Arc::new(cursor_agent::stream),
+        Arc::new(cursor_agent::stream_simple),
+    )
 }

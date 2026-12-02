@@ -17,9 +17,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut length: Option<usize> = None;
     let mut saw_header = false;
+    let mut remaining = 8192_u64;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = (&mut *reader)
+            .take(remaining + 1)
+            .read_line(&mut line)
+            .await?;
+        remaining = remaining.checked_sub(read as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "frame headers too large")
+        })?;
         if read == 0 {
             return if saw_header {
                 Err(std::io::Error::new(
@@ -163,6 +170,7 @@ impl Connection {
         let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let diagnostics = Arc::clone(&connection.diagnostics);
+        let shutdown = Arc::clone(&connection.shutdown);
         tokio::spawn(async move {
             while let Ok(Some(body)) = read_frame(&mut reader).await {
                 let Ok(message) = serde_json::from_slice::<Value>(&body) else {
@@ -170,6 +178,7 @@ impl Connection {
                 };
                 dispatch(message, &pending, &diagnostics, &outgoing);
             }
+            shutdown.notify_one();
             closed.store(true, Ordering::SeqCst);
             closed_signal.notify_waiters();
             lock(&pending).clear();

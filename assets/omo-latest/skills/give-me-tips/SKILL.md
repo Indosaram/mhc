@@ -53,7 +53,7 @@ If the command is missing, errors out, or rejects `--list-tips`, read the catalo
 
 ## Step 2: read the code behind the feature
 
-Before describing behavior, open the implementation of whatever the tip advertises: the slash command handler, the setting it reads, the tool, or the component. Find it by searching the mhc source for the command name, the setting key, a phrase from the tip, or the id. For orientation only: a memory-related tip will lead somewhere under `crates/omo/components/maho-omo-memory/`; interactive UI behaviour usually lives in `crates/maho-interactive/`; CLI flags in `crates/maho-cli/src/cli/`.
+Before describing behavior, open the implementation of whatever the tip advertises: the slash command handler, the setting it reads, the tool, or the component. Find it by searching the mhc source for the command name, the setting key, a phrase from the tip, or the id. For orientation only: a memory-related tip will lead somewhere under `crates/maho-memory/`; interactive UI behaviour usually lives in `crates/maho-interactive/`; CLI flags in `crates/maho-cli/src/cli/`.
 
 Then explain, from what you read:
 
@@ -121,7 +121,7 @@ Explain `tips` and `quietStartup` and where the settings file lives. Edit the us
 
 Some messages in the UI read like tips but come from components, not from the catalog, so they will not be in `--list-tips`. Examples are the notice shown when mhc falls back to another model, and the notice shown when stored memory is recalled into the conversation. They are rendered as custom message types such as `omo-fallback-architect:tip`, `omo-fallback-architect:notice`, or `omo-kibitzer:nudged`.
 
-Handle every such case the same way: search the mhc source (`crates/omo/components/`, `crates/maho-cli/src/cli/`) for the exact text the user saw or for the custom type, find the component that emits it, and explain from that code — the condition that triggers it, what the component does, and the switch that controls it (for instance a settings key such as `memory.recall.enabled`, if that is what the code reads). Tell the user this is a component notice, not a catalog tip.
+Handle every such case the same way: search the mhc source (`crates/`, `crates/maho-cli/src/cli/`) for the exact text the user saw or for the custom type, find the component that emits it, and explain from that code — the condition that triggers it, what the component does, and the switch that controls it (for instance a settings key such as `memory.agents.enabled`, if that is what the code reads). Tell the user this is a component notice, not a catalog tip.
 
 ## Startup tip format, for recognising quotes
 

@@ -272,7 +272,7 @@ pub struct TuiAltScreen {
     layout_root: Option<Rc<RefCell<dyn Component>>>,
     current_layout: Option<LayoutFrame>,
     tracking_enabled: bool,
-    mouse_capture_token: Option<u64>,
+    mouse_capture_tokens: Vec<u64>,
     selection_anchor: Option<SelectionPoint>,
     selection_focus: Option<SelectionPoint>,
     selection_granularity: SelectionGranularity,
@@ -374,7 +374,7 @@ impl TuiAltScreen {
             layout_root: None,
             current_layout: None,
             tracking_enabled: false,
-            mouse_capture_token: None,
+            mouse_capture_tokens: Vec::new(),
             selection_anchor: None,
             selection_focus: None,
             selection_granularity: SelectionGranularity::Character,
@@ -477,6 +477,7 @@ impl TuiAltScreen {
     /// senpi's `beforeTerminalStop`: close search, drop transient gesture state, and hand the
     /// mouse/autowrap modes back before the alt screen is left.
     pub fn before_terminal_stop(&mut self, terminal: &mut dyn Terminal, mouse_enabled: bool) {
+        self.mouse_capture_tokens.clear();
         self.close_search();
         self.clear_text_selection();
         self.last_click = None;
@@ -503,7 +504,7 @@ impl TuiAltScreen {
         terminal: &mut dyn Terminal,
     ) {
         let (token, should_apply) = self.base.acquire_mouse_capture(reason);
-        self.mouse_capture_token = Some(token);
+        self.mouse_capture_tokens.push(token);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
             self.apply_mouse_tracking(enabled, support, terminal);
@@ -515,7 +516,7 @@ impl TuiAltScreen {
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) {
-        let Some(token) = self.mouse_capture_token.take() else {
+        let Some(token) = self.mouse_capture_tokens.pop() else {
             return;
         };
         if self.base.release_mouse_capture(token) {

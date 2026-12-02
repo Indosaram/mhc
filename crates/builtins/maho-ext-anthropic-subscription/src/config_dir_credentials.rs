@@ -56,8 +56,16 @@ pub fn resolve_accounts_directory(agent_dir: &Path, now_ms: u64) -> PathBuf {
         Ok(()) => return target,
         Err(error) => error,
     };
-    match copy_tree(&legacy, &target).and_then(|()| fs::remove_dir_all(&legacy)) {
-        Ok(()) => return target,
+    match copy_tree(&legacy, &target) {
+        Ok(()) => {
+            if let Err(error) = fs::remove_dir_all(&legacy) {
+                maho_ext_api::diagnostic(&format!(
+                    "Anthropic Subscription migrated accounts but could not remove {}: {error}",
+                    legacy.display()
+                ));
+            }
+            return target;
+        }
         Err(error) => {
             // The legacy directory stays: say why, otherwise every start retries the same migration
             // with no trace of the cause. Both failures matter - rename usually failed for a reason

@@ -47,7 +47,7 @@ pub struct TuiMainScreen {
     /// to detect line changes for `layout_revision`, so a full copy is not kept.
     committed_mouse_lines: (usize, u64),
     committed_mouse_components: Vec<Rc<RefCell<dyn Component>>>,
-    mouse_capture_token: Option<u64>,
+    mouse_capture_tokens: Vec<u64>,
 }
 
 /// Environment/platform predicate for whether mouse tracking is supported (senpi checks
@@ -71,7 +71,7 @@ impl TuiMainScreen {
             layout_revision: 0,
             committed_mouse_lines: lines_fingerprint(&[]),
             committed_mouse_components: Vec::new(),
-            mouse_capture_token: None,
+            mouse_capture_tokens: Vec::new(),
         }
     }
 
@@ -104,6 +104,7 @@ impl TuiMainScreen {
     }
 
     pub fn before_terminal_stop(&mut self, terminal: &mut dyn Terminal) {
+        self.mouse_capture_tokens.clear();
         terminal.write(MouseTracking::DISABLE);
         self.tracking_enabled = false;
         self.yielded = false;
@@ -122,7 +123,7 @@ impl TuiMainScreen {
         terminal: &mut dyn Terminal,
     ) {
         let (token, should_apply) = self.base.acquire_mouse_capture(reason);
-        self.mouse_capture_token = Some(token);
+        self.mouse_capture_tokens.push(token);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
             self.apply_mouse_tracking(enabled, support, terminal);
@@ -135,7 +136,7 @@ impl TuiMainScreen {
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) {
-        let Some(token) = self.mouse_capture_token.take() else {
+        let Some(token) = self.mouse_capture_tokens.pop() else {
             return;
         };
         if self.base.release_mouse_capture(token) {

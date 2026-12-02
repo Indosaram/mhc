@@ -463,7 +463,14 @@ pub trait TerminalIo {
 
 /// The process's stdin/stdout: crossterm raw mode, rustix poll/read, stdout via [\`process_stdio\`].
 #[derive(Debug, Default)]
+#[cfg(not(windows))]
 pub struct ProcessIo;
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct ProcessIo {
+    pending_high_surrogate: Option<u16>,
+}
 
 impl TerminalIo for ProcessIo {
     fn write(&mut self, data: &str) {
@@ -531,7 +538,7 @@ impl TerminalIo for ProcessIo {
         }
         #[cfg(windows)]
         {
-            read_console_input(timeout_ms)
+            read_console_input(timeout_ms, &mut self.pending_high_surrogate)
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -545,7 +552,10 @@ impl TerminalIo for ProcessIo {
 /// into the byte stream Node's raw-mode stdin delivers. With `ENABLE_VIRTUAL_TERMINAL_INPUT`
 /// (set in `start`) special keys arrive as VT sequences, one key event per UTF-16 unit.
 #[cfg(windows)]
-fn read_console_input(timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError> {
+fn read_console_input(
+    timeout_ms: u64,
+    pending_high_surrogate: &mut Option<u16>,
+) -> Result<Option<Vec<u8>>, TerminalError> {
     use crossterm_winapi::{Console, Handle, HandleType, InputRecord};
     use std::time::{Duration, Instant};
 
@@ -566,7 +576,15 @@ fn read_console_input(timeout_ms: u64) -> Result<Option<Vec<u8>>, TerminalError>
                 }
             }
             if !units.is_empty() {
-                return Ok(Some(String::from_utf16_lossy(&units).into_bytes()));
+                if let Some(high) = pending_high_surrogate.take() {
+                    units.insert(0, high);
+                }
+                if units.last().is_some_and(|u| (0xd800..=0xdbff).contains(u)) {
+                    *pending_high_surrogate = units.pop();
+                }
+                if !units.is_empty() {
+                    return Ok(Some(String::from_utf16_lossy(&units).into_bytes()));
+                }
             }
             // Only focus, mouse, menu or resize records were queued: consumed, wait again.
         }
@@ -616,6 +634,23 @@ fn console_key_units(key: &crossterm_winapi::KeyEventRecord) -> Vec<u16> {
         _ => &[],
     };
     let repeat = usize::from(key.repeat_count.max(1));
+    if key.u_char == 0 && matches!(key.virtual_key_code, 0x21..=0x28 | 0x2d..=0x2e) {
+        let alt = key.control_key_state.has_state(0x01) || key.control_key_state.has_state(0x02);
+        let ctrl = key.control_key_state.has_state(0x04) || key.control_key_state.has_state(0x08);
+        let modifier = 1 + u16::from(shift) + 2 * u16::from(alt) + 4 * u16::from(ctrl);
+        if modifier != 1 {
+            let mut modified = sequence[..sequence.len() - 1].to_vec();
+            if modified.len() == 2 {
+                modified.push(b'1' as u16);
+            }
+            modified.extend([
+                b';' as u16,
+                b'0' as u16 + modifier,
+                sequence[sequence.len() - 1],
+            ]);
+            return modified.repeat(repeat);
+        }
+    }
     sequence.repeat(repeat)
 }
 
@@ -811,7 +846,7 @@ impl ProcessTerminal {
     pub fn new(options: ProcessTerminalOptions) -> Self {
         let default_observe: ObserveExternalStderrWrites = Arc::new(observe_process_stderr_writes);
         Self {
-            io: options.io.unwrap_or_else(|| Box::new(ProcessIo)),
+            io: options.io.unwrap_or_else(|| Box::<ProcessIo>::default()),
             clock: options
                 .clock
                 .unwrap_or_else(|| Arc::new(SystemClock::default())),

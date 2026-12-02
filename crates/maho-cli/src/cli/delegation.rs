@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): the subagent delegation tools (`maho-task`): `task`,
+//! The subagent delegation tools (`maho-task`): `task`,
 //! `task_output`, `task_list`, `task_resume`, `task_cancel`, `task_send`, `/tasks` and
 //! `/task-kill`. Children run as `mhc -p` processes of the current executable; the `omo` build
 //! mounts its own task tools. Two addons ride on the same runner: `workflow` (`maho-workflow`: a

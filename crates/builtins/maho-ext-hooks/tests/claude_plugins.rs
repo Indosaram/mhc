@@ -752,8 +752,8 @@ mod end_to_end {
     }
 }
 
-/// Test 20: the feature links nothing under `crates/omo/`; the `mit-profile` CI job builds
-/// maho-cli with `--no-default-features` (which keeps this feature on) and runs this suite.
+/// Test 20: the feature links nothing under `crates/omo/`; the workspace no longer contains that
+/// tree at all, so the manifest must not name it.
 #[test]
 fn t20_manifest_has_no_omo_dependency() -> TestResult {
     let manifest =

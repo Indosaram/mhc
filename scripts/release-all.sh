@@ -63,9 +63,6 @@ win_base=""
 mac_base=""
 # The per-target scripts read this from the environment, so a bare assignment inside the
 # sourced file would otherwise never reach them.
-if [ "${MHC_RELEASE_SKIP_MIT:-}" = 1 ]; then
-  export MHC_RELEASE_SKIP_MIT=1
-fi
 [ -n "$win_host" ] || die "set MHC_WIN_HOST (environment, or a file named by MHC_RELEASE_ENV): host names stay out of this repository"
 [ -n "$mac_host" ] || die "set MHC_MAC_HOST (environment, or a file named by MHC_RELEASE_ENV): host names stay out of this repository"
 
@@ -240,12 +237,10 @@ win_ps "$win_scratch/head.ps1" | tr -d '\r' | grep -qx "$release_commit" \
 # so a script that returns without setting it cannot inherit a stale status.
 protoc_arg=""
 [ -n "$win_protoc" ] && protoc_arg=" -ProtocPath $(ps_quote "$win_protoc")"
-mit_arg=""
-[ "${MHC_RELEASE_SKIP_MIT:-}" = 1 ] && mit_arg=" -SkipMit"
 printf '%s\n' \
   "\$global:LASTEXITCODE = 0" \
   "\$env:CARGO_TARGET_DIR = $(ps_quote "$win_target")" \
-  "& $(ps_quote "$win_src/scripts/release-windows.ps1") -Version $(ps_quote "$version") -OutputDir $(ps_quote "$win_out") -OmowrightCommit $(ps_quote "$omowright_commit")${protoc_arg}${mit_arg}" \
+  "& $(ps_quote "$win_src/scripts/release-windows.ps1") -Version $(ps_quote "$version") -OutputDir $(ps_quote "$win_out") -OmowrightCommit $(ps_quote "$omowright_commit")${protoc_arg}" \
   "exit \$LASTEXITCODE" >"$win_scratch/build.ps1"
 win_ps "$win_scratch/build.ps1" || die "windows build failed"
 # scp hands the remote path to that host as given, so it cannot carry quoting or spaces; the
@@ -285,9 +280,6 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
   ssh -o BatchMode=yes "$mac_host" "git -C $(sh_quote "$mac_src") rev-parse HEAD" | tr -d '\r' | grep -qx "$release_commit" \
     || die "$mac_host is not on $version_commit"
   mac_build="export CARGO_TARGET_DIR=$(sh_quote "$mac_target"); cd $(sh_quote "$mac_src") &&"
-  if [ "${MHC_RELEASE_SKIP_MIT:-}" = 1 ]; then
-    mac_build="$mac_build MHC_RELEASE_SKIP_MIT=1"
-  fi
   mac_build="$mac_build bash scripts/release-macos.sh $(sh_quote "$version") $(sh_quote "$mac_out")"
   ssh -o BatchMode=yes "$mac_host" "$mac_build" || die "macos build failed"
   scp -o BatchMode=yes "$mac_host:$mac_out/*" "$unix_dir/" || die "could not collect macos assets"

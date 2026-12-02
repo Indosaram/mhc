@@ -1,4 +1,4 @@
-//! Builtin MCP servers for the MIT profile (`docs/cleanroom/specs/mcp.md`).
+//! Builtin MCP servers (`docs/cleanroom/specs/mcp.md`).
 //!
 //! The MCP client itself is `maho-ext-mcp` (MIT port of senpi's client: stdio and streamable HTTP
 //! transports, `mcp.json` config, `mcp_<server>_<tool>` naming, enable/disable). This crate only

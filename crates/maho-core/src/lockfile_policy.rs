@@ -328,17 +328,19 @@ pub fn refresh_lock_path(auth_path: &str, provider_id: &str, slot_name: &str) ->
     format!("{auth_path}.refresh-{:x}", hash.finalize())
 }
 
+fn is_stale(dir: &Path) -> bool {
+    std::fs::metadata(dir)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age.as_millis() as u64 > FILE_STORAGE_LOCK_STALE_MS)
+}
+
 fn try_acquire(dir: &Path) -> std::io::Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if let Ok(metadata) = std::fs::metadata(dir)
-                && let Ok(modified) = metadata.modified()
-                && modified
-                    .elapsed()
-                    .map(|age| age.as_millis() as u64 > FILE_STORAGE_LOCK_STALE_MS)
-                    .unwrap_or(false)
-            {
+            if is_stale(dir) {
                 reclaim_stale_lock(dir)?;
                 // Another process may have taken the lock between the reclaim and this create; that is
                 // contention like any other, so it must map to WouldBlock and keep the caller retrying.
@@ -361,11 +363,21 @@ fn try_acquire(dir: &Path) -> std::io::Result<()> {
 
 /// Take a stale lock directory away without letting two processes both win.
 ///
-/// A plain `remove_dir_all` + `create_dir` is a check-then-act race and, on NTFS, fails outright
-/// while the victim's handles are still open (the directory enters delete-pending). Renaming the
-/// directory is the atomic claim: exactly one racer's rename succeeds, and whoever wins then owns
-/// the name and can create a fresh lock directory.
+/// Keep the sibling file in place so all reclaimers lock the same inode across replacements.
 fn reclaim_stale_lock(dir: &Path) -> std::io::Result<()> {
+    let reclaim = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.with_added_extension("reclaim"))?;
+    reclaim.try_lock()?;
+    if !is_stale(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "ELOCKED",
+        ));
+    }
     let claimed = dir.with_file_name(format!(
         ".{}.stale.{}",
         dir.file_name().unwrap_or_default().to_string_lossy(),

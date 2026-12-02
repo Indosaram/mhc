@@ -32,7 +32,12 @@ pub fn inject_directory_context(
         if budget == 0 {
             break;
         }
-        let bytes = match std::fs::read(&agents_path) {
+        let bytes = match agents_path.canonicalize().and_then(|resolved| {
+            if !resolved.starts_with(&canonical_root) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::read(resolved)
+        }) {
             Ok(bytes) => bytes,
             Err(error) => {
                 result.errors.push((

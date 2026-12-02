@@ -1,4 +1,4 @@
-//! Session gateway for the MIT profile (`docs/cleanroom/specs/gateway.md`).
+//! Session gateway (`docs/cleanroom/specs/gateway.md`).
 //!
 //! A running mhc session can be sent a message by another session (`session_send`) or from the
 //! shell (`mhc gateway send`). Long-lived sessions (TUI, RPC, app server) register an endpoint

@@ -21,7 +21,7 @@ pub fn build_sg_args(options: &RunSgOptions, include_update_all: bool) -> Vec<St
     if !write_pass {
         args.push("--json=compact".into());
     }
-    if let Some(rewrite) = options.rewrite.as_ref().filter(|value| !value.is_empty()) {
+    if let Some(rewrite) = options.rewrite.as_ref() {
         args.extend(["-r".into(), rewrite.clone()]);
         if include_update_all {
             args.push("--update-all".into());
@@ -137,16 +137,12 @@ async fn run_sg_once(
         )
         .await
     }
-    let separate = options.update_all
-        && options
-            .rewrite
-            .as_ref()
-            .is_some_and(|value| !value.is_empty());
+    let separate = options.update_all && options.rewrite.is_some();
     let mut read_options = options.clone();
     if separate {
         read_options.update_all = false;
     }
-    let args = build_sg_args(&read_options, !separate);
+    let args = build_sg_args(&read_options, false);
     let output = match spawn(binary, &args).await {
         Ok(output) => output,
         Err(error @ crate::errors::ProcessError::Timeout(_)) => {

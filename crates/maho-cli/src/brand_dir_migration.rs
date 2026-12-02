@@ -49,39 +49,42 @@ pub fn migrate_engine_state_to_brand_dir(
         from: legacy.to_owned(),
         to: target.to_owned(),
     };
-    if !legacy.exists()
-        || target.join(MIGRATION_MARKER).exists()
-        || target.join("settings.json").exists()
+    const PENDING: &str = ".migrated-from-senpi.in-progress";
+    let pending = target.join(PENDING);
+    if !legacy.try_exists()?
+        || (!pending.try_exists()?
+            && (target.join(MIGRATION_MARKER).try_exists()?
+                || target.join("settings.json").try_exists()?))
     {
         return Ok(result);
     }
-    let Ok(entries) = fs::read_dir(legacy) else {
-        return Ok(result);
-    };
+    let entries = fs::read_dir(legacy)?;
     fs::create_dir_all(target)?;
+    fs::write(&pending, format!("{}\n", legacy.display()))?;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), "cache" | "logs" | "omo-local-update")
-            || name.ends_with(".log")
+        if matches!(
+            name.as_str(),
+            PENDING | "cache" | "logs" | "omo-local-update"
+        ) || name.ends_with(".log")
             || is_desktop_reserved(&name)
-            || target.join(&name).exists()
+            || match fs::symlink_metadata(target.join(entry.file_name())) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            }
         {
             continue;
         }
-        match copy_tree(&entry.path(), &target.join(&name)) {
-            Ok(()) => result.copied.push(name),
-            Err(error) => eprintln!("Brand migration could not copy entry: {error}"),
-        }
+        // Publish complete top-level entries so a partial subtree never suppresses a retry.
+        let staging = tempfile::tempdir_in(target)?;
+        let staged = staging.path().join("entry");
+        copy_tree(&entry.path(), &staged)?;
+        fs::rename(staged, target.join(entry.file_name()))?;
+        result.copied.push(name);
     }
-    if fs::write(
-        target.join(MIGRATION_MARKER),
-        format!("{}\n", legacy.display()),
-    )
-    .is_err()
-    {
-        return Ok(result);
-    }
+    fs::rename(pending, target.join(MIGRATION_MARKER))?;
     result.migrated = true;
     Ok(result)
 }
@@ -100,15 +103,10 @@ mod tests {
         fs::write(legacy.join("auth.json"), b"{}").expect("legacy auth");
 
         // When: the copy succeeds but writing the marker fails, even as root.
-        let mut result =
-            migrate_engine_state_to_brand_dir(&legacy, &target).expect("nonfatal marker failure");
+        assert!(migrate_engine_state_to_brand_dir(&legacy, &target).is_err());
 
-        // Then: copied state is retained without reporting a completed migration.
-        result.copied.sort();
-        assert!(!result.migrated);
-        assert_eq!(result.copied, vec![MIGRATION_MARKER, "auth.json"]);
-        assert_eq!(result.from, legacy);
-        assert_eq!(result.to, target);
+        // Then: copied state is retained and the incomplete migration remains retryable.
+        assert!(target.join(".migrated-from-senpi.in-progress").is_file());
         assert_eq!(
             fs::read(target.join("auth.json")).expect("copied auth"),
             b"{}"

@@ -2,34 +2,9 @@
 
 use std::sync::Arc;
 
-use crate::api::lazy::{LazyApiCapabilities, lazy_api};
+use crate::api::lazy::lazy_api_with_functions;
 use crate::api::openai_responses;
-use crate::types::{
-    AssistantMessageEventStream, Context, Model, ProviderStreams, SimpleStreamOptions,
-    StreamOptions,
-};
-
-struct OpenAiResponsesModule;
-
-impl ProviderStreams for OpenAiResponsesModule {
-    fn stream(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<StreamOptions>,
-    ) -> AssistantMessageEventStream {
-        openai_responses::stream(model, context, options)
-    }
-
-    fn stream_simple(
-        &self,
-        model: &Model,
-        context: &Context,
-        options: Option<SimpleStreamOptions>,
-    ) -> AssistantMessageEventStream {
-        openai_responses::stream_simple(model, context, options)
-    }
-}
+use crate::types::ProviderStreams;
 
 pub fn openai_responses_api() -> Arc<dyn ProviderStreams> {
     crate::api::warm_prompt_cache::prompt_cache_warmers::register_prompt_cache_warmer(
@@ -41,15 +16,16 @@ pub fn openai_responses_api() -> Arc<dyn ProviderStreams> {
             })
         }),
     );
-    lazy_api(
-        Arc::new(|| Ok(Arc::new(OpenAiResponsesModule) as Arc<dyn ProviderStreams>)),
-        LazyApiCapabilities::default(),
+    lazy_api_with_functions(
+        Arc::new(openai_responses::stream),
+        Arc::new(openai_responses::stream_simple),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Context;
 
     #[tokio::test]
     async fn lazy_wrapper_forwards_to_the_concrete_module() {

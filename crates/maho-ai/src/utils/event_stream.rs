@@ -337,6 +337,11 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
             self.settle(&mut state, Ok(result));
         }
         Self::deliver(&mut state, Record::Event(event));
+        if state.done {
+            for waiter in state.waiting.drain(..) {
+                let _ = waiter.send(Ok(None));
+            }
+        }
     }
 
     fn deliver(state: &mut State<T, R>, entry: Record<T>) {

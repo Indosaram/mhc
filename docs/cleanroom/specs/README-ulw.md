@@ -33,7 +33,7 @@ This addendum applies exclusively to the ultrawork unit (plan todos 3, 4, 5, 13,
     - `dag-library`
     - `data-scientist`
     - `debugging`
-    - `frontend` (excluding `scripts/detect/**` and `references/perfection/detect.md`, which remain SUL-1.0)
+    - `frontend`
     - `git-master`
     - `give-me-tips`
     - `init-deep`

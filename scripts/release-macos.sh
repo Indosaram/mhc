@@ -36,7 +36,7 @@ commit=$(omowright_commit)
 
 export MHC_BUILD_VERSION="$version"
 cargo build --release --locked \
-  -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
+  -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
 rel="$target_dir/release"
 test "$("$rel/mhc" --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
 test -f "$rel/mhc-launcher"
@@ -50,8 +50,8 @@ node assets/omo-latest/stage-omowright-runtime.mjs --source "$work/omowright" --
 
 stage="$work/dist/$name"
 mkdir -p "$work/dist"
-bun tools/package-native.mjs --binary "$rel/mhc" --launcher-binary "$rel/mhc-launcher" --output "$stage" --skill-source latest \
-  --git-bash-binary "$rel/omo-git-bash" --desktop-engine-binary "$rel/senpi-desktop-engine" \
+bun tools/package-native.mjs --binary "$rel/mhc" --launcher-binary "$rel/mhc-launcher" --output "$stage" \
+  --mhc-lsp-binary "$rel/mhc-lsp" --ast-grep-binary "$rel/mhc-ast-grep" --git-bash-binary "$rel/mhc-git-bash" --desktop-engine-binary "$rel/senpi-desktop-engine" \
   --omowright-runtime "$work/omowright-runtime"
 test -x "$stage/senpi-desktop-engine"
 test -x "$stage/mhc-launcher"
@@ -61,18 +61,3 @@ bun tools/package-native.mjs --verify-only "$stage"
 scripts/package-archive.sh "$work/dist" "$name"
 mv "$work/dist/$name.tar.gz" "$work/dist/$name.tar.gz.sha256" "$outdir/"
 echo "wrote $outdir/$name.tar.gz"
-
-if [ "${MHC_RELEASE_SKIP_MIT:-}" = 1 ]; then
-  exit 0
-fi
-
-mit_name=mhc-macos-aarch64-mit
-MHC_BUILD_VERSION="$version" cargo build --release --locked --no-default-features -p maho-cli --bins
-test "$("$target_dir/release/mhc" --version | tr -d '\r')" = "$version"
-mit_stage="$work/dist/$mit_name"
-bun tools/package-native.mjs --mit --binary "$target_dir/release/mhc" --launcher-binary "$target_dir/release/mhc-launcher" --output "$mit_stage"
-bun tools/package-native.mjs --verify-only "$mit_stage"
-MHC_MIT_STAGE="$mit_stage" node -e 'const {readFileSync}=require("node:fs");const p=process.env.MHC_MIT_STAGE;if(!p)throw new Error("MHC_MIT_STAGE is not set");const m=JSON.parse(readFileSync(p+"/manifest.json","utf8"));if(m.profile!=="mit")throw new Error("staged manifest is not the mit profile")'
-scripts/package-archive.sh "$work/dist" "$mit_name"
-mv "$work/dist/$mit_name.tar.gz" "$work/dist/$mit_name.tar.gz.sha256" "$outdir/"
-echo "wrote $outdir/$mit_name.tar.gz"

@@ -7,6 +7,55 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 
+/// Largest protocol line accepted from a worker process. A longer line is a
+/// protocol violation, not output, so it is reported instead of buffered.
+const MAX_FRAME_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long already-buffered worker output may still be read after the worker
+/// process itself exited.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(250);
+
+/// Reads one `\n`-terminated line into `line` without ever buffering more than
+/// [`MAX_FRAME_LINE_BYTES`]. Returns `Ok(None)` at EOF, and `Err(true)` when the
+/// line exceeded the cap.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> Result<Option<()>, bool> {
+    line.clear();
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok(available) => available,
+            Err(_) => return Ok(None),
+        };
+        if available.is_empty() {
+            return if line.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(()))
+            };
+        }
+        match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => {
+                if line.len() + index > MAX_FRAME_LINE_BYTES {
+                    return Err(true);
+                }
+                line.extend_from_slice(&available[..index]);
+                reader.consume(index + 1);
+                return Ok(Some(()));
+            }
+            None => {
+                let length = available.len();
+                if line.len() + length > MAX_FRAME_LINE_BYTES {
+                    return Err(true);
+                }
+                line.extend_from_slice(available);
+                reader.consume(length);
+            }
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProcessError {
     #[error("Kernel process error: {0}")]
@@ -105,22 +154,37 @@ impl SubprocessProcess {
         let crash_cause = std::sync::Arc::new(std::sync::Mutex::new(None));
         let stderr_crash_cause = crash_cause.clone();
         let stderr_token = token.clone();
+        // A newline-free stream would otherwise accumulate an unbounded `String` in
+        // `lines()`, so read with an explicit per-line cap and report an oversized
+        // frame instead of exhausting host memory.
         let stdout_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = BufReader::new(stdout);
+            let mut line = Vec::new();
             loop {
-                match lines.next_line().await {
-                    Ok(Some(line)) => {
+                match read_bounded_line(&mut reader, &mut line).await {
+                    Ok(Some(())) => {
+                        let text = String::from_utf8_lossy(&line).into_owned();
                         let message = match &token {
-                            Some(token) => super::super::js::process_worker::decode_process_frame(&line, token),
-                            None => decode_bridge_frame(&line, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
+                            Some(token) => super::super::js::process_worker::decode_process_frame(&text, token),
+                            None => decode_bridge_frame(&text, None).unwrap_or_else(|error| serde_json::json!({"type":"text","stream":"stderr","data":format!("{error}\n")})),
                         };
                         if sender.send(Ok(message)).await.is_err() {
                             return;
                         }
                     }
                     Ok(None) => return,
-                    Err(error) => {
-                        if sender.send(Ok(serde_json::json!({"type":"init-failed","error":{"message":error.to_string()}}))).await.is_err() { return; }
+                    Err(oversized) => {
+                        let message =
+                            format!("kernel frame exceeded the {MAX_FRAME_LINE_BYTES}-byte limit");
+                        let _ = sender
+                            .send(Ok(serde_json::json!({
+                                "type": "init-failed",
+                                "error": {"message": message},
+                            })))
+                            .await;
+                        if oversized {
+                            maho_ext_api::diagnostic(&message);
+                        }
                         return;
                     }
                 }
@@ -202,7 +266,21 @@ impl SubprocessProcess {
         if self.retiring {
             return Err(ProcessError::Exited);
         }
-        match self.output.recv().await {
+        // A descendant can hold the worker's stdout open after the worker itself
+        // exits, so pipe EOF alone must not decide the cell's fate. Race the pipe
+        // against the worker's own exit and give buffered output a bounded drain.
+        let message = {
+            let Self { child, output, .. } = self;
+            tokio::select! {
+                message = output.recv() => message,
+                _status = child.wait() => {
+                    tokio::time::timeout(DRAIN_AFTER_EXIT, output.recv())
+                        .await
+                        .unwrap_or_default()
+                }
+            }
+        };
+        match message {
             Some(message) => message,
             None => {
                 let status = self.child.wait().await?;

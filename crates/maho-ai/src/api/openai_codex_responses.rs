@@ -1181,6 +1181,7 @@ async fn run_web_socket_request(
     let adapter = CodexEventStream {
         body,
         buffer: String::new(),
+        decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
     };
@@ -1449,6 +1450,7 @@ struct CodexStreamAdapterState {
 struct CodexEventStream {
     body: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: String,
+    decoder: crate::utils::utf8_stream::Utf8ChunkDecoder,
     done: bool,
     state: Arc<Mutex<CodexStreamAdapterState>>,
 }
@@ -1462,9 +1464,13 @@ impl Stream for CodexEventStream {
             if this.done {
                 return Poll::Ready(None);
             }
-            if let Some(index) = this.buffer.find("\n\n") {
+            if let Some((index, length)) = ["\n\n", "\r\n\r\n"]
+                .into_iter()
+                .filter_map(|separator| this.buffer.find(separator).map(|i| (i, separator.len())))
+                .min()
+            {
                 let chunk: String = this.buffer[..index].to_owned();
-                this.buffer = this.buffer[index + 2..].to_owned();
+                this.buffer = this.buffer[index + length..].to_owned();
                 match map_codex_frame(&chunk, &this.state) {
                     Ok(Some(bytes)) => return Poll::Ready(Some(Ok(bytes))),
                     Ok(None) => continue,
@@ -1480,6 +1486,7 @@ impl Stream for CodexEventStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     this.done = true;
+                    this.decoder.finish(&mut this.buffer);
                     let residual = std::mem::take(&mut this.buffer);
                     if residual.trim().is_empty() {
                         return Poll::Ready(None);
@@ -1508,7 +1515,7 @@ impl Stream for CodexEventStream {
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Some(Ok(chunk))) => {
-                    this.buffer.push_str(&String::from_utf8_lossy(&chunk));
+                    this.decoder.push(&chunk, &mut this.buffer);
                 }
             }
         }
@@ -2169,6 +2176,7 @@ async fn drive(
             provenance.clone(),
         ),
         buffer: String::new(),
+        decoder: Default::default(),
         done: false,
         state: adapter_state.clone(),
     };
@@ -2476,6 +2484,7 @@ mod tests {
         let adapter = CodexEventStream {
             body: Box::pin(futures::stream::iter(frames.into_iter().map(Ok))),
             buffer: String::new(),
+            decoder: Default::default(),
             done: false,
             state,
         };

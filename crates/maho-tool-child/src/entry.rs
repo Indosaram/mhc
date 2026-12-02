@@ -259,8 +259,7 @@ pub async fn run_tool_child(options: ToolChildEntryOptions) -> Result<(), Handle
                         std::mem::take(&mut *waiting)
                     };
                     for job in waiting {
-                        let (session, job) = (session.clone(), job);
-                        tokio::spawn(async move { run_job(session, job).await });
+                        spawn_job(session.clone(), job);
                     }
                 }
                 ServerToChild::HelloAck { .. } => {}
@@ -280,8 +279,7 @@ pub async fn run_tool_child(options: ToolChildEntryOptions) -> Result<(), Handle
                         lock(&session.waiting_for_containment).push(server.clone());
                         return;
                     }
-                    let (session, job) = (session.clone(), server.clone());
-                    tokio::spawn(async move { run_job(session, job).await });
+                    spawn_job(session.clone(), server.clone());
                 }
                 ServerToChild::WakeAck { wake_id } => wakes.ack(wake_id),
                 ServerToChild::UpdateAck { job_id, seq } => {
@@ -366,7 +364,7 @@ async fn read_job_args(
     Ok(outcome?)
 }
 
-async fn run_job(session: Arc<Session>, job: ServerToChild) {
+fn spawn_job(session: Arc<Session>, job: ServerToChild) {
     let ServerToChild::Job {
         job_id,
         kind,
@@ -380,7 +378,18 @@ async fn run_job(session: Arc<Session>, job: ServerToChild) {
     let channel = &session.channel;
     let reader = session.refs.as_ref().map(|refs| &refs.reader);
     let handler = session.handlers.get(&kind).cloned();
-    let duplicate = lock(&session.running).contains_key(&job_id);
+    let controller = AbortSignal::default();
+    let duplicate = if handler.is_some() {
+        match lock(&session.running).entry(job_id.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(controller.clone());
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => true,
+        }
+    } else {
+        false
+    };
     if (handler.is_none() || duplicate)
         && let (Some(args_ref), Some(reader)) = (&args_ref, reader)
     {
@@ -401,91 +410,99 @@ async fn run_job(session: Arc<Session>, job: ServerToChild) {
         }));
         return;
     }
-    let controller = AbortSignal::default();
-    lock(&session.running).insert(job_id.clone(), controller.clone());
-    let outcome: Result<Option<Value>, HandlerError> = async {
-        let host_call: HostCallFn = {
-            let (host_calls, job_id, controller) = (
-                session.host_calls.clone(),
-                job_id.clone(),
-                controller.clone(),
-            );
-            Arc::new(move |target, options| {
-                let (host_calls, job_id) = (host_calls.clone(), job_id.clone());
-                // The signal of a host call that outlives its job's cancel.
-                let signal = if options.survives_cancel {
-                    AbortSignal::default()
-                } else {
-                    controller.clone()
-                };
-                async move { host_calls.call(&job_id, target, &signal).await }.boxed()
-            })
-        };
-        // Large arguments arrive by a server-written reference: acked (now this child's), consumed, deleted.
-        let args = match &args_ref {
-            None => args.unwrap_or(Value::Null),
-            Some(args_ref) => read_job_args(args_ref, reader, &controller).await?,
-        };
-        let stream = Arc::new(JobUpdates::new(JobUpdatesOptions {
-            job_id: job_id.clone(),
-            channel: Arc::new(ChannelSender(channel.clone())),
-            writer: session.refs.as_ref().map(|refs| refs.writer.clone()),
-            window: None,
-        }));
-        lock(&session.streams).insert(job_id.clone(), stream.clone());
-        let update: UpdateFn = {
-            let stream = stream.clone();
-            Arc::new(move |value| {
-                let update = stream.update(value);
-                async move {
-                    update.await.map_err(|error| {
-                        ToolChildJobError::new("tool_child_job_failed", error.to_string())
-                    })
-                }
-                .boxed()
-            })
-        };
-        handler(
-            args,
-            ToolChildJobContext {
-                job_id: job_id.clone(),
-                signal: controller.clone(),
-                channel: channel.clone(),
-                gate: session.gate.clone(),
-                host_call,
-                update,
-                generation: session.generation,
-                wake: session.wake.clone(),
-            },
-        )
-        .await
-    }
-    .await;
-    match outcome {
-        Ok(value) => {
-            let _ = channel.send(&ToolChildMessage::Child(ChildToServer::Result {
-                job_id: job_id.clone(),
-                value: value.unwrap_or(Value::Null),
-            }));
-        }
-        Err(error) => {
-            let code = match error.downcast_ref::<ToolChildJobError>() {
-                Some(typed) => typed.code.clone(),
-                None if controller.is_aborted() => "tool_child_cancelled".to_owned(),
-                None => "tool_child_job_failed".to_owned(),
+    tokio::spawn(async move {
+        let channel = &session.channel;
+        let reader = session.refs.as_ref().map(|refs| &refs.reader);
+        let outcome: Result<Option<Value>, HandlerError> = async {
+            let host_call: HostCallFn = {
+                let (host_calls, job_id, controller) = (
+                    session.host_calls.clone(),
+                    job_id.clone(),
+                    controller.clone(),
+                );
+                Arc::new(move |target, options| {
+                    let (host_calls, job_id) = (host_calls.clone(), job_id.clone());
+                    // The signal of a host call that outlives its job's cancel.
+                    let signal = if options.survives_cancel {
+                        AbortSignal::default()
+                    } else {
+                        controller.clone()
+                    };
+                    async move { host_calls.call(&job_id, target, &signal).await }.boxed()
+                })
             };
-            let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobError {
+            // Large arguments arrive by a server-written reference: acked (now this child's), consumed, deleted.
+            let args = match &args_ref {
+                None => args.unwrap_or(Value::Null),
+                Some(args_ref) => read_job_args(args_ref, reader, &controller).await?,
+            };
+            let stream = Arc::new(JobUpdates::new(JobUpdatesOptions {
                 job_id: job_id.clone(),
-                code,
-                message: error.to_string(),
+                channel: Arc::new(ChannelSender(channel.clone())),
+                writer: session.refs.as_ref().map(|refs| refs.writer.clone()),
+                window: None,
             }));
+            lock(&session.streams).insert(job_id.clone(), stream.clone());
+            let update: UpdateFn = {
+                let stream = stream.clone();
+                Arc::new(move |value| {
+                    let update = stream.update(value);
+                    async move {
+                        update.await.map_err(|error| {
+                            ToolChildJobError::new("tool_child_job_failed", error.to_string())
+                        })
+                    }
+                    .boxed()
+                })
+            };
+            if controller.is_aborted() {
+                return Err(Box::new(ToolChildJobError::new(
+                    "tool_child_cancelled",
+                    "job cancelled",
+                )) as HandlerError);
+            }
+            handler(
+                args,
+                ToolChildJobContext {
+                    job_id: job_id.clone(),
+                    signal: controller.clone(),
+                    channel: channel.clone(),
+                    gate: session.gate.clone(),
+                    host_call,
+                    update,
+                    generation: session.generation,
+                    wake: session.wake.clone(),
+                },
+            )
+            .await
         }
-    }
-    lock(&session.running).remove(&job_id);
-    let stream = lock(&session.streams).remove(&job_id);
-    if let Some(stream) = stream {
-        stream.end();
-    }
+        .await;
+        match outcome {
+            Ok(value) => {
+                let _ = channel.send(&ToolChildMessage::Child(ChildToServer::Result {
+                    job_id: job_id.clone(),
+                    value: value.unwrap_or(Value::Null),
+                }));
+            }
+            Err(error) => {
+                let code = match error.downcast_ref::<ToolChildJobError>() {
+                    Some(typed) => typed.code.clone(),
+                    None if controller.is_aborted() => "tool_child_cancelled".to_owned(),
+                    None => "tool_child_job_failed".to_owned(),
+                };
+                let _ = channel.send(&ToolChildMessage::Child(ChildToServer::JobError {
+                    job_id: job_id.clone(),
+                    code,
+                    message: error.to_string(),
+                }));
+            }
+        }
+        lock(&session.running).remove(&job_id);
+        let stream = lock(&session.streams).remove(&job_id);
+        if let Some(stream) = stream {
+            stream.end();
+        }
+    });
 }
 
 /// The host is gone without asking this child to stop (a crash, SIGKILL, an exit that never closed the session): nobody

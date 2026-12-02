@@ -26,7 +26,6 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 whether every category resolves to an available model.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
-`mhc import-omo` copies settings, models, keybindings, auth and sessions over from `~/.omo/agent`.
 
 ## MCP servers declared by a skill
 

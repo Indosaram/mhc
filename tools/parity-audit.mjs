@@ -37,15 +37,6 @@ const BUILTIN_DIRS = [
 	"ttsr", "video-in", "webfetch", "websearch",
 ];
 
-const OMO_COMPONENT_DIR = "packages/omo-senpi/src/components";
-// The 15 omo-senpi components (plan IS-8); each maps to crates/omo/components/maho-omo-<dir>. Roots marked
-// `omo` are read from OMO_SRC (oh-my-openagent) instead of SENPI_SRC.
-const OMO_COMPONENTS = [
-	"agent-home", "ast-grep", "comment-checker", "config-resolution", "config-startup", "config-watch", "fallback-architect",
-	"init-deep-advisor", "lsp", "memory", "onboarding", "start-work-continuation", "task", "telemetry",
-	"ulw-loop",
-];
-
 // Crates whose parity is measured against senpi TypeScript source roots (plan: "Source roots").
 // Paths are relative to SENPI_SRC. `exclude` entries use the same matching as --only.
 export const SOURCE_ROOTS = {
@@ -77,7 +68,6 @@ export const SOURCE_ROOTS = {
 		},
 	],
 	...Object.fromEntries(BUILTIN_DIRS.map((name) => [`maho-ext-${name}`, [{ root: `${BUILTIN_DIR}/${name}` }]])),
-	...Object.fromEntries(OMO_COMPONENTS.map((name) => [`maho-omo-${name}`, [{ omo: true, root: `${OMO_COMPONENT_DIR}/${name}` }]])),
 };
 
 function usage(message) {
@@ -131,24 +121,17 @@ function walkTs(dir) {
 	return out;
 }
 
-/** Non-test .ts files of a crate, as paths relative to their declared root (first root wins). */
-const OMO_PIN = "5835a98e88438f28a8ae0ee18039fad4d5fd415b";
-let omoChecked = false;
-/** oh-my-openagent checkout for `omo` roots: $OMO_SRC (default /Users/indo/code/oh-my-openagent), pinned like senpi. */
-function omoSrc() {
-	const dir = resolve(process.env.OMO_SRC ?? "/Users/indo/code/oh-my-openagent");
-	if (!omoChecked) {
-		const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-		if (head !== OMO_PIN) usage(`OMO_SRC ${dir} is at ${head}, expected ${OMO_PIN}`);
-		omoChecked = true;
-	}
-	return dir;
-}
+/**
+ * oh-my-openagent pin, kept in agreement with PINS.md and tools/golden/pin.mjs;
+ * tools/check-pins.mjs parses this constant.
+ */
+export const OMO_PIN = "5835a98e88438f28a8ae0ee18039fad4d5fd415b";
 
+/** Non-test .ts files of a crate, as paths relative to their declared root (first root wins). */
 export function sourceFiles(senpi, roots) {
 	const files = new Map();
 	for (const spec of roots) {
-		const rootAbs = join(spec.omo ? omoSrc() : senpi, spec.root);
+		const rootAbs = join(senpi, spec.root);
 		const candidates = spec.files ? spec.files.map((f) => join(rootAbs, f)).filter(existsSync) : walkTs(rootAbs);
 		for (const abs of candidates) {
 			const rel = (spec.prefix ?? "") + relative(rootAbs, abs);
@@ -441,8 +424,7 @@ function findTestFile(senpi, roots, rel) {
 	for (const spec of roots) {
 		const prefix = spec.prefix ?? "";
 		if (!rel.startsWith(prefix)) continue;
-		const src = spec.omo ? omoSrc() : senpi;
-		for (const base of [join(src, spec.root), join(src, spec.root, "..", "test")]) {
+		for (const base of [join(senpi, spec.root), join(senpi, spec.root, "..", "test")]) {
 			const abs = join(base, rel.slice(prefix.length));
 			if (existsSync(abs)) return abs;
 		}

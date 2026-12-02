@@ -1,4 +1,4 @@
-//! MIT profile (`--no-default-features`): the builtin MCP servers from `maho-mcp-builtins`
+//! The builtin MCP servers from `maho-mcp-builtins`
 //! (`context7`, `grep_app`), mounted as `<builtin:mcp-builtins>` and declared on the MCP client
 //! (`maho-ext-mcp`). Off with `MAHO_BUILTIN_MCPS=0`, in offline mode, with `mcp.builtins: false`
 //! or per server with `mcp.disabled_builtins` in `omo.jsonc`; a user/project `mcp.json` entry of

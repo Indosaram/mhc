@@ -1253,11 +1253,13 @@ async fn http_error_from_response(response: reqwest::Response) -> GoogleRequestE
 #[derive(Debug, Default)]
 pub struct GoogleSseDecoder {
     buffer: String,
+    decoder: crate::utils::utf8_stream::Utf8ChunkDecoder,
 }
 
 impl GoogleSseDecoder {
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<Value>, GoogleRequestError> {
-        let chunk_string = String::from_utf8_lossy(bytes).into_owned();
+        let mut chunk_string = String::new();
+        self.decoder.push(bytes, &mut chunk_string);
         if let Ok(chunk_json) = serde_json::from_str::<Value>(&chunk_string)
             && let Some(error) = chunk_json.get("error")
             && let Some(code) = error
@@ -1307,6 +1309,7 @@ impl GoogleSseDecoder {
 
     /// The SDK's end-of-stream check: a non-empty buffer is an incomplete JSON segment.
     pub fn finish(&mut self) -> Result<Vec<Value>, GoogleRequestError> {
+        self.decoder.finish(&mut self.buffer);
         if self.buffer.trim().is_empty() {
             return Ok(Vec::new());
         }

@@ -6,21 +6,20 @@
 .DESCRIPTION
   Usage: scripts/release-windows.ps1 -Version <version> -OutputDir <dir>
     -Version     MHC_BUILD_VERSION, e.g. 2026.11.12.1
-    -OutputDir   receives mhc-windows-x86_64.zip and mhc-windows-x86_64-mit.zip (+ .sha256)
+    -OutputDir   receives mhc-windows-x86_64.zip (+ .sha256)
     -ProtocPath  protoc.exe; required because an SSH session does not inherit it
     -OmowrightCommit  the pinned omowright SHA; computed by release-all.sh, which
                   reads the manifest on a host where bun -e works reliably
 
   Needs: cargo, bun, node, git, protoc. Honors CARGO_TARGET_DIR. Never uploads
-  anything. Set -SkipMit to build only the default profile.
+  anything.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$OutputDir,
     [string]$ProtocPath = $env:PROTOC,
-    [string]$OmowrightCommit = "",
-    [switch]$SkipMit
+    [string]$OmowrightCommit = ""
 )
 
 # Native exit codes are invisible to $ErrorActionPreference, and cargo writes
@@ -118,34 +117,19 @@ try {
         node assets/omo-latest/stage-omowright-runtime.mjs --source "$work/omowright" --target "$work/omowright-runtime"
     }
 
-    Step "SUL build" {
-        cargo build --release --locked -p maho-cli -p maho-ast-grep-mcp -p maho-lsp-daemon -p maho-git-bash-mcp -p maho-senpi-desktop-engine --bins
+    Step "build" {
+        cargo build --release --locked -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
     }
     Assert-Version "$rel/mhc$exe"
 
-    $sulStage = Join-Path $work "dist/mhc-windows-x86_64"
-    Step "SUL package" {
-        New-Item -ItemType Directory -Path $sulStage -Force | Out-Null
-        bun tools/package-native.mjs --binary "$rel/mhc$exe" --launcher-binary "$rel/mhc-launcher$exe" --output $sulStage --skill-source latest --git-bash-binary "$rel/omo-git-bash$exe" --desktop-engine-binary "$rel/senpi-desktop-engine$exe" --omowright-runtime "$work/omowright-runtime"
-        bun tools/package-native.mjs --verify-only $sulStage
+    $stageDir = Join-Path $work "dist/mhc-windows-x86_64"
+    Step "package" {
+        New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+        bun tools/package-native.mjs --binary "$rel/mhc$exe" --launcher-binary "$rel/mhc-launcher$exe" --output $stageDir --mhc-lsp-binary "$rel/mhc-lsp$exe" --ast-grep-binary "$rel/mhc-ast-grep$exe" --git-bash-binary "$rel/mhc-git-bash$exe" --desktop-engine-binary "$rel/senpi-desktop-engine$exe" --omowright-runtime "$work/omowright-runtime"
+        bun tools/package-native.mjs --verify-only $stageDir
     }
-    Compress-Archive -Path "$sulStage/*" -DestinationPath (Join-Path $OutputDir "mhc-windows-x86_64.zip") -Force
+    Compress-Archive -Path "$stageDir/*" -DestinationPath (Join-Path $OutputDir "mhc-windows-x86_64.zip") -Force
     Write-Log "    wrote mhc-windows-x86_64.zip"
-
-    if (-not $SkipMit) {
-        Step "MIT build" {
-            cargo build --release --locked --no-default-features -p maho-cli --bins
-        }
-        Assert-Version "$rel/mhc$exe"
-        $mitStage = Join-Path $work "dist/mhc-windows-x86_64-mit"
-        Step "MIT package" {
-            New-Item -ItemType Directory -Path $mitStage -Force | Out-Null
-            bun tools/package-native.mjs --mit --binary "$rel/mhc$exe" --launcher-binary "$rel/mhc-launcher$exe" --output $mitStage
-            bun tools/package-native.mjs --verify-only $mitStage
-        }
-        Compress-Archive -Path "$mitStage/*" -DestinationPath (Join-Path $OutputDir "mhc-windows-x86_64-mit.zip") -Force
-        Write-Log "    wrote mhc-windows-x86_64-mit.zip"
-    }
 }
 finally {
     if (Test-Path $work) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }

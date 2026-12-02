@@ -89,7 +89,18 @@ impl Input {
 
     pub fn set_value(&mut self, value: impl Into<String>) {
         self.value = value.into();
-        self.cursor = self.cursor.min(self.value.len());
+        if self.cursor >= self.value.len() {
+            self.cursor = self.value.len();
+        } else {
+            let mut boundary = 0;
+            for glyph in graphemes(&self.value) {
+                if boundary + glyph.len() > self.cursor {
+                    break;
+                }
+                boundary += glyph.len();
+            }
+            self.cursor = boundary;
+        }
     }
 
     fn kill_ring_push(&mut self, text: &str, prepend: bool, accumulate: bool) {

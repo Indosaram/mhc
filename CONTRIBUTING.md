@@ -43,10 +43,13 @@ own machine; GitHub Actions is disabled for this repository (see [AGENTS.md](AGE
 
 - `bun tools/package-native.mjs --binary target/release/mhc --output dist/mhc` stages an install,
   `--verify-only dist/mhc` checks it against its manifest (see the README).
-- `tools/hg-v-*.mjs`, `tools/latest-omo-*-qa.mjs`, `tools/residual-qa.mjs` and `tools/qa/` are
+- `tools/hg-v-*.mjs`, `tools/residual-qa.mjs` and `tools/qa/` are
   real-surface acceptance drivers against a built binary with an isolated `HOME`; each documents its
   usage in the file header.
-- `bun tools/omo-schema.mjs --check` verifies the published `assets/omo.schema.json`.
+- `assets/omo.schema.json` is the committed source of record for the published config schema. The
+  generator that produced it was removed with the OmO composition root, so it is not regenerated in
+  this repository; `bun tools/package-native.mjs --schema <path>` stages a replacement for a build
+  that has one.
 - TUI visual QA: the builtin skills (`ultrawork`, `visual-qa`, `ulw-loop`, `ulw-execute`) refer to
   `script/qa/web-terminal-visual-qa.mjs`. That script lives in the oh-my-openagent checkout, not in
   this repository (the skills under `assets/omo-latest` are byte-exact upstream copies), so run it as
@@ -59,7 +62,5 @@ verified change per commit.
 
 ## License
 
-`crates/omo/**` is under the Sustainable Use
-License 1.0 (permitting internal business use and non-commercial/personal use, free distribution for
-non-commercial purposes, with notices preserved); everything else (including `crates/desktop/senpi-desktop-*`, the desktop engine and platform backends, which port senpi) is MIT. Contributions are accepted
-under the license of the directory they touch. See [LICENSES/](LICENSES/).
+mhc is MIT. Contributions are accepted under the license of the directory they touch. See
+[LICENSES/](LICENSES/) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party notices.

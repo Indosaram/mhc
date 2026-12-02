@@ -403,6 +403,31 @@ fn finish_branch(
             false,
         ));
     }
+    // --git-path accounts for linked worktrees, where .git is a file.
+    let git_path = |name| -> Result<PathBuf, String> {
+        let raw = parent
+            .run(&["rev-parse", "--git-path", name])
+            .map_err(|e| e.to_string())?;
+        let path = std::str::from_utf8(&raw)
+            .map_err(|e| e.to_string())?
+            .strip_suffix('\n')
+            .ok_or("invalid git path")?;
+        Ok(prepared.source.join(path))
+    };
+    let sequencer = git_path("sequencer")?;
+    let pick = git_path("CHERRY_PICK_HEAD")?;
+    let absent = |path: &Path| {
+        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !absent(&pick) || !absent(&sequencer) {
+        return Ok((
+            format!(
+                "branch `{branch}` not merged: workspace has an active or inaccessible cherry-pick/sequencer. Patch: {}",
+                path.display()
+            ),
+            false,
+        ));
+    }
     match parent.run_committing(&["cherry-pick", "--no-edit", &commit]) {
         Ok(_) => {
             let _ = parent.run(&["branch", "-D", &branch]);
@@ -419,7 +444,15 @@ fn finish_branch(
             ))
         }
         Err(error) => {
-            let _ = parent.run(&["cherry-pick", "--abort"]);
+            if absent(&sequencer)
+                && parent
+                    .line(&["rev-parse", "--verify", "CHERRY_PICK_HEAD"])
+                    .is_ok_and(|head| head == commit)
+            {
+                parent
+                    .run(&["cherry-pick", "--abort"])
+                    .map_err(|e| format!("abort conflicted cherry-pick of {commit}: {e}"))?;
+            }
             Ok((
                 format!(
                     "branch `{branch}` could not be merged ({error}); it is kept for manual resolution. Patch: {}",
@@ -473,8 +506,41 @@ fn plain_changes(prepared: &Prepared, manifest: &Manifest) -> Result<Vec<Change>
     Ok(changes)
 }
 
+fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+    );
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
 fn text_of(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.is_symlink() {
+        return std::fs::read_link(path)
+            .ok()?
+            .into_os_string()
+            .into_string()
+            .ok();
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    open_regular(path).ok()?.read_to_end(&mut bytes).ok()?;
     if bytes.iter().take(8192).any(|b| *b == 0) {
         return None;
     }
@@ -522,6 +588,27 @@ fn plain_patch(prepared: &Prepared, changes: &[Change]) -> String {
     out
 }
 
+fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::symlink_metadata(src)?.is_symlink() {
+        return tree::copy_symlink(src, dst);
+    }
+    let mut source = open_regular(src)?;
+    let meta = source.metadata()?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut dest = options.open(dst)?;
+    std::io::copy(&mut source, &mut dest)?;
+    if let Ok(mtime) = meta.modified() {
+        let _ = dest.set_modified(mtime);
+    }
+    dest.set_permissions(meta.permissions())
+}
+
 fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     let changes = plain_changes(prepared, manifest)?;
     if changes.is_empty() {
@@ -547,11 +634,12 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
                 Change::Added(rel) => (rel, true),
                 Change::Modified(rel) | Change::Removed(rel) => (rel, false),
             };
-            let current = EntryMeta::of(&prepared.source.join(rel));
+            let target = prepared.source.join(rel);
             let unchanged = if expect_absent {
-                current.is_none()
+                std::fs::symlink_metadata(&target)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             } else {
-                current.as_ref() == manifest.get(rel)
+                EntryMeta::of(&target).as_ref() == manifest.get(rel)
             };
             (!unchanged).then_some(rel.as_str())
         })
@@ -570,12 +658,14 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
         match change {
             Change::Added(rel) | Change::Modified(rel) => {
                 let target = prepared.source.join(rel);
-                tree::remove_existing(&target).map_err(|e| format!("replace {rel}: {e}"))?;
-                tree::copy_path(&prepared.merged.join(rel), &target)
+                if matches!(change, Change::Modified(_)) {
+                    std::fs::remove_file(&target).map_err(|e| format!("replace {rel}: {e}"))?;
+                }
+                install_entry(&prepared.merged.join(rel), &target)
                     .map_err(|e| format!("write {rel}: {e}"))?;
             }
             Change::Removed(rel) => {
-                tree::remove_existing(&prepared.source.join(rel))
+                std::fs::remove_file(prepared.source.join(rel))
                     .map_err(|e| format!("remove {rel}: {e}"))?;
             }
         }

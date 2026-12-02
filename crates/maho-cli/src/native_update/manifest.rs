@@ -23,9 +23,6 @@ struct Collection {
 #[serde(rename_all = "camelCase")]
 struct Manifest {
     schema_version: u32,
-    /// Absent in the SUL payload, `"mit"` in the MIT profile package.
-    #[serde(default)]
-    profile: Option<String>,
     executables: Vec<Entry>,
     licenses: Vec<Entry>,
     #[serde(default)]
@@ -124,12 +121,6 @@ fn regular_files(
 }
 
 pub fn validate(root: &Path) -> Result<(), String> {
-    validate_for_profile(root, super::signature::PROFILE)
-}
-
-/// Validates a package against the profile that would install it. Split from `validate` so the MIT
-/// shape can be exercised by a default-features test binary, which is itself the SUL profile.
-pub fn validate_for_profile(root: &Path, expected_profile: &str) -> Result<(), String> {
     let manifest_path = root.join("manifest.json");
     let metadata = fs::symlink_metadata(&manifest_path).map_err(|e| format!("manifest: {e}"))?;
     if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
@@ -138,40 +129,11 @@ pub fn validate_for_profile(root: &Path, expected_profile: &str) -> Result<(), S
     let manifest: Manifest =
         serde_json::from_slice(&fs::read(&manifest_path).map_err(|e| e.to_string())?)
             .map_err(|e| format!("invalid package manifest: {e}"))?;
-    // A package may only be installed by a binary of the same profile: the MIT profile carries no
-    // SUL executables, so installing it over a full build (or the reverse) would leave the payload
-    // and its manifest disagreeing about which feature set is on disk.
-    let profile = manifest.profile.as_deref().unwrap_or("sul");
-    if profile != expected_profile {
-        return Err(format!(
-            "package is the {profile} profile but this mhc is the {expected_profile} profile"
-        ));
-    }
-    let mit = profile == "mit";
     if manifest.schema_version != 1 || manifest.licenses.is_empty() {
         return Err("unsupported or incomplete package manifest".into());
     }
-    if !mit
-        && manifest
-            .skills
-            .as_ref()
-            .is_none_or(|skills| skills.files.is_empty())
-    {
-        return Err("unsupported or incomplete package manifest".into());
-    }
     let suffix = std::env::consts::EXE_SUFFIX;
-    let required: &[&str] = if mit {
-        &["mhc", "mhc-launcher"]
-    } else {
-        &[
-            "mhc",
-            "mhc-launcher",
-            "ast-grep-mcp",
-            "lsp-daemon",
-            "omo-git-bash",
-            "senpi-desktop-engine",
-        ]
-    };
+    let required: &[&str] = &["mhc", "mhc-launcher"];
     for name in required {
         let expected = format!("{name}{suffix}");
         if !manifest
@@ -253,9 +215,9 @@ mod tests {
         let executables = [
             "mhc",
             "mhc-launcher",
-            "ast-grep-mcp",
-            "lsp-daemon",
-            "omo-git-bash",
+            "mhc-lsp",
+            "mhc-ast-grep",
+            "mhc-git-bash",
             "senpi-desktop-engine",
         ]
         .into_iter()
@@ -278,12 +240,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         fixture(root.path())?;
-        validate_for_profile(root.path(), "sul")?;
+        validate(root.path())?;
         fs::write(
             root.path().join("skills/browser/SKILL.md"),
             b"modified content",
         )?;
-        assert!(validate_for_profile(root.path(), "sul").is_err());
+        assert!(validate(root.path()).is_err());
         Ok(())
     }
 
@@ -292,7 +254,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         fixture(root.path())?;
         fs::write(root.path().join("user-notes.txt"), b"preserve me")?;
-        assert!(validate_for_profile(root.path(), "sul").is_err());
+        assert!(validate(root.path()).is_err());
         assert_eq!(
             fs::read(root.path().join("user-notes.txt"))?,
             b"preserve me"
@@ -300,12 +262,10 @@ mod tests {
         Ok(())
     }
 
-    /// An MIT package has no skills, schema or SUL siblings, so a validator that still demands them
-    /// makes every MIT install un-updatable. It must validate on its own shape and only on its own
-    /// shape: a profile mismatch in either direction is refused before any file is touched.
+    /// A staged package carries only the core executables and no skills or schema; validation must
+    /// accept that shape instead of demanding assets the single shipped profile does not carry.
     #[test]
-    fn mit_package_validates_only_against_the_mit_profile() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn validates_a_package_without_skills_or_schema() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let write = |name: &str| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let path = root.path().join(name);
@@ -326,7 +286,6 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         let manifest = serde_json::json!({
             "schemaVersion": 1,
-            "profile": "mit",
             "executables": executables,
             "licenses": [write("licenses/LICENSE")?],
         });
@@ -334,16 +293,7 @@ mod tests {
             root.path().join("manifest.json"),
             serde_json::to_vec(&manifest)?,
         )?;
-        assert_eq!(validate_for_profile(root.path(), "mit"), Ok(()));
-        // The same payload must be refused when the installing binary is the full build, and the
-        // reason must name the profile mismatch rather than a missing SUL sibling.
-        let mismatch = validate_for_profile(root.path(), "sul").unwrap_err();
-        assert!(mismatch.contains("mit profile"), "{mismatch}");
-        // The reverse direction: a full package is not installable by an MIT binary.
-        let sul_root = tempfile::tempdir()?;
-        fixture(sul_root.path())?;
-        let mismatch = validate_for_profile(sul_root.path(), "mit").unwrap_err();
-        assert!(mismatch.contains("sul profile"), "{mismatch}");
+        assert_eq!(validate(root.path()), Ok(()));
         Ok(())
     }
 

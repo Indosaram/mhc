@@ -68,7 +68,6 @@ pub mod paths;
 pub mod payload_cap;
 pub mod people_store;
 pub mod person_index;
-pub mod persona_assets;
 pub mod project_corpus;
 pub mod prompt;
 pub mod prompt_render;

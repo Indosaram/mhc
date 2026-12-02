@@ -33,8 +33,8 @@ isolated temporary `HOME`, as the reference side for event and pty comparisons.
 
 ## The notification delivery contract
 
-A notification is a message the agent sends on its own initiative: a monitor wake, a DAG or
-host-liveness wake, a `.ulw` continuation, a team update, or a terminal exit notice. These rules
+A notification is a message the agent sends on its own initiative: a monitor wake, a team update, or
+a terminal exit notice. These rules
 are what the delivery work established, and each one is enforced at the cited line.
 
 1. **Delivered means the receipt settled Ok.** Admission alone is not delivery. The production
@@ -51,15 +51,7 @@ are what the delivery work established, and each one is enforced at the cited li
    wake. The wake-budget pause is applied by the commit hook, which only runs for a committed wake
    (`crates/builtins/maho-ext-terminal/src/monitor_notify.rs:301`), so a refused or dropped wake
    never costs a monitored session its budget.
-3. **Producers must handle a refused enqueue.** A coordinator that refuses an enqueue returns it to
-   the caller, and each producer owns the refusal: `dag_wake` keeps the injection buffered and
-   replays it on the next session start (`crates/omo/components/maho-omo-task/src/dag_wake.rs:267`),
-   `host_liveness_notice` reports the returned error once
-   (`crates/omo/components/maho-omo-task/src/host_liveness_notice.rs:64`), and the `.ulw`
-   continuation records a post-enqueue loss through `on_delivery_failed`
-   (`crates/omo/components/maho-omo-ulw-loop/src/index.rs:562`) instead of a log line that no test
-   could observe.
-4. **A retried notice is dropped when its run was already collected.** A team update snapshots the
+3. **A retried notice is dropped when its run was already collected.** A team update snapshots the
    run it describes (`crates/maho-team/src/team.rs:144`), and a retry is discarded with a diagnostic
    when `team_wait` has since collected those results or a member moved on to a newer run
    (`crates/maho-team/src/team.rs:166`). A notice carrying no run (a delivery or start failure, the
@@ -117,8 +109,6 @@ in 25 single-test runs, 284 of 300 spawns read a pre-exec command line.
 
 ## Other checks
 
-- `bun tools/check-omo-sites.mjs` verifies the `.omo` / `.maho` home-directory literals against
-  `tools/omo-sites.json`.
 - `tools/run-session2-residual-gate.mjs` runs a declared gate command set and
   `tools/verify-session2-residual.mjs` re-verifies its evidence.
 

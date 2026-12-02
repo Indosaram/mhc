@@ -115,6 +115,11 @@ const MAX_STEPS: usize = 4_000_000;
 const MAX_WRAPPER_DEPTH: usize = 64;
 /// Words a best-effort candidate needs: the longest `BashArity` prefix is three words.
 const CANDIDATE_WORDS: usize = 3;
+/// Words all entries of one command may materialize across their lines and wrapper lists. Every
+/// entry clones its own words and the words of the wrappers around it, so a deeply wrapped command
+/// would clone megabytes and still be `unparsed` — only slowly. A real command stays far below
+/// this bound; a pathological wrapper chain fails closed here instead.
+const MAX_EXPANSION_WORDS: usize = 1 << 18;
 
 thread_local! {
     static LAST_STEPS: Cell<usize> = const { Cell::new(0) };
@@ -123,6 +128,8 @@ thread_local! {
 /// Lexer work shared by every nested scan of one command.
 struct State {
     steps: usize,
+    /// Words materialized so far, bounded by [`MAX_EXPANSION_WORDS`].
+    expansion_words: usize,
     /// Current nesting of `expand_simple_command`.
     wrapper_depth: usize,
     pipelines: usize,
@@ -137,6 +144,17 @@ impl State {
     fn step(&mut self) -> Lex<()> {
         self.steps += 1;
         if self.steps > MAX_STEPS {
+            Err(Unparsed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Counts the words one entry is about to clone; overrunning the bound makes the command
+    /// `unparsed` before the copy happens, so the cost of a pathological command stays bounded.
+    fn charge_expansion(&mut self, words: usize) -> Lex<()> {
+        self.expansion_words = self.expansion_words.saturating_add(words);
+        if self.expansion_words > MAX_EXPANSION_WORDS {
             Err(Unparsed)
         } else {
             Ok(())
@@ -1076,6 +1094,8 @@ struct Entry {
 #[derive(Clone)]
 struct Place {
     wrappers: Vec<BashCommandWrapper>,
+    /// Words held by `wrappers`, so charging for a clone of them stays O(1).
+    wrapper_words: usize,
     pipeline: usize,
     pipeline_ancestors: Vec<usize>,
 }
@@ -1151,6 +1171,10 @@ fn expand_one_command(
         return Err(Unparsed);
     }
     let rest = &words[1..];
+    // Every entry below clones its own words and the words of the wrappers around it, and a nested
+    // command repeats that for each level. Charge the copy before making it, so a 64 KB wrapper
+    // chain fails closed as `unparsed` instead of spending seconds cloning words it then discards.
+    state.charge_expansion(rest.len().saturating_add(place.wrapper_words))?;
     let line: Vec<String> = std::iter::once(name.clone())
         .chain(rest.iter().map(|word| word.text.clone()))
         .collect();
@@ -1174,12 +1198,14 @@ fn expand_one_command(
         pipeline_ancestors: place.pipeline_ancestors.clone(),
     };
     let mut inside_wrappers = place.wrappers;
+    let wrapper_words = place.wrapper_words.saturating_add(rest.len());
     inside_wrappers.push(BashCommandWrapper {
         name: name.clone(),
         words: rest.iter().map(public_word).collect(),
     });
     let inside = Place {
         wrappers: inside_wrappers,
+        wrapper_words,
         pipeline: place.pipeline,
         pipeline_ancestors: place.pipeline_ancestors,
     };
@@ -1309,6 +1335,7 @@ fn expand_script(state: &mut State, script: &str, out: &mut Vec<Entry>, inside: 
             out,
             Place {
                 wrappers: inside.wrappers.clone(),
+                wrapper_words: inside.wrapper_words,
                 pipeline: segment.pipeline,
                 pipeline_ancestors: ancestors.clone(),
             },
@@ -1423,6 +1450,7 @@ fn lex_segments(state: &mut State, command: &str) -> Lex<Vec<LexedSegment>> {
 fn analyze(command: &str) -> Option<Vec<Entry>> {
     let mut state = State {
         steps: 0,
+        expansion_words: 0,
         wrapper_depth: 0,
         pipelines: 0,
     };
@@ -1439,6 +1467,7 @@ fn analyze(command: &str) -> Option<Vec<Entry>> {
                     &mut out,
                     Place {
                         wrappers: Vec::new(),
+                        wrapper_words: 0,
                         pipeline: segment.pipeline,
                         pipeline_ancestors: Vec::new(),
                     },

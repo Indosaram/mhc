@@ -8,7 +8,7 @@ mkdir -p "$HOME" bin out cache/linux-src repo/scripts repo/assets/omo-latest
 touch out/keep cache/linux-src/keep key pub
 cp "$driver" repo/scripts/release-all.sh
 printf '%s\n' '{"browserRuntime":{"dependency":{"commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}' > repo/assets/omo-latest/manifest.json
-printf '%s\n' 'set -eu' 'test "$(git -C "$(dirname "$0")" rev-parse HEAD)" = "$PIN"' 'test "${MHC_RELEASE_SKIP_MIT:-}" = "$EXPECTED_SKIP"' 'touch "$2/linux.tar.gz"' > repo/scripts/release-linux.sh
+printf '%s\n' 'set -eu' 'test "$(git -C "$(dirname "$0")" rev-parse HEAD)" = "$PIN"' 'touch "$2/linux.tar.gz"' > repo/scripts/release-linux.sh
 git -C repo init -q -b main
 git -C repo add .
 git -C repo -c user.name=Fixture -c user.email=fixture@example.test -c commit.gpgsign=false commit -qm initial
@@ -40,14 +40,6 @@ case "$last" in
 esac
 case "$script" in
   *'rmdir /s '*|*'if exist '*|*'cd /d '*|*'cmd /c '*) exit 90 ;;
-  *'bash scripts/release-macos.sh '*)
-    if [ "$EXPECTED_SKIP" = 1 ]; then
-      case "$script" in *'MHC_RELEASE_SKIP_MIT=1 bash '*) : ;; *) exit 94 ;; esac
-    fi ;;
-  *'-OutputDir '*)
-    if [ "$EXPECTED_SKIP" = 1 ]; then
-      case "$script" in *'-SkipMit'*) : ;; *) exit 93 ;; esac
-    fi ;;
   *'rev-parse HEAD'*) printf '%s\n' "$PIN" ;;
 esac
 SH
@@ -58,7 +50,17 @@ case "$*" in *win.test:*) touch "$dest/windows.zip" ;; *) touch "$dest/mac.tar.g
 SH
 cat > bin/minisign <<'SH'
 #!/bin/bash
-touch "${!#}"
+# Stand-in for minisign: signing writes the signature file named by -x, verification exits 0.
+sign=''; sig=''
+while (($#)); do
+    case "$1" in
+        -S) sign=1 ;;
+        -x) sig=$2; shift ;;
+    esac
+    shift
+done
+[ -n "$sign" ] && touch "$sig"
+exit 0
 SH
 cat > bin/gh <<'SH'
 #!/bin/bash
@@ -81,7 +83,7 @@ bash repo/scripts/release-all.sh 1
 test -f out/keep
 test -f cache/linux-src/keep
 test "$(git --git-dir=origin.git rev-parse v1)" = "$PIN"
-EXPECTED_SKIP=1 MHC_RELEASE_SKIP_MIT=1 MHC_RELEASE_KEY="$PWD/absent" bash repo/scripts/release-all.sh 2 --build-only
+MHC_RELEASE_KEY="$PWD/absent" bash repo/scripts/release-all.sh 2 --build-only
 runs=(out/2-*)
 test -f "${runs[0]}/unix/linux.tar.gz"
 test -f "${runs[0]}/unix/mac.tar.gz"

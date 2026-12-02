@@ -34,7 +34,12 @@ pub fn inject_directory_context(
         if budget == 0 {
             break;
         }
-        let content = match std::fs::read(&path) {
+        let content = match path.canonicalize().and_then(|resolved| {
+            if !resolved.starts_with(&contained.canonical_root) {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            std::fs::read(resolved)
+        }) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(cause) => {
                 result.errors.push(InjectionFileReadError { path, cause });

@@ -350,7 +350,11 @@ impl SessionRepo for SqliteSessionRepo {
         Box::pin(async move {
             self.assert_open()?;
             let paths = if let Some(path) = &self.database_path {
-                vec![path.clone()]
+                match std::fs::symlink_metadata(path) {
+                    Ok(_) => vec![path.clone()],
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                    Err(e) => return Err(error(e)),
+                }
             } else {
                 match std::fs::read_dir(&self.directory) {
                     Ok(entries) => entries
@@ -380,8 +384,10 @@ impl SessionRepo for SqliteSessionRepo {
                         })
                         .collect()
                 };
-                if let Ok(sessions) = discovered() {
-                    metadata.extend(sessions);
+                match discovered() {
+                    Ok(sessions) => metadata.extend(sessions),
+                    Err(e) if self.database_path.is_some() => return Err(e),
+                    Err(_) => continue,
                 }
             }
             metadata.sort_by_key(|session| std::cmp::Reverse(session.created_at));
@@ -470,21 +476,12 @@ impl SessionRepo for SqliteSessionRepo {
                     Some(path) => canonical_path(Path::new(path))?,
                     None => canonical_path(&own_path)?,
                 };
-                let mut db = super::open_read_only(Path::new(&source_path)).map_err(error)?;
+                let db = super::open_read_only(Path::new(&source_path)).map_err(error)?;
                 db.execute_batch("PRAGMA busy_timeout=5000;")
                     .map_err(error)?;
-                let tx = db.transaction().map_err(error)?;
-                let snapshot = create_fork_snapshot(
-                    ForkSourceSnapshot {
-                        entries: entries::scan_entries(&tx, &source.id, &EntryScan::default())
-                            .map_err(error)?,
-                        scalar_values: values::read_all_scalars(&tx, &source.id).map_err(error)?,
-                        entries_complete: Some(true),
-                    },
-                    &options,
-                )?;
-                tx.commit().map_err(error)?;
-                snapshot
+                let now = self.now.clone();
+                let storage = SqliteStorage::new(db, source.id.clone(), Box::new(move || now()));
+                create_fork_snapshot(storage.snapshot(&options)?, &options)?
             };
             let mut sessions = self.sessions.lock().map_err(error)?;
             let id = options

@@ -15,7 +15,7 @@
     and `crates/builtins/maho-ext-tool-search` (deferred-tool registration and tool-search
     ranking), `crates/maho-skills`, `crates/maho-gateway`, `crates/maho-mcp-builtins`
     (registration and offline conventions), `crates/maho-cli/src/cli/default_extensions.rs`
-    (how MIT-profile extensions are mounted), `AGENTS.md`;
+    (how native extensions are mounted), `AGENTS.md`;
   - xAI's public Responses API wire format as stated in the spec.
 - No forbidden input was read: nothing under `crates/omo/**` (absent from this checkout),
   `assets/omo-latest/**`, `assets/omo.schema.json`, `.omo/**`, the OmO-derived `maho-cli`

@@ -1,7 +1,10 @@
 # Persona prompt assets — clean-room spec
 
 Behaviour reference: `crates/omo/memory-core/src/personas/manifest.rs` and `facts/assets.rs`
-(`load_facts_persona_from_dir`). Implemented in `crates/maho-memory/src/persona_assets.rs`.
+(`load_facts_persona_from_dir`). Implemented in `crates/maho-memory/src/persona_assets.rs` until that
+module was removed with the SUL crates: it had no caller once the SUL memory lanes went, and its four
+built-in prompts were `include_str!` bytes of the SUL upstream rather than MIT text, so it could not be
+kept. The spec stays as the record of the behaviour that was implemented.
 
 Each background lane (reflection, dream, facts, kibitzer) is driven by a markdown persona prompt. A build must
 work with no assets directory, and an operator must be able to replace one prompt without rebuilding.

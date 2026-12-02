@@ -609,7 +609,8 @@ impl LspTools {
                     async move { client.rename(&path, line, character, &new_name).await }
                 })
                 .await?;
-            let applied = apply_workspace_edit(&edit);
+            let applied =
+                apply_workspace_edit(&edit, &[cwd.to_path_buf(), find_workspace_root(&path)]);
             let mut details = base();
             details["apply"] = json!(applied);
             details["edit"] = edit;

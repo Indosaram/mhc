@@ -98,7 +98,7 @@ pub fn render_editor_line(input: EditorLineRenderInput<'_>) -> EditorLineRenderR
         None => Vec::new(),
     };
     let cursor_in_text = cursor.is_some_and(|cursor| cursor.pos < text.len());
-    let cursor_glyph = if cursor_in_text && cursor.is_some_and(|cursor| cursor.draw_fake_cursor) {
+    let cursor_glyph = if cursor_in_text {
         let pos = cursor.expect("cursor present").pos;
         // A cursor parked inside a multi-byte character would panic the slice below; treat it as
         // plain text instead of taking the whole renderer down.
@@ -149,7 +149,7 @@ pub fn render_editor_line(input: EditorLineRenderInput<'_>) -> EditorLineRenderR
         let in_mention = mentions
             .iter()
             .any(|range| from >= range.start && to <= range.end);
-        if is_glyph {
+        if is_glyph && cursor.is_some_and(|cursor| cursor.draw_fake_cursor) {
             out.push_str("\x1b[7m");
             out.push_str(segment);
             out.push_str("\x1b[0m");

@@ -18,8 +18,8 @@ port of senpi's hook runtime and is not covered by this record.
   `ToolCallEvent`), `maho-core::config::home_dir`;
 - the MIT senpi checkout's hooks `tool-adapter.ts`, read only to confirm the existing exit-code-2
   refusal-reason behaviour of the runtime;
-- grep results over `crates/maho-cli/Cargo.toml` and `docs/MIT-PROFILE.md` to find where the
-  feature is referenced.
+- grep results over `crates/maho-cli/Cargo.toml` and the removed MIT-profile notes to find where
+  the feature is referenced.
 
 ## Statement
 

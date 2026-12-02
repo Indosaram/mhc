@@ -1,6 +1,13 @@
 //! Port of `components/visual-truncate.ts`.
-use maho_tui::components::text::Text;
+use std::collections::VecDeque;
+use std::sync::LazyLock;
+
 use maho_tui::tui::Component;
+use maho_tui::utils::{visible_width, wrap_text_with_ansi};
+use regex::Regex;
+
+static LINE_BREAK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\r\n|\r|\n").expect("valid regex"));
 
 pub struct VisualTruncateResult {
     pub visual_lines: Vec<String>,
@@ -96,28 +103,55 @@ pub fn truncate_to_visual_lines_from(
     padding_x: usize,
     selection: VisualLineSelection,
 ) -> VisualTruncateResult {
-    if text.is_empty() {
+    if text.trim().is_empty() {
         return VisualTruncateResult {
             visual_lines: Vec::new(),
             skipped_count: 0,
         };
     }
-    let mut temp_text = Text::with_padding(text, padding_x, 0);
-    let mut all_visual_lines = temp_text.render(width);
-    if all_visual_lines.len() <= max_visual_lines {
-        return VisualTruncateResult {
-            visual_lines: all_visual_lines,
-            skipped_count: 0,
-        };
-    }
-    let skipped_count = all_visual_lines.len() - max_visual_lines;
-    let visual_lines = match selection {
-        VisualLineSelection::Start => {
-            all_visual_lines.truncate(max_visual_lines);
-            all_visual_lines
+    let padding_x = padding_x.min(width.saturating_sub(1) / 2);
+    let content_width = width.saturating_sub(padding_x * 2).max(1);
+    let mut kept = VecDeque::new();
+    let mut total = 0;
+    let mut active_codes = String::new();
+    for line in LINE_BREAK.split(text) {
+        let mut input = std::mem::take(&mut active_codes);
+        if line.contains('\t') {
+            input.push_str(&line.replace('\t', "   "));
+        } else {
+            input.push_str(line);
         }
-        VisualLineSelection::End => all_visual_lines.split_off(skipped_count),
-    };
+        // An empty following line gets exactly the shared wrapper's continuation codes,
+        // including OSC 8 hyperlinks; carry those into the next logical line.
+        let carry_style = input.contains('\x1b');
+        if carry_style {
+            input.push('\n');
+        }
+        let mut rows = wrap_text_with_ansi(&input, content_width);
+        if carry_style {
+            active_codes = rows.pop().unwrap_or_default();
+        }
+        total += rows.len();
+        for row in rows {
+            if kept.len() == max_visual_lines {
+                if selection == VisualLineSelection::Start || max_visual_lines == 0 {
+                    break;
+                }
+                kept.pop_front();
+            }
+            kept.push_back(row);
+        }
+    }
+    let skipped_count = total - kept.len();
+    let margin = " ".repeat(padding_x);
+    let visual_lines = kept
+        .into_iter()
+        .map(|row| {
+            let mut padded = format!("{margin}{row}{margin}");
+            padded.push_str(&" ".repeat(width.saturating_sub(visible_width(&padded))));
+            padded
+        })
+        .collect();
     VisualTruncateResult {
         visual_lines,
         skipped_count,
