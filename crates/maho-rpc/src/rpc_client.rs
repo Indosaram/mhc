@@ -2,29 +2,71 @@ use serde_json::Value;
 use std::collections::{BTreeSet, VecDeque};
 pub const MAX_PENDING_SESSION_EVENTS: usize = 512;
 pub const MAX_PENDING_SESSION_EVENT_BYTES: usize = 1024 * 1024;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub struct RpcSocketClient {
-    stream: Option<tokio::net::UnixStream>,
+    stream: Option<RpcStream>,
     replies: VecDeque<Value>,
     pub frames: RpcClientFrames,
     reader: crate::jsonl::JsonlLineReader,
     lines: VecDeque<crate::jsonl::LineRecord>,
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub struct RpcSocketClient {
     pub frames: RpcClientFrames,
 }
 #[cfg(unix)]
 pub type RpcStream = tokio::net::UnixStream;
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub type RpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(not(any(unix, windows)))]
 pub type RpcStream = ();
-#[cfg(unix)]
+#[cfg(windows)]
+async fn connect_windows_pipe(
+    path: &std::path::Path,
+    secret_path: Option<&std::path::Path>,
+) -> std::io::Result<RpcStream> {
+    use crate::socket_transport::{
+        SOCKET_HANDSHAKE_TIMEOUT_MS, read_socket_secret, resolve_socket_transport_address,
+        send_socket_handshake, socket_secret_path,
+    };
+    use std::{io, path::PathBuf, time::Duration};
+
+    let endpoint = path.to_str().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid Windows RPC endpoint")
+    })?;
+    let secret_path = match secret_path {
+        Some(path) => std::borrow::Cow::Borrowed(path),
+        None => std::borrow::Cow::Owned(PathBuf::from(
+            socket_secret_path(endpoint)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        )),
+    };
+    // Windows uses the same secret-derived address and initial secret bytes as the
+    // Windows status probe and upstream senpi, not the POSIX sealed endpoint protocol.
+    let secret = read_socket_secret(&secret_path)?;
+    let address = resolve_socket_transport_address(endpoint, "win32", Some(&secret))
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let timeout = Duration::from_millis(SOCKET_HANDSHAKE_TIMEOUT_MS);
+    let mut stream = crate::host_lifecycle::win32_pipe::connect(&address, timeout).await?;
+    tokio::time::timeout(timeout, send_socket_handshake(&mut stream, &secret))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC socket handshake timed out"))??;
+    Ok(stream)
+}
+
+#[cfg(any(unix, windows))]
 impl RpcSocketClient {
+    #[cfg(unix)]
     pub async fn connect(path: &std::path::Path) -> std::io::Result<Self> {
         Ok(Self::from_stream(
             tokio::net::UnixStream::connect(path).await?,
         ))
     }
+    #[cfg(windows)]
+    pub async fn connect(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from_stream(connect_windows_pipe(path, None).await?))
+    }
+    #[cfg(unix)]
     pub async fn connect_authenticated(
         path: &std::path::Path,
         secret_path: &std::path::Path,
@@ -34,7 +76,16 @@ impl RpcSocketClient {
         crate::socket_transport::send_socket_handshake(&mut stream, &secret).await?;
         Ok(Self::from_stream(stream))
     }
-    pub fn from_stream(stream: tokio::net::UnixStream) -> Self {
+    #[cfg(windows)]
+    pub async fn connect_authenticated(
+        path: &std::path::Path,
+        secret_path: &std::path::Path,
+    ) -> std::io::Result<Self> {
+        Ok(Self::from_stream(
+            connect_windows_pipe(path, Some(secret_path)).await?,
+        ))
+    }
+    pub fn from_stream(stream: RpcStream) -> Self {
         Self {
             stream: Some(stream),
             replies: VecDeque::new(),
@@ -288,12 +339,12 @@ impl RpcSocketClient {
         Ok(())
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SocketOpenGuard<'a> {
     client: &'a mut RpcSocketClient,
     settled: bool,
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl Drop for SocketOpenGuard<'_> {
     fn drop(&mut self) {
         self.client.frames.pending_open_session = false;
@@ -306,12 +357,12 @@ impl Drop for SocketOpenGuard<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn transport_gone() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "RPC transport is gone")
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl RpcSocketClient {
     pub async fn connect(_path: &std::path::Path) -> std::io::Result<Self> {
         Err(std::io::Error::other(
@@ -606,7 +657,7 @@ pub struct RpcClientOptions {
 /// next `set_client_info`.
 pub struct RpcClient {
     inner: std::sync::Arc<RpcMux>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     options: RpcClientOptions,
 }
 
@@ -634,7 +685,9 @@ struct RpcMux {
 
 #[cfg(unix)]
 type RpcWriteHalf = std::os::unix::net::UnixStream;
-#[cfg(not(unix))]
+#[cfg(windows)]
+type RpcWriteHalf = tokio::io::WriteHalf<RpcStream>;
+#[cfg(not(any(unix, windows)))]
 type RpcWriteHalf = ();
 
 impl RpcMux {
@@ -693,14 +746,14 @@ impl Drop for RpcClient {
 }
 
 impl RpcClient {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn new(options: RpcClientOptions) -> Self {
         Self {
             inner: std::sync::Arc::new(RpcMux::new()),
             options,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn new(_options: RpcClientOptions) -> Self {
         Self {
             inner: std::sync::Arc::new(RpcMux::new()),
@@ -715,15 +768,22 @@ impl RpcClient {
             RpcClientOptions::default(),
         ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub async fn connect(path: &std::path::Path) -> std::io::Result<Self> {
+        Ok(Self::from_stream(
+            connect_windows_pipe(path, None).await?,
+            RpcClientOptions::default(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
     pub async fn connect(_path: &std::path::Path) -> std::io::Result<Self> {
         Err(std::io::Error::other(
             "rpc host sockets are not supported on this platform yet",
         ))
     }
 
-    #[cfg(unix)]
-    pub fn from_stream(stream: tokio::net::UnixStream, options: RpcClientOptions) -> Self {
+    #[cfg(any(unix, windows))]
+    pub fn from_stream(stream: RpcStream, options: RpcClientOptions) -> Self {
         let client = Self::new(options);
         if let Err(error) = client.attach(stream) {
             client.inner.fail_pending(error);
@@ -731,7 +791,7 @@ impl RpcClient {
         }
         client
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     pub fn from_stream(_stream: RpcStream, options: RpcClientOptions) -> Self {
         Self::new(options)
     }
@@ -739,14 +799,14 @@ impl RpcClient {
     /// Bring the transport up: connect to `options.socket_path`, or ensure a host serves the
     /// default endpoint for the agent directory.
     pub async fn start(&self) -> RpcClientResult<()> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             Err(
                 std::io::Error::other("rpc host sockets are not supported on this platform yet")
                     .into(),
             )
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             if self.inner.write.lock().await.is_some() {
                 return Err(std::io::Error::other("Client already started").into());
@@ -772,6 +832,9 @@ impl RpcClient {
                     std::path::PathBuf::from(ensured.socket)
                 }
             };
+            #[cfg(windows)]
+            let stream = connect_windows_pipe(&path, None).await?;
+            #[cfg(unix)]
             let stream = tokio::net::UnixStream::connect(&path).await?;
             self.attach(stream)?;
             Ok(())
@@ -833,11 +896,17 @@ impl RpcClient {
             .clone()
     }
 
-    #[cfg(unix)]
-    fn attach(&self, stream: tokio::net::UnixStream) -> std::io::Result<()> {
-        let write = stream.into_std()?;
-        write.set_nonblocking(true)?;
-        let read = tokio::net::UnixStream::from_std(write.try_clone()?)?;
+    #[cfg(any(unix, windows))]
+    fn attach(&self, stream: RpcStream) -> std::io::Result<()> {
+        #[cfg(unix)]
+        let (read, write) = {
+            let write = stream.into_std()?;
+            write.set_nonblocking(true)?;
+            let read = tokio::net::UnixStream::from_std(write.try_clone()?)?;
+            (read, write)
+        };
+        #[cfg(windows)]
+        let (read, write) = tokio::io::split(stream);
         // Install the write half before spawning the reader. `try_lock` is enough: `attach` runs
         // before any command, and `start` already observed an empty permit.
         match self.inner.write.try_lock() {
@@ -962,12 +1031,47 @@ impl RpcClient {
         line: &[u8],
         open: Option<&mut MuxOpenGuard<'_>>,
     ) -> std::io::Result<()> {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (line, open);
             Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
             ))
+        }
+        #[cfg(windows)]
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut guard = self.inner.write.lock().await;
+            if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) || guard.is_none() {
+                return Err(transport_gone());
+            }
+            if let Some(open) = open {
+                open.started_write = true;
+            }
+            let mut frame = PartialPipeFrame {
+                inner: &self.inner,
+                pipe: &mut guard,
+                offset: 0,
+            };
+            while frame.offset < line.len() {
+                let notified = self.inner.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(transport_gone());
+                }
+                let pipe = frame.pipe.as_mut().ok_or_else(transport_gone)?;
+                let count = tokio::select! {
+                    result = pipe.write(&line[frame.offset..]) => result?,
+                    () = notified => continue,
+                };
+                if count == 0 {
+                    return Err(transport_gone());
+                }
+                frame.offset += count;
+            }
+            frame.offset = 0;
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -1033,6 +1137,8 @@ impl RpcClient {
             id: &id,
             #[cfg(unix)]
             socket: None,
+            #[cfg(windows)]
+            started_write: false,
         };
         let (mut response, _) = self
             .request_frame(id.clone(), line, "open_session", Some(&mut open))
@@ -1914,7 +2020,7 @@ fn dispatch_event(inner: &RpcMux, event: &Value) {
     inner.notify.notify_waiters();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn on_line(inner: &RpcMux, line: &str) {
     let Ok(value) = serde_json::from_str::<Value>(line) else {
         return;
@@ -2031,31 +2137,70 @@ struct MuxOpenGuard<'a> {
     id: &'a str,
     #[cfg(unix)]
     socket: Option<RpcWriteHalf>,
+    #[cfg(windows)]
+    started_write: bool,
 }
 
 impl Drop for MuxOpenGuard<'_> {
     fn drop(&mut self) {
-        let mut frames = self
-            .inner
-            .frames
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if frames.open_id.as_deref() == Some(self.id) {
-            #[cfg(unix)]
-            if let Some(socket) = &self.socket {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-                self.inner.mark_closed();
-                frames.session_id = None;
-            }
-            frames.open_id = None;
-            frames.pending_open_session = false;
-            frames.events.clear();
-            frames.event_bytes = 0;
-            self.inner
-                .pending
+        #[cfg(windows)]
+        let mut fail_all = false;
+        {
+            let mut frames = self
+                .inner
+                .frames
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(self.id);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if frames.open_id.as_deref() == Some(self.id) {
+                #[cfg(unix)]
+                if let Some(socket) = &self.socket {
+                    let _ = socket.shutdown(std::net::Shutdown::Both);
+                    self.inner.mark_closed();
+                    frames.session_id = None;
+                }
+                #[cfg(windows)]
+                if self.started_write {
+                    self.inner.mark_closed();
+                    self.inner.abort_reader();
+                    if let Ok(mut pipe) = self.inner.write.try_lock() {
+                        drop(pipe.take());
+                    }
+                    frames.session_id = None;
+                    fail_all = true;
+                }
+                frames.open_id = None;
+                frames.pending_open_session = false;
+                frames.events.clear();
+                frames.event_bytes = 0;
+                self.inner
+                    .pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(self.id);
+            }
+        }
+        #[cfg(windows)]
+        if fail_all {
+            self.inner.fail_pending(transport_gone());
+        }
+    }
+}
+
+#[cfg(windows)]
+struct PartialPipeFrame<'a> {
+    inner: &'a RpcMux,
+    pipe: &'a mut Option<RpcWriteHalf>,
+    offset: usize,
+}
+
+#[cfg(windows)]
+impl Drop for PartialPipeFrame<'_> {
+    fn drop(&mut self) {
+        if self.offset != 0 || self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.inner.mark_closed();
+            self.inner.abort_reader();
+            drop(self.pipe.take());
+            self.inner.fail_pending(transport_gone());
         }
     }
 }
@@ -2099,10 +2244,10 @@ fn try_write_line(
     Ok(true)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spawn_reader(
     inner: std::sync::Arc<RpcMux>,
-    mut read: tokio::net::UnixStream,
+    mut read: impl tokio::io::AsyncRead + Unpin + Send + 'static,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
