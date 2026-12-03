@@ -16,6 +16,9 @@
 //   <staging>/mhc-lsp         the native LSP daemon binary (packaged_runtime_defaults: exe sibling)
 //   <staging>/mhc-ast-grep    the native ast-grep MCP server (AstGrepComponent entry: exe sibling)
 //   <staging>/mhc-git-bash    the git-bash MCP sibling (exe sibling)
+//   <staging>/ast-grep-mcp, <staging>/lsp-daemon, <staging>/omo-git-bash
+//                             legacy-name copies of the three MIT siblings above so <= v2026.11.29
+//                             installs pass their own `mhc update` manifest validation across the rename
 //   <staging>/senpi-desktop-engine  the native desktop engine binary (desktop-service child entry: exe sibling)
 //   <staging>/skills/<name>/  the builtin skills (builtin_skills_root: exe parent + "skills")
 //   <staging>/skills/browser/runtime/omowright/  the browser skill's materialized engine runtime
@@ -113,6 +116,17 @@ const GIT_BASH_MCP_NAME = `mhc-git-bash${EXE_SUFFIX}`;
 // is REQUIRED: an absent sibling refuses staging, and verify() enforces the declared sibling in the
 // staged manifest (absent means no sibling and no placeholder).
 const DESKTOP_ENGINE_NAME = `senpi-desktop-engine${EXE_SUFFIX}`;
+
+// Pre-2026.12.03 installs (up through v2026.11.29) run their own `mhc update` validator before
+// switching to a new package and hardcode these legacy sibling executable names as required regular
+// files in `manifest.executables` (symlinks are rejected by archive extraction and validation).
+// Stage each legacy name as a copy of its cleanroom MIT replacement so existing installs on Linux,
+// macOS and Windows can self-update cleanly across the rename.
+const LEGACY_SIBLING_ALIASES = [
+	{ legacy: `ast-grep-mcp${EXE_SUFFIX}`, replacement: AST_GREP_MCP_NAME },
+	{ legacy: `lsp-daemon${EXE_SUFFIX}`, replacement: LSP_DAEMON_NAME },
+	{ legacy: `omo-git-bash${EXE_SUFFIX}`, replacement: GIT_BASH_MCP_NAME },
+];
 
 // The browser skill's engine runtime. Upstream materializes it at build/prepack time from the root
 // `omowright` devDependency into `skills/browser/runtime/omowright/` (gitignored, shipped through the
@@ -621,6 +635,16 @@ export async function stage(options) {
 	executables.push(await fileEntry(output, LSP_DAEMON_NAME, lspDaemon));
 	await copyExecutable(desktopEngine, join(output, DESKTOP_ENGINE_NAME));
 	executables.push(await fileEntry(output, DESKTOP_ENGINE_NAME, desktopEngine));
+	const siblingSources = {
+		[AST_GREP_MCP_NAME]: astGrepMcp,
+		[LSP_DAEMON_NAME]: lspDaemon,
+		[GIT_BASH_MCP_NAME]: gitBashMcp,
+	};
+	for (const { legacy, replacement } of LEGACY_SIBLING_ALIASES) {
+		const source = siblingSources[replacement];
+		await copyExecutable(source, join(output, legacy));
+		executables.push(await fileEntry(output, legacy, source));
+	}
 
 	const licenses = [];
 	for (const license of LICENSE_FILES) {
@@ -829,9 +853,18 @@ export async function verify(directory) {
 	if (typeof manifest.versions?.mhc !== "string" || !BUILD_VERSION_PATTERN.test(manifest.versions.mhc)) {
 		errors.push(`versions.mhc must be the payload build version (found ${JSON.stringify(manifest.versions?.mhc)})`);
 	}
-	// Required entries: every executable the runtime resolves as a binary sibling and every retained
-	// license text must be present, so a manifest cannot omit a shipped asset.
-	for (const required of [CLI_BINARY_NAME, LAUNCHER_NAME, LSP_DAEMON_NAME, AST_GREP_MCP_NAME, GIT_BASH_MCP_NAME, DESKTOP_ENGINE_NAME]) {
+	// Required entries: every executable the runtime resolves as a binary sibling, every legacy
+	// updater compatibility alias, and every retained license text must be present, so a manifest
+	// cannot omit a shipped asset.
+	for (const required of [
+		CLI_BINARY_NAME,
+		LAUNCHER_NAME,
+		LSP_DAEMON_NAME,
+		AST_GREP_MCP_NAME,
+		GIT_BASH_MCP_NAME,
+		DESKTOP_ENGINE_NAME,
+		...LEGACY_SIBLING_ALIASES.map((alias) => alias.legacy),
+	]) {
 		if (!executables.some((entry) => entry?.path === required)) errors.push(`required executable missing from the manifest: ${required}`);
 	}
 	// The published config schema is a required shipped asset: the manifest must carry it, it must be
@@ -1018,6 +1051,14 @@ async function selfTest() {
 		check("the ast-grep server is staged as a required sibling", existsSync(join(out, AST_GREP_MCP_NAME)));
 		check("the git-bash server is staged as a required sibling", existsSync(join(out, GIT_BASH_MCP_NAME)));
 		check("the desktop engine is staged as a required sibling", existsSync(join(out, DESKTOP_ENGINE_NAME)));
+		check(
+			"legacy sibling compatibility aliases are staged and match their MIT replacements",
+			LEGACY_SIBLING_ALIASES.every(({ legacy, replacement }) => {
+				const legacyEntry = result.manifest.executables.find((entry) => entry.path === legacy);
+				const replacementEntry = result.manifest.executables.find((entry) => entry.path === replacement);
+				return existsSync(join(out, legacy)) && legacyEntry !== undefined && replacementEntry !== undefined && legacyEntry.sha256 === replacementEntry.sha256;
+			}),
+		);
 		check("staged skills are the sorted overlay selection", JSON.stringify(result.manifest.skills.names) === JSON.stringify(names));
 		check("skill debris excluded", !existsSync(join(out, "skills/alpha/.gitignore")) && !existsSync(join(out, "skills/alpha/junk.test.ts")));
 		check("nested skill test dirs excluded at any depth", ["engine/tests", "scripts/__tests__", "lib/unit_test"].every((dir) => !existsSync(join(out, "skills/alpha", dir))));
@@ -1114,6 +1155,16 @@ async function selfTest() {
 		await rm(join(missingSibling, GIT_BASH_MCP_NAME));
 		const missingResult = await verify(missingSibling);
 		check("verify rejects a missing required sibling", !missingResult.ok && missingResult.errors.some((error) => error.includes(GIT_BASH_MCP_NAME)));
+
+		const missingLegacyAlias = join(root, "missing-legacy-alias");
+		await copyTree(out, missingLegacyAlias);
+		const legacyAliasName = LEGACY_SIBLING_ALIASES[0].legacy;
+		await rm(join(missingLegacyAlias, legacyAliasName));
+		const missingLegacyManifest = JSON.parse(await readFile(join(missingLegacyAlias, MANIFEST_NAME), "utf8"));
+		missingLegacyManifest.executables = missingLegacyManifest.executables.filter((entry) => entry.path !== legacyAliasName);
+		await writeFile(join(missingLegacyAlias, MANIFEST_NAME), `${JSON.stringify(missingLegacyManifest, null, 2)}\n`);
+		const missingLegacyResult = await verify(missingLegacyAlias);
+		check("verify rejects a manifest omitting a legacy updater compatibility alias", !missingLegacyResult.ok && missingLegacyResult.errors.some((error) => error.includes("required executable missing") && error.includes(legacyAliasName)));
 
 		const ghostStage = join(root, "ghost-stage");
 		await copyTree(out, ghostStage);
