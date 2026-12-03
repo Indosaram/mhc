@@ -946,3 +946,70 @@ fn schema_model_pad_is_strict_with_string_labels_and_no_defaults() {
     };
     assert!(matches!(field(profile, "model_pad").rule, Rule::Object(_)));
 }
+
+#[test]
+fn memory_schema_accepts_reflection_max_concurrent_runs_auto_identity_and_project_scope() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.json",
+        r#"{
+            "memory": {
+                "auto_identity": "git",
+                "reflection": {
+                    "enabled": true,
+                    "max_concurrent_runs": 2
+                },
+                "project_scope": {
+                    "nudge": false,
+                    "recall": true
+                },
+                "agents": {
+                    "work": {
+                        "auto_identity": "path",
+                        "reflection": { "max_concurrent_runs": 3 },
+                        "project_scope": { "nudge": true }
+                    }
+                }
+            }
+        }"#,
+    );
+    let r = t.load("home");
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(r.view["memory"]["auto_identity"], json!("git"));
+    assert_eq!(
+        r.view["memory"]["reflection"]["max_concurrent_runs"],
+        json!(2)
+    );
+    assert_eq!(r.view["memory"]["project_scope"]["nudge"], json!(false));
+    assert_eq!(r.view["memory"]["project_scope"]["recall"], json!(true));
+    assert_eq!(
+        r.view["memory"]["agents"]["work"]["reflection"]["max_concurrent_runs"],
+        json!(3)
+    );
+
+    // Defaults are populated when the keys are omitted.
+    let defaults = Tree::new();
+    defaults.write("home/.omo/omo.json", r#"{"memory": {"enabled": true}}"#);
+    let d = defaults.load("home");
+    assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
+    assert_eq!(d.view["memory"]["auto_identity"], json!("path"));
+    assert_eq!(
+        d.view["memory"]["reflection"]["max_concurrent_runs"],
+        json!(1)
+    );
+    assert_eq!(d.view["memory"]["project_scope"]["nudge"], json!(true));
+    assert_eq!(d.view["memory"]["project_scope"]["recall"], json!(true));
+
+    // Zero is rejected for max_concurrent_runs (exclusiveMinimum: 0).
+    let invalid = Tree::new();
+    invalid.write(
+        "home/.omo/omo.json",
+        r#"{"memory": {"enabled": true, "reflection": {"max_concurrent_runs": 0}}}"#,
+    );
+    let bad = invalid.load("home");
+    assert_eq!(kinds(&bad), vec![DiagnosticKind::InvalidValue]);
+    assert_eq!(
+        bad.view["memory"]["reflection"]["max_concurrent_runs"],
+        json!(1)
+    );
+}

@@ -458,6 +458,7 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
     vec![
         dd("enabled", Rule::Bool, json!(true)),
         dd("agent", s1(), json!("auto")),
+        dd("auto_identity", e(&["path", "git"]), json!("path")),
         dd(
             "projection",
             obj(vec![
@@ -481,6 +482,7 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
                 dd("merge", e(&["auto", "integration"]), json!("auto")),
                 dd("category", s1(), json!("quick")),
                 dd("timeout_minutes", pos_int(), json!(15)),
+                dd("max_concurrent_runs", pos_int(), json!(1)),
                 dd("sandbox", e(&["auto", "required", "off"]), json!("auto")),
             ]),
             json!({}),
@@ -579,6 +581,14 @@ fn memory_fields(with_defaults: bool) -> Vec<Field> {
                 dd("max_concurrent_wakes", pos_int(), json!(2)),
                 dd("tool_budget", pos_int(), json!(8)),
                 dd("query_expansion", Rule::Bool, json!(false)),
+            ]),
+            json!({}),
+        ),
+        dd(
+            "project_scope",
+            obj(vec![
+                dd("nudge", Rule::Bool, json!(true)),
+                dd("recall", Rule::Bool, json!(true)),
             ]),
             json!({}),
         ),
