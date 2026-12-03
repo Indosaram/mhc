@@ -763,34 +763,34 @@ async fn d8_reused_pid_is_not_signalled() {
 }
 
 /// D8 test 2: the real child (its command line carries `--session-id <id>`) is signalled.
-/// Linux-only: the pre-exec wait reads `/proc/<pid>/cmdline`, which no other Unix provides.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn d8_real_child_is_signalled() {
+    use std::{os::unix::process::ExitStatusExt, process::Stdio};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     let fx = Fixture::new();
     let mut child = tokio::process::Command::new("sh")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .args([
             "-c",
-            "while :; do sleep 1; done",
+            "printf 'ready\\n'; IFS= read -r ignored",
             "--session-id",
             "child-session",
         ])
         .spawn()
         .expect("sh");
     let pid = child.id().expect("pid");
-    // Between `spawn` and `exec` the child is still a copy of this test process, so
-    // `/proc/<pid>/cmdline` reads empty or as the parent's and carries no `--session-id`.
-    // `is_task_child` decides by reading that file, so cancel must not be asked before the exec
-    // lands: on a loaded machine the pre-exec read reports `signalled: false`.
-    tokio::time::timeout(LIMIT, async {
-        while !std::fs::read(format!("/proc/{pid}/cmdline"))
-            .is_ok_and(|raw| String::from_utf8_lossy(&raw).contains("--session-id"))
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the child exec'd into its command line");
+    // The shell announces readiness after exec and blocks on stdin until it is signalled.
+    let _stdin = child.stdin.take().expect("child stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+    let ready = tokio::time::timeout(LIMIT, stdout.next_line())
+        .await
+        .expect("child announces readiness")
+        .expect("read child readiness");
+    assert_eq!(ready.as_deref(), Some("ready"));
     fx.manager
         .state()
         .save(&foreign_record("Real", "child-session", pid))
@@ -802,5 +802,5 @@ async fn d8_real_child_is_signalled() {
         .await
         .expect("exits in time")
         .expect("status");
-    assert!(!status.success());
+    assert!(status.signal().is_some(), "expected signal exit: {status}");
 }
