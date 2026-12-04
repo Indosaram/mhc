@@ -11,6 +11,8 @@ maho-tui = { path = "../maho-tui" }
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
+maho-config = { path = "../maho-config" }
+maho-doctor = { path = "../maho-doctor" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-tools = { path = "../maho-tools" }
 maho-ext-ask-user = { path = "../builtins/maho-ext-ask-user" }

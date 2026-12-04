@@ -1583,6 +1583,43 @@ async fn session_info_does_not_replace_the_previous_status_line() {
 }
 
 #[tokio::test]
+async fn doctor_renders_the_shared_report_instead_of_an_unknown_command() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    assert_eq!(
+        mode.submit("/doctor", Default::default())
+            .await
+            .expect("doctor"),
+        maho_core::agent_session::PromptDisposition::Handled
+    );
+    let rendered = mode.render(80).join("\n");
+    assert!(!rendered.contains("Unknown command"), "{rendered}");
+    // Both sections of the report `mhc doctor` prints, from the same builder.
+    assert!(rendered.contains("Configuration"), "{rendered}");
+    assert!(rendered.contains("Model profile"), "{rendered}");
+    assert!(rendered.contains("active"), "{rendered}");
+}
+
+#[tokio::test]
+async fn doctor_refuses_while_a_shared_host_is_mounted() {
+    use maho_tui::tui::Component;
+    let (mut mode, _entered, _polls, _directory) = never_ready_mode();
+    assert_eq!(
+        mode.submit("/doctor", Default::default())
+            .await
+            .expect("doctor"),
+        maho_core::agent_session::PromptDisposition::Handled
+    );
+    let rendered = mode.render(120).join("\n");
+    // The report reads this machine's config and credentials, so a mounted host gets no report.
+    assert!(
+        rendered.contains("not available while attached to a shared host"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Model profile"), "{rendered}");
+}
+
+#[tokio::test]
 async fn reload_reports_the_upstream_resource_message() {
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();

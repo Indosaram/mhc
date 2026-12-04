@@ -55,6 +55,7 @@ maho-ext-mcp = { path = "../builtins/maho-ext-mcp" }
 maho-ext-permission-system = { path = "../builtins/maho-ext-permission-system" }
 maho-ext-recommended-models = { path = "../builtins/maho-ext-recommended-models" }
 maho-config = { path = "../maho-config" }
+maho-doctor = { path = "../maho-doctor" }
 maho-model-select = { path = "../maho-model-select" }
 # MIT LSP client/tools; mounted as `<builtin:lsp>` in the MIT profile only (the omo build mounts its own).
 maho-lsp = { path = "../maho-lsp", features = ["extension"] }

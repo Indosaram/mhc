@@ -3096,6 +3096,7 @@ dependencies = [
  "maho-config",
  "maho-context-files",
  "maho-core",
+ "maho-doctor",
  "maho-ext-account",
  "maho-ext-anthropic-bash",
  "maho-ext-anthropic-subscription",
@@ -3326,6 +3327,18 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winsafe",
+]
+
+[[package]]
+name = "maho-doctor"
+version = "0.0.0"
+dependencies = [
+ "maho-config",
+ "maho-core",
+ "maho-model-select",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4498,7 +4511,9 @@ dependencies = [
  "libc",
  "maho-agent",
  "maho-ai",
+ "maho-config",
  "maho-core",
+ "maho-doctor",
  "maho-ext-api",
  "maho-ext-ask-user",
  "maho-ext-host",

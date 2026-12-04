@@ -30,6 +30,7 @@ members = [
     "crates/maho-support",
     "crates/maho-config",
     "crates/maho-model-select",
+    "crates/maho-doctor",
     "crates/maho-comment-checker",
     "crates/maho-lsp",
     "crates/maho-task",

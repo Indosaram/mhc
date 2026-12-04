@@ -24,7 +24,7 @@ message; every other positional argument is a message.
 | `mhc auth print-api-key --provider <p>` | Print the resolved API key for an external client. |
 | `mhc auth print-bearer-token --provider <p>` | Print an OAuth bearer token, refreshing it when expired (`--min-expiry <duration>`). |
 | `mhc auth consent <provider> [--rotation] [--revoke] [--yes]` | Record (or with `--revoke` remove) user risk acknowledgement for first-party-impersonating providers (`anthropic` with OAuth subscription tokens, `anthropic-subscription`, `chatgpt-subscription`, `github-copilot`, `kimi-coding`, `devin`, `cursor`) or for automatic multi-account rotation (`--rotation`). Stored as `providerRiskConsent.<provider>` in global settings. In non-interactive environments, `--yes` is required. |
-| `mhc doctor` | Read-only diagnostics: omo config load, project trust, category models and packaged resources. |
+| `mhc doctor` | Read-only diagnostics: which configuration files were found and loaded, configuration problems, the active config profile and the model the session-start model profile resolves to. |
 | `mhc ulw-loop <command>` | The ulw-loop goal ledger (`create-goals`, `status`, `criteria`, `record-evidence`, `checkpoint`, ...). `mhc ulw-loop help` prints the full usage. |
 | `mhc gateway list [--json]` / `mhc gateway send <session> <message…> [--steer] [--from <user>]` | List the live sessions that accept gateway messages, or deliver a message into one (session id, name or unique id prefix). |
 | `mhc schedule <command>` | Schedule and manage background task executions. |
@@ -62,7 +62,8 @@ Extensions can register more flags; they are listed at the end of `mhc --help`.
 Built in (`crates/maho-core/src/slash_commands.rs`): `/settings`, `/model`, `/thinking`,
 `/scoped-models`, `/favorite-models`, `/tree`, `/fork`, `/clone`, `/new`, `/resume`, `/session`,
 `/rename` (`/name`), `/export`, `/import`, `/share`, `/copy`, `/compact`, `/login`, `/logout`,
-`/trust`, `/reload`, `/hotkeys`, `/changelog`, `/quit` (`/exit`). Extensions, skills
+`/trust`, `/reload`, `/hotkeys`, `/changelog`, `/doctor`, `/quit` (`/exit`). Extensions, skills
 (`/skill:<name>` or `/<name>`) and prompt templates add more; type `/` in the editor to list them.
 `/hotkeys` shows the keybindings, which can be overridden in `keybindings.json` in the agent
-directory.
+directory. `/doctor` renders the same read-only configuration and model-profile report as
+`mhc doctor` in the transcript, without leaving the session.

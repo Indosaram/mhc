@@ -22,8 +22,9 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 | `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. |
 | `<project>/AGENTS.md`, `CLAUDE.md` | Project instructions (disable with `--no-context-files`). |
 
-`mhc doctor` reports which omo config files were loaded, the trust state of the current project and
-whether every category resolves to an available model.
+`mhc doctor` reports which omo config files were loaded, the active config profile, configuration
+problems and the model the session-start model profile resolves to. In a session, `/doctor`
+renders the same report without leaving the TUI.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
 

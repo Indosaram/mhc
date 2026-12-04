@@ -37,9 +37,10 @@ const fn command(
     }
 }
 
-/// The built-in slash commands, in senpi order. The /quit and /exit descriptions interpolate the
-/// product name, so they are appended by builtin_slash_commands().
-const BUILTIN_SLASH_COMMANDS: [BuiltinSlashCommand; 24] = [
+/// The built-in slash commands, in senpi order, with `/doctor` -- an mhc addition -- after
+/// `/reload`. The /quit and /exit descriptions interpolate the product name, so they are appended
+/// by builtin_slash_commands().
+const BUILTIN_SLASH_COMMANDS: [BuiltinSlashCommand; 25] = [
     command("settings", "Open settings menu", None),
     command(
         "model",
@@ -108,6 +109,11 @@ const BUILTIN_SLASH_COMMANDS: [BuiltinSlashCommand; 24] = [
         "Reload keybindings, extensions, skills, prompts, themes, and context files",
         None,
     ),
+    command(
+        "doctor",
+        "Run read-only configuration and model diagnostics",
+        None,
+    ),
 ];
 
 /// The description `/resume` shows while nothing holds the session: it opens the session picker.
@@ -164,7 +170,7 @@ mod tests {
     #[test]
     fn the_builtin_list_keeps_senpi_order_and_names() {
         let commands = builtin_slash_commands();
-        assert_eq!(commands.len(), 26);
+        assert_eq!(commands.len(), 27);
         assert_eq!(commands[0].name, "settings");
         assert_eq!(commands[1].name, "model");
         assert_eq!(commands[1].argument_hint, Some("<provider/model>"));

@@ -1,0 +1,20 @@
+[package]
+name = "maho-doctor"
+description = "Read-only harness diagnostics: the configuration files that were loaded, their problems and the model the session-start model profile resolves to. Shared by `mhc doctor` and the interactive `/doctor`."
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "MIT"
+
+[dependencies]
+maho-config = { path = "../maho-config" }
+maho-core = { path = "../maho-core" }
+maho-model-select = { path = "../maho-model-select" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -675,6 +675,7 @@ fn is_builtin_command_submission(text: &str) -> bool {
             | "/changelog"
             | "/keybindings"
             | "/hotkeys"
+            | "/doctor"
             | "/fork"
             | "/clone"
             | "/tree"
@@ -9631,6 +9632,33 @@ impl InteractiveMode {
                     )),
                 ),
             );
+            return Ok(true);
+        }
+        if text == "/doctor" {
+            // The report describes this machine: the config files, the environment and the model
+            // credentials it reads are all local, so a shared host has no diagnostics to add.
+            if self.session_host.is_some() {
+                self.show_warning("/doctor is not available while attached to a shared host.");
+                return Ok(true);
+            }
+            let available = self
+                .session
+                .model_registry()
+                .get_available()
+                .into_iter()
+                .map(|model| format!("{}/{}", model.provider, model.id))
+                .collect::<Vec<_>>();
+            let report = maho_doctor::build_report(
+                &std::path::PathBuf::from(self.session.cwd()),
+                &maho_config::process_env(),
+                Some(&available),
+            );
+            self.chat.add_component(Rc::new(RefCell::new(
+                maho_tui::components::spacer::Spacer::new(1),
+            )));
+            self.chat.add_component(Rc::new(RefCell::new(
+                maho_tui::components::text::Text::with_padding(report.lines.join("\n"), 1, 0),
+            )));
             return Ok(true);
         }
         if text == "/resume" {
