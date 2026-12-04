@@ -57,3 +57,5 @@ mod session_input_pty_tests;
 mod session_input_tests;
 #[cfg(test)]
 mod session_tests;
+#[cfg(test)]
+mod session_threads_tests;

@@ -115,6 +115,89 @@ fn pty_session_times_out_hung_command() {
     let exit = session.wait().unwrap();
     assert!(exit.cancelled);
     assert!(exit.timed_out);
+    assert!(!session.timeout_armed(), "wait left the deadline armed");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_session_wait_releases_the_deadline() {
+    let mut session =
+        PtySession::start(fast_exit_command().timeout(Duration::from_secs(60)), |_| {}).unwrap();
+    assert!(session.timeout_armed());
+
+    let exit = session.wait().unwrap();
+
+    assert_eq!(exit.exit_code, Some(0));
+    assert!(!session.timeout_armed(), "wait left the deadline armed");
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_session_background_wait_keeps_the_deadline_armed() {
+    let mut session = PtySession::start(
+        PtySessionOptions::new("sh")
+            .arg("-lc")
+            .arg("sleep 30")
+            .timeout(Duration::from_millis(500)),
+        |_| {},
+    )
+    .unwrap();
+    assert!(session.timeout_armed());
+
+    let waiter = session.wait_in_background().unwrap();
+    let exit = waiter.join().unwrap().unwrap();
+
+    assert!(
+        exit.timed_out,
+        "the background wait dropped the deadline its child was still running under"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_session_kill_releases_the_deadline() {
+    let mut session = PtySession::start(
+        PtySessionOptions::new("sh")
+            .arg("-lc")
+            .arg("sleep 30")
+            .timeout(Duration::from_secs(60)),
+        |_| {},
+    )
+    .unwrap();
+    assert!(session.timeout_armed());
+
+    session.kill().unwrap();
+
+    assert!(!session.timeout_armed(), "kill left the deadline armed");
+}
+
+/// A session dropped before its children are reaped must leave the deadline armed: the deadline
+/// thread is then the only thing left that can end the command. The shell and its background sleep
+/// ignore HUP, which is all the closing pseudoconsole can deliver, so only the armed deadline can
+/// end them; the sleep is a grandchild because the direct child stays an unreaped zombie of this
+/// test process and would look alive either way.
+#[cfg(unix)]
+#[test]
+fn dropping_a_running_session_leaves_the_deadline_armed() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let session = PtySession::start(
+        PtySessionOptions::new("sh")
+            .arg("-lc")
+            .arg("trap '' HUP; sleep 30 & echo child=$!; wait")
+            .timeout(Duration::from_secs(3)),
+        move |chunk| seen.lock().unwrap().extend_from_slice(chunk),
+    )
+    .unwrap();
+    let child_pid = wait_for_child_pid(&output);
+
+    drop(session);
+
+    wait_until(
+        Duration::from_secs(20),
+        "the deadline to end the abandoned child",
+        || !process_exists(child_pid),
+    );
 }
 
 /// A kill ends the whole tree, not just the direct child: a grandchild still attached to the

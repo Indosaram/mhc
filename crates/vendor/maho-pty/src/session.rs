@@ -1,5 +1,5 @@
 use crate::session_input::PtyInput;
-use crate::session_threads::{spawn_reader, spawn_timeout};
+use crate::session_threads::{spawn_reader, spawn_timeout, TimeoutGuard};
 use crate::signals::{kill_signal, process_group, send_signal, signal_signal};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::fmt::{Display, Formatter};
@@ -118,6 +118,9 @@ pub struct PtySession {
     pid: Option<u32>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     reader_thread: Arc<Mutex<Option<JoinHandle<()>>>>,
+    /// The armed deadline. Dropping it stops the deadline thread, so it is cleared as soon as the
+    /// child is reaped or killed; only `Drop` keeps it armed for a child that is still running.
+    timeout: Option<TimeoutGuard>,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     timed_out: Arc<AtomicBool>,
@@ -179,6 +182,7 @@ impl PtySession {
         let timed_out = Arc::new(AtomicBool::new(false));
         let input = Arc::new(PtyInput::new(writer));
         let user_wrote = Arc::new(AtomicBool::new(false));
+        let mut timeout_guard = None;
 
         // On Windows, portable-pty's ConPTY is created with PSEUDOCONSOLE_INHERIT_CURSOR, so it
         // emits a DSR cursor-position query (ESC[6n) at startup and withholds the child's output
@@ -222,14 +226,14 @@ impl PtySession {
         });
 
         if let Some(timeout) = opts.timeout {
-            spawn_timeout(
+            timeout_guard = Some(spawn_timeout(
                 timeout,
                 Arc::clone(&finished),
                 Arc::clone(&cancelled),
                 Arc::clone(&timed_out),
                 process_group,
                 timeout_killer,
-            );
+            ));
         }
 
         Ok(Self {
@@ -239,6 +243,7 @@ impl PtySession {
             pid,
             killer,
             reader_thread: Arc::new(Mutex::new(Some(reader_thread))),
+            timeout: timeout_guard,
             finished,
             cancelled,
             timed_out,
@@ -258,6 +263,11 @@ impl PtySession {
         self.process_group
             .filter(|group| *group > 0)
             .map(|group| group as u32)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timeout_armed(&self) -> bool {
+        self.timeout.is_some()
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> PtyResult<()> {
@@ -290,6 +300,12 @@ impl PtySession {
 
     pub fn kill(&mut self) -> PtyResult<()> {
         self.cancelled.store(true, Ordering::SeqCst);
+        let result = self.kill_process_tree();
+        self.timeout = None;
+        result
+    }
+
+    fn kill_process_tree(&mut self) -> PtyResult<()> {
         match self.signal_number(kill_signal()) {
             Ok(()) => Ok(()),
             Err(error) if error.to_string().contains("No such process") => Ok(()),
@@ -321,6 +337,7 @@ impl PtySession {
 
     pub fn wait(&mut self) -> PtyResult<PtyExit> {
         if let Some(exit) = &self.exit {
+            self.timeout = None;
             return Ok(exit.clone());
         }
         let mut child = self
@@ -329,6 +346,7 @@ impl PtySession {
             .ok_or_else(|| PtyError::new("pty session is closed"))?;
         let status = child.wait()?;
         self.finished.store(true, Ordering::SeqCst);
+        self.timeout = None;
         drain_output(&self.input, &self.master, &self.reader_thread);
         let exit = PtyExit {
             exit_code: Some(status.exit_code() as i32),
@@ -354,10 +372,22 @@ impl PtySession {
         let input = Arc::clone(&self.input);
         let master = Arc::clone(&self.master);
         let reader_thread = Arc::clone(&self.reader_thread);
+        // The waiter owns the deadline while the child runs, and releases it once the child is
+        // reaped; an unreaped child keeps it armed so the deadline can still end the command.
+        let timeout = self.timeout.take();
 
         Ok(std::thread::spawn(move || {
-            let status = child.wait()?;
+            let status = match child.wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    if let Some(timeout) = timeout {
+                        timeout.detach();
+                    }
+                    return Err(PtyError::from(error));
+                }
+            };
             finished.store(true, Ordering::SeqCst);
+            drop(timeout);
             drain_output(&input, &master, &reader_thread);
             Ok(PtyExit {
                 exit_code: Some(status.exit_code() as i32),
@@ -372,6 +402,17 @@ impl PtySession {
             return Err(PtyError::new("pty session is closed"));
         }
         send_signal(self.process_group, signal, &mut *self.killer)
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // A session only reaches here with its deadline still armed when the child was never reaped
+        // (every reap and every kill clears it first), so detaching is what keeps an abandoned
+        // child under the deadline instead of cancelling the one thread that can still kill it.
+        if let Some(timeout) = self.timeout.take() {
+            timeout.detach();
+        }
     }
 }
 
