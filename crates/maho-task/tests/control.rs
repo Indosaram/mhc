@@ -582,21 +582,41 @@ async fn cancel_interrupted_signals_nothing() {
     }
 }
 
+/// Spawns a task child and awaits proof it is executing. `spawn` returns once the process exists,
+/// which on Linux is before `execve`, so `/proc/<pid>/cmdline` still names THIS test binary for a
+/// window that widens under load; cancelling in that window inspects the wrong command line, finds
+/// no `--session-id <session>` and signals nothing. The child's readiness line is the exact event
+/// that the exec has happened, so the test never polls and never races.
+#[cfg(unix)]
+async fn spawn_task_child(session: &str) -> tokio::process::Child {
+    use tokio::io::AsyncBufReadExt;
+    // `sh -c <script> <$0>...`: the trailing argument keeps `--session-id <session>` in the command
+    // line the platform inspection reads (task.md Delta D8). The shell then blocks in its `read`
+    // builtin on a stdin pipe nobody writes: no child process exists, so the signal cannot orphan a
+    // `sleep` the way a `while :; do sleep 1; done` loop does.
+    let mut child = tokio::process::Command::new("sh")
+        .args(["-c", "echo ready; read _", "--session-id", session])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("sh");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut lines = tokio::io::BufReader::new(stdout).lines();
+    let ready = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("child starts in time")
+        .expect("readiness line");
+    assert_eq!(ready.as_deref(), Some("ready"));
+    child
+}
+
 /// Spec §2: a task running in another process is stopped by signalling its pid.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_foreign_running_task_signals_its_owner() {
     let fx = Fixture::new(0);
     // The child's command line carries `--session-id <session>` (task.md Delta D8).
-    let mut child = tokio::process::Command::new("sh")
-        .args([
-            "-c",
-            "while :; do sleep 1; done",
-            "--session-id",
-            "Foreign-session",
-        ])
-        .spawn()
-        .expect("sh");
+    let mut child = spawn_task_child("Foreign-session").await;
     let pid = child.id().expect("pid");
     fx.manager
         .state()
@@ -605,6 +625,8 @@ async fn cancel_foreign_running_task_signals_its_owner() {
     let outcome = control::cancel(&fx.manager, &caller("s1"), "Foreign", Some("stop")).await;
     assert_eq!(outcome.kind, "cancelled", "{outcome:?}");
     assert_eq!(outcome.details["signalled"], json!(true));
+    // The cancel signals the child it matched, so a wrong identity is a wrong process signalled.
+    // Reap it before asserting on anything else: an assertion failure here must not leak it.
     let status = tokio::time::timeout(LIMIT, child.wait())
         .await
         .expect("exits in time")
