@@ -2,6 +2,6 @@
   <rect width="1280" height="240" rx="16" fill="#0d1117"/>
   <g font-family="JetBrains Mono, SFMono-Regular, Menlo, Consolas, monospace" text-anchor="middle">
     <text x="640" y="128" font-size="88" font-weight="700" fill="#e6edf3">mhc</text>
-    <text x="640" y="178" font-size="24" fill="#8b949e">AI coding agent for the terminal · native Rust</text>
+    <text x="640" y="178" font-size="24" fill="#8b949e">Maho Code · native Rust AI coding agent for the terminal</text>
   </g>
 </svg>
