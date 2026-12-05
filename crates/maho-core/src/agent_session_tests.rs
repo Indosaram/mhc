@@ -10881,6 +10881,8 @@ async fn disposal_cancels_title_and_prevents_late_background_launch() {
             },
         )
         .expect("auth");
+    // The title runs through `agent.streamFunction` now, so the stub has to reach the runtime.
+    route_agent_stream_to_model_runtime(&session);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
             session.generate_session_title_if_needed("Implement a native session"),
@@ -10960,6 +10962,7 @@ async fn title_generation_retries_one_transient_error() {
             },
         )
         .expect("auth");
+    route_agent_stream_to_model_runtime(&session);
     session.with_settings_manager_mut(|manager| {
         manager.apply_overrides(&Map::from_iter([(
             "retry".to_owned(),
@@ -11863,6 +11866,193 @@ async fn runtime_shutdown_carries_replacement_target_and_live_signal() {
 }
 
 #[tokio::test]
+async fn a_truncated_title_surfaces_once_and_leaves_the_session_unnamed() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "<title>half a tit",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Length),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    route_agent_stream_to_model_runtime(&session);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let observed = errors.clone();
+    session.state().extension_error_listener =
+        Some(Arc::new(move |error| lock(&observed).push(error.clone())));
+    session
+        .generate_session_title_if_needed("Inspect the workspace")
+        .await;
+    let errors = lock(&errors);
+    // Truncation used to parse as "no title", so it vanished silently. It is a failure now.
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].extension_path, "<runtime>");
+    assert_eq!(errors[0].event, "session_title_generation");
+    assert!(
+        errors[0].error.contains("token limit"),
+        "unexpected error: {}",
+        errors[0].error
+    );
+    assert!(session.session_name().is_none());
+    assert!(session.state().session_title_abort_controller.is_none());
+    // `Length` is not retryable, so the single response is consumed once.
+    assert_eq!(provider.get_call_log().len(), 1);
+}
+
+#[tokio::test]
+async fn title_generation_holds_the_prompt_until_it_settles() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    // One response for the turn. The title reply comes from the gated stream function below.
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session.state().auto_title_sessions = true;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let streams = provider.provider.clone();
+    let gate = streams.clone();
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            let is_title = context.system_prompt.as_deref()
+                == Some(crate::session_title_generator::TITLE_SYSTEM_PROMPT);
+            if !is_title {
+                return gate.stream_simple(model, context, options.map(|options| options.simple));
+            }
+            // The title request must be the one this gate holds: no faux response backs it.
+            let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+            let output = stream.clone();
+            let started_tx = started_tx.clone();
+            let mut released = release_rx.clone();
+            tokio::spawn(async move {
+                if let Some(started) = lock(&started_tx).take() {
+                    started.send(()).expect("observer");
+                }
+                released
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("release");
+                // `result()` pends forever on a stream that ends without one, so the terminal event
+                // is what settles the title request.
+                output.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message: maho_ai::providers::faux::faux_assistant_message(
+                        "<title>Settled Title</title>",
+                        Default::default(),
+                    ),
+                });
+                output.end(None);
+            });
+            stream
+        }));
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let _subscription =
+        session.subscribe(Arc::new(move |event| lock(&observed).push(event.clone())));
+
+    let mut handle = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .prompt("Port the session title generator", PromptOptions::default())
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("title request entered the gate")
+        .expect("title request started");
+    // The decisive assertion: the prompt owns the title, so it cannot settle while that request is
+    // still in flight. Before the fix the title was a detached task and this returned at once.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+            .await
+            .is_err(),
+        "prompt must not settle while the title request is in flight"
+    );
+    release_tx.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("prompt settles once the title does")
+        .expect("prompt task")
+        .expect("prompt result");
+
+    assert_eq!(session.session_name().as_deref(), Some("Settled Title"));
+    let events = lock(&events);
+    let sequence: Vec<String> = events
+        .iter()
+        .map(|event| {
+            format!("{event:?}")
+                .split(['(', '{', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let index_of =
+        |predicate: &dyn Fn(&AgentSessionEvent) -> bool| events.iter().position(predicate);
+    let agent_end = index_of(&|event| matches!(event, AgentSessionEvent::AgentEnd { .. }))
+        .expect("agent_end emitted");
+    let named = index_of(&|event| {
+        matches!(event, AgentSessionEvent::SessionInfoChanged { name: Some(name), .. }
+            if name == "Settled Title")
+    })
+    .expect("the title lands in the run's own stream");
+    let settled = index_of(&|event| matches!(event, AgentSessionEvent::AgentSettled))
+        .expect("agent_settled emitted");
+    assert!(
+        agent_end < named && named < settled,
+        "expected agent_end ({agent_end}) < session_info_changed ({named}) < agent_settled ({settled}); saw {sequence:?}"
+    );
+}
+
+#[tokio::test]
 async fn title_failure_is_reported_as_runtime_extension_error() {
     let session = test_session_with_stream_function(false);
     session.agent.set_model(test_model());
@@ -11874,6 +12064,8 @@ async fn title_failure_is_reported_as_runtime_extension_error() {
     let observed = events.clone();
     let _subscription =
         session.subscribe(Arc::new(move |event| lock(&observed).push(event.clone())));
+    // The title runs through `agent.streamFunction` now, so the stub has to reach the runtime.
+    route_agent_stream_to_model_runtime(&session);
     session
         .generate_session_title_if_needed("Inspect the workspace")
         .await;

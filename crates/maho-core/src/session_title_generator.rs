@@ -2,14 +2,18 @@
 
 use std::sync::Arc;
 
-use maho_ai::compat::complete_simple;
 use maho_ai::model::Model;
 use maho_ai::types::{
     AssistantMessage, CacheRetention, ContentBlock, Context, SimpleStreamOptions, StopReason,
-    TextContent,
+    TextContent, ThinkingLevel,
 };
+use maho_ai::utils::event_stream::AssistantMessageEventStream;
+use maho_ai::utils::lazy::setup_error_message;
+use maho_ai::utils::retry::{RetryPolicy, retry_assistant_call};
 use regex::Regex;
 use serde_json::Value;
+
+use crate::session_title_reasoning::{initial_title_reasoning, mandatory_reasoning_retry_level};
 
 pub const TITLE_SYSTEM_PROMPT: &str = "Generate a concise title for this coding-agent session.\n\nRules:\n- Use 3 to 6 words.\n- Prefer concrete nouns and verbs from the user's task.\n- Do not include quotes, punctuation at the end, markdown, or explanations.\n- If the input is only a greeting, acknowledgement, or too vague to title, return <title>none</title>.\n- Respond only as <title>Session Title</title>.";
 
@@ -31,20 +35,23 @@ pub const LOW_SIGNAL_PROMPTS: [&str; 13] = [
 
 pub const MAX_TITLE_RETRIES: u32 = 1;
 pub const MAX_TITLE_RETRY_DELAY_MS: u64 = 2_000;
+/// Budget for a reasoning-free title request.
+pub const TITLE_MAX_TOKENS: u64 = 64;
+/// A model that cannot turn reasoning off spends part of the budget thinking, so the title request
+/// needs room for both. Too small a budget truncated the reply mid-`<title>` and lost the title.
+pub const REASONING_TITLE_MAX_TOKENS: u64 = 1024;
 
-/// The user's retry budget narrowed for cosmetic background title generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TitleRetryPolicy {
-    pub enabled: bool,
-    pub max_retries: u32,
-    pub base_delay_ms: u64,
-}
-
-pub fn session_title_retry_policy(settings: TitleRetryPolicy) -> TitleRetryPolicy {
-    TitleRetryPolicy {
+/// Narrow the user's retry budget to what a cosmetic background title may spend, keeping the
+/// ceiling tied to the narrowed base delay so a title never waits longer than it needs to.
+pub fn session_title_retry_policy(
+    settings: maho_ai::utils::retry::RetryPolicy,
+) -> maho_ai::utils::retry::RetryPolicy {
+    maho_ai::utils::retry::RetryPolicy {
         enabled: settings.enabled,
         max_retries: settings.max_retries.min(MAX_TITLE_RETRIES),
         base_delay_ms: settings.base_delay_ms.min(MAX_TITLE_RETRY_DELAY_MS),
+        max_agent_delay_ms: Some(MAX_TITLE_RETRY_DELAY_MS),
+        random: settings.random,
     }
 }
 
@@ -78,7 +85,9 @@ pub struct GenerateSessionTitleOptions {
     pub auth: SessionTitleAuth,
     pub session_id: String,
     pub base_options: Option<SimpleStreamOptions>,
+    pub retry: Option<RetryPolicy>,
     pub signal: Option<maho_ai::utils::abort::AbortSignal>,
+    pub stream_fn: TitleStreamFn,
 }
 
 pub fn build_title_context(first_prompt: &str) -> Context {
@@ -96,7 +105,10 @@ pub fn build_title_context(first_prompt: &str) -> Context {
     }
 }
 
-pub fn build_title_options(options: &GenerateSessionTitleOptions) -> SimpleStreamOptions {
+pub fn build_title_options(
+    options: &GenerateSessionTitleOptions,
+    reasoning: Option<ThinkingLevel>,
+) -> SimpleStreamOptions {
     let mut title_options = options.base_options.clone().unwrap_or_default();
     title_options.stream.session_id = Some(options.session_id.clone());
     title_options.stream.cache_retention = Some(
@@ -106,7 +118,14 @@ pub fn build_title_options(options: &GenerateSessionTitleOptions) -> SimpleStrea
             CacheRetention::Short
         },
     );
-    title_options.stream.max_tokens = Some(64);
+    title_options.stream.max_tokens = Some(if reasoning.is_none() {
+        TITLE_MAX_TOKENS
+    } else {
+        REASONING_TITLE_MAX_TOKENS
+    });
+    if let Some(level) = reasoning {
+        title_options.reasoning = Some(level);
+    }
     if let Some(api_key) = &options.auth.api_key {
         title_options.stream.request.api_key = Some(api_key.clone());
     }
@@ -125,34 +144,91 @@ pub fn build_title_options(options: &GenerateSessionTitleOptions) -> SimpleStrea
     title_options
 }
 
+/// The title request seam: the agent's stream function, so the request keeps the runtime's consent
+/// gate, request transforms, and retry settings instead of calling a provider directly.
+pub type TitleStreamFn =
+    Arc<dyn Fn(&Model, &Context, SimpleStreamOptions) -> AssistantMessageEventStream + Send + Sync>;
+
 pub async fn complete_title(
     model: &Model,
     context: &Context,
     options: SimpleStreamOptions,
-) -> Result<AssistantMessage, String> {
-    // Consent gate (SD-4): this path calls the provider directly, bypassing `ModelRuntime`.
-    let anthropic_oauth = options
+    stream_fn: &TitleStreamFn,
+) -> AssistantMessage {
+    let aborted = options
         .stream
         .request
-        .api_key
-        .as_deref()
-        .is_some_and(crate::provider_consent::is_oauth_token);
-    if crate::provider_consent::needs_consent(&model.provider, anthropic_oauth)
-        && !crate::provider_consent::consent_recorded_in_agent_dir(
-            &crate::config::get_agent_dir(),
-            &model.provider,
-        )
-    {
-        return Err(crate::provider_consent::consent_required_message(
-            &model.provider,
-        ));
+        .signal
+        .as_ref()
+        .is_some_and(|signal| signal.aborted());
+    let stream = stream_fn(model, context, options);
+    // Pop events so their partial-message clones are freed instead of queued until drop.
+    while let Ok(Some(_)) = stream.next().await {}
+    match stream.result().await {
+        Ok(message) => message,
+        Err(error) => {
+            let mut message = setup_error_message(model, &error.message);
+            if aborted {
+                message.stop_reason = StopReason::Aborted;
+            }
+            message
+        }
     }
-    complete_simple(model, context, Some(options))
-        .await
-        .map_err(|error| error.to_string())
 }
 
-pub fn parse_session_title(message: &AssistantMessage) -> Option<String> {
+/// One title request. `retry_assistant_call` owns the retry budget: an `Aborted` response returns at
+/// once, and an abort during backoff normalizes to `Aborted` instead of an error.
+async fn request_title(
+    options: &GenerateSessionTitleOptions,
+    reasoning: Option<ThinkingLevel>,
+) -> AssistantMessage {
+    let context = build_title_context(&options.first_prompt);
+    retry_assistant_call(
+        || {
+            let title_options = build_title_options(options, reasoning);
+            complete_title(&options.model, &context, title_options, &options.stream_fn)
+        },
+        options.retry.as_ref(),
+        options.signal.as_ref(),
+        None,
+    )
+    .await
+}
+
+pub async fn generate_session_title(
+    options: &GenerateSessionTitleOptions,
+) -> Result<Option<String>, String> {
+    if should_skip_session_title(&options.first_prompt) {
+        return Ok(None);
+    }
+    let reasoning = initial_title_reasoning(&options.model);
+    let mut response = request_title(options, reasoning).await;
+    if response.stop_reason == StopReason::Error
+        && let Some(level) = mandatory_reasoning_retry_level(
+            &options.model,
+            reasoning,
+            response.error_message.as_deref(),
+        )
+    {
+        response = request_title(options, Some(level)).await;
+    }
+    // Classify once, after the retry budget is spent: inside the retry closure a truncated reply
+    // would enter the seam as an error and vanish from both the retry and the parse.
+    if let Some(error) = title_error_message(&response) {
+        return Err(error);
+    }
+    if let Some(title) = parse_session_title(&response) {
+        return Ok(Some(title));
+    }
+    match title_text(&response) {
+        // An explicit `<title>none</title>` is the model declining, not a failure.
+        Some(_) => Ok(None),
+        None => Err("Session title generation returned no <title> tag".to_owned()),
+    }
+}
+
+/// Concatenated text of the reply, before the `<title>` capture.
+fn title_text(message: &AssistantMessage) -> Option<String> {
     let text: String = message
         .content
         .iter()
@@ -163,8 +239,17 @@ pub fn parse_session_title(message: &AssistantMessage) -> Option<String> {
         .collect::<Vec<String>>()
         .join("");
     let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_owned())
+    }
+}
+
+pub fn parse_session_title(message: &AssistantMessage) -> Option<String> {
+    let text = title_text(message)?;
     let regex = Regex::new(r"(?is)<title>\s*([\s\S]*?)\s*</title>").expect("title regex");
-    let raw_title = regex.captures(text)?.get(1)?.as_str();
+    let raw_title = regex.captures(&text)?.get(1)?.as_str();
     let title = sanitize_title(raw_title);
     if title.is_empty() || title.to_lowercase() == "none" {
         None
@@ -256,21 +341,20 @@ pub fn sanitize_title(text: &str) -> String {
 }
 
 pub fn title_error_message(message: &AssistantMessage) -> Option<String> {
-    if message.stop_reason == StopReason::Error {
-        Some(humanize_provider_error(
+    match message.stop_reason {
+        StopReason::Error => Some(humanize_provider_error(
             message
                 .error_message
                 .as_deref()
                 .unwrap_or("Session title generation failed"),
-        ))
-    } else {
-        None
+        )),
+        // The reply was cut off before the title closed, so there is nothing to parse.
+        StopReason::Length => Some(
+            "Session title generation hit the token limit before the title was complete".to_owned(),
+        ),
+        _ => None,
     }
 }
-
-pub type TitleStreamFn = Arc<
-    dyn Fn(&Model, &Context, SimpleStreamOptions) -> Result<AssistantMessage, String> + Send + Sync,
->;
 
 #[cfg(test)]
 mod tests {
@@ -334,31 +418,32 @@ mod tests {
 
     #[test]
     fn narrows_the_retry_budget_without_inflating_it() {
-        let narrowed = session_title_retry_policy(TitleRetryPolicy {
+        let narrowed = session_title_retry_policy(RetryPolicy {
             enabled: true,
             max_retries: 5,
             base_delay_ms: 9_000,
+            max_agent_delay_ms: Some(60_000),
+            random: None,
         });
-        assert_eq!(
-            narrowed,
-            TitleRetryPolicy {
-                enabled: true,
-                max_retries: 1,
-                base_delay_ms: 2_000
-            }
-        );
-        let already_small = session_title_retry_policy(TitleRetryPolicy {
+        assert!(narrowed.enabled);
+        assert_eq!(narrowed.max_retries, MAX_TITLE_RETRIES);
+        assert_eq!(narrowed.base_delay_ms, MAX_TITLE_RETRY_DELAY_MS);
+        // The ceiling travels with the narrowed base delay, so a title retry cannot outwait it.
+        assert_eq!(narrowed.max_agent_delay_ms, Some(MAX_TITLE_RETRY_DELAY_MS));
+
+        let already_small = session_title_retry_policy(RetryPolicy {
             enabled: false,
             max_retries: 0,
             base_delay_ms: 10,
+            max_agent_delay_ms: None,
+            random: None,
         });
+        assert!(!already_small.enabled);
+        assert_eq!(already_small.max_retries, 0);
+        assert_eq!(already_small.base_delay_ms, 10);
         assert_eq!(
-            already_small,
-            TitleRetryPolicy {
-                enabled: false,
-                max_retries: 0,
-                base_delay_ms: 10
-            }
+            already_small.max_agent_delay_ms,
+            Some(MAX_TITLE_RETRY_DELAY_MS)
         );
     }
 
@@ -435,26 +520,39 @@ mod tests {
         let model = test_model();
         let options = GenerateSessionTitleOptions {
             first_prompt: "first".to_owned(),
-            model,
+            model: model.clone(),
             auth: SessionTitleAuth {
                 api_key: Some("key".to_owned()),
                 ..SessionTitleAuth::default()
             },
             session_id: "session-1".to_owned(),
             base_options: None,
+            retry: None,
             signal: None,
+            stream_fn: Arc::new(|_, _, _| {
+                maho_ai::utils::lazy::error_stream(&test_model(), "unused")
+            }),
         };
-        let title_options = build_title_options(&options);
+        let title_options = build_title_options(&options, None);
         assert_eq!(
             title_options.stream.session_id.as_deref(),
             Some("session-1")
         );
-        assert_eq!(title_options.stream.max_tokens, Some(64));
+        assert_eq!(title_options.stream.max_tokens, Some(TITLE_MAX_TOKENS));
+        assert_eq!(title_options.reasoning, None);
         assert_eq!(title_options.stream.request.api_key.as_deref(), Some("key"));
         assert_eq!(
             title_options.stream.cache_retention,
             Some(CacheRetention::Short)
         );
+
+        // A model that cannot turn reasoning off needs room for thinking and the title both.
+        let reasoning_options = build_title_options(&options, Some(ThinkingLevel::Low));
+        assert_eq!(
+            reasoning_options.stream.max_tokens,
+            Some(REASONING_TITLE_MAX_TOKENS)
+        );
+        assert_eq!(reasoning_options.reasoning, Some(ThinkingLevel::Low));
     }
 
     #[test]
@@ -469,5 +567,36 @@ mod tests {
             Some("bad key (authentication_error)")
         );
         assert!(title_error_message(&assistant_with_text("<title>t</title>")).is_none());
+    }
+
+    #[test]
+    fn a_length_stop_reason_is_a_failure() {
+        let mut message = assistant_with_text("<title>half a tit");
+        message.stop_reason = StopReason::Length;
+        assert_eq!(
+            title_error_message(&message).as_deref(),
+            Some("Session title generation hit the token limit before the title was complete")
+        );
+    }
+
+    #[test]
+    fn a_reply_without_a_title_tag_is_a_failure() {
+        // Parsing succeeds as a miss, but the reply did carry text, so it was not a decline.
+        assert_eq!(
+            parse_session_title(&assistant_with_text("no tags here")),
+            None
+        );
+        assert!(title_text(&assistant_with_text("no tags here")).is_some());
+        assert!(title_text(&assistant_with_text("   ")).is_none());
+    }
+
+    #[test]
+    fn an_explicit_none_stays_a_decline() {
+        assert_eq!(
+            parse_session_title(&assistant_with_text("<title>none</title>")),
+            None
+        );
+        // An explicit decline still carries text, so it is distinguishable from an empty reply.
+        assert!(title_text(&assistant_with_text("<title>none</title>")).is_some());
     }
 }
