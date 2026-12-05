@@ -907,6 +907,8 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     tokio::pin!(idle);
     let mut draining = false;
     let mut signal_code: Option<i32> = None;
+    // senpi `child.once("exit")`: the supervisor's own verdict for a child that ended by itself.
+    let mut child_exit_verdict: Option<crate::host_child_exit::ChildExitVerdict> = None;
     let mut owner_gone = false;
     let mut owner_ticker = tokio::time::interval(std::time::Duration::from_millis(
         crate::host_lifecycle_ticker::tick_interval_ms(policy.idle_exit_ms),
@@ -940,6 +942,11 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
                     #[cfg(not(unix))]
                     let signal:Option<String>=None;
                     crate::host_child_exit::note_child_exit(&paths.dir,status.code(),signal.as_deref(),child_started_at,chrono::Utc::now().timestamp_millis());
+                    // senpi: `if (state.shuttingDown) return;` otherwise `shutdown(verdict.reason,
+                    // verdict.exitCode)`. A shutdown already requested keeps its own reason/code; a
+                    // child that ended on its own is classified, so a crash is reported as one and
+                    // exits non-zero instead of masquerading as a clean idle exit.
+                    child_exit_verdict=Some(crate::host_child_exit::classify_child_exit(status.code(),signal.as_deref()));
                 }
                 break;
             },
@@ -981,23 +988,35 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     if let Some(mut owner) = owner {
         owner.owner.stop();
     }
-    let reason = match signal_code {
-        Some(code) => crate::host_lifecycle_shutdown::signal_shutdown_reason(code),
-        None if owner_gone => "owner_gone".to_owned(),
-        None => "rpc host child exited".to_owned(),
-    };
-    let exit_code = crate::host_lifecycle_shutdown::perform_shutdown(
-        &mut teardown,
-        &state,
-        &reason,
-        signal_code.unwrap_or(0),
-    )
-    .await;
+    let (reason, exit_code) = child_end_verdict(signal_code, child_exit_verdict, owner_gone);
+    let exit_code =
+        crate::host_lifecycle_shutdown::perform_shutdown(&mut teardown, &state, &reason, exit_code)
+            .await;
     drop(teardown);
     if signal_code.is_some() || exit_code != 0 {
         std::process::exit(exit_code);
     }
     Ok(())
+}
+/// The reason/code the supervisor reports once its child is gone (senpi `host-lifecycle.ts`
+/// `child.once("exit")`). A stop the supervisor is performing itself keeps its own reason and code;
+/// a child that ended on its own is classified, so a crash is reported as one and exits non-zero
+/// instead of masquerading as a clean idle exit.
+#[cfg(any(unix, windows))]
+fn child_end_verdict(
+    signal_code: Option<i32>,
+    child_exit: Option<crate::host_child_exit::ChildExitVerdict>,
+    owner_gone: bool,
+) -> (String, i32) {
+    match (signal_code, child_exit) {
+        (Some(code), _) => (
+            crate::host_lifecycle_shutdown::signal_shutdown_reason(code),
+            code,
+        ),
+        (None, Some(verdict)) => (verdict.reason, verdict.exit_code),
+        (None, None) if owner_gone => ("owner_gone".to_owned(), 0),
+        (None, None) => ("rpc host child exited".to_owned(), 0),
+    }
 }
 /// The owner grace's monotonic clock, in milliseconds.
 #[cfg(any(unix, windows))]
@@ -1907,5 +1926,32 @@ mod tests {
         assert_eq!(decider.update(0, 0, now), IdleExitDecision::Idle);
         now += IDLE_MS;
         assert_eq!(decider.update(0, 0, now), IdleExitDecision::Exit);
+    }
+
+    /// senpi `host-lifecycle.ts` `child.once("exit")`: the child's own end is classified, so a
+    /// crash is reported as one and exits non-zero instead of looking like a clean idle stop.
+    #[test]
+    fn a_crashed_child_reports_unexpectedly_and_exits_non_zero() {
+        let crashed = crate::host_child_exit::classify_child_exit(Some(1), None);
+        assert_eq!(
+            child_end_verdict(None, Some(crashed), false),
+            ("rpc host process exited unexpectedly (1)".to_owned(), 1)
+        );
+    }
+
+    /// A host that exits 0 by itself stays a clean stop, and the shutdown the supervisor already
+    /// started keeps its own reason and code.
+    #[test]
+    fn an_idle_exit_stays_clean_and_an_in_flight_stop_wins() {
+        let idle = crate::host_child_exit::classify_child_exit(Some(0), None);
+        assert_eq!(
+            child_end_verdict(None, Some(idle), false),
+            ("rpc host exited on its own idle policy".to_owned(), 0)
+        );
+        let crashed = crate::host_child_exit::classify_child_exit(Some(1), None);
+        assert_eq!(
+            child_end_verdict(Some(143), Some(crashed), false),
+            ("signal:SIGTERM".to_owned(), 143)
+        );
     }
 }
