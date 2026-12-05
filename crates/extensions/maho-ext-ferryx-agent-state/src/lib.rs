@@ -1,6 +1,10 @@
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
+pub mod cloud;
+pub use cloud::{CloudStatePublisher, StateSink};
+#[cfg(not(target_arch = "wasm32"))]
 mod extension;
+#[cfg(not(target_arch = "wasm32"))]
 pub use extension::FerryxAgentState;
 
 /// `wake_source_state` sources that mean the agent is still waiting on its own background work

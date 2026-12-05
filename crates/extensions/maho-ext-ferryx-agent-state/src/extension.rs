@@ -227,7 +227,14 @@ impl Extension for FerryxAgentState {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         match kind {
-                            EventKind::SessionStart if ctx.mode == ExtensionMode::Tui => {
+                            EventKind::SessionStart
+                                if ctx.mode == ExtensionMode::Tui
+                                    || (ctx.mode == ExtensionMode::Rpc
+                                        && std::env::var("FERRYX_AGENT_STATE_ALLOW_RPC")
+                                            .ok()
+                                            .as_deref()
+                                            == Some("1")) =>
+                            {
                                 state.root_session = true;
                                 state.agent_active = !(ctx.is_idle_fn)();
                                 delivery.send(&mut state, true, provider_session(ctx));

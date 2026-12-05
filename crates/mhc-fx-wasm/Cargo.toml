@@ -1,0 +1,43 @@
+[package]
+name = "mhc-fx-wasm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+
+[dependencies]
+eventsource-stream = "=0.2.3"
+futures = { workspace = true }
+hex = { workspace = true }
+maho-ext-ferryx-agent-state = { path = "../extensions/maho-ext-ferryx-agent-state" }
+maho-rpc-proto = { path = "../maho-rpc-proto" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "=0.3.85"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
+tokio = { version = "=1.52.3", default-features = false, features = ["macros", "sync"] }
+uuid = { workspace = true, features = ["js", "v4"] }
+wasm-bindgen = "=0.2.108"
+wasm-bindgen-futures = "=0.4.58"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+mhc-hand = { path = "../mhc-hand" }
+tempfile = { workspace = true }

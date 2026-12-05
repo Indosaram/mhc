@@ -4698,6 +4698,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-rpc-proto"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "maho-senpi-desktop-backend-atspi"
 version = "0.0.0"
 dependencies = [
@@ -5166,6 +5175,42 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mhc-fx-wasm"
+version = "0.0.0"
+dependencies = [
+ "eventsource-stream",
+ "futures",
+ "hex",
+ "js-sys",
+ "maho-ext-ferryx-agent-state",
+ "maho-rpc-proto",
+ "mhc-hand",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "mhc-hand"
+version = "0.0.0"
+dependencies = [
+ "maho-process-env",
+ "maho-rpc-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
