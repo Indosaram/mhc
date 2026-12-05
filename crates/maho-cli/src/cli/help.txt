@@ -12,7 +12,7 @@ Commands:
                                  List installed extensions from settings
   mhc config [--no-approve]
                                  Open TUI to enable/disable package resources (Tab switches scope)
-  mhc host <ensure|status|stop|handoff> [--launch-spec <file>]
+  mhc host <ensure|status|stop|handoff|shard-path|gc|session> [--launch-spec <file>]
                                  Get, inspect or end the shared RPC daemon (one JSON line per call)
   mhc auth <command>            Print credentials or check provider readiness
   mhc doctor                    Read-only configuration and model-profile diagnostics

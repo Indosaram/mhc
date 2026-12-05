@@ -30,7 +30,8 @@ message; every other positional argument is a message.
 | `mhc schedule <command>` | Schedule and manage background task executions. |
 | `mhc models discover` | Discover and test available model provider endpoints. |
 | `mhc senpi-install` | Install or uninstall the Senpi companion plugin for editor integration. |
-| `mhc host <ensure\|status\|stop\|handoff>` | Get, inspect or end the shared RPC host daemon; one JSON line per call. |
+| `mhc host <ensure\|status\|stop\|handoff\|shard-path\|gc>` | Get, inspect or end the shared RPC host daemon; `shard-path` derives a shard path without host contact, `gc` collects dead endpoint records. One JSON line per call. |
+| `mhc host session <open\|close\|unload\|model\|prompt\|steer\|abort\|read\|state\|list\|wait>` | Drive a session on that host from a short-lived client: open (optionally named, modelled and prompted), unload, close, prompt/steer/abort, read transcripts, change model, list sessions, or wait for idle/done. References accept a host session id, durable session id, path or name. |
 | `mhc mini [-c]` | Experimental minimal TUI client. |
 
 `install`, `remove`, `update`, `list`, `config`, `auth` and `doctor` accept `--help`;
