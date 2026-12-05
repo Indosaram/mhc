@@ -2,14 +2,14 @@
   <rect width="1280" height="640" fill="#0d1117"/>
   <g font-family="JetBrains Mono, SFMono-Regular, Menlo, Consolas, monospace">
     <text x="96" y="212" font-size="108" font-weight="700" fill="#e6edf3">mhc</text>
-    <text x="96" y="276" font-size="25" fill="#8b949e">Maho Code · oh-my-openagent on senpi, rebuilt in native Rust</text>
+    <text x="96" y="276" font-size="25" fill="#8b949e">Maho Code · standalone native Rust multi-model coding agent</text>
     <line x1="96" y1="340" x2="1184" y2="340" stroke="#30363d" stroke-width="1"/>
     <text x="96" y="410" font-size="34" font-weight="700" fill="#e6edf3">83–86 MB</text>
     <text x="96" y="446" font-size="18" fill="#8b949e">Peak anon RAM (~16x lower)</text>
-    <text x="488" y="410" font-size="34" font-weight="700" fill="#e6edf3">~/.omo</text>
-    <text x="488" y="446" font-size="18" fill="#8b949e">Drop-in config &amp; parity</text>
-    <text x="864" y="410" font-size="34" font-weight="700" fill="#e6edf3">MIT</text>
-    <text x="864" y="446" font-size="18" fill="#8b949e">Rust 2024 · unsafe: forbid</text>
+    <text x="504" y="410" font-size="34" font-weight="700" fill="#e6edf3">~/.omo</text>
+    <text x="504" y="446" font-size="18" fill="#8b949e">Drop-in config &amp; workflows</text>
+    <text x="900" y="410" font-size="34" font-weight="700" fill="#e6edf3">MIT</text>
+    <text x="900" y="446" font-size="18" fill="#8b949e">Rust 2024 · 120 crates</text>
     <text x="96" y="548" font-size="18" fill="#6e7681">github.com/Indosaram/mhc</text>
   </g>
 </svg>

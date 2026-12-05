@@ -2,11 +2,10 @@
 
 <img src="assets/readme/banner.svg" alt="mhc — Maho Code" width="100%" />
 
-**Maho Code (`mhc`) — 终端里的 AI 编程智能体：把 senpi 上的 oh-my-openagent 重写为一个原生 Rust 程序。**
+**Maho Code (`mhc`) — 终端里的独立原生 Rust 多模型 AI 编程智能体。**
 
 [![Release](https://img.shields.io/github/v/release/Indosaram/mhc?style=flat-square)](https://github.com/Indosaram/mhc/releases/latest)
 [![Rust 1.95 · 2024](https://img.shields.io/badge/rust-1.95_%C2%B7_2024-0d1117?style=flat-square&logo=rust)](Cargo.toml)
-[![unsafe: forbid](https://img.shields.io/badge/unsafe-forbid-238636?style=flat-square)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#许可证)
 
 [English](README.md) · **简体中文**
@@ -18,7 +17,7 @@
 ## 为什么用 mhc
 
 - **原生核心程序。** 核心智能体运行为独立原生可执行文件，无需 Node、Bun 或 npm（代码执行 eval 工具需要 [Bun](https://bun.sh)，扩展包安装 `mhc install` 需要 `npm`）。
-- **与 OmO on senpi 体验一致。** 逐文件移植上游 TypeScript 源码，并用上游生成的 golden fixtures 校验，界面、按键和行为保持一致。
+- **经过校验的 `senpi` 一致性与 `OmO` 工作流兼容。** 逐文件移植 `senpi`（MIT）TypeScript 源码并用上游生成的 golden fixtures 校验，同时通过洁净室（clean-room）MIT 多智能体编排实现兼容 `OmO` 工作流、界面与按键行为。
 - **直接沿用现有配置。** 与 OmO 读取同一套 `~/.omo` 配置、模型、认证和智能体设置。
 - **内置丰富功能。** 子智能体、`ultrawork` / `ulw-loop` 工作流、长期记忆、LSP、ast-grep 工具及 MCP 服务、网页搜索和内置技能随发布包提供；外部 `ast-grep` 程序不在包内。
 - **支持各家模型。** Anthropic、OpenAI、Gemini、DeepSeek、通义千问、Kimi、智谱 ZAI、MiniMax、OpenRouter、Ollama、Bedrock、Azure 等。
@@ -127,6 +126,6 @@ mhc 仍在积极开发中，与上游的一致性尚未全部完成。上游版�
 
 本仓库采用 **MIT**（[LICENSES/MIT.txt](LICENSES/MIT.txt)）。
 
-- `crates/maho-*`、`crates/builtins`、`crates/extensions`、`crates/desktop`、`crates/vendor` 移植自 [senpi](https://github.com/code-yeongyu/senpi)，采用 **MIT**。
+- 核心引擎、内置组件、扩展、桌面端及 vendor crates 衍生自 [senpi](https://github.com/code-yeongyu/senpi)（MIT）及 [PINS.md](PINS.md) 所列的其他 MIT 许可项目，并结合洁净室（clean-room）MIT 实现（[docs/cleanroom/](docs/cleanroom/)）与 MIT 许可技能集（[assets/omo-latest/MIT-SKILLS.md](assets/omo-latest/MIT-SKILLS.md)）。
 
-本软件是 senpi 的修改衍生作品（其 TypeScript 源码的 Rust 重新实现）。第三方组件的许可与声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+第三方组件的许可与声明见 [LICENSE](LICENSE) 与 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

@@ -2,11 +2,10 @@
 
 <img src="assets/readme/banner.svg" alt="mhc — Maho Code" width="100%" />
 
-**Maho Code (`mhc`) — `oh-my-openagent` on `senpi`, rebuilt as one standalone native Rust binary.**
+**Maho Code (`mhc`) — Standalone native Rust multi-model coding agent for the terminal.**
 
 [![Release](https://img.shields.io/github/v/release/Indosaram/mhc?style=flat-square)](https://github.com/Indosaram/mhc/releases/latest)
 [![Rust 1.95 · 2024](https://img.shields.io/badge/rust-1.95_%C2%B7_2024-0d1117?style=flat-square&logo=rust)](Cargo.toml)
-[![unsafe: forbid](https://img.shields.io/badge/unsafe-forbid-238636?style=flat-square)](Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -29,8 +28,8 @@
 - **~16x lower memory footprint.** On an identical fixed workflow DAG (3 parallel child agents + join), in a historical cgroup v2 measurement (`2026-10-19`), `mhc` peaked at **83–86 MB** of anonymous memory versus **1,356–1,398 MB** on `OmO` in the same wall time. Method, caveats, raw numbers and how to rerun it on the current build: [docs/memory-benchmark.md](docs/memory-benchmark.md).
 - **Standalone native core binary.** No Node, Bun or npm required for core agent operation (the code-execution eval tool needs [Bun](https://bun.sh), and external package installation via `mhc install` uses `npm`).
 - **Drop-in `~/.omo` compatibility.** Reads the exact same `~/.omo` config (`omo.jsonc`, `agent/settings.json`), models, credentials (`auth.json`) and agent definitions as `OmO`.
-- **Same experience as `OmO on senpi`.** Ported file by file from upstream TypeScript and checked against upstream-generated golden fixtures, matching TUI layout, keybindings and runtime behavior.
-- **Built-in multi-agent toolset.** Subagents, `ultrawork` / `ulw-loop` workflows, long-term memory, LSP, `ast-grep` tools and MCP server, web search and builtin skills ship in the release; the external `ast-grep` binary is installed separately.
+- **Verified `senpi` parity & `OmO` workflow compatibility.** `senpi` (MIT) TypeScript sources are ported file by file and checked against upstream-generated golden fixtures, paired with clean-room MIT multi-agent orchestration matching `OmO` workflows, TUI layout and keybindings.
+- **Built-in multi-agent toolset.** Subagents, `ultrawork` / `ulw-loop` workflows, long-term memory, LSP, `ast-grep` tools and MCP server, web search and builtin skills ship in the release (the external `ast-grep` binary is not bundled in the archive; it is provisioned automatically at session start or read from `PATH`).
 - **Multi-provider model routing.** Anthropic, OpenAI, Gemini, DeepSeek, Qwen, Kimi, ZAI, MiniMax, OpenRouter, Ollama, Bedrock, Azure and custom OpenAI-compatible endpoints.
 
 ## Privacy and safety defaults
@@ -137,6 +136,6 @@ For security vulnerability reporting and policy, see [SECURITY.md](SECURITY.md).
 
 mhc is **MIT** ([LICENSES/MIT.txt](LICENSES/MIT.txt)).
 
-- `crates/maho-*`, `crates/builtins`, `crates/extensions`, `crates/desktop`, `crates/vendor` port [senpi](https://github.com/code-yeongyu/senpi) under **MIT**.
+- Core engine, builtin, extension, desktop and vendor crates derive from [senpi](https://github.com/code-yeongyu/senpi) (MIT) and other MIT-licensed projects pinned in [PINS.md](PINS.md), alongside clean-room MIT implementations ([docs/cleanroom/](docs/cleanroom/)) and MIT-licensed skills ([assets/omo-latest/MIT-SKILLS.md](assets/omo-latest/MIT-SKILLS.md)).
 
-mhc is a modified derivative of senpi (a Rust reimplementation of its TypeScript sources). Third-party component licenses and notices are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+Third-party component licenses and notices are in [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

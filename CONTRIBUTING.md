@@ -1,7 +1,7 @@
 # Contributing to mhc
 
-mhc is a file-for-file Rust port of [senpi](https://github.com/code-yeongyu/senpi) with
-[oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent) on top. Upstream revisions are
+mhc is a file-for-file Rust port of [senpi](https://github.com/code-yeongyu/senpi) (MIT) paired with
+clean-room MIT multi-agent orchestration ([docs/cleanroom/](docs/cleanroom/)) and MIT skills ([assets/omo-latest/MIT-SKILLS.md](assets/omo-latest/MIT-SKILLS.md)). Upstream revisions are
 pinned in [PINS.md](PINS.md); the pinned behavior is the behavior of record. Agent-facing rules
 live in [AGENTS.md](AGENTS.md) and the per-crate `AGENTS.md` files.
 
