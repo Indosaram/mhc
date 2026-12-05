@@ -427,10 +427,10 @@ impl FooterComponent {
             return None;
         }
         let rate = s.latest_cache_hit_rate.filter(|v| *v >= 10.)?;
-        Some(
-            FooterGroup::run("cache ", ThemeColor::Dim)
-                .with(format!("{}%", rate.round() as i64), ThemeColor::Dim),
-        )
+        Some(FooterGroup::run("cache ", ThemeColor::Dim).with(
+            maho_core::usage_totals::format_cache_hit_rate(rate, 0),
+            ThemeColor::Dim,
+        ))
     }
     fn model_group(&self, with_provider: bool, strip_vendor: bool) -> FooterGroup {
         let s = &self.snapshot;

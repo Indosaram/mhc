@@ -4884,6 +4884,7 @@ name = "maho-side-panel"
 version = "0.0.0"
 dependencies = [
  "maho-config",
+ "maho-core",
  "maho-ext-api",
  "maho-tui",
  "serde_json",

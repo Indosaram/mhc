@@ -10,6 +10,7 @@ license = "MIT"
 maho-ext-api = { path = "../maho-ext-api" }
 maho-tui = { path = "../maho-tui" }
 maho-config = { path = "../maho-config" }
+maho-core = { path = "../maho-core" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }
 

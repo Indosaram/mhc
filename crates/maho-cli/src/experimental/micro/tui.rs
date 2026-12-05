@@ -550,7 +550,10 @@ impl MicroTui {
         if let Some(rate) = usage.last_cache_hit_rate
             && (usage.cache_read > 0 || usage.cache_write > 0)
         {
-            stats.push(format!("CH{rate:.1}%"));
+            stats.push(format!(
+                "CH{}",
+                maho_core::usage_totals::format_cache_hit_rate(rate, 1)
+            ));
         }
         stats.push(format!(
             "${:.3}{}",
