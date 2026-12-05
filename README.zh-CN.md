@@ -55,9 +55,9 @@ mhc 开箱即默认采用保护隐私与安全的保守策略。所有与上游�
 
 ## 安装
 
-支持平台：**Linux x86_64**、**Linux aarch64 (ARM64)**、**macOS Apple Silicon (aarch64)**、**macOS x86_64 (Intel)** 与 **Windows x86_64**。
+预构建发布平台：**Linux x86_64**、**macOS Apple Silicon (`aarch64`)** 与 **Windows x86_64**（Intel macOS 或 Linux ARM64 等其他平台请[从源码构建](#从源码构建)）。
 
-每个发布包均经过 [minisign](https://jedisct1.github.io/minisign/) 签名并附带 GitHub 构建溯源认证（build provenance）。安装脚本在检测到 PATH 中的 `minisign` 时会自动校验签名与内置公钥（`mhc-release.pub`）；亦可使用 `gh attestation verify` 验证发布包溯源。
+每个发布包均附带 SHA-256 校验和（`.sha256`）并经过 [minisign](https://jedisct1.github.io/minisign/) 签名（`.minisig`）。安装脚本在检测到 `PATH` 中的 `minisign` 时会自动校验签名与内置公钥（`mhc-release.pub`）。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
@@ -113,7 +113,7 @@ cargo build --release -p maho-cli
 ./target/release/mhc
 ```
 
-如需构建与发布包相同的自包含目录（含技能和辅助程序），参见 `tools/package-native.mjs` 和 `.github/workflows/release.yml`。
+如需构建与发布包相同的自包含目录（含技能和辅助程序），参见 `tools/package-native.mjs` 和 [docs/release.md](docs/release.md)。
 
 ## 项目状态与贡献
 

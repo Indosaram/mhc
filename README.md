@@ -17,16 +17,17 @@
 
 ## Why Maho Code (`mhc`)
 
-| Metric / Capability | `OmO` (`senpi` / JS) | `omp` (`oh-my-pi` v19) | **Maho Code (`mhc`)** |
-| :--- | :--- | :--- | :--- |
-| **Core runtime** | Node / Bun | Bun (`omp2` Rust branch stalled) | **Single native Rust 2024 executable** |
-| **Peak anon memory (3-agent DAG)** | 1,356–1,398 MB (13 procs) | JS + native addon heap | **83–86 MB (~16x lower, 7 procs)** |
-| **`~/.omo` config & workflow parity** | Baseline | Separate `~/.omp` surface | **Drop-in (`~/.omo`, `ultrawork`, golden-tested)** |
-| **Default shell env handling** | Inherits full parent env | Inherits parent env | **Scrubs `*_KEY`, `*_TOKEN`, `*_SECRET`, `DATABASE_URL`** |
-| **Workspace safety lints** | TypeScript | Mixed TS + Rust FFI | **`unsafe_code = "forbid"`, `unwrap_used = "deny"`** |
+| Metric / Behavior (4-node DAG: 3 parallel child agents + join) | `OmO` on `senpi` (Node.js) | **Maho Code (`mhc`, Native Rust)** |
+| :--- | :--- | :--- |
+| **Core runtime** | One V8 / Node process per child agent | **Single native Rust 2024 binary (in-process children)** |
+| **Peak anonymous memory** *(historical, 2026-10-19)* | 1,356–1,398 MB | **83–86 MB (~16x lower)** |
+| **Mean anonymous memory** *(historical, 2026-10-19)* | 894–931 MB | **70–73 MB (~13x lower)** |
+| **Cgroup `memory.peak` (anon + cache + kernel)** | 1,629–1,668 MB | **158–161 MB (~10x lower)** |
+| **Peak process count / wall time** | 13 processes / 94–107 s | **7 processes / 88–110 s (matching wall time)** |
+| **Default shell env & telemetry** | Full env inherited, telemetry on | **Scrubs `*_KEY` / `*_TOKEN` / `*_SECRET`, telemetry off** |
 
-- **~16x lower memory footprint.** On an identical fixed 4-node workflow DAG (3 parallel child agents + join), `mhc` peaked at **83–86 MB** of anonymous memory versus **1,356–1,398 MB** on `OmO` in the same wall time, running every DAG child in-process inside one address space rather than spawning a separate V8/Node runtime per child. Method, raw numbers and reproduction steps: [docs/memory-benchmark.md](docs/memory-benchmark.md).
-- **Standalone native core binary.** No Node, Bun or npm required for core agent operation (the code-execution eval tool needs [Bun](https://bun.sh), and external extension installation via `mhc install` uses `npm`).
+- **~16x lower memory footprint.** On an identical fixed workflow DAG (3 parallel child agents + join), in a historical cgroup v2 measurement (`2026-10-19`), `mhc` peaked at **83–86 MB** of anonymous memory versus **1,356–1,398 MB** on `OmO` in the same wall time. Method, caveats, raw numbers and how to rerun it on the current build: [docs/memory-benchmark.md](docs/memory-benchmark.md).
+- **Standalone native core binary.** No Node, Bun or npm required for core agent operation (the code-execution eval tool needs [Bun](https://bun.sh), and external package installation via `mhc install` uses `npm`).
 - **Drop-in `~/.omo` compatibility.** Reads the exact same `~/.omo` config (`omo.jsonc`, `agent/settings.json`), models, credentials (`auth.json`) and agent definitions as `OmO`.
 - **Same experience as `OmO on senpi`.** Ported file by file from upstream TypeScript and checked against upstream-generated golden fixtures, matching TUI layout, keybindings and runtime behavior.
 - **Built-in multi-agent toolset.** Subagents, `ultrawork` / `ulw-loop` workflows, long-term memory, LSP, `ast-grep` tools and MCP server, web search and builtin skills ship in the release; the external `ast-grep` binary is installed separately.
@@ -63,9 +64,9 @@ If you are upgrading from earlier versions of mhc or OmO and want to restore ups
 
 ## Install
 
-Supported platforms: **Linux x86_64**, **Linux aarch64 (ARM64)**, **macOS Apple Silicon (aarch64)**, **macOS x86_64 (Intel)**, and **Windows x86_64**.
+Prebuilt release targets: **Linux x86_64**, **macOS Apple Silicon (`aarch64`)**, and **Windows x86_64** (on other platforms such as Intel macOS or Linux ARM64, [build from source](#build-from-source)).
 
-Release archives are signed with [minisign](https://jedisct1.github.io/minisign/) and published with GitHub build provenance attestations. When `minisign` is installed on PATH, the install script automatically verifies the release signature against mhc's embedded public key (`mhc-release.pub`). GitHub build provenance can also be verified with `gh attestation verify`.
+Every release archive ships with a SHA-256 checksum (`.sha256`) and a [minisign](https://jedisct1.github.io/minisign/) signature (`.minisig`). When `minisign` is installed on `PATH`, the install script automatically verifies the release signature against mhc's pinned public key (`mhc-release.pub`).
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Indosaram/mhc/main/install.sh | sh
@@ -81,7 +82,7 @@ irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
 
 ## Updating
 
-`mhc` includes built-in native self-update that downloads the complete release package, verifies SHA256 checksums and minisign cryptographic signatures against the embedded release key, and atomically replaces the installation while preserving user state (`~/.omo/agent`):
+`mhc` includes built-in native self-update that downloads the complete release package, verifies SHA-256 checksums and minisign cryptographic signatures against the embedded release key, and atomically replaces the installation while preserving user state (`~/.omo/agent`):
 
 ```bash
 mhc update           # Check and upgrade to the latest release
@@ -105,7 +106,7 @@ mhc "Explain how this repository is organized"   # start with a prompt
 mhc -p "List all .rs files in src/"              # run once and exit
 mhc --model sonnet:high                          # pick a model and thinking level
 mhc --continue                                   # continue the last session
-mhc doctor                                       # check environment, auth, and tool health
+mhc doctor                                       # inspect loaded config files, profile, and resolved startup model
 ```
 
 More: [CLI reference](docs/cli.md) · [Configuration](docs/configuration.md) · `mhc --help`
