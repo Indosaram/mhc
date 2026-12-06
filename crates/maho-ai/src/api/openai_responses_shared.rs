@@ -1319,7 +1319,7 @@ async fn read_chunk(
                 .map_err(|error| ResponsesStreamError::new(error.to_string())),
         };
     }
-    match tokio::time::timeout(
+    match crate::wasm_rt::timeout(
         Duration::from_millis(RESPONSES_COMPLETION_GRACE_MS),
         body.next(),
     )

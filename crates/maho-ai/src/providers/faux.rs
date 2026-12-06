@@ -583,7 +583,7 @@ async fn schedule_chunk(
     match tokens_per_second {
         Some(rate) if rate > 0.0 => {
             let delay_ms = (estimate_tokens(chunk) as f64 / rate) * 1000.0;
-            tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
+            crate::wasm_rt::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
         }
         _ => tokio::task::yield_now().await,
     }
