@@ -188,7 +188,7 @@ pub fn stream_proxy(
             Ok(())
         })
     }));
-    let task = tokio::spawn(async move {
+    let task = maho_ai::wasm_rt::spawn(async move {
         tokio::select! {
             biased;
             _ = signal.cancelled() => {},

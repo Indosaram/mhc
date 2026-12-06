@@ -35,7 +35,7 @@ pub async fn wait_until(not_before: i64, signal: &AbortSignal) -> Result<(), Abo
             () = signal.cancelled() => {
                 return Err(signal.reason().unwrap_or_else(AbortReason::dom_default));
             }
-            () = tokio::time::sleep(Duration::from_millis(capped)) => {}
+            () = maho_ai::wasm_rt::sleep(Duration::from_millis(capped)) => {}
         }
     }
 }

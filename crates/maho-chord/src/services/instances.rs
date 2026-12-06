@@ -224,7 +224,7 @@ impl<T: InstanceDirectoryEntry + 'static> InstanceDirectory<T> {
                     }
                 }
                 None => {
-                    tokio::spawn(async move {
+                    crate::wasm_rt::spawn(async move {
                         if let Err(error) = future.await
                             && !context.abort_signal().is_some_and(|s| s.aborted())
                         {

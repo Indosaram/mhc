@@ -2552,7 +2552,7 @@ async fn send_request(
     options: &StreamOptions,
     api_key: Option<&str>,
     prepared: &PreparedRequest,
-) -> Result<reqwest::Response, AnthropicStreamError> {
+) -> Result<crate::utils::http_client::HttpResponse, AnthropicStreamError> {
     let base_url = client.base_url.trim_end_matches('/');
     let url = format!("{base_url}/v1/messages");
     // PERF-DIVERGENCE(senpi anthropic.ts): upstream builds a new SDK client per request but Bun fetch shares a keep-alive agent; this port reuses one pooled reqwest client. Requests are identical.
@@ -2591,7 +2591,7 @@ async fn send_request(
         get_anthropic_compat(model).supports_gzip_request_body,
     );
     let timeout_ms = options.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-    match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), request).await {
+    match crate::wasm_rt::timeout(std::time::Duration::from_millis(timeout_ms), request).await {
         Err(_) => Err(AnthropicStreamError::Network {
             message: format!("Request timed out after {timeout_ms}ms"),
             timeout: true,
@@ -2614,7 +2614,9 @@ fn js_to_string(value: &Value) -> String {
     }
 }
 
-async fn classify_response_failure(response: reqwest::Response) -> AnthropicStreamError {
+async fn classify_response_failure(
+    response: crate::utils::http_client::HttpResponse,
+) -> AnthropicStreamError {
     let status = response.status().as_u16();
     let headers = response.headers().clone();
     let text = response.text().await.unwrap_or_default();
@@ -3231,7 +3233,7 @@ async fn attempt_request(
     options: &StreamOptions,
     api_key: Option<&str>,
     replay: RequestReplay<'_>,
-) -> Result<(PreparedRequest, reqwest::Response), AnthropicStreamError> {
+) -> Result<(PreparedRequest, crate::utils::http_client::HttpResponse), AnthropicStreamError> {
     let RequestReplay {
         unsigned_thinking: unsigned_thinking_replay,
         fallback_key,
@@ -3830,7 +3832,7 @@ pub fn stream(
     let model = model.clone();
     let context = context.clone();
     let options = options.unwrap_or_default();
-    tokio::spawn(async move { run_stream(model, context, options, sink).await });
+    crate::wasm_rt::spawn_detached(async move { run_stream(model, context, options, sink).await });
     stream
 }
 

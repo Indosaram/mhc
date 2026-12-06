@@ -57,10 +57,7 @@ pub trait OAuthTransport: Send + Sync {
 }
 
 pub fn system_now_ms() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as f64)
-        .unwrap_or(0.0)
+    crate::wasm_rt::now_ms() as f64
 }
 
 pub struct ReqwestTransport {
@@ -91,39 +88,101 @@ impl OAuthTransport for ReqwestTransport {
         if let Err(reason) = signal.throw_if_aborted() {
             anyhow::bail!("{reason}");
         }
-        let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
-        let mut builder = self.client.request(method, &request.url);
-        for (key, value) in &request.headers {
-            builder = builder.header(key, value);
-        }
-        if let Some(body) = &request.body {
-            builder = builder.body(body.clone());
-        }
-        if let Some(timeout_ms) = request.timeout_ms {
-            builder = builder.timeout(Duration::from_millis(timeout_ms));
-        }
-        let response = tokio::select! {
-            biased;
-            () = signal.cancelled() => anyhow::bail!("{}", signal.reason().unwrap_or_else(AbortReason::dom_default)),
-            result = builder.send() => result?,
-        };
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .map(|(key, value)| {
-                (
-                    key.as_str().to_string(),
-                    value.to_str().unwrap_or_default().to_string(),
-                )
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
+            let mut builder = self.client.request(method, &request.url);
+            for (key, value) in &request.headers {
+                builder = builder.header(key, value);
+            }
+            if let Some(body) = &request.body {
+                builder = builder.body(body.clone());
+            }
+            if let Some(timeout_ms) = request.timeout_ms {
+                builder = builder.timeout(Duration::from_millis(timeout_ms));
+            }
+            let response = tokio::select! {
+                biased;
+                () = signal.cancelled() => anyhow::bail!("{}", signal.reason().unwrap_or_else(AbortReason::dom_default)),
+                result = builder.send() => result?,
+            };
+            let status = response.status().as_u16();
+            let headers = response
+                .headers()
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.as_str().to_string(),
+                        value.to_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+            let body = response.text().await?;
+            Ok(HttpResponse {
+                status,
+                body,
+                headers,
             })
-            .collect();
-        let body = response.text().await?;
-        Ok(HttpResponse {
-            status,
-            body,
-            headers,
-        })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = Duration::ZERO;
+            let client = self.client.clone();
+            let sig = signal.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<HttpResponse>>();
+            crate::wasm_rt::spawn_detached(async move {
+                let res = async {
+                    let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
+                    let mut builder = client.request(method, &request.url);
+                    for (key, value) in &request.headers {
+                        builder = builder.header(key, value);
+                    }
+                    if let Some(body) = &request.body {
+                        builder = builder.body(body.clone());
+                    }
+                    let send_fut = async {
+                        let response = builder.send().await?;
+                        let status = response.status().as_u16();
+                        let headers = response
+                            .headers()
+                            .iter()
+                            .map(|(key, value)| {
+                                (
+                                    key.as_str().to_string(),
+                                    value.to_str().unwrap_or_default().to_string(),
+                                )
+                            })
+                            .collect();
+                        let body = response.text().await?;
+                        Ok::<HttpResponse, anyhow::Error>(HttpResponse {
+                            status,
+                            body,
+                            headers,
+                        })
+                    };
+                    match request.timeout_ms {
+                        Some(ms) => {
+                            match crate::wasm_rt::timeout(Duration::from_millis(ms), send_fut).await
+                            {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    anyhow::bail!("OAuth HTTP request timed out after {ms}ms")
+                                }
+                            }
+                        }
+                        None => send_fut.await,
+                    }
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    () = sig.cancelled() => Err(anyhow::anyhow!("{}", sig.reason().unwrap_or_else(AbortReason::dom_default))),
+                    r = res => r,
+                };
+                let _ = tx.send(outcome);
+            });
+            rx.await
+                .map_err(|_| anyhow::anyhow!("OAuth HTTP task cancelled"))?
+        }
     }
 }
 

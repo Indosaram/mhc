@@ -248,7 +248,7 @@ async fn policy_sleep(delay_ms: u64, signal: Option<&AbortSignal>) -> bool {
     match signal {
         Some(signal) => sleep(delay_ms, signal).await.is_ok(),
         None => {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            crate::wasm_rt::sleep(std::time::Duration::from_millis(delay_ms)).await;
             true
         }
     }

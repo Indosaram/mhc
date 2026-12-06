@@ -6,6 +6,7 @@ pub mod header_protection;
 pub mod lexical_context;
 pub mod lexical_spans;
 pub mod prepare;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tree_sitter;
 pub mod types;
 

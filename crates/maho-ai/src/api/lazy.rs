@@ -43,7 +43,7 @@ impl Drop for LazyStream {
             return;
         }
         let stream = self.stream.clone();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             if let Err(error) = stream.cancel().await {
                 stream.fail(error);
             }
@@ -97,7 +97,7 @@ pub(crate) fn lazy_stream_typed_with_guard(
     }));
     let forwarding = outer.clone();
     let error_model = model.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         let _guard = guard;
         let setup_result = {
             tokio::pin!(setup);

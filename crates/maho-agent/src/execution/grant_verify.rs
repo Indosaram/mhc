@@ -226,13 +226,9 @@ impl GrantVerifier for DefaultGrantVerifier {
 }
 
 pub fn create_grant_verifier(options: GrantVerifierOptions) -> Arc<DefaultGrantVerifier> {
-    let now = options.now.unwrap_or_else(|| {
-        Arc::new(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64)
-        })
-    });
+    let now = options
+        .now
+        .unwrap_or_else(|| Arc::new(maho_ai::wasm_rt::now_ms));
     Arc::new(DefaultGrantVerifier {
         self_id: options.self_id,
         workspaces: options.workspaces,

@@ -113,7 +113,7 @@ pub fn agent_loop(
         Box::pin(async {})
     });
     let end_stream = stream.clone();
-    tokio::spawn(async move {
+    maho_ai::wasm_rt::spawn(async move {
         match run_agent_loop(prompts, context, config, emit, signal, stream_fn).await {
             Ok(messages) => end_stream.end(Some(messages)),
             Err(err) => end_stream.fail(StreamError::new(err.to_string())),
@@ -148,7 +148,7 @@ pub fn agent_loop_continue(
         Box::pin(async {})
     });
     let end_stream = stream.clone();
-    tokio::spawn(async move {
+    maho_ai::wasm_rt::spawn(async move {
         match run_agent_loop_continue(context, config, emit, signal, stream_fn).await {
             Ok(messages) => end_stream.end(Some(messages)),
             Err(err) => end_stream.fail(StreamError::new(err.to_string())),
@@ -1727,7 +1727,7 @@ fn normalize_timeout_ms(timeout_ms: Option<u64>) -> Option<u64> {
 }
 
 struct PreStreamBound {
-    started_at: tokio::time::Instant,
+    started_at: maho_ai::wasm_rt::MonotonicInstant,
     start_timeout_ms: Option<u64>,
     idle_timeout_ms: Option<u64>,
 }
@@ -1735,7 +1735,7 @@ struct PreStreamBound {
 impl PreStreamBound {
     fn new(start_timeout_ms: Option<u64>, idle_timeout_ms: Option<u64>) -> Self {
         Self {
-            started_at: tokio::time::Instant::now(),
+            started_at: maho_ai::wasm_rt::MonotonicInstant::now(),
             start_timeout_ms: normalize_timeout_ms(start_timeout_ms),
             idle_timeout_ms: normalize_timeout_ms(idle_timeout_ms),
         }
@@ -1761,11 +1761,11 @@ impl PreStreamBound {
             Some(ms) => Some(self.started_at + Duration::from_millis(ms)),
             None => self
                 .idle_timeout_ms
-                .map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms)),
+                .map(|ms| maho_ai::wasm_rt::MonotonicInstant::now() + Duration::from_millis(ms)),
         };
         let raced = async {
             match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, work).await,
+                Some(deadline) => maho_ai::wasm_rt::timeout_at(deadline, work).await,
                 None => Ok(work.await),
             }
         };
@@ -1878,7 +1878,7 @@ impl AssistantEventReader {
         } else {
             self.idle_timeout_ms
         };
-        let read_started_at = tokio::time::Instant::now();
+        let read_started_at = maho_ai::wasm_rt::MonotonicInstant::now();
         let result = match read_timeout_ms {
             Some(timeout_ms) => {
                 self.read_with_timeout(timeout_ms.saturating_sub(self.silent_ms).max(1), window_ms)
@@ -1928,10 +1928,12 @@ impl AssistantEventReader {
         timeout_ms: u64,
         window_ms: Option<u64>,
     ) -> Result<Option<AssistantRecord>, AgentStreamError> {
-        let mut deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut deadline =
+            maho_ai::wasm_rt::MonotonicInstant::now() + Duration::from_millis(timeout_ms);
         let mut seen_chunks = self.stream.provider_chunk_count();
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining =
+                deadline.saturating_duration_since(maho_ai::wasm_rt::MonotonicInstant::now());
             let signal = self.signal.clone();
             let abort_future = async move {
                 match signal {
@@ -1944,13 +1946,13 @@ impl AssistantEventReader {
                 _ = abort_future => {
                     return Err(abort_error(self.signal.as_ref()));
                 }
-                _ = tokio::time::sleep(remaining) => {
+                _ = maho_ai::wasm_rt::sleep(remaining) => {
                     // A provider executing a server-requested tool locally (Cursor's
                     // exec channel) legitimately emits no events while the tool runs.
                     // That silence is tracked as local work on the stream; re-arm the
                     // idle bound instead of killing a healthy request.
                     if self.stream.has_pending_local_work() {
-                        deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+                        deadline = maho_ai::wasm_rt::MonotonicInstant::now() + Duration::from_millis(timeout_ms);
                         continue;
                     }
                     // A keepalive frame carries no content, so the adapter emits no public
@@ -1959,13 +1961,13 @@ impl AssistantEventReader {
                     let chunks = self.stream.provider_chunk_count();
                     if chunks != seen_chunks {
                         seen_chunks = chunks;
-                        deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+                        deadline = maho_ai::wasm_rt::MonotonicInstant::now() + Duration::from_millis(timeout_ms);
                         continue;
                     }
                     if let (Some(liveness), Some(win_ms)) = (&self.liveness, window_ms) {
                         match liveness.on_silence_deadline(win_ms) {
                             SilenceDeadlineVerdict::Extend { delay_ms } => {
-                                deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+                                deadline = maho_ai::wasm_rt::MonotonicInstant::now() + Duration::from_millis(delay_ms);
                                 continue;
                             }
                             SilenceDeadlineVerdict::KeepAliveExhausted(keep_err) => {
@@ -2486,7 +2488,7 @@ async fn execute_prepared_tool_call_with_update(
     let (update_tx, mut update_rx) =
         tokio::sync::mpsc::unbounded_channel::<maho_ai::types::BoxFuture<'static, ()>>();
     let update_sender = Arc::new(Mutex::new(Some(update_tx)));
-    let update_drainer = tokio::spawn(async move {
+    let update_drainer = maho_ai::wasm_rt::spawn(async move {
         while let Some(update) = update_rx.recv().await {
             update.await;
         }
@@ -2535,7 +2537,7 @@ async fn execute_prepared_tool_call_with_update(
     // The execution is detached so a losing abort race leaves it running, as the TS
     // `Promise.race` does (the abandoned promise keeps executing there).
     let (sender, receiver) = oneshot::channel();
-    tokio::spawn(async move {
+    maho_ai::wasm_rt::spawn(async move {
         let result = execution.await;
         let _ = sender.send(result);
     });

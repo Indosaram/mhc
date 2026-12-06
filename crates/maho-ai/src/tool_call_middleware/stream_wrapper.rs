@@ -31,7 +31,7 @@ pub fn wrap_stream_with_tool_call_middleware(
         })
     }));
 
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         let mut parser = protocol.create_stream_parser(tools, None);
         let mut projection: Option<StreamMessageProjection> = None;
         let mut saw_tool_call = false;

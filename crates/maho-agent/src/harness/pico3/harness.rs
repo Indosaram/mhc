@@ -1468,7 +1468,7 @@ impl<H: 'static, Tx: TaskTx + ?Sized> Runtime<H, Tx> for HostRuntime<H, Tx> {
         Box::pin(async move {
             super::session::check_abort(ctx)?;
             let delay =
-                tokio::time::sleep(Duration::from_millis(until_ms.saturating_sub(self.now())));
+                maho_ai::wasm_rt::sleep(Duration::from_millis(until_ms.saturating_sub(self.now())));
             if let Some(signal) = ctx.abort_signal() {
                 tokio::select! { biased; () = signal.cancelled() => Err(Error::Forbidden("sleep aborted".into())), () = delay => Ok(()) }
             } else {

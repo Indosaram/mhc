@@ -376,9 +376,24 @@ pub fn ollama_provider(
             let credential = context.credential.clone();
             let signal = context.signal.clone();
             let stored = context.stored.clone();
-            Box::pin(
-                async move { fetch_ollama_models(&host, &fetch, credential, signal, stored).await },
-            )
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Box::pin(async move {
+                    fetch_ollama_models(&host, &fetch, credential, signal, stored).await
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Box::pin(async move {
+                    crate::wasm_rt::spawn(async move {
+                        fetch_ollama_models(&host, &fetch, credential, signal, stored).await
+                    })
+                    .await
+                    .map_err(|error| {
+                        ModelsError::new(ModelsErrorCode::ModelSource, error.to_string())
+                    })?
+                })
+            }
         })
     };
     create_provider(CreateProviderOptions {

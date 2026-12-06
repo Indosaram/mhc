@@ -1,47 +1,6 @@
 //! The schema of `admit_external_message`, a relayed peer-agent message admitted as a delivery (senpi#6233).
 
-use crate::method_classes_schema_fields::{
-    Schema, id_schema, literals_schema, opt, pos_int_schema, req, session_schema, str_schema,
-    strict_object_schema,
-};
-
-fn delivery_sender_schema() -> Schema {
-    Schema::Union(vec![
-        strict_object_schema(vec![
-            req("kind", Schema::LiteralStr("agent")),
-            req("session_id", id_schema()),
-            opt("name", id_schema()),
-        ]),
-        strict_object_schema(vec![
-            req("kind", Schema::LiteralStr("command_line")),
-            opt("user", id_schema()),
-        ]),
-        strict_object_schema(vec![
-            req("kind", Schema::LiteralStr("external")),
-            req("platform", id_schema()),
-            opt("author", id_schema()),
-        ]),
-    ])
-}
-
-pub fn delivery_record_schemas() -> Vec<(&'static str, Schema)> {
-    vec![(
-        "admit_external_message",
-        session_schema(
-            "admit_external_message",
-            vec![
-                req("deliveryId", id_schema()),
-                req("text", str_schema()),
-                opt("sender", delivery_sender_schema()),
-                opt("displayText", str_schema()),
-                req("deliverAs", literals_schema(&["steer", "followUp"])),
-                opt("expectedTurnId", id_schema()),
-                opt("whenIdle", literals_schema(&["start", "queue"])),
-                opt("chainCount", pos_int_schema()),
-            ],
-        ),
-    )]
-}
+pub use maho_rpc_proto::method_classes_schema_delivery::*;
 
 #[cfg(test)]
 mod tests {

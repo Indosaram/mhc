@@ -39,7 +39,7 @@ struct StartupOwnership(Option<Arc<FacetKernel>>);
 impl Drop for StartupOwnership {
     fn drop(&mut self) {
         if let Some(kernel) = self.0.take() {
-            drop(tokio::spawn(async move {
+            drop(crate::wasm_rt::spawn(async move {
                 for error in kernel.terminate(&[]).await {
                     (kernel.report)(error);
                 }

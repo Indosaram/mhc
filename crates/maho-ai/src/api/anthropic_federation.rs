@@ -1,10 +1,14 @@
 use crate::types::{Model, StreamOptions};
 use crate::utils::provider_env::get_provider_env_value;
+#[cfg(not(target_arch = "wasm32"))]
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::LazyLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct Federation {
     base_url: String,
     organization: String,
@@ -14,12 +18,14 @@ pub(super) struct Federation {
     service_account: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct CachedToken {
     config: Federation,
     token: String,
     expires: Instant,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static TOKEN: LazyLock<tokio::sync::Mutex<Option<CachedToken>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(None));
 
@@ -43,6 +49,16 @@ pub(super) fn resolve(
     })
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn token(
+    _config: &Federation,
+    _options: &StreamOptions,
+    _force: bool,
+) -> Result<String, String> {
+    Err("Anthropic OIDC federation token file is unavailable on wasm32".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) async fn token(
     config: &Federation,
     options: &StreamOptions,
@@ -89,16 +105,17 @@ pub(super) async fn token(
                 .build()
                 .map_err(|error| error.to_string())?,
         );
-        let response = client
-            .post(format!("{}/v1/oauth/token", config.base_url))
-            .header(
-                "anthropic-beta",
-                "oauth-2025-04-20,oidc-federation-2026-04-01",
-            )
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| format!("Anthropic token exchange: {error}"))?;
+        let response = crate::utils::http_client::send_http_request(
+            client
+                .post(format!("{}/v1/oauth/token", config.base_url))
+                .header(
+                    "anthropic-beta",
+                    "oauth-2025-04-20,oidc-federation-2026-04-01",
+                )
+                .json(&body),
+        )
+        .await
+        .map_err(|error| format!("Anthropic token exchange: {error}"))?;
         let status = response.status();
         if !status.is_success() {
             return Err(format!(
@@ -106,7 +123,10 @@ pub(super) async fn token(
             ));
         }
         if response
-            .content_length()
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
             .is_some_and(|length| length > 1024 * 1024)
         {
             return Err("Anthropic token response exceeds 1 MiB".into());

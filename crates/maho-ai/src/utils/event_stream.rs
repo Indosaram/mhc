@@ -192,7 +192,7 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
                     .take();
                 let stream = self.clone();
                 let (completed, completion) = watch::channel(None);
-                tokio::spawn(async move {
+                crate::wasm_rt::spawn(async move {
                     let result = match handler {
                         Some(handler) => handler().await,
                         None => Ok(()),
@@ -220,7 +220,7 @@ impl<T: Clone + Send + 'static, R: Clone + Send + 'static> EventStream<T, R> {
 
     /// Join the owned relay after its cancellation handler, including terminal streams.
     /// Install the handler first and attach the task before exposing the stream.
-    pub fn set_cancellation_task(&self, task: tokio::task::JoinHandle<()>) {
+    pub fn set_cancellation_task(&self, task: crate::wasm_rt::TaskHandle<()>) {
         let handler = self
             .inner
             .cancellation_handler

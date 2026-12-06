@@ -72,7 +72,7 @@ pub fn validate_timeout(timeout: Option<f64>) -> Result<(), String> {
 }
 struct UpdateState {
     view: Option<ShellOutputView>,
-    last_checkpoint_at: tokio::time::Instant,
+    last_checkpoint_at: maho_ai::wasm_rt::MonotonicInstant,
     last_checkpoint: Option<String>,
     accepting: bool,
 }
@@ -116,7 +116,7 @@ pub fn create_bash_tool<T: HasExecutionToolContext>(
                 }
                 let state = Arc::new(Mutex::new(UpdateState {
                     view: None,
-                    last_checkpoint_at: tokio::time::Instant::now(),
+                    last_checkpoint_at: maho_ai::wasm_rt::MonotonicInstant::now(),
                     last_checkpoint: None,
                     accepting: true,
                 }));
@@ -159,7 +159,7 @@ pub fn create_bash_tool<T: HasExecutionToolContext>(
                                 }
                                 snapshot.details = Value::Object(details);
                                 let encoded = snapshot.details.to_string() + &view.text;
-                                let now = tokio::time::Instant::now();
+                                let now = maho_ai::wasm_rt::MonotonicInstant::now();
                                 let checkpoint =
                                     now.duration_since(state.last_checkpoint_at).as_millis()
                                         >= 2000

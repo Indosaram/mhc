@@ -1017,7 +1017,7 @@ pub fn stream(
         })
     }));
     let sink = stream.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         run_stream(model, context, options, sink).await;
         combined.cleanup();
     });
@@ -1145,11 +1145,13 @@ async fn drive(
 
     let timeout_ms = options.request.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let request = client.post(&url).headers(headers).body(body);
-    let response =
-        tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), request.send())
-            .await
-            .map_err(|_| MistralError::Message("Request was aborted".into()))?
-            .map_err(|error| MistralError::Message(error.to_string()))?;
+    let response = crate::wasm_rt::timeout(
+        std::time::Duration::from_millis(timeout_ms),
+        crate::utils::http_client::send_http_request(request),
+    )
+    .await
+    .map_err(|_| MistralError::Message("Request was aborted".into()))?
+    .map_err(|error| MistralError::Message(error.to_string()))?;
 
     options
         .request

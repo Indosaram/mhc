@@ -8,7 +8,7 @@ pub async fn sleep(ms: u64, signal: &AbortSignal) -> Result<(), AbortReason> {
     tokio::select! {
         biased;
         () = signal.cancelled() => Err(signal.reason().unwrap_or_else(AbortReason::dom_default)),
-        () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
+        () = crate::wasm_rt::sleep(Duration::from_millis(ms)) => Ok(()),
     }
 }
 

@@ -102,13 +102,18 @@ pub fn kill_known_tree(root_pid: u32) -> usize {
     for pid in remaining {
         args.extend(["/PID".to_owned(), pid.to_string()]);
     }
-    let rendered: Vec<&str> = args.iter().map(String::as_str).collect();
-    let _ = super::nodejs::run_command_bounded(
-        "taskkill.exe",
-        &rendered,
-        std::time::Duration::from_secs(5),
-        16 * 1024 * 1024,
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let rendered: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = super::nodejs::run_command_bounded(
+            "taskkill.exe",
+            &rendered,
+            std::time::Duration::from_secs(5),
+            16 * 1024 * 1024,
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = &args;
     terminated
 }
 

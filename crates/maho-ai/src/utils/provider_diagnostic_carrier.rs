@@ -18,9 +18,13 @@ pub fn diagnostic_from_transport(error: &(dyn Error + 'static)) -> Option<Provid
                 _ => None,
             }
         } else if let Some(error) = source.downcast_ref::<reqwest::Error>() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let is_transport = error.is_connect() || error.is_body();
+            #[cfg(target_arch = "wasm32")]
+            let is_transport = error.is_request() || error.is_body();
             if error.is_timeout() {
                 Some("APIConnectionTimeoutError")
-            } else if error.is_connect() || error.is_body() {
+            } else if is_transport {
                 Some("APIConnectionError")
             } else {
                 None

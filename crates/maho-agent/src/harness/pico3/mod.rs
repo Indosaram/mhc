@@ -1,5 +1,6 @@
 //! Experimental Pico3 modules; declaring them does not select the default harness.
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bash;
 pub mod bounded;
 pub mod chord;

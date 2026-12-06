@@ -340,23 +340,34 @@ impl ReliableTransport {
             handler
         };
 
-        static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        let rt = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
-            FALLBACK
-                .get_or_init(|| {
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()
-                        .expect("create transport delivery runtime")
-                })
-                .handle()
-                .clone()
-        });
-        let transport = self.clone();
-        rt.spawn(async move {
-            transport.deliver_loop(lane, handler).await;
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+            let rt = tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+                FALLBACK
+                    .get_or_init(|| {
+                        tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(1)
+                            .enable_all()
+                            .build()
+                            .expect("create transport delivery runtime")
+                    })
+                    .handle()
+                    .clone()
+            });
+            let transport = self.clone();
+            rt.spawn(async move {
+                transport.deliver_loop(lane, handler).await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = OnceLock::<()>::new();
+            let transport = self.clone();
+            maho_ai::wasm_rt::spawn_detached(async move {
+                transport.deliver_loop(lane, handler).await;
+            });
+        }
     }
 
     async fn deliver_loop(self, lane: String, handler: FrameHandler) {

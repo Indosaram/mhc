@@ -43,7 +43,7 @@ struct CaptureState {
     decoder_at_start: bool,
 }
 
-type CallbackTasks = Arc<Mutex<Vec<tokio::task::JoinHandle<Result<(), String>>>>>;
+type CallbackTasks = Arc<Mutex<Vec<maho_ai::wasm_rt::TaskHandle<Result<(), String>>>>>;
 
 /// `OutputCapture`: maintains and publishes one bounded shell-output view.
 pub struct OutputCapture {
@@ -128,12 +128,27 @@ impl OutputCapture {
                         return;
                     };
                     let future = on_update(update, publisher_context.clone());
+                    #[cfg(not(target_arch = "wasm32"))]
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         let on_error = callback_error.clone();
                         pending_callbacks
                             .lock()
                             .expect("callback tasks poisoned")
                             .push(handle.spawn(async move {
+                                let result = future.await;
+                                if let Err(message) = &result {
+                                    on_error(message.clone());
+                                }
+                                result
+                            }));
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let on_error = callback_error.clone();
+                        pending_callbacks
+                            .lock()
+                            .expect("callback tasks poisoned")
+                            .push(maho_ai::wasm_rt::spawn(async move {
                                 let result = future.await;
                                 if let Err(message) = &result {
                                     on_error(message.clone());
@@ -242,7 +257,7 @@ impl OutputCapture {
         let tasks = std::mem::take(&mut *self.callbacks.lock().expect("callback tasks poisoned"));
         let aborts: Vec<_> = tasks
             .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
+            .map(maho_ai::wasm_rt::TaskHandle::abort_handle)
             .collect();
         let settlement = async {
             for task in tasks {
@@ -250,7 +265,7 @@ impl OutputCapture {
             }
             Ok(())
         };
-        match tokio::time::timeout(std::time::Duration::from_millis(5000), settlement).await {
+        match maho_ai::wasm_rt::timeout(std::time::Duration::from_millis(5000), settlement).await {
             Ok(result) => {
                 if result.is_err() {
                     for task in aborts {

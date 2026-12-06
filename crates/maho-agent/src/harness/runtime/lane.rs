@@ -1265,7 +1265,7 @@ impl Lane {
                     if installed {
                         let lane = self.clone();
                         let running = drive.clone();
-                        tokio::spawn(async move {
+                        maho_ai::wasm_rt::spawn(async move {
                             let outcome =
                                 super::drive::drive_operation(lane.as_ref(), running.as_ref())
                                     .await;

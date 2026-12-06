@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use maho_ai::types::BoxFuture;
 
@@ -30,15 +30,13 @@ pub type BunTimerHost = TokioTimerHost;
 const DEFAULT_MAX_DELAY_MS: i64 = 60_000;
 
 fn default_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    maho_ai::wasm_rt::now_ms()
 }
 
 fn default_set_timer() -> SetTimer {
     Arc::new(|callback: TimerCallback, ms: u64| {
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+        let handle = maho_ai::wasm_rt::spawn(async move {
+            maho_ai::wasm_rt::sleep(Duration::from_millis(ms)).await;
             callback().await;
         });
         Arc::new(move || handle.abort())

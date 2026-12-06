@@ -78,7 +78,7 @@ pub fn wrap_stream_with_invoke_recovery(
         Arc::new(|tools| create_antml_invoke_recovery_stream_parser(tools, None))
     });
 
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         let mut projection: Option<StreamMessageProjection> = None;
         let mut native_projection: Option<RecoveryNativeProjection> = None;
         let mut text_projection: Option<RecoveryTextProjection> = None;

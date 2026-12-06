@@ -873,7 +873,7 @@ impl HarnessEventBus {
             worker_exited: AtomicBool::new(false),
         });
         let worker = inner.clone();
-        tokio::spawn(async move {
+        maho_ai::wasm_rt::spawn(async move {
             loop {
                 let job = {
                     let mut queue = worker
@@ -1047,7 +1047,7 @@ impl HarnessEventBus {
             if self.inner.worker_exited.load(Ordering::SeqCst) {
                 // The closed bus already drained every earlier job; run late jobs directly.
                 drop(queue);
-                tokio::spawn(job());
+                maho_ai::wasm_rt::spawn(job());
                 return;
             }
             queue.push_back(job);
@@ -1303,7 +1303,7 @@ impl<T: Clone + Send + Sync + 'static> BufferedEventWatcher<T> {
             state: Mutex::new(WatcherState::Buffering),
         });
         let worker = inner.clone();
-        tokio::spawn(async move {
+        maho_ai::wasm_rt::spawn(async move {
             loop {
                 if *worker
                     .state
