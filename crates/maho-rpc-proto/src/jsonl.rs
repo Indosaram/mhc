@@ -141,10 +141,12 @@ impl JsonlLineReader {
 }
 
 /// Handle for the reader task `attach_jsonl_line_reader` spawns. Dropping it stops reading.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct JsonlLineReaderTask {
     task: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl JsonlLineReaderTask {
     /// Stop the reader without waiting for the stream to end (senpi's returned detach function).
     pub fn detach(self) {
@@ -152,6 +154,7 @@ impl JsonlLineReaderTask {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for JsonlLineReaderTask {
     fn drop(&mut self) {
         self.task.abort();
@@ -163,6 +166,7 @@ impl Drop for JsonlLineReaderTask {
 /// `on_line` runs for every framed record as soon as its `\n` arrives (a trailing `\r` is dropped);
 /// `on_oversized` fires once when a record exceeds `max_line_length` UTF-16 code units and its
 /// remainder is discarded up to the next `\n`. A zero limit is rejected, exactly like the TS guard.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn attach_jsonl_line_reader<R, F, O>(
     stream: R,
     mut on_line: F,
@@ -204,6 +208,7 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn attached_reader_frames_lf_lines_and_discards_an_oversized_record() {
         use tokio::io::AsyncWriteExt;
@@ -232,6 +237,7 @@ mod tests {
         assert_eq!(oversized_rx.try_recv(), Ok(()));
         assert!(oversized_rx.try_recv().is_err());
     }
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn attached_reader_flushes_an_unterminated_record_at_eof() {
         use tokio::io::AsyncWriteExt;
@@ -251,6 +257,7 @@ mod tests {
         assert_eq!(lines_rx.recv().await, Some("{".into()));
         assert_eq!(lines_rx.recv().await, None);
     }
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn attached_reader_rejects_a_zero_limit() {
         let (client, host) = tokio::io::duplex(8);

@@ -804,7 +804,7 @@ impl RemoteServiceEndpoint {
                     mode,
                     Arc::new(move |update, context| {
                         let future = publish(id.clone(), update, context);
-                        tokio::spawn(async move {
+                        crate::wasm_rt::spawn(async move {
                             if let Err(error) = future.await {
                                 std::panic::panic_any(error);
                             }

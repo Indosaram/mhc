@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use maho_agent::durable::StoreSnapshot;
 use maho_ext_ferryx_agent_state::StateSink;
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
@@ -19,13 +20,13 @@ pub struct FxWasmHost {
 #[wasm_bindgen]
 impl FxWasmHost {
     #[wasm_bindgen(constructor)]
-    pub fn new(
-        on_jsonl_line: js_sys::Function,
-        on_agent_state: Option<js_sys::Function>,
-    ) -> Self {
+    pub fn new(on_jsonl_line: js_sys::Function, on_agent_state: Option<js_sys::Function>) -> Self {
         let emit_fn = SendJsCallback(on_jsonl_line);
         let emit: OutboundEmitter = Arc::new(move |record: Value| {
-            emit_fn.call_str(&record.to_string());
+            let line = maho_rpc_proto::jsonl::serialize_json_line(&record)
+                .map(|s| s.trim_end_matches('\n').to_owned())
+                .unwrap_or_else(|_| record.to_string());
+            emit_fn.call_str(&line);
         });
 
         let state_sink: Option<StateSink> = on_agent_state.map(|cb| {
@@ -67,6 +68,26 @@ impl FxWasmHost {
     #[wasm_bindgen(js_name = ingestLine)]
     pub fn ingest_line(&self, line: &str) {
         self.inner.ingest_line(line);
+    }
+
+    #[wasm_bindgen(js_name = exportSnapshot)]
+    pub async fn export_snapshot(&self) -> Result<String, JsValue> {
+        let snapshot = self
+            .inner
+            .export_snapshot()
+            .await
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        serde_json::to_string(&snapshot).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    #[wasm_bindgen(js_name = importSnapshot)]
+    pub async fn import_snapshot(&self, snapshot_json: &str) -> Result<(), JsValue> {
+        let snapshot: StoreSnapshot = serde_json::from_str(snapshot_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.inner
+            .import_snapshot(snapshot)
+            .await
+            .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     #[wasm_bindgen(js_name = capabilitiesJson)]

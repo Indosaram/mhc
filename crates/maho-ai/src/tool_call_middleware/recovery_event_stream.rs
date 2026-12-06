@@ -69,7 +69,7 @@ impl RecoveryCancellation {
                         .unwrap_or_else(|error| error.into_inner())
                         .take();
                     let (completed, completion) = watch::channel(false);
-                    tokio::spawn(async move {
+                    crate::wasm_rt::spawn(async move {
                         if let Some(handler) = handler {
                             handler().await;
                         }

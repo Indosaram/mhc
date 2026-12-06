@@ -1,4 +1,4 @@
-//! Receipt-backed owner memory ledger for `mhc-fx-wasm` (`memory_receipts`, `memory_forget`, `memory_correct`).
+//! Session-scoped receipt-backed owner memory ledger (`memory_receipts`, `memory_forget`, `memory_correct`).
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -58,13 +58,42 @@ impl OwnerMemoryLedger {
         receipt
     }
 
-    pub fn handle_request(&self, name: &str, data: &Value) -> Result<Value, (String, String)> {
+    /// Formats active receipts belonging to `durable_session_id` for injection into the
+    /// session's system prompt so `memory_forget` and `memory_correct` take immediate effect.
+    pub fn active_memory_prompt(&self, durable_session_id: &str) -> Option<String> {
+        let guard = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
+        let lines: Vec<String> = guard
+            .values()
+            .filter(|r| r.session_id == durable_session_id && r.status == ReceiptStatus::Active)
+            .map(|r| format!("- [{}] {}", r.receipt_id, r.content))
+            .collect();
+        if lines.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "<owner_memory>\n{}\n</owner_memory>",
+                lines.join("\n")
+            ))
+        }
+    }
+
+    /// Handles `memory_receipts`, `memory_forget`, and `memory_correct` strictly scoped
+    /// to `caller_durable_session_id` so multi-session hosts never leak or mutate foreign receipts.
+    pub fn handle_request(
+        &self,
+        caller_durable_session_id: &str,
+        name: &str,
+        data: &Value,
+    ) -> Result<Value, (String, String)> {
         match name {
             "memory_receipts" => {
                 let guard = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
                 let items: Vec<&MemoryReceipt> = guard
                     .values()
-                    .filter(|r| r.status == ReceiptStatus::Active)
+                    .filter(|r| {
+                        r.session_id == caller_durable_session_id
+                            && r.status == ReceiptStatus::Active
+                    })
                     .collect();
                 Ok(json!({ "receipts": items }))
             }
@@ -87,6 +116,14 @@ impl OwnerMemoryLedger {
                         format!("memory receipt '{receipt_id}' was not found"),
                     ));
                 };
+                if entry.session_id != caller_durable_session_id {
+                    return Err((
+                        "memory_scope_violation".to_owned(),
+                        format!(
+                            "memory receipt '{receipt_id}' does not belong to session '{caller_durable_session_id}'"
+                        ),
+                    ));
+                }
                 entry.status = ReceiptStatus::Forgotten;
                 Ok(json!({
                     "receiptId": receipt_id,
@@ -116,7 +153,7 @@ impl OwnerMemoryLedger {
                             "memory_correct requires non-empty replacement".to_owned(),
                         )
                     })?;
-                let session_id = {
+                {
                     let guard = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
                     let Some(existing) = guard.get(receipt_id) else {
                         return Err((
@@ -124,9 +161,16 @@ impl OwnerMemoryLedger {
                             format!("memory receipt '{receipt_id}' was not found"),
                         ));
                     };
-                    existing.session_id.clone()
-                };
-                let created = self.record_ingest(&session_id, replacement);
+                    if existing.session_id != caller_durable_session_id {
+                        return Err((
+                            "memory_scope_violation".to_owned(),
+                            format!(
+                                "memory receipt '{receipt_id}' does not belong to session '{caller_durable_session_id}'"
+                            ),
+                        ));
+                    }
+                }
+                let created = self.record_ingest(caller_durable_session_id, replacement);
                 let mut guard = self.receipts.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(existing) = guard.get_mut(receipt_id) {
                     existing.status = ReceiptStatus::Superseded;

@@ -171,9 +171,25 @@ pub fn bai_provider(
             let fetch = fetch.clone();
             let credential = context.credential.clone();
             let signal = context.signal.clone();
-            Box::pin(async move {
-                fetch_bai_models(&base_url, &catalog_by_id, &fetch, credential, &signal).await
-            })
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Box::pin(async move {
+                    fetch_bai_models(&base_url, &catalog_by_id, &fetch, credential, &signal).await
+                })
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Box::pin(async move {
+                    crate::wasm_rt::spawn(async move {
+                        fetch_bai_models(&base_url, &catalog_by_id, &fetch, credential, &signal)
+                            .await
+                    })
+                    .await
+                    .map_err(|error| {
+                        ModelsError::new(ModelsErrorCode::ModelSource, error.to_string())
+                    })?
+                })
+            }
         })
     };
 

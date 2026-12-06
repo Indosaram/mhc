@@ -25,7 +25,11 @@ pub mod runtime_build_id {
     pub fn parse_runtime_build_id(value: &Value) -> Option<&str> {
         let text = value.as_str()?;
         let hex_part = text.strip_prefix("sha256:")?;
-        (hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())).then_some(text)
+        (hex_part.len() == 64
+            && hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(text)
     }
 }
 

@@ -28,14 +28,14 @@ pub fn service_delivery_context() -> ContextRef {
 }
 fn default_reporter() -> ErrorHandler {
     Arc::new(|error| {
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             std::panic::panic_any(error);
         });
     })
 }
 pub(crate) fn report_error(report: &ErrorHandler, error: ServiceError) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| report(error))) {
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             std::panic::resume_unwind(panic);
         });
     }
@@ -137,7 +137,7 @@ impl<T: Send + Sync + 'static> Subscriber<T> {
                 }
                 ListenerPoll::Pending(future) => {
                     let subscriber = self.clone();
-                    tokio::spawn(async move {
+                    crate::wasm_rt::spawn(async move {
                         if let Err(error) = future.await {
                             report_error(&subscriber.report, error);
                         }

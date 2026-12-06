@@ -417,11 +417,12 @@ impl JsonlStorage {
         }
         let tmp = path.with_extension("jsonl.tmp");
         let result = (|| {
-            let mut file = File::create(&tmp).map_err(io)?;
-            for (record, _) in records.into_iter().skip(start) {
-                self.append(&mut file, &record)?;
+            {
+                let mut file = File::create(&tmp).map_err(io)?;
+                for (record, _) in records.into_iter().skip(start) {
+                    self.append(&mut file, &record)?;
+                }
             }
-            drop(file);
             self.files.borrow_mut().sticky.remove(&conversation_id);
             fs::rename(&tmp, &path).map_err(io)?;
             self.files

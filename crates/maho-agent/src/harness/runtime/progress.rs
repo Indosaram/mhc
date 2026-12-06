@@ -57,7 +57,7 @@ enum ProgressWrite<T> {
 pub struct ProgressChannel<T> {
     sender: Mutex<Option<tokio::sync::mpsc::UnboundedSender<ProgressWrite<T>>>>,
     latest: Arc<Mutex<Result<(), SessionError>>>,
-    drained: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    drained: tokio::sync::Mutex<Option<maho_ai::wasm_rt::TaskHandle<()>>>,
 }
 
 impl<T> ProgressChannel<T> {
@@ -110,7 +110,7 @@ fn open_progress<T: Send + 'static>(
     let context = drive.context.clone();
     let latest = Arc::new(Mutex::new(Ok(())));
     let settled = latest.clone();
-    let worker = tokio::spawn(async move {
+    let worker = maho_ai::wasm_rt::spawn(async move {
         while let Some(write) = receiver.recv().await {
             let item = match write {
                 ProgressWrite::Item(item) => item,

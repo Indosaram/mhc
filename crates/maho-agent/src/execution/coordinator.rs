@@ -411,7 +411,7 @@ impl BatchCoordinator for StoreBatchCoordinator {
                     let exec = (self.executor)(&call.executor);
                     let exec_ref = make_ref(call);
                     let tx_c = tx.clone();
-                    tokio::spawn(async move {
+                    maho_ai::wasm_rt::spawn(async move {
                         let res = exec.release(exec_ref).await;
                         let _ = tx_c.send((index, res));
                     });

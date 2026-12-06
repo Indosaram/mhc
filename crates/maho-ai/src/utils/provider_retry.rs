@@ -110,7 +110,7 @@ async fn abortable_sleep<E>(
     signal: Option<&AbortSignal>,
 ) -> Result<(), ProviderRetryError<E>> {
     let Some(signal) = signal else {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+        crate::wasm_rt::sleep(Duration::from_millis(ms)).await;
         return Ok(());
     };
     if signal.aborted() {
@@ -119,7 +119,7 @@ async fn abortable_sleep<E>(
     tokio::select! {
         biased;
         () = signal.cancelled() => Err(ProviderRetryError::Aborted),
-        () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
+        () = crate::wasm_rt::sleep(Duration::from_millis(ms)) => Ok(()),
     }
 }
 

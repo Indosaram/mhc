@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use maho_ai::types::BoxFuture;
 use serde_json::{Value, json};
@@ -28,9 +27,7 @@ use super::executor_types::{
 };
 
 fn default_clock() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
+    maho_ai::wasm_rt::now_ms()
 }
 
 fn key_id(key: &ExecutionKey) -> String {

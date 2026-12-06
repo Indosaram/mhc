@@ -171,13 +171,10 @@ pub async fn warm_prompt_cache_simple(
             let body = response.text().await.map_err(|error| error.to_string())?;
             return Err(format!("{status}: {body}"));
         }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|error| error.to_string())
+        response.json::<Value>().await
     };
     let timeout_ms = options.request.timeout_ms.unwrap_or(600_000);
-    let timed = tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), operation);
+    let timed = crate::wasm_rt::timeout(std::time::Duration::from_millis(timeout_ms), operation);
     let body = if let Some(signal) = &options.request.signal {
         crate::utils::abort::race_with_abort_signal(timed, signal)
             .await

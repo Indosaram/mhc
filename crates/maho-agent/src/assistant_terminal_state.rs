@@ -135,11 +135,7 @@ fn empty_usage() -> Usage {
 
 /// \`Date.now()\`.
 pub fn now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_millis() as i64,
-        Err(_) => 0,
-    }
+    maho_ai::wasm_rt::now_ms()
 }
 
 pub fn demote_tool_use_without_tool_calls(message: AssistantMessage) -> AssistantMessage {

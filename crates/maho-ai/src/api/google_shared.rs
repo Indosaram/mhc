@@ -1127,7 +1127,7 @@ pub struct GoogleStreamRequest<'a> {
 pub async fn post_stream_generate_content(
     http: &reqwest::Client,
     request: GoogleStreamRequest<'_>,
-) -> Result<reqwest::Response, GoogleRequestError> {
+) -> Result<crate::utils::http_client::HttpResponse, GoogleRequestError> {
     let mut builder = http
         .post(&request.url)
         .header("content-type", "application/json");
@@ -1149,9 +1149,7 @@ pub async fn post_stream_generate_content(
     }
     let body = serde_json::to_string(&request.body)
         .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
-    let response = builder
-        .body(body)
-        .send()
+    let response = crate::utils::http_client::send_http_request(builder.body(body))
         .await
         .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
     if !response.status().is_success() {
@@ -1219,7 +1217,9 @@ fn content_from_string(value: &Value) -> Value {
     }
 }
 
-async fn http_error_from_response(response: reqwest::Response) -> GoogleRequestError {
+async fn http_error_from_response(
+    response: crate::utils::http_client::HttpResponse,
+) -> GoogleRequestError {
     let status = response.status().as_u16();
     let status_text = response
         .status()
@@ -1364,13 +1364,15 @@ pub async fn resolve_application_default_credentials(
 async fn metadata_server_access_token(
     http: &reqwest::Client,
 ) -> Result<String, GoogleRequestError> {
-    let response = http
-        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+    let response = crate::utils::http_client::send_http_request(
+        http.get(
+            "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        )
         .header("Metadata-Flavor", "Google")
-        .timeout(std::time::Duration::from_secs(3))
-        .send()
-        .await
-        .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+        .timeout(std::time::Duration::from_secs(3)),
+    )
+    .await
+    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
     if !response.status().is_success() {
         return Err(http_error_from_response(response).await);
     }
@@ -1469,13 +1471,13 @@ async fn refresh_authorized_user_token(
         )
         .append_pair("grant_type", "refresh_token")
         .finish();
-    let response = http
-        .post("https://oauth2.googleapis.com/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+    let response = crate::utils::http_client::send_http_request(
+        http.post("https://oauth2.googleapis.com/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body),
+    )
+    .await
+    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
     read_token_response(response).await
 }
 
@@ -1494,18 +1496,18 @@ async fn service_account_access_token(
         .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
         .append_pair("assertion", &assertion)
         .finish();
-    let response = http
-        .post(&token_uri)
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(body)
-        .send()
-        .await
-        .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
+    let response = crate::utils::http_client::send_http_request(
+        http.post(&token_uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body),
+    )
+    .await
+    .map_err(|error| GoogleRequestError::Message(error.to_string()))?;
     read_token_response(response).await
 }
 
 async fn read_token_response(
-    response: reqwest::Response,
+    response: crate::utils::http_client::HttpResponse,
 ) -> Result<(String, u64), GoogleRequestError> {
     if !response.status().is_success() {
         return Err(http_error_from_response(response).await);
@@ -1564,6 +1566,14 @@ fn base64_url_bytes(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+#[cfg(target_arch = "wasm32")]
+fn sign_rs256(_private_key_pem: &str, _message: &[u8]) -> Result<Vec<u8>, GoogleRequestError> {
+    Err(GoogleRequestError::Message(
+        "GCP service-account RSA signing requires a native host".to_owned(),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn sign_rs256(private_key_pem: &str, message: &[u8]) -> Result<Vec<u8>, GoogleRequestError> {
     use base64::Engine;
     let der = private_key_pem

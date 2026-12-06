@@ -2959,6 +2959,7 @@ dependencies = [
  "tree-sitter-typescript",
  "unicode-normalization",
  "uuid",
+ "wasm-bindgen-futures",
  "winsafe",
 ]
 
@@ -2992,6 +2993,7 @@ dependencies = [
  "http",
  "idna",
  "indexmap",
+ "js-sys",
  "maho-chord",
  "maho-test-support",
  "pretty_assertions",
@@ -3018,6 +3020,8 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "webpki-roots 1.0.5",
  "zstd",
 ]
@@ -3069,6 +3073,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
@@ -3307,6 +3312,7 @@ dependencies = [
  "maho-ext-host",
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
+ "maho-rpc-proto",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
@@ -4679,6 +4685,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-machine-ops",
+ "maho-rpc-proto",
  "maho-test-support",
  "maho-tool-child",
  "maho-tools",
@@ -4701,9 +4708,12 @@ dependencies = [
 name = "maho-rpc-proto"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]
@@ -5181,14 +5191,14 @@ dependencies = [
 name = "mhc-fx-wasm"
 version = "0.0.0"
 dependencies = [
- "eventsource-stream",
  "futures",
  "hex",
  "js-sys",
+ "maho-agent",
+ "maho-ai",
  "maho-ext-ferryx-agent-state",
  "maho-rpc-proto",
  "mhc-hand",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2",

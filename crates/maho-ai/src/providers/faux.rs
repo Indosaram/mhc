@@ -893,7 +893,7 @@ impl FauxCore {
         let model = model.clone();
         let context = context.clone();
         let outer_for_task = outer.clone();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             if let Err(error) = options
                 .request
                 .apply_response_hook(
@@ -1031,7 +1031,7 @@ impl FauxCore {
         let model = model.clone();
         let handle = handle.clone();
         let outer_for_task = outer.clone();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             let options = options.unwrap_or_default();
             if let Err(error) = options
                 .request

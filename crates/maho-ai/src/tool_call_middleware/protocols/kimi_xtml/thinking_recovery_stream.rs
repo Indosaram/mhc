@@ -59,7 +59,7 @@ pub fn wrap_stream_with_kimi_thinking_recovery(
         })
     }));
 
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         let mut partial = None;
         let indexes = Arc::new(Mutex::new(RelayIndexes::default()));
         let progress_indexes = indexes.clone();

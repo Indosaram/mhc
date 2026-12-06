@@ -208,6 +208,21 @@ jobs:
         timeout-minutes: 40
         run: cargo nextest run --locked --no-fail-fast $CRATES
 
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          cache-key: wasm
+      - name: add wasm32-unknown-unknown target
+        run: rustup target add wasm32-unknown-unknown
+      - name: cargo clippy (wasm32)
+        run: cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: build mhc-fx-wasm.wasm
+        run: cargo build -p mhc-fx-wasm --target wasm32-unknown-unknown --release --locked
+
   pins:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

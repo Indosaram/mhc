@@ -1,69 +1,7 @@
 //! The schemas of the socket host's recovery and admission records (senpi#4272): pages under a checkpoint
 //! token or an event lease, the lease receipt, and the attempt cancel and stream reset.
 
-use crate::method_classes_schema_fields::{
-    Schema, admission_session_schema, id_schema, literals_schema, object_schema, opt, req,
-};
-
-pub fn recovery_record_schemas() -> Vec<(&'static str, Schema)> {
-    vec![
-        (
-            "get_recovery_page",
-            Schema::Union(vec![
-                admission_session_schema(
-                    "get_recovery_page",
-                    vec![
-                        req("token", id_schema()),
-                        req("admissionId", id_schema()),
-                        req("componentRef", id_schema()),
-                        req("requestId", id_schema()),
-                        opt("cursor", id_schema()),
-                    ],
-                ),
-                admission_session_schema(
-                    "get_recovery_page",
-                    vec![
-                        req(
-                            "lease",
-                            object_schema(vec![
-                                req("kind", literals_schema(&["event", "checkpoint"])),
-                                req("id", id_schema()),
-                            ]),
-                        ),
-                        req("admissionId", id_schema()),
-                        req("componentRef", id_schema()),
-                        req("requestId", id_schema()),
-                        opt("cursor", id_schema()),
-                    ],
-                ),
-            ]),
-        ),
-        (
-            "release_recovery",
-            admission_session_schema(
-                "release_recovery",
-                vec![
-                    req(
-                        "lease",
-                        object_schema(vec![
-                            req("kind", Schema::LiteralStr("event")),
-                            req("id", id_schema()),
-                        ]),
-                    ),
-                    req("admissionId", id_schema()),
-                ],
-            ),
-        ),
-        (
-            "cancel_attempt",
-            admission_session_schema("cancel_attempt", vec![req("admissionId", id_schema())]),
-        ),
-        (
-            "reset_stream",
-            admission_session_schema("reset_stream", vec![req("admissionId", id_schema())]),
-        ),
-    ]
-}
+pub use maho_rpc_proto::method_classes_schema_recovery::*;
 
 #[cfg(test)]
 mod tests {

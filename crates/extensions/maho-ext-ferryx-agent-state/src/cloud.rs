@@ -134,7 +134,10 @@ mod tests {
             .iter()
             .filter_map(|v| v["state"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(states, vec!["idle", "working", "blocked", "working", "idle"]);
+        assert_eq!(
+            states,
+            vec!["idle", "working", "blocked", "working", "idle"]
+        );
         let blocked_detail = seen.lock().expect("lock")[2]["detail"]
             .as_str()
             .map(str::to_owned);

@@ -57,16 +57,7 @@ impl RuntimeBuildIdInput {
     }
 }
 
-/// A well-formed id, or `None`: anything else proves nothing.
-pub fn parse_runtime_build_id(value: &serde_json::Value) -> Option<&str> {
-    let text = value.as_str()?;
-    let hex = text.strip_prefix("sha256:")?;
-    (hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(text)
-}
+pub use maho_rpc_proto::runtime_build_id::parse_runtime_build_id;
 
 /// Node's `process.platform` / `process.arch` names, which the manifest carries.
 fn node_platform() -> &'static str {

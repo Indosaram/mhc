@@ -19,7 +19,8 @@ use maho_rpc_proto::machine_op::wire::{
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 /// Maximum captured stdout/stderr bytes per `bash.exec` invocation (512 KiB).
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -37,6 +38,47 @@ struct TrackedOp {
     sender: String,
     cancel_tx: watch::Sender<bool>,
     outcome: Option<OpOutcome>,
+}
+
+/// Ensures an aborted or timed-out `bash.exec` tears down its entire Unix process group
+/// (including grandchild processes holding stdout/stderr pipes) without `unsafe`.
+struct ProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<u32>,
+    disarmed: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        #[cfg(not(unix))]
+        let _ = pid;
+        Self {
+            #[cfg(unix)]
+            pgid: pid,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pgid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +340,7 @@ impl HandExecutor {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     fn validate_scope_root(&self, requested_root: &str) -> Result<PathBuf, OpOutcome> {
         let candidate = Path::new(requested_root);
         if !candidate.is_absolute() {
@@ -328,6 +371,7 @@ impl HandExecutor {
         Ok(canonical)
     }
 
+    #[allow(clippy::result_large_err)]
     fn resolve_confined_path(
         &self,
         scope_root: &Path,
@@ -371,9 +415,14 @@ impl HandExecutor {
             ));
         }
 
-        if normalized.exists() {
-            let real = std::fs::canonicalize(&normalized).map_err(|err| {
-                OpOutcome::failed("io_error", format!("failed to canonicalize path: {err}"))
+        if let Ok(meta) = std::fs::symlink_metadata(&normalized)
+            && (meta.file_type().is_symlink() || normalized.exists())
+        {
+            let real = std::fs::canonicalize(&normalized).map_err(|_| {
+                OpOutcome::refused(
+                    "scope_violation",
+                    format!("dangling or unreadable symlink for '{raw_path}'"),
+                )
             })?;
             if !real.starts_with(scope_root) || !real.starts_with(&self.canonical_root) {
                 return Err(OpOutcome::refused(
@@ -392,16 +441,16 @@ impl HandExecutor {
         }
 
         let mut ancestor = normalized.as_path();
-        while !ancestor.exists() {
+        while std::fs::symlink_metadata(ancestor).is_err() {
             let Some(parent) = ancestor.parent() else {
                 break;
             };
             ancestor = parent;
         }
         let canonical_ancestor = std::fs::canonicalize(ancestor).map_err(|err| {
-            OpOutcome::failed(
-                "io_error",
-                format!("failed to verify parent directory: {err}"),
+            OpOutcome::refused(
+                "scope_violation",
+                format!("failed to verify parent directory for '{raw_path}': {err}"),
             )
         })?;
         if !canonical_ancestor.starts_with(scope_root)
@@ -412,7 +461,13 @@ impl HandExecutor {
                 format!("parent directory of '{raw_path}' escapes confined workspace root"),
             ));
         }
-        Ok(normalized)
+        let suffix = normalized.strip_prefix(ancestor).map_err(|_| {
+            OpOutcome::refused(
+                "scope_violation",
+                format!("failed re-anchoring '{raw_path}' inside workspace"),
+            )
+        })?;
+        Ok(canonical_ancestor.join(suffix))
     }
 
     async fn op_fs_read(&self, scope_root: &Path, args: &Map<String, Value>) -> OpOutcome {
@@ -426,7 +481,10 @@ impl HandExecutor {
         let content = match tokio::fs::read_to_string(&target).await {
             Ok(text) => text,
             Err(err) => {
-                return OpOutcome::failed("io_error", format!("failed reading '{raw_path}': {err}"));
+                return OpOutcome::failed(
+                    "io_error",
+                    format!("failed reading '{raw_path}': {err}"),
+                );
             }
         };
         let offset = args
@@ -461,8 +519,12 @@ impl HandExecutor {
     }
 
     async fn op_fs_write(&self, scope_root: &Path, args: &Map<String, Value>) -> OpOutcome {
-        let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
-            return OpOutcome::refused("invalid_args", "fs.write requires string 'path'");
+        let Some(raw_path) = args
+            .get("path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return OpOutcome::refused("invalid_args", "fs.write requires non-empty string 'path'");
         };
         let Some(content) = args.get("content").and_then(Value::as_str) else {
             return OpOutcome::refused("invalid_args", "fs.write requires string 'content'");
@@ -471,15 +533,61 @@ impl HandExecutor {
             Ok(p) => p,
             Err(err) => return err,
         };
-        if let Some(parent) = target.parent()
-            && let Err(err) = tokio::fs::create_dir_all(parent).await
-        {
-            return OpOutcome::failed(
-                "io_error",
-                format!("failed creating parent directory for '{raw_path}': {err}"),
-            );
-        }
-        if let Err(err) = tokio::fs::write(&target, content.as_bytes()).await {
+        let Some(file_name) = target.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return OpOutcome::refused("invalid_args", "fs.write target must name a file");
+        };
+        let final_target = if let Some(parent) = target.parent() {
+            if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                return OpOutcome::failed(
+                    "io_error",
+                    format!("failed creating parent directory for '{raw_path}': {err}"),
+                );
+            }
+            let canonical_parent = match std::fs::canonicalize(parent) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    return OpOutcome::failed(
+                        "io_error",
+                        format!("failed verifying parent directory for '{raw_path}': {err}"),
+                    );
+                }
+            };
+            if !canonical_parent.starts_with(scope_root)
+                || !canonical_parent.starts_with(&self.canonical_root)
+            {
+                return OpOutcome::refused(
+                    "scope_violation",
+                    format!("parent directory of '{raw_path}' escapes confined workspace root"),
+                );
+            }
+            let candidate = canonical_parent.join(file_name);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && meta.file_type().is_symlink()
+            {
+                let real = match std::fs::canonicalize(&candidate) {
+                    Ok(real) => real,
+                    Err(_) => {
+                        return OpOutcome::refused(
+                            "scope_violation",
+                            format!(
+                                "symlink target for '{raw_path}' escapes confined workspace root"
+                            ),
+                        );
+                    }
+                };
+                if !real.starts_with(scope_root) || !real.starts_with(&self.canonical_root) {
+                    return OpOutcome::refused(
+                        "scope_violation",
+                        format!("symlink target for '{raw_path}' escapes confined workspace root"),
+                    );
+                }
+            }
+            candidate
+        } else {
+            target
+        };
+
+        if let Err(err) = tokio::fs::write(&final_target, content.as_bytes()).await {
             return OpOutcome::failed("io_error", format!("failed writing '{raw_path}': {err}"));
         }
         let mut resp = Map::new();
@@ -522,7 +630,10 @@ impl HandExecutor {
         let original = match tokio::fs::read_to_string(&target).await {
             Ok(text) => text,
             Err(err) => {
-                return OpOutcome::failed("io_error", format!("failed reading '{raw_path}': {err}"));
+                return OpOutcome::failed(
+                    "io_error",
+                    format!("failed reading '{raw_path}': {err}"),
+                );
             }
         };
         let count = original.matches(old_text).count();
@@ -587,6 +698,11 @@ impl HandExecutor {
         scrub_secrets(&mut scrubbed_env, &self.env_passthrough);
 
         let mut cmd = Command::new("bash");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.as_std_mut().process_group(0);
+        }
         cmd.arg("-c")
             .arg(command_str)
             .current_dir(&cwd)
@@ -597,12 +713,26 @@ impl HandExecutor {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let output = match cmd.output().await {
-            Ok(output) => output,
+        let child = match cmd.spawn() {
+            Ok(child) => child,
             Err(err) => {
                 return OpOutcome::failed(
                     "spawn_failed",
                     format!("failed spawning bash in sandbox: {err}"),
+                );
+            }
+        };
+        let mut pg_guard = ProcessGroupGuard::new(child.id());
+
+        let output = match child.wait_with_output().await {
+            Ok(output) => {
+                pg_guard.disarm();
+                output
+            }
+            Err(err) => {
+                return OpOutcome::failed(
+                    "spawn_failed",
+                    format!("failed waiting on bash in sandbox: {err}"),
                 );
             }
         };
@@ -647,7 +777,10 @@ fn to_json_response(resp: maho_rpc_proto::delegation_wire::DelegationResponse) -
     })
 }
 
-/// Serves `machine_op_v1` JSONL lines from `reader` and writes JSONL responses to `writer`.
+/// Serves `machine_op_v1` JSONL lines concurrently from `reader` and writes JSONL responses to `writer`.
+///
+/// Each parsed record runs on its own task so in-flight `bash.exec` commands never block
+/// `machine_op_cancel`, `machine_op_health`, `machine_op_result`, or parallel lane operations.
 pub async fn serve_jsonl<R, W>(
     executor: Arc<HandExecutor>,
     reader: R,
@@ -655,27 +788,47 @@ pub async fn serve_jsonl<R, W>(
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(mut encoded) = out_rx.recv().await {
+            encoded.push('\n');
+            writer.write_all(encoded.as_bytes()).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let mut in_flight = JoinSet::new();
     let mut lines = BufReader::new(reader).lines();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
-            Ok(record) => executor.handle_record(&record).await,
-            Err(err) => to_json_response(machine_op_malformed(
-                None,
-                MachineOpCommand::MachineOp,
-                &format!("invalid JSON line: {err}"),
-            )),
-        };
-        let mut encoded = response.to_string();
-        encoded.push('\n');
-        writer.write_all(encoded.as_bytes()).await?;
-        writer.flush().await?;
+        match serde_json::from_str::<Value>(&line) {
+            Ok(record) => {
+                let exec = Arc::clone(&executor);
+                let tx = out_tx.clone();
+                in_flight.spawn(async move {
+                    let response = exec.handle_record(&record).await;
+                    let _ = tx.send(response.to_string());
+                });
+            }
+            Err(err) => {
+                let response = to_json_response(machine_op_malformed(
+                    None,
+                    MachineOpCommand::MachineOp,
+                    &format!("invalid JSON line: {err}"),
+                ));
+                let _ = out_tx.send(response.to_string());
+            }
+        }
     }
-    Ok(())
+
+    while in_flight.join_next().await.is_some() {}
+    drop(out_tx);
+    writer_task.await.map_err(std::io::Error::other)?
 }
 
 #[cfg(test)]
@@ -701,6 +854,39 @@ mod tests {
         assert_eq!(escape_resp["data"]["state"], "refused");
         assert_eq!(escape_resp["data"]["error"]["code"], "scope_violation");
 
+        // Empty file creation (e.g. __init__.py / .gitkeep) must succeed.
+        let empty_req = json!({
+            "id": "1b",
+            "type": "machine_op",
+            "op": "fs.write",
+            "args": { "path": "pkg/__init__.py", "content": "" },
+            "op_id": "op-empty-write",
+            "scope": { "root": "/workspace", "confined": true },
+            "sender": "lane-1",
+        });
+        let empty_resp = hand.handle_record(&empty_req).await;
+        assert_eq!(empty_resp["data"]["state"], "applied");
+        assert_eq!(empty_resp["data"]["response"]["bytesWritten"], 0);
+
+        #[cfg(unix)]
+        {
+            let outside_dir = tempfile::tempdir().expect("outside tempdir");
+            let link_path = dir.path().join("escaped_link");
+            std::os::unix::fs::symlink(outside_dir.path(), &link_path).expect("symlink");
+            let symlink_escape = json!({
+                "id": "1c",
+                "type": "machine_op",
+                "op": "fs.write",
+                "args": { "path": "escaped_link/pwned.txt", "content": "nope" },
+                "op_id": "op-symlink-escape",
+                "scope": { "root": "/workspace", "confined": true },
+                "sender": "lane-1",
+            });
+            let symlink_resp = hand.handle_record(&symlink_escape).await;
+            assert_eq!(symlink_resp["data"]["state"], "refused");
+            assert_eq!(symlink_resp["data"]["error"]["code"], "scope_violation");
+        }
+
         let write_req = json!({
             "id": "2",
             "type": "machine_op",
@@ -710,7 +896,10 @@ mod tests {
             "scope": { "root": "/workspace", "confined": true },
             "sender": "lane-1",
         });
-        assert_eq!(hand.handle_record(&write_req).await["data"]["state"], "applied");
+        assert_eq!(
+            hand.handle_record(&write_req).await["data"]["state"],
+            "applied"
+        );
 
         let edit_req = json!({
             "id": "3",
@@ -721,7 +910,10 @@ mod tests {
             "scope": { "root": "/workspace", "confined": true },
             "sender": "lane-1",
         });
-        assert_eq!(hand.handle_record(&edit_req).await["data"]["state"], "applied");
+        assert_eq!(
+            hand.handle_record(&edit_req).await["data"]["state"],
+            "applied"
+        );
 
         let bash_req = json!({
             "id": "4",
@@ -751,6 +943,117 @@ mod tests {
         });
         let conflict_resp = hand.handle_record(&conflict_lookup).await;
         assert_eq!(conflict_resp["success"], false);
-        assert_eq!(conflict_resp["code"], "machine_op_conflict");
+        assert_eq!(conflict_resp["errorCode"], "machine_op_conflict");
+    }
+
+    #[tokio::test]
+    async fn serve_jsonl_cancels_in_flight_bash_and_answers_health_concurrently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = Arc::new(HandExecutor::new(HandConfig::new(dir.path())).expect("hand"));
+
+        let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
+        let (server_write, client_read) = tokio::io::duplex(64 * 1024);
+
+        let server_task = tokio::spawn(serve_jsonl(hand, server_read, server_write));
+        let mut reader = BufReader::new(client_read).lines();
+
+        // Start a slow bash command with a grandchild sleep holding stdout.
+        let started_line = json!({
+            "id": "slow-1",
+            "type": "machine_op",
+            "op": "bash.exec",
+            "args": { "command": "echo ready; sleep 30" },
+            "op_id": "op-slow-bash",
+            "scope": { "root": "/workspace", "confined": true },
+            "sender": "lane-1",
+        })
+        .to_string();
+        client_write
+            .write_all(format!("{started_line}\n").as_bytes())
+            .await
+            .expect("write slow op");
+        client_write.flush().await.expect("flush");
+
+        // Poll machine_op_result until the op is registered (`known == true`), proving it is in flight.
+        loop {
+            let probe = json!({
+                "id": "probe",
+                "type": "machine_op_result",
+                "op_id": "op-slow-bash",
+                "sender": "lane-1",
+            })
+            .to_string();
+            client_write
+                .write_all(format!("{probe}\n").as_bytes())
+                .await
+                .expect("write probe");
+            client_write.flush().await.expect("flush");
+
+            let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+                .await
+                .expect("probe response within 5s")
+                .expect("io")
+                .expect("line");
+            let val: Value = serde_json::from_str(&line).expect("json");
+            if val["id"] == "probe" && val["data"]["known"] == true {
+                assert_eq!(val["data"]["settled"], false);
+                break;
+            }
+        }
+
+        // Health check must succeed immediately even while `sleep 30` is running.
+        let health = json!({ "id": "health-1", "type": "machine_op_health" }).to_string();
+        client_write
+            .write_all(format!("{health}\n").as_bytes())
+            .await
+            .expect("write health");
+        client_write.flush().await.expect("flush");
+
+        let health_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("health response within 5s")
+            .expect("io")
+            .expect("line");
+        let health_val: Value = serde_json::from_str(&health_line).expect("json");
+        assert_eq!(health_val["id"], "health-1");
+        assert_eq!(health_val["data"]["status"], "ready");
+
+        // Cancel the in-flight bash command and verify both the cancel ack and cancelled outcome arrive promptly.
+        let cancel = json!({
+            "id": "cancel-1",
+            "type": "machine_op_cancel",
+            "op_id": "op-slow-bash",
+            "sender": "lane-1",
+        })
+        .to_string();
+        client_write
+            .write_all(format!("{cancel}\n").as_bytes())
+            .await
+            .expect("write cancel");
+        client_write.flush().await.expect("flush");
+
+        let mut saw_cancel_ack = false;
+        let mut saw_cancelled_op = false;
+        while !(saw_cancel_ack && saw_cancelled_op) {
+            let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+                .await
+                .expect("cancel settlement within 5s")
+                .expect("io")
+                .expect("line");
+            let val: Value = serde_json::from_str(&line).expect("json");
+            if val["id"] == "cancel-1" {
+                assert_eq!(val["data"]["cancelled"], true);
+                saw_cancel_ack = true;
+            } else if val["id"] == "slow-1" {
+                assert_eq!(val["data"]["state"], "cancelled");
+                saw_cancelled_op = true;
+            }
+        }
+
+        drop(client_write);
+        server_task
+            .await
+            .expect("join")
+            .expect("serve_jsonl clean exit");
     }
 }

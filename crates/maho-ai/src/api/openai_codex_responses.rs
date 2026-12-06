@@ -72,6 +72,7 @@ const DEFAULT_MAX_RETRY_DELAY_MS: u64 = 60_000;
 const DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 15_000;
 /// The Codex backend accepts zstd-compressed request bodies on the SSE responses endpoint (the same
 /// endpoint the official Codex client compresses against).
+#[cfg(not(target_arch = "wasm32"))]
 const REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 const CODEX_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "chatgpt-subscription", "opencode"];
 const CODEX_PREVIOUS_RESPONSE_STALE_CODES: [&str; 1] = ["codex_previous_response_stale"];
@@ -857,7 +858,7 @@ pub struct CodexCachedWebSocketConnection {
     socket: Arc<TungsteniteWebSocket>,
     busy: AtomicBool,
     created_at: u64,
-    idle_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    idle_task: Mutex<Option<crate::wasm_rt::TaskHandle<()>>>,
     continuation: Mutex<Option<CachedWebSocketContinuationState>>,
 }
 
@@ -951,9 +952,9 @@ fn park_session_web_socket(
     unpark_session_web_socket(&entry);
     entry.busy.store(false, Ordering::SeqCst);
     let parked = entry.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         let reason = tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(SESSION_WEBSOCKET_CACHE_TTL_MS)) => "idle_timeout",
+            () = crate::wasm_rt::sleep(Duration::from_millis(SESSION_WEBSOCKET_CACHE_TTL_MS)) => "idle_timeout",
             () = parked.socket.closed() => "parked_close",
         };
         if parked.busy() {
@@ -1677,7 +1678,7 @@ pub fn stream(
     let context = context.clone();
     let options = options.unwrap_or_default();
     let sink = stream.clone();
-    tokio::spawn(async move {
+    crate::wasm_rt::spawn_detached(async move {
         run_stream(model, context, options, sink).await;
     });
     stream
@@ -1977,17 +1978,22 @@ async fn drive(
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     let mut sse_headers = sse_headers;
-    let compressed_body =
-        zstd::bulk::compress(body_json.as_bytes(), REQUEST_COMPRESSION_ZSTD_LEVEL).ok();
-    if compressed_body.is_some() {
-        sse_headers.insert(
-            reqwest::header::HeaderName::from_static("content-encoding"),
-            reqwest::header::HeaderValue::from_static("zstd"),
-        );
-    }
-    let sse_body: Bytes =
-        Bytes::from(compressed_body.unwrap_or_else(|| body_json.clone().into_bytes()));
+    #[cfg(not(target_arch = "wasm32"))]
+    let sse_body: Bytes = {
+        let compressed_body =
+            zstd::bulk::compress(body_json.as_bytes(), REQUEST_COMPRESSION_ZSTD_LEVEL).ok();
+        if compressed_body.is_some() {
+            sse_headers.insert(
+                reqwest::header::HeaderName::from_static("content-encoding"),
+                reqwest::header::HeaderValue::from_static("zstd"),
+            );
+        }
+        Bytes::from(compressed_body.unwrap_or_else(|| body_json.clone().into_bytes()))
+    };
+    #[cfg(target_arch = "wasm32")]
+    let sse_body: Bytes = Bytes::from(body_json.clone().into_bytes());
 
     // PERF-DIVERGENCE(senpi openai-codex-responses.ts): upstream builds a new SDK client per request but Bun fetch shares a keep-alive agent; this port reuses one pooled reqwest client. Requests are identical.
     let client = options
@@ -1999,7 +2005,7 @@ async fn drive(
     let max_retries = options.request.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
     let signal = options.request.signal.clone();
     let mut last_error: Option<CodexError> = None;
-    let mut response: Option<reqwest::Response> = None;
+    let mut response: Option<crate::utils::http_client::HttpResponse> = None;
 
     for attempt in 0..=max_retries {
         if signal.as_ref().is_some_and(|signal| signal.aborted()) {
@@ -2011,14 +2017,17 @@ async fn drive(
         let send_fut = async {
             match http_timeout_ms {
                 Some(timeout_ms) if timeout_ms > 0 => {
-                    match tokio::time::timeout(Duration::from_millis(timeout_ms), request.send())
-                        .await
+                    match crate::wasm_rt::timeout(
+                        Duration::from_millis(timeout_ms),
+                        crate::utils::http_client::send_http_request(request),
+                    )
+                    .await
                     {
                         Ok(result) => Ok(result),
                         Err(_) => Err(timeout_ms),
                     }
                 }
-                _ => Ok(request.send().await),
+                _ => Ok(crate::utils::http_client::send_http_request(request).await),
             }
         };
         let send = match if let Some(signal) = signal.as_ref() {
@@ -2312,7 +2321,7 @@ fn validate_retry_delay_ms(
 /// `sleep`: the abortable delay between retries.
 async fn sleep(ms: u64, signal: Option<&crate::utils::abort::AbortSignal>) -> Result<(), ()> {
     let Some(signal) = signal else {
-        tokio::time::sleep(Duration::from_millis(ms)).await;
+        crate::wasm_rt::sleep(Duration::from_millis(ms)).await;
         return Ok(());
     };
     if signal.aborted() {
@@ -2321,7 +2330,7 @@ async fn sleep(ms: u64, signal: Option<&crate::utils::abort::AbortSignal>) -> Re
     tokio::select! {
         biased;
         () = signal.cancelled() => Err(()),
-        () = tokio::time::sleep(Duration::from_millis(ms)) => Ok(()),
+        () = crate::wasm_rt::sleep(Duration::from_millis(ms)) => Ok(()),
     }
 }
 

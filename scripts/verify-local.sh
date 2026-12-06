@@ -74,6 +74,9 @@ run_step() {
 
 run_step "fmt" cargo fmt --all --check
 run_step "clippy" cargo clippy --workspace --all-targets --message-format short -- -D warnings
+if rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
+  run_step "wasm32-clippy" cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown --message-format short -- -D warnings
+fi
 
 if [[ $fast == false ]]; then
   run_step "nextest" cargo nextest run --workspace

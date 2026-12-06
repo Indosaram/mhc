@@ -286,7 +286,7 @@ impl ChatTransport for ReqwestTransport {
                 .post(&request.url)
                 .headers(request.headers)
                 .body(request.body);
-            let send = builder.send();
+            let send = crate::utils::http_client::send_http_request(builder);
             let with_abort = async {
                 match &request.signal {
                     Some(signal) => tokio::select! {
@@ -299,7 +299,7 @@ impl ChatTransport for ReqwestTransport {
             };
             let response = match request.timeout_ms {
                 Some(timeout_ms) => {
-                    match tokio::time::timeout(
+                    match crate::wasm_rt::timeout(
                         std::time::Duration::from_millis(timeout_ms),
                         with_abort,
                     )
@@ -384,7 +384,7 @@ fn http_error(status: u16, headers: &HeaderMap, body: &str) -> OpenAiCompletions
 }
 
 struct SseState {
-    response: reqwest::Response,
+    response: crate::utils::http_client::HttpResponse,
     buffer: Vec<u8>,
     pending: String,
     done: bool,
@@ -392,7 +392,7 @@ struct SseState {
 }
 
 fn sse_chunks(
-    response: reqwest::Response,
+    response: crate::utils::http_client::HttpResponse,
 ) -> futures::stream::BoxStream<'static, Result<Value, OpenAiCompletionsError>> {
     futures::stream::unfold(
         SseState {
@@ -2469,7 +2469,7 @@ pub fn stream_with_transport(
     let model = model.clone();
     let context = context.clone();
     let target = stream.clone();
-    tokio::spawn(async move {
+    crate::wasm_rt::spawn_detached(async move {
         let mut output = output;
         match run_stream_inner(
             &model,

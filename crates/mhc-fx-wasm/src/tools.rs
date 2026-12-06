@@ -1,19 +1,21 @@
-//! WASM-safe tool registry for `mhc-fx-wasm`:
+//! WASM-safe `maho-agent` tool registry for `mhc-fx-wasm`:
 //! 1. Typed `supervisor_work_tools` (`supervisor_submit_work`, `supervisor_work_status`)
-//! 2. Remote `machine_op_v1` hand bridge (`read`, `write`, `edit`, `bash`)
+//! 2. Remote `machine_op_v1` hand bridge (`read`, `write`, `edit`, `bash`) with automatic
+//!    `machine_op_cancel` emission and `relay_pending` cleanup on abort/drop
 //! 3. `ask_user_question` wired to `CloudStatePublisher` (`blocked` -> `working`)
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use maho_agent::{AgentTool, AgentToolExecute, AgentToolResult, ToolExecutionMode};
+use maho_ai::types::{BoxFuture, ContentBlock, Tool};
+use maho_ai::utils::abort::AbortSignal;
 use maho_ext_ferryx_agent_state::CloudStatePublisher;
 use maho_rpc_proto::machine_op::wire::{MachineOpRequest, OpOutcome, OpScope, OpState};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
-use tokio::sync::{oneshot, watch};
-
-use crate::provider::{BoxFuture, ToolDefinitionSpec};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
 
 pub const SUPERVISOR_SUBMIT_WORK_TOOL: &str = "supervisor_submit_work";
 pub const SUPERVISOR_WORK_STATUS_TOOL: &str = "supervisor_work_status";
@@ -39,25 +41,48 @@ const MAX_GOAL_ID_CHARS: usize = 128;
 pub type OutboundEmitter = Arc<dyn Fn(Value) + Send + Sync>;
 pub type PendingReplies = Arc<Mutex<BTreeMap<String, oneshot::Sender<Value>>>>;
 
-#[derive(Clone, Debug)]
-pub struct ToolOutcome {
-    pub text: String,
-    pub is_error: bool,
-}
-
-pub type ToolExecuteFn = Arc<
-    dyn Fn(String, Value, watch::Receiver<bool>) -> BoxFuture<'static, ToolOutcome> + Send + Sync,
->;
-
-#[derive(Clone)]
-pub struct RuntimeTool {
-    pub spec: ToolDefinitionSpec,
-    pub execute: ToolExecuteFn,
-}
-
 /// Transport from the WASM/cloud brain to a remote `mhc-hand` sandbox executor.
 pub trait MachineOpTransport: Send + Sync {
     fn execute(&self, request: MachineOpRequest) -> BoxFuture<'static, OpOutcome>;
+}
+
+/// RAII guard that removes an abandoned `rpc_id` from `relay_pending` and forwards
+/// `machine_op_cancel` onto the JSONL wire whenever a tool invocation is aborted or dropped.
+struct RelayPendingGuard {
+    pending: PendingReplies,
+    emit: OutboundEmitter,
+    rpc_id: String,
+    op_id: String,
+    sender: String,
+    completed: bool,
+}
+
+impl RelayPendingGuard {
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RelayPendingGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        let was_pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.rpc_id)
+            .is_some();
+        if was_pending {
+            (self.emit)(json!({
+                "id": format!("cancel:{}", self.rpc_id),
+                "type": "machine_op_cancel",
+                "op_id": self.op_id,
+                "sender": self.sender,
+            }));
+        }
+    }
 }
 
 /// Multiplexes `machine_op_v1` requests directly onto the engine's outbound JSONL stream
@@ -82,6 +107,8 @@ impl MachineOpTransport for JsonlRelayTransport {
     fn execute(&self, request: MachineOpRequest) -> BoxFuture<'static, OpOutcome> {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let rpc_id = format!("wasm-mop-{seq}");
+        let op_id = request.op_id.clone();
+        let sender = request.sender.clone();
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
@@ -109,10 +136,19 @@ impl MachineOpTransport for JsonlRelayTransport {
         }
         (self.emit)(wire);
 
-        let pending = self.pending.clone();
+        let mut guard = RelayPendingGuard {
+            pending: self.pending.clone(),
+            emit: self.emit.clone(),
+            rpc_id: rpc_id.clone(),
+            op_id,
+            sender,
+            completed: false,
+        };
+
         Box::pin(async move {
             match rx.await {
                 Ok(resp) => {
+                    guard.complete();
                     if resp.get("success") == Some(&Value::Bool(true))
                         && let Some(data) = resp.get("data")
                         && let Ok(outcome) = serde_json::from_value::<OpOutcome>(data.clone())
@@ -131,10 +167,7 @@ impl MachineOpTransport for JsonlRelayTransport {
                     OpOutcome::failed(code, msg)
                 }
                 Err(_) => {
-                    pending
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .remove(&rpc_id);
+                    guard.complete();
                     OpOutcome::failed(
                         "transport_closed",
                         "machine_op relay channel closed before response",
@@ -181,8 +214,7 @@ fn bounded_text(field: &str, value: &str, max: usize) -> Result<String, String> 
 }
 
 fn validate_submit_payload(params: Value) -> Result<Value, String> {
-    let parsed: SubmitWorkParams =
-        serde_json::from_value(params).map_err(|err| err.to_string())?;
+    let parsed: SubmitWorkParams = serde_json::from_value(params).map_err(|err| err.to_string())?;
     if parsed.requirements.is_empty() || parsed.requirements.len() > MAX_REQUIREMENTS {
         return Err(format!(
             "requirements must list 1 to {MAX_REQUIREMENTS} items"
@@ -201,8 +233,7 @@ fn validate_submit_payload(params: Value) -> Result<Value, String> {
 }
 
 fn validate_status_payload(params: Value) -> Result<Value, String> {
-    let parsed: WorkStatusParams =
-        serde_json::from_value(params).map_err(|err| err.to_string())?;
+    let parsed: WorkStatusParams = serde_json::from_value(params).map_err(|err| err.to_string())?;
     let goal_id = parsed
         .goal_id
         .map(|goal| {
@@ -246,467 +277,485 @@ pub fn deliver_work_reply(
         .remove(&request_id)
         .ok_or_else(|| {
             (
-                "supervisor_work_reply_invalid".to_owned(),
-                format!("no pending supervisor work request {request_id}"),
+                "supervisor_work_reply_unknown".to_owned(),
+                format!("unknown supervisor.work_request '{request_id}'"),
             )
         })?;
-    sender.send(data).map_err(|_| {
-        (
-            "supervisor_work_reply_invalid".to_owned(),
-            "the supervisor work call already ended".to_owned(),
-        )
-    })?;
+    let _ = sender.send(data);
     Ok(json!({ "delivered": true }))
 }
 
-fn err_outcome(msg: impl Into<String>) -> ToolOutcome {
-    ToolOutcome {
-        text: msg.into(),
-        is_error: true,
-    }
-}
-
-fn ok_outcome(msg: impl Into<String>) -> ToolOutcome {
-    ToolOutcome {
-        text: msg.into(),
-        is_error: false,
-    }
-}
-
-pub struct SessionToolContext {
-    pub handle: String,
-    pub durable_id: String,
-    pub cwd: String,
-    pub session_context: BTreeMap<String, String>,
-    pub emit: OutboundEmitter,
-    pub work_pending: PendingReplies,
-    pub ui_pending: PendingReplies,
-    pub hand_transport: Option<Arc<dyn MachineOpTransport>>,
-    pub state_publisher: CloudStatePublisher,
-    pub client_allows_extension_events: bool,
-}
-
-/// Computes the exact set of excluded tool names from `tools_exclude`, `memory_write`, and `effect_tools`.
-pub fn compute_excluded_tools(session_context: &BTreeMap<String, String>) -> HashSet<String> {
+/// Computes the set of excluded tool names for a given session context map,
+/// honoring `memory_write = "deny"`, `effect_tools = "deny"`, and `tools_exclude`.
+pub fn compute_excluded_tools(context: &BTreeMap<String, String>) -> HashSet<String> {
     let mut excluded = HashSet::new();
-    if let Some(list) = session_context.get("tools_exclude") {
-        for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            excluded.insert(item.to_owned());
+    let deny_effects = context.get("memory_write").map(String::as_str) == Some("deny")
+        || context.get("effect_tools").map(String::as_str) == Some("deny");
+    if deny_effects {
+        for name in EFFECT_TOOL_NAMES {
+            excluded.insert(name.to_owned());
         }
     }
-    let deny_effects = session_context.get("memory_write").map(String::as_str) == Some("deny")
-        || session_context.get("effect_tools").map(String::as_str) == Some("deny");
-    if deny_effects {
-        for effect in EFFECT_TOOL_NAMES {
-            excluded.insert(effect.to_owned());
-        }
+    if let Some(csv) = context.get("tools_exclude")
+        && let Ok(names) = maho_rpc_proto::rpc_input_validation::parse_tools_exclude(csv)
+    {
+        excluded.extend(names);
     }
     excluded
 }
 
-pub fn build_session_tools(ctx: &SessionToolContext) -> Vec<RuntimeTool> {
-    let excluded = compute_excluded_tools(&ctx.session_context);
-    let mut tools = Vec::new();
-    let counter = Arc::new(AtomicU64::new(0));
+#[derive(Clone)]
+pub struct SessionToolContext {
+    pub handle: String,
+    pub durable_id: String,
+    pub cwd: String,
+    pub context: BTreeMap<String, String>,
+    pub extension_events_enabled: bool,
+    pub emit: OutboundEmitter,
+    pub work_pending: PendingReplies,
+    pub ui_pending: PendingReplies,
+    pub publisher: CloudStatePublisher,
+    pub hand_transport: Arc<dyn MachineOpTransport>,
+}
 
-    if ctx.session_context.get("supervisor_tools").map(String::as_str) == Some("work") {
+fn ok_result(text: impl Into<String>) -> AgentToolResult {
+    AgentToolResult::text(text)
+}
+
+fn err_result(text: impl Into<String>) -> AgentToolResult {
+    AgentToolResult {
+        content: vec![ContentBlock::text(text)],
+        details: Value::Object(Default::default()),
+        structured_content: None,
+        usage: None,
+        nested_calls: None,
+        added_tool_names: None,
+        terminate: None,
+        is_error: Some(true),
+    }
+}
+
+fn make_agent_tool(
+    name: &str,
+    label: &str,
+    description: &str,
+    parameters: Value,
+    execute: AgentToolExecute,
+) -> AgentTool {
+    AgentTool {
+        label: label.to_owned(),
+        prepare_arguments: None,
+        execute,
+        replay: None,
+        execution_mode: Some(ToolExecutionMode::Sequential),
+        tool: Tool {
+            name: name.to_owned(),
+            description: description.to_owned(),
+            parameters,
+            output_schema: None,
+            freeform: None,
+            constrained_sampling: None,
+        },
+    }
+}
+
+pub fn build_session_tools(ctx: &SessionToolContext) -> Vec<AgentTool> {
+    let excluded = compute_excluded_tools(&ctx.context);
+    let mut tools = Vec::new();
+    let seq = Arc::new(AtomicU64::new(0));
+
+    if ctx.context.get("supervisor_tools").map(String::as_str) == Some("work") {
         if !excluded.contains(SUPERVISOR_SUBMIT_WORK_TOOL) {
             tools.push(make_work_tool(
+                ctx,
                 SUPERVISOR_SUBMIT_WORK_TOOL,
-                "submit",
-                "Submit an execution request to the supervisor hub. Returns the hub's persisted admission receipt.",
+                "Submit Work Goal",
+                "Submit an implementation or verification work goal to the Ferryx supervisor.",
                 json!({
                     "type": "object",
-                    "additionalProperties": false,
-                    "required": ["title", "requirements"],
                     "properties": {
-                        "title": { "type": "string", "maxLength": MAX_TITLE_CHARS },
+                        "title": { "type": "string", "description": "Short work goal title" },
                         "requirements": {
                             "type": "array",
-                            "minItems": 1,
-                            "maxItems": MAX_REQUIREMENTS,
-                            "items": { "type": "string", "maxLength": MAX_REQUIREMENT_CHARS }
+                            "items": { "type": "string" },
+                            "minItems": 1
                         },
-                        "worker": { "type": "string", "enum": ["mhc", "pty", "any"] }
-                    }
+                        "worker": {
+                            "type": "string",
+                            "enum": ["mhc", "pty", "any"]
+                        }
+                    },
+                    "required": ["title", "requirements"],
+                    "additionalProperties": false
                 }),
+                "submit",
                 validate_submit_payload,
-                ctx,
-                counter.clone(),
+                seq.clone(),
             ));
         }
         if !excluded.contains(SUPERVISOR_WORK_STATUS_TOOL) {
             tools.push(make_work_tool(
+                ctx,
                 SUPERVISOR_WORK_STATUS_TOOL,
-                "status",
-                "Read the supervisor hub's current state of admitted work in this conversation's scope, or of one goal.",
+                "Query Work Goal Status",
+                "Query the status of active or specific supervisor work goals.",
                 json!({
                     "type": "object",
-                    "additionalProperties": false,
                     "properties": {
-                        "goal_id": { "type": "string", "maxLength": MAX_GOAL_ID_CHARS }
-                    }
+                        "goal_id": { "type": "string" }
+                    },
+                    "additionalProperties": false
                 }),
+                "status",
                 validate_status_payload,
-                ctx,
-                counter.clone(),
+                seq.clone(),
             ));
         }
     }
 
-    if let Some(transport) = &ctx.hand_transport {
-        let scope_root = if ctx.cwd.starts_with('/') {
-            ctx.cwd.clone()
-        } else {
-            "/workspace".to_owned()
-        };
-        let remote_specs: [(&str, &str, &str, Value); 4] = [
-            (
-                "read",
-                "fs.read",
-                "Read UTF-8 file lines inside the confined workspace.",
-                json!({
-                    "type": "object",
-                    "required": ["path"],
-                    "properties": {
-                        "path": { "type": "string" },
-                        "offset": { "type": "integer", "minimum": 1 },
-                        "limit": { "type": "integer", "minimum": 1 }
-                    }
-                }),
-            ),
-            (
-                "write",
-                "fs.write",
-                "Create or overwrite a UTF-8 file inside the confined workspace.",
-                json!({
-                    "type": "object",
-                    "required": ["path", "content"],
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" }
-                    }
-                }),
-            ),
-            (
-                "edit",
-                "fs.edit",
-                "Replace exact text in a UTF-8 file inside the confined workspace.",
-                json!({
-                    "type": "object",
-                    "required": ["path", "oldText", "newText"],
-                    "properties": {
-                        "path": { "type": "string" },
-                        "oldText": { "type": "string" },
-                        "newText": { "type": "string" },
-                        "replaceAll": { "type": "boolean" }
-                    }
-                }),
-            ),
-            (
-                "bash",
-                "bash.exec",
-                "Run a non-interactive bash command inside the remote sandbox executor.",
-                json!({
-                    "type": "object",
-                    "required": ["command"],
-                    "properties": {
-                        "command": { "type": "string" },
-                        "cwd": { "type": "string" }
-                    }
-                }),
-            ),
-        ];
+    let remote_specs = [
+        (
+            "read",
+            "Read File",
+            "fs.read",
+            "Read lines from a file inside the confined workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 1 },
+                    "limit": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["path"]
+            }),
+        ),
+        (
+            "write",
+            "Write File",
+            "fs.write",
+            "Create or overwrite a UTF-8 file inside the confined workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        (
+            "edit",
+            "Edit File",
+            "fs.edit",
+            "Replace an exact string in a file inside the confined workspace.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "oldText": { "type": "string" },
+                    "newText": { "type": "string" },
+                    "replaceAll": { "type": "boolean" }
+                },
+                "required": ["path", "oldText", "newText"]
+            }),
+        ),
+        (
+            "bash",
+            "Execute Shell Command",
+            "bash.exec",
+            "Execute a sandboxed shell command via mhc-hand.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" }
+                },
+                "required": ["command"]
+            }),
+        ),
+    ];
 
-        for (tool_name, op_name, desc, schema) in remote_specs {
-            if excluded.contains(tool_name) {
-                continue;
-            }
+    for (tool_name, label, op_name, desc, schema) in remote_specs {
+        if !excluded.contains(tool_name) {
             tools.push(make_remote_hand_tool(
+                ctx,
                 tool_name,
+                label,
                 op_name,
                 desc,
                 schema,
-                transport.clone(),
-                ctx.durable_id.clone(),
-                scope_root.clone(),
-                counter.clone(),
+                seq.clone(),
             ));
         }
     }
 
     if !excluded.contains("ask_user_question") {
-        tools.push(make_ask_user_tool(ctx, counter));
+        tools.push(make_ask_user_tool(ctx, seq));
     }
 
     tools
 }
 
+async fn wait_abort(signal: Option<&AbortSignal>) {
+    match signal {
+        Some(sig) => sig.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_work_tool(
+    ctx: &SessionToolContext,
     name: &'static str,
-    action: &'static str,
+    label: &'static str,
     description: &'static str,
     parameters: Value,
+    action: &'static str,
     validator: fn(Value) -> Result<Value, String>,
-    ctx: &SessionToolContext,
-    counter: Arc<AtomicU64>,
-) -> RuntimeTool {
-    let handle = ctx.handle.clone();
-    let durable_id = ctx.durable_id.clone();
-    let emit = ctx.emit.clone();
-    let pending = ctx.work_pending.clone();
-    let extension_events_enabled = ctx.client_allows_extension_events;
-
-    let execute: ToolExecuteFn = Arc::new(move |_call_id, params, mut abort_rx| {
-        let handle = handle.clone();
-        let durable_id = durable_id.clone();
-        let emit = emit.clone();
-        let pending = pending.clone();
-        let counter = counter.clone();
-
+    seq: Arc<AtomicU64>,
+) -> AgentTool {
+    let ctx = ctx.clone();
+    let exec: AgentToolExecute = Arc::new(move |_call_id, params, signal, _on_update| {
+        let ctx = ctx.clone();
+        let seq = seq.clone();
         Box::pin(async move {
-            if !extension_events_enabled {
-                return err_outcome(
-                    "supervisor_work_unavailable: client did not negotiate extension_events",
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return err_result("aborted");
+            }
+            if !ctx.extension_events_enabled {
+                return err_result(
+                    "supervisor_work_unavailable: host did not enable extension_events",
                 );
             }
             let payload = match validator(params) {
-                Ok(p) => p,
-                Err(err) => return err_outcome(format!("supervisor_work_invalid: {err}")),
+                Ok(val) => val,
+                Err(problem) => {
+                    return err_result(format!("supervisor_work_invalid: {problem}"));
+                }
             };
-            if *abort_rx.borrow() {
-                return err_outcome("aborted");
-            }
-            let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let request_id = format!("{durable_id}:{action}:{seq}");
+            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let request_id = format!("{}:{action}:{n}", ctx.durable_id);
             let (tx, rx) = oneshot::channel();
-            pending
+            ctx.work_pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(request_id.clone(), tx);
 
-            emit(json!({
+            // Invariant 4: top-level `sessionId` is routing handle; `data.sessionId` is durableSessionId.
+            (ctx.emit)(json!({
                 "type": "extension_event",
+                "sessionId": ctx.handle,
                 "name": SUPERVISOR_WORK_REQUEST_EVENT,
-                "sessionId": handle,
                 "data": {
                     "requestId": request_id,
-                    "sessionId": durable_id,
+                    "sessionId": ctx.durable_id,
                     "action": action,
                     "payload": payload,
                 }
             }));
 
             let reply = tokio::select! {
-                res = rx => res,
-                _ = abort_rx.wait_for(|aborted| *aborted) => {
-                    pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&request_id);
-                    return err_outcome("aborted");
+                biased;
+                () = wait_abort(signal.as_ref()) => {
+                    ctx.work_pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&request_id);
+                    return err_result("aborted");
                 }
+                res = rx => res,
             };
 
             let Ok(reply) = reply else {
-                return err_outcome("supervisor_work_unavailable: the hub reply channel closed");
+                return err_result("supervisor_work_closed: work reply channel closed");
             };
             if reply.get("ok") == Some(&Value::Bool(true)) {
-                let result = reply.get("result").cloned().unwrap_or(Value::Null);
-                ok_outcome(result.to_string())
+                let rendered = reply
+                    .get("result")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "ok": true }));
+                ok_result(rendered.to_string())
             } else {
-                let code = reply["error"]["code"].as_str().unwrap_or("rejected");
-                let message = reply["error"]["message"]
-                    .as_str()
-                    .unwrap_or("the hub rejected the request");
-                err_outcome(format!("supervisor_work_rejected: {code}: {message}"))
+                let code = reply
+                    .get("error")
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("supervisor_work_rejected");
+                let msg = reply
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("work request rejected");
+                err_result(format!("{code}: {msg}"))
             }
         })
     });
 
-    RuntimeTool {
-        spec: ToolDefinitionSpec {
-            name: name.to_owned(),
-            description: description.to_owned(),
-            parameters,
-        },
-        execute,
-    }
+    make_agent_tool(name, label, description, parameters, exec)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn make_remote_hand_tool(
+    ctx: &SessionToolContext,
     tool_name: &'static str,
+    label: &'static str,
     op_name: &'static str,
     description: &'static str,
     parameters: Value,
-    transport: Arc<dyn MachineOpTransport>,
-    sender: String,
-    scope_root: String,
-    counter: Arc<AtomicU64>,
-) -> RuntimeTool {
-    let execute: ToolExecuteFn = Arc::new(move |call_id, params, mut abort_rx| {
-        let transport = transport.clone();
-        let sender = sender.clone();
-        let scope_root = scope_root.clone();
-        let counter = counter.clone();
-
+    seq: Arc<AtomicU64>,
+) -> AgentTool {
+    let ctx = ctx.clone();
+    let exec: AgentToolExecute = Arc::new(move |call_id, params, signal, _on_update| {
+        let ctx = ctx.clone();
+        let seq = seq.clone();
         Box::pin(async move {
-            if *abort_rx.borrow() {
-                return err_outcome("aborted");
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return err_result("aborted");
             }
-            let args: Map<String, Value> = match params.as_object() {
-                Some(map) => map.clone(),
-                None => return err_outcome("tool arguments must be a JSON object"),
+            let Some(args) = params.as_object().cloned() else {
+                return err_result(format!("{tool_name}: arguments must be a JSON object"));
             };
-            let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let op_id = format!("{sender}:{call_id}:{seq}");
+            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let op_id = format!("{}:{call_id}:{n}", ctx.durable_id);
             let request = MachineOpRequest {
                 op: op_name.to_owned(),
                 args,
                 op_id,
-                deadline_ms: None,
                 scope: OpScope {
-                    root: scope_root,
+                    root: ctx.cwd.clone(),
                     confined: true,
                 },
-                sender,
-                env_overlay: BTreeMap::new(),
+                sender: ctx.durable_id.clone(),
                 cross_owner: false,
+                deadline_ms: None,
+                env_overlay: BTreeMap::new(),
             };
 
+            // Dropping `exec_fut` when `wait_abort` wins triggers `RelayPendingGuard::drop`,
+            // removing the pending entry and emitting `machine_op_cancel` to `mhc-hand`.
+            let exec_fut = ctx.hand_transport.execute(request);
             let outcome = tokio::select! {
-                out = transport.execute(request) => out,
-                _ = abort_rx.wait_for(|aborted| *aborted) => {
-                    return err_outcome("aborted");
+                biased;
+                () = wait_abort(signal.as_ref()) => {
+                    return err_result("aborted");
                 }
+                res = exec_fut => res,
             };
 
             match outcome.state {
                 OpState::Applied => {
-                    let body = outcome
-                        .response
-                        .map(Value::Object)
-                        .unwrap_or_else(|| json!({ "ok": true }));
-                    let text = if op_name == "fs.read" {
-                        body.get("content")
+                    let resp = outcome.response.unwrap_or_default();
+                    if op_name == "fs.read" {
+                        let content = resp
+                            .get("content")
                             .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| body.to_string())
+                            .unwrap_or("")
+                            .to_owned();
+                        ok_result(content)
                     } else if op_name == "bash.exec" {
-                        let out = body.get("stdout").and_then(Value::as_str).unwrap_or("");
-                        let err = body.get("stderr").and_then(Value::as_str).unwrap_or("");
-                        let code = body.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
-                        if err.is_empty() && code == 0 {
-                            out.to_owned()
+                        let stdout = resp.get("stdout").and_then(Value::as_str).unwrap_or("");
+                        let stderr = resp.get("stderr").and_then(Value::as_str).unwrap_or("");
+                        let exit_code = resp.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                        if exit_code == 0 && stderr.is_empty() {
+                            ok_result(stdout.to_owned())
                         } else {
-                            format!("exitCode={code}\nstdout:\n{out}\nstderr:\n{err}")
+                            ok_result(format!(
+                                "exitCode: {exit_code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+                            ))
                         }
                     } else {
-                        body.to_string()
-                    };
-                    ok_outcome(text)
+                        ok_result(Value::Object(resp).to_string())
+                    }
                 }
-                state => {
-                    let err_info = outcome
-                        .error
-                        .map(|e| format!("{}: {}", e.code, e.message))
-                        .unwrap_or_else(|| format!("remote op ended in {state:?}"));
-                    err_outcome(err_info)
+                _ => {
+                    if let Some(err) = outcome.error {
+                        err_result(format!("{}: {}", err.code, err.message))
+                    } else {
+                        err_result(format!("{op_name} did not apply"))
+                    }
                 }
             }
         })
     });
 
-    RuntimeTool {
-        spec: ToolDefinitionSpec {
-            name: tool_name.to_owned(),
-            description: description.to_owned(),
-            parameters,
-        },
-        execute,
-    }
+    make_agent_tool(tool_name, label, description, parameters, exec)
 }
 
-fn make_ask_user_tool(ctx: &SessionToolContext, counter: Arc<AtomicU64>) -> RuntimeTool {
-    let handle = ctx.handle.clone();
-    let emit = ctx.emit.clone();
-    let ui_pending = ctx.ui_pending.clone();
-    let publisher = ctx.state_publisher.clone();
-
-    let execute: ToolExecuteFn = Arc::new(move |_call_id, params, mut abort_rx| {
-        let handle = handle.clone();
-        let emit = emit.clone();
-        let ui_pending = ui_pending.clone();
-        let publisher = publisher.clone();
-        let counter = counter.clone();
-
+fn make_ask_user_tool(ctx: &SessionToolContext, seq: Arc<AtomicU64>) -> AgentTool {
+    let ctx = ctx.clone();
+    let exec: AgentToolExecute = Arc::new(move |_call_id, params, signal, _on_update| {
+        let ctx = ctx.clone();
+        let seq = seq.clone();
         Box::pin(async move {
+            if signal.as_ref().is_some_and(AbortSignal::aborted) {
+                return err_result("aborted");
+            }
             let question = params
                 .get("question")
                 .and_then(Value::as_str)
-                .unwrap_or("Clarification requested");
-            let seq = counter.fetch_add(1, Ordering::SeqCst) + 1;
-            let req_id = format!("ui-q-{handle}-{seq}");
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .unwrap_or("Clarification requested by agent")
+                .to_owned();
+
+            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let req_id = format!("ui-q-{}-{n}", ctx.handle);
             let (tx, rx) = oneshot::channel();
-            ui_pending
+            ctx.ui_pending
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(req_id.clone(), tx);
 
-            publisher.question_asked(&req_id, question);
-
-            emit(json!({
+            ctx.publisher.question_asked(&req_id, &question);
+            (ctx.emit)(json!({
                 "type": "extension_ui_request",
                 "id": req_id,
-                "sessionId": handle,
+                "sessionId": ctx.handle,
                 "method": "question",
+                "title": question,
                 "question": question,
             }));
 
-            let reply = tokio::select! {
-                res = rx => res,
-                _ = abort_rx.wait_for(|aborted| *aborted) => {
-                    ui_pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&req_id);
-                    publisher.question_resolved(&req_id);
-                    return err_outcome("aborted");
+            let response = tokio::select! {
+                biased;
+                () = wait_abort(signal.as_ref()) => {
+                    ctx.ui_pending
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&req_id);
+                    ctx.publisher.question_resolved(&req_id);
+                    return err_result("aborted");
                 }
+                res = rx => res,
             };
 
-            publisher.question_resolved(&req_id);
-
-            match reply {
-                Ok(resp) => {
-                    if resp.get("cancelled") == Some(&Value::Bool(true)) {
-                        err_outcome("question cancelled by host")
-                    } else {
-                        let answer = resp
-                            .get("value")
-                            .or_else(|| resp.get("answer"))
-                            .cloned()
-                            .unwrap_or_else(|| json!("acknowledged"));
-                        let text = answer
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| answer.to_string());
-                        ok_outcome(text)
-                    }
-                }
-                Err(_) => err_outcome("UI response channel closed"),
+            ctx.publisher.question_resolved(&req_id);
+            let Ok(resp) = response else {
+                return err_result("question channel closed");
+            };
+            if resp.get("cancelled") == Some(&Value::Bool(true)) {
+                return err_result("question cancelled by host");
             }
+            let answer = resp
+                .get("value")
+                .or_else(|| resp.get("answer"))
+                .and_then(Value::as_str)
+                .unwrap_or("acknowledged");
+            ok_result(answer.to_owned())
         })
     });
 
-    RuntimeTool {
-        spec: ToolDefinitionSpec {
-            name: "ask_user_question".to_owned(),
-            description: "Ask the owner a bounded clarifying question and pause until answered."
-                .to_owned(),
-            parameters: json!({
-                "type": "object",
-                "required": ["question"],
-                "properties": {
-                    "question": { "type": "string" }
-                }
-            }),
-        },
-        execute,
-    }
+    make_agent_tool(
+        "ask_user_question",
+        "Ask User Question",
+        "Pause the turn in blocked state and request clarification or approval from the owner.",
+        json!({
+            "type": "object",
+            "properties": {
+                "question": { "type": "string" }
+            },
+            "required": ["question"]
+        }),
+        exec,
+    )
 }

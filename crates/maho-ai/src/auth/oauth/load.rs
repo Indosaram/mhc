@@ -59,21 +59,42 @@ pub async fn load_chatgpt_subscription_oauth() -> anyhow::Result<Arc<dyn OAuthAu
     if let Some(loader) = bundled_loader(|loaders| loaders.chatgpt_subscription.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::chatgpt_subscription::chatgpt_subscription_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::chatgpt_subscription::chatgpt_subscription_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("chatgpt-subscription interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_openai_chatgpt_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.openai_chatgpt.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::openai_chatgpt::openai_chatgpt_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::openai_chatgpt::openai_chatgpt_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("openai interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_meta_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.meta.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::meta::meta_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::meta::meta_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("meta interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_github_copilot_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
@@ -87,46 +108,89 @@ pub async fn load_open_router_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.openrouter.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::openrouter::open_router_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::openrouter::open_router_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("openrouter interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_kimi_coding_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.kimi_coding.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::kimi_coding::kimi_coding_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::kimi_coding::kimi_coding_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("kimi-coding interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_xai_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.xai.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::xai::xai_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::xai::xai_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("xai interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_cursor_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.cursor.clone()) {
         return loader().await;
     }
-    Ok(Arc::new(crate::auth::oauth::cursor::CursorOAuth::new()))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(Arc::new(crate::auth::oauth::cursor::CursorOAuth::new()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("cursor interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_devin_oauth() -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_loader(|loaders| loaders.devin.clone()) {
         return loader().await;
     }
-    Ok(crate::auth::oauth::devin::devin_oauth())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(crate::auth::oauth::devin::devin_oauth())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        anyhow::bail!("devin interactive OAuth requires a native host")
+    }
 }
 
 pub async fn load_radius_oauth(options: RadiusOAuthOptions) -> anyhow::Result<Arc<dyn OAuthAuth>> {
     if let Some(loader) = bundled_radius_loader() {
         return loader(options).await;
     }
-    Ok(Arc::new(crate::auth::oauth::radius::create_radius_oauth(
-        &options.name,
-        &options.gateway,
-        crate::auth::oauth::transport::default_transport(),
-    )))
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Ok(Arc::new(crate::auth::oauth::radius::create_radius_oauth(
+            &options.name,
+            &options.gateway,
+            crate::auth::oauth::transport::default_transport(),
+        )))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = options;
+        anyhow::bail!("radius interactive OAuth requires a native host")
+    }
 }
 
 pub const BUILTIN_OAUTH_PROVIDERS: [(&str, &str); 10] = [

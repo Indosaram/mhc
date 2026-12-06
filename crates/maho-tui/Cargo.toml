@@ -15,7 +15,6 @@ unsafe_code = "deny"
 unwrap_used = "deny"
 
 [dependencies]
-crossterm = "=0.29.0"
 dirs = { workspace = true }
 fancy-regex = { workspace = true }
 icu_segmenter = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
@@ -25,6 +24,9 @@ regex = { workspace = true }
 serde_json = { workspace = true }
 unicode-segmentation = "=1.13.3"
 unicode-width = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+crossterm = "=0.29.0"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["event", "fs", "process", "stdio", "termios"] }

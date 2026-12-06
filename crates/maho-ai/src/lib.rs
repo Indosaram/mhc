@@ -4,13 +4,18 @@ pub mod api;
 pub mod api_registry;
 pub mod apply_patch_wire;
 pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bedrock_provider;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod bun_oauth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cli;
 pub mod compat;
 pub mod context_provenance;
 pub mod cursor;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod cursor_agent_provider;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod devin_provider;
 pub mod endpoint_reasoning_efforts;
 pub mod env_api_keys;
@@ -35,6 +40,7 @@ pub mod stream;
 pub mod tool_call_middleware;
 pub mod types;
 pub mod utils;
+pub mod wasm_rt;
 pub mod wire_identity;
 
 // index.ts re-exports (tool-call middleware activation helpers), owned by todo 12.

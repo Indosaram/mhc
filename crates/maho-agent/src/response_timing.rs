@@ -1,6 +1,6 @@
 //! Port of senpi packages/agent/src/response-timing.ts.
 
-use std::time::Instant;
+use maho_ai::wasm_rt::MonotonicInstant as Instant;
 
 use maho_ai::types::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageTiming, ContentBlock,

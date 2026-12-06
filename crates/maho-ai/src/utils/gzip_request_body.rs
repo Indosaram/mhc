@@ -1,14 +1,22 @@
 //! Port of senpi packages/ai/src/utils/gzip-request-body.ts.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{LazyLock, Mutex};
 
+#[cfg(not(target_arch = "wasm32"))]
 use flate2::{Compression, write::GzEncoder};
+#[cfg(not(target_arch = "wasm32"))]
 use futures::StreamExt;
-use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderMap, HeaderValue};
+use reqwest::header::HeaderMap;
+#[cfg(not(target_arch = "wasm32"))]
+use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, HeaderValue};
 
 pub const GZIP_REQUEST_BODY_MIN_CHARS: usize = 4096;
+#[cfg(not(target_arch = "wasm32"))]
 static UNCOMPRESSED_ORIGINS: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -22,6 +30,7 @@ pub enum GzipRequestError {
     Random,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn compress(body: &str) -> Result<Vec<u8>, GzipRequestError> {
     let mut random = [0_u8; 258];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
@@ -36,6 +45,7 @@ fn compress(body: &str) -> Result<Vec<u8>, GzipRequestError> {
     Ok(encoder.finish()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn gzip_rejection(
     mut response: reqwest::Response,
 ) -> Result<(bool, reqwest::Response), reqwest::Error> {
@@ -84,13 +94,14 @@ async fn gzip_rejection(
     Ok((rejected, reqwest::Response::from(restored)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn send_with_gzip_request_body(
     client: &reqwest::Client,
     url: &str,
     headers: HeaderMap,
     body: String,
     enabled: bool,
-) -> Result<reqwest::Response, GzipRequestError> {
+) -> Result<crate::utils::http_client::HttpResponse, GzipRequestError> {
     let origin = url::Url::parse(url)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_else(|_| url.to_owned());
@@ -99,7 +110,9 @@ pub async fn send_with_gzip_request_body(
         .unwrap_or_else(|error| error.into_inner())
         .contains(&origin);
     if !enabled || body.encode_utf16().count() < GZIP_REQUEST_BODY_MIN_CHARS || disabled {
-        return Ok(client.post(url).headers(headers).body(body).send().await?);
+        return Ok(crate::utils::http_client::HttpResponse::from_reqwest(
+            client.post(url).headers(headers).body(body).send().await?,
+        ));
     }
     let mut compressed_headers = headers.clone();
     compressed_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
@@ -112,17 +125,35 @@ pub async fn send_with_gzip_request_body(
         .await?;
     let (rejected, response) = gzip_rejection(response).await?;
     if !rejected {
-        return Ok(response);
+        return Ok(crate::utils::http_client::HttpResponse::from_reqwest(
+            response,
+        ));
     }
     UNCOMPRESSED_ORIGINS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(origin);
     drop(response);
-    Ok(client.post(url).headers(headers).body(body).send().await?)
+    Ok(crate::utils::http_client::HttpResponse::from_reqwest(
+        client.post(url).headers(headers).body(body).send().await?,
+    ))
 }
 
-#[cfg(test)]
+#[cfg(target_arch = "wasm32")]
+pub async fn send_with_gzip_request_body(
+    client: &reqwest::Client,
+    url: &str,
+    headers: HeaderMap,
+    body: String,
+    _enabled: bool,
+) -> Result<crate::utils::http_client::HttpResponse, GzipRequestError> {
+    Ok(
+        crate::utils::http_client::send_http_request(client.post(url).headers(headers).body(body))
+            .await?,
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::io::Read;
