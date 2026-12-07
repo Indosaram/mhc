@@ -5,10 +5,11 @@
 //! milestone if the startup pipe is open at `STARTUP_EVENT_FD`, and orders the supervisor's own
 //! milestones against its host child's relayed records.
 
+#[cfg(unix)]
+use crate::host_startup_wire::STARTUP_EVENT_FD;
 use crate::host_startup_wire::{
-    MAX_STARTUP_EVENT_BYTES, STARTUP_EVENT_FD, StartupHandOff, StartupMilestone,
-    StartupProducerRole, encode_startup_hand_off, parse_startup_hand_off, relay_startup_line,
-    startup_event_line,
+    MAX_STARTUP_EVENT_BYTES, StartupHandOff, StartupMilestone, StartupProducerRole,
+    encode_startup_hand_off, parse_startup_hand_off, relay_startup_line, startup_event_line,
 };
 use serde_json::Value;
 use std::io::Write;

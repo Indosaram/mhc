@@ -98,7 +98,7 @@ async fn assert_parent_in_place(folder: &Path) -> Result<(), ReplaceAtomicallyEr
 pub async fn replace_atomically(
     absolute: &Path,
     content: &str,
-    mode: Option<u32>,
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: Option<u32>,
 ) -> Result<(), ReplaceAtomicallyError> {
     let folder = absolute
         .parent()
@@ -112,7 +112,6 @@ pub async fn replace_atomically(
     let write_res: Result<(), ReplaceAtomicallyError> = async {
         let temp_clone = temp.clone();
         let bytes = content.as_bytes().to_vec();
-        let effective_mode = mode.unwrap_or(0o644);
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             use std::io::Write;
             let mut opts = std::fs::OpenOptions::new();
@@ -120,7 +119,7 @@ pub async fn replace_atomically(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(effective_mode);
+                opts.mode(mode.unwrap_or(0o644));
             }
             let mut f = opts.open(&temp_clone)?;
             f.write_all(&bytes)?;

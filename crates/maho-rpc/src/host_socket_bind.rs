@@ -4,6 +4,7 @@
 //! (publishing into `socket_path` via `hard_link` from a private 0700 bind scratch directory so
 //! symlink races and `bind(2)` link following on POSIX are refused, `#5319`).
 
+#[cfg(unix)]
 use crate::socket_ownership::{
     BIND_SCRATCH_INFIX, BIND_SCRATCH_SOCKET, MAX_SOCKET_PATH_BYTES, SocketFileIdentity,
 };
@@ -14,6 +15,7 @@ pub const ALIAS_LINK: &str = "d";
 /// The alias owner record `{ pid, processStartTime, createdAt }` the alias reaper proves the owner dead by.
 pub const ALIAS_OWNER: &str = ".owner";
 const SHORT_TEMP_ROOT: &str = "/tmp";
+#[cfg(unix)]
 const BIND_DIR_ATTEMPTS: usize = 8;
 
 /// senpi `resolveSocketPath`: expands `unix://` / `unix://...` `--listen` values.

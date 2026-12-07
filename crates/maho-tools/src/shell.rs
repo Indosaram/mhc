@@ -373,9 +373,6 @@ fn resolve_taskkill_candidates(env: &BTreeMap<String, String>) -> Vec<String> {
     paths
 }
 
-#[cfg(windows)]
-pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Use the shared bounded, creation-time-qualified Windows tree killer.
 /// Synchronous on purpose: shutdown callers may exit immediately afterwards.
 #[cfg(windows)]

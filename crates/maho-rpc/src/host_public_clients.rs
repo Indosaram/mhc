@@ -18,7 +18,9 @@ struct PublicDescriptors {
 
 #[derive(Clone, Copy)]
 struct SocketDevIno {
+    #[cfg_attr(not(unix), allow(dead_code))]
     dev: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     ino: u64,
 }
 

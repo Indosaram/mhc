@@ -2,7 +2,9 @@
 //! killed, its generation is released once it has exited, and the boot `settings.json` it overwrote
 //! is put back byte for byte.
 
-use crate::host_daemon_paths::{HOST_STATE_FILE_MODE, HostDaemonPaths, generation_paths};
+#[cfg(unix)]
+use crate::host_daemon_paths::HOST_STATE_FILE_MODE;
+use crate::host_daemon_paths::{HostDaemonPaths, generation_paths};
 use crate::host_daemon_registration::release_generation;
 use crate::host_ensure_stop::{
     StopSignal, StopTarget, announce_stop, record_escalation, signal_pid,

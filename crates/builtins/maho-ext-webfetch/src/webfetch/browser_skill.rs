@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -273,8 +274,10 @@ struct DaemonReply {
 
 #[derive(Clone, Debug)]
 enum DaemonError {
+    #[cfg_attr(not(unix), allow(dead_code))]
     Timeout(String),
     Unreachable(String),
+    #[cfg_attr(not(unix), allow(dead_code))]
     Aborted,
 }
 
