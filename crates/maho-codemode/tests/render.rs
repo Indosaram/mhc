@@ -20,15 +20,17 @@ fn collapsed_call_keeps_last_four_code_lines() {
             "f"
         ]
     );
-    assert!(render_eval_call(
-        &args,
-        &EvalRenderContext {
-            has_result: true,
-            ..Default::default()
-        },
-        80
-    )
-    .is_empty());
+    assert!(
+        render_eval_call(
+            &args,
+            &EvalRenderContext {
+                has_result: true,
+                ..Default::default()
+            },
+            80
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -265,9 +267,11 @@ fn render_status_env_preserves_non_bmp_unicode() {
         80,
     );
     assert!(lines.iter().any(|line| line.contains("ICON=🦀")));
-    assert!(!lines
-        .iter()
-        .any(|line| line.contains("ICON=\u{fffd}\u{fffd}")));
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("ICON=\u{fffd}\u{fffd}"))
+    );
 }
 
 /// senpi 903b8336 eval-display-json-bounds.test.ts: legacy stored entries render as bounded placeholders.
@@ -365,13 +369,13 @@ fn live_eval_card_holds_height_floor_until_terminal_and_resets_on_toggle() {
 #[test]
 fn custom_nested_tool_renderers_draw_call_and_result_and_keep_state() {
     use maho_codemode::tool::tool_widgets::{
-        is_core_widget_name, render_tool_call_widget_with_renderers, NestedToolRendererLookup,
-        WidgetOptions,
+        NestedToolRendererLookup, WidgetOptions, is_core_widget_name,
+        render_tool_call_widget_with_renderers,
     };
-    use maho_ext_api::{erase_tool_renderers, ToolRenderers};
+    use maho_ext_api::{ToolRenderers, erase_tool_renderers};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     assert!(is_core_widget_name("bash"));
