@@ -20,17 +20,15 @@ fn collapsed_call_keeps_last_four_code_lines() {
             "f"
         ]
     );
-    assert!(
-        render_eval_call(
-            &args,
-            &EvalRenderContext {
-                has_result: true,
-                ..Default::default()
-            },
-            80
-        )
-        .is_empty()
-    );
+    assert!(render_eval_call(
+        &args,
+        &EvalRenderContext {
+            has_result: true,
+            ..Default::default()
+        },
+        80
+    )
+    .is_empty());
 }
 
 #[test]
@@ -198,6 +196,48 @@ fn live_result_card_repaints_itself_each_second_until_terminal() {
     assert_eq!(invalidations.get(), 1);
 }
 
+/// senpi `renderEvalCall` stops the call-half ticker once a result exists; a ticking call half
+/// re-rendered every settled eval card on every spinner tick.
+#[test]
+fn call_card_with_a_result_arms_no_live_ticker() {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+    let renderers = std::sync::Arc::new(eval_tool_renderers());
+    let invalidations = Rc::new(Cell::new(0));
+    let counter = invalidations.clone();
+    let context = maho_ext_api::ToolRenderContext {
+        args: json!({"language":"js","summary":"work","code":"1+1"}),
+        tool_call_id: "settled".into(),
+        invalidate: Rc::new(move || counter.set(counter.get() + 1)),
+        last_component: None,
+        state: (),
+        cwd: "/tmp".into(),
+        execution_started: true,
+        args_complete: true,
+        is_partial: false,
+        expanded: false,
+        show_images: false,
+        image_protocol: None,
+        is_error: false,
+        has_result: Some(true),
+        spinner_frame: None,
+    };
+    let mut session = maho_ext_api::ToolRendererSession { renderers, context };
+    let theme = maho_ext_api::Theme {
+        colors: [("toolTitle".to_owned(), "\x1b[1m".to_owned())].into(),
+        ..Default::default()
+    };
+    let lines = session.render_call(&theme, 80).expect("eval call renderer");
+    assert!(lines.is_empty());
+    assert!(!maho_tui::ui_intervals::run_due_ui_intervals(
+        Instant::now() + Duration::from_secs(5)
+    ));
+    assert_eq!(invalidations.get(), 0);
+}
+
 #[test]
 fn render_status_env_preserves_non_bmp_unicode() {
     let mut result = AgentToolResult::text("");
@@ -225,11 +265,9 @@ fn render_status_env_preserves_non_bmp_unicode() {
         80,
     );
     assert!(lines.iter().any(|line| line.contains("ICON=🦀")));
-    assert!(
-        !lines
-            .iter()
-            .any(|line| line.contains("ICON=\u{fffd}\u{fffd}"))
-    );
+    assert!(!lines
+        .iter()
+        .any(|line| line.contains("ICON=\u{fffd}\u{fffd}")));
 }
 
 /// senpi 903b8336 eval-display-json-bounds.test.ts: legacy stored entries render as bounded placeholders.
@@ -327,13 +365,13 @@ fn live_eval_card_holds_height_floor_until_terminal_and_resets_on_toggle() {
 #[test]
 fn custom_nested_tool_renderers_draw_call_and_result_and_keep_state() {
     use maho_codemode::tool::tool_widgets::{
-        NestedToolRendererLookup, WidgetOptions, is_core_widget_name,
-        render_tool_call_widget_with_renderers,
+        is_core_widget_name, render_tool_call_widget_with_renderers, NestedToolRendererLookup,
+        WidgetOptions,
     };
-    use maho_ext_api::{ToolRenderers, erase_tool_renderers};
+    use maho_ext_api::{erase_tool_renderers, ToolRenderers};
     use std::sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     };
 
     assert!(is_core_widget_name("bash"));
