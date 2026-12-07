@@ -4899,8 +4899,11 @@ dependencies = [
  "maho-config",
  "maho-core",
  "maho-ext-api",
+ "maho-ext-host",
+ "maho-test-support",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

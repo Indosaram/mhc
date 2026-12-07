@@ -13,7 +13,10 @@ serde_json.workspace = true
 
 [dev-dependencies]
 maho-core = { path = "../maho-core" }
+maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
+maho-ext-host = { path = "../maho-ext-host" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

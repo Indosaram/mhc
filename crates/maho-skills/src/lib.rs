@@ -12,11 +12,13 @@
 //!
 //! See `PROVENANCE.md` for the MIT sources.
 
+mod bare_command;
 mod extension;
 mod prompt;
 pub mod root;
 mod tool;
 
+pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
 pub use extension::SkillsExtension;
 pub use prompt::filter_prompt;
 pub use root::{

@@ -1,11 +1,12 @@
 //! The `<builtin:skills>` extension: bundled root, disabled filtering, `skill` tool, `/skill`.
 
+use crate::bare_command::{BareCommandOutcome, resolve_bare_skill_command};
 use crate::root::{NoticeContext, RootResolver};
 use crate::{TOOL_NAME, detail_text, disabled_skills, filter_prompt, list_text, run_skill_tool};
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionContext, ExtensionEvent, NotificationType, ResourcesDiscoverResult, ToolDefinition,
-    ToolError,
+    ExtensionContext, ExtensionEvent, InputEventResult, InputSource, NotificationType,
+    ResourcesDiscoverResult, ToolDefinition, ToolError,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -73,6 +74,8 @@ fn definition() -> ToolDefinition {
 impl Extension for SkillsExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let this = Arc::new(self.clone());
+        // `get_commands` lives on the session runtime; the context carries no command catalog.
+        let runtime = api.runtime.clone();
         let tool = Arc::clone(&this);
         if let Err(error) = api.register_tool_with_extension_context(
             definition(),
@@ -154,6 +157,50 @@ impl Extension for SkillsExtension {
                     };
                     ctx.ui.notify(&text, NotificationType::Info);
                     Ok(())
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::Input,
+            Arc::new(move |event, ctx| {
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let ExtensionEvent::Input(input) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    if input.source == InputSource::Extension {
+                        return Ok(EventResult::None);
+                    }
+                    let skills = ctx.get_system_prompt_options().skills;
+                    // Deliberately no `disabled_skills` check: the denylist shapes the prompt
+                    // listing and the `/skill` list, while `expand_input` expands any loaded skill
+                    // a user names. The alias must match `/skill:<name>` exactly, so it stays out
+                    // of this decision and lets the written input decide.
+                    // A missing catalog leaves the text alone: an unknown-name refusal is better
+                    // than rewriting a name a registered command already owns.
+                    let Ok(commands) = runtime
+                        .session_actions()
+                        .and_then(|actions| actions.get_commands())
+                    else {
+                        return Ok(EventResult::None);
+                    };
+                    let taken: Vec<String> = commands
+                        .into_iter()
+                        .filter(|command| !command.name.starts_with("skill:"))
+                        .map(|command| command.name)
+                        .collect();
+                    Ok(
+                        match resolve_bare_skill_command(&input.text, &skills, &taken) {
+                            BareCommandOutcome::Expand(text) => {
+                                EventResult::Input(InputEventResult::Transform {
+                                    text,
+                                    images: None,
+                                })
+                            }
+                            _ => EventResult::None,
+                        },
+                    )
                 })
             }),
         );

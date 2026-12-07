@@ -35,3 +35,15 @@
   `NoticeLedger`) in `src/root.rs`, used by `/skill`, the `skill` tool and `resources_discover`
   in `src/extension.rs`. Environment variable names are interface facts from the spec.
 - Tests (`tests/root_override.rs`) were written from the delta's D3 cases 1-5.
+
+## Bare `/name` alias (spec D5)
+
+- Method: **C** (clean room). Built from D5/D6 of `docs/cleanroom/specs/skills.md`, this crate's
+  own `/skill:` grammar (`maho-core::skill_invocation`) and the refusal it must avoid
+  (`maho-core::unknown_command`).
+- New: `src/bare_command.rs` (`resolve_bare_skill_command`, `BareCommandOutcome`) and the `input`
+  handler in `src/extension.rs`. Tests: `src/bare_command.rs` unit cases and
+  `tests/bare_skill_alias.rs` (real `prompt()` through a native session).
+- Not opened: `components/maho-omo-skill-commands` or any other SUL `skill-commands` source. The
+  rule here is narrower than that component's (one token, no denylist consult, no notification);
+  the census row in `skills.md` records that this rewrite carries the component's user-visible job.
