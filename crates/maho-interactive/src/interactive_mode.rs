@@ -283,11 +283,18 @@ type ReloadShortcutSnapshot = (
 );
 type ReloadFollowup = Option<(ReloadShortcutSnapshot, RendererSnapshot)>;
 
+/// Why `SwitchTail::Cancelled` carries no replacement: a local holder still owns the session file,
+/// or the `SessionBeforeSwitch` extension event vetoed the switch.
+enum SwitchCancelReason {
+    Holder(Vec<maho_core::session_holder_records::SessionHolder>),
+    ExtensionVeto,
+}
+
 enum SwitchTail {
     Prompt(maho_core::session_cwd::SessionCwdIssue),
     Replaced(RendererSnapshot),
     Local,
-    Cancelled,
+    Cancelled(SwitchCancelReason),
     Failed(String),
 }
 
@@ -7571,7 +7578,7 @@ impl InteractiveMode {
                             SwitchTail::Replaced(session.tool_renderers_snapshot().await)
                         }
                         Ok(crate::interactive_session::ReplacementOutcome::Cancelled) => {
-                            SwitchTail::Cancelled
+                            SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
                         }
                         Ok(crate::interactive_session::ReplacementOutcome::LocalHandoff) => {
                             match session
@@ -7579,20 +7586,31 @@ impl InteractiveMode {
                                 .await
                             {
                                 Ok(true) => SwitchTail::Local,
-                                Ok(false) => SwitchTail::Cancelled,
+                                Ok(false) => {
+                                    SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
+                                }
                                 Err(error) => SwitchTail::Failed(error),
                             }
                         }
                         Err(error) => SwitchTail::Failed(error),
                     },
-                    None => match session
-                        .switch_session_with_cwd(&path, cwd_override.as_deref())
-                        .await
-                    {
-                        Ok(true) => SwitchTail::Local,
-                        Ok(false) => SwitchTail::Cancelled,
-                        Err(error) => SwitchTail::Failed(error),
-                    },
+                    None => {
+                        let holders = Self::session_holder_pids(&path).await;
+                        if !holders.is_empty() {
+                            SwitchTail::Cancelled(SwitchCancelReason::Holder(holders))
+                        } else {
+                            match session
+                                .switch_session_with_cwd(&path, cwd_override.as_deref())
+                                .await
+                            {
+                                Ok(true) => SwitchTail::Local,
+                                Ok(false) => {
+                                    SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
+                                }
+                                Err(error) => SwitchTail::Failed(error),
+                            }
+                        }
+                    }
                 }
             },
             move |mode, tail| mode.finish_session_switch(tail, prompt_path, resumed_in_cwd),
@@ -7638,7 +7656,9 @@ impl InteractiveMode {
                     .into(),
                 );
             }
-            SwitchTail::Cancelled => {}
+            SwitchTail::Cancelled(reason) => {
+                self.show_status(switch_cancelled_status(&reason, &path));
+            }
             SwitchTail::Failed(error) => {
                 self.handle_fatal_runtime_error("Failed to resume session", &error)
             }
@@ -16385,6 +16405,18 @@ pub fn missing_session_cwd_issue(
         session_cwd,
         fallback_cwd: fallback_cwd.to_owned(),
     })
+}
+
+/// One visible status line for `SwitchTail::Cancelled`: a holder names its pid(s) and the command
+/// that frees the session (`mhc host session close <ref>`, never the host's own `--attach` flag),
+/// an extension veto says plainly that the switch was declined.
+fn switch_cancelled_status(reason: &SwitchCancelReason, path: &str) -> String {
+    match reason {
+        SwitchCancelReason::Holder(holders) => {
+            maho_core::foreign_session_holders::held_session_refusal(path, holders)
+        }
+        SwitchCancelReason::ExtensionVeto => "Resume declined by an extension".to_owned(),
+    }
 }
 
 /// senpi `importFromJsonl` destination planning: imports are stored beside the
