@@ -2727,6 +2727,34 @@ impl HostCore {
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
         };
+        // A reopen of a path or durable id another process still holds is refused before admission,
+        // mirroring the `switch_session` boundary check (senpi `dispatchSessionBinding`).
+        if crate::session_held::requires_session_held_check("open_session")
+            && let Some(probes) =
+                maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                    chrono::Utc::now().timestamp_millis().max(0) as u64
+                }))
+                .ok()
+            && let Err(holders) = crate::session_held::session_held_check(
+                session_path.as_deref(),
+                durable_session_id.as_deref(),
+                &probes,
+                &[],
+            )
+            .await
+        {
+            let message = session_path
+                .as_deref()
+                .map(|session_path| {
+                    maho_core::foreign_session_holders::held_session_refusal(session_path, &holders)
+                })
+                .unwrap_or_else(|| "This session is open in another process.".into());
+            return Err(OpenRefusal::with_data(
+                message,
+                crate::session_held::RPC_ERROR_SESSION_HELD,
+                crate::session_held::holders_detail(&holders),
+            ));
+        }
         let retain = retain_on_disconnect.unwrap_or(false);
         let opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
@@ -2850,6 +2878,58 @@ impl HostCore {
                 };
                 if let Err(error) = created {
                     return Err(OpenRefusal::from_registry(&error));
+                }
+                // A holder that opened this same session between admission and runtime creation is caught
+                // here: a freshly created runtime is rolled back rather than left orphaned and attached to
+                // (senpi `dispatchSessionBinding` runs this guard before every command, including the one
+                // that would otherwise follow this open).
+                if crate::session_held::requires_session_held_check("open_session") {
+                    let identity = {
+                        let registry = self.registry.lock().await;
+                        registry
+                            .get(&handle)
+                            .and_then(|entry| entry.runtime.as_ref())
+                            .map(|runtime| {
+                                let session = runtime.session();
+                                (session.session_file(), session.session_id())
+                            })
+                    };
+                    if let Some((session_file, session_id)) = identity
+                        && let Some(probes) = maho_core::schedule::native_probes::NativeProbes::new(
+                            std::sync::Arc::new(|| {
+                                chrono::Utc::now().timestamp_millis().max(0) as u64
+                            }),
+                        )
+                        .ok()
+                        && let Err(holders) = crate::session_held::session_held_check(
+                            session_file.as_deref(),
+                            Some(&session_id),
+                            &probes,
+                            &[],
+                        )
+                        .await
+                    {
+                        let mut registry = self.registry.lock().await;
+                        if registry.mark_close(&handle, true).is_ok() {
+                            let _ = registry
+                                .close_marked(&handle, self.options.close_grace_ms)
+                                .await;
+                        }
+                        let message = session_file
+                            .as_deref()
+                            .map(|session_file| {
+                                maho_core::foreign_session_holders::held_session_refusal(
+                                    session_file,
+                                    &holders,
+                                )
+                            })
+                            .unwrap_or_else(|| "This session is open in another process.".into());
+                        return Err(OpenRefusal::with_data(
+                            message,
+                            crate::session_held::RPC_ERROR_SESSION_HELD,
+                            crate::session_held::holders_detail(&holders),
+                        ));
+                    }
                 }
                 if let Some(overlay) = overlay.and_then(serde_json::Value::as_object) {
                     let overlay = overlay.clone();

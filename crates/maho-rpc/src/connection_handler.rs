@@ -1269,9 +1269,19 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ArmToolBarrier { spec } => ("arm_tool_barrier",serde_json::from_value(spec.clone()).map_err(|e|e.to_string()).and_then(|spec|session.arm_tool_barrier(spec)).map(|()|None)),
         RpcCommandBody::ReleaseToolBarrier { barrier_id } => ("release_tool_barrier",Ok(Some(serde_json::json!({"released":session.release_tool_barrier(barrier_id)})))),
         RpcCommandBody::Prompt{..}=>unreachable!("prompt commands are routed to run_prompt_command"),
-        RpcCommandBody::SwitchSession{session_path,cwd_override}=>match session.switch_session_with_cwd_coded(session_path,cwd_override.as_deref()).await{
-            Ok(switched)=>("switch_session",Ok(Some(serde_json::json!({"cancelled":!switched})))),
-            Err(error)=>return Some(session_switch_failure(command,"switch_session",error)),
+        RpcCommandBody::SwitchSession{session_path,cwd_override}=>{
+            if crate::session_held::requires_session_held_check("switch_session")
+                && let Some(probes)=maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(||chrono::Utc::now().timestamp_millis().max(0) as u64)).ok()
+                && let session_file=session.session_file()
+                && let Err(holders)=crate::session_held::session_held_check(session_file.as_deref(),Some(&session.session_id()),&probes,&[]).await
+            {
+                let message=session_file.as_deref().map(|session_file|maho_core::foreign_session_holders::held_session_refusal(session_file,&holders)).unwrap_or_else(||"This session is open in another process.".into());
+                return Some(command_response_coded(session,command,"switch_session",Err(message),Some(crate::session_held::RPC_ERROR_SESSION_HELD),Some(crate::session_held::holders_detail(&holders))));
+            }
+            match session.switch_session_with_cwd_coded(session_path,cwd_override.as_deref()).await{
+                Ok(switched)=>("switch_session",Ok(Some(serde_json::json!({"cancelled":!switched})))),
+                Err(error)=>return Some(session_switch_failure(command,"switch_session",error)),
+            }
         },
         RpcCommandBody::Fork{entry_id,position}=>{
             let include_entry=matches!(position,Some(crate::rpc_types::ForkPosition::At));
