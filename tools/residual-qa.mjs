@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
-const HARNESS = join(REPO, ".omo", "evidence", "session2-residual", "harness-v2");
+const HARNESS = join(HERE, "qa", "session2-harness");
 const XTERM = "/home/indo/.bun/install/cache/@xterm/headless@6.0.0@@@1/lib-headless/xterm-headless.js";
 const { startLoopback, writeOfflineAgent, markOnboardingComplete } = await import(join(HARNESS, "qa-loopback-lib.mjs"));
 

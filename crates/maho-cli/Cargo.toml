@@ -119,7 +119,6 @@ maho-ext-ferryx-agent-state = { path = "../extensions/maho-ext-ferryx-agent-stat
 maho-ext-herdr-agent-state = { path = "../extensions/maho-ext-herdr-agent-state" }
 maho-ext-orca-agent-status = { path = "../extensions/maho-ext-orca-agent-status" }
 maho-ext-orca-titlebar-spinner = { path = "../extensions/maho-ext-orca-titlebar-spinner" }
-indexmap.workspace = true
 maho-ext-anthropic-subscription = { path = "../builtins/maho-ext-anthropic-subscription" }
 maho-ext-cursor-cli-oauth = { path = "../builtins/maho-ext-cursor-cli-oauth" }
 async-trait = "=0.1.92"

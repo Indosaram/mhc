@@ -17,7 +17,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const TEMPLATE_PATH = ".omo/evidence/residual-source/task-17/requirements-manifest.json";
+const TEMPLATE_PATH = "tools/qa/session2-requirements-manifest.json";
 const REPO_TOOLS = dirname(fileURLToPath(import.meta.url));
 const PACKAGE_SCHEMA = "session2-residual-package-manifest/v1";
 const COMMAND_SCHEMA = "session2-residual-command-manifest/v1";
@@ -307,7 +307,7 @@ async function sourceIdentity(repo, sha, evidenceRel) {
 	};
 }
 
-// The active harness/tooling set the QA evidence is bound to: the harness-v2 scripts plus the
+// The active harness/tooling set the QA evidence is bound to: the tools/qa/session2-harness scripts plus the
 // invoked tracked tools (verifier, residual-qa, parity, package). Each entry is hashed at run start
 // and re-verified at run end; a change during the run means a QA leg may have executed a different
 // harness revision than the one recorded, so the run fails rather than certify.
@@ -317,15 +317,15 @@ const HARNESS_TOOLING = [
 	"tools/residual-qa.mjs",
 	"tools/parity-audit.mjs",
 	"tools/package-native.mjs",
-	".omo/evidence/session2-residual/harness-v2/run-qa.sh",
-	".omo/evidence/session2-residual/harness-v2/qa-tui-pty.mjs",
-	".omo/evidence/session2-residual/harness-v2/tui-driver.mjs",
-	".omo/evidence/session2-residual/harness-v2/qa-loopback-lib.mjs",
-	".omo/evidence/session2-residual/harness-v2/qa-help-flags.mjs",
-	".omo/evidence/session2-residual/harness-v2/qa-import-omo.mjs",
-	".omo/evidence/session2-residual/harness-v2/qa-loopback-print.mjs",
-	".omo/evidence/session2-residual/harness-v2/qa-rpc-ids.mjs",
-	".omo/evidence/session2-residual/harness-v2/png-render.mjs",
+	"tools/qa/session2-harness/run-qa.sh",
+	"tools/qa/session2-harness/qa-tui-pty.mjs",
+	"tools/qa/session2-harness/tui-driver.mjs",
+	"tools/qa/session2-harness/qa-loopback-lib.mjs",
+	"tools/qa/session2-harness/qa-help-flags.mjs",
+	"tools/qa/session2-harness/qa-import-omo.mjs",
+	"tools/qa/session2-harness/qa-loopback-print.mjs",
+	"tools/qa/session2-harness/qa-rpc-ids.mjs",
+	"tools/qa/session2-harness/png-render.mjs",
 ];
 
 function harnessIdentity(repo) {

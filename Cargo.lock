@@ -3083,7 +3083,6 @@ dependencies = [
  "flate2",
  "futures",
  "icu_collator",
- "indexmap",
  "libproc",
  "maho-agent",
  "maho-agent-home",

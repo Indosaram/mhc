@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { writeOfflineAgent, markOnboardingComplete } from "/home/projects/mhc-ws/hg-integration/.omo/evidence/session2-residual/harness-v2/qa-loopback-lib.mjs";
+import { writeOfflineAgent, markOnboardingComplete } from "./qa/session2-harness/qa-loopback-lib.mjs";
 
 const SCHEMA = "hg-v-mcp/v1";
 const PINNED_SHA = "b0088a1a4449e3b10d5747d60ecd64c77ea0fbede9538266f98243931e06c50a";
