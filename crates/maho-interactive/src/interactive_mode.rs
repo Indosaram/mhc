@@ -16419,6 +16419,63 @@ fn switch_cancelled_status(reason: &SwitchCancelReason, path: &str) -> String {
     }
 }
 
+#[cfg(test)]
+mod cancelled_status_tests {
+    use super::{SwitchCancelReason, switch_cancelled_status};
+    use maho_core::session_holder_records::SessionHolder;
+
+    fn holder(pid: u32) -> SessionHolder {
+        SessionHolder {
+            pid,
+            cwd: Some("/work".to_owned()),
+            host_socket: None,
+            host_instance: None,
+        }
+    }
+
+    /// The held case must be THE shared formatter's output, not a second copy of the wording, so the
+    /// CLI and the TUI can never drift apart.
+    #[test]
+    fn a_holder_refusal_is_the_shared_formatter() {
+        let holders = [holder(4242)];
+        let path = "/sessions/s1.jsonl";
+        assert_eq!(
+            switch_cancelled_status(&SwitchCancelReason::Holder(holders.to_vec()), path),
+            maho_core::foreign_session_holders::held_session_refusal(path, &holders)
+        );
+        let line = switch_cancelled_status(&SwitchCancelReason::Holder(holders.to_vec()), path);
+        assert!(
+            line.contains("4242"),
+            "the line must name the holder: {line}"
+        );
+        assert!(
+            line.contains("host session close"),
+            "it must offer the remedy: {line}"
+        );
+        assert!(
+            !line.contains("--attach"),
+            "the remedy must not be --attach: {line}"
+        );
+    }
+
+    /// An extension veto is a different reason and must not be collapsed into the held wording.
+    #[test]
+    fn an_extension_veto_is_distinguishable_from_a_holder_refusal() {
+        let veto =
+            switch_cancelled_status(&SwitchCancelReason::ExtensionVeto, "/sessions/s1.jsonl");
+        let held = switch_cancelled_status(
+            &SwitchCancelReason::Holder(vec![holder(4242)]),
+            "/sessions/s1.jsonl",
+        );
+        assert_eq!(veto, "Resume declined by an extension");
+        assert_ne!(veto, held);
+        assert!(
+            !veto.contains("host session close"),
+            "a veto has no holder to close: {veto}"
+        );
+    }
+}
+
 /// senpi `importFromJsonl` destination planning: imports are stored beside the
 /// current session, reusing the source path when it already lives there and
 /// otherwise taking the first free `<stem>[-N].<ext>` name so nothing is clobbered.
