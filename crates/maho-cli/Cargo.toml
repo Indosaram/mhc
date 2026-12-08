@@ -9,7 +9,6 @@ autotests = false
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
 uuid = { workspace = true, features = ["v4"] }
-maho-chord = { path = "../maho-chord" }
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
@@ -18,7 +17,6 @@ maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
 maho-interactive = { path = "../maho-interactive" }
 maho-rpc = { path = "../maho-rpc" }
-maho-server = { path = "../maho-server" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-codemode = { path = "../maho-codemode" }
@@ -127,7 +125,6 @@ maho-ext-cursor-cli-oauth = { path = "../builtins/maho-ext-cursor-cli-oauth" }
 async-trait = "=0.1.92"
 anyhow = "=1.0.104"
 futures.workspace = true
-tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
 rustls = "=0.23.45"
 crossterm = "=0.29.0"
 serde_json.workspace = true

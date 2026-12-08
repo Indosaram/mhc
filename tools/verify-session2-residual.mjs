@@ -91,7 +91,7 @@ const TUI_MODES = ["regular", "fullscreen"];
 const TASK8_LEDGER = "crates/maho-cli/parity.d/38.md";
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const VERIFY_COMMAND_MARKER = "verify-session2-residual.mjs --evidence";
-const REQUIRED_SCENARIOS = ["tui", "theme", "install", "mini", "server", "registry"];
+const REQUIRED_SCENARIOS = ["tui", "theme", "install", "server", "registry"];
 
 export class Report {
 	constructor() {

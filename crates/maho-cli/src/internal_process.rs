@@ -1,3 +1,5 @@
+//! Port of senpi `experimental/process.ts`.
+
 pub const INTERNAL_PROCESS_ENV: &str = "__PI_INTERNAL_SPAWN";
 pub const MAX_CONTROL_LINE_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Clone, Copy, PartialEq, Eq)]

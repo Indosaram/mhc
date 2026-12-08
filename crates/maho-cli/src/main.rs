@@ -34,8 +34,8 @@ fn main() {
     maho_cli::internal_role::run_internal_role();
     maho_cli::open_file_limit::raise_open_file_limit();
     // The build links rustls with both `ring` and `aws-lc-rs`, so rustls cannot pick a provider on its
-    // own and panics on the first TLS handshake that relies on the process default (the websocket
-    // transport). An `Err` only means a provider is already installed.
+    // own and panics on the first TLS handshake that relies on the process default used by reqwest.
+    // An `Err` only means a provider is already installed.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
@@ -201,7 +201,7 @@ fn run() -> Result<(), String> {
         return output(&text);
     }
     let internal_role =
-        std::env::var_os(maho_cli::experimental::process::INTERNAL_PROCESS_ENV).is_some();
+        std::env::var_os(maho_cli::internal_process::INTERNAL_PROCESS_ENV).is_some();
     let version_only =
         !internal_role && argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-v");
     let _installation_lease = if version_only {
@@ -216,16 +216,19 @@ fn run() -> Result<(), String> {
     maho_tui::native_platform::register_builtin_native_platform_helper();
     maho_tools::managed_tools::set_managed_tool_resolver(std::sync::Arc::new(ensure_managed_tool));
     register_ultrawork_keywords();
-    use maho_cli::experimental::process::{
+    use maho_cli::internal_process::{
         INTERNAL_PROCESS_ENV, InternalProcessRole, parse_internal_process_role,
     };
     if let Some(role) =
         parse_internal_process_role(std::env::var(INTERNAL_PROCESS_ENV).ok().as_deref())?
     {
         return match role {
-            InternalProcessRole::Coordinator => run_coordinator_entry(&argv),
-            InternalProcessRole::Server => run_mini_server_entry(&argv),
-            InternalProcessRole::SessionWorker => run_mini_worker_entry(&argv),
+            InternalProcessRole::Coordinator
+            | InternalProcessRole::Server
+            | InternalProcessRole::SessionWorker => Err(format!(
+                "Unsupported internal process role: {}",
+                std::env::var(INTERNAL_PROCESS_ENV).unwrap_or_default()
+            )),
             InternalProcessRole::RpcSessionWorker => run_rpc_session_worker_entry(),
         };
     }
@@ -518,10 +521,6 @@ fn run() -> Result<(), String> {
                 .build()
                 .map_err(|error| error.to_string())?;
             return runtime.block_on(maho_cli::package_manager_cli::run_config_command(options));
-        }
-        Some("mini") => {
-            let options = maho_cli::experimental::mini::entry::parse_tui_args(&argv[1..])?;
-            return maho_cli::experimental::mini::entry::run_tui_entry(options);
         }
         _ => {}
     }
@@ -950,54 +949,6 @@ fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
             std::process::exit(code);
         }
     }))
-}
-#[cfg(unix)]
-fn run_coordinator_entry(argv: &[String]) -> Result<(), String> {
-    let [public, control, ..] = argv else {
-        return Err("Coordinator requires public and control socket paths".to_owned());
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    runtime.block_on(async {
-        let shutdown = maho_ai::utils::abort::AbortController::new();
-        let signal = shutdown.signal();
-        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|error| error.to_string())?;
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|error| error.to_string())?;
-        let coordinator = maho_cli::experimental::coordinator::run_coordinator(std::path::Path::new(public), std::path::Path::new(control), &signal);
-        tokio::pin!(coordinator);
-        tokio::select! { result = &mut coordinator => result, _ = interrupt.recv() => { shutdown.abort(None); coordinator.await }, _ = terminate.recv() => { shutdown.abort(None); coordinator.await } }
-    })
-}
-#[cfg(not(unix))]
-fn run_coordinator_entry(_argv: &[String]) -> Result<(), String> {
-    Err("Coordinator named-pipe transport has not been ported on this platform".to_owned())
-}
-#[cfg(unix)]
-fn run_mini_server_entry(argv: &[String]) -> Result<(), String> {
-    use maho_cli::experimental::mini::{
-        entry::{parse_server_args, run_server_entry},
-        server::process_worker_factory,
-    };
-    let options = parse_server_args(argv)?;
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let spawn = process_worker_factory(executable, Vec::new(), options.sessions_root.clone());
-    run_server_entry(options, &cwd.to_string_lossy(), spawn)
-}
-#[cfg(not(unix))]
-fn run_mini_server_entry(_argv: &[String]) -> Result<(), String> {
-    Err("The mini session server requires the Unix socket transport".to_owned())
-}
-#[cfg(unix)]
-fn run_mini_worker_entry(argv: &[String]) -> Result<(), String> {
-    use maho_cli::experimental::mini::entry::{parse_worker_args, run_worker_entry};
-    run_worker_entry(parse_worker_args(argv)?)
-}
-#[cfg(not(unix))]
-fn run_mini_worker_entry(_argv: &[String]) -> Result<(), String> {
-    Err("The mini session worker requires the Unix socket transport".to_owned())
 }
 /// senpi \`modes/rpc/session-worker.ts\`: one shared-host session in an isolated process. Stdout is the
 /// protocol channel, so every stray write is routed to stderr first (senpi \`takeOverStdout()\`).

@@ -2,7 +2,7 @@
 // Real-surface residual QA driver for the assembled session2-residual gate.
 //
 //   bun tools/residual-qa.mjs --binary <mhc> --installed <E/install/mhc> --scenario all --evidence <E>
-//   bun tools/residual-qa.mjs --binary <mhc> --scenario tui|theme|install|mini|registry ...
+//   bun tools/residual-qa.mjs --binary <mhc> --scenario tui|theme|install|registry ...
 //
 // Every scenario drives the REAL binary with an isolated HOME, an offline loopback provider, exact
 // pre-subscribed predicates and bounded timeouts, and records its actual generated artifacts. A
@@ -10,8 +10,7 @@
 // contract — never a proxy pass and never a stub. It writes `$E/qa/residual-qa.json`
 // (schema session2-residual-qa/v1) plus per-scenario artifacts.
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, watch, writeFileSync } from "node:fs";
-import { createConnection } from "node:net";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,14 +19,16 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, "..");
 const HARNESS = join(REPO, ".omo", "evidence", "session2-residual", "harness-v2");
 const XTERM = "/home/indo/.bun/install/cache/@xterm/headless@6.0.0@@@1/lib-headless/xterm-headless.js";
+const { startLoopback, writeOfflineAgent, markOnboardingComplete } = await import(join(HARNESS, "qa-loopback-lib.mjs"));
 
 const SCHEMA = "session2-residual-qa/v1";
 const REPLY = "offline acceptance";
+const LOOPBACK_REPLY = "registry-loopback-transcript-ack";
 const ACCENT = "#ff8800"; // custom theme accent; its truecolor must appear in the TUI stream
 
 function usage(message) {
 	console.error(`residual-qa: ${message}`);
-	console.error("usage: bun tools/residual-qa.mjs --binary <mhc> --installed <mhc> --scenario <tui|theme|install|mini|registry|all> --evidence <E> [--sha <gate-sha>]");
+	console.error("usage: bun tools/residual-qa.mjs --binary <mhc> --installed <mhc> --scenario <tui|theme|install|registry|all> --evidence <E> [--sha <gate-sha>]");
 	process.exit(2);
 }
 
@@ -51,23 +52,14 @@ function parseArgs(argv) {
 	return args;
 }
 
-const { startLoopback, writeOfflineAgent, markOnboardingComplete } = await import(join(HARNESS, "qa-loopback-lib.mjs"));
-
-// The mini scenario uses a UNIQUE prompt + reply so a settled transcript can be proven causally
-// (not merely accepted): the loopback records the request body and returns MINI_REPLY, and the
-// scenario asserts both that the provider saw MINI_PROMPT and that a lane event carried MINI_REPLY.
-const MINI_PROMPT = "residual-mini-probe-unique";
-const MINI_REPLY = "mini-loopback-transcript-ack";
 // Registry RPC probe: a unique prompt the recording loopback must have seen, so the reply is
-// causally tied to THIS prompt (never an onboarding or unrelated turn).
+// causally tied to THIS prompt (never an onboarding or unrelated turn). The registry scenario
+// uses the shared loopback reply to prove its own prompt completed.
 const REGISTRY_PROMPT = "residual-registry-probe-unique";
 
 const newHome = (prefix) => mkdtempSync(join(tmpdir(), prefix));
 
-/** A dependency is not yet assembled (the mini entry is not dispatched): blocked, not a regression. */
-class MiniBlocked extends Error {}
-
-/** A loopback provider that records every request body and always streams MINI_REPLY. */
+/** A loopback provider used by the registry scenario to record requests and stream its reply. */
 function startRecordingLoopback() {
 	const requests = [];
 	const server = Bun.serve({
@@ -83,7 +75,7 @@ function startRecordingLoopback() {
 			requests.push(body);
 			const chunk = (delta, finish = null) =>
 				`data: ${JSON.stringify({ id: "offline", object: "chat.completion.chunk", created: 0, model: "offline", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
-			const text = chunk({ role: "assistant", content: MINI_REPLY }) + chunk({}, "stop") + "data: [DONE]\n\n\n";
+			const text = chunk({ role: "assistant", content: LOOPBACK_REPLY }) + chunk({}, "stop") + "data: [DONE]\n\n\n";
 			return new Response(text, { headers: { "content-type": "text/event-stream" } });
 		},
 	});
@@ -119,105 +111,6 @@ async function run(command, argv, { cwd, env, timeoutMs = 120_000, stdin } = {})
 	} finally {
 		clearTimeout(timer);
 	}
-}
-
-/** Connects to the mini unix socket and returns a minimal NDJSON client with `call`, `events`, and
- *  `waitForEvent`. */
-async function miniConnect(socketPath, timeoutMs) {
-	return await new Promise((resolvePromise, reject) => {
-		const socket = createConnection({ path: socketPath });
-		let buffer = "";
-		const pending = new Map();
-		const eventBacklog = [];
-		let client = null;
-		const timer = setTimeout(() => reject(new Error("mini socket connect timeout")), timeoutMs);
-		socket.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			let index;
-			while ((index = buffer.indexOf("\n")) >= 0) {
-				const line = buffer.slice(0, index).trim();
-				buffer = buffer.slice(index + 1);
-				if (!line) continue;
-				let frame;
-				try {
-					frame = JSON.parse(line);
-				} catch {
-					continue;
-				}
-				if ((frame.kind === "result" || frame.kind === "error") && pending.has(frame.id)) {
-					const waiter = pending.get(frame.id);
-					pending.delete(frame.id);
-					if (frame.kind === "result") waiter.resolve(frame.result);
-					else waiter.reject(new Error(frame.error));
-				} else if (frame.kind === "event") {
-					if (client?._push) client._push(frame.payload);
-					else eventBacklog.push(frame.payload);
-				}
-			}
-		});
-		socket.once("connect", () => {
-			clearTimeout(timer);
-			const events = [];
-			const eventWaiters = new Set();
-			const deliver = (payload) => {
-				for (const w of eventWaiters) if (w.pred(payload)) (eventWaiters.delete(w), w.resolve(payload));
-			};
-			client = {
-				call(id, method, args, callTimeoutMs = 60_000) {
-					return new Promise((res, rej) => {
-						const callTimer = setTimeout(() => (pending.delete(id), rej(new Error(`mini call ${method} timed out`))), callTimeoutMs);
-						pending.set(id, { resolve: (v) => (clearTimeout(callTimer), res(v)), reject: (e) => (clearTimeout(callTimer), rej(e)) });
-						socket.write(JSON.stringify({ kind: "call", id, method, args }) + "\n");
-					});
-				},
-				events,
-				waitForEvent(pred, timeoutMs) {
-					const existing = events.find((event) => pred(event));
-					if (existing !== undefined) return Promise.resolve(existing);
-					return new Promise((res, rej) => {
-						const w = { pred, resolve: res };
-						const eventTimer = setTimeout(() => (eventWaiters.delete(w), rej(new Error("mini lane event timeout"))), timeoutMs);
-						w.resolve = (v) => (clearTimeout(eventTimer), res(v));
-						eventWaiters.add(w);
-					});
-				},
-				destroy: () => socket.destroy(),
-				_push: (payload) => {
-					events.push(payload);
-					deliver(payload);
-				},
-			};
-			for (const buffered of eventBacklog.splice(0)) client._push(buffered);
-			resolvePromise(client);
-		});
-		socket.once("error", (error) => {
-			clearTimeout(timer);
-			reject(error);
-		});
-	});
-}
-
-async function miniCall(client, id, method, args) {
-	return await client.call(id, method, args);
-}
-
-/** Waits for a socket file to appear using fs.watch on its parent (no polling loop); rejects on a
- *  bounded timeout. The watcher is registered BEFORE the caller spawns the producer. */
-function waitForSocket(socketPath, parentDir, timeoutMs) {
-	if (existsSync(socketPath)) return Promise.resolve();
-	return new Promise((resolve, reject) => {
-		const watcher = watch(parentDir, () => {
-			if (existsSync(socketPath)) {
-				clearTimeout(timer);
-				watcher.close();
-				resolve();
-			}
-		});
-		const timer = setTimeout(() => {
-			watcher.close();
-			reject(new Error("mini socket did not appear"));
-		}, timeoutMs);
-	});
 }
 
 /** True when the process group is fully gone (no member answers signal 0). */
@@ -343,7 +236,7 @@ async function scenarioTui(ctx) {
 
 // A candidate-consistent custom theme: the candidate validates a theme document against EVERY
 // `ThemeColor::ALL`/`ThemeBg::ALL` token (`theme_json::validate_theme_json`), so a hand-written
-// minimal document is rejected ("Missing required color tokens") and the theme never registers.
+// small document is rejected ("Missing required color tokens") and the theme never registers.
 // Deriving from the candidate's own builtin `dark.json` keeps every required token present while
 // overriding the accent var, so the registered theme renders the custom accent truecolor.
 function customThemeDocument(repo, name, accent) {
@@ -533,128 +426,6 @@ async function scenarioInstall(ctx) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Scenario: mini — the native mini server/attach loopback.
-// ---------------------------------------------------------------------------------------------
-
-async function scenarioMini(ctx) {
-	// Real mini server/attach loopback: spawn the mini server (the `__PI_INTERNAL_SPAWN=server` role
-	// the pinned `experimental/mini` main.ts uses) in its OWN process group, connect a client over its
-	// unix socket, and drive the pinned NDJSON protocol: `sessions.list` -> `sessions.attach` ->
-	// `lane.watch` -> `lane.start` -> `lane.prompt`, then assert a UNIQUE reply reached the settled
-	// transcript (not merely that the prompt was accepted).
-	const artifacts = [];
-	const home = newHome("residual-mini-home-");
-	const socketPath = join(home, "mini.sock");
-	const sessionsRoot = join(home, "mini-sessions");
-	let cleanupOk = false;
-	let ok = false;
-	let detail = "";
-	let status = "blocked";
-	let server;
-	let serverOut;
-	let serverErr;
-	const { server: loop, baseUrl, requests } = startRecordingLoopback();
-	try {
-		const agent = writeOfflineAgent(home, baseUrl);
-		markOnboardingComplete(home);
-		// Register the socket-creation watch BEFORE spawning the producer, then spawn.
-		const socketReady = waitForSocket(socketPath, home, 15_000);
-		// `detached: true` makes the server a process-group/session leader (pgid==sid==pid) so every
-		// worker it spawns inherits the group; teardown targets ONLY that group (never a broad pkill).
-		server = Bun.spawn([ctx.binary, socketPath, sessionsRoot], {
-			cwd: home,
-			env: { PATH: process.env.PATH, HOME: home, MAHO_CODING_AGENT_DIR: agent, __PI_INTERNAL_SPAWN: "server" },
-			detached: true,
-			stdout: "pipe",
-			stderr: "pipe",
-		});
-		serverOut = new Response(server.stdout).text();
-		serverErr = new Response(server.stderr).text();
-		try {
-			await socketReady;
-		} catch (error) {
-			// The socket never appeared: if the server exited, the mini entry was not dispatched (a
-			// dependency, not a regression) -> blocked; a live server that never listened -> fail.
-			detail = `mini: ${error.message} (server exit=${server.exitCode ?? "running"})`;
-			throw new MiniBlocked(detail);
-		}
-		status = "fail";
-		const client = await miniConnect(socketPath, 15_000);
-		let nextId = 1;
-		try {
-			const sessions = await miniCall(client, nextId++, "sessions.list", []);
-			const sessionId = await miniCall(client, nextId++, "sessions.attach", [null, home, "qa-presentation"]);
-			const watch = await miniCall(client, nextId++, "lane.watch", ["qa-presentation"]);
-			const subscriptionId = watch?.subscriptionId ?? watch?.subscription_id ?? null;
-			if (subscriptionId) await miniCall(client, nextId++, "lane.start", [subscriptionId]);
-			// Subscribe to the settled-transcript event BEFORE the prompt so no event is missed
-			// (the client replays any event buffered before registration).
-			const settledEvent = client.waitForEvent(
-				(payload) => payload?.event?.type === "entry_added" && JSON.stringify(payload).includes(MINI_REPLY),
-				60_000,
-			);
-			const promptResult = await miniCall(client, nextId++, "lane.prompt", [MINI_PROMPT]);
-			const settled = promptResult && promptResult.ok === true;
-			const providerSawPrompt = requests.some((body) => body.includes(MINI_PROMPT));
-			let transcript = null;
-			try {
-				transcript = await settledEvent;
-			} catch {
-				transcript = null;
-			}
-			const listed = Array.isArray(sessions);
-			const attached = typeof sessionId === "string" && sessionId.length > 0;
-			ok = listed && attached && subscriptionId !== null && settled && providerSawPrompt && transcript !== null;
-			detail = `list=${listed} attach=${attached} watch=${subscriptionId !== null} settled=${settled} providerSawPrompt=${providerSawPrompt} transcript=${transcript !== null}`;
-			writeFileSync(join(ctx.qaRoot, "mini-protocol.log"), JSON.stringify({ sessions, sessionId, subscriptionId, promptResult, providerSawPrompt, eventCount: client.events.length }, null, 2) + "\n");
-			artifacts.push("mini-protocol.log");
-		} finally {
-			client.destroy();
-		}
-	} catch (error) {
-		if (error instanceof MiniBlocked) {
-			status = "blocked";
-			detail = error.message;
-		} else {
-			status = "fail";
-			detail = `mini: ${error.message}`;
-		}
-	} finally {
-		// Teardown of the OWNED tree. The server installs its own SIGINT/SIGTERM handler
-		// (entry.rs::run_server_entry) that aborts the shutdown signal and stops every route worker,
-		// so SIGTERM to the group is the graceful path; the group also carries the workers. Then the
-		// group is SIGKILLed unconditionally and its absence is asserted (no member answers signal 0),
-		// so a leaked worker is a cleanup failure. Never a broad pkill.
-		if (server) {
-			try {
-				process.kill(-server.pid, "SIGTERM");
-			} catch {
-				/* group already gone */
-			}
-			await Promise.race([server.exited, new Promise((r) => setTimeout(r, 8_000))]);
-			try {
-				process.kill(-server.pid, "SIGKILL");
-			} catch {
-				/* group already gone */
-			}
-			await Promise.race([server.exited, new Promise((r) => setTimeout(r, 3_000))]);
-		}
-		await Promise.race([Promise.all([serverOut, serverErr]), new Promise((r) => setTimeout(r, 2_000))]);
-		loop.stop(true);
-		const groupGone = !server || (await waitForGroupGone(server.pid));
-		rmSync(home, { recursive: true, force: true });
-		cleanupOk = groupGone && !existsSync(home);
-		if (!groupGone) detail = `${detail} leaked-group=${server?.pid}`;
-	}
-	return {
-		status: ok && cleanupOk ? "pass" : status === "blocked" ? "blocked" : "fail",
-		blocker: ok && cleanupOk ? null : `${detail} cleanup=${cleanupOk}`,
-		artifacts,
-		cleanup_ok: cleanupOk,
-	};
-}
-
-// ---------------------------------------------------------------------------------------------
 // ---------------------------------------------------------------------------------------------
 // Scenario: registry — registered provider list semantics + RPC own-prompt lifecycle.
 // ---------------------------------------------------------------------------------------------
@@ -742,7 +513,7 @@ async function scenarioRegistry(ctx) {
 				if (frame.type === "response" && frame.id === "prompt_1") seen.response = true;
 				if (frame.type === "message_update" && frame.assistantMessageEvent?.type === "text_delta") {
 					replyText += String(frame.assistantMessageEvent.delta ?? "");
-					if (replyText.includes(MINI_REPLY)) seen.reply = true;
+					if (replyText.includes(LOOPBACK_REPLY)) seen.reply = true;
 				}
 				if (frame.type === "agent_settled" || frame.type === "agent_end") seen.settled = true;
 			};
@@ -809,7 +580,7 @@ async function scenarioRegistry(ctx) {
 // main
 // ---------------------------------------------------------------------------------------------
 
-const SCENARIOS = { tui: scenarioTui, theme: scenarioTheme, install: scenarioInstall, mini: scenarioMini, registry: scenarioRegistry };
+const SCENARIOS = { tui: scenarioTui, theme: scenarioTheme, install: scenarioInstall, registry: scenarioRegistry };
 
 async function main() {
 	const args = parseArgs(process.argv.slice(2));
@@ -824,7 +595,6 @@ async function main() {
 	if (!binaryBefore) console.error(`residual-qa: --binary ${ctx.binary} is missing; every scenario will be unverified`);
 	const names = args.scenario === "all" ? Object.keys(SCENARIOS) : [args.scenario];
 	for (const name of names) if (!SCENARIOS[name]) usage(`unknown scenario ${name}`);
-
 	const scenarios = {};
 	let anyBlocked = false;
 	for (const name of names) {

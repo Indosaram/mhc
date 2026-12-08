@@ -17,7 +17,6 @@ pub mod delegation;
 #[path = "doctor_mit.rs"]
 pub mod doctor;
 pub mod engine_mode_args;
-pub mod experimental;
 pub mod extension_providers;
 pub mod extension_registry;
 pub mod file_processor;

@@ -20,7 +20,6 @@ Commands:
   mhc schedule <command>        Schedule and manage background task executions
   mhc models discover           Discover available models from providers
   mhc senpi-install             Install or uninstall the Senpi companion plugin
-  mhc mini                      Experimental minimal TUI client
   mhc gateway <list|send>       List or message live gateway sessions
   mhc usage [--json]            Show the local usage ledger
   mhc home | setup | init-deep  Agent home, first-run setup, project context files

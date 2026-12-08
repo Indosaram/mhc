@@ -44,11 +44,8 @@ then make the harness consume that implementation. Its existing key identity is
 description plus TypeId, whereas upstream symbol identity requires independent
 allocations even for identical descriptions. Nothing was moved or changed there.
 
-`crates/maho-cli/src/experimental/mini/shared/protocol.rs` retains its local
-`ServiceToken` and `define_service`. After the service worker implements the native
-service definition module, these constants should consume typed `Service<T>`
-identities rather than introducing a second provider runtime. Nothing was moved or
-changed there.
+maho-cli no longer consumes chord; the experimental mini protocol was removed
+under EXP-1. Nothing was moved or changed there.
 
 `crates/maho-server/src/client/service_wire.rs` still contains the older private
 wire decoder and rejects the `m` verb. Its callers in the server and tests should

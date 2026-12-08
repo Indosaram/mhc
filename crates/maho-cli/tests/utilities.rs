@@ -1,7 +1,4 @@
-use maho_cli::cli::{
-    auth_command::{AuthCommandKind, parse_auth_command},
-    experimental::command::{flag_option, parse_options, string_option},
-};
+use maho_cli::cli::auth_command::{AuthCommandKind, parse_auth_command};
 fn args(values: &[&str]) -> Vec<String> {
     values.iter().map(|v| (*v).to_owned()).collect()
 }
@@ -166,30 +163,6 @@ fn bearer_minimum_expiry_is_in_milliseconds() {
 fn auth_rejects_flags_for_wrong_kind() {
     assert!(parse_auth_command(&args(&["auth", "print-api-key", "--json"])).is_err());
     assert!(parse_auth_command(&args(&["auth", "check", "--min-expiry", "1h"])).is_err());
-}
-#[test]
-fn option_parser_stops_at_first_unknown_and_preserves_separator() {
-    let result = parse_options(
-        &args(&["--model=a", "--", "--model=b"]),
-        &[string_option("--model", false)],
-    );
-    assert_eq!(result.value("--model"), Some("a"));
-    assert_eq!(result.remaining_args, args(&["--", "--model=b"]));
-    assert!(result.errors.is_empty());
-}
-#[test]
-fn option_parser_aggregates_duplicate_and_missing_value_errors() {
-    let result = parse_options(
-        &args(&["--model=a", "--model=b", "--flag=yes", "--model"]),
-        &[string_option("--model", false), flag_option("--flag")],
-    );
-    assert_eq!(result.errors.len(), 3);
-    assert_eq!(result.value("--model"), Some("a"));
-}
-#[test]
-fn option_parser_preserves_repeatable_order() {
-    let result = parse_options(&args(&["-e=a", "-e", "b"]), &[string_option("-e", true)]);
-    assert_eq!(result.values["-e"], args(&["a", "b"]));
 }
 #[test]
 fn html_decodes_named_and_numeric_prefix_entities() {

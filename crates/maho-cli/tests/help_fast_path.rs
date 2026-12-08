@@ -50,7 +50,6 @@ const ALL_SUBCOMMANDS: &[&str] = &[
     "schedule",
     "models discover",
     "senpi-install",
-    "mini",
 ];
 
 fn scan_dispatch_subcommand_match_arms(main_src: &str) -> Vec<String> {

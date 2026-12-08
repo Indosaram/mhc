@@ -1201,8 +1201,8 @@ pub fn session_worker_spawner(
         let stderr = crate::utils::child_stderr::ChildStderrRelay::attach(&mut command);
         command
             .env(
-                crate::experimental::process::INTERNAL_PROCESS_ENV,
-                crate::experimental::process::RPC_SESSION_WORKER_ROLE,
+                crate::internal_process::INTERNAL_PROCESS_ENV,
+                crate::internal_process::RPC_SESSION_WORKER_ROLE,
             )
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
