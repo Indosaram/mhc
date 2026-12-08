@@ -433,6 +433,7 @@ pub async fn rebind_session_file(
     target_cwd: &Path,
     session_dir: Option<&Path>,
     move_lock_wait_ms: Option<u64>,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> Result<std::path::PathBuf, std::io::Error> {
     rebind_session_file_with_hook::<futures::future::Ready<Result<(), std::io::Error>>>(
         source_path,
@@ -440,6 +441,7 @@ pub async fn rebind_session_file(
         session_dir,
         move_lock_wait_ms,
         None,
+        probes,
     )
     .await
 }
@@ -450,6 +452,7 @@ pub async fn rebind_session_file_with_hook<F>(
     session_dir: Option<&Path>,
     _move_lock_wait_ms: Option<u64>,
     before_rename: Option<F>,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> Result<std::path::PathBuf, std::io::Error>
 where
     F: std::future::Future<Output = Result<(), std::io::Error>>,
@@ -489,7 +492,7 @@ where
         crate::session_move::session_lock::with_session_move_lock(
             &source,
             async {
-                let holders = match live_holders_of(&source, &header.id).await {
+                let holders = match live_holders_of(&source, &header.id, probes).await {
                     Ok(holders) => holders,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -512,7 +515,7 @@ where
         // The lock itself refused because a live holder or another mover has the session: name the holders
         // when there are any, as the typed check inside the lock would have.
         Err(lock_error) => {
-            let holders = live_holders_of(&source, &header.id).await?;
+            let holders = live_holders_of(&source, &header.id, probes).await?;
             if holders.is_empty() {
                 Err(std::io::Error::other(lock_error))
             } else {
@@ -525,17 +528,9 @@ where
 async fn live_holders_of(
     session_file: &Path,
     session_id: &str,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> Result<Vec<crate::session_holder_records::SessionHolder>, std::io::Error> {
-    let now: crate::schedule::native_probes::NowFn = std::sync::Arc::new(|| {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            })
-    });
-    let probes = crate::schedule::native_probes::NativeProbes::new(now)
-        .map_err(|error| std::io::Error::other(error.to_string()))?;
-    crate::session_holder_records::live_session_holders(session_file, session_id, &probes)
+    crate::session_holder_records::live_session_holders(session_file, session_id, probes)
         .await
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
@@ -751,5 +746,133 @@ mod tests {
         assert_eq!(parsed["timestamp"], "2026-10-16T00:00:00.000Z");
         assert_eq!(parsed["parentSession"], "/p.jsonl");
         assert_eq!(parsed["forkedFromLeafId"], "leaf-1");
+    }
+
+    struct Probes {
+        ended: bool,
+        boot_at_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::schedule::runner_lease::ProcessProbes for Probes {
+        fn own_identity(&self) -> crate::schedule::store::RunnerIdentity {
+            crate::schedule::store::RunnerIdentity {
+                pid: u32::MAX,
+                process_started_at_ms: 1,
+            }
+        }
+        fn boot_at_ms(&self) -> u64 {
+            self.boot_at_ms
+        }
+        fn now(&self) -> u64 {
+            0
+        }
+        fn pid_alive(&self, _pid: u32) -> crate::schedule::Result<bool> {
+            Ok(true)
+        }
+        fn delivery_group_alive(&self, _pid: u32) -> crate::schedule::Result<bool> {
+            Ok(false)
+        }
+        async fn process_start_ms(&self, _pid: u32) -> crate::schedule::Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::session_holder_records::SessionHolderProbes for Probes {
+        async fn holder_ended(
+            &self,
+            _generation: &crate::session_holder_records::HolderGeneration,
+        ) -> bool {
+            self.ended
+        }
+    }
+
+    #[tokio::test]
+    async fn rebind_admits_when_generation_ended() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_file = std::fs::canonicalize(dir.path())
+            .expect("real tempdir")
+            .join("s.jsonl");
+        tokio::fs::write(
+            &session_file,
+            b"{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/old\"}\n",
+        )
+        .await
+        .expect("write");
+        // The holder record must name a pid the OS can confirm is dead: `with_session_move_lock`
+        // runs its own native liveness scan of the holder directory ahead of `probes`, and that scan
+        // has to let the step through so `holder_ended` -- not a reused real pid -- is what this test
+        // exercises. A spawned-and-reaped child's pid is guaranteed dead and not yet recycled.
+        let mut dead = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived child");
+        let dead_pid = dead.id();
+        dead.wait().expect("reap the child");
+        let directory = crate::schedule::runner_lease::session_holders_dir(&session_file, "s1")
+            .expect("holders dir");
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("holders dir create");
+        let boot_at_ms = crate::schedule::runner_lease::native_identity()
+            .expect("native identity")
+            .0;
+        // `process_started_at_ms` is deliberately absent from the probes' view (`process_start_ms`
+        // returns `None` below), which is what makes the record `unproven` rather than provably stale.
+        std::fs::write(
+            directory.join(format!("{dead_pid}.json")),
+            serde_json::json!({"pid": dead_pid, "bootAtMs": boot_at_ms, "processStartedAtMs": 0})
+                .to_string(),
+        )
+        .expect("write holder record");
+
+        let target_cwd = dir.path().join("new");
+        tokio::fs::create_dir_all(&target_cwd)
+            .await
+            .expect("target cwd");
+        let target_dir = dir.path().join("target-sessions");
+
+        // A probe without evidence that the holder's generation ended: the rebind is refused and
+        // names the holder, exactly as a live, provable holder would be refused.
+        let refused = rebind_session_file(
+            &session_file,
+            &target_cwd,
+            Some(&target_dir),
+            None,
+            &Probes {
+                ended: false,
+                boot_at_ms,
+            },
+        )
+        .await
+        .expect_err("held");
+        let held = refused
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<crate::session_hold_errors::SessionHeldError>())
+            .expect("SessionHeldError");
+        assert_eq!(held.holders.len(), 1);
+        assert_eq!(held.holders[0].pid, dead_pid);
+        assert!(
+            session_file.exists(),
+            "refused rebind must not move the file"
+        );
+
+        // The same lease, but a probe with positive evidence the holder's host generation ended:
+        // the rebind proceeds.
+        let moved = rebind_session_file(
+            &session_file,
+            &target_cwd,
+            Some(&target_dir),
+            None,
+            &Probes {
+                ended: true,
+                boot_at_ms,
+            },
+        )
+        .await
+        .expect("rebind proceeds once the generation is proven ended");
+        assert_eq!(moved, target_dir.join("s.jsonl"));
+        assert!(!session_file.exists());
+        assert!(moved.exists());
     }
 }

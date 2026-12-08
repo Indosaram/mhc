@@ -1976,6 +1976,123 @@ async fn resume_path_restores_exported_native_transcript() {
     assert!(mode.render(80).join("\n").contains("saved-message"));
 }
 
+/// A session file whose holders dir carries a live foreign holder (a spawned child whose real pid
+/// and boot instant pass the same `NativeProbes`/`reclaim_lock_state` check production admission
+/// uses), read by `session_holder_pids` with no host mounted. `/resume` must refuse the switch and
+/// name the holder, never resume into the still-held transcript.
+#[tokio::test]
+async fn resume_of_a_session_held_by_a_live_process_is_cancelled_and_names_the_holder() {
+    use maho_core::schedule::runner_lease::ProcessProbes;
+    use maho_tui::tui::Component;
+    let (mut mode, directory) = native_mode();
+    let session_path = directory.path().join("held.jsonl");
+    let session_cwd = directory.path().to_string_lossy().into_owned();
+    let session_id = "held-session";
+    std::fs::write(
+        &session_path,
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "session", "id": session_id, "cwd": session_cwd})
+        ),
+    )
+    .expect("write held session fixture");
+
+    // A real child outlives the probe so `pid_alive`/`process_start_ms` both read it as genuinely
+    // live, matching the production holder check instead of a fabricated pid that would just read
+    // as stale.
+    let mut holder = tokio::process::Command::new("sleep")
+        .arg("300")
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn holder process");
+    let holder_pid = holder.id().expect("holder pid");
+
+    let native = maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }))
+    .expect("native probes");
+    let boot_at_ms = native.boot_at_ms();
+    let process_started_at_ms = native
+        .process_start_ms(holder_pid)
+        .await
+        .expect("read holder start time")
+        .expect("holder start time observed");
+
+    let holders_dir = directory.path().join("session-holders").join(
+        maho_core::schedule::runner_lease::encode_session_id(session_id),
+    );
+    std::fs::create_dir_all(&holders_dir).expect("create holders dir");
+    std::fs::write(
+        holders_dir.join(format!("{holder_pid}.json")),
+        serde_json::json!({
+            "pid": holder_pid,
+            "bootAtMs": boot_at_ms,
+            "processStartedAtMs": process_started_at_ms,
+            "cwd": session_cwd,
+        })
+        .to_string(),
+    )
+    .expect("write holder lease");
+
+    mode.submit(
+        &maho_interactive::interactive_mode::internal_command(format!(
+            "/resume {}",
+            session_path.display()
+        )),
+        Default::default(),
+    )
+    .await
+    .expect("resume");
+
+    let rendered = mode.render(80).join("\n");
+    assert!(
+        rendered.contains(&holder_pid.to_string()) && rendered.contains("host session close"),
+        "the cancel line names the holder and the close command: {rendered}"
+    );
+    assert!(
+        !rendered.contains("--attach"),
+        "the cancel line never names the host's own attach flag: {rendered}"
+    );
+
+    holder.kill().await.ok();
+    holder.wait().await.ok();
+}
+
+/// The same holder admission with no lease file at all: `session_holder_pids` reports no holders,
+/// so the host-less branch of `park_session_switch` falls through to the local switch and reaches
+/// `SwitchTail::Local`.
+#[tokio::test]
+async fn resume_of_an_unheld_session_still_reaches_local_switch() {
+    use maho_tui::tui::Component;
+    let (mut mode, directory) = native_mode();
+    let session_path = directory.path().join("unheld.jsonl");
+    let session_cwd = directory.path().to_string_lossy().into_owned();
+    std::fs::write(
+        &session_path,
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "session", "id": "unheld-session", "cwd": session_cwd})
+        ),
+    )
+    .expect("write unheld session fixture");
+
+    mode.submit(
+        &maho_interactive::interactive_mode::internal_command(format!(
+            "/resume {}",
+            session_path.display()
+        )),
+        Default::default(),
+    )
+    .await
+    .expect("resume");
+
+    let rendered = mode.render(80).join("\n");
+    assert!(
+        rendered.contains("Resumed session"),
+        "an unheld session resumes locally instead of being cancelled: {rendered}"
+    );
+}
+
 #[tokio::test]
 async fn native_runtime_model_keys_do_not_insert_control_input() {
     use maho_tui::tui::Component;

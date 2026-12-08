@@ -7063,8 +7063,20 @@ impl InteractiveMode {
             };
             self.park_action(
                 async move {
-                    let target =
-                        crate::resume_rebind::choose_resume_path(&path, &source, &ui).await;
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    );
+                    let target = match native {
+                        Ok(native) => {
+                            let probes =
+                                maho_rpc::session_held::HostGenerationProbes::from_process_env(
+                                    &native,
+                                );
+                            crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
+                                .await
+                        }
+                        Err(_) => None,
+                    };
                     (target, ui.error.into_inner())
                 },
                 |mode, (target, error)| {
