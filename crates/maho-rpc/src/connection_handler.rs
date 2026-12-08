@@ -884,6 +884,13 @@ async fn dispatch_session_command(
     if matches!(command.body, RpcCommandBody::Prompt { .. }) {
         return Box::pin(run_prompt_command(session, command, sink)).await;
     }
+    // The holder guard runs at the boundary, before any command reaches the session (senpi
+    // dispatchSessionBinding): a command that would write to a session another live process holds is
+    // refused with session_held and the holder detail, and a read or a control of an admitted turn
+    // passes untouched.
+    if let Some(refusal) = session_held_refusal_response(session, command).await {
+        return Some(refusal);
+    }
     Box::pin(handle_session_command_with_sink(
         session,
         command,
@@ -1249,6 +1256,52 @@ fn command_response_coded(
             },
         },
     }
+}
+/// Answer a command with a session-held refusal when the session it targets is held by another live
+/// process, or None when the command may proceed. The command own type decides whether the guard
+/// applies at all (senpi requiresSessionHeldCheck), so reads and turn controls are never refused.
+async fn session_held_refusal_response(
+    session: &AgentSession,
+    command: &RpcCommand,
+) -> Option<RpcResponse> {
+    let kind = serde_json::to_value(command)
+        .ok()
+        .and_then(|value| value["type"].as_str().map(str::to_owned))?;
+    if !crate::session_held::requires_session_held_check(&kind) {
+        return None;
+    }
+    // The switch target is the path the command carries, not the session it was sent on: the caller
+    // current session is exactly the one that is NOT held.
+    let (session_file, session_id) = match &command.body {
+        RpcCommandBody::SwitchSession { session_path, .. } => (Some(session_path.clone()), None),
+        _ => (session.session_file(), command.session_id.clone()),
+    };
+    let probes = maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }))
+    .ok()?;
+    let Err(holders) = crate::session_held::session_held_check(
+        session_file.as_deref(),
+        session_id.as_deref(),
+        &probes,
+        &[],
+    )
+    .await
+    else {
+        return None;
+    };
+    let message = session_file
+        .as_deref()
+        .map(|path| maho_core::foreign_session_holders::held_session_refusal(path, &holders))
+        .unwrap_or_else(|| "This session is open in another process.".to_owned());
+    Some(command_response_coded(
+        session,
+        command,
+        &kind,
+        Err(message),
+        Some(crate::session_held::RPC_ERROR_SESSION_HELD),
+        Some(crate::session_held::holders_detail(&holders)),
+    ))
 }
 async fn handle_session_command_with_sink(
     session: &AgentSession,
