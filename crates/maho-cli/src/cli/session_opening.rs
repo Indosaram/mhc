@@ -13,9 +13,9 @@ use maho_core::foreign_session_holders::{
 };
 use maho_core::project_trust::AppMode;
 use maho_core::schedule::native_probes::NativeProbes;
-use maho_core::session_holder_records::SessionHolderProbes;
+use maho_rpc::session_held::HostGenerationProbes;
 
-fn native_holder_probes() -> Option<NativeProbes> {
+pub(crate) fn native_holder_probes() -> Option<NativeProbes> {
     NativeProbes::new(std::sync::Arc::new(|| {
         chrono::Utc::now().timestamp_millis().max(0) as u64
     }))
@@ -70,7 +70,8 @@ pub async fn admit_startup_session(
     };
     let check = if let Some(lookup) = io.lookup.as_mut() {
         lookup(session_file.to_owned()).await
-    } else if let Some(probes) = native_holder_probes() {
+    } else if let Some(native) = native_holder_probes() {
+        let probes = HostGenerationProbes::from_process_env(&native);
         check_session_holders(session_file, &probes).await
     } else {
         CheckSessionHoldersOutcome::LookupFailed
@@ -120,8 +121,8 @@ pub async fn admit_startup_session(
     let stop_result = if let Some(stop) = io.stop.as_mut() {
         stop(session_file.to_owned(), holders).await
     } else if let Some(native) = native_holder_probes() {
-        let probes: &dyn SessionHolderProbes = &native;
-        Ok(stop_session_holders(session_file, &holders, probes, None).await)
+        let probes = HostGenerationProbes::from_process_env(&native);
+        Ok(stop_session_holders(session_file, &holders, &probes, None).await)
     } else {
         Err("Failed to initialize process probes".to_owned())
     };
