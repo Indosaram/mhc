@@ -119,6 +119,19 @@ pub async fn check_session_holders(
     }
 }
 
+/// The one sentence every door prints when a session is held: names the holder pid(s) and the
+/// command that frees it. `session_ref` is a session file path, which `mhc host session close` accepts.
+pub fn held_session_refusal(session_ref: &str, holders: &[SessionHolder]) -> String {
+    let pids: Vec<String> = holders
+        .iter()
+        .map(|holder| holder.pid.to_string())
+        .collect();
+    format!(
+        "This session is open in another process (pid {}); quit it there, or run `mhc host session close {session_ref}`.",
+        pids.join(", ")
+    )
+}
+
 /// Why taking over is not offered, or `None` when it is: a holder whose identity is unverified
 /// could be a reused pid, and a holder inside a multi-session host would take every other session
 /// of that host down with it.

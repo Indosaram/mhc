@@ -655,43 +655,14 @@ pub async fn acquire_session_delivery_lock(
     Ok(SessionDeliveryLock::Held { held_by_pid: None })
 }
 
-/// Lets plain `ProcessProbes` serve the holder-record reader (no host-generation evidence).
-struct PlainHolderProbes<'a>(&'a dyn ProcessProbes);
-
-#[async_trait::async_trait]
-impl ProcessProbes for PlainHolderProbes<'_> {
-    fn own_identity(&self) -> RunnerIdentity {
-        self.0.own_identity()
-    }
-    fn boot_at_ms(&self) -> u64 {
-        self.0.boot_at_ms()
-    }
-    fn now(&self) -> u64 {
-        self.0.now()
-    }
-    fn pid_alive(&self, pid: u32) -> Result<bool> {
-        self.0.pid_alive(pid)
-    }
-    fn delivery_group_alive(&self, pid: u32) -> Result<bool> {
-        self.0.delivery_group_alive(pid)
-    }
-    async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>> {
-        self.0.process_start_ms(pid).await
-    }
-}
-impl crate::session_holder_records::SessionHolderProbes for PlainHolderProbes<'_> {}
-
 pub async fn live_session_holder_pids(
     session_file: &Path,
     session_id: &str,
-    probes: &dyn ProcessProbes,
+    probes: &dyn crate::session_holder_records::SessionHolderProbes,
 ) -> Result<Vec<u32>> {
-    let holders = crate::session_holder_records::live_session_holders(
-        session_file,
-        session_id,
-        &PlainHolderProbes(probes),
-    )
-    .await?;
+    let holders =
+        crate::session_holder_records::live_session_holders(session_file, session_id, probes)
+            .await?;
     Ok(holders.into_iter().map(|holder| holder.pid).collect())
 }
 
@@ -724,6 +695,7 @@ mod holder_tests {
             Ok((pid == 101).then_some(1_000_000))
         }
     }
+    impl crate::session_holder_records::SessionHolderProbes for Probes {}
     fn identity() -> Holder {
         Holder {
             pid: 101,
@@ -792,6 +764,66 @@ mod holder_tests {
         // Then
         assert!(result.is_err());
         assert!(!holders.join("101.json").try_exists()?);
+        Ok(())
+    }
+
+    /// A holder whose pid is alive but whose start time cannot be compared (`process_start_ms` is
+    /// unknown): the lease stands unless `holder_ended` has positive evidence the generation ended.
+    struct UnprovableProbes {
+        ended: bool,
+    }
+    #[async_trait::async_trait]
+    impl ProcessProbes for UnprovableProbes {
+        fn own_identity(&self) -> RunnerIdentity {
+            RunnerIdentity {
+                pid: 202,
+                process_started_at_ms: 5_000_000,
+            }
+        }
+        fn boot_at_ms(&self) -> u64 {
+            100_000
+        }
+        fn now(&self) -> u64 {
+            2_000_000
+        }
+        fn pid_alive(&self, pid: u32) -> Result<bool> {
+            Ok(pid == 101)
+        }
+        fn delivery_group_alive(&self, _: u32) -> Result<bool> {
+            Ok(false)
+        }
+        async fn process_start_ms(&self, _: u32) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+    #[async_trait::async_trait]
+    impl crate::session_holder_records::SessionHolderProbes for UnprovableProbes {
+        async fn holder_ended(
+            &self,
+            _generation: &crate::session_holder_records::HolderGeneration,
+        ) -> bool {
+            self.ended
+        }
+    }
+
+    #[tokio::test]
+    async fn unprovable_lease_with_ended_generation_is_reclaimed() -> Result<()> {
+        // Given: a holder lease whose process cannot be proven alive (pid alive, start time unknown).
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let _hold =
+            hold_session_file_with_identity(&file, "session", "/work", false, identity(), 0, None)?;
+        // When the probe has no evidence the holder's generation ended, the lease stands.
+        assert_eq!(
+            live_session_holder_pids(&file, "session", &UnprovableProbes { ended: false }).await?,
+            vec![101]
+        );
+        // When the probe proves the holder's generation ended, the lease is reclaimed.
+        assert!(
+            live_session_holder_pids(&file, "session", &UnprovableProbes { ended: true })
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

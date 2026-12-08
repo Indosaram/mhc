@@ -177,7 +177,7 @@ impl Delivery for SteerDelivery {
     async fn should_defer(
         &self,
         _: &maho_core::schedule::types::ScheduledJob,
-        _: &dyn ProcessProbes,
+        _: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> ScheduleResult<Option<String>> {
         Ok(None)
     }

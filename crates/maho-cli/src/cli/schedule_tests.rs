@@ -29,6 +29,7 @@ impl ProcessProbes for Probes {
         Ok((pid == 101).then_some(1_000_000))
     }
 }
+impl maho_core::session_holder_records::SessionHolderProbes for Probes {}
 fn create(dir: &Path, session: &str, every: Option<u64>) -> Result<ScheduledJob> {
     create_scheduled_job(
         dir,
@@ -53,7 +54,7 @@ impl Delivery for Recording {
     async fn should_defer(
         &self,
         _: &ScheduledJob,
-        _: &dyn ProcessProbes,
+        _: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         Ok(self.defer.then(|| "session busy".into()))
     }
@@ -93,7 +94,7 @@ impl Delivery for PathRecording<'_> {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        _: &dyn ProcessProbes,
+        _: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         assert_eq!(job.session_file.as_deref(), Some(self.expected_file));
         assert_eq!(job.cwd, self.expected_cwd);
@@ -351,7 +352,7 @@ impl Delivery for CancelOnDelivery<'_> {
     async fn should_defer(
         &self,
         _: &ScheduledJob,
-        _: &dyn ProcessProbes,
+        _: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         Ok(None)
     }
@@ -385,7 +386,7 @@ impl Delivery for Parked {
     async fn should_defer(
         &self,
         _: &ScheduledJob,
-        _: &dyn ProcessProbes,
+        _: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         Ok(None)
     }

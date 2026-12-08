@@ -27,7 +27,7 @@ pub trait Delivery: Sync {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        probes: &dyn ProcessProbes,
+        probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>>;
     async fn deliver(
         &self,
@@ -62,7 +62,7 @@ impl Delivery for ProcessDelivery {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        probes: &dyn ProcessProbes,
+        probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         if self.exec.is_some() {
             return Ok(None);
