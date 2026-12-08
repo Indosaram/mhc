@@ -1272,10 +1272,9 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::SwitchSession{session_path,cwd_override}=>{
             if crate::session_held::requires_session_held_check("switch_session")
                 && let Some(probes)=maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(||chrono::Utc::now().timestamp_millis().max(0) as u64)).ok()
-                && let session_file=session.session_file()
-                && let Err(holders)=crate::session_held::session_held_check(session_file.as_deref(),Some(&session.session_id()),&probes,&[]).await
+                && let Err(holders)=crate::session_held::session_held_check(Some(session_path),None,&probes,&[]).await
             {
-                let message=session_file.as_deref().map(|session_file|maho_core::foreign_session_holders::held_session_refusal(session_file,&holders)).unwrap_or_else(||"This session is open in another process.".into());
+                let message=maho_core::foreign_session_holders::held_session_refusal(session_path,&holders);
                 return Some(command_response_coded(session,command,"switch_session",Err(message),Some(crate::session_held::RPC_ERROR_SESSION_HELD),Some(crate::session_held::holders_detail(&holders))));
             }
             match session.switch_session_with_cwd_coded(session_path,cwd_override.as_deref()).await{
