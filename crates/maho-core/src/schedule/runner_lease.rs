@@ -13,6 +13,7 @@ use std::{
 pub const RUNNER_HEARTBEAT_STALE_MS: u64 = 120_000;
 pub const RUNNER_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 pub const DEFAULT_MAX_DELIVERY_MS: u64 = 900_000;
+const MOVE_LOCK_STALE_MS: u64 = 30_000;
 
 #[async_trait::async_trait]
 pub trait ProcessProbes: Sync {
@@ -296,13 +297,15 @@ fn hold_session_file_with_identity(
     drop(records);
     let hold = SessionHold { _record: record };
     if let Some(raw) = read_lease_text(&directory.join("move.lock"))? {
-        let _age = lock_age(&directory.join("move.lock"), now)?;
-        let pid = serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|value| value["pid"].as_u64())
-            .and_then(|pid| u32::try_from(pid).ok());
-        if pid.is_none_or(native_pid_alive) {
-            return Err(ScheduleError::Invalid("session is being moved".into()));
+        let age = lock_age(&directory.join("move.lock"), now)?;
+        if age <= MOVE_LOCK_STALE_MS {
+            let pid = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|value| value["pid"].as_u64())
+                .and_then(|pid| u32::try_from(pid).ok());
+            if pid.is_none_or(native_pid_alive) {
+                return Err(ScheduleError::Invalid("session is being moved".into()));
+            }
         }
     }
     if expect_existing && !session_file.try_exists()? {
@@ -764,6 +767,36 @@ mod holder_tests {
         // Then
         assert!(result.is_err());
         assert!(!holders.join("101.json").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_move_lock_does_not_block_holder_admission() -> Result<()> {
+        // Given: a move.lock written by a mover whose pid is still absent-or-alive, but the lock
+        // itself is older than MOVE_LOCK_STALE_MS (crashed mover never cleaned it up).
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("session.jsonl");
+        let holders = session_holders_dir(&file, "session")?;
+        ensure_dir(&holders)?;
+        write_atomic(
+            &holders.join("move.lock"),
+            &serde_json::json!({"pid": std::process::id()}).to_string(),
+        )?;
+        // When: admission runs with `now` far enough past the lock's mtime to exceed the staleness
+        // window, driving the clock through the same `now` seam production uses (`probes.now()`)
+        // instead of sleeping past the real 30s threshold.
+        let result = hold_session_file_with_identity(
+            &file,
+            "session",
+            "/work",
+            false,
+            identity(),
+            u64::MAX,
+            None,
+        );
+        // Then: the stale lock no longer blocks admission.
+        assert!(result.is_ok());
+        assert!(holders.join("101.json").try_exists()?);
         Ok(())
     }
 
