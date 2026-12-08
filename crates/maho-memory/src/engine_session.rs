@@ -1,0 +1,858 @@
+//! The engine inside `<builtin:memory>`: per-session binding, the per-turn prompt work, the
+//! settle/compaction/shutdown hooks that drive the lanes, and the engine commands.
+//!
+//! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §0-§2, §4, §6-§9. The store, prompt,
+//! tools, recall and lanes live in their own modules; this one only decides when each runs.
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use maho_ext_api::{ExtensionContext, ExtensionEvent, Model, ModelRegistry, NotificationType};
+use serde_json::Value;
+
+use crate::engine::{
+    BINDING_ENTRY_TYPE, EngineConfig, MemoryStore, binding_data, bound_identity, git_available,
+    identity_for, lane_child,
+};
+use crate::facts_lane::{FactsOutcome, ModelFuture, RunningGuard, TextModel};
+use crate::reflection_lane::{ProcessChild, RunReport};
+use crate::reflection_machine::DreamOrigin;
+use crate::reminders::RemindersState;
+
+/// What the engine adds to one turn.
+#[derive(Debug, Default)]
+pub struct TurnAdditions {
+    pub system_prompt: Option<String>,
+    pub recall: Option<String>,
+}
+
+struct SessionState {
+    store: MemoryStore,
+    config: EngineConfig,
+    reminders: Mutex<RemindersState>,
+    reported_omitted: AtomicBool,
+    warned_size: AtomicBool,
+    settles: AtomicU64,
+    turn_generation: AtomicU64,
+}
+
+/// One process's engine.
+pub struct Engine {
+    root: PathBuf,
+    cwd: PathBuf,
+    view: Value,
+    off_reason: Option<String>,
+    warned_off: AtomicBool,
+    sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+}
+
+fn process_env() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
+    ctx.session_manager
+        .get_entries()
+        .into_iter()
+        .map(|entry| {
+            let mut data = entry.data;
+            if let Some(object) = data.as_object_mut() {
+                object
+                    .entry("type")
+                    .or_insert_with(|| Value::String(entry.kind.clone()));
+                object
+                    .entry("id")
+                    .or_insert_with(|| Value::String(entry.id.clone()));
+            }
+            data
+        })
+        .collect()
+}
+
+fn model_ref(model: &Model) -> String {
+    format!("{}/{}", model.provider, model.id)
+}
+
+/// A [`TextModel`] backed by the session's model registry.
+pub struct RegistryModel {
+    pub registry: Arc<dyn ModelRegistry>,
+    pub model: Model,
+    pub cwd: PathBuf,
+}
+
+impl TextModel for RegistryModel {
+    fn complete(&self, system: String, user: String) -> ModelFuture {
+        let registry = Arc::clone(&self.registry);
+        let model = self.model.clone();
+        let cwd = self.cwd.to_string_lossy().into_owned();
+        Box::pin(async move {
+            let auth = registry
+                .get_api_key_and_headers(&model)
+                .await
+                .map_err(|error| error.message)?;
+            let context = maho_ai::types::Context {
+                system_prompt: Some(system),
+                messages: vec![maho_ai::types::Message::User(maho_ai::types::UserMessage {
+                    content: maho_ai::types::UserContent::Text(user),
+                    timestamp: chrono::Utc::now().timestamp_millis(),
+                })],
+                tools: Some(Vec::new()),
+                active_tool_names: None,
+            };
+            let mut options = maho_ai::types::SimpleStreamOptions::default();
+            options.stream.request.api_key = auth.auth.api_key;
+            options.stream.request.headers = auth.auth.headers;
+            options.stream.request.env = auth.env;
+            options.stream.request.cwd = Some(cwd);
+            options.stream.extra_body = auth.extra_body;
+            let stream = registry
+                .stream_simple(&model, &context, Some(options))
+                .map_err(|error| error.message)?;
+            let mut reply = String::new();
+            let outcome = loop {
+                match stream.next().await {
+                    Err(error) => break Err(error.message),
+                    Ok(None) => break Ok(()),
+                    Ok(Some(event)) => match event {
+                        maho_ai::types::AssistantMessageEvent::TextDelta { delta, .. } => {
+                            reply.push_str(&delta);
+                        }
+                        maho_ai::types::AssistantMessageEvent::Done { .. } => break Ok(()),
+                        maho_ai::types::AssistantMessageEvent::Error { error, .. } => {
+                            break Err(error
+                                .error_message
+                                .filter(|message| !message.is_empty())
+                                .unwrap_or_else(|| "the model request failed".to_owned()));
+                        }
+                        _ => {}
+                    },
+                }
+            };
+            let _ignored = stream.cancel().await;
+            outcome.map(|()| reply)
+        })
+    }
+}
+
+/// A detached `mhc memory run-lane` to start: the reflection lane, plus a facts hand-off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneLaunch {
+    pub identity: String,
+    pub cwd: PathBuf,
+    pub facts_session: Option<PathBuf>,
+}
+
+impl LaneLaunch {
+    pub fn args(&self) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "memory".into(),
+            "run-lane".into(),
+            "--identity".into(),
+            self.identity.clone().into(),
+            "--cwd".into(),
+            self.cwd.clone().into_os_string(),
+        ];
+        if let Some(path) = &self.facts_session {
+            args.push("--facts-session".into());
+            args.push(path.clone().into_os_string());
+        }
+        args
+    }
+}
+
+/// Start `mhc memory run-lane` in its own process group with null stdio, so the run outlives this
+/// session (§8.2).
+fn launch_detached(launch: &LaneLaunch) {
+    let Ok(executable) = std::env::current_exe() else {
+        crate::engine::warn("memory lane: the current executable is unknown");
+        return;
+    };
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(launch.args())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    if let Err(error) = command.spawn() {
+        crate::engine::warn(&format!("memory lane launch: {error}"));
+    }
+}
+
+/// The shutdown work, without touching a model: write the facts hand-off and reserve a shutdown
+/// dream, then return the one detached launch that carries both (§7.1, §8.3).
+pub fn shutdown_handoff(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    cwd: &Path,
+    session: &str,
+    entries: &[Value],
+    sessions_dir: Option<&Path>,
+) -> Option<LaneLaunch> {
+    let facts_session = match crate::facts_lane::prepare_detached(store, config, session, entries) {
+        Ok(path) => path,
+        Err(error) => {
+            crate::engine::warn(&format!("memory facts hand-off: {error}"));
+            None
+        }
+    };
+    let dream = config.flag("/reflection/enabled", true)
+        && config.flag("/dream/enabled", true)
+        && config.flag("/dream/shutdown_launch", true)
+        && match crate::reflection_lane::request_dream(
+            store,
+            config,
+            session,
+            entries,
+            sessions_dir,
+            DreamOrigin::Shutdown,
+            None,
+        ) {
+            Ok(Some(result)) => result.status == "active",
+            Ok(None) => false,
+            Err(error) => {
+                crate::engine::warn(&format!("memory dream: {error}"));
+                false
+            }
+        };
+    (dream || facts_session.is_some()).then(|| LaneLaunch {
+        identity: store.identity.clone(),
+        cwd: cwd.to_path_buf(),
+        facts_session,
+    })
+}
+
+impl Engine {
+    /// The engine for a process whose config view is `view`.
+    pub fn new(cwd: &Path, view: &Value) -> Self {
+        let env = process_env();
+        let off_reason = if lane_child(&env) {
+            Some(String::new())
+        } else if !git_available() {
+            Some("git is not available, so persistent memory is off for this session".to_owned())
+        } else {
+            None
+        };
+        Self {
+            root: crate::identity_layout::resolve_memory_root(&env, cwd),
+            cwd: cwd.to_path_buf(),
+            view: view.clone(),
+            off_reason,
+            warned_off: AtomicBool::new(false),
+            sessions: Mutex::default(),
+        }
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.off_reason.is_none()
+    }
+
+    fn warn_off_once(&self, ctx: &ExtensionContext) {
+        if let Some(reason) = self
+            .off_reason
+            .as_deref()
+            .filter(|reason| !reason.is_empty())
+            && !self.warned_off.swap(true, Ordering::Relaxed)
+        {
+            ctx.ui
+                .notify(&format!("Memory: {reason}."), NotificationType::Warning);
+        }
+    }
+
+    fn cached(&self, session: &str) -> Option<Arc<SessionState>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .cloned()
+    }
+
+    /// The session's store; binds (and records the binding) on the first real turn (§2.4).
+    fn session(
+        &self,
+        ctx: &ExtensionContext,
+        entries: &[Value],
+        append: Option<&maho_ext_api::ExtensionApi>,
+    ) -> Result<Arc<SessionState>, String> {
+        let session = ctx.session_manager.session_id().to_owned();
+        if let Some(state) = self.cached(&session) {
+            return Ok(state);
+        }
+        let bound = bound_identity(entries.iter(), &self.root);
+        let identity = bound
+            .clone()
+            .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
+        let store = MemoryStore::new(&self.root, &identity);
+        store.open()?;
+        let state = Arc::new(SessionState {
+            config: EngineConfig::for_identity(&self.view, &identity),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+        });
+        let Some(sender) = append else {
+            return Ok(state);
+        };
+        if bound.is_none() {
+            let data = binding_data(&state.store, chrono::Utc::now().timestamp_millis());
+            sender
+                .append_entry(BINDING_ENTRY_TYPE, Some(data))
+                .map_err(|error| error.message)?;
+        }
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session, Arc::clone(&state));
+        Ok(state)
+    }
+
+    /// Projection, reminder and note recall for one `before_agent_start` (§4, §6).
+    pub fn before_agent_start(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        prompt: &str,
+        trigger: &str,
+        preview: bool,
+        system_prompt: &str,
+    ) -> TurnAdditions {
+        self.warn_off_once(ctx);
+        if !self.is_on() {
+            return TurnAdditions::default();
+        }
+        let entries = entries_of(ctx);
+        let state = match self.session(ctx, &entries, (!preview).then_some(sender)) {
+            Ok(state) => state,
+            Err(error) => {
+                ctx.ui
+                    .notify(&format!("Memory: {error}"), NotificationType::Warning);
+                return TurnAdditions::default();
+            }
+        };
+        let store = &state.store;
+        let mut additions = TurnAdditions::default();
+        if !preview {
+            state.turn_generation.fetch_add(1, Ordering::Relaxed);
+            if let Some(model) = &ctx.model {
+                crate::reflection_lane::remember_session_model(store, Some(&model_ref(model)));
+            }
+        }
+        let reminder = if preview {
+            None
+        } else {
+            let mut reminders = state
+                .reminders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::engine_prompt::due_reminder(store, &mut reminders)
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
+            Ok(projected) => {
+                if !projected.omitted.is_empty()
+                    && !preview
+                    && !state.reported_omitted.swap(true, Ordering::Relaxed)
+                {
+                    ctx.ui.notify(
+                        &format!(
+                            "Memory: left out of the prompt: {}",
+                            projected.omitted.join(", ")
+                        ),
+                        NotificationType::Info,
+                    );
+                }
+                if let Some((tokens, limit)) =
+                    crate::engine_prompt::over_token_budget(&projected.block, &state.config)
+                    && !preview
+                    && !state.warned_size.swap(true, Ordering::Relaxed)
+                {
+                    ctx.ui.notify(
+                        &format!(
+                            "Memory: the memory block is about {tokens} tokens, over memory.compile_warn_tokens ({limit})."
+                        ),
+                        NotificationType::Warning,
+                    );
+                }
+                additions.system_prompt =
+                    Some(crate::engine_prompt::place(system_prompt, &projected.block));
+            }
+            Err(error) => ctx.ui.notify(
+                &format!("Memory projection: {error}"),
+                NotificationType::Warning,
+            ),
+        }
+        if !preview && trigger == "prompt" && state.config.flag("/recall/enabled", true) {
+            let input = crate::engine_recall::recall_input(&entries, prompt);
+            let max_items = usize::try_from(
+                state
+                    .config
+                    .number("/recall/max_items", crate::engine_recall::DEFAULT_MAX_ITEMS),
+            )
+            .unwrap_or(2);
+            match crate::engine_recall::recall_notes(
+                store,
+                ctx.session_manager.session_id(),
+                &input,
+                max_items,
+            ) {
+                Ok(recall) => additions.recall = recall,
+                Err(error) => crate::engine::warn(&format!("memory recall: {error}")),
+            }
+        }
+        additions
+    }
+
+    fn facts_model(&self, ctx: &ExtensionContext, config: &EngineConfig) -> Option<RegistryModel> {
+        let model = match config.text("/facts/model") {
+            Some(reference) => {
+                let (provider, id) = reference.split_once('/')?;
+                ctx.model_registry.find(provider, id)?
+            }
+            None => ctx.model.clone()?,
+        };
+        Some(RegistryModel {
+            registry: Arc::clone(&ctx.model_registry),
+            model,
+            cwd: self.cwd.clone(),
+        })
+    }
+
+    fn start_facts(
+        &self,
+        ctx: &ExtensionContext,
+        state: &Arc<SessionState>,
+        trigger: &'static str,
+    ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
+        if !state.config.flag("/facts/enabled", true) || ctx.session_manager.is_child_session() {
+            return None;
+        }
+        let model = self.facts_model(ctx, &state.config)?;
+        let guard = RunningGuard::try_start(&state.store.identity)?;
+        let entries = entries_of(ctx);
+        let session = ctx.session_manager.session_id().to_owned();
+        let state = Arc::clone(state);
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            let outcome = crate::facts_lane::extract(
+                &state.store,
+                &state.config,
+                &session,
+                &entries,
+                &model,
+                trigger,
+                Duration::ZERO,
+            )
+            .await;
+            if let FactsOutcome::Failed(error) = &outcome {
+                crate::engine::warn(&format!("memory facts: {error}"));
+            }
+            outcome
+        }))
+    }
+
+    fn idle_dream(&self, ctx: &ExtensionContext, state: &Arc<SessionState>) {
+        let minutes = state.config.number("/dream/idle_minutes", 30);
+        if minutes == 0
+            || !state.config.flag("/reflection/enabled", true)
+            || !state.config.flag("/dream/enabled", true)
+        {
+            return;
+        }
+        let generation = state.turn_generation.load(Ordering::Relaxed);
+        let state = Arc::clone(state);
+        let session = ctx.session_manager.session_id().to_owned();
+        let sessions_dir = ctx.session_manager.get_session_dir();
+        let entries = entries_of(ctx);
+        let cwd = self.cwd.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
+            if state.turn_generation.load(Ordering::Relaxed) != generation {
+                return;
+            }
+            let reserved = crate::reflection_lane::request_dream(
+                &state.store,
+                &state.config,
+                &session,
+                &entries,
+                sessions_dir.as_deref(),
+                DreamOrigin::Idle,
+                None,
+            );
+            match reserved {
+                Ok(Some(result)) if result.status == "active" => {
+                    launch_detached(&LaneLaunch {
+                        identity: state.store.identity.clone(),
+                        cwd: cwd.clone(),
+                        facts_session: None,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => crate::engine::warn(&format!("memory dream: {error}")),
+            }
+        });
+    }
+
+    /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1).
+    pub fn on_settled(&self, ctx: &ExtensionContext) {
+        let Some(state) = self.cached(ctx.session_manager.session_id()) else {
+            return;
+        };
+        let debounce = state
+            .config
+            .number(
+                "/facts/debounce_settles",
+                crate::facts_lane::DEFAULT_DEBOUNCE,
+            )
+            .max(1);
+        if state.settles.fetch_add(1, Ordering::Relaxed) + 1 >= debounce {
+            state.settles.store(0, Ordering::Relaxed);
+            let _detached = self.start_facts(ctx, &state, "settle");
+        }
+        if state.config.flag("/reflection/enabled", true) {
+            let entries = entries_of(ctx);
+            let sessions_dir = ctx.session_manager.get_session_dir();
+            match crate::reflection_lane::on_settled(
+                &state.store,
+                &state.config,
+                ctx.session_manager.session_id(),
+                &entries,
+                sessions_dir.as_deref(),
+            ) {
+                Ok(Some(result)) if result.status == "active" => {
+                    launch_detached(&LaneLaunch {
+                        identity: state.store.identity.clone(),
+                        cwd: self.cwd.clone(),
+                        facts_session: None,
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
+            }
+        }
+        self.idle_dream(ctx, &state);
+    }
+
+    /// An accepted compaction marks the conversation for reflection (§8.1).
+    pub fn on_compact(&self, ctx: &ExtensionContext, event: &ExtensionEvent) {
+        let ExtensionEvent::SessionCompact(maho_ext_api::SessionCompactEvent::Accepted { .. }) =
+            event
+        else {
+            return;
+        };
+        if let Some(state) = self.cached(ctx.session_manager.session_id()) {
+            crate::reflection_lane::note_compaction(&state.store, ctx.session_manager.session_id());
+        }
+    }
+
+    /// `session_shutdown`: one last extraction and, when configured, a detached dream (§7.1, §8.3).
+    pub fn on_shutdown(&self, ctx: &ExtensionContext) {
+        let Some(state) = self.cached(ctx.session_manager.session_id()) else {
+            return;
+        };
+        if ctx.session_manager.is_child_session() {
+            return;
+        }
+        let sessions_dir = ctx.session_manager.get_session_dir();
+        if let Some(launch) = shutdown_handoff(
+            &state.store,
+            &state.config,
+            &self.cwd,
+            ctx.session_manager.session_id(),
+            &entries_of(ctx),
+            sessions_dir.as_deref(),
+        ) {
+            launch_detached(&launch);
+        }
+    }
+
+    /// `/reflect [focus]` and `/dream [focus]` (§9).
+    pub fn request(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        dream: bool,
+        focus: &str,
+    ) -> String {
+        match self.off_reason.as_deref() {
+            None => self.request_on(ctx, sender, dream, focus),
+            Some("") => "Memory: the engine is off inside a memory lane.".to_owned(),
+            Some(reason) => format!("Memory: {reason}."),
+        }
+    }
+
+    fn request_on(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        dream: bool,
+        focus: &str,
+    ) -> String {
+        let entries = entries_of(ctx);
+        let state = match self.session(ctx, &entries, Some(sender)) {
+            Ok(state) => state,
+            Err(error) => return format!("Memory: {error}"),
+        };
+        if !state.config.flag("/reflection/enabled", true) {
+            return "Memory: reflection is turned off (memory.reflection.enabled).".to_owned();
+        }
+        if dream && !state.config.flag("/dream/enabled", true) {
+            return "Memory: dreaming is turned off (memory.dream.enabled).".to_owned();
+        }
+        let focus = Some(focus.trim().to_owned()).filter(|focus| !focus.is_empty());
+        let session = ctx.session_manager.session_id();
+        let reserved = if dream {
+            let sessions_dir = ctx.session_manager.get_session_dir();
+            crate::reflection_lane::request_dream(
+                &state.store,
+                &state.config,
+                session,
+                &entries,
+                sessions_dir.as_deref(),
+                DreamOrigin::Manual,
+                focus,
+            )
+            .and_then(|result| result.ok_or_else(|| "a dream ran too recently".to_owned()))
+        } else {
+            crate::reflection_lane::request_reflection(
+                &state.store,
+                &state.config,
+                session,
+                &entries,
+                focus,
+            )
+        };
+        let kind = if dream { "Dream" } else { "Reflection" };
+        match reserved {
+            Ok(result) if result.status == "active" => {
+                launch_detached(&LaneLaunch {
+                    identity: state.store.identity.clone(),
+                    cwd: self.cwd.clone(),
+                    facts_session: None,
+                });
+                format!("{kind} run {} started.", result.run.run_id)
+            }
+            Ok(result) => format!(
+                "{kind} run {} queued behind the run in progress.",
+                result.run.run_id
+            ),
+            Err(error) => format!("Memory: {error}"),
+        }
+    }
+
+    /// The store a tool call in `session` writes to: its binding, else this directory's identity.
+    pub fn store_for(&self, session: &str) -> Option<(MemoryStore, EngineConfig)> {
+        if !self.is_on() {
+            return None;
+        }
+        if let Some(state) = self.cached(session) {
+            return Some((state.store.clone(), state.config.clone()));
+        }
+        let identity = identity_for(&self.view, &self.cwd);
+        let store = MemoryStore::new(&self.root, &identity);
+        store.open().ok()?;
+        Some((store, EngineConfig::for_identity(&self.view, &identity)))
+    }
+
+    /// The engine's one-line status for this directory.
+    pub fn status_line(&self) -> String {
+        crate::engine::status_line(&self.root, &self.view, &self.cwd)
+    }
+
+    /// `/memory engine` (§9).
+    pub fn describe(&self, ctx: &ExtensionContext) -> String {
+        if let Some(reason) = &self.off_reason {
+            return if reason.is_empty() {
+                "Memory engine: off inside a memory lane.".to_owned()
+            } else {
+                format!("Memory engine: off ({reason}).")
+            };
+        }
+        let state = match self.session(ctx, &entries_of(ctx), None) {
+            Ok(state) => state,
+            Err(error) => return format!("Memory engine: {error}"),
+        };
+        describe_store(&state.store, &state.config)
+    }
+}
+
+/// Identity, store path, HEAD, dirty paths, last facts run, last reflection, reservation.
+pub fn describe_store(store: &MemoryStore, config: &EngineConfig) -> String {
+    let head = store.head().map_or_else(
+        || "no commits".to_owned(),
+        |sha| sha.chars().take(12).collect(),
+    );
+    let dirty = store
+        .status_in(&store.paths.repo, &[])
+        .map(|entries| {
+            if entries.is_empty() {
+                "none".to_owned()
+            } else {
+                entries
+                    .into_iter()
+                    .map(|entry| entry.path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        })
+        .unwrap_or_else(|error| error);
+    let facts = crate::receipts::read_journal(&store.paths.runtime)
+        .ok()
+        .and_then(|log| {
+            log.newest(Some("facts"), Some(1)).first().map(|receipt| {
+                format!(
+                    "{} at {}{}",
+                    receipt.event.as_str(),
+                    receipt.at,
+                    receipt
+                        .detail
+                        .as_deref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )
+            })
+        })
+        .unwrap_or_else(|| "never".to_owned());
+    let reflection = crate::reflection_lane::newest_record(store).map_or_else(
+        || "never".to_owned(),
+        |record| {
+            format!(
+                "{} ({}) at {}",
+                record.outcome, record.run_id, record.finished_at
+            )
+        },
+    );
+    format!(
+        "Identity: {}\nStore: {}\nHEAD: {head}\nUncommitted: {dirty}\nLast facts run: {facts}\nLast reflection: {reflection}\nReservation: {}",
+        store.identity,
+        store.paths.repo.display(),
+        crate::reflection_lane::reservation_line(store, config)
+    )
+}
+
+/// `mhc memory run-lane` (§8.4): a handed-off facts extraction first, when given, then the
+/// identity's reflection reservation, in the foreground.
+pub async fn run_lane_command(
+    identity: &str,
+    cwd: &Path,
+    facts_session: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    if crate::engine::safe_form(identity) != identity {
+        return Err(format!("not a memory identity: {identity}"));
+    }
+    if !git_available() {
+        return Err("git is not available".to_owned());
+    }
+    let env = process_env();
+    let root = crate::identity_layout::resolve_memory_root(&env, cwd);
+    let store = MemoryStore::new(&root, identity);
+    if !store.paths.repo.is_dir() {
+        return Ok(Vec::new());
+    }
+    let view = maho_config::load_native(cwd, &maho_config::process_env()).view;
+    let config = EngineConfig::for_identity(&view, identity);
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let mut lines = Vec::new();
+    if let Some(snapshot) = facts_session {
+        let model = crate::facts_lane::ProcessModel {
+            child: Arc::new(ProcessChild {
+                executable: executable.clone(),
+            }),
+            model: config
+                .text("/facts/model")
+                .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
+            work_dir: store.paths.facts.join(crate::random_ids::random_id()),
+            cwd: cwd.to_path_buf(),
+        };
+        let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
+        let _ignored = std::fs::remove_dir_all(&model.work_dir);
+        lines.push(outcome.line());
+    }
+    let reports = tokio::task::spawn_blocking(move || {
+        crate::reflection_lane::run_lane(&store, &config, &ProcessChild { executable })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    lines.extend(reports.iter().map(RunReport::line));
+    Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> Vec<Value> {
+        vec![
+            serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "We decided to deploy on Fridays."}}),
+            serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]}}),
+        ]
+    }
+
+    #[test]
+    fn shutdown_hands_unextracted_facts_to_a_detached_lane_without_a_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let view = serde_json::json!({"memory": {"dream": {"enabled": false}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let launch = shutdown_handoff(&store, &config, dir.path(), "s1", &entries(), None)
+            .expect("a hand-off");
+        let snapshot = launch.facts_session.clone().expect("facts session");
+        assert!(snapshot.is_file());
+        let args: Vec<String> = launch
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[..4],
+            ["memory", "run-lane", "--identity", "proj-12345678"]
+        );
+        assert!(args.iter().any(|arg| arg == "--facts-session"));
+        let head = store.head();
+        assert_eq!(store.head(), head, "the hand-off commits nothing itself");
+    }
+
+    #[test]
+    fn shutdown_with_nothing_new_launches_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let view = serde_json::json!({"memory": {"dream": {"enabled": false}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        assert_eq!(
+            shutdown_handoff(&store, &config, dir.path(), "s1", &[], None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_reflection_launch_carries_no_facts_session() {
+        let launch = LaneLaunch {
+            identity: "proj-12345678".to_owned(),
+            cwd: PathBuf::from("/tmp/p"),
+            facts_session: None,
+        };
+        let args: Vec<String> = launch
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "memory",
+                "run-lane",
+                "--identity",
+                "proj-12345678",
+                "--cwd",
+                "/tmp/p"
+            ]
+        );
+    }
+}

@@ -1,5 +1,8 @@
 //! Memory on the maho extension API: the `retain`, `recall`, `memory_get` and `memory_forget`
-//! tools, the memory system-prompt section, first-turn auto-recall, and the `/memory` command.
+//! tools, the memory system-prompt section, first-turn auto-recall, and the `/memory` command; and,
+//! through [`crate::engine_session::Engine`], the git-backed memory engine of
+//! `docs/cleanroom/specs/memory-engine.md` (projection, `memory_apply_patch`, `memory_search`,
+//! per-turn note recall, the facts and reflection lanes, `/reflect`, `/dream`, `/memory engine`).
 //!
 //! Port of oh-my-pi `packages/coding-agent/src/tools/memory-retain.ts`, `tools/memory-recall.ts`,
 //! `prompts/tools/{retain,recall}.md`, `prompts/system/mnemopi-instructions.md` and the recall
@@ -8,6 +11,8 @@
 //! system-prompt section, it is not persisted for resume, and there is no automatic retain of
 //! finished turns (no extraction model) and no `reflect` tool.
 use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
+use crate::engine_session::Engine;
+use crate::engine_tools;
 use crate::legacy::{ImportOptions, import};
 use crate::recall::{RecallOptions, RecallResult};
 use crate::store::{RememberOptions, Store};
@@ -637,7 +642,18 @@ impl Extension for MemoryExtension {
             return;
         }
         let memory = Arc::new(MemoryContext::new(&self.data_dir, self.scoping, &api.cwd));
-        for definition in tool_definitions(&memory) {
+        let engine = Arc::new(Engine::new(&api.cwd, &view));
+        let sender = Arc::new(ExtensionApi::new(
+            api.registered.clone(),
+            api.profile.clone(),
+            api.events.clone(),
+            api.runtime.clone(),
+        ));
+        let mut definitions = tool_definitions(&memory);
+        if engine.is_on() {
+            definitions.extend(engine_tool_definitions(&engine, &view));
+        }
+        for definition in definitions {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("memory: {error}"));
             }
@@ -645,40 +661,173 @@ impl Extension for MemoryExtension {
         let recalled: Arc<Mutex<HashSet<String>>> = Arc::default();
         let limit = self.auto_recall_limit;
         let prompt_memory = Arc::clone(&memory);
-        api.on(EventKind::BeforeAgentStart, Arc::new(move |event, ctx| {
-            let memory = Arc::clone(&prompt_memory);
-            let recalled = Arc::clone(&recalled);
-            Box::pin(async move {
-                let ExtensionEvent::BeforeAgentStart(event) = event else { return Ok(EventResult::None) };
-                let system_prompt = Some(format!("{}{INSTRUCTIONS}", event.system_prompt));
-                let mut message = None;
-                let query = clip_query(&event.prompt);
-                let session = ctx.session_manager.session_id().to_owned();
-                let first = !event.preview
-                    && event.trigger == "prompt"
-                    && limit > 0
-                    && !query.is_empty()
-                    && recalled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session);
-                if first && let Ok(results) = memory.recall(&query, limit) && !results.is_empty() {
-                    message = Some(CustomMessage {
+        let prompt_engine = Arc::clone(&engine);
+        let prompt_sender = Arc::clone(&sender);
+        api.on(
+            EventKind::BeforeAgentStart,
+            Arc::new(move |event, ctx| {
+                let memory = Arc::clone(&prompt_memory);
+                let engine = Arc::clone(&prompt_engine);
+                let sender = Arc::clone(&prompt_sender);
+                let recalled = Arc::clone(&recalled);
+                Box::pin(async move {
+                    let ExtensionEvent::BeforeAgentStart(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    let engine_turn = engine.before_agent_start(
+                        ctx,
+                        &sender,
+                        &event.prompt,
+                        &event.trigger,
+                        event.preview,
+                        &event.system_prompt,
+                    );
+                    let base = engine_turn
+                        .system_prompt
+                        .unwrap_or_else(|| event.system_prompt.clone());
+                    let system_prompt = Some(format!("{base}{INSTRUCTIONS}"));
+                    let query = clip_query(&event.prompt);
+                    let session = ctx.session_manager.session_id().to_owned();
+                    let first = !event.preview
+                        && event.trigger == "prompt"
+                        && limit > 0
+                        && !query.is_empty()
+                        && recalled
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(session);
+                    let mut blocks = Vec::new();
+                    let mut details = json!({});
+                    if first
+                        && let Ok(results) = memory.recall(&query, limit)
+                        && !results.is_empty()
+                    {
+                        blocks.push(recall_block(&results));
+                        details["ids"] =
+                            json!(results.iter().map(|r| r.id.clone()).collect::<Vec<_>>());
+                    }
+                    if let Some(notes) = engine_turn.recall {
+                        blocks.push(notes);
+                        details["notes"] = json!(true);
+                    }
+                    let message = (!blocks.is_empty()).then(|| CustomMessage {
                         custom_type: RECALL_MESSAGE_TYPE.into(),
-                        content: vec![ToolContent::text(recall_block(&results))],
+                        content: vec![ToolContent::text(blocks.join("\n\n"))],
                         display: false,
-                        details: Some(json!({"ids": results.iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
+                        details: Some(details),
                     });
-                }
-                Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt_parts: None, message, system_prompt }))
-            })
-        }));
+                    Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                        system_prompt_parts: None,
+                        message,
+                        system_prompt,
+                    }))
+                })
+            }),
+        );
+        if engine.is_on() {
+            let settle_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::AgentSettled,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&settle_engine);
+                    Box::pin(async move {
+                        engine.on_settled(ctx);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let compact_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::SessionCompact,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&compact_engine);
+                    Box::pin(async move {
+                        engine.on_compact(ctx, event);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let shutdown_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::SessionShutdown,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&shutdown_engine);
+                    Box::pin(async move {
+                        engine.on_shutdown(ctx);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            api.on(
+                EventKind::ToolResult,
+                Arc::new(|event, ctx| {
+                    Box::pin(async move {
+                        if let ExtensionEvent::ToolResult(result) = event
+                            && result.tool_name == engine_tools::APPLY_PATCH_TOOL
+                            && !result.is_error
+                            && let Some(details) = &result.details
+                            && details.get("notify").and_then(Value::as_bool) == Some(true)
+                            && let Some(paths) = details.get("paths").and_then(Value::as_array)
+                        {
+                            let paths: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
+                            ctx.ui.notify(
+                                &format!("Memory updated: {}", paths.join(", ")),
+                                NotificationType::Info,
+                            );
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            for (name, dream, description) in [
+                (
+                    "reflect",
+                    false,
+                    "Reflect on this conversation and update persistent memory",
+                ),
+                (
+                    "dream",
+                    true,
+                    "Reflect across recent conversations and update persistent memory",
+                ),
+            ] {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                api.register_command(
+                    name,
+                    Some(description.to_owned()),
+                    Some("[focus]".to_owned()),
+                    Arc::new(move |raw, ctx| {
+                        let text = engine.request(ctx, &sender, dream, raw);
+                        Box::pin(async move {
+                            ctx.ui.notify(&text, NotificationType::Info);
+                            Ok(())
+                        })
+                    }),
+                );
+            }
+        }
         let command_memory = Arc::clone(&memory);
+        let command_engine = Arc::clone(&engine);
         let legacy_root = self.legacy_root.clone();
         let people = people_enabled(&view);
         api.register_command(
             "memory",
-            Some("Long-term memory: status, search <query>, import-legacy".to_owned()),
-            Some("[status|search <query>|import-legacy [--dry-run] [--include-people]]".to_owned()),
+            Some("Long-term memory: status, engine, search <query>, import-legacy".to_owned()),
+            Some(
+                "[status|engine|search <query>|import-legacy [--dry-run] [--include-people]]"
+                    .to_owned(),
+            ),
             Arc::new(move |raw, ctx| {
-                let text = run_command(&command_memory, &legacy_root, people, raw);
+                let text = match raw.split_whitespace().next() {
+                    Some("engine") => command_engine.describe(ctx),
+                    None | Some("status" | "stats") => format!(
+                        "{}\n{}",
+                        command_engine.status_line(),
+                        run_command(&command_memory, &legacy_root, people, raw)
+                    ),
+                    _ => run_command(&command_memory, &legacy_root, people, raw),
+                };
                 Box::pin(async move {
                     ctx.ui.notify(&text, NotificationType::Info);
                     Ok(())
@@ -686,6 +835,92 @@ impl Extension for MemoryExtension {
             }),
         );
     }
+}
+
+fn session_of(call: &ToolCall<'_>) -> String {
+    call.context
+        .map(|context| context.session_manager().session_id().to_owned())
+        .unwrap_or_default()
+}
+
+/// `memory_apply_patch` and `memory_search`, bound to the engine.
+pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDefinition> {
+    let mut definitions = Vec::new();
+    let patch_engine = Arc::clone(engine);
+    let mut patch = ToolDefinition::new(
+        engine_tools::APPLY_PATCH_TOOL,
+        engine_tools::APPLY_PATCH_DESCRIPTION,
+        json!({"type": "object", "properties": {
+            "patch": {"type": "string", "description": "apply_patch envelope with paths relative to the memory repository"},
+            "message": {"type": "string", "description": "optional commit subject"}
+        }, "required": ["patch"]}),
+        Arc::new(move |call: ToolCall<'_>| {
+            let engine = Arc::clone(&patch_engine);
+            let session = session_of(&call);
+            let params = call.params.clone();
+            Box::pin(async move {
+                let patch = required_str(&params, "patch")
+                    .map_err(ToolError::Message)?
+                    .to_owned();
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let (store, config) = engine.store_for(&session).ok_or_else(|| {
+                    ToolError::Message("Persistent memory is not available.".into())
+                })?;
+                let outcome = engine_tools::apply_patch(&store, &patch, message.as_deref())
+                    .await
+                    .map_err(ToolError::Message)?;
+                let (write_notice, soul_notice) = engine_tools::notices(&config);
+                Ok(text_result(
+                    outcome.render(soul_notice),
+                    json!({"paths": outcome.paths, "sha": outcome.sha, "soulEdit": outcome.soul_edit, "notify": write_notice}),
+                ))
+            })
+        }),
+    );
+    "Memory Apply Patch".clone_into(&mut patch.label);
+    definitions.push(patch);
+    let search_on = view
+        .pointer("/memory/search/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if search_on {
+        let search_engine = Arc::clone(engine);
+        let mut search = ToolDefinition::new(
+            engine_tools::SEARCH_TOOL,
+            engine_tools::SEARCH_DESCRIPTION,
+            json!({"type": "object", "properties": {
+                "query": {"type": "string", "description": "what to look for"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "most hits to list (default 5)"}
+            }, "required": ["query"]}),
+            Arc::new(move |call: ToolCall<'_>| {
+                let engine = Arc::clone(&search_engine);
+                let session = session_of(&call);
+                let params = call.params.clone();
+                Box::pin(async move {
+                    let query = required_str(&params, "query")
+                        .map_err(ToolError::Message)?
+                        .to_owned();
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(5, |limit| usize::try_from(limit).unwrap_or(5));
+                    let (store, _) = engine.store_for(&session).ok_or_else(|| {
+                        ToolError::Message("Persistent memory is not available.".into())
+                    })?;
+                    Ok(text_result(
+                        engine_tools::search(&store, &query, limit),
+                        json!({}),
+                    ))
+                })
+            }),
+        );
+        "Memory Search".clone_into(&mut search.label);
+        definitions.push(search);
+    }
+    definitions
 }
 
 #[cfg(test)]

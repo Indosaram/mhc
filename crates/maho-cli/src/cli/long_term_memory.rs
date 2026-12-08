@@ -1,9 +1,9 @@
-//! Long-term memory from `maho-memory` (a port of the MIT
-//! mnemopi engine). Mounts `<builtin:memory>` (the `retain`, `recall`, `memory_get` and
-//! `memory_forget` tools, the memory prompt section, first-turn auto-recall, `/memory`), serves the
-//! memory MCP server (`mhc memory mcp`, `--memory-mcp`, and the legacy `--omo-memory-mcp` entry),
-//! and runs `mhc memory ...` from the shell, including the import of the legacy Markdown store.
-//! The `omo` build keeps its own memory runtime.
+//! Long-term memory from `maho-memory`. Mounts `<builtin:memory>`: the mnemopi SQLite tools
+//! (`retain`, `recall`, `memory_get`, `memory_forget`, first-turn auto-recall) and the git-backed
+//! memory engine (prompt projection, `memory_apply_patch`, `memory_search`, note recall, the facts
+//! and reflection lanes, `/reflect`, `/dream`, `/memory`). Serves the memory MCP server
+//! (`mhc memory mcp`, `--memory-mcp`, and the legacy `--omo-memory-mcp` entry) and runs
+//! `mhc memory ...` from the shell, including `run-lane` and the import of the legacy Markdown store.
 use maho_memory::banks::{DEFAULT_BANK, Scoping};
 use maho_memory::legacy::{ImportOptions, default_root, import};
 use maho_memory::{MemoryContext, MemoryExtension, ServerConfig};
@@ -15,7 +15,11 @@ pub const MCP_ENTRY_FLAGS: &[&str] = &["--memory-mcp", "--omo-memory-mcp"];
 const USAGE: &str = "Usage: mhc memory <command>
 
 Commands:
-  status                         Banks for this directory and their sizes
+  status                         Memory engine identity, then banks for this directory and their sizes
+  run-lane --identity <id> [--cwd <dir>] [--facts-session <file>]
+                                 Extract facts from a handed-off session file (when given), then
+                                 run the identity's reserved reflection run (and any run it queues)
+                                 in the foreground; one line per run: id, trigger, outcome
   search [--at <iso>] <query>     Recall memories for this directory; --at asks what was
                                  true at that instant, against imported git history
   remember [--global] <text>     Store a memory in this project's bank (or the global bank)
@@ -32,6 +36,7 @@ Commands:
 
 Data directory: $MNEMOPI_DATA_DIR, else <agent dir>/memories/mnemopi.
 Scoping: $MAHO_MEMORY_SCOPING = per-project-tagged (default) | per-project | global.
+Engine store: $MAHO_MEMORY_HOME, else ~/.omo/memory (agents/<identity>/repo).
 ";
 
 fn non_empty_env(key: &str) -> Option<String> {
@@ -155,7 +160,48 @@ pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("status") => {
+            let view = maho_config::load_native(&cwd, &maho_config::process_env()).view;
+            let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+            let root = maho_memory::identity_layout::resolve_memory_root(&env, &cwd);
+            print(&maho_memory::engine::status_line(&root, &view, &cwd));
             print(&memory.status_text());
+            Ok(0)
+        }
+        Some("run-lane") => {
+            let mut identity: Option<&str> = None;
+            let mut lane_cwd = cwd.clone();
+            let mut facts_session: Option<PathBuf> = None;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--identity" => identity = Some(iter.next().ok_or("--identity needs an id")?),
+                    "--cwd" => {
+                        lane_cwd = PathBuf::from(iter.next().ok_or("--cwd needs a directory")?)
+                    }
+                    "--facts-session" => {
+                        facts_session = Some(PathBuf::from(
+                            iter.next().ok_or("--facts-session needs a session file")?,
+                        ))
+                    }
+                    other => return Err(format!("unknown run-lane option: {other}")),
+                }
+            }
+            let identity = identity.ok_or_else(|| {
+                "usage: mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>]"
+                    .to_string()
+            })?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            let lines = runtime.block_on(maho_memory::engine_session::run_lane_command(
+                identity,
+                &lane_cwd,
+                facts_session.as_deref(),
+            ))?;
+            for line in lines {
+                print(&line);
+            }
             Ok(0)
         }
         Some("search") => {
@@ -361,6 +407,7 @@ mod tests {
     fn usage_names_every_command() {
         for command in [
             "status",
+            "run-lane",
             "search",
             "remember",
             "prune",

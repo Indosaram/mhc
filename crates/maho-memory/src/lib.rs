@@ -9,7 +9,9 @@
 //!   `memory_forget`, a memory section in the system prompt, first-turn auto-recall, `/memory`;
 //! - [`mcp::ServerConfig`]: a stdio MCP server with the `mnemopi_*` tools;
 //! - [`legacy::import`]: a one-way importer for the legacy Markdown memory store, implemented from
-//!   `docs/cleanroom/specs/memory-format.md`.
+//!   `docs/cleanroom/specs/memory-format.md`;
+//! - [`engine_session::Engine`]: the git-backed Markdown memory engine of
+//!   `docs/cleanroom/specs/memory-engine.md`, mounted inside the same extension.
 //!
 //! Banks: the global bank is `<data>/mnemopi.db`, other banks `<data>/banks/<name>/mnemopi.db`;
 //! sessions write to a per-project bank and also recall the global bank by default
@@ -24,6 +26,11 @@ pub mod completion_repair;
 pub mod consent;
 pub mod cursor;
 pub mod description_preflight;
+pub mod engine;
+pub mod engine_prompt;
+pub mod engine_recall;
+pub mod engine_session;
+pub mod engine_tools;
 pub mod english_stem;
 pub mod errno_code;
 pub mod expiry;
@@ -35,6 +42,7 @@ pub mod facts_batch_range;
 pub mod facts_commit;
 pub mod facts_extraction;
 pub mod facts_failures_schema;
+pub mod facts_lane;
 pub mod facts_note;
 pub mod facts_parked;
 pub mod facts_person_routing;
@@ -83,6 +91,7 @@ pub mod records;
 pub mod redact;
 pub mod reflection;
 pub mod reflection_completion;
+pub mod reflection_lane;
 pub mod reflection_machine;
 pub mod reflection_reservation;
 pub mod reminders;

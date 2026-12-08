@@ -1,6 +1,6 @@
 [package]
 name = "maho-memory"
-description = "Long-term agent memory on SQLite (port of the MIT mnemopi engine): store, lexical recall, retain/recall tools with first-turn auto-recall, a stdio MCP server, and an importer for the legacy Markdown memory store."
+description = "Long-term agent memory: a SQLite store with lexical recall (port of the MIT mnemopi engine), retain/recall tools, a stdio MCP server and a legacy importer, plus a git-backed Markdown memory engine (prompt projection, memory_apply_patch, note recall, facts and reflection lanes)."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -9,6 +9,10 @@ license = "MIT"
 [dependencies]
 maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-ext-gpt-apply-patch = { path = "../builtins/maho-ext-gpt-apply-patch" }
+maho-ai = { path = "../maho-ai" }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+wait-timeout = "=0.2.1"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

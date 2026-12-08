@@ -90,6 +90,41 @@ The following settings can be configured in `~/.omo/agent/settings.json` (or `.o
 | `sessionRetentionDays` | integer | unset | Days to retain idle session transcripts before automatic pruning at startup (1 to 36500). Unset means keep forever. |
 | `enableInstallTelemetry` | boolean | `false` | Opt-in flag to enable install telemetry. When false (default), no install telemetry is sent. |
 
+## Memory engine
+
+With `memory.enabled` on (the default) and `git` on `PATH`, `<builtin:memory>` runs a git-backed
+memory engine next to the `retain`/`recall` tools:
+
+- **Store.** Each project gets an identity: `memory.agent` when it is set to something other than
+  `auto`, else `<directory name>-<8 hex of SHA-256 of the absolute path>` (a linked git worktree
+  uses its main checkout). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
+  `~/.omo/memory`), a git repository seeded with a persona, a human card, boundaries, a
+  self-aware summary, a self-observations log and a `memory-discipline` skill. A session keeps the
+  identity it started with (a `memory-binding` session entry). `memory.agents.<identity>.*`
+  overrides the other `memory.*` keys for one identity.
+- **Prompt.** Every turn, the committed `system/*.md` files are placed in the system prompt and
+  every other memory file is listed by path (`memory.projection.max_bytes`,
+  `memory.projection.max_entries_per_directory`, `memory.compile_warn_tokens`).
+- **Tools.** `memory_apply_patch` edits the store with an apply_patch envelope and commits the
+  change; `memory_search` (`memory.search.enabled`) searches it.
+- **Recall.** On each prompt, up to `memory.recall.max_items` matching notes join the hidden
+  recall message, each shown once per session until it changes (`memory.recall.enabled`).
+- **Facts.** Every `memory.facts.debounce_settles` settled turns, and at shutdown, a model
+  (`memory.facts.model`, else the session model) extracts durable facts into
+  `notes/facts/<YYYY-MM>.md` (`memory.facts.enabled`; person facts only with
+  `memory.people.enabled`). At exit the remaining conversation is handed to a detached
+  `mhc memory run-lane --facts-session`, so quitting never waits on a model.
+- **Reflection.** After `memory.reflection.trigger.step_count` steps, after a compaction, or on
+  `/reflect [focus]`, a child `mhc` (model of `categories.<memory.reflection.category>`, else the
+  session model) revises memory in a git worktree from a detached `mhc memory run-lane`, so the run outlives the
+  session; a valid result is merged, and a run whose launcher died is cleaned up and re-run. `/dream [focus]`
+  does the same across recent conversations; idle and shutdown dreams follow `memory.dream.*`.
+  `mhc memory run-lane --identity <id>` runs a reserved run in the foreground.
+- **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
+  when one exists and `memory.sync.enabled` is on.
+
+`/memory engine` and `mhc memory status` show the identity, store and state.
+
 ## Environment variables
 
 Prefixed variables are looked up as `MAHO_<NAME>`, then `SENPI_<NAME>`, then `PI_<NAME>`, then `OMO_<NAME>`; the first
@@ -100,6 +135,7 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 | `MAHO_CODING_AGENT_DIR` | Agent directory (default `~/.omo/agent`). Also recognized as `OMO_CODING_AGENT_DIR`, `SENPI_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR`. |
 | `MAHO_CODING_AGENT_SESSION_DIR` | Session storage directory (overridden by `--session-dir`). |
 | `MAHO_MEMORY_HOME` | Root of the persistent memory store (default `~/.omo/memory`). |
+| `MHC_MEMORY_LANE` | Set (to `reflection` or `facts`) by the memory engine for the children it starts; a process with it set runs no memory engine of its own. Not meant to be set by hand. |
 | `PI_OFFLINE` | `1`/`true`/`yes` disables startup network operations (same as `--offline`). |
 | `PI_PACKAGE_DIR` | Override the package directory (resources beside the executable). |
 | `OMO_SENPI_SKILLS_ROOT` | Override the builtin skills root (default `<executable dir>/skills`). |

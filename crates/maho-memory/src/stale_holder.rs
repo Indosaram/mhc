@@ -261,16 +261,40 @@ fn launcher_liveness(
     }
 }
 
-pub fn classify_reflection_lock_holder(
+/// Who launched the active reservation, and whether that process is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LauncherVerdict {
+    None,
+    Live {
+        run_id: String,
+    },
+    /// The launcher is on this host and provably gone (or its pid was reused).
+    Gone {
+        run_id: String,
+        launcher_pid: f64,
+    },
+    Stuck {
+        run_id: String,
+        reason: String,
+    },
+}
+
+/// The launcher half of [`classify_reflection_lock_holder`]: the same reads and the same fail-closed
+/// rules, stopping before the recorded outcome is consulted.
+pub fn classify_reflection_launcher(
     reflection_dir: &Path,
     probe: &dyn ReflectionLockProbe,
-) -> ReflectionLockVerdict {
+) -> LauncherVerdict {
+    let stuck = |run_id: &str, reason: String| LauncherVerdict::Stuck {
+        run_id: run_id.to_owned(),
+        reason,
+    };
     let active = match read_json(probe, &reflection_dir.join("active.lock")) {
-        JsonRead::Missing => return ReflectionLockVerdict::None,
+        JsonRead::Missing => return LauncherVerdict::None,
         JsonRead::Unreadable(code) => {
             return stuck("unknown", format!("active.lock could not be read ({code})"));
         }
-        JsonRead::Invalid => return stuck("unknown", "active.lock is not valid JSON"),
+        JsonRead::Invalid => return stuck("unknown", "active.lock is not valid JSON".to_owned()),
         JsonRead::Found(value) => value,
     };
     let fields = fields_of(&active);
@@ -286,7 +310,7 @@ pub fn classify_reflection_lock_holder(
         .and_then(|fields| fields.get("launcherHostname"))
         .and_then(Value::as_str);
     let (Some(launcher_pid), Some(launcher_hostname)) = (launcher_pid, launcher_hostname) else {
-        return stuck(&run_id, "its launcher identity is missing");
+        return stuck(&run_id, "its launcher identity is missing".to_owned());
     };
     if launcher_hostname != probe.hostname() {
         return stuck(
@@ -298,15 +322,31 @@ pub fn classify_reflection_lock_holder(
         .and_then(|fields| fields.get("launcherProcessStart"))
         .and_then(Value::as_str);
     match launcher_liveness(launcher_pid, recorded_start, probe) {
-        ProcessLiveness::Alive => return ReflectionLockVerdict::Live { run_id },
-        ProcessLiveness::Unknown => {
-            return stuck(
-                &run_id,
-                format!("launcher pid {launcher_pid} could not be checked"),
-            );
-        }
-        ProcessLiveness::Dead => {}
+        ProcessLiveness::Alive => LauncherVerdict::Live { run_id },
+        ProcessLiveness::Unknown => stuck(
+            &run_id,
+            format!("launcher pid {launcher_pid} could not be checked"),
+        ),
+        ProcessLiveness::Dead => LauncherVerdict::Gone {
+            run_id,
+            launcher_pid,
+        },
     }
+}
+
+pub fn classify_reflection_lock_holder(
+    reflection_dir: &Path,
+    probe: &dyn ReflectionLockProbe,
+) -> ReflectionLockVerdict {
+    let (run_id, launcher_pid) = match classify_reflection_launcher(reflection_dir, probe) {
+        LauncherVerdict::None => return ReflectionLockVerdict::None,
+        LauncherVerdict::Live { run_id } => return ReflectionLockVerdict::Live { run_id },
+        LauncherVerdict::Stuck { run_id, reason } => return stuck(&run_id, reason),
+        LauncherVerdict::Gone {
+            run_id,
+            launcher_pid,
+        } => (run_id, launcher_pid),
+    };
 
     let run_dir: PathBuf = reflection_dir.join("runs").join(&run_id);
     let outcome = match read_json(probe, &run_dir.join("outcome.json")) {

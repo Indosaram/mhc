@@ -59,6 +59,28 @@
   records why, rather than recreating a module with no caller.
 - Tests were written for this crate; no SUL or upstream fixtures were reused.
 
+## Memory engine (method C)
+
+- Unit: the git-backed memory engine. Method: **C** (clean-room) from
+  `docs/cleanroom/specs/memory-engine.md` and the companion `memory-*` specs it names, plus this
+  MIT tree. No SUL source (`crates/omo/**`, the removed `maho-cli` memory runtime modules, their
+  git history) and no OmO checkout or binary was opened while writing it.
+- Implemented in `src/engine.rs` (identity, session binding, store, git runner, writer lock,
+  commit, push), `src/engine_prompt.rs` (projection, reminders), `src/engine_tools.rs`
+  (`memory_apply_patch` on top of the MIT `maho-ext-gpt-apply-patch` parser/applier,
+  `memory_search`), `src/engine_recall.rs` (per-turn note recall), `src/facts_lane.rs`,
+  `src/reflection_lane.rs`, `src/engine_session.rs` (event wiring, `/reflect`, `/dream`,
+  `/memory engine`, `run-lane`), and the engine half of `src/extension.rs`. It wires the
+  clean-room modules listed above instead of re-implementing them.
+- Every model-facing text (prompt header, tool descriptions, extraction and reflection
+  instructions, recall block) is this crate's own wording; the spec lists only the facts it carries.
+- Seeds: the six seed bodies in `src/seeds.rs` were rewritten in new prose from the fact list of
+  `memory-engine.md` §3.2. The earlier bodies, which came from a non-MIT source, were removed and
+  nothing of them was kept; paths, frontmatter descriptions, `kind: person` and the skill header
+  shape are unchanged.
+- Tests were written for this crate (temporary directories, the real `git` binary, a fake model
+  and a fake reflection child); no SUL or upstream fixtures were reused.
+
 ## memory-format-5152 (method C)
 
 - Unit: `memory-format-5152`. Method: **C** (clean-room) from the `## Delta (omo v5.1.52,
