@@ -101,10 +101,8 @@ pub async fn admit_startup_session(
         return StartupAdmission::Attach(HostAttachTarget { socket, session_id });
     }
     let bare_holders = session_holders_from_holders(&holders);
-    let held = format!(
-        "This session is open in another process ({}); opening it here would start a second run of the same session.",
-        describe_session_holders(&bare_holders)
-    );
+    let held =
+        maho_core::foreign_session_holders::held_session_refusal(session_file, &bare_holders);
     let refusal = take_over_refusal(&holders, Some(RETRY));
     if !io.can_ask || refusal.is_some() {
         let tail = refusal.unwrap_or_else(|| format!("Quit it there, {RETRY}."));

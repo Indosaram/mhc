@@ -581,6 +581,38 @@ mod tests {
         }
     }
 
+    // task-7b: the `held_session_refusal` remedy line prints `mhc host session close <session_ref>`
+    // with the session FILE PATH as `<session_ref>` (not a bare id); confirm that round-trips through
+    // this file's own `parse_host_session_args` into `HostSessionCommand::Close { reference: <path> }`,
+    // i.e. the remedy a user is told to run actually parses the way `close` expects.
+    #[test]
+    fn the_held_session_refusal_remedy_round_trips_through_close_parsing() {
+        use maho_core::foreign_session_holders::held_session_refusal;
+        use maho_core::session_holder_records::SessionHolder;
+
+        let session_ref = "/home/user/.omo/agent/sessions/work/sess-abc.jsonl";
+        let holders = [SessionHolder {
+            pid: 4242,
+            cwd: Some("/home/user/work".into()),
+            host_socket: None,
+            host_instance: None,
+        }];
+        let message = held_session_refusal(session_ref, &holders);
+        let remedy = format!("mhc host session close {session_ref}");
+        assert!(
+            message.contains(&remedy),
+            "remedy {remedy:?} missing from message {message:?}"
+        );
+
+        let parsed = parse_host_session_args(&argv(&["close", session_ref])).unwrap();
+        assert_eq!(
+            parsed.command,
+            HostSessionCommand::Close {
+                reference: session_ref.to_owned(),
+            }
+        );
+    }
+
     #[test]
     fn rejects_invalid_argv() {
         for args in [
