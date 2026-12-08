@@ -3640,6 +3640,127 @@ mod new_session_tests {
         );
     }
 
+    /// Plant a provable foreign holder: a real live process whose lease names its own pid and the
+    /// start time the production probe reads, so the holder read can verify it rather than guess.
+    async fn plant_foreign_holder(session_path: &str, session_id: &str) -> std::process::Child {
+        use maho_core::schedule::runner_lease::ProcessProbes;
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .expect("holder process");
+        let pid = child.id();
+        let probes =
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                chrono::Utc::now().timestamp_millis().max(0) as u64
+            }))
+            .expect("native probes");
+        let boot = probes.boot_at_ms();
+        let process_started_at_ms = probes
+            .process_start_ms(pid)
+            .await
+            .expect("start time")
+            .expect("a live child has a readable start time");
+        let directory = std::path::Path::new(session_path)
+            .parent()
+            .expect("parent")
+            .join("session-holders")
+            .join(maho_core::schedule::runner_lease::encode_session_id(
+                session_id,
+            ));
+        std::fs::create_dir_all(&directory).expect("holders dir");
+        std::fs::write(
+            directory.join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid,
+                "bootAtMs": boot,
+                "processStartedAtMs": process_started_at_ms,
+                "cwd": "/work",
+                "token": "t",
+            })
+            .to_string(),
+        )
+        .expect("lease");
+        child
+    }
+
+    /// T6: the switch_session COMMAND must refuse a held target. This drives the real command entry
+    /// (`handle_session_command`), so a guard that exists but is never reached fails the test.
+    #[tokio::test]
+    async fn switch_session_is_refused_when_held() {
+        let session = session();
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("held.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"})
+            ),
+        )
+        .expect("session header");
+        let mut child = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"switch","type":"switch_session","sessionPath":path.to_string_lossy()}),
+        )
+        .expect("command");
+        let response = serde_json::to_value(
+            handle_session_command(&session, &command)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        assert_eq!(
+            response["success"], false,
+            "the switch must be refused: {response}"
+        );
+        assert_eq!(
+            response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{response}"
+        );
+        assert_eq!(response["errorData"]["holders"][0]["pid"], child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// T6, the other half: a read is not a write to the session, so the guard must not refuse it. This
+    /// is the test that proves the guard did not over-refuse.
+    #[tokio::test]
+    async fn read_only_command_is_not_refused_when_held() {
+        let session = session();
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("held.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"})
+            ),
+        )
+        .expect("session header");
+        let mut child = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        assert!(
+            !crate::session_held::requires_session_held_check("get_snapshot"),
+            "a read must not require the holder guard"
+        );
+        let command: RpcCommand =
+            serde_json::from_value(serde_json::json!({"id":"snap","type":"get_snapshot"}))
+                .expect("command");
+        let response = serde_json::to_value(
+            handle_session_command(&session, &command)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        assert_ne!(
+            response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "a read must not be refused by the holder guard: {response}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     #[tokio::test]
     async fn switch_to_a_session_whose_cwd_is_gone_carries_the_missing_cwd_error_data() {
         let session = session();
