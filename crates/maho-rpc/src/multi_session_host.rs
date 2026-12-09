@@ -2907,15 +2907,21 @@ impl HostCore {
                         .await
                     {
                         // An unconditional close: a detach would keep a retained fresh runtime alive.
-                        {
+                        let finalized = {
                             let mut registry = self.registry.lock().await;
-                            if registry.mark_close(&handle, false).is_ok() {
-                                let _ = registry
-                                    .close_marked(&handle, self.options.close_grace_ms)
-                                    .await;
+                            match registry.mark_close(&handle, false) {
+                                Ok(claim) if claim.finalizer == Some(true) => {
+                                    let _ = registry
+                                        .close_marked(&handle, self.options.close_grace_ms)
+                                        .await;
+                                    true
+                                }
+                                _ => false,
                             }
+                        };
+                        if finalized {
+                            self.forget_session(&handle);
                         }
-                        self.forget_session(&handle);
                         return Err(OpenRefusal::held(&refusal, session_file.as_deref()));
                     }
                 }
@@ -3123,10 +3129,14 @@ impl HostCore {
                 if attached {
                     self.release_owned_session(&handle).await;
                 } else {
-                    if workers.mark_close(&handle, false).is_ok() {
+                    // A second opener that joined meanwhile keeps the session: only a close that finalized
+                    // tears it down and forgets its records.
+                    if let Ok(claim) = workers.mark_close(&handle, false)
+                        && claim.finalizer == Some(true)
+                    {
                         let _ = workers.close_marked(&handle).await;
+                        self.forget_session(&handle);
                     }
-                    self.forget_session(&handle);
                 }
                 return Err(OpenRefusal::held(&refusal, identity.0.as_deref()));
             }
@@ -6337,7 +6347,7 @@ done"#
         let holder = plant_foreign_holder(&path, "held").await;
         core.handle(
             Some("a"),
-            &serde_json::json!({"id":"p","type":"set_permission_preset","permissionPreset":"default","sessionId":handle})
+            &serde_json::json!({"id":"p","type":"set_permission_preset","permissionPreset":"guarded","sessionId":handle})
                 .to_string(),
         )
         .await
@@ -6349,6 +6359,37 @@ done"#
             "{refused}"
         );
         assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+    }
+    /// The in-process post-open recheck reads the runtime's own durable id: a lease on it that the pre-check
+    /// (keyed by the id the open named) missed refuses the open and disposes the fresh runtime, even when
+    /// the open asked to be retained.
+    #[tokio::test]
+    async fn an_in_process_open_refused_at_its_recheck_disposes_the_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, mut disposed) = gated_core(temp.path());
+        let path = temp.path().join("p.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"A\"}\n").unwrap();
+        let holder = plant_foreign_holder(&path, "A").await;
+        let mut owner = peer(&core, "a");
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":path,"durableSessionId":"pre","retain_on_disconnect":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut owner, "o").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+        assert_eq!(core.registry.lock().await.size(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
+            .await
+            .expect("the refused runtime is disposed in time")
+            .expect("the dispose hook ran");
     }
     /// A foreign lease that appears while a worker-runtime open is in flight is caught once the worker owns
     /// the session: the open is refused and the fresh worker torn down, even when the open asked to be retained.
