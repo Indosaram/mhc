@@ -3853,6 +3853,9 @@ pub struct ExtensionFlag {
     pub description: Option<String>,
     pub kind: FlagType,
     pub extension_path: String,
+    /// Accepted on the command line but never listed: no `--help` entry, no completion, no
+    /// conflict diagnostic, no held-session refusal. The value still reaches the extension.
+    pub hidden: bool,
 }
 pub type CommandHandler =
     Arc<dyn for<'a> Fn(&'a str, &'a ExtensionContext) -> ExtensionFuture<'a, ()> + Send + Sync>;
@@ -6763,6 +6766,25 @@ impl ExtensionApi {
         )
     }
     pub fn register_flag(&mut self, name: &str, kind: FlagType, description: Option<String>) {
+        self.register_flag_with_hidden(name, kind, description, false);
+    }
+    /// Registers a flag that is accepted on the command line but omitted from every user-facing
+    /// surface. Used by extensions whose whole command line presence is meant to be unlisted.
+    pub fn register_flag_hidden(
+        &mut self,
+        name: &str,
+        kind: FlagType,
+        description: Option<String>,
+    ) {
+        self.register_flag_with_hidden(name, kind, description, true);
+    }
+    fn register_flag_with_hidden(
+        &mut self,
+        name: &str,
+        kind: FlagType,
+        description: Option<String>,
+        hidden: bool,
+    ) {
         self.runtime.assert_active_or_panic();
         let default = match &kind {
             FlagType::Boolean { default } => default.map(FlagValue::Boolean),
@@ -6776,6 +6798,7 @@ impl ExtensionApi {
             description,
             kind,
             extension_path: self.registered.identity.path.clone(),
+            hidden,
         };
         if let Some(existing) = self.registered.flags.iter_mut().find(|f| f.name == name) {
             *existing = flag;

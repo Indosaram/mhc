@@ -634,7 +634,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 extension
                     .flags
                     .iter()
-                    .map(super::help_extension_flags::help_flag_value)
+                    .filter_map(super::help_extension_flags::help_flag_value)
             })
             .collect::<Vec<_>>(),
         &extensions

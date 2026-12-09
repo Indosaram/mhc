@@ -304,7 +304,11 @@ fn run() -> Result<(), String> {
                 std::process::exit(validation_exit);
             }
         };
-        if let Some(option) = parsed.unknown_flags.keys().next() {
+        if let Some(option) = parsed
+            .unknown_flags
+            .keys()
+            .find(|name| !maho_cli::cli::held_session_attach::is_hidden_flag(name))
+        {
             eprintln!(
                 "Unknown option --{option} for \"{}\".",
                 get_auth_command_name(command.kind)

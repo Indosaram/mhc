@@ -336,6 +336,7 @@ mod tests {
             description: None,
             kind,
             extension_path: "<test:flags>".to_owned(),
+            hidden: false,
         });
         maho_ext_host::loader::LoadExtensionsResult {
             extensions: vec![extension],

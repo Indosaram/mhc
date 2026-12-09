@@ -58,6 +58,7 @@ members = [
     "crates/builtins/maho-ext-handoff-hint",
     "crates/builtins/maho-ext-compaction",
     "crates/builtins/maho-ext-config-reload",
+    "crates/builtins/maho-ext-eni",
     "crates/builtins/maho-ext-cursor-cli-oauth",
     "crates/builtins/maho-ext-goal",
     "crates/builtins/maho-ext-gpt-apply-patch",

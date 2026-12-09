@@ -160,6 +160,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             "x-search",
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
+        factory("eni", maho_ext_eni::EniExtension::new()),
     ]
 }
 
@@ -1023,7 +1024,8 @@ mod mit_tests {
                 "<builtin:approval-gates>",
                 "<builtin:side-panel>",
                 "<builtin:feedback>",
-                "<builtin:x-search>"
+                "<builtin:x-search>",
+                "<builtin:eni>"
             ]
         );
     }

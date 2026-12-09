@@ -172,7 +172,11 @@ pub fn validate_auth_command_args(
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty());
-    if let Some(option) = args.unknown_flags.keys().next() {
+    if let Some(option) = args
+        .unknown_flags
+        .keys()
+        .find(|name| !super::held_session_attach::is_hidden_flag(name))
+    {
         return Err(format!(
             "Unknown option --{option} for \"{}\".",
             get_auth_command_name(kind)

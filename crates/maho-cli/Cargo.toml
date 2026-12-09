@@ -26,6 +26,7 @@ maho-ext-todotools = { path = "../builtins/maho-ext-todotools" }
 maho-ext-websearch = { path = "../builtins/maho-ext-websearch" }
 maho-ext-look-at = { path = "../builtins/maho-ext-look-at" }
 maho-ext-help = { path = "../builtins/maho-ext-help" }
+maho-ext-eni = { path = "../builtins/maho-ext-eni" }
 maho-ext-history-search = { path = "../builtins/maho-ext-history-search" }
 maho-ext-model-fallback = { path = "../builtins/maho-ext-model-fallback" }
 maho-ext-account = { path = "../builtins/maho-ext-account" }

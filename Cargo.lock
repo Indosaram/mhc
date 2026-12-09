@@ -3109,6 +3109,7 @@ dependencies = [
  "maho-ext-compaction",
  "maho-ext-config-reload",
  "maho-ext-cursor-cli-oauth",
+ "maho-ext-eni",
  "maho-ext-ferryx-agent-state",
  "maho-ext-goal",
  "maho-ext-gpt-apply-patch",
@@ -3575,6 +3576,22 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "maho-ext-eni"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "maho-core",
+ "maho-ext-api",
+ "maho-interactive",
+ "maho-tui",
+ "regex",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]
