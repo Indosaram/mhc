@@ -7082,7 +7082,11 @@ impl InteractiveMode {
                             crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
                                 .await
                         }
-                        Err(_) => None,
+                        Err(error) => {
+                            *ui.error.borrow_mut() =
+                                Some(format!("Could not check who holds the session: {error}"));
+                            None
+                        }
                     };
                     (target, ui.error.into_inner())
                 },

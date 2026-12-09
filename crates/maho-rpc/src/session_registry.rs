@@ -177,6 +177,14 @@ impl RpcSessionRegistry {
     pub fn get(&self, handle: &str) -> Option<&RpcSessionEntry> {
         self.entries.get(handle)
     }
+    /// senpi `holderPids`: the live processes registered to this host's daemon, which a held-session
+    /// check counts as this host's own family rather than as foreign holders.
+    pub fn holder_pids(&self) -> Vec<u32> {
+        self.path_reservations
+            .as_ref()
+            .map(|reservations| reservations.holder_pids(None))
+            .unwrap_or_default()
+    }
     pub fn get_mut(&mut self, handle: &str) -> Option<&mut RpcSessionEntry> {
         self.entries.get_mut(handle)
     }

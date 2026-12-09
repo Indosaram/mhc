@@ -156,6 +156,60 @@ pub fn holders_detail(holders: &[SessionHolder]) -> serde_json::Value {
         .collect();
     serde_json::json!({"holders": holders})
 }
+/// Plants of provable session-holder leases, shared by the guard tests of every RPC boundary.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use maho_core::schedule::runner_lease::ProcessProbes;
+    /// Write a lease for live process `pid` that the production holder read can verify: it names the
+    /// boot time and process start the native probes read, so the read proves the holder, not guesses.
+    pub(crate) async fn plant_holder_lease(session_path: &str, session_id: &str, pid: u32) {
+        let probes =
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                chrono::Utc::now().timestamp_millis().max(0) as u64
+            }))
+            .expect("native probes");
+        let process_started_at_ms = probes
+            .process_start_ms(pid)
+            .await
+            .expect("start time")
+            .expect("a live process has a readable start time");
+        let directory = std::path::Path::new(session_path)
+            .parent()
+            .expect("parent")
+            .join("session-holders")
+            .join(maho_core::schedule::runner_lease::encode_session_id(
+                session_id,
+            ));
+        std::fs::create_dir_all(&directory).expect("holders dir");
+        std::fs::write(
+            directory.join(format!("{pid}.json")),
+            serde_json::json!({
+                "pid": pid,
+                "bootAtMs": probes.boot_at_ms(),
+                "processStartedAtMs": process_started_at_ms,
+                "cwd": "/work",
+                "token": "t",
+            })
+            .to_string(),
+        )
+        .expect("lease");
+    }
+    /// Plant a provable foreign holder: a real live process outside this one, holding the session.
+    pub(crate) async fn plant_foreign_holder(
+        session_path: &str,
+        session_id: &str,
+    ) -> std::process::Child {
+        #[cfg(unix)]
+        let child = std::process::Command::new("sleep").arg("300").spawn();
+        #[cfg(windows)]
+        let child = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 300"])
+            .spawn();
+        let child = child.expect("spawn a foreign holder process");
+        plant_holder_lease(session_path, session_id, child.id()).await;
+        child
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -445,6 +445,8 @@ struct ClientInner {
 /// Host-side handle of one session worker process (senpi \`SessionWorkerClient\`).
 pub struct SessionWorkerClient {
     inner: std::sync::Arc<ClientInner>,
+    /// The worker process id, absent only for a client with no process behind it (tests).
+    pid: Option<u32>,
 }
 fn wire_signal(message: &crate::session_worker_protocol::SessionWorkerWire) -> Option<u64> {
     use crate::session_worker_protocol::SessionWorkerWire as W;
@@ -1001,7 +1003,7 @@ impl SessionWorkerClient {
             expected_ordinal: std::sync::Mutex::new(0),
             private_forms: std::sync::Mutex::default(),
         });
-        (Self { inner }, outbox)
+        (Self { inner, pid: None }, outbox)
     }
     /// Starts the worker process and its pipe pumps; only the process's actual exit releases ownership.
     pub fn spawn(
@@ -1010,6 +1012,7 @@ impl SessionWorkerClient {
     ) -> std::io::Result<Self> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let mut child = spawn()?;
+        let pid = child.id();
         let mut stdin = child
             .stdin
             .take()
@@ -1081,7 +1084,13 @@ impl SessionWorkerClient {
             }
             let _ = exited_tx.send(true);
         });
-        Ok(Self { inner })
+        Ok(Self { inner, pid })
+    }
+    /// The worker process id while that process runs: a host's own worker holds the leases of the
+    /// sessions it runs, so the host's held-session checks must not count it as a foreign holder. An
+    /// exited worker reports none, so a recycled pid is never excused.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid.filter(|_| !*self.inner.exited.borrow())
     }
     async fn request(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
         let now = self.inner.now();
@@ -1555,7 +1564,7 @@ mod tests {
             expected_ordinal: std::sync::Mutex::new(0),
             private_forms: std::sync::Mutex::default(),
         });
-        (SessionWorkerClient { inner }, outbox)
+        (SessionWorkerClient { inner, pid: None }, outbox)
     }
 
     /// Sends one `extension_ui_response` from `connection` and returns how many commands reached the worker's outbox.

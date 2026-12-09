@@ -105,8 +105,11 @@ pub async fn admit_startup_session(
         maho_core::foreign_session_holders::held_session_refusal(session_file, &bare_holders);
     let refusal = take_over_refusal(&holders, Some(RETRY));
     if !io.can_ask || refusal.is_some() {
-        let tail = refusal.unwrap_or_else(|| format!("Quit it there, {RETRY}."));
-        (io.err)(&format!("\x1b[31mNot opened: {held} {tail}\x1b[39m"));
+        // The shared sentence already says to quit it there; only a reason take-over is not offered adds to it.
+        let tail = refusal
+            .map(|refusal| format!(" {refusal}"))
+            .unwrap_or_default();
+        (io.err)(&format!("\x1b[31mNot opened: {held}{tail}\x1b[39m"));
         return StartupAdmission::Refused;
     }
     if !(io.confirm)(format!("{held}\nTake over (stop it there)?")).await {

@@ -764,6 +764,14 @@ impl HostCore {
     pub fn uses_worker_runtime(&self) -> bool {
         self.workers.is_some()
     }
+    /// Processes a held-session check counts as this host's own family (senpi `registry.holderPids`):
+    /// its session workers, or the processes registered to its daemon.
+    async fn holder_pids(&self) -> Vec<u32> {
+        match &self.workers {
+            Some(workers) => workers.holder_pids(),
+            None => self.registry.lock().await.holder_pids(),
+        }
+    }
     /// Sessions the host holds in whichever registry serves them.
     pub async fn session_count(&self) -> usize {
         match &self.workers {
@@ -2739,7 +2747,7 @@ impl HostCore {
                 session_path.as_deref(),
                 durable_session_id.as_deref(),
                 &probes,
-                &[],
+                &self.holder_pids().await,
             )
             .await
         {
@@ -2905,7 +2913,7 @@ impl HostCore {
                             session_file.as_deref(),
                             Some(&session_id),
                             &probes,
-                            &[],
+                            &self.holder_pids().await,
                         )
                         .await
                     {
@@ -4942,70 +4950,16 @@ mod handoff_tests {
         drop(answering);
         waiting.await;
     }
-    /// A lease left by another live process must refuse an open or a switch at the RPC boundary, while a
-    /// read on the same session is not refused: the guard protects the session's writes, not its reads.
-    fn plant_foreign_holder(session_path: &str, session_id: &str) -> std::process::Child {
-        let child = std::process::Command::new("sleep")
-            .arg("300")
-            .spawn()
-            .expect("spawn a foreign holder process");
-        let pid = child.id();
-        let hz = String::from_utf8(
-            std::process::Command::new("getconf")
-                .arg("CLK_TCK")
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap()
-        .trim()
-        .parse::<u64>()
-        .unwrap();
-        let stat = std::fs::read_to_string("/proc/stat").unwrap();
-        let boot = stat
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("btime ")
-                    .and_then(|value| value.parse::<u64>().ok())
-            })
-            .and_then(|seconds| seconds.checked_mul(1000))
-            .unwrap();
-        let process_started_at_ms = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .unwrap()
-            .rsplit_once(") ")
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-            .and_then(|ticks| ticks.parse::<u64>().ok())
-            .map(|ticks| boot + ticks * 1000 / hz)
-            .unwrap();
-        let directory = std::path::Path::new(session_path)
-            .parent()
-            .unwrap()
-            .join("session-holders")
-            .join(maho_core::schedule::runner_lease::encode_session_id(
-                session_id,
-            ));
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(
-            directory.join(format!("{pid}.json")),
-            serde_json::json!({
-                "pid": pid,
-                "bootAtMs": boot,
-                "processStartedAtMs": process_started_at_ms,
-                "cwd": "/work",
-                "token": "t",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        child
-    }
-    /// The plant above must be readable as a provable live holder, or the two tests below prove nothing.
+    // A lease left by another live process must refuse an open or a switch at the RPC boundary, while a
+    // read on the same session is not refused: the guard protects the session's writes, not its reads.
+    use crate::session_held::test_support::{plant_foreign_holder, plant_holder_lease};
+    /// The plant must be readable as a provable live holder, or the tests below prove nothing.
     #[tokio::test]
     async fn a_planted_holder_is_a_provable_live_holder() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
-        let mut child = plant_foreign_holder(&path, "held");
+        let mut child = plant_foreign_holder(&path, "held").await;
         let probes =
             maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
                 chrono::Utc::now().timestamp_millis().max(0) as u64
@@ -5026,7 +4980,7 @@ mod handoff_tests {
         let (core, _gate, _calls, _disposed) = gated_core(temp.path());
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
-        let mut child = plant_foreign_holder(&path, "held");
+        let mut child = plant_foreign_holder(&path, "held").await;
         let mut owner = peer(&core, "a");
         core.handle(
             Some("a"),
@@ -5068,27 +5022,38 @@ mod handoff_tests {
         )
         .await
         .unwrap();
-        assert_eq!(reply_to(&mut owner, "o").await["success"], true);
-        let mut child = plant_foreign_holder(&held, "held");
-        // The production guard is the exact call the switch_session arm makes; driving it here proves
-        // the switch TARGET is refused, not the caller's current session (which is unheld).
-        let probes =
-            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                chrono::Utc::now().timestamp_millis().max(0) as u64
-            }))
-            .unwrap();
-        assert!(crate::session_held::requires_session_held_check(
-            "switch_session"
-        ));
-        let holders = crate::session_held::session_held_check(Some(&held), None, &probes, &[])
-            .await
-            .unwrap_err();
-        assert_eq!(holders[0].pid, child.id());
-        // A read is not a write to the session, so the guard does not run for it at all: that is what keeps
-        // a held session inspectable from another client.
-        assert!(!crate::session_held::requires_session_held_check(
-            "get_snapshot"
-        ));
+        let opened = reply_to(&mut owner, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let mut child = plant_foreign_holder(&held, "held").await;
+        // The real command path: a switch on the caller's (unheld) session to the held target is
+        // refused, naming the target's holder.
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"sw","type":"switch_session","sessionId":handle,"sessionPath":held})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut owner, "sw").await;
+        assert_eq!(
+            (refused["success"].clone(), refused["errorCode"].clone()),
+            (
+                false.into(),
+                crate::session_held::RPC_ERROR_SESSION_HELD.into()
+            ),
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], child.id());
+        // A read on the same session still answers: the guard protects writes, not reads.
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"st","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = reply_to(&mut owner, "st").await;
+        assert_eq!(state["success"], true, "{state}");
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -6248,6 +6213,65 @@ done"#
             workers.with_entry(&session_id, |entry| entry.close.attachments),
             Some(1)
         );
+    }
+    /// A worker-runtime host's own worker holds the lease of the session it runs. A second open of
+    /// that path must attach to it, not be refused as held by a foreign process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_open_of_a_worker_held_session_attaches_instead_of_refusing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"d\"}\n").unwrap();
+        let script = format!(
+            r#"while IFS= read -r line; do
+  r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"type":"prepare"'*) printf '{{"type":"prepared","request":%s,"sessionPath":"{path}"}}\n' "$r" ;;
+    *'"type":"commit"'*) printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
+    *'"request":'*) printf '{{"type":"result","request":%s}}\n' "$r" ;;
+  esac
+done"#
+        );
+        let spawn: crate::session_worker_client::SpawnSessionWorker =
+            std::sync::Arc::new(move || {
+                tokio::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(&script)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+            });
+        let core = std::sync::Arc::try_unwrap(idle_core())
+            .ok()
+            .expect("the idle core is uniquely owned")
+            .with_worker_registry(crate::worker_session_registry::WorkerSessionRegistry::new(
+                serde_json::json!({}),
+                spawn,
+                0,
+            ));
+        let core = std::sync::Arc::new(core);
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        // The worker writes its lease as a real one does once it owns the session.
+        let worker_pid = core
+            .workers
+            .as_ref()
+            .and_then(|workers| workers.worker(&session_id))
+            .and_then(|worker| worker.pid())
+            .expect("a running worker has a pid");
+        plant_holder_lease(&path, "d", worker_pid).await;
+        let reopen = serde_json::json!({"id":"o2","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &reopen).await.unwrap();
+        let reopened = reply_to(&mut client, "o2").await;
+        assert_eq!(reopened["success"], true, "{reopened}");
+        assert_eq!(reopened["data"]["sessionId"], session_id.as_str());
     }
     /// dialog-observer.test.ts (senpi#4266): a `dialogs: true` observer that is not attached receives the session's
     /// dialog feed and its own snapshot marker, never another connection's marker; the owner keeps its content.

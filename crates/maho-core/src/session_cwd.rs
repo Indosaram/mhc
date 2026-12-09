@@ -804,9 +804,13 @@ mod tests {
         // runs its own native liveness scan of the holder directory ahead of `probes`, and that scan
         // has to let the step through so `holder_ended` -- not a reused real pid -- is what this test
         // exercises. A spawned-and-reaped child's pid is guaranteed dead and not yet recycled.
-        let mut dead = std::process::Command::new("true")
-            .spawn()
-            .expect("spawn a short-lived child");
+        #[cfg(unix)]
+        let dead = std::process::Command::new("true").spawn();
+        #[cfg(windows)]
+        let dead = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn();
+        let mut dead = dead.expect("spawn a short-lived child");
         let dead_pid = dead.id();
         dead.wait().expect("reap the child");
         let directory = crate::schedule::runner_lease::session_holders_dir(&session_file, "s1")
