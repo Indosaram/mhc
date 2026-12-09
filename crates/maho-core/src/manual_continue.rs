@@ -15,7 +15,6 @@ Continue.
 
 Resume the most recent intent and complete the unfinished work.
 If you were interrupted mid-step, resume exactly where you stopped.
-Never pause to summarize progress, re-confirm the plan, or ask whether to proceed; continue.
 </system-notice>";
 
 #[cfg(test)]
