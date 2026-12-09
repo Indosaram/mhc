@@ -3839,6 +3839,17 @@ mod new_session_tests {
         // and the connection's own early answers such as wake): the guard must run ahead of those too.
         let handler =
             RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
+        // A command the host router answers for itself is not a write to this session: it still answers.
+        let info = serde_json::json!({"id":"info","type":"get_protocol_info"}).to_string();
+        for answer in [
+            handle_input_line(&session, &info).await,
+            handler.handle_input_line(&info).await,
+        ] {
+            let answer: serde_json::Value =
+                serde_json::from_str(&answer.expect("serialize").expect("an answer"))
+                    .expect("json");
+            assert_eq!(answer["success"], true, "{answer}");
+        }
         let lines = [
             serde_json::json!({"id":"arch","type":"set_session_archived","archived":true}),
             serde_json::json!({"id":"wake","type":"wake","delivery_ids":[]}),
