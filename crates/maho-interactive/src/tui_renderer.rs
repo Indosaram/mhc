@@ -123,13 +123,7 @@ impl InteractiveTui {
     ) -> u64 {
         match self {
             Self::Regular(tui) => {
-                let (token, should_apply) = tui.base.acquire_mouse_capture(reason);
-                if should_apply {
-                    let enabled = tui.base.mouse_capture_enabled();
-                    tui.apply_mouse_tracking(enabled, &main_screen_mouse_support(), terminal);
-                    tui.base.calibrate_mouse_anchor(terminal);
-                }
-                token
+                tui.acquire_mouse_capture(reason, &main_screen_mouse_support(), terminal)
             }
             Self::Fullscreen(tui) => tui.base.acquire_mouse_capture(reason).0,
         }
@@ -143,9 +137,7 @@ impl InteractiveTui {
     ) {
         match self {
             Self::Regular(tui) => {
-                if tui.base.release_mouse_capture(token) {
-                    tui.apply_mouse_tracking(false, &main_screen_mouse_support(), terminal);
-                }
+                tui.release_mouse_capture(token, &main_screen_mouse_support(), terminal);
             }
             Self::Fullscreen(tui) => {
                 tui.base.release_mouse_capture(token);

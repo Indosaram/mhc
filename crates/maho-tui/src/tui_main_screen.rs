@@ -16,6 +16,10 @@ use crate::tui::{
     TuiMouseEventType, dispatch_mouse_event, retarget_mouse_event,
 };
 
+/// Cells a held left button must travel before the drag is handed to the terminal; one cell is
+/// click jitter (UX-9).
+const DRAG_YIELD_CELLS: i64 = 2;
+
 pub struct TuiMainScreenRenderState {
     pub previous_lines: Vec<String>,
     pub previous_width: i64,
@@ -47,7 +51,10 @@ pub struct TuiMainScreen {
     /// to detect line changes for `layout_revision`, so a full copy is not kept.
     committed_mouse_lines: (usize, u64),
     committed_mouse_components: Vec<Rc<RefCell<dyn Component>>>,
-    mouse_capture_tokens: Vec<u64>,
+    /// Screen cell of the last left-button press, kept even when the press hits no component so
+    /// a drag can still be measured against where it started (see
+    /// [`TuiMainScreen::drag_yields_to_terminal`]).
+    press_origin: Option<(i64, i64)>,
 }
 
 /// Environment/platform predicate for whether mouse tracking is supported (senpi checks
@@ -71,7 +78,7 @@ impl TuiMainScreen {
             layout_revision: 0,
             committed_mouse_lines: lines_fingerprint(&[]),
             committed_mouse_components: Vec::new(),
-            mouse_capture_tokens: Vec::new(),
+            press_origin: None,
         }
     }
 
@@ -92,53 +99,57 @@ impl TuiMainScreen {
         let next = enabled && supported && !stopped;
         self.clicks.cancel();
         self.mouse_press = None;
+        self.press_origin = None;
         if self.tracking_enabled == next {
             return;
         }
         self.tracking_enabled = next;
         terminal.write(if next {
-            MouseTracking::INLINE
+            // UX-9: button-motion reporting lets a drag be noticed and handed back to the
+            // terminal; senpi arms press/release only, so a drag there is swallowed.
+            MouseTracking::INLINE_BUTTON_MOTION
         } else {
             MouseTracking::DISABLE
         });
     }
 
     pub fn before_terminal_stop(&mut self, terminal: &mut dyn Terminal) {
-        self.mouse_capture_tokens.clear();
         terminal.write(MouseTracking::DISABLE);
         self.tracking_enabled = false;
         self.yielded = false;
         self.clicks.cancel();
         self.mouse_press = None;
+        self.press_origin = None;
     }
 
     /// Acquires the base's mouse-capture lease and applies tracking itself when this is the
     /// first lease (senpi's `acquireMouseCapture` calling `this.applyMouseTracking` through
     /// virtual dispatch; this port has no virtual dispatch onto `TuiBase`, so the caller-side
-    /// wrapper applies tracking after the lease-accounting call returns).
+    /// wrapper applies tracking after the lease-accounting call returns). Returns the lease
+    /// token to pass back to [`TuiMainScreen::release_mouse_capture`]; leases may be released in
+    /// any order, since the base keys them by token.
     pub fn acquire_mouse_capture(
         &mut self,
         reason: impl Into<String>,
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
-    ) {
+    ) -> u64 {
         let (token, should_apply) = self.base.acquire_mouse_capture(reason);
-        self.mouse_capture_tokens.push(token);
         if should_apply {
             let enabled = self.base.mouse_capture_enabled();
             self.apply_mouse_tracking(enabled, support, terminal);
             self.base.calibrate_mouse_anchor(terminal);
         }
+        token
     }
 
+    /// Releases the lease `token` and disables tracking once the lease pool became empty.
     pub fn release_mouse_capture(
         &mut self,
+        token: u64,
         support: &MouseTrackingSupport,
         terminal: &mut dyn Terminal,
     ) {
-        let Some(token) = self.mouse_capture_tokens.pop() else {
-            return;
-        };
         if self.base.release_mouse_capture(token) {
             self.apply_mouse_tracking(false, support, terminal);
         }
@@ -274,7 +285,7 @@ impl TuiMainScreen {
                 self.yielded = false;
                 if self.base.mouse_capture_enabled() && !self.base.state.borrow().stopped {
                     self.tracking_enabled = true;
-                    terminal.write(MouseTracking::INLINE);
+                    terminal.write(MouseTracking::INLINE_BUTTON_MOTION);
                     self.base.request_render(false, 0);
                 }
             }
@@ -282,24 +293,35 @@ impl TuiMainScreen {
         }
         let raw = parse_sgr_mouse_event(data);
         if self.tracking_enabled && raw.as_ref().is_some_and(|raw| raw.button & 64 != 0) {
-            terminal.write(MouseTracking::DISABLE);
-            self.tracking_enabled = false;
-            self.yielded = true;
-            self.clicks.cancel();
-            self.mouse_press = None;
-            self.base.request_render(false, 0);
+            self.yield_to_terminal(terminal);
             return true;
         }
         let Some(raw) = raw else {
             self.clicks.cancel();
             self.mouse_press = None;
+            self.press_origin = None;
             return true;
         };
+        // UX-9: a left-button motion report (SGR motion bit 32, low button bits 0) that left the
+        // press cell is a text-selection drag, so the mouse goes back to the terminal the same
+        // way the wheel path does. Smaller motion is click jitter and must not cancel the press.
+        if self.tracking_enabled && raw.button & 32 != 0 {
+            if raw.button & 3 == 0 && self.drag_yields_to_terminal(raw) {
+                self.yield_to_terminal(terminal);
+            }
+            return true;
+        }
         if !self.tracking_enabled || raw.button != 0 {
             self.clicks.cancel();
             self.mouse_press = None;
+            self.press_origin = None;
             return true;
         }
+        self.press_origin = if raw.release {
+            None
+        } else {
+            Some((raw.x, raw.y))
+        };
         let frame_line = self.base.resolve_frame_line(raw.y + 1, terminal);
         let Some(frame_line) = frame_line else {
             self.clicks.cancel();
@@ -330,6 +352,26 @@ impl TuiMainScreen {
             self.handle_mouse_release(raw, event, now_ms, terminal);
         }
         true
+    }
+
+    /// senpi's `yieldToTerminal`: tracking is switched off so the terminal handles the wheel or
+    /// the selection natively, and the next plain key press re-arms it.
+    fn yield_to_terminal(&mut self, terminal: &mut dyn Terminal) {
+        terminal.write(MouseTracking::DISABLE);
+        self.tracking_enabled = false;
+        self.yielded = true;
+        self.clicks.cancel();
+        self.mouse_press = None;
+        self.press_origin = None;
+        self.base.request_render(false, 0);
+    }
+
+    /// Whether a left-button motion report moved at least [`DRAG_YIELD_CELLS`] on either axis
+    /// from the press that started the gesture.
+    fn drag_yields_to_terminal(&self, raw: SgrMouseEvent) -> bool {
+        self.press_origin.is_some_and(|(x, y)| {
+            (raw.x - x).abs() >= DRAG_YIELD_CELLS || (raw.y - y).abs() >= DRAG_YIELD_CELLS
+        })
     }
 
     fn handle_mouse_press(

@@ -329,18 +329,18 @@ mod main_screen_yield {
         is_windows_without_wt: false,
     };
 
-    fn armed() -> (TuiMainScreen, RecordingTerminal) {
+    fn armed() -> (TuiMainScreen, RecordingTerminal, u64) {
         let mut screen = TuiMainScreen::new();
         let mut terminal = RecordingTerminal::default();
         screen.base.state.borrow_mut().stopped = false;
-        screen.acquire_mouse_capture("pending-question", &SUPPORT, &mut terminal);
-        (screen, terminal)
+        let token = screen.acquire_mouse_capture("pending-question", &SUPPORT, &mut terminal);
+        (screen, terminal, token)
     }
 
     #[test]
     fn yields_the_mouse_to_the_terminal_on_the_first_wheel_report_so_the_wheel_scrolls_scrollback()
     {
-        let (mut screen, mut terminal) = armed();
+        let (mut screen, mut terminal, _) = armed();
         assert_eq!(screen.mouse_capture_state(), "armed");
         assert!(screen.handle_mouse_input("\x1b[<64;5;3M", 0, &mut terminal));
         assert_eq!(terminal.count(MouseTracking::DISABLE), 1);
@@ -353,7 +353,7 @@ mod main_screen_yield {
 
     #[test]
     fn stays_yielded_across_terminal_reports_and_focus_changes() {
-        let (mut screen, mut terminal) = armed();
+        let (mut screen, mut terminal, _) = armed();
         screen.handle_mouse_input("\x1b[<64;5;3M", 0, &mut terminal);
         for report in [
             "\x1b[<35;5;3M",
@@ -365,20 +365,47 @@ mod main_screen_yield {
         ] {
             screen.handle_mouse_input(report, 1, &mut terminal);
         }
-        assert_eq!(terminal.count(MouseTracking::INLINE), 1);
+        assert_eq!(terminal.count(MouseTracking::INLINE_BUTTON_MOTION), 1);
         assert_eq!(screen.mouse_capture_state(), "yielded");
     }
 
     #[test]
     fn a_released_and_re_acquired_lease_arms_again_after_a_yield() {
-        let (mut screen, mut terminal) = armed();
+        let (mut screen, mut terminal, token) = armed();
         screen.handle_mouse_input("\x1b[<64;5;3M", 0, &mut terminal);
-        screen.release_mouse_capture(&SUPPORT, &mut terminal);
+        screen.release_mouse_capture(token, &SUPPORT, &mut terminal);
         assert_eq!(screen.mouse_capture_state(), "off");
         assert!(!screen.handle_mouse_input("a", 1, &mut terminal));
-        assert_eq!(terminal.count(MouseTracking::INLINE), 1);
+        assert_eq!(terminal.count(MouseTracking::INLINE_BUTTON_MOTION), 1);
         screen.acquire_mouse_capture("pending-question", &SUPPORT, &mut terminal);
-        assert_eq!(terminal.count(MouseTracking::INLINE), 2);
+        assert_eq!(terminal.count(MouseTracking::INLINE_BUTTON_MOTION), 2);
         assert_eq!(screen.mouse_capture_state(), "armed");
+    }
+    #[test]
+    fn a_left_drag_past_one_cell_yields_the_mouse_so_the_terminal_can_select_text() {
+        let (mut screen, mut terminal, _) = armed();
+        assert_eq!(terminal.count(MouseTracking::INLINE_BUTTON_MOTION), 1);
+        assert!(screen.handle_mouse_input("\x1b[<0;5;3M", 0, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<32;6;3M", 1, &mut terminal));
+        assert_eq!(screen.mouse_capture_state(), "armed");
+        assert!(screen.handle_mouse_input("\x1b[<32;7;3M", 2, &mut terminal));
+        assert_eq!(screen.mouse_capture_state(), "yielded");
+        assert_eq!(terminal.count(MouseTracking::DISABLE), 1);
+        assert!(!screen.handle_mouse_input("a", 3, &mut terminal));
+        assert_eq!(screen.mouse_capture_state(), "armed");
+        assert_eq!(terminal.count(MouseTracking::INLINE_BUTTON_MOTION), 2);
+    }
+
+    #[test]
+    fn motion_without_a_held_left_press_keeps_the_mouse_armed() {
+        let (mut screen, mut terminal, _) = armed();
+        assert!(screen.handle_mouse_input("\x1b[<32;9;9M", 0, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<0;5;3M", 1, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<0;5;3m", 2, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<32;9;9M", 3, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<2;5;3M", 4, &mut terminal));
+        assert!(screen.handle_mouse_input("\x1b[<34;9;9M", 5, &mut terminal));
+        assert_eq!(screen.mouse_capture_state(), "armed");
+        assert_eq!(terminal.count(MouseTracking::DISABLE), 0);
     }
 }
