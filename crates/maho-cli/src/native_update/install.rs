@@ -200,9 +200,39 @@ where
 }
 
 pub async fn install(release: &Release, allow_unsigned: bool) -> Result<Installed, String> {
-    let layout = Layout::current()?;
-    let root = layout.root;
+    let root = Layout::current()?.root;
     let _update = lease::UpdateLease::acquire(&root).map_err(|error| error.to_string())?;
+    install_locked(&root, release, allow_unsigned).await
+}
+
+/// Startup auto-update into the install root `root`; only signed releases are installed. `None` when
+/// another updater holds the root. A pointer already at or past `release` (another session updated
+/// first) is reported as installed without downloading.
+pub(super) async fn install_unattended(
+    root: &Path,
+    release: &Release,
+) -> Result<Option<Installed>, String> {
+    let _update = match lease::UpdateLease::acquire(root) {
+        Ok(lease) => lease,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let current = pointer::read(root)?.current;
+    if super::release::compare_versions(&current, &release.version)? != std::cmp::Ordering::Less {
+        return Ok(Some(Installed {
+            version: current,
+            warnings: Vec::new(),
+        }));
+    }
+    install_locked(root, release, false).await.map(Some)
+}
+
+async fn install_locked(
+    root: &Path,
+    release: &Release,
+    allow_unsigned: bool,
+) -> Result<Installed, String> {
+    let root = root.to_path_buf();
     let version = pointer::version_dir(&release.version)?;
     let old = pointer::read(&root)?;
     let staging = tempfile::Builder::new()
@@ -269,6 +299,42 @@ mod tests {
             pointer::read(root.path())?,
             Pointer::new("1.1.0".into(), Some("1.0.0".into()))
         );
+        Ok(())
+    }
+
+    fn release(version: &str) -> Release {
+        Release {
+            version: version.into(),
+            tag: format!("v{version}"),
+            asset_url: "https://invalid.example/mhc.tar.gz".into(),
+            checksum_url: "https://invalid.example/SHA256SUMS".into(),
+            signature_url: None,
+            asset_name: "mhc.tar.gz".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn unattended_install_yields_to_a_running_updater() -> TestResult {
+        let root = installed_root(&["2026.1.1"], "2026.1.1")?;
+        let _running = lease::UpdateLease::acquire(root.path())?;
+        assert!(
+            install_unattended(root.path(), &release("2026.2.1"))
+                .await?
+                .is_none()
+        );
+        assert_eq!(pointer::read(root.path())?.current, "2026.1.1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unattended_install_skips_a_release_another_session_installed() -> TestResult {
+        let root = installed_root(&["2026.1.1", "2026.2.1"], "2026.2.1")?;
+        let installed = install_unattended(root.path(), &release("2026.2.1"))
+            .await?
+            .ok_or("no updater is running")?;
+        assert_eq!(installed.version, "2026.2.1");
+        assert!(installed.warnings.is_empty());
+        assert_eq!(pointer::read(root.path())?.current, "2026.2.1");
         Ok(())
     }
 

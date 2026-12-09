@@ -12162,6 +12162,34 @@ impl InteractiveMode {
         action: &str,
         changelog_url: &str,
     ) {
+        self.show_update_notice(
+            "Update Available",
+            crate::theme::ThemeColor::Warning,
+            &format!("New version {new_version} is available."),
+            action,
+            changelog_url,
+        );
+    }
+
+    /// Startup auto-update finished: `version` is installed and new sessions start on it.
+    pub fn show_update_installed_notification(&mut self, version: &str, changelog_url: &str) {
+        self.show_update_notice(
+            "Updated",
+            crate::theme::ThemeColor::Success,
+            &format!("mhc {version} is installed."),
+            "New sessions use it; this session keeps running its current version.",
+            changelog_url,
+        );
+    }
+
+    fn show_update_notice(
+        &mut self,
+        title: &str,
+        tone: crate::theme::ThemeColor,
+        why: &str,
+        action: &str,
+        changelog_url: &str,
+    ) {
         self.frame_dirty = true;
         use crate::components::earendil_announcement::{NoticeLine, NoticeSpec, build_notice_box};
         let link = if maho_tui::terminal_image::get_capabilities().hyperlinks {
@@ -12170,11 +12198,9 @@ impl InteractiveMode {
             changelog_url.to_owned()
         };
         let spec = NoticeSpec {
-            title: "Update Available".into(),
-            tone: Some(crate::theme::ThemeColor::Warning),
-            why: crate::extension_error_format::sanitize_tui_error_message(&format!(
-                "New version {new_version} is available."
-            )),
+            title: title.into(),
+            tone: Some(tone),
+            why: crate::extension_error_format::sanitize_tui_error_message(why),
             extra: vec![
                 NoticeLine {
                     text: action.to_owned(),

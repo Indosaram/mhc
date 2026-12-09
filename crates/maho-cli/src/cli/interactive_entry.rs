@@ -106,9 +106,12 @@ pub async fn run(
     };
     let (notice_sender, mut notices) = tokio::sync::mpsc::unbounded_channel::<StartupNotice>();
     let version_sender = notice_sender.clone();
+    let auto_update = session
+        .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
+        .unwrap_or(true);
     tokio::spawn(async move {
         if let Some(release) = crate::native_update::release::available_cached().await {
-            let _ = version_sender.send(StartupNotice::NewVersion(release));
+            let _ = version_sender.send(startup_update(release, auto_update).await);
         }
     });
     if let Some(task) = retention_warning_task {
@@ -414,15 +417,23 @@ pub async fn run(
             }
             while let Ok(notice) = notices.try_recv() {
                 match notice {
-                    StartupNotice::NewVersion(release) => {
+                    StartupNotice::NewVersion { release, failure } => {
+                        if let Some(failure) = failure {
+                            mode.show_warning(&format!("Automatic update to {} failed: {failure}", release.version));
+                        }
                         // senpi `BRAND?.update?.command ?? `${APP_NAME} update``. The shell
                         // command is the executable (`app_command`, `mhc`), not the display name.
                         let action = maho_core::brand::brand_profile()
                             .update
                             .map(|channel| channel.command)
                             .unwrap_or_else(|| format!("{} update", maho_core::config::app_command()));
-                        let url = format!("https://github.com/Indosaram/mhc/releases/tag/{}", release.tag);
-                        mode.show_new_version_notification(&release.version, &action, &url);
+                        mode.show_new_version_notification(&release.version, &action, &release_url(&release.tag));
+                    }
+                    StartupNotice::Updated { installed, tag } => {
+                        mode.show_update_installed_notification(&installed.version, &release_url(&tag));
+                        for warning in &installed.warnings {
+                            mode.show_warning(warning);
+                        }
                     }
                     StartupNotice::Warning(warning) => mode.show_warning(&warning),
                 }
@@ -711,8 +722,49 @@ pub async fn run(
 
 /// A startup check result delivered to the render loop (senpi's `.then` callbacks in `run()`).
 enum StartupNotice {
-    NewVersion(crate::native_update::release::Release),
+    /// A newer release the user installs with `mhc update`; `failure` is why auto-update did not.
+    NewVersion {
+        release: crate::native_update::release::Release,
+        failure: Option<String>,
+    },
+    /// Auto-update installed a release; new sessions use it.
+    Updated {
+        installed: crate::native_update::install::Installed,
+        tag: String,
+    },
     Warning(String),
+}
+
+/// The notice for a newer `release`: installed in the background when `auto_update` (the `autoUpdate`
+/// setting, default on) allows it and this install can update itself, else the manual-update notice.
+async fn startup_update(
+    release: crate::native_update::release::Release,
+    auto_update: bool,
+) -> StartupNotice {
+    if !auto_update {
+        return StartupNotice::NewVersion {
+            release,
+            failure: None,
+        };
+    }
+    match crate::native_update::auto_update(&release).await {
+        Ok(Some(installed)) => StartupNotice::Updated {
+            installed,
+            tag: release.tag,
+        },
+        Ok(None) => StartupNotice::NewVersion {
+            release,
+            failure: None,
+        },
+        Err(error) => StartupNotice::NewVersion {
+            release,
+            failure: Some(error),
+        },
+    }
+}
+
+fn release_url(tag: &str) -> String {
+    format!("https://github.com/Indosaram/mhc/releases/tag/{tag}")
 }
 
 /// Forwards an operational warning from the background startup retention task into the interactive
@@ -1168,6 +1220,31 @@ mod tests {
         );
         drop(guard);
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
+    }
+
+    #[tokio::test]
+    async fn startup_update_falls_back_to_the_manual_notice() {
+        let release = crate::native_update::release::Release {
+            version: "2099.1.1".into(),
+            tag: "v2099.1.1".into(),
+            asset_url: "https://invalid.example/mhc.tar.gz".into(),
+            checksum_url: "https://invalid.example/SHA256SUMS".into(),
+            signature_url: None,
+            asset_name: "mhc.tar.gz".into(),
+        };
+        // `autoUpdate: false`, and a test binary that is not a versioned install, both leave the
+        // update to `mhc update` without trying to install.
+        for auto_update in [false, true] {
+            match super::startup_update(release.clone(), auto_update).await {
+                super::StartupNotice::NewVersion {
+                    release: notified,
+                    failure: None,
+                } => {
+                    assert_eq!(notified, release);
+                }
+                _ => panic!("expected the manual update notice (autoUpdate {auto_update})"),
+            }
+        }
     }
 
     #[tokio::test]

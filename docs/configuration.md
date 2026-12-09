@@ -89,6 +89,7 @@ The following settings can be configured in `~/.omo/agent/settings.json` (or `.o
 | `providerRiskConsent` | object | `{}` | Map of provider IDs (or `<provider>:rotation`) to ISO timestamp strings recording user risk consent for first-party-impersonating providers or multi-account rotation. Recorded via `/login <provider>` interactively or `mhc auth consent <provider>`. |
 | `sessionRetentionDays` | integer | unset | Days to retain idle session transcripts before automatic pruning at startup (1 to 36500). Unset means keep forever. |
 | `enableInstallTelemetry` | boolean | `false` | Opt-in flag to enable install telemetry. When false (default), no install telemetry is sent. |
+| `autoUpdate` | boolean | `true` | When an interactive session finds a newer release at startup (checked at most once a day), it installs it in the background. Only signed releases are installed, and only into an install made by the release installer; new sessions use the new version and running sessions keep theirs. Set to `false` to only show the "Update Available" notice and update with `mhc update`. `--offline`, `PI_OFFLINE` and `PI_SKIP_VERSION_CHECK` skip the check entirely. |
 
 ## Memory engine
 

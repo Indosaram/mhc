@@ -89,8 +89,8 @@ mhc update --force   # Bypass version checks and force re-install latest release
 mhc update --all     # Update both installed resource packages and native mhc
 ```
 
-- **Session Safety & Rollback**: Updates refuse replacement if another active mhc session is running from the installation; automatic atomic rollback restores the previous version if replacement fails.
-- **Startup Notification**: Non-blocking background checks inform you when an update is available without delaying terminal startup.
+- **Session Safety & Rollback**: Running sessions keep the version they started with; new sessions use the new one. Automatic atomic rollback restores the previous version if the new one fails its check.
+- **Automatic Updates**: An interactive session checks for a newer release in the background at startup (at most once a day) and installs it, signed releases only. Set `"autoUpdate": false` in `~/.omo/agent/settings.json` to get only an "Update Available" notice instead.
 
 ## Quick start
 
