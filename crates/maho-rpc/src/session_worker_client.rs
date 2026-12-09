@@ -1086,11 +1086,11 @@ impl SessionWorkerClient {
         });
         Ok(Self { inner, pid })
     }
-    /// The worker process id while that process runs: a host's own worker holds the leases of the
-    /// sessions it runs, so the host's held-session checks must not count it as a foreign holder. An
-    /// exited worker reports none, so a recycled pid is never excused.
+    /// The worker process id: a host's own worker holds the leases of the sessions it runs, so the
+    /// host's held-session checks must not count it as a foreign holder. The registry drops a worker's
+    /// entry when the process exits, so a pid read through the registry is a running worker's.
     pub fn pid(&self) -> Option<u32> {
-        self.pid.filter(|_| !*self.inner.exited.borrow())
+        self.pid
     }
     async fn request(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
         let now = self.inner.now();

@@ -2738,16 +2738,12 @@ impl HostCore {
         // A reopen of a path or durable id another process still holds is refused before admission,
         // mirroring the `switch_session` boundary check (senpi `dispatchSessionBinding`).
         if crate::session_held::requires_session_held_check("open_session")
-            && let Some(probes) =
-                maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                    chrono::Utc::now().timestamp_millis().max(0) as u64
-                }))
-                .ok()
+            && let Ok(probes) = crate::session_held::native_probes()
             && let Err(holders) = crate::session_held::session_held_check(
                 session_path.as_deref(),
                 durable_session_id.as_deref(),
                 &probes,
-                &self.holder_pids().await,
+                || self.holder_pids(),
             )
             .await
         {
@@ -2903,17 +2899,12 @@ impl HostCore {
                             })
                     };
                     if let Some((session_file, session_id)) = identity
-                        && let Some(probes) = maho_core::schedule::native_probes::NativeProbes::new(
-                            std::sync::Arc::new(|| {
-                                chrono::Utc::now().timestamp_millis().max(0) as u64
-                            }),
-                        )
-                        .ok()
+                        && let Ok(probes) = crate::session_held::native_probes()
                         && let Err(holders) = crate::session_held::session_held_check(
                             session_file.as_deref(),
                             Some(&session_id),
                             &probes,
-                            &self.holder_pids().await,
+                            || self.holder_pids(),
                         )
                         .await
                     {
@@ -4838,6 +4829,7 @@ fn route_session_record(
 #[cfg(test)]
 mod handoff_tests {
     use super::*;
+    use crate::session_held::test_support::{plant_foreign_holder, plant_holder_lease};
     #[test]
     fn presenter_pipe_paths_are_private_random_pipe_names() {
         let first = presenter_pipe_path();
@@ -4950,29 +4942,26 @@ mod handoff_tests {
         drop(answering);
         waiting.await;
     }
-    // A lease left by another live process must refuse an open or a switch at the RPC boundary, while a
-    // read on the same session is not refused: the guard protects the session's writes, not its reads.
-    use crate::session_held::test_support::{plant_foreign_holder, plant_holder_lease};
-    /// The plant must be readable as a provable live holder, or the tests below prove nothing.
+    /// A lease left by another live process must refuse an open or a switch at the RPC boundary, while a
+    /// read on the same session is not refused. The plant must be readable as a provable live holder,
+    /// or the tests below prove nothing.
     #[tokio::test]
     async fn a_planted_holder_is_a_provable_live_holder() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
-        let mut child = plant_foreign_holder(&path, "held").await;
-        let probes =
-            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
-                chrono::Utc::now().timestamp_millis().max(0) as u64
-            }))
-            .unwrap();
-        let holders =
-            crate::session_held::session_held_check(Some(&path), Some("held"), &probes, &[])
-                .await
-                .unwrap_err();
+        let holder = plant_foreign_holder(&path, "held").await;
+        let probes = crate::session_held::native_probes().unwrap();
+        let holders = crate::session_held::session_held_check(
+            Some(&path),
+            Some("held"),
+            &probes,
+            crate::session_held::no_family,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(holders.len(), 1);
-        assert_eq!(holders[0].pid, child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+        assert_eq!(holders[0].pid, holder.pid());
     }
     #[tokio::test]
     async fn open_session_is_refused_when_held() {
@@ -4980,7 +4969,7 @@ mod handoff_tests {
         let (core, _gate, _calls, _disposed) = gated_core(temp.path());
         let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
         std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
-        let mut child = plant_foreign_holder(&path, "held").await;
+        let holder = plant_foreign_holder(&path, "held").await;
         let mut owner = peer(&core, "a");
         core.handle(
             Some("a"),
@@ -4995,9 +4984,7 @@ mod handoff_tests {
             answer["errorCode"],
             crate::session_held::RPC_ERROR_SESSION_HELD
         );
-        assert_eq!(answer["errorData"]["holders"][0]["pid"], child.id());
-        let _ = child.kill();
-        let _ = child.wait();
+        assert_eq!(answer["errorData"]["holders"][0]["pid"], holder.pid());
     }
     #[tokio::test]
     async fn switch_session_guard_refuses_the_held_target_and_spares_reads() {
@@ -5025,7 +5012,7 @@ mod handoff_tests {
         let opened = reply_to(&mut owner, "o").await;
         assert_eq!(opened["success"], true, "{opened}");
         let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
-        let mut child = plant_foreign_holder(&held, "held").await;
+        let holder = plant_foreign_holder(&held, "held").await;
         // The real command path: a switch on the caller's (unheld) session to the held target is
         // refused, naming the target's holder.
         core.handle(
@@ -5044,7 +5031,7 @@ mod handoff_tests {
             ),
             "{refused}"
         );
-        assert_eq!(refused["errorData"]["holders"][0]["pid"], child.id());
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
         // A read on the same session still answers: the guard protects writes, not reads.
         core.handle(
             Some("a"),
@@ -5054,8 +5041,6 @@ mod handoff_tests {
         .unwrap();
         let state = reply_to(&mut owner, "st").await;
         assert_eq!(state["success"], true, "{state}");
-        let _ = child.kill();
-        let _ = child.wait();
     }
     #[tokio::test]
     async fn begin_handover_reaches_the_gate_and_a_foreign_agent_dir_is_refused() {
