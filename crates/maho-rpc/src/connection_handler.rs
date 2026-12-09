@@ -1308,14 +1308,14 @@ async fn session_held_refusal_for_line(
 /// Answer a command with a session-held refusal when the session it targets is held by another live
 /// process, or None when the command may proceed. The command type decides whether the guard applies at
 /// all (senpi requiresSessionHeldCheck), so reads and turn controls are never refused.
-async fn session_held_refusal(
+pub(crate) async fn session_held_refusal(
     session: &AgentSession,
     kind: &str,
     switch_target: Option<&str>,
     id: Option<String>,
     routing_id: Option<String>,
 ) -> Option<RpcResponse> {
-    if !crate::session_held::requires_session_held_check(kind) {
+    if !crate::session_held::requires_binding_held_check(kind) {
         return None;
     }
     // The switch target is the path the command carries, not the session it was sent on: the caller
@@ -1325,30 +1325,24 @@ async fn session_held_refusal(
         Some(target) => (Some(target.to_owned()), None),
         None => (session.session_file(), Some(session.session_id())),
     };
-    let probes = crate::session_held::native_probes().ok()?;
-    let Err(holders) = crate::session_held::session_held_check(
+    let Err(refusal) = crate::session_held::check_session_held(
         session_file.as_deref(),
         session_id.as_deref(),
-        &probes,
         crate::session_held::no_family,
     )
     .await
     else {
         return None;
     };
-    let message = session_file
-        .as_deref()
-        .map(|path| maho_core::foreign_session_holders::held_session_refusal(path, &holders))
-        .unwrap_or_else(|| "This session is open in another process.".to_owned());
     Some(RpcResponse {
         id,
         record_type: ResponseRecordType::Response,
         command: kind.into(),
         session_id: routing_id,
         result: RpcResponseResult::Error {
-            error: message,
-            error_code: Some(crate::session_held::RPC_ERROR_SESSION_HELD.to_owned()),
-            error_data: Some(crate::session_held::holders_detail(&holders)),
+            error: refusal.message(session_file.as_deref()),
+            error_code: refusal.error_code().map(str::to_owned),
+            error_data: refusal.error_data(),
         },
     })
 }
@@ -1763,7 +1757,7 @@ async fn handle_session_command_with_sink(
             // senpi connection-handler.ts classic list; `retry_fallback_command` is conditional upstream and this binding
             // carries no `retry_fallback` command, so it is not advertised.
             let mut capabilities=CLASSIC_CAPABILITIES.map(str::to_owned).to_vec();
-            // Client flags cannot advertise a host guard this classic binding does not run.
+            // Client flags cannot advertise the host's open_session held guard: a classic binding has no open_session.
             for capability in crate::custom_capability::parse_client_capabilities(maho_core::brand::env_value("RPC_CLIENT_CAPABILITIES",&env).as_deref()){if capability!=crate::custom_capability::SESSION_HELD_CAPABILITY&&!capabilities.contains(&capability){capabilities.push(capability);}}
             data["protocolVersion"]=crate::host_decision::HOST_PROTOCOL_VERSION.into();
             data["serverVersion"]=maho_core::engine_build_identity::engine_build_identity().text.clone().into();

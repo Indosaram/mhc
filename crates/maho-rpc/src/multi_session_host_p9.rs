@@ -224,6 +224,35 @@ pub(crate) async fn handle_extended_host_command(
             return Ok(Some(()));
         }
 
+        // The preset changes the held session's runtime, so it passes the held guard like every command the
+        // binding would forward (senpi `dispatchSessionBinding`); worker mode runs it inside the worker.
+        let bound = {
+            let registry = core.registry.lock().await;
+            registry
+                .get(&session_id)
+                .and_then(|entry| entry.runtime.as_ref())
+                .map(|runtime| runtime.session().clone())
+        };
+        if let Some(session) = bound {
+            let refusal = crate::connection_handler::session_held_refusal(
+                &session,
+                kind,
+                None,
+                id.clone(),
+                Some(session_id.clone()),
+            )
+            .await;
+            // The runtime is changed in place below, which needs this clone gone first.
+            drop(session);
+            if let Some(refusal) = refusal {
+                core.respond_record(
+                    connection,
+                    &session_id,
+                    serde_json::to_value(&refusal).unwrap_or_default(),
+                );
+                return Ok(Some(()));
+            }
+        }
         let mut registry = core.registry.lock().await;
         let Some(entry) = registry.get_mut(&session_id) else {
             core.error(

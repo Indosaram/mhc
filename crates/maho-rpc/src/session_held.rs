@@ -60,6 +60,38 @@ pub const READ_ONLY_OR_CONTROL: [&str; 41] = [
 pub fn requires_session_held_check(command_type: &str) -> bool {
     !READ_ONLY_OR_CONTROL.contains(&command_type)
 }
+/// Commands a host's session router answers itself and never forwards to a session binding (senpi
+/// `session-router*.ts`), so upstream never runs the held guard for them. A connection that serves one
+/// session in-process (the classic binding) still answers them, and must not refuse them either: they
+/// address the host or open a session, not the bound session's transcript.
+pub const SESSION_ROUTER_COMMANDS: [&str; 21] = [
+    "get_protocol_info",
+    "get_subscription_limits",
+    "list_sessions",
+    "open_session",
+    "close_session",
+    "release_session",
+    "unload_session",
+    "subscribe_sessions",
+    "unsubscribe_sessions",
+    "set_session_context",
+    "detach_connection",
+    "warm",
+    "attach_session",
+    "release_attachment",
+    "reclaim_session",
+    "find_session",
+    "park_session",
+    "claim_session",
+    "get_recovery_page",
+    "release_recovery",
+    "begin_handover",
+];
+/// Whether a command that reached a session binding must pass the held guard there: a session command
+/// that is not a read or turn control, and not one the router answers for the host.
+pub fn requires_binding_held_check(command_type: &str) -> bool {
+    requires_session_held_check(command_type) && !SESSION_ROUTER_COMMANDS.contains(&command_type)
+}
 /// Whether the host generation a holder lease names has ended: positive evidence that lets an unprovable lease
 /// be reclaimed instead of refusing (senpi `holderGenerationEnded`).
 pub fn generation_ended(
@@ -130,6 +162,51 @@ pub fn native_probes()
 pub async fn no_family() -> Vec<u32> {
     Vec::new()
 }
+/// Why a held-session check refused: live foreign holders, or a holder read that failed. A failed read refuses
+/// rather than admitting the write blind (senpi `sessionHeldCheck` rejects when its lease read throws).
+#[derive(Debug)]
+pub enum HeldRefusal {
+    Held(Vec<SessionHolder>),
+    LookupFailed(String),
+}
+impl HeldRefusal {
+    /// The one refusal sentence; `session_ref` names the session in the `host session close` remedy.
+    pub fn message(&self, session_ref: Option<&str>) -> String {
+        match (self, session_ref) {
+            (Self::Held(holders), Some(session_ref)) => {
+                maho_core::foreign_session_holders::held_session_refusal(session_ref, holders)
+            }
+            (Self::Held(_), None) => "This session is open in another process.".to_owned(),
+            (Self::LookupFailed(error), _) => format!("Unable to inspect session holders: {error}"),
+        }
+    }
+    /// The wire code: `session_held` for live holders; a failed read carries none (senpi answers its text).
+    pub fn error_code(&self) -> Option<&'static str> {
+        match self {
+            Self::Held(_) => Some(RPC_ERROR_SESSION_HELD),
+            Self::LookupFailed(_) => None,
+        }
+    }
+    pub fn error_data(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Held(holders) => Some(holders_detail(holders)),
+            Self::LookupFailed(_) => None,
+        }
+    }
+}
+/// `session_held_check` with the native process probes, whose construction failing refuses like a failed read.
+pub async fn check_session_held<F, Fut>(
+    session_file: Option<&str>,
+    session_id: Option<&str>,
+    daemon_pids: F,
+) -> Result<(), HeldRefusal>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Vec<u32>>,
+{
+    let probes = native_probes().map_err(|error| HeldRefusal::LookupFailed(error.to_string()))?;
+    session_held_check(session_file, session_id, &probes, daemon_pids).await
+}
 /// Holders of `session_file` outside this host's own process family, or `Ok(())` when none: the foreign-holder
 /// read passes `holder_ended` so an unprovable lease whose host generation ended is reclaimed rather than reported.
 /// The family is resolved only once holders exist, after the lease read (senpi `resolveDaemonPids` is lazy), so a
@@ -139,7 +216,7 @@ pub async fn session_held_check<P, F, Fut>(
     session_id: Option<&str>,
     probes: &P,
     daemon_pids: F,
-) -> Result<(), Vec<SessionHolder>>
+) -> Result<(), HeldRefusal>
 where
     P: ProcessProbes,
     F: FnOnce() -> Fut,
@@ -148,7 +225,7 @@ where
     let probes = HostGenerationProbes::from_process_env(probes);
     let holders = foreign_session_holders(session_file, session_id, &probes)
         .await
-        .unwrap_or_default();
+        .map_err(|error| HeldRefusal::LookupFailed(error.to_string()))?;
     if holders.is_empty() {
         return Ok(());
     }
@@ -160,7 +237,7 @@ where
     if foreign.is_empty() {
         Ok(())
     } else {
-        Err(foreign)
+        Err(HeldRefusal::Held(foreign))
     }
 }
 /// The `session_held` error detail: each holder's pid plus the optional cwd, host socket and host instance.
@@ -261,6 +338,28 @@ mod tests {
         assert!(crate::session_command_activity::refreshes_session_activity(
             "prompt"
         ));
+    }
+    /// A holder read that fails refuses: the write must not be admitted blind (senpi rejects on a throw).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_holder_read_refuses() {
+        let dir = tempfile::tempdir().expect("directory");
+        // A session path under a regular file cannot be inspected (ENOTDIR, not a missing file).
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").expect("file");
+        let session = file.join("s.jsonl");
+        let probes = native_probes().expect("probes");
+        let refused =
+            session_held_check(Some(&session.to_string_lossy()), None, &probes, no_family).await;
+        let Err(refusal @ HeldRefusal::LookupFailed(_)) = refused else {
+            panic!("a failed read must refuse: {refused:?}");
+        };
+        assert_eq!(refusal.error_code(), None);
+        assert!(
+            refusal
+                .message(None)
+                .starts_with("Unable to inspect session holders")
+        );
     }
     #[test]
     fn holder_detail_omits_absent_fields() {
