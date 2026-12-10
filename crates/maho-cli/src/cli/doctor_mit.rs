@@ -6,7 +6,7 @@
 //! The `omo` build keeps its own `doctor` module.
 
 use crate::native_update::manifest::{relative_path, sha256};
-pub use maho_doctor::{available_models, DoctorReport};
+pub use maho_doctor::{DoctorReport, available_models};
 use std::path::Path;
 
 const USAGE: &str = "Usage: mhc doctor

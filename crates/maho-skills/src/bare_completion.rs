@@ -2,7 +2,7 @@
 //! §7). The input handler already expands `/name` to `/skill:name`; this wrapper makes the popup
 //! offer `name` next to its `skill:name` row, so the alias is discoverable while typing.
 
-use maho_ext_api::{SlashCommandInfo, Skill};
+use maho_ext_api::{Skill, SlashCommandInfo};
 use maho_tui::autocomplete::{
     ApplyCompletionResult, AutocompleteItem, AutocompleteProvider, AutocompleteSignal,
     AutocompleteSuggestions, MentionRange, SuggestionRequest,
@@ -48,16 +48,21 @@ pub fn bare_candidates(
 
 /// The typed name when the text before the cursor is exactly `/` plus `[a-z0-9-]+` on the first
 /// line and completion was not forced.
-fn typed_name(lines: &[String], cursor_line: usize, cursor_col: usize, force: bool) -> Option<String> {
+fn typed_name(
+    lines: &[String],
+    cursor_line: usize,
+    cursor_col: usize,
+    force: bool,
+) -> Option<String> {
     if force || cursor_line != 0 {
         return None;
     }
     let before = lines.first()?.get(..cursor_col)?;
     let name = before.strip_prefix('/')?;
     let valid = !name.is_empty()
-        && name
-            .chars()
-            .all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-');
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        });
     valid.then(|| name.to_owned())
 }
 
@@ -299,7 +304,10 @@ mod tests {
         page.items.iter().map(|item| item.value.as_str()).collect()
     }
 
-    fn wrapped(inner: Option<AutocompleteSuggestions>, candidates: Vec<BareSkill>) -> BareSkillCompletion {
+    fn wrapped(
+        inner: Option<AutocompleteSuggestions>,
+        candidates: Vec<BareSkill>,
+    ) -> BareSkillCompletion {
         BareSkillCompletion::new(Box::new(Fixed(inner)), Arc::new(candidates))
     }
 
@@ -330,7 +338,10 @@ mod tests {
         let candidates = bare_candidates(
             &[skill("init-deep"), skill("release-notes")],
             &[],
-            &[command("init-deep", Some("builtin")), command("skill:init-deep", None)],
+            &[
+                command("init-deep", Some("builtin")),
+                command("skill:init-deep", None),
+            ],
         );
         let names: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["release-notes"]);
@@ -390,7 +401,10 @@ mod tests {
         let page = provider
             .get_suggestions(&lines("/rel"), 0, 4, false)
             .expect("page");
-        assert_eq!(page.items[0].description.as_deref(), Some("checks a release"));
+        assert_eq!(
+            page.items[0].description.as_deref(),
+            Some("checks a release")
+        );
         assert_eq!(page.items[2].description.as_deref(), Some("writes notes"));
     }
 
@@ -436,13 +450,9 @@ mod tests {
         }
         let mut provider =
             BareSkillCompletion::new(Box::new(Later), Arc::new(release_candidates()));
-        let SuggestionRequest::Pending(receiver) = provider.request_suggestions(
-            &lines("/rel"),
-            0,
-            4,
-            false,
-            &AutocompleteSignal::new(),
-        ) else {
+        let SuggestionRequest::Pending(receiver) =
+            provider.request_suggestions(&lines("/rel"), 0, 4, false, &AutocompleteSignal::new())
+        else {
             panic!("expected a pending request");
         };
         let page = receiver

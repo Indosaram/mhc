@@ -7,9 +7,9 @@
 
 use maho_ai::types::{Message, StopReason};
 use maho_ext_api::{
-    AgentMessage, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionContext, ExtensionEvent, FlagType, FlagValue, InputSource, MessageRenderer,
-    ModelSelectSource, SendMessageOptions, ToolContent,
+    AgentMessage, CustomMessage, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
+    ExtensionEvent, FlagType, FlagValue, InputSource, MessageRenderer, ModelSelectSource,
+    SendMessageOptions, ToolContent,
 };
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
@@ -59,12 +59,14 @@ pub fn is_refusal_like(message: &AgentMessage) -> bool {
     let AgentMessage::Llm(Message::Assistant(assistant)) = message else {
         return false;
     };
-    matches!(assistant.stop_reason, StopReason::Error | StopReason::ToolUse)
-        && (assistant.stop_details.is_some()
-            || assistant
-                .error_message
-                .as_deref()
-                .is_some_and(is_usage_policy_block))
+    matches!(
+        assistant.stop_reason,
+        StopReason::Error | StopReason::ToolUse
+    ) && (assistant.stop_details.is_some()
+        || assistant
+            .error_message
+            .as_deref()
+            .is_some_and(is_usage_policy_block))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,7 +287,9 @@ impl Extension for FallbackArchitectExtension {
             FlagType::Boolean {
                 default: Some(false),
             },
-            Some("Do not point the agent at the architect category after a refusal fallback.".into()),
+            Some(
+                "Do not point the agent at the architect category after a refusal fallback.".into(),
+            ),
         );
         api.register_message_renderer(NOTICE_TYPE, notice_renderer());
         let sender = Arc::new(ExtensionApi::new(
@@ -296,7 +300,11 @@ impl Extension for FallbackArchitectExtension {
         ));
         let state = Arc::new(Mutex::new(ArchitectState::default()));
         let this = Arc::new(self.clone());
-        for kind in [EventKind::MessageEnd, EventKind::ModelSelect, EventKind::Input] {
+        for kind in [
+            EventKind::MessageEnd,
+            EventKind::ModelSelect,
+            EventKind::Input,
+        ] {
             let sender = Arc::clone(&sender);
             let state = Arc::clone(&state);
             let this = Arc::clone(&this);
@@ -309,7 +317,9 @@ impl Extension for FallbackArchitectExtension {
                     Box::pin(async move {
                         let disabled =
                             sender.runtime.get_flag(DISABLE_FLAG) == Some(FlagValue::Boolean(true));
-                        let mut state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut state = state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let effects = match event {
                             ExtensionEvent::MessageEnd { message } => {
                                 state.on_message_end(message);
@@ -404,7 +414,10 @@ mod tests {
             "error",
             json!({"stopDetails": {"type": "sensitive"}})
         )));
-        assert!(is_refusal_like(&assistant("error", json!({"errorMessage": POLICY}))));
+        assert!(is_refusal_like(&assistant(
+            "error",
+            json!({"errorMessage": POLICY})
+        )));
         assert!(is_refusal_like(&assistant(
             "toolUse",
             json!({"errorMessage": POLICY.to_uppercase()})
@@ -418,8 +431,9 @@ mod tests {
             "aborted",
             json!({"stopDetails": {"type": "refusal"}})
         )));
-        let user: Message = serde_json::from_value(json!({"role": "user", "content": "hi", "timestamp": 0}))
-            .expect("user message");
+        let user: Message =
+            serde_json::from_value(json!({"role": "user", "content": "hi", "timestamp": 0}))
+                .expect("user message");
         assert!(!is_refusal_like(&AgentMessage::Llm(user)));
     }
 
@@ -446,7 +460,9 @@ mod tests {
         state.on_message_end(&refused());
         let effects = fallback(&mut state, ArchitectStatus::Unavailable);
         assert!(sends(&effects).is_empty());
-        assert!(matches!(&effects[..], [Effect::Log(record)] if record["reason"] == "category_inactive"));
+        assert!(
+            matches!(&effects[..], [Effect::Log(record)] if record["reason"] == "category_inactive")
+        );
         assert!(fallback(&mut state, available()).is_empty());
     }
 
@@ -517,7 +533,11 @@ mod tests {
 
     #[test]
     fn family_prefix_covers_current_fable_ids() {
-        for id in ["claude-fable-5", "anthropic/claude-fable-5-1", "claude-fable-5-5"] {
+        for id in [
+            "claude-fable-5",
+            "anthropic/claude-fable-5-1",
+            "claude-fable-5-5",
+        ] {
             assert!(in_fable_family(id), "{id}");
         }
         assert!(!in_fable_family("anthropic/claude-opus-5-5"));

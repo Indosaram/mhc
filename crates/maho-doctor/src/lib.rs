@@ -5,11 +5,11 @@
 //! `maho-config`, `maho-model-select`, `maho-task` and `maho-ast-grep` crates.
 //! The `omo` build keeps its own `doctor` module.
 
+use maho_ast_grep::Toolchain;
 use maho_model_select::{
     Exclusions, ProfileResolution, effective_profile, merge_profiles, resolve_default,
     resolve_profile,
 };
-use maho_ast_grep::Toolchain;
 use std::path::{Path, PathBuf};
 
 /// One report: its lines and the exit code (1 when a check failed).
@@ -232,7 +232,10 @@ fn trust_lines(cwd: &Path, loaded: &maho_config::LoadResult, agent_dir: &Path) -
         .iter()
         .any(|source| source.scope == maho_config::Scope::Project && source.exists);
     if !project_config
-        && !maho_core::trust_manager::has_trust_requiring_project_resources(&cwd_text, Some(home.as_ref()))
+        && !maho_core::trust_manager::has_trust_requiring_project_resources(
+            &cwd_text,
+            Some(home.as_ref()),
+        )
     {
         return vec!["PASS no project-local resources here need trust".to_owned()];
     }
@@ -315,7 +318,9 @@ fn category_lines(view: Option<&serde_json::Value>, available: Option<&[String]>
         return vec!["PASS no task categories are configured".to_owned()];
     }
     let Some(available) = available else {
-        return vec!["WARN task categories cannot be checked without the available models".to_owned()];
+        return vec![
+            "WARN task categories cannot be checked without the available models".to_owned(),
+        ];
     };
     let Some(agent) = maho_task::bundled_agents().into_iter().next() else {
         return vec!["WARN task categories cannot be checked: no task agent is bundled".to_owned()];
@@ -371,7 +376,10 @@ fn category_problem(name: &str, models: &[String], available: &[String]) -> Stri
     if models.is_empty() {
         return format!("WARN category {name}: it names no model; set {pin}");
     }
-    let chain: Vec<&str> = models.iter().filter_map(|model| provider_of(model)).collect();
+    let chain: Vec<&str> = models
+        .iter()
+        .filter_map(|model| provider_of(model))
+        .collect();
     for model in models {
         let wanted = model_part(model);
         if let Some(entry) = available.iter().find(|entry| {
@@ -384,11 +392,15 @@ fn category_problem(name: &str, models: &[String], available: &[String]) -> Stri
             );
         }
     }
-    let connected = chain
-        .iter()
-        .any(|provider| available.iter().any(|entry| provider_of(entry) == Some(provider)));
+    let connected = chain.iter().any(|provider| {
+        available
+            .iter()
+            .any(|entry| provider_of(entry) == Some(provider))
+    });
     if connected {
-        format!("WARN category {name}: your connected providers serve none of its models; pin {pin}")
+        format!(
+            "WARN category {name}: your connected providers serve none of its models; pin {pin}"
+        )
     } else {
         let mut providers: Vec<&str> = Vec::new();
         for provider in &chain {
@@ -437,7 +449,9 @@ fn resolve_ast_grep(toolchain: &Toolchain) -> Option<PathBuf> {
                     .enable_all()
                     .build()
                     .ok()?;
-                runtime.block_on(maho_ast_grep::resolve::resolve(toolchain)).ok()
+                runtime
+                    .block_on(maho_ast_grep::resolve::resolve(toolchain))
+                    .ok()
             })
             .join()
             .ok()
@@ -600,7 +614,10 @@ mod tests {
         );
         let report = report_in(&project, home.path(), Some(&[]));
         let trust = section(&report, "Project trust");
-        assert!(trust[0].starts_with("WARN project not trusted"), "{trust:?}");
+        assert!(
+            trust[0].starts_with("WARN project not trusted"),
+            "{trust:?}"
+        );
         assert!(!report.failed, "{:?}", report.lines);
     }
 
@@ -757,8 +774,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let program = dir.path().join("fake-sg");
         std::fs::write(&program, "#!/bin/sh\necho 'ast-grep 0.30.0'\n").expect("program");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let toolchain = Toolchain {
             override_path: Some(program.to_string_lossy().into_owned()),
             platform: "linux".to_owned(),
@@ -767,7 +783,10 @@ mod tests {
         };
         let lines = ast_grep_lines(&toolchain);
         assert!(lines[0].starts_with("PASS "), "{lines:?}");
-        assert!(lines[0].contains(&program.to_string_lossy().into_owned()), "{lines:?}");
+        assert!(
+            lines[0].contains(&program.to_string_lossy().into_owned()),
+            "{lines:?}"
+        );
     }
 
     #[test]
