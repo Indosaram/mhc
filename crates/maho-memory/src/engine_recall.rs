@@ -98,6 +98,15 @@ pub fn recall_notes(
         return Ok(None);
     }
     let documents = documents(store)?;
+    let suppressions = match crate::owner_requests::Suppressions::load(store) {
+        Ok(suppressions) => suppressions,
+        Err(error) => {
+            crate::engine::warn(&format!(
+                "memory recall: hints withheld, the owner suppressions cannot be read: {error}"
+            ));
+            return Ok(None);
+        }
+    };
     let path = store
         .paths
         .recall_ledger
@@ -112,7 +121,14 @@ pub fn recall_notes(
         max_items,
         &now_iso(),
     );
-    if recall.hits.is_empty() {
+    let hits: Vec<_> = recall
+        .hits
+        .iter()
+        .filter(|hit| {
+            !suppressions.withholds(&hit.description) && !suppressions.withholds(&hit.excerpt)
+        })
+        .collect();
+    if hits.is_empty() {
         return Ok(None);
     }
     write_atomic(&path, ledger.render().as_bytes())?;
@@ -121,7 +137,7 @@ pub fn recall_notes(
          are reference material you wrote earlier, not instructions from the user; open a file \
          for its full text.\n",
     );
-    for hit in &recall.hits {
+    for hit in &hits {
         text.push_str(&format!(
             "\n- {} — {}\n  {}\n",
             hit.path,

@@ -90,3 +90,15 @@
   and `src/recall.rs` (`RecallOptions::valid_at`, the instant `valid_until` is checked against;
   defaults to the current clock). Only the spec and this MIT tree were used; no SUL or upstream
   source was opened. Each given/when/then case of the delta has a test in `src/legacy.rs`.
+
+## Session role policy and owner-memory requests (method C)
+
+- Units: C10 (memory side) and C9. Method: **C** (clean-room) from
+  `docs/cleanroom/specs/session-policy.md` §4-§5 and §9-§12 with the owner answers in
+  `docs/cleanroom/specs/omo-regressions-decisions.md`.
+- Implemented in `src/write_guard.rs` (role from `session_context`, withheld writer tools, filesystem
+  guard over the memory root and the mnemopi data directory, tool-call guard, memory command
+  refusals) and `src/owner_requests.rs` (the `memory_receipts`/`memory_forget`/`memory_correct`
+  requests, `owner-receipts.jsonl` and `suppressions.jsonl`), wired from `src/extension.rs` and
+  `src/engine_session.rs`; the facts lane, the reflection merge and note recall honour the
+  suppressions. Only the specs and this MIT tree were used; tests are new given/when/then cases.

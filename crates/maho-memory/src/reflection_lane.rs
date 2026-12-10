@@ -609,6 +609,49 @@ struct Executed {
     files_changed: usize,
 }
 
+/// Drop every line the run added that restates or contains a line the owner suppressed, reading
+/// the suppressions under the writer lock (`session-policy.md` §10.6). Lines the file already had
+/// at `HEAD` stay.
+fn withhold_suppressed(
+    store: &MemoryStore,
+    worktree: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<(), String> {
+    let _guard = store.writer_lock("memory-reflection-suppressions")?;
+    let suppressions = crate::owner_requests::Suppressions::load(store)?;
+    if suppressions.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let target = worktree.join(path);
+        let Ok(new) = std::fs::read_to_string(&target) else {
+            continue;
+        };
+        let old = store.committed_text(path).unwrap_or_default();
+        let mut existing: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in old.lines() {
+            *existing.entry(line).or_default() += 1;
+        }
+        let kept: String = new
+            .split_inclusive('\n')
+            .filter(|line| {
+                let key = line.trim_end_matches(['\n', '\r']);
+                if let Some(count) = existing.get_mut(key)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    return true;
+                }
+                !suppressions.withholds(line)
+            })
+            .collect();
+        if kept != new {
+            std::fs::write(&target, kept).map_err(|error| format!("{path}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn execute(
     store: &MemoryStore,
     config: &EngineConfig,
@@ -705,6 +748,13 @@ fn execute(
     let problems = invalid_changes(store, &worktree, &paths);
     if !problems.is_empty() {
         let _ignored = std::fs::write(run_dir.join("rejected.txt"), problems.join("\n"));
+        return failed(paths.len());
+    }
+    if let Err(error) = withhold_suppressed(store, &worktree, &paths) {
+        crate::engine::warn(&format!(
+            "memory reflection {}: skipped, owner suppressions cannot be applied: {error}",
+            run.run_id
+        ));
         return failed(paths.len());
     }
     let list: Vec<String> = paths.iter().cloned().collect();

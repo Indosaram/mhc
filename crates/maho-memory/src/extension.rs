@@ -16,9 +16,11 @@ use crate::engine_tools;
 use crate::legacy::{ImportOptions, import};
 use crate::recall::{RecallOptions, RecallResult};
 use crate::store::{RememberOptions, Store};
+use crate::write_guard::{self, SessionRole};
 use maho_ext_api::{
     BeforeAgentStartEventResult, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    ExtensionEvent, ExtensionFailure, ExtensionRpcRequestHandler, NotificationType, ToolCall,
+    ToolCallEventResult, ToolContent, ToolDefinition, ToolError, ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -638,11 +640,37 @@ pub fn run_command(
 impl Extension for MemoryExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let view = maho_config::load_native(&api.cwd, &maho_config::process_env()).view;
-        if !memory_enabled(&view) {
+        self.register_with_view(api, &view);
+    }
+}
+
+/// The session an owner request is routed to, as seen at `session_start`.
+#[derive(Clone, Debug)]
+struct OwnerSession {
+    session: String,
+    bound: Option<String>,
+}
+
+/// A command's refusal in a recall-only session: an error notification and a failed command.
+fn refuse_command<'a>(
+    ctx: &'a maho_ext_api::ExtensionContext,
+    reason: String,
+) -> maho_ext_api::ExtensionFuture<'a, ()> {
+    Box::pin(async move {
+        ctx.ui.notify(&reason, NotificationType::Error);
+        Err(ExtensionFailure::new(reason))
+    })
+}
+
+impl MemoryExtension {
+    /// [`Extension::register`] against an already loaded config view.
+    pub fn register_with_view(&self, api: &mut ExtensionApi, view: &Value) {
+        if !memory_enabled(view) {
             return;
         }
+        let role = SessionRole::from_profile(&api.profile);
         let memory = Arc::new(MemoryContext::new(&self.data_dir, self.scoping, &api.cwd));
-        let engine = Arc::new(Engine::new(&api.cwd, &view));
+        let engine = Arc::new(Engine::new(&api.cwd, view).with_role(Arc::clone(&role)));
         let sender = Arc::new(ExtensionApi::new(
             api.registered.clone(),
             api.profile.clone(),
@@ -651,13 +679,81 @@ impl Extension for MemoryExtension {
         ));
         let mut definitions = tool_definitions(&memory);
         if engine.is_on() {
-            definitions.extend(engine_tool_definitions(&engine, &view));
+            definitions.extend(engine_tool_definitions(&engine, view));
         }
+        definitions.retain(|definition| write_guard::keeps_tool(&role, &definition.name));
         for definition in definitions {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("memory: {error}"));
             }
         }
+        let guarded_roots = Arc::new(vec![
+            engine.memory_root().to_path_buf(),
+            self.data_dir.clone(),
+        ]);
+        if role.memory_denied() {
+            api.register_filesystem_policy(write_guard::filesystem_policy(
+                Arc::clone(&role),
+                guarded_roots.as_ref().clone(),
+            ));
+        }
+        let guard_role = Arc::clone(&role);
+        api.on(
+            EventKind::ToolCall,
+            Arc::new(move |event, _ctx| {
+                let role = Arc::clone(&guard_role);
+                let roots = Arc::clone(&guarded_roots);
+                Box::pin(async move {
+                    let ExtensionEvent::ToolCall(call) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    Ok(
+                        match write_guard::tool_call_refusal(
+                            &role,
+                            &call.tool_name,
+                            &call.input,
+                            &roots,
+                        ) {
+                            Some(reason) => EventResult::ToolCall(ToolCallEventResult {
+                                block: Some(true),
+                                reason: Some(reason),
+                                terminate: None,
+                            }),
+                            None => EventResult::None,
+                        },
+                    )
+                })
+            }),
+        );
+        let owner_session: Arc<Mutex<Option<OwnerSession>>> = Arc::default();
+        let start_engine = Arc::clone(&engine);
+        let start_sender = Arc::clone(&sender);
+        let start_owner = Arc::clone(&owner_session);
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_, ctx| {
+                let engine = Arc::clone(&start_engine);
+                let sender = Arc::clone(&start_sender);
+                let owner = Arc::clone(&start_owner);
+                Box::pin(async move {
+                    let bound = match engine.on_session_start(ctx, &sender) {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            ctx.ui
+                                .notify(&format!("Memory: {error}"), NotificationType::Warning);
+                            None
+                        }
+                    };
+                    *owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(OwnerSession {
+                        session: ctx.session_manager.session_id().to_owned(),
+                        bound,
+                    });
+                    Ok(EventResult::None)
+                })
+            }),
+        );
         let recalled: Arc<Mutex<HashSet<String>>> = Arc::default();
         let limit = self.auto_recall_limit;
         let prompt_memory = Arc::clone(&memory);
@@ -793,11 +889,16 @@ impl Extension for MemoryExtension {
             ] {
                 let engine = Arc::clone(&engine);
                 let sender = Arc::clone(&sender);
+                let role = Arc::clone(&role);
                 api.register_command(
                     name,
                     Some(description.to_owned()),
                     Some("[focus]".to_owned()),
                     Arc::new(move |raw, ctx| {
+                        if let Some(reason) = write_guard::memory_command_refusal(&role, name, raw)
+                        {
+                            return refuse_command(ctx, reason);
+                        }
                         let text = engine.request(ctx, &sender, dream, raw);
                         Box::pin(async move {
                             ctx.ui.notify(&text, NotificationType::Info);
@@ -809,8 +910,9 @@ impl Extension for MemoryExtension {
         }
         let command_memory = Arc::clone(&memory);
         let command_engine = Arc::clone(&engine);
+        let command_role = Arc::clone(&role);
         let legacy_root = self.legacy_root.clone();
-        let people = people_enabled(&view);
+        let people = people_enabled(view);
         api.register_command(
             "memory",
             Some("Long-term memory: status, engine, search <query>, import-legacy".to_owned()),
@@ -819,6 +921,11 @@ impl Extension for MemoryExtension {
                     .to_owned(),
             ),
             Arc::new(move |raw, ctx| {
+                if let Some(reason) =
+                    write_guard::memory_command_refusal(&command_role, "memory", raw)
+                {
+                    return refuse_command(ctx, reason);
+                }
                 let text = match raw.split_whitespace().next() {
                     Some("engine") => command_engine.describe(ctx),
                     None | Some("status" | "stats") => format!(
@@ -834,6 +941,48 @@ impl Extension for MemoryExtension {
                 })
             }),
         );
+        if engine.is_on() {
+            for name in crate::owner_requests::REQUEST_NAMES {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                let role = Arc::clone(&role);
+                let owner = Arc::clone(&owner_session);
+                let handler: ExtensionRpcRequestHandler = Arc::new(move |data| {
+                    let engine = Arc::clone(&engine);
+                    let sender = Arc::clone(&sender);
+                    let role = Arc::clone(&role);
+                    let owner = Arc::clone(&owner);
+                    Box::pin(async move {
+                        let current = owner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let Some(current) = current else {
+                            return Err(crate::owner_requests::unavailable(
+                                "the session has not started yet",
+                            )
+                            .into_failure());
+                        };
+                        let store = engine
+                            .owner_store(&current.session, current.bound, &sender)
+                            .map_err(|error| {
+                                crate::owner_requests::unavailable(&error).into_failure()
+                            })?;
+                        crate::owner_requests::handle(
+                            name,
+                            &store,
+                            &current.session,
+                            role.memory_denied(),
+                            data,
+                        )
+                        .map_err(crate::owner_requests::OwnerError::into_failure)
+                    })
+                });
+                if let Err(error) = api.rpc_handle(name, handler) {
+                    maho_ext_api::diagnostic(&format!("memory: {}", error.message));
+                }
+            }
+        }
     }
 }
 
@@ -1108,6 +1257,87 @@ mod tests {
             run_command(&memory, &legacy, false, "prune"),
             "Nothing to prune."
         );
+    }
+
+    fn mounted(dir: &Path, context: &[(&str, &str)]) -> ExtensionApi {
+        let runtime = maho_ext_api::ExtensionRuntime::default();
+        ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<memory-test>",
+                dir.join("project"),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile {
+                session_context: context
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+            maho_ext_api::EventBus::default(),
+            runtime.registration_scope(),
+        )
+    }
+
+    fn tool_names(api: &ExtensionApi) -> Vec<String> {
+        api.registered
+            .tools
+            .iter()
+            .map(|tool| tool.definition.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn m1_a_recall_only_session_registers_no_memory_writer() {
+        // Given a recall-only mount and an unrestricted one
+        let dir = tempfile::tempdir().expect("dir");
+        let extension = MemoryExtension::new(dir.path().join("data"), dir.path().join("legacy"));
+        let mut denied = mounted(dir.path(), &[("memory_write", "deny")]);
+        let mut open = mounted(dir.path(), &[]);
+        // When both register
+        extension.register_with_view(&mut denied, &json!({}));
+        extension.register_with_view(&mut open, &json!({}));
+        // Then the recall-only mount has no writer, keeps the readers and guards the memory store
+        let names = tool_names(&denied);
+        for writer in ["retain", "memory_forget", "memory_apply_patch"] {
+            assert!(!names.iter().any(|name| name == writer), "{writer}");
+        }
+        for reader in ["recall", "memory_get"] {
+            assert!(names.iter().any(|name| name == reader), "{reader}");
+        }
+        assert_eq!(denied.registered.filesystem_policies.len(), 1);
+        assert!(
+            denied
+                .registered
+                .handlers
+                .contains_key(&EventKind::ToolCall)
+        );
+        // And the unrestricted mount keeps its writers and registers no filesystem policy
+        assert!(tool_names(&open).iter().any(|name| name == "retain"));
+        assert!(open.registered.filesystem_policies.is_empty());
+    }
+
+    #[test]
+    fn owner_requests_are_served_only_while_memory_and_its_engine_are_on() {
+        // Given an enabled mount and a disabled one
+        let dir = tempfile::tempdir().expect("dir");
+        let extension = MemoryExtension::new(dir.path().join("data"), dir.path().join("legacy"));
+        let mut enabled = mounted(dir.path(), &[]);
+        let mut disabled = mounted(dir.path(), &[]);
+        // When both register
+        extension.register_with_view(&mut enabled, &json!({}));
+        extension.register_with_view(&mut disabled, &json!({"memory": {"enabled": false}}));
+        // Then the disabled mount leaves every owner request to the host's memory_unavailable
+        // answer, and the enabled one serves all three when its engine runs
+        assert!(disabled.registered.rpc_handlers.is_empty());
+        let engine_on = Engine::new(&dir.path().join("project"), &json!({})).is_on();
+        for name in crate::owner_requests::REQUEST_NAMES {
+            assert_eq!(
+                enabled.registered.rpc_handlers.contains_key(name),
+                engine_on,
+                "{name}"
+            );
+        }
     }
 
     #[test]

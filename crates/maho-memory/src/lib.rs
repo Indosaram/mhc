@@ -72,6 +72,7 @@ pub mod lookalike_keys;
 pub mod mcp;
 pub mod normalize;
 pub mod orphan_sweep;
+pub mod owner_requests;
 pub mod paths;
 pub mod payload_cap;
 pub mod people_store;
@@ -107,6 +108,7 @@ pub mod store;
 pub mod text;
 pub mod time_format;
 pub mod transcript_search;
+pub mod write_guard;
 
 pub use agreements::{Agreement, Agreements, Block, Projection, ProjectionError};
 pub use banks::{BankScope, Banks, Scoping};

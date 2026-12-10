@@ -616,6 +616,16 @@ pub async fn extract(
     let Some((transcript, last_id)) = pending_transcript(store, session, entries) else {
         return FactsOutcome::Skipped("no new conversation".to_owned());
     };
+    let suppressions = match crate::owner_requests::Suppressions::load(store) {
+        Ok(suppressions) => suppressions,
+        Err(error) => {
+            crate::engine::warn(&format!(
+                "memory facts: skipped, the owner suppressions cannot be read: {error}"
+            ));
+            return FactsOutcome::Skipped("the owner suppressions cannot be read".to_owned());
+        }
+    };
+    let transcript = suppressions.strip(&transcript);
     let batch_id = crate::random_ids::random_uuid();
     let user = format!(
         "Today is {}.\n\nConversation:\n\n{transcript}",
@@ -644,9 +654,14 @@ pub async fn extract(
             }
             Ok(mut records) => {
                 records.truncate(MAX_RECORDS);
-                let applied = store
-                    .writer_lock("memory-facts")
-                    .and_then(|_guard| apply_records(store, config, session, &records, &batch_id));
+                let applied = store.writer_lock("memory-facts").and_then(|_guard| {
+                    let suppressions =
+                        crate::owner_requests::Suppressions::load(store).map_err(|error| {
+                            format!("the owner suppressions cannot be read: {error}")
+                        })?;
+                    records.retain(|record| !suppressions.withholds(record.text()));
+                    apply_records(store, config, session, &records, &batch_id)
+                });
                 match applied {
                     Err(error) => {
                         let reason = if error.starts_with("memory is busy") {
@@ -886,6 +901,68 @@ mod tests {
         assert!(!store.paths.repo.join("notes/facts").exists());
         assert!(!read_consumed(&store).consumed.contains_key("s2"));
         assert_eq!(read_failures(&store).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn o8_suppressed_lines_are_never_recorded_until_the_owner_reteaches_them() {
+        // Given the owner forgot "Use host A."
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        crate::owner_requests::handle(
+            crate::owner_requests::FORGET_REQUEST,
+            &store,
+            "owner",
+            false,
+            serde_json::json!({"sourceId": "f1", "text": "Use host A."}),
+        )
+        .expect("forget");
+        let before = commits(&store);
+        let reply = "{\"scope\":\"project\",\"text\":\"Use host A.\",\"date\":\"2026-11-03\"}\n{\"scope\":\"project\",\"text\":\"Use host A on Fridays\",\"date\":\"2026-11-03\"}\n";
+        // When a facts batch proposes the line and a longer one containing it
+        let outcome = extract(
+            &store,
+            &EngineConfig::default(),
+            "session-o8-first",
+            &conversation(),
+            &Fixed(reply.to_owned()),
+            "settle",
+            Duration::ZERO,
+        )
+        .await;
+        // Then neither is committed and the batch is still consumed
+        assert_eq!(outcome, FactsOutcome::NoFacts);
+        assert_eq!(commits(&store), before);
+        assert!(!store.paths.repo.join("notes/facts/2026-11.md").exists());
+        assert!(
+            read_consumed(&store)
+                .consumed
+                .contains_key("session-o8-first")
+        );
+        // When the owner teaches the line again from a new source
+        crate::owner_requests::handle(
+            crate::owner_requests::RECEIPTS_REQUEST,
+            &store,
+            "owner",
+            false,
+            serde_json::json!({"action": "teach", "sourceId": "t1", "text": "Use host A."}),
+        )
+        .expect("teach");
+        let later = "{\"scope\":\"project\",\"text\":\"Use host A.\",\"date\":\"2026-11-04\"}\n";
+        let outcome = extract(
+            &store,
+            &EngineConfig::default(),
+            "session-o8-second",
+            &conversation(),
+            &Fixed(later.to_owned()),
+            "settle",
+            Duration::ZERO,
+        )
+        .await;
+        // Then a later facts record of it is allowed
+        assert!(
+            matches!(outcome, FactsOutcome::Committed { applied: 1, .. }),
+            "{outcome:?}"
+        );
     }
 
     #[tokio::test]
