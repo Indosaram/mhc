@@ -176,15 +176,15 @@ memory engine next to the `retain`/`recall` tools:
 still uncommitted; `/memory engine` and `mhc memory status` show the identity, store and state;
 `/memory doctor [--json] [--fix [--dry-run]]` checks the store (the built-in `/doctor` adds a one-line
 summary) and `/memory unlock <path>` removes a stale git lock file after a confirmation. The other
-memory commands are `/remember <text>`, `/init`, `/recompile`, `/memfs <status|init|sync|repair|reset|
-backup|restore|diff|tokens>` (`repair` rewrites the store's git hooks and names unnamed skills),
-`/memory-repository <set|unset|status|push> [url]` (a push-only mirror), `/sleeptime`, `/search <query>`,
-`/people`, `/facts [retry]`, `/palace` and `/agreements`. The footer's `mem:<identity> <age>` segment follows
+memory commands are `/remember <text>`, `/init`, `/recompile`,
+`/memfs <status|init|sync|repair|reset|backup|restore|diff|tokens>` (`repair` rewrites the store's git
+hooks and names unnamed skills), `/memory-repository <set|unset|status|push> [url]` (a push-only
+mirror), `/sleeptime`, `/search <query>`, `/people`, `/facts [retry]`, `/palace` and `/agreements`. The footer's `mem:<identity> <age>` segment follows
 the store and is refreshed by every command that commits: `*` marks uncommitted changes, `(+N)`
 unreflected steps, `!N` consecutive failed reflection runs and ` sync blocked` a failed push. Skills in
-`<repo>/skills` join the session's skills. `mhc --omo-memory-mcp` serves the git store over MCP (`mhc
---memory-mcp` still serves the mnemopi banks), and `mhc --memory-hook <stage>` is what the git hooks of
-a store call.
+`<repo>/skills` join the session's skills. `mhc --omo-memory-mcp` serves the git store over MCP
+(`mhc --memory-mcp` still serves the mnemopi banks), and `mhc --memory-hook <stage>` is what the git
+hooks of a store call.
 
 ## Environment variables
 
