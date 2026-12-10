@@ -22,6 +22,7 @@ fn endpoint(id: &str, name: Option<&str>, started: &str) -> Endpoint {
         cwd: "/work".into(),
         pid: std::process::id(),
         started_at: started.into(),
+        ..Endpoint::default()
     }
 }
 
