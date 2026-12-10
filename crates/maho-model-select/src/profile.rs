@@ -1,6 +1,7 @@
 //! Model profiles: named model chains for the main session at session start (spec
 //! model-selection §6). Pure resolution; the session-start glue lives in `ext`.
 
+use crate::delegate::ChainRung;
 use crate::grammar::{normalize_reasoning, split_reasoning_suffix};
 use crate::matching::match_available;
 use crate::transforms::{strip_provider, transform_for};
@@ -237,6 +238,55 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
         })
         .collect();
     BuiltProfiles { profiles, dropped }
+}
+
+/// Delegation lane ids: default model chains of the built-in subagents and categories.
+pub const DELEGATION_LANE_IDS: &[&str] = &["fast", "standard", "heavy", "deep", "deep-heavy"];
+
+/// The built-in profile whose rungs a delegation lane reuses (`fast` has its own list).
+fn lane_profile(lane: &str) -> Option<&'static str> {
+    match lane {
+        "standard" => Some("daily-normal"),
+        "heavy" => Some("daily-heavy"),
+        "deep" => Some("geeky-normal"),
+        "deep-heavy" => Some("geeky-heavy"),
+        _ => None,
+    }
+}
+
+fn chain_rung(rung: &ProfileRung) -> ChainRung {
+    ChainRung {
+        providers: rung.providers.clone(),
+        model: rung.model.clone(),
+        variant: rung.reasoning.clone(),
+    }
+}
+
+/// The rungs of delegation lane `lane` (`None` for an unknown id). `standard`, `heavy`, `deep` and
+/// `deep-heavy` are the rungs of the built-in profiles `daily-normal`, `daily-heavy`,
+/// `geeky-normal` and `geeky-heavy` (launch gate included); `fast` is the MIT list of small fast
+/// models. Lanes are delegation data only: they are not model profiles.
+pub fn delegation_lane(lane: &str) -> Option<Vec<ChainRung>> {
+    if lane == "fast" {
+        return Some(
+            maho_ext_recommended_models::RECOMMENDED_FAST_MODELS
+                .iter()
+                .map(|(model, level)| ChainRung {
+                    providers: maho_ext_recommended_models::ranked_providers(model)
+                        .iter()
+                        .map(|p| (*p).to_owned())
+                        .collect(),
+                    model: (*model).to_owned(),
+                    variant: Some(level_name(*level).to_owned()),
+                })
+                .collect(),
+        );
+    }
+    let id = lane_profile(lane)?;
+    builtin_profiles()
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .map(|profile| profile.rungs.iter().map(chain_rung).collect())
 }
 
 /// Parses one user rung: `provider/model[:level]`, a bare `model[:level]` (any provider), or an
@@ -497,4 +547,51 @@ pub fn effective_profile(
         return None;
     }
     Some(configured.to_owned())
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    /// delegation-defaults.md §5.7 test 8.
+    #[test]
+    fn lanes_reuse_the_builtin_profiles() {
+        let profiles = builtin_profiles();
+        for (lane, profile) in [
+            ("standard", "daily-normal"),
+            ("heavy", "daily-heavy"),
+            ("deep", "geeky-normal"),
+            ("deep-heavy", "geeky-heavy"),
+        ] {
+            let expected: Vec<ChainRung> = profiles
+                .iter()
+                .find(|p| p.id == profile)
+                .expect("builtin profile")
+                .rungs
+                .iter()
+                .map(chain_rung)
+                .collect();
+            assert!(!expected.is_empty(), "{profile}");
+            assert_eq!(delegation_lane(lane), Some(expected), "{lane}");
+        }
+        assert_eq!(delegation_lane("nope"), None);
+        for lane in DELEGATION_LANE_IDS {
+            assert!(delegation_lane(lane).is_some(), "{lane}");
+        }
+    }
+
+    #[test]
+    fn fast_lane_is_separate_from_the_default_recommendations() {
+        let fast = delegation_lane("fast").expect("fast lane");
+        let models: Vec<&str> = fast.iter().map(|rung| rung.model.as_str()).collect();
+        assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
+        assert_eq!(fast[0].providers[0], "chatgpt-subscription");
+        assert_eq!(fast[1].providers[0], "anthropic-subscription");
+        let defaults: Vec<&str> = maho_ext_recommended_models::RECOMMENDED_DEFAULT_MODELS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!defaults.contains(&"gpt-6-luna"));
+        assert!(!defaults.contains(&"claude-haiku-5-5"));
+    }
 }
