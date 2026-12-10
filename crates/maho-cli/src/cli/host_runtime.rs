@@ -797,9 +797,21 @@ pub async fn mount_agent_session_runtime(
         extension_ui,
         tool_runtime,
     } = request;
-    // Session-role policy (`memory_write`, `effect_tools`, `tools_exclude`): validated, unioned with
-    // what this session recorded on earlier opens, and enforced at construction - excluded names
-    // never register, and every extension (this open and each reload) sees the sticky effective context.
+    let recorded_entries = session_manager
+        .as_ref()
+        .map(|manager| manager.entries())
+        .unwrap_or_default();
+    let resolved_policy =
+        super::session_role_policy::resolve(&session_profile.session_context, &recorded_entries)?;
+    let bindings_before = super::session_role_policy::binding_count(&recorded_entries);
+    drop(recorded_entries);
+    let role_policy = resolved_policy.policy.clone();
+    let effective_context = role_policy.effective_context(&session_profile.session_context);
+    let session_profile = maho_ext_api::ExtensionSessionProfile {
+        session_context: effective_context,
+        ..session_profile
+    };
+    let exclude_tools = role_policy.excluded_tools(exclude_tools);
     let work_tools_requested =
         super::supervisor_work_tools::supervisor_work_tools_requested(&session_profile);
     let cwd = cwd.unwrap_or_else(|| config.cwd.clone());
@@ -960,6 +972,12 @@ pub async fn mount_agent_session_runtime(
         super::hook_sources::build_loaded_hook_sources(&launch_config, settings)
     });
     created.session.set_hook_sources(Some(hooks));
+    if role_policy.role_restricted() {
+        created
+            .session
+            .set_extension_command_gate(Some(role_policy.command_gate()));
+        created.session.set_user_bash_denied(true);
+    }
     let mut bindings = extension_bindings
         .map(|factory| factory(&created.session))
         .unwrap_or_default();
@@ -978,17 +996,45 @@ pub async fn mount_agent_session_runtime(
             ..bindings
         })
         .await;
-    // Every builtin and extension tool has registered by now: an exclusion that withheld nothing
-    // names no real tool. Check before recording, so a rejected open leaves no policy entry.
+    // Every builtin and extension tool has registered by now. Each check below runs before the
+    // policy is recorded, so a rejected open leaves no policy entry.
+    let registered: std::collections::BTreeSet<String> = created
+        .session
+        .get_all_tools()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    let unknown = role_policy.unknown_exclusions(
+        &resolved_policy.newly_requested,
+        &created.session.withheld_excluded_tool_names(),
+    );
+    if !unknown.is_empty() {
+        created.session.dispose().await;
+        return Err(format!(
+            "{}: tools_exclude names no registered tool: {}",
+            maho_rpc::rpc_types::RPC_ERROR_INVALID_SESSION_CONTEXT,
+            unknown.join(", ")
+        ));
+    }
+    let entries_after = created
+        .session
+        .with_session_manager(|manager| manager.entries());
+    // A restricted role needs the memory binding that carries it; a mnemopi-only setup (memory on,
+    // git engine off) has no binding to write and is served by the exclusions alone.
+    if role_policy.role_restricted()
+        && !role_policy.binding_recorded(bindings_before, &entries_after)
+        && !(registered.contains("recall")
+            && !maho_memory::engine_session::Engine::new(Path::new(&cwd), &serde_json::Value::Null)
+                .is_on())
+    {
+        created.session.dispose().await;
+        return Err(role_policy.missing_binding_error());
+    }
+    let memory_identity = super::session_role_policy::newest_binding_identity(&entries_after);
+    drop(entries_after);
     // A requested role must actually be served: settings (`defaultTools`) or exclusions can filter
     // the builtin work tools, and a session without them must not open as a supervisor session.
     if work_tools_requested {
-        let registered: std::collections::BTreeSet<String> = created
-            .session
-            .get_all_tools()
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect();
         let missing: Vec<&str> = super::supervisor_work_tools::SUPERVISOR_WORK_TOOL_NAMES
             .into_iter()
             .filter(|name| !registered.contains(*name))
@@ -1002,6 +1048,11 @@ pub async fn mount_agent_session_runtime(
             ));
         }
     }
+    if let Some(data) = resolved_policy.record {
+        created.session.with_session_manager_mut(|manager| {
+            manager.append_custom(super::session_role_policy::POLICY_ENTRY_TYPE, Some(data));
+        });
+    }
     let diagnostics = created.services.diagnostics.clone();
     let model_fallback_message = created.model_fallback_message.clone();
     let mut runtime = AgentSessionRuntime::new(
@@ -1012,6 +1063,15 @@ pub async fn mount_agent_session_runtime(
         Some(launch_config.launch_profile()),
     );
     runtime.set_project_trust_override(config.project_trust_override);
+    if role_policy.restricts() {
+        runtime.record_on_replacement(
+            super::session_role_policy::POLICY_ENTRY_TYPE,
+            role_policy.record_data(),
+        );
+    }
+    runtime.set_switch_guard(Some(Box::new(move |entries: &[serde_json::Value]| {
+        role_policy.switch_refusal(memory_identity.as_deref(), entries)
+    })));
     // senpi `projectTrustByCwd` and `createServices` for a replacement in another project: the shared cache
     // first, then this factory's resolution. Runtime-hosted replacements pass no `projectTrustContext`, so
     // senpi's context has `hasUI: false` (not the initial runtime): the extension event, the saved decision and

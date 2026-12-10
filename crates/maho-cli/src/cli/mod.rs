@@ -60,6 +60,7 @@ pub mod runtime;
 pub mod session_gateway;
 pub mod session_of_pid_command;
 pub mod session_picker;
+pub mod session_role_policy;
 pub mod setup;
 pub mod shared_host;
 pub mod skill_library;
