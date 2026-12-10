@@ -121,11 +121,22 @@ fn trusted_configs_merge_and_interpolate() {
     assert_eq!(result.servers["http"].transport, Some(Transport::Http));
 }
 #[test]
-fn claude_config_requires_opt_in() {
+fn claude_configs_import_by_default_and_an_empty_list_turns_them_off() {
+    // Given a Claude project config and no importConfigs setting
     let root = tempfile::tempdir().unwrap();
     write(
         &root.path().join(".mcp.json"),
         json!({"mcpServers":{"claude":{"command":"claude"}}}),
+    );
+
+    // Then the server is imported
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["claude"].source, McpServerSource::Claude);
+
+    // When importConfigs is an explicit empty list, then nothing is imported
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":[]}}),
     );
     assert!(
         load(root.path(), true, &BTreeMap::new())
@@ -133,6 +144,102 @@ fn claude_config_requires_opt_in() {
             .servers
             .is_empty()
     );
+}
+/// A Claude directory under `root` with one enabled user-scope plugin `demo` whose `.mcp.json`
+/// holds `servers`; returns (claude dir, install dir).
+fn plugin_with_servers(root: &Path, servers: Value) -> (std::path::PathBuf, std::path::PathBuf) {
+    let claude = root.join("claude");
+    let install = root.join("plugins/demo");
+    write(
+        &install.join(".claude-plugin/plugin.json"),
+        json!({"name":"demo"}),
+    );
+    write(&install.join(".mcp.json"), json!({ "mcpServers": servers }));
+    write(
+        &claude.join("plugins/installed_plugins.json"),
+        json!({"version":2,"plugins":{"demo@market":[{"scope":"user","installPath":install}]}}),
+    );
+    (claude, install)
+}
+fn load_with_claude_dir(root: &Path, claude: &Path) -> ResolvedMcpConfig {
+    load_mcp_config(LoadMcpConfigOptions {
+        cwd: &root.join("project"),
+        agent_dir: &root.join("agent"),
+        env: &BTreeMap::new(),
+        project_trusted: false,
+        home_dir: Some(&root.join("home")),
+        claude_config_dir: Some(claude),
+    })
+    .unwrap()
+}
+#[test]
+fn plugin_mcp_servers_are_namespaced_and_use_the_plugin_root() {
+    // Given (T14) plugin demo declaring srv with the plugin root placeholder, no importConfigs
+    let root = tempfile::tempdir().unwrap();
+    let (claude, install) = plugin_with_servers(
+        root.path(),
+        json!({"srv":{"command":"${CLAUDE_PLUGIN_ROOT}/srv"}}),
+    );
+
+    // When the MCP config loads (even in an untrusted project)
+    let result = load_with_claude_dir(root.path(), &claude);
+
+    // Then demo:srv is a Claude server from the plugin's .mcp.json running <install>/srv
+    let server = &result.servers["demo:srv"];
+    assert_eq!(server.source, McpServerSource::Claude);
+    assert_eq!(server.source_path, install.join(".mcp.json"));
+    assert_eq!(server.state, McpServerState::Enabled);
+    let command = server.config.as_ref().unwrap().command.clone().unwrap();
+    assert_eq!(
+        command,
+        format!("{}/srv", std::path::absolute(&install).unwrap().display())
+    );
+
+    // When importConfigs is an explicit empty list, then plugin servers are not loaded
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":[]}}),
+    );
+    assert!(
+        !load_with_claude_dir(root.path(), &claude)
+            .servers
+            .contains_key("demo:srv")
+    );
+}
+#[test]
+fn a_plugin_server_name_maps_to_a_valid_tool_name() {
+    // Given (T14) a tool of the plugin server demo:srv
+    let names = maho_ext_mcp::expose::naming::build_mcp_tool_names(
+        &[maho_ext_mcp::expose::naming::McpToolNameEntry {
+            server_name: "demo:srv".into(),
+            tool_name: "ping".into(),
+        }],
+        None,
+    );
+
+    // Then its tool name keeps only tool-name characters
+    assert_eq!(names, ["mcp_demo_srv_ping"]);
+}
+#[test]
+fn disabled_or_broken_plugin_servers_are_skipped() {
+    // Given a plugin server marked disabled
+    let root = tempfile::tempdir().unwrap();
+    let (claude, install) = plugin_with_servers(
+        root.path(),
+        json!({"off":{"command":"off","disabled":true},"on":{"command":"on","disabled":false}}),
+    );
+
+    // Then only the enabled one loads
+    let result = load_with_claude_dir(root.path(), &claude);
+    assert!(!result.servers.contains_key("demo:off"));
+    assert!(result.servers.contains_key("demo:on"));
+
+    // When the plugin file is not valid JSON, then one diagnostic names the plugin and the load succeeds
+    fs::write(install.join(".mcp.json"), "{").unwrap();
+    let result = load_with_claude_dir(root.path(), &claude);
+    assert!(result.servers.is_empty());
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains("demo"));
 }
 #[test]
 fn explicit_sse_configuration_resolves_to_http() {
@@ -258,7 +365,10 @@ fn future_fields_round_trip() {
 #[test]
 fn callback_port_must_fit_tcp_range() {
     for port in [json!(-1), json!(65536), json!(1.5)] {
-        assert!(validate_raw(json!({"mcpServers":{"x":{"url":"https://example.test","oauth":{"callbackPort":port}}}})).is_err());
+        assert!(validate_raw(
+            json!({"mcpServers":{"x":{"url":"https://example.test","oauth":{"callbackPort":port}}}})
+        )
+        .is_err());
     }
 }
 #[test]

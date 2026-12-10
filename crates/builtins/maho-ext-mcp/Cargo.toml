@@ -37,6 +37,8 @@ maho-ext-host = { path = "../../maho-ext-host" }
 maho-ext-permission-system = { path = "../maho-ext-permission-system" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
+# Installed Claude Code plugins' `.mcp.json` servers (spec claude-code-compat §8).
+maho-ext-hooks = { path = "../maho-ext-hooks", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["process", "fs"] }

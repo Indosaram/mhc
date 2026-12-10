@@ -642,9 +642,15 @@ pub fn load_mcp_config(
         .map(Path::to_path_buf)
         .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
         .unwrap_or_default();
+    // Without injected locations the Claude directory honours CLAUDE_CONFIG_DIR, as Claude Code does.
     let claude_config_dir = options
         .claude_config_dir
         .map(Path::to_path_buf)
+        .or_else(|| {
+            options.home_dir.is_none().then(|| {
+                maho_ext_hooks::claude_plugins::ClaudeLocations::from_process_env().claude_dir
+            })
+        })
         .unwrap_or_else(|| home_dir.join(".claude"));
     let claude_user_path = home_dir.join(".claude.json");
     let claude_config_path = claude_config_dir.join(".mcp.json");
@@ -666,12 +672,20 @@ pub fn load_mcp_config(
         global.as_ref().and_then(|c| c.settings.as_ref()),
         project.as_ref().and_then(|c| c.settings.as_ref()),
     )?;
+    // An absent `importConfigs` imports the Claude configs; an explicit list is taken as written,
+    // so `[]` turns the import (and plugin servers) off.
     let import = preliminary
         .import_configs
         .as_ref()
-        .is_some_and(|i| i.iter().any(|v| v == "claude"));
+        .is_none_or(|i| i.iter().any(|v| v == "claude"));
     let mut claude_configs = Vec::new();
+    let mut plugin_servers = Vec::new();
     if import {
+        let locations = maho_ext_hooks::claude_plugins::ClaudeLocations {
+            claude_dir: claude_config_dir.clone(),
+            home: home_dir.clone(),
+        };
+        plugin_servers = plugin_mcp_servers(&locations, &options, &mut diagnostics);
         for (path, trusted) in [
             (&claude_user_path, true),
             (&claude_config_path, true),
@@ -717,6 +731,9 @@ pub fn load_mcp_config(
                 Some(options.agent_dir),
             )?,
         );
+    }
+    for server in plugin_servers {
+        result.servers.insert(server.name.clone(), server);
     }
     for (config, raw, path, trusted) in claude_configs {
         if trusted {
@@ -805,6 +822,80 @@ pub fn load_mcp_config(
         }
     }
     Ok(result)
+}
+/// MCP servers of the installed Claude Code plugins (`<install dir>/.mcp.json`), named
+/// `<plugin>:<server>`. Plugins are installed by the user, so their files load as trusted; a file
+/// that cannot be used is one diagnostic and the other plugins still load.
+fn plugin_mcp_servers(
+    locations: &maho_ext_hooks::claude_plugins::ClaudeLocations,
+    options: &LoadMcpConfigOptions<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<ResolvedMcpServer> {
+    let mut servers = Vec::new();
+    for plugin in maho_ext_hooks::claude_plugins::discover_plugins(locations, options.cwd).plugins {
+        let path = plugin.install_path.join(".mcp.json");
+        if !path.is_file() {
+            continue;
+        }
+        let skip = |diagnostics: &mut Vec<String>, reason: &str| {
+            diagnostics.push(format!(
+                "Skipped the MCP servers of Claude Code plugin {} ({}): {reason}",
+                plugin.name,
+                path.display()
+            ));
+        };
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()));
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(reason) => {
+                skip(diagnostics, &reason);
+                continue;
+            }
+        };
+        let Some(declared) = raw.get("mcpServers").and_then(Value::as_object) else {
+            skip(diagnostics, "no mcpServers object");
+            continue;
+        };
+        let mut enabled = serde_json::Map::new();
+        for (name, server) in declared {
+            let mut server = server.clone();
+            // `disabled` is Claude Code's switch; the mhc schema has no such key.
+            let disabled = server
+                .as_object_mut()
+                .and_then(|object| object.remove("disabled"))
+                .and_then(|value| value.as_bool());
+            if disabled != Some(true) {
+                enabled.insert(format!("{}:{name}", plugin.name), server);
+            }
+        }
+        let mut config = serde_json::json!({ "mcpServers": enabled });
+        maho_ext_hooks::claude_plugins::substitute_plugin_root(
+            &mut config,
+            &plugin.install_path.to_string_lossy(),
+        );
+        let resolved = match trusted_config(Some(config), options.env, &path) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                skip(diagnostics, &error.0);
+                continue;
+            }
+        };
+        for (name, declaration) in resolved.and_then(|c| c.mcp_servers).unwrap_or_default() {
+            match resolved_server(
+                name,
+                McpServerSource::Claude,
+                path.clone(),
+                normalize_server(declaration),
+                Some(options.agent_dir),
+            ) {
+                Ok(server) => servers.push(server),
+                Err(error) => skip(diagnostics, &error.0),
+            }
+        }
+    }
+    servers
 }
 fn merge_settings(
     first: Option<&McpSettings>,
