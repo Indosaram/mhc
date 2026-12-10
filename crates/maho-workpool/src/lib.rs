@@ -12,9 +12,11 @@
 //! - [`tool`]: the `workpool` tool's validation and response shapes.
 //! - [`bridge`]: extra worker tools executed in the parent's runtime.
 //! - [`extension`]: the `maho-task` addon, the session wiring and the task-backed host.
+//! - [`handles`]: workpool handles for eval cells (`handle(pool)`, `wait([pool])`).
 pub mod bridge;
 pub mod engine;
 pub mod extension;
+pub mod handles;
 pub mod host;
 pub mod model;
 pub mod store;
@@ -27,6 +29,7 @@ pub use engine::{
     AGGREGATE_MESSAGE_TYPE, CreateRequest, PoolEngine, PoolEvent, assignment_message, choose_idle,
 };
 pub use extension::{TaskHost, WorkerExtension, WorkpoolAddon};
+pub use handles::PoolHandles;
 pub use host::{StartedWorker, ToolCatalog, WorkerEntry, WorkerHost, WorkerIndex, WorkerStart};
 pub use model::{
     AgentSpec, AggregateState, Binding, ItemError, ItemStatus, PoolError, PoolItem, PoolMode,

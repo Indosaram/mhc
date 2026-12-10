@@ -1107,3 +1107,111 @@ async fn acceptance_25_extra_tool_checks() {
     e.push(S, &pool, items(&["a"])).unwrap();
     assert_eq!(fake.s().started[0].1.tools, vec!["lookup".to_owned()]);
 }
+
+// ---- eval handles (delegation-defaults.md §2.5, tests 12-13) -----------------------------------
+
+mod eval_handles {
+    use super::*;
+    use crate::handles::PoolHandles;
+    use maho_ext_api::{
+        EvalHandleCallContext, EvalHandleHost, EvalHandleKind, EvalHandleOutcome, EvalHandlePhase,
+        EvalHandleRef,
+    };
+
+    fn handle(pool_id: &str) -> EvalHandleRef {
+        EvalHandleRef {
+            kind: EvalHandleKind::Workpool,
+            id: pool_id.to_owned(),
+            run_epoch: 0,
+        }
+    }
+
+    fn owner() -> EvalHandleCallContext {
+        EvalHandleCallContext {
+            owner_session_id: S.to_owned(),
+            signal: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_open_pool_then_refused_until_close_delivers_the_aggregate() {
+        let (dir, fake) = (tempfile::tempdir().unwrap(), Fake::new());
+        let e = engine(&dir, &fake);
+        let handles = PoolHandles::new(e.clone());
+        let pool = e.create(S, &req("n", PoolMode::Fresh)).unwrap().pool_id;
+        e.push(S, &pool, items(&["a", "b"])).unwrap();
+
+        let open = handles.watch(vec![handle(&pool)], owner()).await;
+        assert_eq!(
+            open.err().and_then(|failure| failure.code).as_deref(),
+            Some("eval_pool_open")
+        );
+
+        let ids = fake.started_ids();
+        yields(&e, &pool, &ids[0], json!([{"key": "a", "data": {"v": 1}}]));
+        yields(&e, &pool, &ids[1], json!([{"key": "b", "data": {"v": 2}}]));
+        e.close(S, &pool).unwrap();
+
+        let watch = handles
+            .watch(vec![handle(&pool)], owner())
+            .await
+            .expect("watch after close");
+        assert_eq!(watch.initial[0].phase, EvalHandlePhase::Succeeded);
+        assert_eq!(watch.initial[0].host_status, "closing 2/2");
+        (watch.close)();
+        match handles.result(handle(&pool), owner()).await.unwrap() {
+            EvalHandleOutcome::Fulfilled { value, .. } => assert_eq!(
+                value,
+                json!([{"key": "a", "data": {"v": 1}}, {"key": "b", "data": {"v": 2}}])
+            ),
+            EvalHandleOutcome::Rejected { error, .. } => panic!("rejected: {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn given_an_errored_key_then_the_result_is_rejected_with_the_aggregate() {
+        let (dir, fake) = (tempfile::tempdir().unwrap(), Fake::new());
+        let e = engine(&dir, &fake);
+        let handles = PoolHandles::new(e.clone());
+        let pool = e.create(S, &req("n", PoolMode::Fresh)).unwrap().pool_id;
+        e.push(S, &pool, items(&["a", "b"])).unwrap();
+        let ids = fake.started_ids();
+        yields(&e, &pool, &ids[0], json!([{"key": "a", "data": 1}]));
+        yields(
+            &e,
+            &pool,
+            &ids[1],
+            json!([{"key": "b", "error": {"code": "bad_input", "message": "not a number"}}]),
+        );
+        e.close(S, &pool).unwrap();
+
+        match handles.result(handle(&pool), owner()).await.unwrap() {
+            EvalHandleOutcome::Rejected { error, .. } => {
+                assert_eq!(error.code, "eval_workpool_failed");
+                assert_eq!(
+                    error.details,
+                    Some(json!([
+                        {"key": "a", "data": 1},
+                        {"key": "b", "error": {"code": "bad_input", "message": "not a number"}},
+                    ]))
+                );
+            }
+            EvalHandleOutcome::Fulfilled { value, .. } => panic!("fulfilled: {value}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_workpool_handle_when_a_message_is_sent_then_the_operation_is_unsupported() {
+        let (dir, fake) = (tempfile::tempdir().unwrap(), Fake::new());
+        let e = engine(&dir, &fake);
+        let handles = PoolHandles::new(e.clone());
+        let pool = e.create(S, &req("n", PoolMode::Fresh)).unwrap().pool_id;
+        let sent = handles
+            .send(handle(&pool), "hello".to_owned(), owner())
+            .await;
+        assert_eq!(
+            sent.err().and_then(|failure| failure.code).as_deref(),
+            Some("eval_handle_operation_unsupported")
+        );
+    }
+}

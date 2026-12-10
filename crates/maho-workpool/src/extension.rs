@@ -10,6 +10,7 @@
 //!   shutdown, and serves extra-tool calls from workers.
 use crate::bridge::{self, CallRequest, CallResponse};
 use crate::engine::{AGGREGATE_MESSAGE_TYPE, PoolEngine};
+use crate::handles::PoolHandles;
 use crate::host::{
     BoxFuture, DeliveryDone, StartedWorker, ToolCatalog, ToolSpec, WorkerEntry, WorkerHost,
     WorkerIndex, WorkerStart,
@@ -18,8 +19,9 @@ use crate::model::{AgentSpec, PoolError, codes};
 use crate::store::PoolStore;
 use crate::tool::{self, Caller, TOOL_NAME, ToolOutcome};
 use maho_ext_api::{
-    AgentToolResult, CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, SendMessageOptions, ToolContent, ToolDefinition, ToolError, ToolResult,
+    AgentToolResult, CustomMessage, DeliverAs, EvalHandleKind, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionEvent, SendMessageOptions, SharedEvalHandleHost, ToolContent,
+    ToolDefinition, ToolError, ToolResult,
 };
 use maho_task::{AddonTool, TaskAddon, TaskManager, TaskScope, TaskStatus};
 use serde_json::{Value, json};
@@ -44,6 +46,8 @@ struct ParentRuntime {
 
 static RUNTIME: Mutex<Option<ParentRuntime>> = Mutex::new(None);
 static ENGINES: Mutex<Option<HashMap<PathBuf, PoolEngine>>> = Mutex::new(None);
+/// One workpool eval handle host per engine, so snapshot revisions persist across calls.
+static HANDLES: Mutex<Option<HashMap<PathBuf, Arc<PoolHandles>>>> = Mutex::new(None);
 
 fn runtime() -> Option<ParentRuntime> {
     lock(&RUNTIME).clone()
@@ -426,6 +430,24 @@ impl TaskAddon for WorkpoolAddon {
                 })
             }),
         }]
+    }
+
+    fn eval_handles(
+        &self,
+        kind: EvalHandleKind,
+        scope: &TaskScope,
+    ) -> Option<SharedEvalHandleHost> {
+        if kind != EvalHandleKind::Workpool {
+            return None;
+        }
+        let engine = self.engine(scope);
+        let root = scope.manager().state().root.clone();
+        let mut guard = lock(&HANDLES);
+        let handles = guard
+            .get_or_insert_with(HashMap::new)
+            .entry(root)
+            .or_insert_with(|| Arc::new(PoolHandles::new(engine)));
+        Some(Arc::clone(handles) as SharedEvalHandleHost)
     }
 }
 
