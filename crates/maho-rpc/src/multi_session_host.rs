@@ -911,6 +911,9 @@ impl HostCore {
             EFFECT_TOOLS_DENY_CAPABILITY,
             TOOLS_EXCLUDE_CAPABILITY,
             SUPERVISOR_WORK_TOOLS_CAPABILITY,
+            SUPERVISOR_SUBMIT_SCOPE_CAPABILITY,
+            SUPERVISOR_RECOMMEND_OPTION_CAPABILITY,
+            SUPERVISOR_SECRETARY_TOOLS_CAPABILITY,
             MEMORY_RECEIPTS_CAPABILITY,
             MEMORY_FORGET_CAPABILITY,
         ])
@@ -5268,6 +5271,9 @@ mod handoff_tests {
             "effect_tools_deny",
             "tools_exclude",
             "supervisor_work_tools",
+            "supervisor_submit_scope",
+            "supervisor_recommend_option",
+            "supervisor_secretary_tools",
             "memory_receipts",
             "memory_forget",
         ] {

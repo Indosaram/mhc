@@ -5,10 +5,23 @@
 //! waits for the hub's `supervisor.work_reply` extension request carrying the same request id; the
 //! wait ends on that reply or on the call's abort signal, never on a timer.
 //!
-//! The hub owns authority: actor, project, channel binding, source message and action grant are
-//! derived there, never taken from model arguments. No field is a URL, command, path or free-form
-//! JSON payload, so these tools cannot reach arbitrary HTTP or command execution, and owner actions
-//! (approve, pause, resume, cancel, teach, forget) are not model-callable.
+//! The hub owns authority: actor, channel binding, source message and action grant are derived
+//! there, never taken from model arguments; a submit's `project` and `cwd` are only hints the hub
+//! resolves against its own projects. No argument is free-form JSON: every tool takes a closed,
+//! typed object mirrored from the hub's payload structs, and unknown fields are refused.
+//!
+//! URLs, commands and paths appear only in the typed fields the hub defines for them, and nothing
+//! here fetches or runs them. A submit's done `checks` ([`checks`]: argv without a shell, a
+//! worktree-relative file hash or JSON field, an http(s) status/body, a merged pull request) are
+//! admitted and run by the hub itself; a secretary watch (`supervisor_watch`: a pull request, an
+//! http(s) URL, an absolute file, an argv without a shell, a mail sender or the calendar) is polled
+//! by the hub's own timer. A calendar event is only proposed (`calendar_propose_event`);
+//! `calendar_decide` relays the owner's decision, which the hub honours only when the owner's own
+//! later message names the proposal. Owner actions (approve work, pause, resume, cancel work, teach,
+//! forget) are not model-callable.
+mod checks;
+mod secretary;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +37,10 @@ use serde_json::{Value, json};
 pub const SUPERVISOR_WORK_TOOLS_PATH: &str = "<builtin:supervisor-work-tools>";
 pub const SUPERVISOR_SUBMIT_WORK_TOOL: &str = "supervisor_submit_work";
 pub const SUPERVISOR_WORK_STATUS_TOOL: &str = "supervisor_work_status";
+pub const SUPERVISOR_RECOMMEND_OPTION_TOOL: &str = "supervisor_recommend_option";
+pub use secretary::SECRETARY_TOOL_NAMES;
+/// The tools a supervisor work session cannot open without; the others register beside them and a
+/// client may exclude them (`tools_exclude`) without losing the role.
 pub const SUPERVISOR_WORK_TOOL_NAMES: [&str; 2] =
     [SUPERVISOR_SUBMIT_WORK_TOOL, SUPERVISOR_WORK_STATUS_TOOL];
 /// Extension RPC event carrying one typed request to the hub.
@@ -34,6 +51,11 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_REQUIREMENTS: usize = 20;
 const MAX_REQUIREMENT_CHARS: usize = 4_000;
 const MAX_GOAL_ID_CHARS: usize = 128;
+const MAX_PROJECT_CHARS: usize = 200;
+const MAX_CWD_CHARS: usize = 4_096;
+const MAX_QUESTION_ID_CHARS: usize = 128;
+const MAX_OPTION_INDEX: usize = 100;
+const MAX_REASON_CHARS: usize = 200;
 
 type Pending = Arc<Mutex<BTreeMap<String, tokio::sync::oneshot::Sender<Value>>>>;
 
@@ -61,6 +83,20 @@ struct SubmitWorkParams {
     requirements: Vec<String>,
     #[serde(default)]
     worker: Option<WorkerKind>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    checks: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecommendOptionParams {
+    question_id: String,
+    option_index: usize,
+    reason: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +117,19 @@ fn bounded(field: &str, value: &str, max: usize) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// A bounded id of ASCII letters, digits, `-`, `_`, `.` and `:`.
+fn identifier(field: &str, value: &str, max: usize) -> Result<String, String> {
+    let value = bounded(field, value, max)?;
+    if value.starts_with('.')
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+    {
+        return Err(format!("{field} must be an identifier"));
+    }
+    Ok(value)
+}
+
 fn submit_payload(params: Value) -> Result<Value, String> {
     let params: SubmitWorkParams =
         serde_json::from_value(params).map_err(|error| error.to_string())?;
@@ -94,9 +143,51 @@ fn submit_payload(params: Value) -> Result<Value, String> {
         .iter()
         .map(|item| bounded("requirement", item, MAX_REQUIREMENT_CHARS))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(
-        json!({"title":bounded("title", &params.title, MAX_TITLE_CHARS)?,"requirements":requirements,"worker":params.worker.unwrap_or(WorkerKind::Any)}),
-    )
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "title".into(),
+        json!(bounded("title", &params.title, MAX_TITLE_CHARS)?),
+    );
+    payload.insert(
+        "worker".into(),
+        json!(params.worker.unwrap_or(WorkerKind::Any)),
+    );
+    if let Some(project) = params.project.filter(|project| !project.trim().is_empty()) {
+        payload.insert(
+            "project".into(),
+            json!(bounded("project", &project, MAX_PROJECT_CHARS)?),
+        );
+    }
+    if let Some(cwd) = params.cwd.filter(|cwd| !cwd.trim().is_empty()) {
+        let cwd = bounded("cwd", &cwd, MAX_CWD_CHARS)?;
+        if !std::path::Path::new(&cwd).is_absolute() {
+            return Err("cwd must be an absolute path".into());
+        }
+        payload.insert("cwd".into(), json!(cwd));
+    }
+    let checks = checks::checks_payload(params.checks, requirements.len())?;
+    if !checks.is_empty() {
+        payload.insert("checks".into(), json!(checks));
+    }
+    payload.insert("requirements".into(), json!(requirements));
+    Ok(Value::Object(payload))
+}
+
+fn recommend_option_payload(params: Value) -> Result<Value, String> {
+    let params: RecommendOptionParams =
+        serde_json::from_value(params).map_err(|error| error.to_string())?;
+    if !(1..=MAX_OPTION_INDEX).contains(&params.option_index) {
+        return Err(format!("option_index must be 1 to {MAX_OPTION_INDEX}"));
+    }
+    let reason = bounded("reason", &params.reason, MAX_REASON_CHARS)?;
+    if reason.contains(['\n', '\r']) {
+        return Err("reason must be one line".into());
+    }
+    Ok(json!({
+        "questionId":identifier("question_id", &params.question_id, MAX_QUESTION_ID_CHARS)?,
+        "optionIndex":params.option_index,
+        "reason":reason,
+    }))
 }
 
 fn status_payload(params: Value) -> Result<Value, String> {
@@ -260,14 +351,30 @@ pub fn register_supervisor_work_tools(api: &mut ExtensionApi) -> Result<(), Exte
         api.runtime.clone(),
     ));
     let counter = Arc::new(AtomicU64::new(0));
+    for tool in work_tools() {
+        api.try_register_tool(work_tool(
+            tool,
+            emitter.clone(),
+            pending.clone(),
+            counter.clone(),
+        ))?;
+    }
+    Ok(())
+}
+
+/// Every work tool, in registration order: submit, status, recommend, then the secretary tools.
+fn work_tools() -> Vec<WorkTool> {
     let submit = WorkTool {
         name: SUPERVISOR_SUBMIT_WORK_TOOL,
         action: "submit",
-        description: "Submit an execution request to the supervisor hub. The hub derives the requester, project, source message and action grant, authorizes the work and dispatches it; this tool only describes the work. Returns the hub's persisted admission receipt.",
+        description: "Submit an execution request to the supervisor hub. The hub derives the requester, source message and action grant, resolves the project, authorizes the work and dispatches it; this tool only describes the work. Give every requirement one check the hub can run itself (`checks`, or inline as `<text> | check: <spec>`); a requirement without one is refused. Returns the hub's persisted admission receipt, or a question for the owner when the project or host is ambiguous (then call supervisor_recommend_option).",
         parameters: json!({"type":"object","additionalProperties":false,"required":["title","requirements"],"properties":{
             "title":{"type":"string","maxLength":MAX_TITLE_CHARS,"description":"Short title of the requested work."},
             "requirements":{"type":"array","minItems":1,"maxItems":MAX_REQUIREMENTS,"items":{"type":"string","maxLength":MAX_REQUIREMENT_CHARS},"description":"Verifiable requirements the work must satisfy."},
-            "worker":{"type":"string","enum":["mhc","pty","any"],"description":"Preferred worker kind; the hub decides."}}}),
+            "worker":{"type":"string","enum":["mhc","pty","any"],"description":"Preferred worker kind; the hub decides."},
+            "project":{"type":"string","maxLength":MAX_PROJECT_CHARS,"description":"Project name or repository basename the work belongs to, when the owner named one. A hint: one that names no single project is ignored and the owner is asked."},
+            "cwd":{"type":"string","maxLength":MAX_CWD_CHARS,"description":"Absolute working directory the work is about. A hint that only counts inside a project checkout."},
+            "checks":{"type":"array","maxItems":MAX_REQUIREMENTS,"items":checks::check_schema(),"description":"Done checks the hub runs itself, one per requirement (in order, or by `requirement` number). Prefer command, pr_merged, file_hash, json_field or http; owner_confirms only when nothing can run."}}}),
         payload: submit_payload,
     };
     let status = WorkTool {
@@ -278,15 +385,20 @@ pub fn register_supervisor_work_tools(api: &mut ExtensionApi) -> Result<(), Exte
             "goal_id":{"type":"string","maxLength":MAX_GOAL_ID_CHARS,"description":"Goal id from an earlier receipt; omit for the whole scope."}}}),
         payload: status_payload,
     };
-    for tool in [submit, status] {
-        api.try_register_tool(work_tool(
-            tool,
-            emitter.clone(),
-            pending.clone(),
-            counter.clone(),
-        ))?;
-    }
-    Ok(())
+    let recommend = WorkTool {
+        name: SUPERVISOR_RECOMMEND_OPTION_TOOL,
+        action: "recommend_option",
+        description: "Recommend one option of an owner question the hub asked for this conversation (a submit that needed a project or host choice). option_index is the 1-based option as the owner reads the list; reason is one line saying why. The owner still chooses; without this call the question recommends nothing.",
+        parameters: json!({"type":"object","additionalProperties":false,"required":["question_id","option_index","reason"],"properties":{
+            "question_id":{"type":"string","maxLength":MAX_QUESTION_ID_CHARS,"description":"questionId from the hub's question."},
+            "option_index":{"type":"integer","minimum":1,"maximum":MAX_OPTION_INDEX,"description":"1-based option number."},
+            "reason":{"type":"string","maxLength":MAX_REASON_CHARS,"description":"One line, why this option."}}}),
+        payload: recommend_option_payload,
+    };
+    [submit, status, recommend]
+        .into_iter()
+        .chain(secretary::secretary_tools())
+        .collect()
 }
 
 /// The always-assembled builtin factory; it registers nothing unless the session asks for it.
@@ -338,7 +450,12 @@ mod tests {
             .iter()
             .map(|tool| tool.definition.name.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(names, SUPERVISOR_WORK_TOOL_NAMES);
+        let expected = SUPERVISOR_WORK_TOOL_NAMES
+            .into_iter()
+            .chain([SUPERVISOR_RECOMMEND_OPTION_TOOL])
+            .chain(SECRETARY_TOOL_NAMES)
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
         assert!(
             work.registered
                 .rpc_handlers
@@ -360,8 +477,140 @@ mod tests {
             assert!(submit_payload(invalid.clone()).is_err(), "{invalid}");
         }
         assert_eq!(status_payload(json!({})).unwrap(), json!({"goalId":null}));
+        assert!(status_payload(json!({"goal_id":"g-1"})).is_ok());
         assert!(status_payload(json!({"goal_id":"../etc"})).is_err());
         assert!(status_payload(json!({"goal_id":"g-1","action":"approve"})).is_err());
+    }
+
+    /// Every tool sends the action name the hub's parser serves (`parse_work_call` and the
+    /// secretary `ACTIONS` table).
+    #[test]
+    fn tools_send_the_hub_action_names() {
+        let actions = work_tools()
+            .iter()
+            .map(|tool| tool.action)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            [
+                "submit",
+                "status",
+                "recommend_option",
+                "remind",
+                "watch",
+                "schedule",
+                "list_jobs",
+                "cancel_job",
+                "calendar_list",
+                "calendar_propose_event",
+                "calendar_decide"
+            ]
+        );
+    }
+
+    #[test]
+    fn submit_scope_hints_and_checks_map_to_the_hub_payload() {
+        let root = if cfg!(windows) { "C:\\repo" } else { "/repo" };
+        let sha = "A".repeat(64);
+        let payload = submit_payload(json!({
+            "title":"ship",
+            "requirements":["tests pass","pr merged","version bumped","report written","site up","looks right"],
+            "worker":"mhc",
+            "project":" ferryx ",
+            "cwd":root,
+            "checks":[
+                {"kind":"command","argv":["cargo","test"],"cwd":"crates/hub","timeout":120,"stdout_pattern":"test result: ok"},
+                {"kind":"pr_merged","repo":"acme/app","number":3},
+                {"kind":"json_field","path":"package.json","pointer":"/version","equals":"1.2.0"},
+                {"kind":"file_hash","path":"out/report.json","sha256":sha},
+                {"kind":"http","url":"https://example.com/health","status":200,"body_pattern":"ok"},
+                {"kind":"owner_confirms","question":"Does the page look right?"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            payload,
+            json!({
+                "title":"ship",
+                "requirements":["tests pass","pr merged","version bumped","report written","site up","looks right"],
+                "worker":"mhc",
+                "project":"ferryx",
+                "cwd":root,
+                "checks":[
+                    {"kind":"command","argv":["cargo","test"],"cwd":"crates/hub","timeout":120,"stdout_pattern":"test result: ok"},
+                    {"kind":"pr_merged","repo":"acme/app","number":3},
+                    {"kind":"json_field","path":"package.json","pointer":"/version","equals":"1.2.0"},
+                    {"kind":"file_hash","path":"out/report.json","sha256":"a".repeat(64)},
+                    {"kind":"http","url":"https://example.com/health","status":200,"body_pattern":"ok"},
+                    {"kind":"owner_confirms","question":"Does the page look right?"}
+                ]
+            })
+        );
+        assert_eq!(
+            submit_payload(json!({"title":"t","requirements":["a","b"],"checks":[
+                {"requirement":2,"kind":"pr_merged","repo":"acme/app","branch":"feat/x"},
+                {"requirement":1,"kind":"command","argv":["cargo","test"]}
+            ]}))
+            .unwrap()["checks"],
+            json!([
+                {"requirement":2,"kind":"pr_merged","repo":"acme/app","branch":"feat/x"},
+                {"requirement":1,"kind":"command","argv":["cargo","test"]}
+            ])
+        );
+        let old_shape =
+            submit_payload(json!({"title":"t","requirements":["r"],"project":" "})).unwrap();
+        assert_eq!(
+            old_shape,
+            json!({"title":"t","requirements":["r"],"worker":"any"})
+        );
+        for invalid in [
+            json!({"title":"t","requirements":["r"],"cwd":"relative/dir"}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":["sh","-c","cargo test"]}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":["cargo"],"timeout":121}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":["cargo"],"cwd":"../up"}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":[]}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":["cargo"],"shell":true}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"pr_merged","repo":"acme","number":1}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"pr_merged","repo":"acme/app","number":1,"branch":"b"}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"file_hash","path":"/tmp/out","sha256":"a".repeat(64)}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"file_hash","path":"out","sha256":"xyz"}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"json_field","path":"p.json","pointer":"version","equals":"1"}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"http","url":"ftp://example.com"}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"http","url":"https://example.com","status":700}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"owner_confirms","question":" "}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"closed","repo":"acme/app"}]}),
+            json!({"title":"t","requirements":["r"],"checks":["command [\"cargo\"]"]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"kind":"command","argv":["a"]},{"kind":"command","argv":["b"]}]}),
+            json!({"title":"t","requirements":["a","b"],"checks":[{"requirement":1,"kind":"command","argv":["a"]},{"kind":"command","argv":["b"]}]}),
+            json!({"title":"t","requirements":["a","b"],"checks":[{"requirement":1,"kind":"command","argv":["a"]},{"requirement":1,"kind":"command","argv":["b"]}]}),
+            json!({"title":"t","requirements":["r"],"checks":[{"requirement":0,"kind":"command","argv":["a"]}]}),
+        ] {
+            assert!(submit_payload(invalid.clone()).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn recommend_option_is_one_typed_line() {
+        assert_eq!(
+            recommend_option_payload(
+                json!({"question_id":"q-7","option_index":2,"reason":" ferryx owns that repo "})
+            )
+            .unwrap(),
+            json!({"questionId":"q-7","optionIndex":2,"reason":"ferryx owns that repo"})
+        );
+        for invalid in [
+            json!({"question_id":"q-7","option_index":0,"reason":"r"}),
+            json!({"question_id":"q-7","option_index":2,"reason":"two\nlines"}),
+            json!({"question_id":"q-7","option_index":2,"reason":"x".repeat(201)}),
+            json!({"question_id":"q 7","option_index":2,"reason":"r"}),
+            json!({"question_id":"q-7","option_index":2}),
+            json!({"question_id":"q-7","option_index":2,"reason":"r","approve":true}),
+        ] {
+            assert!(
+                recommend_option_payload(invalid.clone()).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -417,6 +666,54 @@ mod tests {
             result.details,
             Some(json!({"goalId":"g-1","state":"ready"}))
         );
+    }
+
+    #[tokio::test]
+    async fn a_secretary_call_sends_its_hub_action_and_payload() {
+        let mut work = api(&[("supervisor_tools", "work")]);
+        let (seen, request) = tokio::sync::oneshot::channel::<Value>();
+        let seen = Mutex::new(Some(seen));
+        let _subscription = work.events.on(
+            "senpi:extension-rpc-event",
+            Arc::new(move |event| {
+                if event["name"] == SUPERVISOR_WORK_REQUEST_EVENT
+                    && let Some(seen) = seen.lock().unwrap_or_else(PoisonError::into_inner).take()
+                {
+                    let _ = seen.send(event["data"].clone());
+                }
+            }),
+        );
+        register_supervisor_work_tools(&mut work).unwrap();
+        let remind = work
+            .registered
+            .tools
+            .iter()
+            .find(|tool| tool.definition.name == secretary::SUPERVISOR_REMIND_TOOL)
+            .unwrap()
+            .definition
+            .execute
+            .clone();
+        let reply = work.registered.rpc_handlers[SUPERVISOR_WORK_REPLY_REQUEST].clone();
+        let call = tokio::spawn(async move {
+            remind(maho_ext_api::ToolCall {
+                id: "call",
+                params: json!({"text":"call mom","in_seconds":600}),
+                signal: Default::default(),
+                on_update: None,
+                context: None,
+            })
+            .await
+        });
+        let request = request.await.unwrap();
+        assert_eq!(
+            request,
+            json!({"requestId":request["requestId"],"sessionId":"","action":"remind","payload":{"text":"call mom","inSeconds":600}})
+        );
+        reply(json!({"requestId":request["requestId"],"ok":false,"error":{"code":"SECRETARY_INVALID","message":"no"}})).await.unwrap();
+        let Err(ToolError::Message(message)) = call.await.unwrap() else {
+            panic!("a rejected secretary call is a tool error");
+        };
+        assert!(message.contains("SECRETARY_INVALID"), "{message}");
     }
 
     #[tokio::test]
