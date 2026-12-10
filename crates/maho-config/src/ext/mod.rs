@@ -1,5 +1,6 @@
 //! Host extensions: startup notices and hot reload of the harness configuration.
 
+pub mod advisories;
 pub mod hot_reload;
 pub mod notices;
 
