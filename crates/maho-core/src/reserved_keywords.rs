@@ -92,7 +92,7 @@ static RESERVED_KEYWORD_STEM: LazyLock<Regex> = LazyLock::new(|| {
 
 static INJECTED_BLOCK: LazyLock<FancyRegex> = LazyLock::new(|| {
     fancy(
-        r"(?i)<(omo-[a-z0-9-]+-pointer|ultrawork-mode|omo-ultrawork-(?:reminder|directive|mass))>[\s\S]*?</\1>",
+        r"(?i)<(omo-[a-z0-9-]+-(?:pointer|mode)|omo-senpi-ulw-(?:loop|execute(?:-continuation)?)|ultrawork-mode|omo-ultrawork-(?:reminder|directive|mass))>[\s\S]*?</\1>",
     )
 });
 static INLINE_CODE: LazyLock<FancyRegex> =
@@ -116,7 +116,7 @@ static URL_SPAN: LazyLock<FancyRegex> =
 // A keyword named only to forbid it is masked up to the next clause break.
 static NEGATED_INVOCATION: LazyLock<FancyRegex> = LazyLock::new(|| {
     fancy(
-        "(?i)(?<![A-Za-z0-9_])(?:do\\s+not|don['\u{2019}]t|dont|never)\\s+(?:load|use|run|invoke|start|trigger|arm|enable)(?![A-Za-z0-9_])[^.;:!?\\n]*?(?=[.;:!?\\n]|\\s(?:but|then|instead|however)(?![A-Za-z0-9_])|\\s[\u{2014}\u{2013}-]\\s|$)",
+        "(?i)(?<![A-Za-z0-9_])(?:do\\s+not|don['\u{2019}]t|dont|never)\\s+(?:load|use|run|invoke|start|trigger|arm|enable)(?![A-Za-z0-9_])[^.,;:!?\\n]*?(?=[.,;:!?\\n]|\\s(?:but|then|instead|however)(?![A-Za-z0-9_])|\\s[\u{2014}\u{2013}-]\\s|$)",
     )
 });
 static FENCE_START: LazyLock<Regex> = LazyLock::new(|| {
@@ -502,6 +502,42 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn injected_workflow_blocks_never_count_as_mentions() {
+        for text in [
+            "<omo-senpi-ulw-loop>an ulw loop run is open here</omo-senpi-ulw-loop>",
+            "<omo-senpi-ulw-execute>ulw plan rows remain</omo-senpi-ulw-execute>",
+            "<omo-senpi-ulw-execute-continuation>ulw plan next</omo-senpi-ulw-execute-continuation>",
+            "<omo-ulw-research-mode>ulw research now</omo-ulw-research-mode>",
+            "<omo-ulw-loop-pointer>ulw loop skill</omo-ulw-loop-pointer>",
+        ] {
+            assert!(
+                find_reserved_keyword_spans(text)
+                    .iter()
+                    .all(|span| !is_skill_keyword(span.keyword)),
+                "{text:?}"
+            );
+        }
+    }
+
+    fn is_skill_keyword(keyword: ReservedKeyword) -> bool {
+        matches!(
+            keyword,
+            ReservedKeyword::UlwPlan | ReservedKeyword::UlwLoop | ReservedKeyword::UlwResearch
+        )
+    }
+
+    #[test]
+    fn a_comma_ends_a_negated_clause() {
+        let spans = find_reserved_keyword_spans("don't use ulw-plan, run ulw-loop");
+        let keywords: Vec<ReservedKeyword> = spans
+            .iter()
+            .map(|span| span.keyword)
+            .filter(|keyword| is_skill_keyword(*keyword))
+            .collect();
+        assert_eq!(keywords, vec![ReservedKeyword::UlwLoop]);
     }
 
     /// Every pass applied, no gate: the behavior the gates must reproduce exactly.

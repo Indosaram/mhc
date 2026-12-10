@@ -16,6 +16,9 @@ maho-ext-hooks = { path = "../builtins/maho-ext-hooks", default-features = false
 maho-core = { path = "../maho-core" }
 maho-ai = { path = "../maho-ai" }
 maho-model-select = { path = "../maho-model-select" }
+maho-ultrawork = { path = "../maho-ultrawork" }
+maho-ulw-session = { path = "../maho-ulw-session" }
+regex.workspace = true
 
 [dev-dependencies]
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }

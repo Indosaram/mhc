@@ -113,6 +113,7 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// `--onboard`, the `onboarding_*` tools, `omo.onboarding.*` RPCs).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
+        factory("legacy-switches", super::legacy_switches::LegacySwitches),
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
             "config-hot-reload",
@@ -147,6 +148,10 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory(
             "claude-compat",
             maho_skills::ClaudeCompatExtension::from_env(),
+        ),
+        factory(
+            "skill-pointers",
+            maho_skills::SkillPointerExtension::from_env(),
         ),
         mit_keyword_factory(maho_config::process_env()),
         factory("mcp-builtins", super::builtin_mcp::extension()),
@@ -186,6 +191,15 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory(
             "app-toolkits",
             maho_browser::app_toolkits::AppToolkitsExtension::default(),
+        ),
+        factory("ulw-loop", maho_ulw_session::UlwLoopExtension::default()),
+        factory(
+            "ulw-execute-continuation",
+            maho_ulw_session::PlanContinuationExtension::default(),
+        ),
+        factory(
+            "claim-receipt",
+            maho_ultrawork::receipts::ReceiptCheckExtension::default(),
         ),
     ]
 }
@@ -1044,6 +1058,7 @@ mod mit_tests {
         assert_eq!(
             paths,
             [
+                "<builtin:legacy-switches>",
                 "<builtin:config-notices>",
                 "<builtin:config-hot-reload>",
                 "<builtin:model-profile>",
@@ -1057,6 +1072,7 @@ mod mit_tests {
                 "<builtin:git>",
                 "<builtin:skills>",
                 "<builtin:claude-compat>",
+                "<builtin:skill-pointers>",
                 "<builtin:ultrawork>",
                 "<builtin:mcp-builtins>",
                 "<builtin:git-bash>",
@@ -1070,7 +1086,10 @@ mod mit_tests {
                 "<builtin:eni>",
                 "<builtin:comment-checker>",
                 "<builtin:onboarding>",
-                "<builtin:app-toolkits>"
+                "<builtin:app-toolkits>",
+                "<builtin:ulw-loop>",
+                "<builtin:ulw-execute-continuation>",
+                "<builtin:claim-receipt>"
             ]
         );
     }

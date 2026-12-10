@@ -62,9 +62,28 @@ In either native build profile, add this to your user or project `omo.jsonc` to 
 
 The settings may also appear under `"[native]"` and in a named profile. Later config layers
 replace each list they specify, not the entire `keyword_detector` object. The launch flag
-`--ultrawork-disabled` can still disable activation regardless of the lists; the OmO build
-also has `--omo-senpi-ultrawork-disabled`. These settings do not block ordinary prompt
-delivery or explicit skill invocation.
+`--ultrawork-disabled` can still disable activation regardless of the lists;
+`--omo-senpi-ultrawork-disabled` is accepted as an alias of it. These settings do not block
+ordinary prompt delivery or explicit skill invocation.
+
+### Legacy OmO switches
+
+mhc accepts the OmO build's kill switches so existing scripts keep working. They are hidden from
+`mhc --help`. `--maho-omo-disabled`, or `OMO_SENPI_DISABLED=1` (exactly `1`), turns off the
+OmO-derived workflow layer: the ultrawork engine, ulw-loop and ulw-execute continuation, claim
+receipts and skill pointers. Core tools (task, memory, LSP, skills, MCP) stay on.
+
+| Legacy flag | Turns off | Current flag |
+| --- | --- | --- |
+| `--omo-senpi-ultrawork-disabled` | the ultrawork keyword engine | `--ultrawork-disabled` |
+| `--omo-senpi-ulw-loop-disabled` | automatic continuation of an open `mhc ulw-loop` run, its steer reminder and footer label | `--ulw-loop-disabled` |
+| `--omo-senpi-ulw-execute-continuation-disabled`, `--omo-senpi-start-work-continuation-disabled` | automatic continuation of an open ulw-execute plan (`.omo/boulder.json`) | `--ulw-execute-continuation-disabled` |
+| `--omo-senpi-claim-receipt-disabled` | the claim-receipt check | `--claim-receipt-disabled` |
+| `--omo-senpi-skill-pointers-disabled` | the `ulw plan` / `ulw loop` / `ulw research` skill hints | `--skill-pointers-disabled` |
+| any other `--omo-senpi-<name>-disabled` | nothing; a notice says the flag has no effect | - |
+
+`--omo-senpi-claim-receipt-nudge` (alias of `--claim-receipt-nudge`) shows a notice when an answer
+claims results that no check in the session backs; without it, the verdicts are only recorded.
 
 ## Session retention
 
@@ -151,7 +170,7 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 | `PI_OFFLINE` | `1`/`true`/`yes` disables startup network operations (same as `--offline`). |
 | `PI_PACKAGE_DIR` | Override the package directory (resources beside the executable). |
 | `MAHO_SKILLS_ROOT` | Override the builtin skills root (default `<executable dir>/skills`). Must be an absolute path to a readable directory; an invalid value is reported once and the default is used. `OMO_BUNDLED_SKILLS_DIR` and then `OMO_SENPI_SKILLS_ROOT` are accepted as older aliases when `MAHO_SKILLS_ROOT` is unset or empty. |
-| `OMO_SENPI_DISABLED` | Disable the OmO feature layer. |
+| `OMO_SENPI_DISABLED` | `1` (exactly) turns off the OmO-derived workflow layer: the ultrawork engine, ulw-loop and ulw-execute continuation, claim receipts and skill pointers. Core tools stay on. |
 | `PI_RULES_DISABLED`, `PI_RULES_MAX_RULE_CHARS`, `PI_RULES_MAX_RESULT_CHARS` | Builtin rules switch and size caps. |
 | `PI_TELEMETRY` | Override install telemetry when set to `1`/`true`/`yes` (force enable) or `0`/`false`/`no` (force disable), taking precedence over the `enableInstallTelemetry` setting. |
 | `DO_NOT_TRACK` | Standard privacy variable: `1`/`true`/`yes` disables all telemetry and usage event dispatch across all subsystems. |

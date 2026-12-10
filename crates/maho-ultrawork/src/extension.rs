@@ -85,6 +85,9 @@ impl Extension for UltraworkExtension {
             matches!(
                 runtime.get_flag(DISABLE_FLAG),
                 Some(FlagValue::Boolean(true))
+            ) || crate::switches::component_disabled(
+                &runtime,
+                &[crate::switches::LEGACY_ULTRAWORK_DISABLE_FLAG],
             )
         });
 

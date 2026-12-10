@@ -19,6 +19,7 @@ mod bare_command;
 pub mod claude_commands;
 pub mod commit_attribution;
 mod extension;
+pub mod pointers;
 mod prompt;
 pub mod root;
 mod tool;
@@ -26,6 +27,7 @@ mod tool;
 pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
 pub use claude_commands::ClaudeCompatExtension;
 pub use extension::SkillsExtension;
+pub use pointers::SkillPointerExtension;
 pub use prompt::filter_prompt;
 pub use root::{
     InvalidRoot, LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver,

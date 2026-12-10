@@ -9,6 +9,8 @@ build = "build.rs"
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
+maho-ai = { path = "../maho-ai" }
+maho-agent = { path = "../maho-agent" }
 regex.workspace = true
 serde_json.workspace = true
 
