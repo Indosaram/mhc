@@ -160,7 +160,7 @@ pub fn format_result(
     }
 }
 
-/// One-line status of a task (for `task_list` and progress text).
+/// One-line status of a task (for `task_output` and progress text).
 pub fn status_line(record: &TaskRecord) -> String {
     format!(
         "{}  {}  agent={}  model={}  runs={}{}  {}",
@@ -176,6 +176,96 @@ pub fn status_line(record: &TaskRecord) -> String {
         },
         record.description
     )
+}
+
+/// Longest activity excerpt in a task row.
+pub const ROW_ACTIVITY_CHARS: usize = 50;
+
+/// The name a person knows the task by: its name, else its description, else its id.
+pub fn display_label(record: &TaskRecord) -> &str {
+    record
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| Some(record.description.as_str()).filter(|text| !text.trim().is_empty()))
+        .unwrap_or(record.id.as_str())
+}
+
+/// Elapsed time as `<s>s`, `<m>m<ss>s` or `<h>h<mm>m`.
+pub fn format_elapsed(ms: u64) -> String {
+    let seconds = ms / 1_000;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+/// Spend as `$0.37`.
+pub fn format_spend(cost: f64) -> String {
+    format!("${cost:.2}")
+}
+
+/// The category (from `model_source`) or the model of a task, and whether a fallback chose it.
+fn route(record: &TaskRecord) -> (Option<String>, bool) {
+    let fallback = record.model_source.contains("fallback");
+    let category = record
+        .model_source
+        .strip_prefix("category:")
+        .map(|rest| rest.split(" (").next().unwrap_or(rest).trim().to_owned())
+        .filter(|name| !name.is_empty());
+    (category.or_else(|| record.model.clone()), fallback)
+}
+
+/// One detailed line per task for `/tasks` and `task_list` (task-integration.md §12.1); parts
+/// that are unknown are left out. `now_ms` is the clock for running tasks.
+pub fn task_row(record: &TaskRecord, now_ms: u64) -> String {
+    let label = display_label(record);
+    let mut parts = vec![if label == record.id {
+        label.to_owned()
+    } else {
+        format!("{label} ({})", record.id)
+    }];
+    parts.push(status_label(record));
+    parts.push(record.agent.clone());
+    let (route, fallback) = route(record);
+    if let Some(route) = route {
+        parts.push(route);
+    }
+    if fallback {
+        parts.push("fallback".to_owned());
+    }
+    parts.push(if record.background { "bg" } else { "fg" }.to_owned());
+    let running = record.status == TaskStatus::Running;
+    if running && let Some(pid) = record.pid {
+        parts.push(format!("pid:{pid}"));
+    }
+    parts.push(format!("runs:{}", record.runs));
+    if let Some(turns) = record.turns {
+        parts.push(format!("turns:{turns}"));
+    }
+    if let Some(tools) = record.tool_calls {
+        parts.push(format!("tools:{tools}"));
+    }
+    if let Some(cost) = record.cost_usd {
+        parts.push(format_spend(cost));
+    }
+    let end = if record.status.is_active() {
+        Some(now_ms)
+    } else {
+        record.finished_at_ms
+    };
+    if let Some(end) = end {
+        parts.push(format_elapsed(end.saturating_sub(record.started_at_ms)));
+    }
+    let mut row = parts.join("  ");
+    if running && let Some(activity) = record.activity.as_deref() {
+        row.push_str("  — ");
+        row.push_str(&crate::usage::truncate_chars(activity, ROW_ACTIVITY_CHARS));
+    }
+    row
 }
 
 #[cfg(test)]
@@ -225,5 +315,54 @@ mod tests {
     fn durations() {
         assert_eq!(format_duration(850), "850ms");
         assert_eq!(format_duration(245_000), "4m05s");
+    }
+
+    /// task-integration.md §12.2 test 2.
+    #[test]
+    fn given_a_running_task_with_live_counters_then_its_row_shows_them() {
+        let mut record = sample("Probe");
+        record.pid = Some(4711);
+        record.turns = Some(4);
+        record.tool_calls = Some(7);
+        record.cost_usd = Some(0.37);
+        record.activity = Some(format!("bash {}", "y".repeat(100)));
+        record.started_at_ms = 1_000;
+        let row = task_row(&record, 126_000);
+        for part in [
+            "pid:4711",
+            "turns:4",
+            "tools:7",
+            "$0.37",
+            "2m05s",
+            "— bash y",
+        ] {
+            assert!(row.contains(part), "{part} missing in {row}");
+        }
+        let excerpt = row.rsplit("— ").next().expect("excerpt");
+        assert!(excerpt.chars().count() <= ROW_ACTIVITY_CHARS, "{excerpt}");
+    }
+
+    /// task-integration.md §12.2 test 4.
+    #[test]
+    fn given_a_fallback_model_source_then_the_row_says_fallback() {
+        let mut record = sample("Q");
+        record.status = TaskStatus::Completed;
+        record.finished_at_ms = Some(7_201_000);
+        record.model_source = "category:quick (fallback)".into();
+        let row = task_row(&record, 0);
+        assert!(row.contains("quick"), "{row}");
+        assert!(row.contains("fallback"), "{row}");
+        assert!(row.contains("2h00m"), "{row}");
+        assert!(!row.contains("pid:"), "{row}");
+    }
+
+    #[test]
+    fn given_a_named_task_then_the_row_shows_the_label_and_the_id() {
+        let mut record = sample("Fix-2");
+        record.name = Some("Fix".into());
+        assert!(task_row(&record, 1).starts_with("Fix (Fix-2)"));
+        record.name = None;
+        record.description = String::new();
+        assert!(task_row(&record, 1).starts_with("Fix-2  running"));
     }
 }

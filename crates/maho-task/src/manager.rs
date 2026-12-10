@@ -14,6 +14,7 @@ use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
 use crate::steering::{ACT_ON_RECEIVED, Admission, Transcript, read_transcript};
 use crate::summary::format_result;
+use crate::usage::{REFRESH_INTERVAL, UsageTracker};
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,9 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// Like [`SettledCallback`], but hands back the [`SettledAck`] the settle waits for before waking
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
+
+/// Called with a record after this manager wrote it.
+pub type ChangeListener = Arc<dyn Fn(&TaskRecord) + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -102,6 +106,8 @@ pub struct TaskManager {
     slots: Option<Arc<tokio::sync::Semaphore>>,
     on_settled: Mutex<Option<SettledCallback>>,
     on_settled_ack: Mutex<Option<SettledAckCallback>>,
+    /// Record-write listeners by key (a key set again replaces its listener).
+    listeners: Mutex<HashMap<String, ChangeListener>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -162,7 +168,29 @@ impl TaskManager {
             slots,
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
+            listeners: Mutex::default(),
         })
+    }
+
+    /// Sets (or with `None` removes) the record-write listener stored under `key`.
+    pub fn set_change_listener(&self, key: &str, listener: Option<ChangeListener>) {
+        let mut listeners = lock(&self.listeners);
+        match listener {
+            Some(listener) => {
+                listeners.insert(key.to_owned(), listener);
+            }
+            None => {
+                listeners.remove(key);
+            }
+        }
+    }
+
+    /// Tells the listeners about a written record (called with no lock held).
+    fn changed(&self, record: &TaskRecord) {
+        let listeners: Vec<ChangeListener> = lock(&self.listeners).values().cloned().collect();
+        for listener in listeners {
+            listener(record);
+        }
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -198,12 +226,15 @@ impl TaskManager {
     /// Saves `record`, keeping the pending list stored on disk (the pending list is only changed
     /// through [`TaskManager::update`]).
     fn persist(&self, record: &TaskRecord) {
-        let _io = lock(&self.io);
         let mut record = record.clone();
-        if let Some(stored) = self.options.state.load(&record.id) {
-            record.pending_messages = stored.pending_messages;
+        {
+            let _io = lock(&self.io);
+            if let Some(stored) = self.options.state.load(&record.id) {
+                record.pending_messages = stored.pending_messages;
+            }
+            let _ = self.options.state.save(&record);
         }
-        let _ = self.options.state.save(&record);
+        self.changed(&record);
     }
 
     /// Loads, changes and saves the record of `id` under the record lock.
@@ -215,17 +246,21 @@ impl TaskManager {
         id: &str,
         change: impl FnOnce(&mut TaskRecord) -> T,
     ) -> Result<(TaskRecord, T), String> {
-        let _io = lock(&self.io);
-        let mut record = self
-            .options
-            .state
-            .load(id)
-            .ok_or_else(|| format!("Unknown task \"{id}\""))?;
-        let value = change(&mut record);
-        self.options
-            .state
-            .save(&record)
-            .map_err(|error| format!("cannot save the task record: {error}"))?;
+        let (record, value) = {
+            let _io = lock(&self.io);
+            let mut record = self
+                .options
+                .state
+                .load(id)
+                .ok_or_else(|| format!("Unknown task \"{id}\""))?;
+            let value = change(&mut record);
+            self.options
+                .state
+                .save(&record)
+                .map_err(|error| format!("cannot save the task record: {error}"))?;
+            (record, value)
+        };
+        self.changed(&record);
         Ok((record, value))
     }
 
@@ -378,10 +413,17 @@ impl TaskManager {
             pending_messages: Vec::new(),
             dropped_providers: Vec::new(),
             pid_started_at_ms: None,
+            cost_usd: None,
+            turns: None,
+            tool_calls: None,
+            input_tokens: None,
+            output_tokens: None,
+            activity: None,
         };
         state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.changed(&record);
         let prompt = compose_prompt(request.context.as_deref(), &request.task);
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
         Ok(record)
@@ -640,8 +682,10 @@ impl TaskManager {
             }
             record.pending_messages.clear();
             record.status = TaskStatus::Running;
+            record.reset_run_usage();
             let _ = state.save(&record);
         }
+        self.changed(&record);
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
@@ -692,22 +736,41 @@ impl TaskManager {
         let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
         let pid_writer = Arc::clone(&pid_slot);
         let task_id = record.id.clone();
-        let outcome = self
-            .options
-            .runner
-            .run(
-                &spec,
-                cancel,
-                Box::new(move |pid| {
-                    let spawned_at = now_ms();
-                    *lock(&pid_writer) = pid.map(|pid| (pid, spawned_at));
-                    let _ = self.update(&task_id, |r| {
-                        r.pid = pid;
-                        r.pid_started_at_ms = pid.map(|_| spawned_at);
-                    });
-                }),
-            )
-            .await;
+        let mut usage = UsageTracker::start(
+            &state.sessions_dir(),
+            &record.session_id,
+            record.cost_usd.unwrap_or(0.0),
+        );
+        let run = self.options.runner.run(
+            &spec,
+            cancel,
+            Box::new(move |pid| {
+                let spawned_at = now_ms();
+                *lock(&pid_writer) = pid.map(|pid| (pid, spawned_at));
+                let _ = self.update(&task_id, |r| {
+                    r.pid = pid;
+                    r.pid_started_at_ms = pid.map(|_| spawned_at);
+                });
+            }),
+        );
+        tokio::pin!(run);
+        // task-integration.md §2.2: the live counters are re-read at a bounded rate.
+        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        refresh.tick().await;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut run => break outcome,
+                _ = refresh.tick() => {
+                    if usage.poll() {
+                        let _ = self.update(&record.id, |stored| usage.apply(stored));
+                    }
+                }
+            }
+        };
+        usage.poll();
+        usage.apply(&mut record);
+        record.activity = None;
         let spawned = *lock(&pid_slot);
         record.pid = spawned.map(|(pid, _)| pid);
         record.pid_started_at_ms = spawned.map(|(_, at)| at);
@@ -784,9 +847,12 @@ impl TaskManager {
         record.hook_notes = notes;
         if record.status == TaskStatus::Cancelled {
             // Cancel is final: the pending list is dropped with it.
-            let _io = lock(&self.io);
-            record.pending_messages.clear();
-            let _ = self.options.state.save(&record);
+            {
+                let _io = lock(&self.io);
+                record.pending_messages.clear();
+                let _ = self.options.state.save(&record);
+            }
+            self.changed(&record);
         } else {
             self.persist(&record);
         }

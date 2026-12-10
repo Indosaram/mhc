@@ -146,8 +146,12 @@ pub fn bind_settled_batcher(
         } else {
             disk_output
         };
-        let (envelope, details) =
+        let (envelope, mut details) =
             build_capped_result_envelope(&state_dir, record, &raw, transport_limit);
+        // The transcript row shows the task's spend (task-integration.md §7.1).
+        if let (Some(cost), Some(map)) = (record.cost_usd, details.as_object_mut()) {
+            map.insert("cost_usd".into(), serde_json::json!(cost));
+        }
         let completion = ChildCompletion::new(&record.id, record.status.as_str(), envelope)
             .with_details(details);
         flusher.submit(completion, &outlet)

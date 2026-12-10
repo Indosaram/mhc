@@ -170,7 +170,12 @@ fn task_entry(task: &ChildCompletion) -> Value {
         .or_else(|| task.details.get("file_uri").and_then(Value::as_str));
     let truncated = task.details.get("spilled").and_then(Value::as_bool) == Some(true)
         || task.details.get("error").is_some();
-    json!({"task_id": task.id, "status": task.status, "file_uri": uri, "truncated": truncated})
+    let mut entry =
+        json!({"task_id": task.id, "status": task.status, "file_uri": uri, "truncated": truncated});
+    if let Some(cost) = task.details.get("cost_usd").and_then(Value::as_f64) {
+        entry["cost_usd"] = json!(cost);
+    }
+    entry
 }
 
 fn wake_details(inline: &[ChildCompletion], facts: WakeFacts<'_>) -> Value {
