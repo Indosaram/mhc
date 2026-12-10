@@ -108,7 +108,8 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// panes (`maho-team`); skill support (`maho-skills`: bundled root, `disabled_skills`, the `skill`
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
-/// (`maho-context-files`: `/init-deep`, session-start suggestion).
+/// (`maho-context-files`: `/init-deep`, session-start suggestion), and the post-edit comment
+/// checker (`maho-ext-pi-comment-checker` builtin).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
@@ -165,7 +166,23 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
+        factory("comment-checker", builtin_comment_checker()),
     ]
+}
+
+/// The default post-edit comment checker. It stands down when the user-installed
+/// `pi-comment-checker` port is active and honours `comment_checker.enabled` per working directory.
+fn builtin_comment_checker() -> maho_ext_pi_comment_checker::BuiltinCommentChecker {
+    let agent_dir = std::path::PathBuf::from(maho_core::config::get_agent_dir());
+    let user_port_installed = super::extension_registry::installed_user_extension_ids(&agent_dir)
+        .contains("pi-comment-checker");
+    let env = maho_config::process_env();
+    maho_ext_pi_comment_checker::BuiltinCommentChecker::from_env(
+        user_port_installed,
+        Arc::new(move |cwd: &std::path::Path| {
+            maho_ext_pi_comment_checker::builtin::enabled_in(&maho_config::load_native(cwd, &env).view)
+        }),
+    )
 }
 
 fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
@@ -1030,7 +1047,8 @@ mod mit_tests {
                 "<builtin:side-panel>",
                 "<builtin:feedback>",
                 "<builtin:x-search>",
-                "<builtin:eni>"
+                "<builtin:eni>",
+                "<builtin:comment-checker>"
             ]
         );
     }

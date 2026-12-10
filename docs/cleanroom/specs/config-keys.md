@@ -19,7 +19,7 @@ whole string must match.
   `legacy_migrations`. Unknown keys are removed with a diagnostic (config.md §4.4).
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
-  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp` (same shapes as top level,
+  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker` (same shapes as top level,
   all optional, no defaults inside the block).
 - `[opencode]`: object with arbitrary content (never interpreted by mhc).
 - `profiles.<name>`: may contain the same keys as a typed harness block **except `gateway`**, plus
@@ -524,6 +524,13 @@ Owner: Phase 3 (desktop/TUI side panel)
 - `side_panel.sections.tools` : boolean default=true
 - `side_panel.sections.files` : boolean default=true
 - `side_panel.sections.memory` : boolean default=true
+
+## `comment_checker`
+
+Owner: post-edit comment checker (`maho-ext-pi-comment-checker` builtin, spec `tool-integrations.md` §1)
+
+- `comment_checker` : object
+- `comment_checker.enabled` : boolean default=true
 
 ## Leak self-check
 

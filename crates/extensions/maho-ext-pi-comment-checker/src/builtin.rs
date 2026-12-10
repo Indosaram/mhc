@@ -1,0 +1,201 @@
+//! The post-edit comment checker every mhc session gets (builtin factory `comment-checker`).
+//!
+//! It reuses the user port's request extraction ([`crate::core`]) and runner ([`crate::cli`]) and
+//! finds or downloads the program through [`crate::checker::provision`]. When the user-installed
+//! `pi-comment-checker` port is active the builtin registers nothing, so no file is checked twice.
+
+use crate::checker::HookInput;
+use crate::cli::{RunResult, RunStatus, run_checker};
+use crate::core::{extract_comment_check_requests, to_hook_input};
+use maho_ext_api::{
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType,
+    ToolContent, ToolResultEventResult,
+};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Tool-hook status shown while the checker runs.
+pub const HOOK_STATUS: &str = "Checking new comments";
+
+pub type LocateFuture = Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>>;
+/// Finds (or downloads) the program; `None` leaves the checker inert for the session.
+pub type Locate = Arc<dyn Fn() -> LocateFuture + Send + Sync>;
+pub type RunFuture = Pin<Box<dyn Future<Output = RunResult> + Send>>;
+/// Runs the program on one hook payload.
+pub type Run = Arc<dyn Fn(HookInput, PathBuf) -> RunFuture + Send + Sync>;
+/// Whether `comment_checker.enabled` allows the checker for a working directory.
+pub type Enabled = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// `comment_checker.enabled` of a merged config view; on unless explicitly `false`.
+pub fn enabled_in(view: &Value) -> bool {
+    view.get("comment_checker")
+        .and_then(|section| section.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub struct BuiltinCommentChecker {
+    pub user_port_installed: bool,
+    pub enabled: Enabled,
+    pub locate: Locate,
+    pub run: Run,
+}
+
+impl BuiltinCommentChecker {
+    /// The process environment's lookup and download, with the stderr diagnostic sink.
+    pub fn from_env(user_port_installed: bool, enabled: Enabled) -> Self {
+        Self {
+            user_port_installed,
+            enabled,
+            locate: Arc::new(|| -> LocateFuture {
+                Box::pin(async {
+                    let mut locator = crate::checker::provision::Locator::from_env();
+                    locator.report = Arc::new(|line: &str| maho_ext_api::diagnostic(line));
+                    locator.locate().await
+                })
+            }),
+            run: Arc::new(|input: HookInput, binary: PathBuf| -> RunFuture {
+                Box::pin(async move { run_checker(&input, Some(&binary)).await })
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionState {
+    /// Resolved once per session; concurrent results wait for the single attempt.
+    binary: tokio::sync::OnceCell<Option<PathBuf>>,
+    /// Set after a checker failure: no more runs this session.
+    failed: AtomicBool,
+    /// Files that received feedback in the current turn.
+    reported: Mutex<HashSet<PathBuf>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn normalize(message: &str) -> String {
+    message.replace("\r\n", "\n").replace('\r', "\n").trim().to_owned()
+}
+
+fn failure_notice(result: &RunResult, binary: &Path) -> String {
+    let cause = result
+        .exit_code
+        .map_or_else(|| "it did not start".to_owned(), |code| format!("it exited with code {code}"));
+    let first_line = result
+        .stderr
+        .as_deref()
+        .and_then(|stderr| stderr.lines().map(str::trim).find(|line| !line.is_empty()))
+        .map(|line| format!(" ({line})"))
+        .unwrap_or_default();
+    format!(
+        "Comment checking is off for the rest of this session: {cause}{first_line}. Program: {}",
+        binary.display()
+    )
+}
+
+impl Extension for BuiltinCommentChecker {
+    fn register(&self, api: &mut ExtensionApi) {
+        if self.user_port_installed || !(self.enabled)(&api.cwd) {
+            return;
+        }
+        let state = Arc::new(SessionState::default());
+        let turn_state = Arc::clone(&state);
+        api.on(
+            EventKind::TurnStart,
+            Arc::new(move |_event, _ctx| {
+                lock(&turn_state.reported).clear();
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
+        let locate = Arc::clone(&self.locate);
+        let run = Arc::clone(&self.run);
+        api.on(
+            EventKind::ToolResult,
+            Arc::new(move |event, ctx| {
+                let state = Arc::clone(&state);
+                let locate = Arc::clone(&locate);
+                let run = Arc::clone(&run);
+                Box::pin(async move {
+                    let ExtensionEvent::ToolResult(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    if state.failed.load(Ordering::SeqCst) {
+                        return Ok(EventResult::None);
+                    }
+                    let pending: Vec<_> = {
+                        let reported = lock(&state.reported);
+                        extract_comment_check_requests(event)
+                            .into_iter()
+                            .map(|request| (ctx.cwd.join(&request.file_path), request))
+                            .filter(|(path, _)| !reported.contains(path))
+                            .collect()
+                    };
+                    if pending.is_empty() {
+                        return Ok(EventResult::None);
+                    }
+                    if let Some(update) = ctx.update_tool_hook_status.as_ref() {
+                        update(HOOK_STATUS);
+                    }
+                    let Some(binary) = state.binary.get_or_init(|| locate()).await.clone() else {
+                        return Ok(EventResult::None);
+                    };
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    let cwd = ctx.cwd.to_string_lossy().into_owned();
+                    let mut blocks = Vec::new();
+                    for (path, request) in pending {
+                        if lock(&state.reported).contains(&path) {
+                            continue;
+                        }
+                        let result =
+                            run(to_hook_input(&request, &session_id, &cwd), binary.clone()).await;
+                        if result.timed_out() {
+                            continue;
+                        }
+                        match result.status {
+                            RunStatus::Pass => {}
+                            RunStatus::Warning => {
+                                let message = normalize(&result.message);
+                                if !message.is_empty() {
+                                    blocks.push(ToolContent::text(format!(
+                                        "Comments added in {}:\n{message}",
+                                        path.display()
+                                    )));
+                                    lock(&state.reported).insert(path);
+                                }
+                            }
+                            RunStatus::Error | RunStatus::Missing => {
+                                if !state.failed.swap(true, Ordering::SeqCst) {
+                                    ctx.ui.notify(
+                                        &failure_notice(&result, &binary),
+                                        NotificationType::Warning,
+                                    );
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if blocks.is_empty() {
+                        return Ok(EventResult::None);
+                    }
+                    let mut content = event.content.clone();
+                    content.extend(blocks);
+                    Ok(EventResult::ToolResult(ToolResultEventResult {
+                        content: Some(content),
+                        details: None,
+                        is_error: None,
+                        usage: None,
+                    }))
+                })
+            }),
+        );
+    }
+}

@@ -24,6 +24,26 @@ pub enum DaemonMode {
     },
 }
 
+/// Daemon links when the `mhc-lsp` sibling exists and `MHC_LSP_DAEMON` does not disable them;
+/// in-process servers otherwise (always on non-unix hosts).
+#[cfg(unix)]
+pub fn default_daemon_mode() -> DaemonMode {
+    match crate::daemon::daemon_binary() {
+        Some(binary) => DaemonMode::Auto {
+            binary,
+            socket: crate::daemon::default_socket_path(),
+        },
+        None => DaemonMode::Off,
+    }
+}
+
+/// Daemon links when the `mhc-lsp` sibling exists and `MHC_LSP_DAEMON` does not disable them;
+/// in-process servers otherwise (always on non-unix hosts).
+#[cfg(not(unix))]
+pub fn default_daemon_mode() -> DaemonMode {
+    DaemonMode::Off
+}
+
 /// Pool settings.
 #[derive(Clone, Debug)]
 pub struct LspManagerOptions {

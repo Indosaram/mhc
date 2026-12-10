@@ -25,7 +25,40 @@ pub fn startup_process_env(
         next.insert("PI_OFFLINE".to_owned(), "1".to_owned());
         next.insert("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned());
     }
+    if !env.contains_key("PYTHONDONTWRITEBYTECODE") && !env.contains_key("PYTHONPYCACHEPREFIX") {
+        if let Some(prefix) = python_pycache_prefix(env) {
+            next.insert("PYTHONPYCACHEPREFIX".to_owned(), prefix);
+        }
+    }
     next
+}
+
+/// Where Python children keep their bytecode, so bundled skill scripts never write `__pycache__`
+/// into the install directory: `<user cache dir>/mhc/pycache`. `None` when no cache dir is known.
+fn python_pycache_prefix(env: &HashMap<String, String>) -> Option<String> {
+    let non_empty = |key: &str| env.get(key).filter(|value| !value.is_empty());
+    let cache_dir = if cfg!(windows) {
+        std::path::PathBuf::from(non_empty("LOCALAPPDATA").or_else(|| non_empty("APPDATA"))?)
+    } else if let Some(xdg) = non_empty("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        xdg
+    } else {
+        let home = std::path::PathBuf::from(non_empty("HOME")?);
+        if cfg!(target_os = "macos") {
+            home.join("Library").join("Caches")
+        } else {
+            home.join(".cache")
+        }
+    };
+    Some(
+        cache_dir
+            .join("mhc")
+            .join("pycache")
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// senpi `main.ts:944-945`: `applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy)`
@@ -122,6 +155,60 @@ mod tests {
         assert_eq!(
             next.get("PI_SKIP_VERSION_CHECK").map(String::as_str),
             Some("1")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn given_no_python_bytecode_vars_when_starting_then_pycache_prefix_points_at_the_user_cache() {
+        let next = startup_process_env(&[], &env(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/h")]));
+        assert_eq!(
+            next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
+            Some("/c/mhc/pycache")
+        );
+        let next = startup_process_env(&[], &env(&[("XDG_CACHE_HOME", "rel"), ("HOME", "/h")]));
+        assert_eq!(
+            next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
+            Some("/h/.cache/mhc/pycache")
+        );
+    }
+
+    #[test]
+    fn given_an_empty_user_pycache_prefix_when_starting_then_it_is_kept() {
+        let next = startup_process_env(
+            &[],
+            &env(&[
+                ("PYTHONPYCACHEPREFIX", ""),
+                ("XDG_CACHE_HOME", "/c"),
+                ("LOCALAPPDATA", "/c"),
+            ]),
+        );
+        assert_eq!(
+            next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn given_dont_write_bytecode_when_starting_then_no_pycache_prefix_is_added() {
+        let next = startup_process_env(
+            &[],
+            &env(&[
+                ("PYTHONDONTWRITEBYTECODE", "1"),
+                ("XDG_CACHE_HOME", "/c"),
+                ("LOCALAPPDATA", "/c"),
+            ]),
+        );
+        assert!(!next.contains_key("PYTHONPYCACHEPREFIX"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_local_app_data_on_windows_when_starting_then_pycache_prefix_is_under_it() {
+        let next = startup_process_env(&[], &env(&[("LOCALAPPDATA", r"C:\L")]));
+        assert_eq!(
+            next.get("PYTHONPYCACHEPREFIX").map(String::as_str),
+            Some(r"C:\L\mhc\pycache")
         );
     }
 
