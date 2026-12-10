@@ -15,14 +15,16 @@ use crate::computer::{
     default_python, install_daemon_script,
 };
 use crate::launch::{self, LaunchFeatures};
+use crate::native_desktop::{self, ComputerConfig, NativeDesktop};
 use crate::page::{SnapshotOptions, WaitUntil};
 use base64::Engine as _;
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ToolCall, ToolContent, ToolDefinition,
-    ToolError, ToolExecutionMode, ToolResult,
+    AutocompleteItem, EventKind, EventResult, Extension, ExtensionApi, NotificationType, ToolCall,
+    ToolContent, ToolDefinition, ToolError, ToolExecutionMode, ToolResult,
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -36,7 +38,7 @@ const VALUE_LIMIT: usize = 30_000;
 
 const BROWSER_DESCRIPTION: &str = "Drive a Chromium browser (headless by default) over the DevTools protocol.\n\nTypical loop: `open` a URL, `snapshot` to read the page as an accessibility tree whose interactive elements carry refs like `[ref=e12]`, then act on a ref (or a CSS selector) with `click`, `fill`, `select`, `hover`, `press`, `type` or `scroll`, and `snapshot` again to see the result. Refs come from the latest snapshot; after the page changes, take a new one. Pass `snapshot: true` on an action to get the fresh tree back in the same call.\n\nActions: open (start the browser if needed, open or reuse tab `name`, navigate to `url`), goto, back, forward, reload, snapshot, click, fill (replace a field's value), type (key-by-key into the focused element, or into `target` after focusing it), press (key or chord like `Enter`, `Control+a`), select (pick <select> options by value or label), hover, scroll (`dx`/`dy` pixels, default one screen down), screenshot (viewport, `full_page`, or one `target`; returned as an image and optionally saved to `path`), evaluate (JavaScript expression in the page; promises are awaited; the JSON value is returned), wait (for `target` to be visible, `text` to appear, or `timeout` seconds), tabs (list tabs), close (one tab, or `all: true` to close the browser).\n\nTabs are named (default `main`). JavaScript dialogs are accepted unless `dialogs: \"dismiss\"`. The browser stays open across calls until `close` or the end of the session.";
 
-const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot) and `desktop` (the host desktop or a Cua sandbox through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
+const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (the host desktop or a Cua sandbox through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
 
 /// Host settings for the tools.
 #[derive(Clone, Debug)]
@@ -48,6 +50,8 @@ pub struct BrowserExtension {
     pub python: String,
     /// Where the desktop daemon script is written.
     pub daemon_dir: PathBuf,
+    /// Native computer use on the bundled desktop engine.
+    pub computer: ComputerConfig,
 }
 
 fn env_var(key: &str) -> Option<String> {
@@ -89,6 +93,7 @@ impl BrowserExtension {
             cdp_url: env_var("MAHO_BROWSER_CDP_URL"),
             python: default_python(&env_var),
             daemon_dir: std::env::temp_dir().join("maho-computer"),
+            computer: ComputerConfig::default(),
         }
     }
 }
@@ -99,11 +104,13 @@ pub struct Session {
     cwd: PathBuf,
     browser: Option<Browser>,
     desktop: Option<DesktopDaemon>,
+    native: NativeDesktop,
 }
 
 impl Session {
     pub fn new(settings: BrowserExtension, cwd: &Path) -> Self {
         Self {
+            native: NativeDesktop::new(settings.computer.clone(), cwd),
             settings,
             cwd: cwd.to_path_buf(),
             browser: None,
@@ -119,6 +126,7 @@ impl Session {
         if let Some(mut desktop) = self.desktop.take() {
             desktop.shutdown();
         }
+        self.native.shutdown();
     }
 
     fn browser_or_start(&mut self, params: &Value) -> Result<&mut Browser, String> {
@@ -191,7 +199,7 @@ impl Session {
     }
 }
 
-fn str_param(params: &Value, key: &str) -> Option<String> {
+pub(crate) fn str_param(params: &Value, key: &str) -> Option<String> {
     params
         .get(key)
         .and_then(Value::as_str)
@@ -204,7 +212,7 @@ fn bool_param(params: &Value, key: &str) -> bool {
     params.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn number_param(params: &Value, key: &str) -> Option<f64> {
+pub(crate) fn number_param(params: &Value, key: &str) -> Option<f64> {
     params.get(key).and_then(Value::as_f64)
 }
 
@@ -229,7 +237,7 @@ fn timeout_param(params: &Value, default: Duration) -> Duration {
         })
 }
 
-fn clip(text: &str, limit: usize) -> String {
+pub(crate) fn clip(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
     }
@@ -262,12 +270,18 @@ impl Output {
         }
     }
 
-    fn into_result(self) -> ToolResult {
+    pub(crate) fn into_result(self) -> ToolResult {
         let mut content = Vec::new();
-        if let Some(png) = self.image_png {
+        if let Some(image) = self.image_png {
+            // The native engine degrades large captures to JPEG.
+            let mime_type = if image.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                "image/jpeg"
+            } else {
+                "image/png"
+            };
             content.push(ToolContent::Image {
-                data: base64::engine::general_purpose::STANDARD.encode(png),
-                mime_type: "image/png".into(),
+                data: base64::engine::general_purpose::STANDARD.encode(image),
+                mime_type: mime_type.into(),
             });
         }
         content.push(ToolContent::text(self.text));
@@ -653,7 +667,7 @@ fn point(params: &Value) -> Result<Point, String> {
     }
 }
 
-fn string_list(params: &Value, key: &str) -> Vec<String> {
+pub(crate) fn string_list(params: &Value, key: &str) -> Vec<String> {
     match params.get(key) {
         Some(Value::String(value)) => vec![value.clone()],
         Some(Value::Array(values)) => values
@@ -758,9 +772,18 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         .browser
         .as_mut()
         .is_some_and(|browser| browser.tab(&name).is_some());
-    let backend = str_param(params, "backend")
-        .unwrap_or_else(|| if has_tab { "browser" } else { "desktop" }.to_owned());
+    let backend = str_param(params, "backend").unwrap_or_else(|| {
+        if has_tab {
+            "browser"
+        } else if session.native.is_on() {
+            "native"
+        } else {
+            "desktop"
+        }
+        .to_owned()
+    });
     match (backend.as_str(), action.as_str()) {
+        ("native", _) => session.native.run(&action, params),
         ("browser", "status" | "sandbox_start" | "sandbox_stop" | "sandbox_list") => Err(format!(
             "`{action}` is a desktop backend action; pass backend: \"desktop\""
         )),
@@ -864,7 +887,7 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
             computer_actions(daemon, &action, params)
         }
         (other, _) => Err(format!(
-            "unknown computer backend {other:?}: use browser or desktop"
+            "unknown computer backend {other:?}: use browser, native or desktop"
         )),
     }
 }
@@ -918,8 +941,14 @@ fn computer_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "key", "sandbox_start", "sandbox_stop", "sandbox_list", "status"]},
-            "backend": {"type": "string", "enum": ["browser", "desktop"], "description": "default: browser when a browser tab is open, else desktop"},
+            "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "key", "sandbox_start", "sandbox_stop", "sandbox_list", "status", "windows", "displays", "capabilities", "ax_snapshot", "ax_query", "ax_element_at", "clipboard_read", "clipboard_write", "raise_window", "ax_click", "ax_set_value", "close"]},
+            "backend": {"type": "string", "enum": ["browser", "native", "desktop"], "description": "default: browser when a browser tab is open, else native when computer use is on, else desktop"},
+            "window": {"type": "string", "description": "native: window id (from windows) to target instead of the whole desktop"},
+            "ref": {"type": "string", "description": "native: accessibility element ref for ax_click/ax_set_value"},
+            "value": {"type": "string", "description": "native: text for ax_set_value or clipboard_write"},
+            "query": {"type": "object", "description": "native ax_query filter", "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "value": {"type": "string"}, "limit": {"type": "integer"}}},
+            "max_depth": {"type": "integer", "description": "native ax_snapshot depth limit"},
+            "timeout": {"type": "number", "description": "native: per-request timeout in seconds"},
             "name": {"type": "string", "description": "browser tab (default 'main')"},
             "x": {"type": "number"},
             "y": {"type": "number"},
@@ -988,9 +1017,68 @@ fn define(
     definition
 }
 
+const COMPUTER_ACTIONS_DESCRIPTION: &str = "Coordinate-only control of this machine's desktop through mhc's bundled desktop engine (available after the user runs /computer on). Actions: screenshot, click/double_click (`x`, `y`, `button`), move (`x`, `y`), drag (`x`, `y` to `to_x`, `to_y`), scroll (`scroll_x`/`scroll_y` in pixels at `x`, `y`; positive is right/down, one wheel notch is about 40 px), type (`text`), keypress (`keys`: keys pressed together), wait (`ms`), batch (`actions`: a list of the other actions, run in order, stopping at the first failure). `include_screenshot` captures the screen after the action; `timeout` limits each action in seconds. Coordinates are pixels of the latest screenshot. Fields an action does not use are refused with COMPUTER_INVALID_ARGUMENTS before any input.";
+
+fn computer_actions_schema() -> Value {
+    let step = json!({
+        "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "keypress", "wait"]},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
+        "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+        "to_x": {"type": "number"},
+        "to_y": {"type": "number"},
+        "scroll_x": {"type": "number"},
+        "scroll_y": {"type": "number"},
+        "text": {"type": "string"},
+        "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "ms": {"type": "integer", "minimum": 0},
+        "timeout": {"type": "number", "exclusiveMinimum": 0},
+        "include_screenshot": {"type": "boolean"}
+    });
+    let mut properties = step.clone();
+    properties["action"] = json!({"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "keypress", "wait", "batch"]});
+    properties["actions"] = json!({"type": "array", "items": {"type": "object", "properties": step, "required": ["action"]}});
+    json!({"type": "object", "properties": properties, "required": ["action"]})
+}
+
+async fn run_computer_actions(
+    session: Arc<Mutex<Session>>,
+    params: Value,
+) -> Result<ToolResult, ToolError> {
+    let job = move || {
+        session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .native
+            .run_cua(&params)
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle
+            .spawn_blocking(job)
+            .await
+            .map_err(|error| ToolError::Message(format!("computer_actions task failed: {error}"))),
+        Err(_) => Ok(job()),
+    }
+}
+
 /// The tool definitions over one session.
 pub fn tool_definitions(session: &Arc<Mutex<Session>>) -> Vec<ToolDefinition> {
-    vec![
+    let (native_on, cua_adapter) = {
+        let session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        (session.native.active_flag(), session.native.cua_adapter())
+    };
+    let mut computer = define(
+        session,
+        "computer",
+        "Computer",
+        COMPUTER_DESCRIPTION,
+        computer_schema(),
+        run_computer,
+    );
+    computer.permission_parser = Some(Arc::new(move |params: &Value, _cwd: &Path| {
+        native_desktop::computer_permission(params, native_on.load(Ordering::SeqCst))
+    }));
+    let mut definitions = vec![
         define(
             session,
             "browser",
@@ -999,15 +1087,93 @@ pub fn tool_definitions(session: &Arc<Mutex<Session>>) -> Vec<ToolDefinition> {
             browser_schema(),
             run_browser,
         ),
-        define(
-            session,
-            "computer",
-            "Computer",
-            COMPUTER_DESCRIPTION,
-            computer_schema(),
-            run_computer,
-        ),
-    ]
+        computer,
+    ];
+    if cua_adapter {
+        let shared = Arc::clone(session);
+        let mut actions = ToolDefinition::new(
+            "computer_actions",
+            COMPUTER_ACTIONS_DESCRIPTION,
+            computer_actions_schema(),
+            Arc::new(move |call: ToolCall<'_>| {
+                Box::pin(run_computer_actions(
+                    Arc::clone(&shared),
+                    call.params.clone(),
+                ))
+            }),
+        );
+        "Computer actions".clone_into(&mut actions.label);
+        actions.execution_mode = Some(ToolExecutionMode::Sequential);
+        actions.permission_parser = Some(Arc::new(|params: &Value, _cwd: &Path| {
+            native_desktop::cua_permission(params)
+        }));
+        definitions.push(actions);
+    }
+    definitions
+}
+
+fn computer_completions(prefix: &str) -> Vec<AutocompleteItem> {
+    let prefix = prefix.trim();
+    native_desktop::SUBCOMMANDS
+        .iter()
+        .filter(|word| word.starts_with(prefix))
+        .map(|word| AutocompleteItem {
+            value: (*word).to_owned(),
+            label: (*word).to_owned(),
+            description: None,
+        })
+        .collect()
+}
+
+/// `/computer on|off|status|stop|resume`, on hosts the desktop engine supports.
+fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session>>) {
+    if !session
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .native
+        .host_supported()
+    {
+        return;
+    }
+    let session = Arc::clone(session);
+    api.register_command_with_completions(
+        "computer",
+        Some("Native computer use: on, off, status, stop or resume".into()),
+        Some("on|off|status|stop|resume".into()),
+        Arc::new(move |args, ctx| {
+            let session = Arc::clone(&session);
+            let args = args.to_owned();
+            let session_dir = ctx.session_manager.get_session_dir();
+            Box::pin(async move {
+                let job = move || {
+                    session
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .native
+                        .command(&args, session_dir.as_deref())
+                };
+                let reply = match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => handle.spawn_blocking(job).await.unwrap_or_else(|error| {
+                        native_desktop::CommandReply::Warning(format!("/computer failed: {error}"))
+                    }),
+                    Err(_) => job(),
+                };
+                let kind = match &reply {
+                    native_desktop::CommandReply::Info(_) => NotificationType::Info,
+                    native_desktop::CommandReply::Warning(_) => NotificationType::Warning,
+                };
+                ctx.ui.notify(reply.text(), kind);
+                if !ctx.has_ui {
+                    maho_ext_api::diagnostic(reply.text());
+                }
+                Ok(())
+            })
+        }),
+        Arc::new(|prefix| {
+            let items = computer_completions(prefix);
+            Box::pin(async move { Ok(Some(items)) })
+        }),
+    );
 }
 
 impl Extension for BrowserExtension {
@@ -1018,6 +1184,8 @@ impl Extension for BrowserExtension {
                 maho_ext_api::diagnostic(&format!("browser: {error}"));
             }
         }
+        register_computer_command(api, &session);
+        crate::skill_bridge::register(api);
         api.on(
             EventKind::SessionShutdown,
             Arc::new(move |_event, _ctx| {
@@ -1056,6 +1224,7 @@ mod tests {
                 cdp_url: None,
                 python: "python3".into(),
                 daemon_dir: std::env::temp_dir().join("maho-computer-test"),
+                computer: ComputerConfig::default(),
             },
             Path::new("/tmp"),
         )
@@ -1147,5 +1316,81 @@ mod tests {
         );
         assert_eq!(result.content.len(), 2);
         assert_eq!(result.details, Some(json!({"w": 1})));
+    }
+
+    fn native_session(section: Value) -> Arc<Mutex<Session>> {
+        let mut settings = session().settings;
+        settings.computer = ComputerConfig {
+            load: Arc::new(move |_: &Path| -> Result<Option<Value>, Vec<String>> {
+                Ok(Some(section.clone()))
+            }),
+            host_supported: true,
+            ..ComputerConfig::default()
+        };
+        Arc::new(Mutex::new(Session::new(settings, Path::new("/tmp"))))
+    }
+
+    #[test]
+    fn computer_actions_is_offered_only_with_the_cua_adapter() {
+        // Given the CUA adapter is on
+        let names = |session: &Arc<Mutex<Session>>| -> Vec<String> {
+            tool_definitions(session)
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect()
+        };
+        // Then computer_actions joins the tools, and not otherwise
+        assert_eq!(
+            names(&native_session(json!({"cua_adapter": true}))),
+            ["browser", "computer", "computer_actions"]
+        );
+        assert_eq!(names(&native_session(json!({}))), ["browser", "computer"]);
+    }
+
+    #[test]
+    fn the_native_backend_is_refused_while_computer_use_is_disabled() {
+        // Given computer.enabled is false
+        let session = native_session(json!({"enabled": false}));
+        let mut session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        // When the agent asks for the native backend
+        let error = run_computer(
+            &mut session,
+            &json!({"action": "screenshot", "backend": "native"}),
+        )
+        .err()
+        .unwrap_or_default();
+        // Then the call is refused and names the setting
+        assert!(error.contains("computer.enabled"), "{error}");
+    }
+
+    #[test]
+    fn registration_adds_the_computer_command_and_the_bridge() {
+        let mut api = ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<browser-test>",
+                PathBuf::from("/tmp"),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            maho_ext_api::EventBus::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        );
+        let mut extension = session().settings;
+        extension.computer.host_supported = true;
+        extension.register(&mut api);
+        let tools: Vec<&str> = api
+            .registered
+            .tools
+            .iter()
+            .map(|tool| tool.definition.name.as_str())
+            .collect();
+        assert_eq!(tools, ["browser", "computer", "omo_browser_bridge"]);
+        assert!(
+            api.registered
+                .commands
+                .iter()
+                .any(|command| command.name == "computer")
+        );
+        assert!(api.registered.rpc_handlers.contains_key("omo.browser.stop"));
     }
 }

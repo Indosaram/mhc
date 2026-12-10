@@ -1,0 +1,1654 @@
+//! Native computer use on the shipped desktop engine (`senpi-desktop-engine`).
+//!
+//! Clean-room (method C) implementation of `docs/cleanroom/specs/tool-integrations.md` section 4
+//! with the owner answers in `docs/cleanroom/specs/omo-regressions-decisions.md`. The engine is
+//! driven through its MIT JSON-RPC 2.0 over NDJSON protocol (`crates/desktop/senpi-desktop-core`):
+//! one `--stdio` child per mhc session, started by `/computer on` and closed by `/computer off`
+//! or session shutdown.
+//!
+//! - [`ComputerSettings`]: the `computer` section of `omo.jsonc`, with its defaults.
+//! - [`EngineClient`]: request/response over the child's stdin/stdout; notifications update the
+//!   stop state.
+//! - [`NativeDesktop`]: the per-session state behind `/computer`, the `native` backend of the
+//!   `computer` tool and the `computer_actions` tool.
+//!
+//! The user-only rule: `stopPath.resume` is sent only by [`NativeDesktop::command`] for
+//! `/computer resume`; no tool path can resume a latched stop.
+use crate::extension::{Output, clip, number_param, str_param, string_list};
+use base64::Engine as _;
+use maho_ext_api::{ToolContent, ToolPermissionRequest, ToolResult};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+/// Packaged engine executable name (without the platform suffix).
+pub const ENGINE_BASENAME: &str = "senpi-desktop-engine";
+/// Audit file the engine writes inside the session directory.
+pub const AUDIT_FILE_NAME: &str = ".computer-audit.jsonl";
+/// The `/computer` subcommands.
+pub const SUBCOMMANDS: [&str; 5] = ["on", "off", "status", "stop", "resume"];
+pub const USAGE: &str = "Usage: /computer on|off|status|stop|resume";
+/// Error code of a `computer_actions` call refused before any input.
+pub const INVALID_ARGUMENTS: &str = "COMPUTER_INVALID_ARGUMENTS";
+/// `native` actions that only read; every other action is input (`exec`).
+pub const READ_ACTIONS: &[&str] = &[
+    "screenshot",
+    "windows",
+    "displays",
+    "capabilities",
+    "status",
+    "ax_snapshot",
+    "ax_query",
+    "ax_element_at",
+    "clipboard_read",
+];
+/// Message of an input action refused because the user stopped computer input.
+pub const USER_STOPPED: &str = "The user stopped computer input. Only the user can lift the stop (with /computer resume); wait for them instead of retrying or working around it.";
+const NOT_ON: &str =
+    "Native computer use is not on. Ask the user to run /computer on; tools cannot turn it on.";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// JSON-RPC code of the engine's `Suspended` error (`-32000 - ordinal 15`).
+const SUSPENDED_CODE: i64 = -32_015;
+
+/// Whether the host OS can run the desktop engine.
+pub fn host_supported() -> bool {
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
+}
+
+/// The default user stop chord on this OS.
+pub fn default_stop_chord() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "ctrl+alt+cmd+escape"
+    } else {
+        "ctrl+alt+shift+escape"
+    }
+}
+
+/// The `computer` section of `omo.jsonc` with its defaults applied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputerSettings {
+    pub enabled: bool,
+    pub display: String,
+    pub max_width: u64,
+    pub max_height: u64,
+    pub screenshot_max_bytes: u64,
+    pub stop_hotkey: String,
+    pub allow_host_relay_only_stop: bool,
+    pub macos_canary: String,
+    pub audit_log: bool,
+    pub screenshot_gc: bool,
+    pub screenshot_stale_ms: u64,
+    pub screenshot_scan_interval_ms: u64,
+    pub engine_path: Option<PathBuf>,
+    pub cua_adapter: bool,
+}
+
+impl Default for ComputerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: host_supported(),
+            display: "all".into(),
+            max_width: 3840,
+            max_height: 2400,
+            screenshot_max_bytes: 5_000_000,
+            stop_hotkey: default_stop_chord().into(),
+            allow_host_relay_only_stop: false,
+            macos_canary: "session".into(),
+            audit_log: true,
+            screenshot_gc: true,
+            screenshot_stale_ms: 43_200_000,
+            screenshot_scan_interval_ms: 1_800_000,
+            engine_path: None,
+            cua_adapter: false,
+        }
+    }
+}
+
+impl ComputerSettings {
+    /// Settings from an already validated `computer` section (`None`: all defaults).
+    pub fn from_section(section: Option<&Value>) -> Self {
+        let mut settings = Self::default();
+        let Some(section) = section else {
+            return settings;
+        };
+        let flag = |pointer: &str| section.pointer(pointer).and_then(Value::as_bool);
+        let number = |pointer: &str| section.pointer(pointer).and_then(Value::as_u64);
+        let text = |pointer: &str| {
+            section
+                .pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        if let Some(value) = flag("/enabled") {
+            settings.enabled = value;
+        }
+        if let Some(value) = text("/display") {
+            settings.display = value;
+        }
+        if let Some(value) = number("/max_width") {
+            settings.max_width = value;
+        }
+        if let Some(value) = number("/max_height") {
+            settings.max_height = value;
+        }
+        if let Some(value) = number("/screenshot_max_bytes") {
+            settings.screenshot_max_bytes = value;
+        }
+        if let Some(value) = text("/stop_hotkey") {
+            settings.stop_hotkey = value;
+        }
+        if let Some(value) = flag("/allow_host_relay_only_stop") {
+            settings.allow_host_relay_only_stop = value;
+        }
+        if let Some(value) = text("/macos_canary") {
+            settings.macos_canary = value;
+        }
+        if let Some(value) = flag("/audit_log/enabled") {
+            settings.audit_log = value;
+        }
+        if let Some(value) = flag("/screenshot_gc/enabled") {
+            settings.screenshot_gc = value;
+        }
+        if let Some(value) = number("/screenshot_gc/stale_ms") {
+            settings.screenshot_stale_ms = value;
+        }
+        if let Some(value) = number("/screenshot_gc/scan_interval_ms") {
+            settings.screenshot_scan_interval_ms = value;
+        }
+        settings.engine_path = text("/engine_path").map(PathBuf::from);
+        if let Some(value) = flag("/cua_adapter") {
+            settings.cua_adapter = value;
+        }
+        settings
+    }
+}
+
+/// The `session.open` parameters (the engine's `DesktopSessionOptions`) for `settings`.
+pub fn session_open_params(settings: &ComputerSettings, session_dir: Option<&Path>) -> Value {
+    let mut params = json!({
+        "display": settings.display,
+        "macosCanary": settings.macos_canary,
+        "allowHostRelayOnlyStop": settings.allow_host_relay_only_stop,
+        "artifactDir": std::env::temp_dir(),
+        "screenshotGc": {
+            // With collection off nothing is ever stale.
+            "staleMs": if settings.screenshot_gc { settings.screenshot_stale_ms } else { u64::MAX },
+            "scanIntervalMs": settings.screenshot_scan_interval_ms,
+        },
+        "captureCaps": {
+            "maxWidth": settings.max_width,
+            "maxHeight": settings.max_height,
+            "coordinateSafe": false,
+            "maxBytes": settings.screenshot_max_bytes,
+        },
+    });
+    if settings.audit_log
+        && let Some(dir) = session_dir
+    {
+        params["auditPath"] = json!(dir.join(AUDIT_FILE_NAME));
+    }
+    params
+}
+
+/// Where the engine executable was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineLocation {
+    /// `computer.engine_path`.
+    Configured(PathBuf),
+    /// Beside the running `mhc` executable.
+    BesideExecutable(PathBuf),
+    /// Not found; the paths tried, in order.
+    Missing(Vec<PathBuf>),
+}
+
+pub fn engine_file_name() -> String {
+    format!("{ENGINE_BASENAME}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// First hit: `configured` (must exist), then the engine beside the executable.
+pub fn locate_engine(configured: Option<&Path>, executable_dir: Option<&Path>) -> EngineLocation {
+    let mut tried = Vec::new();
+    if let Some(path) = configured {
+        if path.is_file() {
+            return EngineLocation::Configured(path.to_path_buf());
+        }
+        tried.push(path.to_path_buf());
+    }
+    if let Some(dir) = executable_dir {
+        let candidate = dir.join(engine_file_name());
+        if candidate.is_file() {
+            return EngineLocation::BesideExecutable(candidate);
+        }
+        tried.push(candidate);
+    }
+    EngineLocation::Missing(tried)
+}
+
+fn not_found_text(tried: &[PathBuf]) -> String {
+    let tried = if tried.is_empty() {
+        "no candidate path".to_owned()
+    } else {
+        tried
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "The desktop engine was not found (tried: {tried}). Reinstall mhc so that {} sits beside it, or set computer.engine_path.",
+        engine_file_name()
+    )
+}
+
+/// The engine's stdio streams (and its process, when it is one).
+pub struct EngineIo {
+    pub input: Box<dyn Write + Send>,
+    pub output: Box<dyn BufRead + Send>,
+    pub child: Option<Child>,
+}
+
+/// Starts an engine from its executable path.
+pub type EngineLauncher = Arc<dyn Fn(&Path) -> Result<EngineIo, String> + Send + Sync>;
+
+/// Reads the `computer` section for a session cwd: `Ok(None)` when absent, `Err` with the
+/// offending key paths when the section fails validation.
+pub type ComputerSettingsLoader =
+    Arc<dyn Fn(&Path) -> Result<Option<Value>, Vec<String>> + Send + Sync>;
+
+/// `senpi-desktop-engine --stdio` as a child process.
+pub fn spawn_engine(path: &Path) -> Result<EngineIo, String> {
+    let mut child = Command::new(path)
+        .arg("--stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
+    let input = child
+        .stdin
+        .take()
+        .ok_or("the engine's stdin is unavailable")?;
+    let output = child
+        .stdout
+        .take()
+        .ok_or("the engine's stdout is unavailable")?;
+    Ok(EngineIo {
+        input: Box::new(input),
+        output: Box::new(BufReader::new(output)),
+        child: Some(child),
+    })
+}
+
+/// Host wiring for native computer use.
+#[derive(Clone)]
+pub struct ComputerConfig {
+    pub load: ComputerSettingsLoader,
+    /// Directory of the running `mhc` executable (the engine is packaged beside it).
+    pub executable_dir: Option<PathBuf>,
+    pub launcher: EngineLauncher,
+    pub host_supported: bool,
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            load: Arc::new(|_: &Path| -> Result<Option<Value>, Vec<String>> { Ok(None) }),
+            executable_dir: std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            launcher: Arc::new(spawn_engine),
+            host_supported: host_supported(),
+        }
+    }
+}
+
+impl fmt::Debug for ComputerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputerConfig")
+            .field("executable_dir", &self.executable_dir)
+            .field("host_supported", &self.host_supported)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A failed engine request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngineError {
+    pub code: Option<i64>,
+    /// The engine's `data.code` (an `ErrorCode` name), when present.
+    pub engine_code: Option<String>,
+    pub message: String,
+}
+
+impl EngineError {
+    fn message(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            engine_code: None,
+            message: message.into(),
+        }
+    }
+
+    fn gone() -> Self {
+        Self::message("the desktop engine exited")
+    }
+
+    fn from_rpc(error: &Value) -> Self {
+        Self {
+            code: error.get("code").and_then(Value::as_i64),
+            engine_code: error
+                .pointer("/data/code")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("engine error")
+                .to_owned(),
+        }
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.code == Some(SUSPENDED_CODE) || self.engine_code.as_deref() == Some("Suspended")
+    }
+}
+
+type Reply = Result<Value, EngineError>;
+
+#[derive(Default)]
+struct Inbox {
+    pending: HashMap<u64, mpsc::Sender<Reply>>,
+    /// Latest `StopPathStatus` (from a reply or `stopPath.changed`).
+    stop: Option<Value>,
+    closed: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A JSON-RPC client over one engine's stdio.
+pub struct EngineClient {
+    input: Option<Box<dyn Write + Send>>,
+    inbox: Arc<Mutex<Inbox>>,
+    next_id: u64,
+    child: Option<Child>,
+    reader: Option<JoinHandle<()>>,
+    resume_token: String,
+    capabilities: Value,
+}
+
+impl EngineClient {
+    pub fn attach(io: EngineIo) -> Self {
+        let inbox = Arc::new(Mutex::new(Inbox::default()));
+        let reader_inbox = Arc::clone(&inbox);
+        let output = io.output;
+        let reader = std::thread::Builder::new()
+            .name("computer-engine".into())
+            .spawn(move || read_loop(output, &reader_inbox))
+            .ok();
+        Self {
+            input: Some(io.input),
+            inbox,
+            next_id: 0,
+            child: io.child,
+            reader,
+            resume_token: String::new(),
+            capabilities: Value::Null,
+        }
+    }
+
+    /// Sends one request and waits for its reply.
+    pub fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Reply {
+        self.next_id += 1;
+        let id = self.next_id;
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut inbox = lock(&self.inbox);
+            if inbox.closed {
+                return Err(EngineError::gone());
+            }
+            inbox.pending.insert(id, sender);
+        }
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if let Err(error) = self.write_line(&request) {
+            lock(&self.inbox).pending.remove(&id);
+            return Err(EngineError::message(format!(
+                "cannot write to the desktop engine: {error}"
+            )));
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.inbox).pending.remove(&id);
+                let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
+                let _ = self.write_line(&cancel);
+                Err(EngineError::message(format!(
+                    "{method} timed out after {:.0}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::gone()),
+        }
+    }
+
+    fn write_line(&mut self, message: &Value) -> std::io::Result<()> {
+        let input = self.input.as_mut().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "engine input closed")
+        })?;
+        let mut line = message.to_string();
+        line.push('\n');
+        input.write_all(line.as_bytes())?;
+        input.flush()
+    }
+
+    fn set_stop(&self, status: Value) {
+        lock(&self.inbox).stop = Some(status);
+    }
+
+    /// Latest stop status the engine reported.
+    pub fn stop_status(&self) -> Option<Value> {
+        lock(&self.inbox).stop.clone()
+    }
+
+    /// Whether the engine's output has ended.
+    pub fn exited(&self) -> bool {
+        lock(&self.inbox).closed
+    }
+
+    /// Closes the session, ends the engine and reports how it exited.
+    pub fn shutdown(mut self) -> Option<String> {
+        if !self.exited() {
+            let _ = self.call("session.close", json!({}), CLOSE_TIMEOUT);
+        }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        // End of input makes a stdio engine exit.
+        self.input = None;
+        let exit = self.child.take().map(reap);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        exit
+    }
+}
+
+impl Drop for EngineClient {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Waits for an engine whose input is closed, killing it after a grace period.
+fn reap(mut child: Child) -> String {
+    let deadline = std::time::Instant::now() + CLOSE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return describe_exit(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                return child
+                    .wait()
+                    .map(describe_exit)
+                    .unwrap_or_else(|error| format!("unknown ({error})"));
+            }
+        }
+    }
+}
+
+fn describe_exit(status: std::process::ExitStatus) -> String {
+    status.code().map_or_else(
+        || "killed by a signal".to_owned(),
+        |code| format!("code {code}"),
+    )
+}
+
+fn read_loop(mut output: Box<dyn BufRead + Send>, inbox: &Mutex<Inbox>) {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match output.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if let Some(method) = message.get("method").and_then(Value::as_str) {
+            if message.get("id").is_none() {
+                notification(method, message.get("params"), inbox);
+            }
+            continue;
+        }
+        let Some(id) = message.get("id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let reply = match message.get("error") {
+            Some(error) => Err(EngineError::from_rpc(error)),
+            None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
+        };
+        if let Some(sender) = lock(inbox).pending.remove(&id) {
+            let _ = sender.send(reply);
+        }
+    }
+    let mut inbox = lock(inbox);
+    inbox.closed = true;
+    inbox.pending.clear();
+}
+
+fn notification(method: &str, params: Option<&Value>, inbox: &Mutex<Inbox>) {
+    match method {
+        "stopPath.changed" => {
+            if let Some(status) = params {
+                lock(inbox).stop = Some(status.clone());
+            }
+        }
+        "engine.log" => {
+            let level = params
+                .and_then(|params| params.get("level"))
+                .and_then(Value::as_str)
+                .unwrap_or("info");
+            if level != "debug" {
+                let message = params
+                    .and_then(|params| params.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                maho_ext_api::diagnostic(&format!("computer engine [{level}]: {message}"));
+            }
+        }
+        // The engine writes its own audit file.
+        _ => {}
+    }
+}
+
+/// A `/computer` reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandReply {
+    Info(String),
+    Warning(String),
+}
+
+impl CommandReply {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Info(text) | Self::Warning(text) => text,
+        }
+    }
+}
+
+/// Per-session native computer use.
+pub struct NativeDesktop {
+    config: ComputerConfig,
+    settings: Result<ComputerSettings, Vec<String>>,
+    on: bool,
+    engine: Option<EngineClient>,
+    session_dir: Option<PathBuf>,
+    last_exit: Option<String>,
+    /// A latched stop mhc remembers across `/computer off`/`on` until the user resumes.
+    user_stop: Option<String>,
+    /// Latest capture frame per target, so pointer coordinates are screenshot pixels.
+    frames: HashMap<String, String>,
+    active: Arc<AtomicBool>,
+}
+
+impl NativeDesktop {
+    /// Reads the settings once, for the session at `cwd`.
+    pub fn new(config: ComputerConfig, cwd: &Path) -> Self {
+        let settings =
+            (config.load)(cwd).map(|section| ComputerSettings::from_section(section.as_ref()));
+        Self {
+            config,
+            settings,
+            on: false,
+            engine: None,
+            session_dir: None,
+            last_exit: None,
+            user_stop: None,
+            frames: HashMap::new(),
+            active: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn settings(&self) -> Option<&ComputerSettings> {
+        self.settings.as_ref().ok()
+    }
+
+    /// Whether `/computer` should be registered on this host.
+    pub fn host_supported(&self) -> bool {
+        self.config.host_supported
+    }
+
+    /// Whether `computer_actions` is offered.
+    pub fn cua_adapter(&self) -> bool {
+        self.settings()
+            .is_some_and(|settings| settings.enabled && settings.cua_adapter)
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Shared "computer use is on" flag (read by the permission parser without the session lock).
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active)
+    }
+
+    fn set_on(&mut self, on: bool) {
+        self.on = on;
+        self.active.store(on, Ordering::SeqCst);
+    }
+
+    fn unavailable(&self) -> Option<String> {
+        if !self.config.host_supported {
+            return Some("Computer use is not supported on this operating system (Linux, macOS and Windows only).".into());
+        }
+        match &self.settings {
+            Err(paths) => Some(format!(
+                "Computer use is unavailable because its settings are invalid: {}. Fix them in omo.jsonc and start a new session.",
+                paths.join(", ")
+            )),
+            Ok(settings) if !settings.enabled => Some(
+                "Computer use is turned off by computer.enabled = false. Set computer.enabled to true in omo.jsonc and start a new session.".into(),
+            ),
+            Ok(_) => None,
+        }
+    }
+
+    /// Runs `/computer <args>`. `session_dir` receives the audit file.
+    pub fn command(&mut self, args: &str, session_dir: Option<&Path>) -> CommandReply {
+        let word = args.trim();
+        let word = if word.is_empty() { "status" } else { word };
+        if !SUBCOMMANDS.contains(&word) {
+            return CommandReply::Warning(format!("Unknown /computer argument {word:?}. {USAGE}"));
+        }
+        if let Some(reason) = self.unavailable() {
+            return CommandReply::Warning(reason);
+        }
+        if let Some(dir) = session_dir {
+            self.session_dir = Some(dir.to_path_buf());
+        }
+        match word {
+            "on" => self.turn_on(),
+            "off" => self.turn_off(),
+            "stop" => self.stop_input(),
+            "resume" => self.resume_input(),
+            _ => self.status(),
+        }
+    }
+
+    fn chord(&self) -> String {
+        self.settings().map_or_else(
+            || default_stop_chord().to_owned(),
+            |settings| settings.stop_hotkey.clone(),
+        )
+    }
+
+    fn turn_on(&mut self) -> CommandReply {
+        if let Err(error) = self.ensure_engine() {
+            return CommandReply::Warning(error);
+        }
+        self.set_on(true);
+        let backend = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.capabilities.get("backend"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        let mut text = format!(
+            "Computer use is on (engine backend: {backend}). Press {} at any moment to stop computer input; only you can lift the stop, with /computer resume.",
+            self.chord()
+        );
+        if let Some(reason) = &self.user_stop {
+            text.push_str(&format!(
+                "\nInput is still stopped ({reason}); run /computer resume to allow it."
+            ));
+        }
+        CommandReply::Info(text)
+    }
+
+    fn turn_off(&mut self) -> CommandReply {
+        self.close_engine();
+        self.set_on(false);
+        let mut text = "Computer use is off.".to_owned();
+        if self.user_stop.is_some() {
+            text.push_str(" The input stop stays in place until you run /computer resume.");
+        }
+        CommandReply::Info(text)
+    }
+
+    fn close_engine(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            self.last_exit = engine.shutdown().or(self.last_exit.take());
+        }
+        self.frames.clear();
+    }
+
+    /// Starts the engine session unless one is running.
+    fn ensure_engine(&mut self) -> Result<(), String> {
+        if self.engine.as_ref().is_some_and(|engine| !engine.exited()) {
+            return Ok(());
+        }
+        self.close_engine();
+        let settings = self
+            .settings
+            .clone()
+            .map_err(|paths| format!("computer settings are invalid: {}", paths.join(", ")))?;
+        let path = match locate_engine(
+            settings.engine_path.as_deref(),
+            self.config.executable_dir.as_deref(),
+        ) {
+            EngineLocation::Configured(path) | EngineLocation::BesideExecutable(path) => path,
+            EngineLocation::Missing(tried) => return Err(not_found_text(&tried)),
+        };
+        let io = (self.config.launcher)(&path)?;
+        let mut engine = EngineClient::attach(io);
+        if let Err(error) = open_session(&mut engine, &settings, self.session_dir.as_deref()) {
+            self.last_exit = engine.shutdown();
+            return Err(format!(
+                "The desktop engine did not start: {}",
+                error.message
+            ));
+        }
+        if self.user_stop.is_some() {
+            // Re-latch the stop the user has not lifted yet.
+            if let Ok(status) =
+                engine.call("stopPath.stop", json!({"source": "api"}), REQUEST_TIMEOUT)
+            {
+                engine.set_stop(status);
+            }
+        }
+        self.engine = Some(engine);
+        Ok(())
+    }
+
+    fn engine_state(&mut self) -> String {
+        match self.engine.as_ref().map(EngineClient::exited) {
+            Some(false) => "running".into(),
+            Some(true) => {
+                self.close_engine();
+                format!(
+                    "exited ({})",
+                    self.last_exit.as_deref().unwrap_or("unknown status")
+                )
+            }
+            None => match &self.last_exit {
+                Some(exit) => format!("not running (last exit: {exit})"),
+                None => "not started".into(),
+            },
+        }
+    }
+
+    fn status(&mut self) -> CommandReply {
+        let mut lines = vec![
+            "Computer use: enabled".to_owned(),
+            format!("State: {}", if self.on { "on" } else { "off" }),
+            format!("Engine: {}", self.engine_state()),
+        ];
+        let settings = self.settings.clone().unwrap_or_default();
+        let location = locate_engine(
+            settings.engine_path.as_deref(),
+            self.config.executable_dir.as_deref(),
+        );
+        let missing = match &location {
+            EngineLocation::Configured(path) => {
+                lines.push(format!(
+                    "Engine path: {} (from computer.engine_path)",
+                    path.display()
+                ));
+                false
+            }
+            EngineLocation::BesideExecutable(path) => {
+                lines.push(format!("Engine path: {} (beside mhc)", path.display()));
+                false
+            }
+            EngineLocation::Missing(tried) => {
+                lines.push(not_found_text(tried));
+                true
+            }
+        };
+        let mut status = None;
+        if let Some(engine) = self.engine.as_mut() {
+            if let Ok(fresh) = engine.call("stopPath.status", json!({}), REQUEST_TIMEOUT) {
+                engine.set_stop(fresh);
+            }
+            status = engine.stop_status();
+        }
+        let kind = status
+            .as_ref()
+            .and_then(|status| status.get("stopPath"))
+            .and_then(Value::as_str)
+            .unwrap_or("none");
+        lines.push(format!(
+            "Stop path: {kind}{}; stop chord {}",
+            if self.engine.is_none() {
+                " (engine not running)"
+            } else {
+                ""
+            },
+            self.chord()
+        ));
+        if let Some(status) = &status
+            && status.get("suspended").and_then(Value::as_bool) == Some(true)
+            && self.user_stop.is_none()
+        {
+            self.user_stop = Some(stop_reason(status));
+        }
+        match &self.user_stop {
+            Some(reason) => lines.push(format!(
+                "Input: stopped ({reason}); run /computer resume to allow it"
+            )),
+            None => lines.push("Input: not stopped".into()),
+        }
+        if cfg!(target_os = "macos") {
+            lines.push(self.macos_permissions());
+        }
+        let text = lines.join("\n");
+        if missing {
+            CommandReply::Warning(text)
+        } else {
+            CommandReply::Info(text)
+        }
+    }
+
+    fn macos_permissions(&self) -> String {
+        let Some(capabilities) = self
+            .engine
+            .as_ref()
+            .map(|engine| &engine.capabilities)
+            .filter(|capabilities| capabilities.is_object())
+        else {
+            return "macOS permissions (Screen Recording, Accessibility): unknown until /computer on".into();
+        };
+        let granted = |key: &str| capabilities.get(key).and_then(Value::as_str) == Some("granted");
+        let mut missing = Vec::new();
+        if !granted("capturePermission") {
+            missing.push("Screen Recording");
+        }
+        if !granted("axPermission") || !granted("inputPermission") {
+            missing.push("Accessibility");
+        }
+        if missing.is_empty() {
+            "macOS permissions: Screen Recording and Accessibility granted".into()
+        } else {
+            format!(
+                "macOS permissions missing: {} (grant them to the app you launch mhc from)",
+                missing.join(", ")
+            )
+        }
+    }
+
+    fn stop_input(&mut self) -> CommandReply {
+        if let Some(engine) = self.engine.as_mut().filter(|engine| !engine.exited()) {
+            match engine.call("stopPath.stop", json!({"source": "api"}), REQUEST_TIMEOUT) {
+                Ok(status) => engine.set_stop(status),
+                Err(error) => {
+                    return CommandReply::Warning(format!(
+                        "Could not stop computer input: {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+        self.user_stop
+            .get_or_insert_with(|| "stopped with /computer stop".into());
+        CommandReply::Info(
+            "Computer input is stopped. The agent cannot lift the stop; run /computer resume when you want to allow input again.".into(),
+        )
+    }
+
+    fn resume_input(&mut self) -> CommandReply {
+        let engine_latched = self
+            .engine
+            .as_ref()
+            .and_then(EngineClient::stop_status)
+            .is_some_and(|status| status.get("suspended").and_then(Value::as_bool) == Some(true));
+        if self.user_stop.is_none() && !engine_latched {
+            return CommandReply::Info("Nothing to resume: computer input is not stopped.".into());
+        }
+        if let Some(engine) = self.engine.as_mut().filter(|engine| !engine.exited()) {
+            let token = engine.resume_token.clone();
+            match engine.call("stopPath.resume", json!({"token": token}), REQUEST_TIMEOUT) {
+                Ok(status) => engine.set_stop(status),
+                Err(error) => {
+                    return CommandReply::Warning(format!(
+                        "Could not resume computer input: {}",
+                        error.message
+                    ));
+                }
+            }
+        }
+        self.user_stop = None;
+        CommandReply::Info("Computer input is resumed.".into())
+    }
+
+    /// Refuses input while a stop is latched (asks the engine for its current state).
+    fn input_guard(&mut self) -> Result<(), String> {
+        if self.user_stop.is_some() {
+            return Err(USER_STOPPED.into());
+        }
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or("the desktop engine is not running")?;
+        let status = engine
+            .call("stopPath.status", json!({}), REQUEST_TIMEOUT)
+            .map_err(|error| error.message)?;
+        engine.set_stop(status.clone());
+        if status.get("suspended").and_then(Value::as_bool) == Some(true) {
+            self.user_stop = Some(stop_reason(&status));
+            return Err(USER_STOPPED.into());
+        }
+        Ok(())
+    }
+
+    /// Runs one `native` backend action of the `computer` tool.
+    pub fn run(&mut self, action: &str, params: &Value) -> Result<Output, String> {
+        if let Some(reason) = self.unavailable() {
+            return Err(reason);
+        }
+        if !self.on {
+            return Err(NOT_ON.into());
+        }
+        if action == "close" {
+            self.close_engine();
+            return Ok(text_output(
+                "Closed the desktop engine session. Computer use stays on; the next native action starts a new session.",
+            ));
+        }
+        self.ensure_engine()?;
+        if !READ_ACTIONS.contains(&action) {
+            self.input_guard()?;
+        }
+        let target = str_param(params, "window").unwrap_or_else(|| "desktop".to_owned());
+        let timeout = number_param(params, "timeout")
+            .filter(|seconds| *seconds > 0.0)
+            .map_or(REQUEST_TIMEOUT, |seconds| {
+                Duration::from_secs_f64(seconds.min(300.0))
+            });
+        let frames = &mut self.frames;
+        let engine = self
+            .engine
+            .as_mut()
+            .ok_or("the desktop engine is not running")?;
+        let outcome = engine_action(engine, frames, action, &target, params, timeout);
+        match outcome {
+            Ok(output) => Ok(output),
+            Err(error) if error.is_suspended() => {
+                self.user_stop
+                    .get_or_insert_with(|| "stopped by the user".into());
+                Err(USER_STOPPED.into())
+            }
+            Err(error) => Err(error.message),
+        }
+    }
+
+    /// Runs a `computer_actions` call.
+    pub fn run_cua(&mut self, params: &Value) -> ToolResult {
+        if let Err(message) = validate_cua(params, false) {
+            return cua_error(INVALID_ARGUMENTS, &message, None);
+        }
+        let action = params
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let steps: Vec<Value> = if action == "batch" {
+            params
+                .get("actions")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            vec![params.clone()]
+        };
+        let mut texts = Vec::new();
+        let mut image = None;
+        for (index, step) in steps.iter().enumerate() {
+            match self.cua_step(step) {
+                Ok(output) => {
+                    texts.push(output.text);
+                    if output.image_png.is_some() {
+                        image = output.image_png;
+                    }
+                }
+                Err(message) => {
+                    let index = (action == "batch").then_some(index);
+                    let message = match index {
+                        Some(index) => format!("action {index} failed: {message}"),
+                        None => message,
+                    };
+                    return cua_error("COMPUTER_ACTION_FAILED", &message, index);
+                }
+            }
+        }
+        if action == "batch"
+            && params.get("include_screenshot").and_then(Value::as_bool) == Some(true)
+        {
+            match self.run("screenshot", &json!({})) {
+                Ok(output) => {
+                    texts.push(output.text);
+                    image = output.image_png;
+                }
+                Err(message) => return cua_error("COMPUTER_ACTION_FAILED", &message, None),
+            }
+        }
+        Output {
+            text: texts.join("\n"),
+            image_png: image,
+            details: json!({"actions": steps.len()}),
+        }
+        .into_result()
+    }
+
+    fn cua_step(&mut self, step: &Value) -> Result<Output, String> {
+        let action = step
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let number = |key: &str| step.get(key).cloned().unwrap_or(Value::Null);
+        let mut native = Map::new();
+        if let Some(timeout) = step.get("timeout") {
+            native.insert("timeout".into(), timeout.clone());
+        }
+        let native_action = match action {
+            "wait" => {
+                let ms = step.get("ms").and_then(Value::as_u64).unwrap_or(0);
+                std::thread::sleep(Duration::from_millis(ms));
+                return self.after_cua(step, text_output(format!("Waited {ms} ms")));
+            }
+            "click" | "double_click" | "move" => {
+                native.insert("x".into(), number("x"));
+                native.insert("y".into(), number("y"));
+                if let Some(button) = step.get("button") {
+                    native.insert("button".into(), button.clone());
+                }
+                action
+            }
+            "drag" => {
+                native.insert(
+                    "path".into(),
+                    json!([{"x": number("x"), "y": number("y")}, {"x": number("to_x"), "y": number("to_y")}]),
+                );
+                if let Some(button) = step.get("button") {
+                    native.insert("button".into(), button.clone());
+                }
+                "drag"
+            }
+            "scroll" => {
+                native.insert("x".into(), number("x"));
+                native.insert("y".into(), number("y"));
+                native.insert(
+                    "dx".into(),
+                    step.get("scroll_x").cloned().unwrap_or(json!(0)),
+                );
+                native.insert(
+                    "dy".into(),
+                    step.get("scroll_y").cloned().unwrap_or(json!(0)),
+                );
+                "scroll"
+            }
+            "type" => {
+                native.insert("text".into(), number("text"));
+                "type"
+            }
+            "keypress" => {
+                let keys = string_list(step, "keys");
+                native.insert("chord_keys".into(), json!(keys));
+                "key"
+            }
+            _ => "screenshot",
+        };
+        let output = self.run(native_action, &Value::Object(native))?;
+        self.after_cua(step, output)
+    }
+
+    fn after_cua(&mut self, step: &Value, mut output: Output) -> Result<Output, String> {
+        let action = step
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if action != "screenshot"
+            && step.get("include_screenshot").and_then(Value::as_bool) == Some(true)
+        {
+            let shot = self.run("screenshot", &json!({}))?;
+            output.text.push('\n');
+            output.text.push_str(&shot.text);
+            output.image_png = shot.image_png;
+        }
+        Ok(output)
+    }
+
+    /// Ends the engine at session shutdown.
+    pub fn shutdown(&mut self) {
+        self.close_engine();
+        self.set_on(false);
+    }
+}
+
+fn stop_reason(status: &Value) -> String {
+    status
+        .get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or("stopped by the user")
+        .to_owned()
+}
+
+/// `engine.hello`, `session.open` and `stopPath.start` with the configured chord.
+fn open_session(
+    engine: &mut EngineClient,
+    settings: &ComputerSettings,
+    session_dir: Option<&Path>,
+) -> Result<(), EngineError> {
+    engine.call("engine.hello", json!({}), REQUEST_TIMEOUT)?;
+    let opened = engine.call(
+        "session.open",
+        session_open_params(settings, session_dir),
+        REQUEST_TIMEOUT,
+    )?;
+    opened
+        .get("resumeToken")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .clone_into(&mut engine.resume_token);
+    engine.capabilities = opened.get("capabilities").cloned().unwrap_or(Value::Null);
+    let status = engine.call(
+        "stopPath.start",
+        json!({"chord": settings.stop_hotkey}),
+        REQUEST_TIMEOUT,
+    )?;
+    engine.set_stop(status);
+    Ok(())
+}
+
+fn text_output(text: impl Into<String>) -> Output {
+    Output {
+        text: text.into(),
+        image_png: None,
+        details: Value::Null,
+    }
+}
+
+fn json_output(label: &str, value: Value) -> Output {
+    let rendered = serde_json::to_string_pretty(&value).unwrap_or_default();
+    Output {
+        text: format!("{label}:\n{}", clip(&rendered, 30_000)),
+        image_png: None,
+        details: value,
+    }
+}
+
+fn require_point(params: &Value) -> Result<(f64, f64), EngineError> {
+    match (number_param(params, "x"), number_param(params, "y")) {
+        (Some(x), Some(y)) => Ok((x, y)),
+        _ => Err(EngineError::message("this action needs `x` and `y`")),
+    }
+}
+
+fn require_str(params: &Value, key: &str, action: &str) -> Result<String, EngineError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| EngineError::message(format!("`{action}` needs `{key}`")))
+}
+
+/// Pointer request parameters in the coordinate frame of the target's latest screenshot.
+fn pointer_params(
+    target: &str,
+    frames: &HashMap<String, String>,
+    mut fields: Map<String, Value>,
+) -> Value {
+    fields.insert("target".into(), json!(target));
+    if let Some(frame) = frames.get(target) {
+        fields.insert("frameId".into(), json!(frame));
+    }
+    Value::Object(fields)
+}
+
+fn pointer_opts(params: &Value, count: Option<u64>) -> Value {
+    let mut opts = Map::new();
+    if let Some(button) = str_param(params, "button") {
+        opts.insert("button".into(), json!(button));
+    }
+    if let Some(count) = count {
+        opts.insert("count".into(), json!(count));
+    }
+    let modifiers = string_list(params, "modifiers");
+    if !modifiers.is_empty() {
+        opts.insert("modifiers".into(), json!(modifiers));
+    }
+    Value::Object(opts)
+}
+
+fn engine_action(
+    engine: &mut EngineClient,
+    frames: &mut HashMap<String, String>,
+    action: &str,
+    target: &str,
+    params: &Value,
+    timeout: Duration,
+) -> Result<Output, EngineError> {
+    let done = |text: String| -> Result<Output, EngineError> { Ok(text_output(text)) };
+    match action {
+        "screenshot" => {
+            let shot = engine.call("capture", json!({"target": target}), timeout)?;
+            if let Some(frame) = shot.get("frameId").and_then(Value::as_str) {
+                frames.insert(target.to_owned(), frame.to_owned());
+            }
+            let width = shot.get("width").and_then(Value::as_u64).unwrap_or(0);
+            let height = shot.get("height").and_then(Value::as_u64).unwrap_or(0);
+            let details = json!({
+                "width": width,
+                "height": height,
+                "target": target,
+                "backend": "native",
+                "mode": shot.get("mode"),
+                "artifactPath": shot.get("artifactPath"),
+            });
+            let note = shot
+                .get("note")
+                .and_then(Value::as_str)
+                .map(|note| format!(" ({note})"))
+                .unwrap_or_default();
+            match shot.get("data").and_then(Value::as_str) {
+                Some(data) => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(data)
+                        .map_err(|error| {
+                            EngineError::message(format!("bad screenshot data: {error}"))
+                        })?;
+                    Ok(Output {
+                        text: format!("Screenshot {width}x{height} of {target} (native){note}"),
+                        image_png: Some(bytes),
+                        details,
+                    })
+                }
+                None => Ok(Output {
+                    text: format!(
+                        "Screenshot {width}x{height} of {target} was too large to return inline; saved to {}{note}",
+                        shot.get("artifactPath")
+                            .and_then(Value::as_str)
+                            .unwrap_or("(no path)")
+                    ),
+                    image_png: None,
+                    details,
+                }),
+            }
+        }
+        "click" | "double_click" => {
+            let (x, y) = require_point(params)?;
+            let count = if action == "double_click" {
+                2
+            } else {
+                params
+                    .get("clicks")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    .clamp(1, 3)
+            };
+            let mut fields = Map::new();
+            fields.insert("x".into(), json!(x));
+            fields.insert("y".into(), json!(y));
+            fields.insert("opts".into(), pointer_opts(params, Some(count)));
+            engine.call("click", pointer_params(target, frames, fields), timeout)?;
+            done(format!(
+                "Clicked x{count} at ({x:.0}, {y:.0}) on {target} (native)"
+            ))
+        }
+        "move" => {
+            let (x, y) = require_point(params)?;
+            let mut fields = Map::new();
+            fields.insert("x".into(), json!(x));
+            fields.insert("y".into(), json!(y));
+            engine.call("moveMouse", pointer_params(target, frames, fields), timeout)?;
+            done(format!("Moved to ({x:.0}, {y:.0}) on {target} (native)"))
+        }
+        "drag" => {
+            let path: Vec<Value> = params
+                .get("path")
+                .and_then(Value::as_array)
+                .map(|points| {
+                    points
+                        .iter()
+                        .filter_map(|point| {
+                            let (x, y) = require_point(point).ok()?;
+                            Some(json!({"x": x, "y": y}))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if path.len() < 2 {
+                return Err(EngineError::message(
+                    "`drag` needs a `path` of at least two points",
+                ));
+            }
+            let points = path.len();
+            let mut fields = Map::new();
+            fields.insert("path".into(), Value::Array(path));
+            fields.insert("opts".into(), pointer_opts(params, None));
+            engine.call("drag", pointer_params(target, frames, fields), timeout)?;
+            done(format!(
+                "Dragged through {points} points on {target} (native)"
+            ))
+        }
+        "scroll" => {
+            let (x, y) = require_point(params)?;
+            let dx = number_param(params, "dx").unwrap_or(0.0);
+            let dy = number_param(params, "dy").unwrap_or(0.0);
+            let mut fields = Map::new();
+            fields.insert("x".into(), json!(x));
+            fields.insert("y".into(), json!(y));
+            fields.insert("dx".into(), json!(dx));
+            fields.insert("dy".into(), json!(dy));
+            engine.call("scroll", pointer_params(target, frames, fields), timeout)?;
+            done(format!(
+                "Scrolled ({dx:.0}, {dy:.0}) at ({x:.0}, {y:.0}) on {target} (native)"
+            ))
+        }
+        "type" => {
+            let text = require_str(params, "text", action)?;
+            engine.call("typeText", json!({"target": target, "text": text}), timeout)?;
+            done(format!(
+                "Typed {} chars on {target} (native)",
+                text.chars().count()
+            ))
+        }
+        "key" => {
+            // `computer_actions` passes one chord as a key list; the `computer` tool passes
+            // chords like `ctrl+s`.
+            let chords: Vec<Vec<String>> = match params.get("chord_keys") {
+                Some(keys) => vec![string_list(&json!({"keys": keys}), "keys")],
+                None => string_list(params, "keys")
+                    .iter()
+                    .map(|chord| {
+                        chord
+                            .split('+')
+                            .map(str::trim)
+                            .filter(|key| !key.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .collect(),
+            };
+            if chords.is_empty() || chords.iter().any(Vec::is_empty) {
+                return Err(EngineError::message("`key` needs `keys`"));
+            }
+            for keys in &chords {
+                engine.call("keyChord", json!({"target": target, "keys": keys}), timeout)?;
+            }
+            let shown: Vec<String> = chords.iter().map(|keys| keys.join("+")).collect();
+            done(format!("Pressed {} on {target} (native)", shown.join(", ")))
+        }
+        "windows" => Ok(json_output(
+            "Windows",
+            engine.call("windows", json!({}), timeout)?,
+        )),
+        "displays" => Ok(json_output(
+            "Displays",
+            engine.call("displays", json!({}), timeout)?,
+        )),
+        "capabilities" => Ok(json_output(
+            "Capabilities",
+            engine.call("capabilities", json!({}), timeout)?,
+        )),
+        "status" => {
+            let status = engine.call("stopPath.status", json!({}), timeout)?;
+            engine.set_stop(status.clone());
+            Ok(json_output("Stop path", status))
+        }
+        "ax_snapshot" => {
+            let mut request = json!({"target": target});
+            if let Some(depth) = params.get("max_depth").and_then(Value::as_u64) {
+                request["opts"] = json!({"maxDepth": depth});
+            }
+            Ok(json_output(
+                "Accessibility tree",
+                engine.call("ax.snapshot", request, timeout)?,
+            ))
+        }
+        "ax_query" => {
+            let query = match params.get("query") {
+                Some(Value::String(title)) => json!({"title": title}),
+                Some(query @ Value::Object(_)) => query.clone(),
+                _ => {
+                    return Err(EngineError::message(
+                        "`ax_query` needs `query` ({role, title, value, limit})",
+                    ));
+                }
+            };
+            Ok(json_output(
+                "Matching elements",
+                engine.call(
+                    "ax.query",
+                    json!({"target": target, "query": query}),
+                    timeout,
+                )?,
+            ))
+        }
+        "ax_element_at" => {
+            let (x, y) = require_point(params)?;
+            Ok(json_output(
+                "Element",
+                engine.call(
+                    "ax.elementAt",
+                    json!({"target": target, "x": x, "y": y}),
+                    timeout,
+                )?,
+            ))
+        }
+        "clipboard_read" => {
+            let clipboard = engine.call("clipboard.read", json!({}), timeout)?;
+            let text = clipboard
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Ok(Output {
+                text: format!(
+                    "Clipboard ({} chars):\n{}",
+                    text.chars().count(),
+                    clip(&text, 30_000)
+                ),
+                image_png: None,
+                details: json!({"length": text.chars().count()}),
+            })
+        }
+        "clipboard_write" => {
+            let text = params
+                .get("value")
+                .or_else(|| params.get("text"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| EngineError::message("`clipboard_write` needs `value` (or `text`)"))?
+                .to_owned();
+            engine.call("clipboard.write", json!({"text": text}), timeout)?;
+            done(format!(
+                "Wrote {} chars to the clipboard",
+                text.chars().count()
+            ))
+        }
+        "raise_window" => {
+            let window = require_str(params, "window", action)?;
+            engine.call("raiseWindow", json!({"windowId": window}), timeout)?;
+            done(format!("Raised window {window}"))
+        }
+        "ax_click" => {
+            let reference = require_str(params, "ref", action)?;
+            engine.call("ax.click", json!({"ref": reference}), timeout)?;
+            done(format!("Clicked element {reference}"))
+        }
+        "ax_set_value" => {
+            let reference = require_str(params, "ref", action)?;
+            let value = require_str(params, "value", action)?;
+            engine.call(
+                "ax.setValue",
+                json!({"ref": reference, "value": value}),
+                timeout,
+            )?;
+            done(format!("Set the value of element {reference}"))
+        }
+        other => Err(EngineError::message(format!(
+            "unknown native computer action {other:?}: use screenshot, click, double_click, move, drag, scroll, type, key, windows, displays, capabilities, status, ax_snapshot, ax_query, ax_element_at, clipboard_read, clipboard_write, raise_window, ax_click, ax_set_value or close"
+        ))),
+    }
+}
+
+/// The `computer` tool's permission requests: tiers apply to the `native` backend only.
+pub fn computer_permission(params: &Value, native_on: bool) -> Vec<ToolPermissionRequest> {
+    let Some(action) = params.get("action").and_then(Value::as_str) else {
+        return tier("exec");
+    };
+    let native_tier = if READ_ACTIONS.contains(&action) {
+        "read"
+    } else {
+        "exec"
+    };
+    match params.get("backend") {
+        Some(Value::String(backend)) if backend == "browser" || backend == "desktop" => Vec::new(),
+        Some(Value::String(backend)) if backend == "native" => tier(native_tier),
+        None if native_on => tier(native_tier),
+        None => Vec::new(),
+        Some(_) => tier("exec"),
+    }
+}
+
+/// The `computer_actions` tool's permission requests.
+pub fn cua_permission(params: &Value) -> Vec<ToolPermissionRequest> {
+    match params.get("action").and_then(Value::as_str) {
+        Some("screenshot" | "wait") => tier("read"),
+        _ => tier("exec"),
+    }
+}
+
+fn tier(name: &str) -> Vec<ToolPermissionRequest> {
+    vec![ToolPermissionRequest::new(
+        "computer",
+        vec![name.to_owned()],
+        vec![name.to_owned()],
+    )]
+}
+
+const CUA_COMMON: &[&str] = &["action", "timeout", "include_screenshot"];
+
+struct CuaShape {
+    allowed: &'static [&'static str],
+    required: &'static [&'static str],
+}
+
+fn cua_shape(action: &str) -> Option<CuaShape> {
+    fn shape(allowed: &'static [&'static str], required: &'static [&'static str]) -> CuaShape {
+        CuaShape { allowed, required }
+    }
+    Some(match action {
+        "screenshot" => shape(&[], &[]),
+        "click" | "double_click" => shape(&["x", "y", "button"], &["x", "y"]),
+        "move" => shape(&["x", "y"], &["x", "y"]),
+        "drag" => shape(
+            &["x", "y", "to_x", "to_y", "button"],
+            &["x", "y", "to_x", "to_y"],
+        ),
+        "scroll" => shape(&["x", "y", "scroll_x", "scroll_y"], &["x", "y"]),
+        "type" => shape(&["text"], &["text"]),
+        "keypress" => shape(&["keys"], &["keys"]),
+        "wait" => shape(&["ms"], &["ms"]),
+        "batch" => shape(&["actions"], &["actions"]),
+        _ => return None,
+    })
+}
+
+/// Checks one `computer_actions` call (and every batch entry) before any input.
+pub fn validate_cua(params: &Value, nested: bool) -> Result<(), String> {
+    let Some(object) = params.as_object() else {
+        return Err("each action must be an object".into());
+    };
+    let action = object
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or("`action` is required")?;
+    if nested && action == "batch" {
+        return Err("a batch cannot contain another batch".into());
+    }
+    let CuaShape { allowed, required } = cua_shape(action).ok_or_else(|| {
+        format!("unknown action {action:?}: use screenshot, click, double_click, move, drag, scroll, type, keypress, wait or batch")
+    })?;
+    for key in object.keys() {
+        if !CUA_COMMON.contains(&key.as_str()) && !allowed.contains(&key.as_str()) {
+            return Err(format!("`{key}` is not used by `{action}`"));
+        }
+    }
+    for key in required {
+        if !object.contains_key(*key) {
+            return Err(format!("`{action}` needs `{key}`"));
+        }
+    }
+    for (key, value) in object {
+        let ok = match key.as_str() {
+            "action" => true,
+            "x" | "y" | "to_x" | "to_y" | "scroll_x" | "scroll_y" => value.is_number(),
+            "button" => matches!(value.as_str(), Some("left" | "right" | "middle")),
+            "text" => value.is_string(),
+            "keys" => value.as_array().is_some_and(|keys| {
+                !keys.is_empty()
+                    && keys
+                        .iter()
+                        .all(|key| key.as_str().is_some_and(|key| !key.trim().is_empty()))
+            }),
+            "ms" => value.is_u64(),
+            "timeout" => value.as_f64().is_some_and(|seconds| seconds > 0.0),
+            "include_screenshot" => value.is_boolean(),
+            "actions" => value.as_array().is_some_and(|actions| !actions.is_empty()),
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("`{key}` has an invalid value for `{action}`"));
+        }
+    }
+    if action == "scroll" && !object.contains_key("scroll_x") && !object.contains_key("scroll_y") {
+        return Err("`scroll` needs `scroll_x` or `scroll_y`".into());
+    }
+    if action == "batch"
+        && let Some(actions) = object.get("actions").and_then(Value::as_array)
+    {
+        for (index, entry) in actions.iter().enumerate() {
+            validate_cua(entry, true).map_err(|message| format!("actions[{index}]: {message}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn cua_error(code: &str, message: &str, failed_index: Option<usize>) -> ToolResult {
+    let mut details = json!({"code": code, "message": message});
+    if let Some(index) = failed_index {
+        details["failedIndex"] = json!(index);
+    }
+    ToolResult {
+        content: vec![ToolContent::text(format!("{code}: {message}"))],
+        details: Some(details),
+        structured_content: None,
+        is_error: Some(true),
+    }
+}
+
+#[cfg(test)]
+#[path = "native_desktop_tests.rs"]
+mod tests;

@@ -183,6 +183,10 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory("eni", maho_ext_eni::EniExtension::new()),
         factory("comment-checker", builtin_comment_checker()),
         factory("onboarding", super::onboarding_tour::extension()),
+        factory(
+            "app-toolkits",
+            maho_browser::app_toolkits::AppToolkitsExtension::default(),
+        ),
     ]
 }
 
@@ -1065,7 +1069,8 @@ mod mit_tests {
                 "<builtin:x-search>",
                 "<builtin:eni>",
                 "<builtin:comment-checker>",
-                "<builtin:onboarding>"
+                "<builtin:onboarding>",
+                "<builtin:app-toolkits>"
             ]
         );
     }

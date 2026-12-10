@@ -58,3 +58,10 @@
 - Tests were written for this crate (a scripted stand-in browser speaking CDP over the pipe, the
   real vendored daemon, and a real Chromium when `MAHO_BROWSER_TEST_PATH` is set); no upstream or
   OmO fixtures were reused.
+- Method **C** (clean room) for `src/native_desktop.rs` (native `computer` backend, `/computer`,
+  `computer_actions`), `src/skill_bridge.rs` (`omo_browser_bridge`) and `src/app_toolkits.rs`
+  (`omo_desktop_toolkit`, `omo.toolkit.*`, thread toolkit): written from
+  `docs/cleanroom/specs/tool-integrations.md` sections 4-6 and
+  `docs/cleanroom/specs/omo-regressions-decisions.md`, plus the MIT desktop engine protocol in
+  `crates/desktop/senpi-desktop-core`. Their tests are new (scripted stdio engine, loopback MCP
+  server).
