@@ -22,6 +22,8 @@ version="$today-$next"
 
 cd "$root"
 export MHC_BUILD_VERSION="$version"
+# Local dev installs are not releases: the footer badge shows the dev cup.
+export MHC_RELEASE_CHANNEL=dev
 CARGO_INCREMENTAL=0 cargo build --release -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
 
 mkdir -p "$install_dir" "$bin_dir"
