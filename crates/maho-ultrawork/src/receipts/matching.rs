@@ -128,6 +128,7 @@ pub fn evaluate_claim(claim: &Claim, timeline: &Timeline) -> Verdict {
             .iter()
             .rev()
             .find(|check| check.outcome == Outcome::Passed)
+            .copied()
         {
             return verdict(claim, VerdictStatus::Supported, None, Some(passed), None);
         }
