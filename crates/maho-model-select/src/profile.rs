@@ -98,8 +98,18 @@ const CLAUDE_GROUP: &[&str] = &[
     "github-copilot",
     "opencode",
 ];
-const KIMI_GROUP: &[&str] = &["kimi-coding", "kimi-for-coding", "moonshotai", "opencode-go"];
-const GPT_GROUP: &[&str] = &["chatgpt-subscription", "openai", "github-copilot", "opencode"];
+const KIMI_GROUP: &[&str] = &[
+    "kimi-coding",
+    "kimi-for-coding",
+    "moonshotai",
+    "opencode-go",
+];
+const GPT_GROUP: &[&str] = &[
+    "chatgpt-subscription",
+    "openai",
+    "github-copilot",
+    "opencode",
+];
 /// Copilot does not serve GPT-6.2 Astra.
 const ASTRA_62_GROUP: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
 const SOL_GROUP: &[&str] = &["chatgpt-subscription", "openai"];

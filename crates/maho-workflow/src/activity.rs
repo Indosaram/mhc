@@ -85,7 +85,10 @@ impl ActivitySource for DagActivity {
         let manager = self.scope.for_session(session_id).manager();
         let task_listener = unique_listener_key("dag-activity");
         let wake = Arc::clone(&changed);
-        manager.set_change_listener(&task_listener, Some(Arc::new(move |_record: &TaskRecord| wake())));
+        manager.set_change_listener(
+            &task_listener,
+            Some(Arc::new(move |_record: &TaskRecord| wake())),
+        );
         *lock(&self.bound) = Some(Bound {
             session_id: session_id.to_owned(),
             root: manager.state().root.clone(),
@@ -98,7 +101,9 @@ impl ActivitySource for DagActivity {
 
     fn unbind(&self) {
         if let Some(bound) = lock(&self.bound).take() {
-            bound.manager.set_change_listener(&bound.task_listener, None);
+            bound
+                .manager
+                .set_change_listener(&bound.task_listener, None);
             if let Some((scheduler, listener)) = bound.scheduler {
                 scheduler.remove_save_listener(listener);
             }

@@ -181,7 +181,9 @@ fn builtin_comment_checker() -> maho_ext_pi_comment_checker::BuiltinCommentCheck
     maho_ext_pi_comment_checker::BuiltinCommentChecker::from_env(
         user_port_installed,
         Arc::new(move |cwd: &std::path::Path| {
-            maho_ext_pi_comment_checker::builtin::enabled_in(&maho_config::load_native(cwd, &env).view)
+            maho_ext_pi_comment_checker::builtin::enabled_in(
+                &maho_config::load_native(cwd, &env).view,
+            )
         }),
     )
 }

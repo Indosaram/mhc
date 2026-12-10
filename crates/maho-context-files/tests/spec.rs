@@ -322,4 +322,3 @@ fn settings_from_config_and_environment() {
     });
     assert!(!off.advise);
 }
-
