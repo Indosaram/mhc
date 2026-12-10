@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-ext-host = { path = "../maho-ext-host" }
 maho-ext-gpt-apply-patch = { path = "../builtins/maho-ext-gpt-apply-patch" }
 maho-ai = { path = "../maho-ai" }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -4621,6 +4621,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-ext-gpt-apply-patch",
+ "maho-ext-host",
  "nix 0.30.1",
  "rusqlite",
  "serde",

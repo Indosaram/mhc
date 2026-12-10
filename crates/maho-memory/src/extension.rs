@@ -18,7 +18,8 @@ use crate::recall::{RecallOptions, RecallResult};
 use crate::store::{RememberOptions, Store};
 use maho_ext_api::{
     BeforeAgentStartEventResult, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    ExtensionEvent, NotificationType, ResourceDiscoverEntry, ResourcesDiscoverResult, SourceScope,
+    ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -641,6 +642,7 @@ impl Extension for MemoryExtension {
         if !memory_enabled(&view) {
             return;
         }
+        crate::cards::register_renderers(api);
         let memory = Arc::new(MemoryContext::new(&self.data_dir, self.scoping, &api.cwd));
         let engine = Arc::new(Engine::new(&api.cwd, &view));
         let sender = Arc::new(ExtensionApi::new(
@@ -726,13 +728,49 @@ impl Extension for MemoryExtension {
         );
         if engine.is_on() {
             let settle_engine = Arc::clone(&engine);
+            let settle_sender = Arc::clone(&sender);
             api.on(
                 EventKind::AgentSettled,
                 Arc::new(move |_, ctx| {
                     let engine = Arc::clone(&settle_engine);
+                    let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
-                        engine.on_settled(ctx);
+                        engine.on_settled(ctx, &sender);
                         Ok(EventResult::None)
+                    })
+                }),
+            );
+            let start_engine = Arc::clone(&engine);
+            let start_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::SessionStart,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&start_engine);
+                    let sender = Arc::clone(&start_sender);
+                    Box::pin(async move {
+                        engine.on_session_start(ctx, &sender);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let skills_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::ResourcesDiscover,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&skills_engine);
+                    Box::pin(async move {
+                        Ok(match engine.skills_dir(ctx) {
+                            Some(skills) => {
+                                EventResult::ResourcesDiscover(ResourcesDiscoverResult {
+                                    skill_paths: vec![ResourceDiscoverEntry {
+                                        path: skills.to_string_lossy().into_owned(),
+                                        scope: Some(SourceScope::User),
+                                    }],
+                                    ..Default::default()
+                                })
+                            }
+                            None => EventResult::None,
+                        })
                     })
                 }),
             );
@@ -758,37 +796,47 @@ impl Extension for MemoryExtension {
                     })
                 }),
             );
+            let patch_engine = Arc::clone(&engine);
+            let patch_sender = Arc::clone(&sender);
             api.on(
                 EventKind::ToolResult,
-                Arc::new(|event, ctx| {
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&patch_engine);
+                    let sender = Arc::clone(&patch_sender);
                     Box::pin(async move {
                         if let ExtensionEvent::ToolResult(result) = event
                             && result.tool_name == engine_tools::APPLY_PATCH_TOOL
                             && !result.is_error
                             && let Some(details) = &result.details
-                            && details.get("notify").and_then(Value::as_bool) == Some(true)
-                            && let Some(paths) = details.get("paths").and_then(Value::as_array)
                         {
-                            let paths: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
-                            ctx.ui.notify(
-                                &format!("Memory updated: {}", paths.join(", ")),
-                                NotificationType::Info,
-                            );
+                            engine.after_patch(ctx, &sender, details);
+                            if details.get("notify").and_then(Value::as_bool) == Some(true)
+                                && let Some(paths) = details.get("paths").and_then(Value::as_array)
+                            {
+                                let paths: Vec<&str> =
+                                    paths.iter().filter_map(Value::as_str).collect();
+                                ctx.ui.notify(
+                                    &format!("Memory updated: {}", paths.join(", ")),
+                                    NotificationType::Info,
+                                );
+                            }
                         }
                         Ok(EventResult::None)
                     })
                 }),
             );
-            for (name, dream, description) in [
+            for (name, dream, description, hint) in [
                 (
                     "reflect",
                     false,
                     "Reflect on this conversation and update persistent memory",
+                    crate::run_scope::REFLECT_HINT,
                 ),
                 (
                     "dream",
                     true,
                     "Reflect across recent conversations and update persistent memory",
+                    crate::run_scope::DREAM_HINT,
                 ),
             ] {
                 let engine = Arc::clone(&engine);
@@ -796,11 +844,14 @@ impl Extension for MemoryExtension {
                 api.register_command(
                     name,
                     Some(description.to_owned()),
-                    Some("[focus]".to_owned()),
+                    Some(hint.to_owned()),
                     Arc::new(move |raw, ctx| {
-                        let text = engine.request(ctx, &sender, dream, raw);
+                        let outcome = engine.request(ctx, &sender, dream, raw);
                         Box::pin(async move {
-                            ctx.ui.notify(&text, NotificationType::Info);
+                            match outcome {
+                                Ok(text) => ctx.ui.notify(&text, NotificationType::Info),
+                                Err(text) => ctx.ui.notify(&text, NotificationType::Error),
+                            }
                             Ok(())
                         })
                     }),
