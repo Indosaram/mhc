@@ -13,11 +13,19 @@ This file records only the overlay-side provenance.
 | Retired | `start-work` |
 | Precedence | `packages/omo-senpi/skills` over `packages/shared-skills/skills` |
 | Copy mechanism | byte-exact file copy (mode preserved), filtered by `skill-source-filter.mjs` semantics |
-| Installed loader | `OMO_SENPI_SKILLS_ROOT` → `<install>/skills` (`manifest.json.loader`) |
+| Installed loader | `<install>/skills`, overridable with `MAHO_SKILLS_ROOT` (`OMO_SENPI_SKILLS_ROOT` is a legacy alias) (`manifest.json.loader`) |
 | git-bash sibling | native binary name `omo-git-bash`; staged from the single `--git-bash-binary` flag (required by the selected `--skill-source latest` staging) |
 | Browser engine runtime | `browser` ships a build-materialized engine runtime (`runtime/browser/omowright/{index.js,page-bundle.js,manifest.json}`) produced by `assets/omo-latest/stage-omowright-runtime.mjs` from `omowright` `github:code-yeongyu/omowright#293ca5002cbd4c8b0c104c5934683385ef7e0d3a`; staged from the single `--omowright-runtime` flag (required by the selected `--skill-source latest` staging). Packaging of upstream skill content only — no desktop/browser implementation, engine authorization or extension bridge. |
 
 `PINS.md` is not modified by this overlay or by either staging mode.
+
+2026-12-10 (omo-removal regression fixes): the shipped skill text names only tools, arguments,
+commands and flags mhc provides. Team skills use `team_members` / `team_message` / `team_stop` and
+the `team_task_*` board; `oracle` / `plan` / `reviewer` agent types became `category="ultrabrain"` /
+`plan-consultant` / `category="unspecified-high"`; ast-grep tools are `mcp_ast_grep_*`; memory
+writes go through `memory_apply_patch`; lsp-setup points at mhc's `lsp-client.json` files and
+`lsp_diagnostics` (the unusable `scripts/verify-lsp.ts` is removed). `manifest.json.skills` hashes
+were refreshed for the edited files.
 
 O06 (v5.1.81 behavior only): `skills/ultrawork/SKILL.md` ships the existing
 local MIT default contract with updated metadata. `skills/ultrawork/references/gpt.md`

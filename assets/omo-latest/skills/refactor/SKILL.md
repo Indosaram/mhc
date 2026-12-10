@@ -187,8 +187,8 @@ grep(pattern="[search_term]", path="src/", include="*.ts")
 ## 1.3: Collect Background Results
 
 \`\`\`
-background_output(task_id="[agent_1_id]")
-background_output(task_id="[agent_2_id]")
+task_output(id="[agent_1_id]")
+task_output(id="[agent_2_id]")
 ...
 \`\`\`
 
@@ -343,7 +343,7 @@ After each refactoring step:
 
 \`\`\`
 Task(
-  subagent_type="plan",
+  subagent_type="plan-consultant",
   prompt="Create a detailed refactoring plan:
 
   ## Refactoring Goal
@@ -462,7 +462,7 @@ If ANY verification fails:
 4. **OPTIONS**:
    - Fix the issue and retry
    - Skip this step (if optional)
-   - Consult oracle agent for help
+   - Consult a read-only \`category="ultrabrain"\` task for help
    - Ask user for guidance
 
 **NEVER proceed to next step with broken tests.**
@@ -596,8 +596,8 @@ Use \`ast-grep\` skill helper or \`sg\` CLI for structural transformations.
 
 ## Agents
 - \`explore\`: Parallel codebase pattern discovery
-- \`plan\`: Detailed refactoring plan generation
-- \`oracle\`: Read-only consultation for complex architectural decisions and debugging
+- \`plan-consultant\`: Detailed refactoring plan generation
+- \`category="ultrabrain"\`: Read-only consultation for complex architectural decisions and debugging (say read-only in the prompt)
 - \`librarian\`: **Use proactively** when encountering deprecated methods or library migration tasks. Query official docs and OSS examples for modern replacements.
 
 ## Deprecated Code & Library Migration
@@ -656,29 +656,28 @@ Record the chosen path in the TodoWrite list.
 
 **Precondition checks** (fail hard if any step fails):
 
-1. Load the \`team-mode\` skill via the \`skill\` tool for lifecycle, message protocol, and limits.
-2. Call \`team_list\` and verify no active \`refactor-squad\` run exists; if one does, shutdown + delete the orphan before proceeding.
-3. If \`~/.omo/teams/refactor-squad/config.json\` is missing, write it using the spec below.
+1. Call \`team_members\` (no \`team\`) and verify no running \`refactor-squad\` team exists; if one does, stop the orphan with \`team_stop(team="refactor-squad")\` before proceeding.
+2. Prepare the Intent Card: codemap summary + constraints + established patterns from Phase 2, plus the verification spec (exact test/typecheck/lint commands + expected pass counts + regression indicators from Phase 3.4). It goes into the team's shared \`context\`, so every member sees it once.
 
-**Team spec** (\`~/.omo/teams/refactor-squad/config.json\`):
+**Team spec** (passed inline to \`team_create\`):
 
 \`\`\`json
 {
   "name": "refactor-squad",
-  "lead": { "kind": "subagent_type", "subagent_type": "sisyphus" },
+  "context": "<Intent Card>",
   "members": [
     {
-      "kind": "category",
+      "name": "quick-1",
       "category": "quick",
-      "prompt": "You handle mechanical refactoring steps (LSP rename, extract variable, inline, simple move, signature change). Use LSP tools for correctness. Apply the task description's per-step instructions verbatim: no scope expansion. After edits, run lsp_diagnostics on touched files. Report via team_send_message(teamRunId=<id>, to=\"lead\", summary=<files touched>, body=<lsp status + diff summary>) + team_task_update(status=completed). Never run tests: the external verifier handles that. Never git add, never --continue."
+      "task": "You handle mechanical refactoring steps (LSP rename, extract variable, inline, simple move, signature change). Use LSP tools for correctness. The lead sends you one plan step per message; apply its per-step instructions verbatim: no scope expansion. After edits, run lsp_diagnostics on touched files. End every run with a report: files touched, lsp status, diff summary. Never run tests: the external verifier handles that. Never git add, never --continue. Until the first step arrives, reply READY and stop."
     },
-    { "kind": "category", "category": "quick", "prompt": "Same contract as peer quick worker." },
+    { "name": "quick-2", "category": "quick", "task": "Same contract as peer quick worker quick-1 (see the team context). Until the first step arrives, reply READY and stop." },
     {
-      "kind": "category",
+      "name": "reason-1",
       "category": "unspecified-low",
-      "prompt": "You handle logic-preserving refactors that need reasoning (extract function, restructure conditional, pattern transformation, cross-file API change). Read the task description's plan step carefully. Use the ast-grep skill helper or sg CLI to preview structural rewrites first, review the preview, then execute. If the step is ambiguous or would require out-of-scope changes, STOP and send team_send_message(teamRunId=<id>, to=\"lead\", summary=\"UNCLEAR\", body=<reason>) + team_task_update(status=pending). Same reporting contract as peer quick workers. Never run tests."
+      "task": "You handle logic-preserving refactors that need reasoning (extract function, restructure conditional, pattern transformation, cross-file API change). The lead sends you one plan step per message; read it carefully. Use the ast-grep skill helper or sg CLI to preview structural rewrites first, review the preview, then execute. If the step is ambiguous or would require out-of-scope changes, STOP and end the run with UNCLEAR: <reason>. Otherwise report like the quick workers (files touched, lsp status, diff summary). Never run tests. Until the first step arrives, reply READY and stop."
     },
-    { "kind": "category", "category": "unspecified-low", "prompt": "Same contract as peer unspecified-low worker." }
+    { "name": "reason-2", "category": "unspecified-low", "task": "Same contract as peer worker reason-1. Until the first step arrives, reply READY and stop." }
   ]
 }
 \`\`\`
@@ -690,30 +689,15 @@ Rationale for this composition:
 
 **Team lifecycle** (one team, reused until Phase 6 cleanup):
 
-1. \`team_create(teamName="refactor-squad")\`. Record \`teamRunId\`.
-2. Broadcast the refactor Intent Card ONCE (keep task descriptions slim):
-   \`\`\`
-   team_send_message(
-     teamRunId=<id>, to="*", kind="announcement",
-     summary="refactor-intent",
-     body=<codemap summary + constraints + established patterns from Phase 2>
-   )
-   \`\`\`
-3. Broadcast the verification spec ONCE:
-   \`\`\`
-   team_send_message(
-     teamRunId=<id>, to="*", kind="announcement",
-     summary="verify-spec",
-     body=<exact test/typecheck/lint commands + expected pass counts + regression indicators from Phase 3.4>
-   )
-   \`\`\`
-4. For each plan step, \`team_task_create(teamRunId=<id>, subject="refactor step <N>: <short>", description=<per-step instructions from plan, including target files and line ranges, rollback strategy>, blockedBy=<from plan's per_step_assignment>)\`.
+1. \`team_create\` with the spec above. The team name \`refactor-squad\` is the handle for every later call.
+2. For each plan step, \`team_task_create(team="refactor-squad", subject="refactor step <N>: <short>", description=<per-step instructions from plan, including target files and line ranges, rollback strategy>, blocked_by=<item ids from plan's per_step_assignment>)\`.
+3. Board items do not start members. When a step's blockers are completed and its assigned member is idle, start it for that member with \`team_task_update(team="refactor-squad", id=<item>, status="in_progress", owner=<member>)\` and send the step with \`team_message(team="refactor-squad", member=<member>, message=<item description>)\`.
 
 **Lead monitoring loop**:
 
-While any team task is \`pending | claimed | in_progress\`:
+While any team task is \`pending | in_progress\`:
 
-- Wait for \`<system-reminder>\` or member messages. Avoid tight polling; a single \`team_status\` check is acceptable if no notification arrives within roughly 10 seconds of expected completion.
+- Wait for the team update notifications that arrive when a member run finishes. Avoid polling; a single \`team_members(team="refactor-squad")\` check is acceptable if no notification arrives within roughly 10 seconds of expected completion.
 - On a worker completion report, immediately dispatch an **external verifier** (verification runs OUTSIDE the team because team-member category routing downcasts to the category worker):
   \`\`\`
   task(
@@ -725,11 +709,11 @@ While any team task is \`pending | claimed | in_progress\`:
   )
   \`\`\`
   If \`deep-high\` is unavailable, fall back to \`category="unspecified-high"\`. Do not create a commit checkpoint until the verifier returns PASS.
-- On a verifier PASS: make the commit checkpoint for that step (see original 5.3). Proceed.
+- On a verifier PASS: \`team_task_update(team="refactor-squad", id=<item>, status="completed", owner=<member>)\`, make the commit checkpoint for that step (see original 5.3), then assign the next unblocked step.
 - On a verifier FAIL: Lead decides:
-  - **Retry with fix hint**: \`team_task_update(status=pending)\` on the original step + \`team_send_message(teamRunId=<id>, to=<original member>, summary="retry", body=<specific failure from verifier>)\`. Runtime reassigns.
+  - **Retry with fix hint**: \`team_message(team="refactor-squad", member=<original member>, message="retry: <specific failure from verifier>")\`; the item stays in progress with that member.
   - **Escalate**: after three FAIL cycles on the same step, STOP and consult the user with full evidence.
-- On a member UNCLEAR message: re-harvest context via a targeted \`task()\` outside the team, broadcast an updated Intent Card fragment, then reassign.
+- On a member UNCLEAR report: retire the item with \`team_task_update(status="deleted")\`, re-harvest context via a targeted \`task()\` outside the team, \`team_task_create\` a revised item carrying the updated Intent Card fragment, then assign it as above.
 
 Proceed to Phase 6 only when every team task is \`completed\` AND every paired verifier task returned PASS.
 
@@ -737,13 +721,10 @@ Proceed to Phase 6 only when every team task is \`completed\` AND every paired v
 
 If Phase 5 used the team path, dismantle \`refactor-squad\` BEFORE producing the 6.6 summary. Every exit path (success, escalation, abort) must clean up; orphan teams poison the next session's precondition check.
 
-1. \`team_shutdown_request\` for each member, then \`team_approve_shutdown\` if members do not self-approve within a reasonable window.
-2. \`team_delete(teamRunId=<id>)\`.
-3. \`team_list\` to confirm no residual \`refactor-squad\` run.
+1. \`team_stop(team="refactor-squad")\` (no member: stops the whole team).
+2. \`team_members\` to confirm no running \`refactor-squad\` team remains.
 
-The \`~/.omo/teams/refactor-squad/config.json\` declaration stays on disk; next session reuses it.
-
-Append to the 6.6 summary a "Dispatch path" line and, when team path was used, team metrics (teamRunId, tasks created, verifier runs, team lifetime).
+Append to the 6.6 summary a "Dispatch path" line and, when team path was used, team metrics (team name, tasks created, verifier runs, team lifetime).
 
 ## MUST NOT (team mode)
 

@@ -42,7 +42,6 @@ check(skill.includes("https://github.com/Indosaram/mhc"), "SKILL.md names the pu
 // --- banned names (spec section 7) ---
 // Exact runtime identifiers that legitimately contain a banned fragment are removed first.
 const allowList = [
-  "omo-fallback-architect:tip",
   "omo-fallback-architect:notice",
   "omo-kibitzer:nudged",
   "~/.omo/agent/",
