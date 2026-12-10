@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use maho_ext_api::{CustomMessage, Model, ModelRegistry, ToolContent};
 use serde_json::{Value, json};
 
-use crate::bm25::RecallDocument;
+use crate::bm25::{QueryExpansions, RecallDocument};
 use crate::engine::{EngineConfig, MemoryStore};
 use crate::kibitzer::{DeliveryOutcome, DeliveryVia, Kibitzer, Nudge, ToolResultGate};
+use crate::ledger::{SessionLedger, Surfaced, content_hash};
 use crate::project_scope::{ProjectScope, Touched};
 use crate::select::{SelectOptions, select_candidates};
 
@@ -224,9 +225,60 @@ fn documents(notes: &[Note]) -> Vec<RecallDocument> {
         .collect()
 }
 
+fn ledger_path(store: &MemoryStore, session: &str) -> PathBuf {
+    store.paths.recall_ledger.join(format!(
+        "{}.json",
+        crate::ledger::sanitize_session_filename(session)
+    ))
+}
+
+fn read_ledger(store: &MemoryStore, session: &str) -> SessionLedger {
+    std::fs::read_to_string(ledger_path(store, session))
+        .map(|text| SessionLedger::parse(&text))
+        .unwrap_or_default()
+}
+
+/// The notes the session's recall ledger already shows with their current content.
+fn ledger_surfaced(store: &MemoryStore, session: &str, notes: &[Note]) -> BTreeSet<String> {
+    let ledger = read_ledger(store, session);
+    notes
+        .iter()
+        .filter(|note| ledger.is_current(&note.key, &content_hash(&note.body)))
+        .map(|note| note.key.clone())
+        .collect()
+}
+
+/// Record accepted nudges in the session's recall ledger, so the per-turn recall does not show
+/// the same notes again. Another project's notes are not tracked there.
+fn record_surfaced(store: &MemoryStore, session: &str, notes: &[Note], nudges: &[Nudge]) {
+    let entries: Vec<Surfaced> = nudges
+        .iter()
+        .filter_map(|nudge| {
+            notes
+                .iter()
+                .find(|note| note.key == nudge.path && !note.key.starts_with('@'))
+                .map(|note| Surfaced {
+                    path: note.key.clone(),
+                    hash: content_hash(&note.body),
+                })
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let mut ledger = read_ledger(store, session);
+    ledger.mark_surfaced(&entries, &crate::engine::now_iso());
+    let written =
+        crate::engine::write_atomic(&ledger_path(store, session), ledger.render().as_bytes());
+    if let Err(error) = written {
+        crate::engine::warn(&format!("memory advisor ledger: {error}"));
+    }
+}
+
 fn ranked(
     notes: &[Note],
     queries: &[String],
+    expansions: Option<QueryExpansions>,
     surfaced: &BTreeSet<String>,
     max: usize,
 ) -> Vec<Note> {
@@ -236,6 +288,7 @@ fn ranked(
         &SelectOptions {
             max_items: max,
             surfaced: surfaced.clone(),
+            expansions,
             ..SelectOptions::default()
         },
     )
@@ -250,7 +303,7 @@ pub fn candidates(notes: &[Note], texts: &[String], surfaced: &BTreeSet<String>)
     if queries.is_empty() {
         return Vec::new();
     }
-    ranked(notes, &queries, surfaced, MAX_CANDIDATES)
+    ranked(notes, &queries, None, surfaced, MAX_CANDIDATES)
 }
 
 /// One tool call the helper made.
@@ -547,19 +600,24 @@ fn answer(
                 let Some(query) = text_arg(call, "query") else {
                     return ("search needs a query".to_owned(), true);
                 };
-                let mut queries = vec![query.to_owned()];
-                if wake.settings.query_expansion
-                    && let Some(extra) = call.arguments.get("expand").and_then(Value::as_array)
-                {
-                    queries.extend(
-                        extra
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .take(MAX_EXPANSION_TERMS)
-                            .map(str::to_owned),
-                    );
-                }
-                let hits = ranked(wake.notes, &queries, wake.surfaced, SEARCH_HITS);
+                let queries = vec![query.to_owned()];
+                let expansions = wake
+                    .settings
+                    .query_expansion
+                    .then(|| call.arguments.get("expand").and_then(Value::as_array))
+                    .flatten()
+                    .map(|extra| QueryExpansions {
+                        related: Some(
+                            extra
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .take(MAX_EXPANSION_TERMS)
+                                .map(str::to_owned)
+                                .collect(),
+                        ),
+                        ..QueryExpansions::default()
+                    });
+                let hits = ranked(wake.notes, &queries, expansions, wake.surfaced, SEARCH_HITS);
                 if hits.is_empty() {
                     return ("No note matches.".to_owned(), false);
                 }
@@ -903,12 +961,21 @@ impl Advisor {
         })
     }
 
-    /// An accepted compaction: surfaced notes and project notices may be shown again.
-    pub fn on_compact(&self, session: &str) {
+    /// An accepted compaction: the notes surfaced so far (here and in the recall ledger) and the
+    /// project notices may be shown again.
+    pub fn on_compact(&self, session: &str, store: Option<&MemoryStore>) {
         self.with(session, |state| {
             state.surfaced.clear();
             state.scope.reset_notices();
         });
+        if let Some(store) = store {
+            let _ignored = std::fs::remove_file(ledger_path(store, session));
+        }
+    }
+
+    /// A turn begins, whatever started it: the session is busy again.
+    pub fn on_turn_start(&self, session: &str) {
+        self.with(session, |state| state.idle = false);
     }
 
     /// Session shutdown: drop held nudges and cancel a running wake.
@@ -940,6 +1007,13 @@ impl Advisor {
         self.with(session, |state| state.scope.recent())
     }
 
+    /// Whether a wake could start now: new events, no wake running, inside the turn's allowance
+    /// and not backing off. Cheap, so callers check it before gathering a wake's inputs.
+    pub fn wake_due(&self, session: &str) -> bool {
+        let now = Instant::now();
+        self.with(session, |state| state.may_wake(now))
+    }
+
     /// Start a wake when the session's state allows one; `None` when it does not. The returned
     /// future runs the helper and must be spawned by the caller.
     pub fn begin_wake(
@@ -952,6 +1026,16 @@ impl Advisor {
             return None;
         }
         let now = Instant::now();
+        if !self.with(&request.session, |state| state.may_wake(now)) {
+            return None;
+        }
+        // A wake that finds no free slot is skipped, not started: it must not use up the turn's
+        // allowance, so the slot is taken before any session state changes.
+        let slot = crate::engine::take_slot(
+            &self.slots_dir(),
+            settings.max_concurrent_wakes,
+            "memory-recall-wake",
+        )?;
         let ready = self.with(&request.session, |state| {
             if !state.may_wake(now) {
                 return None;
@@ -966,22 +1050,12 @@ impl Advisor {
                 std::mem::take(&mut state.conversation),
             ))
         });
-        let (events, texts, surfaced, mut conversation) = ready?;
-        let Some(slot) = crate::engine::take_slot(
-            &self.slots_dir(),
-            settings.max_concurrent_wakes,
-            "memory-recall-wake",
-        ) else {
-            self.with(&request.session, |state| {
-                state.running = false;
-                state.conversation = conversation;
-            });
-            return None;
-        };
+        let (events, texts, mut surfaced, mut conversation) = ready?;
         let advisor = Arc::clone(self);
         Some(Box::pin(async move {
             let _slot = slot;
             let mut notes = notes_of(&request.store, None);
+            surfaced.extend(ledger_surfaced(&request.store, &request.session, &notes));
             if settings.project_recall {
                 for identity in advisor.recent_projects(&request.session) {
                     let store = MemoryStore::new(&advisor.root, &identity);
@@ -1009,6 +1083,9 @@ impl Advisor {
             )
             .await
             .unwrap_or_else(|_| Err("the helper did not finish within 120s".to_owned()));
+            if let Ok(outcome) = &result {
+                record_surfaced(&request.store, &request.session, &notes, &outcome.nudges);
+            }
             advisor.finish_wake(&request, &settings, conversation, candidates.len(), result)
         }))
     }
@@ -1629,5 +1706,117 @@ mod tests {
         ];
         let lines = activity_lines(&entries);
         assert_eq!(lines, vec!["[user] run the tests".to_owned()]);
+    }
+
+    #[test]
+    fn a_wake_skipped_for_want_of_a_slot_keeps_the_turns_allowance() {
+        let dir = tempfile::tempdir().expect("dir");
+        let advisor = advisor(dir.path());
+        let view = json!({"memory": {"recall": {"max_concurrent_wakes": 1}}});
+        let config = EngineConfig::for_identity(&view, "proj-12345678");
+        advisor.on_prompt("s1", "run the tests", &settings());
+        assert!(advisor.wake_due("s1"));
+        assert!(!advisor.wake_due("s2"));
+        let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(Vec::new()));
+        let held =
+            crate::engine::take_slot(&advisor.slots_dir(), 1, "other-session").expect("slot");
+        assert!(
+            advisor
+                .begin_wake(
+                    request(dir.path(), Arc::clone(&model), config.clone()),
+                    false
+                )
+                .is_none()
+        );
+        drop(held);
+        assert!(
+            advisor
+                .begin_wake(request(dir.path(), model, config), false)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_nudge_is_recorded_in_the_recall_ledger_until_a_compaction() {
+        let dir = tempfile::tempdir().expect("dir");
+        let advisor = advisor(dir.path());
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            store.paths.repo.join("notes/build.md"),
+            "---\ndescription: how to run the tests\n---\nRun the tests with scripts/verify-local.sh.\n",
+        )
+        .expect("note");
+        store
+            .commit_paths(&["notes/build.md".to_owned()], "note")
+            .expect("commit");
+        advisor.on_prompt("s1", "please run the tests", &settings());
+        let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(vec![
+            calls(&[(
+                MEMORY_TOOL,
+                json!({"operation": "search", "query": "verify-local tests"}),
+            )]),
+            calls(&[(
+                NUDGE_TOOL,
+                json!({"path": "notes/build.md", "hint": "The tests run through scripts/verify-local.sh."}),
+            )]),
+        ]));
+        let wake = advisor
+            .begin_wake(request(dir.path(), model, EngineConfig::default()), false)
+            .expect("a wake");
+        let report = wake.await;
+        assert!(report.gate.is_none());
+        let notes = notes_of(&store, None);
+        assert!(ledger_surfaced(&store, "s1", &notes).contains("notes/build.md"));
+        assert!(ledger_surfaced(&store, "s2", &notes).is_empty());
+        advisor.on_compact("s1", Some(&store));
+        assert!(ledger_surfaced(&store, "s1", &notes).is_empty());
+    }
+
+    #[tokio::test]
+    async fn expansion_terms_widen_a_search_only_when_the_setting_is_on() {
+        let notes = vec![note(
+            "notes/queue.md",
+            "daemon worker notes",
+            "the daemon worker restarts after a crash",
+        )];
+        let surfaced = BTreeSet::new();
+        for (enabled, found) in [(true, true), (false, false)] {
+            let view = json!({"memory": {"recall": {"query_expansion": enabled}}});
+            let settings = Settings::from_config(&EngineConfig::for_identity(&view, "x"));
+            let model = Scripted::new(vec![calls(&[(
+                MEMORY_TOOL,
+                json!({"operation": "search", "query": "service", "expand": ["daemon"]}),
+            )])]);
+            let mut conversation = Conversation::default();
+            run_wake(
+                &model,
+                &mut conversation,
+                Wake {
+                    settings: &settings,
+                    notes: &notes,
+                    candidates: &[],
+                    events: "[prompt] restart the service".to_owned(),
+                    activity: &[],
+                    surfaced: &surfaced,
+                },
+            )
+            .await
+            .expect("wake");
+            let result = conversation
+                .messages
+                .iter()
+                .find_map(|message| match message {
+                    HelperMessage::ToolResult { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .expect("a search result");
+            assert_eq!(
+                result.contains("notes/queue.md"),
+                found,
+                "{enabled}: {result}"
+            );
+        }
     }
 }

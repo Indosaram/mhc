@@ -718,6 +718,9 @@ impl Extension for MemoryExtension {
                         blocks.push(notes);
                         details["notes"] = json!(true);
                     }
+                    if !event.preview && engine.is_on() {
+                        engine.advisor().on_turn_start(&session);
+                    }
                     if !event.preview && event.trigger == "prompt" {
                         let advisor = engine.advisor();
                         if let Some((_, config)) = engine.bound_store(&session) {
@@ -781,9 +784,11 @@ impl Extension for MemoryExtension {
                             maho_ext_api::SessionCompactEvent::Accepted { .. },
                         ) = event
                         {
+                            let session = ctx.session_manager.session_id();
+                            let bound = engine.bound_store(session);
                             engine
                                 .advisor()
-                                .on_compact(ctx.session_manager.session_id());
+                                .on_compact(session, bound.as_ref().map(|(store, _)| store));
                         }
                         Ok(EventResult::None)
                     })
@@ -1098,6 +1103,9 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
         return;
     }
     let advisor = engine.advisor();
+    if !advisor.wake_due(&session) {
+        return;
+    }
     let model = match crate::recall_helper::resolve_model(
         &ctx.model_registry,
         ctx.model.as_ref(),
