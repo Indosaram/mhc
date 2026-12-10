@@ -26,7 +26,7 @@ impl FactApplier for MemoryFacts {
         cwd: &Path,
         facts: &[FactRecord],
     ) -> Result<ApplyOutcome, String> {
-        let view = maho_config::load_native(cwd, &maho_config::process_env()).view;
+        let view = maho_memory::engine::load_engine_view(cwd, &maho_config::process_env());
         if view.pointer("/memory/enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(ApplyOutcome::MemoryOff);
         }
