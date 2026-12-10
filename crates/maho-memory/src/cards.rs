@@ -617,6 +617,8 @@ mod tests {
             duration_ms: 1_500,
             files_changed: 0,
             consecutive_failures: streak,
+            sandboxed: false,
+            detail: None,
         }
     }
 

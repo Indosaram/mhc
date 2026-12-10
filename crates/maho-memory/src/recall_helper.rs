@@ -24,14 +24,6 @@ use crate::ledger::{SessionLedger, Surfaced, content_hash};
 use crate::project_scope::{ProjectScope, Touched};
 use crate::select::{SelectOptions, select_candidates};
 
-/// The hidden message a delivered hint travels in (an interface fact: old sessions carry it).
-pub const RECALL_MESSAGE_TYPE: &str = "omo-kibitzer:recall";
-/// The entry recording a delivery (an interface fact).
-pub const NUDGED_ENTRY: &str = "omo-kibitzer:nudged";
-/// The entry recording a failing helper.
-pub const GATE_ENTRY: &str = "omo-kibitzer:gate";
-/// The entry recording that no helper model resolves.
-pub const UNAVAILABLE_ENTRY: &str = "omo-kibitzer:unavailable";
 /// The helper's hint tool (an interface fact).
 pub const NUDGE_TOOL: &str = "nudge";
 /// The helper's read-only note tool.
@@ -722,7 +714,7 @@ pub fn recall_text(nudges: &[Nudge]) -> String {
 
 pub fn recall_message(nudges: &[Nudge]) -> CustomMessage {
     CustomMessage {
-        custom_type: RECALL_MESSAGE_TYPE.to_owned(),
+        custom_type: crate::cards::KIBITZER_RECALL.to_owned(),
         content: vec![ToolContent::text(recall_text(nudges))],
         display: false,
         details: Some(json!({
@@ -1548,7 +1540,10 @@ mod tests {
             .on_tool_result("s1", "t1", "bash", "ok", RUNNING, &settings())
             .expect("steer");
         assert_eq!(delivery.via, DeliveryVia::Steer);
-        assert_eq!(delivery.message().custom_type, RECALL_MESSAGE_TYPE);
+        assert_eq!(
+            delivery.message().custom_type,
+            crate::cards::KIBITZER_RECALL
+        );
         assert_eq!(delivery.entry()["via"], "steer");
         assert_eq!(delivery.entry()["nudges"][0]["path"], "notes/build.md");
         advisor.delivered(&delivery, true);
@@ -1698,7 +1693,7 @@ mod tests {
     fn recent_activity_skips_hidden_entries() {
         let entries = vec![
             json!({"type": "message", "id": "1", "message": {"role": "user", "content": "run the tests"}}),
-            json!({"type": "custom_message", "customType": RECALL_MESSAGE_TYPE, "id": "2",
+            json!({"type": "custom_message", "customType": crate::cards::KIBITZER_RECALL, "id": "2",
                 "message": {"role": "user", "content": "hidden"}}),
         ];
         let lines = activity_lines(&entries);

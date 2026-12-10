@@ -354,12 +354,15 @@ pub fn memory_command_refusal(role: &SessionRole, command: &str, args: &str) -> 
 /// path that writes memory asks before it writes (`memory-surface.md` §0.4). `action` names the
 /// command or the part of it that writes.
 pub fn write_refusal(role: &SessionRole, action: &str) -> Option<String> {
-    role.memory_denied().then(|| {
-        format!(
-            "{MEMORY_WRITE_DENIED}: {action} is refused because this session is recall-only \
-             (memory_write=deny); only the read-only memory commands run here."
-        )
-    })
+    role.memory_denied().then(|| refusal_text(action))
+}
+
+/// The refusal of `action` in a recall-only session, naming the policy and the action.
+pub fn refusal_text(action: &str) -> String {
+    format!(
+        "{MEMORY_WRITE_DENIED}: {action} is refused because this session is recall-only \
+         (memory_write=deny); only the read-only memory commands run here."
+    )
 }
 
 #[cfg(test)]

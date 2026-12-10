@@ -12,7 +12,7 @@
 //! finished turns (no extraction model) and no `reflect` tool.
 use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
 use crate::commands::{self, CommandHost, Reply};
-use crate::engine_session::Engine;
+use crate::engine_session::{Engine, publish_status};
 use crate::engine_tools;
 use crate::kibitzer::DeliveryVia;
 use crate::legacy::{ImportOptions, import};
@@ -649,11 +649,7 @@ pub fn run_command(
 
 impl Extension for MemoryExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        let loaded = maho_config::load_native(&api.cwd, &maho_config::process_env());
-        let view = crate::engine::engine_view(
-            &loaded.view,
-            loaded.layers.iter().map(|layer| &layer.value),
-        );
+        let view = crate::engine::load_engine_view(&api.cwd, &maho_config::process_env());
         self.register_with_view(api, &view);
     }
 }
@@ -837,11 +833,7 @@ impl MemoryExtension {
                         if let Some(delivery) = advisor.drain_for_prompt(&session) {
                             blocks.push(crate::recall_helper::recall_text(&delivery.nudges));
                             details["nudges"] = json!(delivery.nudges.len());
-                            append_entry(
-                                &sender,
-                                crate::recall_helper::NUDGED_ENTRY,
-                                delivery.entry(),
-                            );
+                            append_entry(&sender, crate::cards::KIBITZER_NUDGED, delivery.entry());
                         }
                     }
                     let message = (!blocks.is_empty()).then(|| CustomMessage {
@@ -1160,6 +1152,7 @@ impl MemoryExtension {
         });
         if engine.is_on() {
             let agreements_engine = Arc::clone(&engine);
+            let agreements_role = Arc::clone(&role);
             api.register_command(
                 "agreements",
                 Some(
@@ -1170,13 +1163,18 @@ impl MemoryExtension {
                 Arc::new(move |raw, ctx| {
                     let session = ctx.session_manager.session_id().to_owned();
                     let (text, level) = match agreements_engine.store_for(&session) {
-                        Some((store, config)) => crate::agreements_command::run(
-                            &store,
-                            &config,
-                            Some(&session),
-                            raw,
-                            &chrono::Utc::now().format("%Y-%m-%d").to_string(),
-                        ),
+                        Some((store, config)) => {
+                            let reply = crate::agreements_command::run(
+                                &store,
+                                &config,
+                                &agreements_role,
+                                Some(&session),
+                                raw,
+                                &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                            );
+                            publish_status(ctx, &store);
+                            reply
+                        }
                         None => (
                             "Memory: the memory engine is off for this session.".to_owned(),
                             NotificationType::Warning,
@@ -1256,6 +1254,7 @@ impl MemoryExtension {
 struct ContextHost<'a> {
     ctx: &'a ExtensionContext,
     sender: &'a ExtensionApi,
+    engine: &'a Engine,
 }
 
 impl CommandHost for ContextHost<'_> {
@@ -1289,7 +1288,7 @@ impl CommandHost for ContextHost<'_> {
     }
 
     fn write_denied(&self) -> bool {
-        commands::memory_write_denied(self.ctx)
+        self.engine.memory_denied()
     }
 }
 
@@ -1320,6 +1319,7 @@ fn register_memory_commands(
                             let host = ContextHost {
                                 ctx,
                                 sender: &sender,
+                                engine: &engine,
                             };
                             commands::store::remember(&scope, &host, raw).await
                         }
@@ -1350,6 +1350,7 @@ fn register_memory_commands(
                                 let host = ContextHost {
                                     ctx,
                                     sender: &sender,
+                                    engine: &engine,
                                 };
                                 commands::store::init(&scope, &host).await
                             }
@@ -1406,8 +1407,11 @@ fn register_memory_commands(
                             let host = ContextHost {
                                 ctx,
                                 sender: &sender,
+                                engine: &engine,
                             };
-                            commands::store::memfs(&scope, &host, raw).await
+                            let reply = commands::store::memfs(&scope, &host, raw).await;
+                            publish_status(ctx, &scope.store);
+                            reply
                         }
                         Err(error) => Reply::error(error),
                     };
@@ -1429,14 +1433,16 @@ fn register_memory_commands(
                 let sender = Arc::clone(&sender);
                 Box::pin(async move {
                     let reply = match engine.command_scope(ctx, &sender, true) {
-                        Ok(scope) => commands::store::memory_repository(
-                            &scope,
-                            &ContextHost {
+                        Ok(scope) => {
+                            let host = ContextHost {
                                 ctx,
                                 sender: &sender,
-                            },
-                            raw,
-                        ),
+                                engine: &engine,
+                            };
+                            let reply = commands::store::memory_repository(&scope, &host, raw);
+                            publish_status(ctx, &scope.store);
+                            reply
+                        }
                         Err(error) => Reply::error(error),
                     };
                     show(ctx, &reply);
@@ -1530,6 +1536,7 @@ fn register_memory_commands(
                             &ContextHost {
                                 ctx,
                                 sender: &sender,
+                                engine: &engine,
                             },
                             raw,
                             &|| engine.start_facts_now(ctx),
@@ -1595,7 +1602,7 @@ fn send_delivery(advisor: &Advisor, sender: &ExtensionApi, delivery: &Delivery) 
     let sent = sender.send_message(delivery.message(), options);
     advisor.delivered(delivery, sent.is_ok());
     match sent {
-        Ok(()) => append_entry(sender, crate::recall_helper::NUDGED_ENTRY, delivery.entry()),
+        Ok(()) => append_entry(sender, crate::cards::KIBITZER_NUDGED, delivery.entry()),
         Err(error) => maho_ext_api::diagnostic(&format!("memory advisor: {}", error.message)),
     }
 }
@@ -1624,7 +1631,7 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
         Ok(model) => model,
         Err(cause) => {
             if let Some(data) = advisor.unavailable(&session, &settings.category, &cause) {
-                append_entry(sender, crate::recall_helper::UNAVAILABLE_ENTRY, data);
+                append_entry(sender, crate::cards::KIBITZER_UNAVAILABLE, data);
             }
             return;
         }
@@ -1644,7 +1651,7 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
     let task = tokio::spawn(async move {
         let report = wake.await;
         if let Some(gate) = report.gate {
-            append_entry(&task_sender, crate::recall_helper::GATE_ENTRY, gate);
+            append_entry(&task_sender, crate::cards::KIBITZER_GATE, gate);
         }
         if let Some(delivery) = report.delivery {
             send_delivery(&task_advisor, &task_sender, &delivery);

@@ -81,6 +81,24 @@
 - Tests were written for this crate (temporary directories, the real `git` binary, a fake model
   and a fake reflection child); no SUL or upstream fixtures were reused.
 
+## Memory surface (method C)
+
+- Units: C1-C8, C11, C13-C15 and B11 of `docs/cleanroom/specs/memory-surface.md`, with the owner
+  answers in `docs/cleanroom/specs/omo-regressions-decisions.md`. Method: **C** (clean-room) from the
+  spec and this MIT tree; no SUL source was opened.
+- Implemented in `src/footer_status.rs` (§1), `src/commands/` and `src/mirror.rs` (§3),
+  `src/memory_command.rs`, `src/memory_view.rs` and `src/memory_doctor.rs` (§3.3, §5, the one doctor
+  behind `/memory doctor` and the built-in `/doctor` line), `src/run_scope.rs` (§4),
+  `src/recall_helper.rs` and `src/project_scope.rs` (§6), `src/save_reminder.rs` (§7),
+  `src/agreements.rs` and `src/agreements_command.rs` (§8), `src/legacy_mcp.rs` (§9), the skills
+  discovery of `src/extension.rs` (§10), `src/cards.rs` (§11), `src/sandbox.rs`, the identity and slot
+  helpers of `src/engine.rs` and the run scoping of `src/reflection_lane.rs` (§12), and
+  `src/git_hooks.rs` (§13); the native badge (§2) is `maho-cli/src/cli/brand_badge.rs`. Every write path
+  asks `src/write_guard.rs` (§0.4).
+- Every notice, card and model-facing text is this crate's own wording carrying the facts the spec
+  names; entry types and their data keys, config keys, command words, MCP names, git config keys and
+  file names are interface facts kept verbatim. Tests are new given/when/then cases.
+
 ## memory-format-5152 (method C)
 
 - Unit: `memory-format-5152`. Method: **C** (clean-room) from the `## Delta (omo v5.1.52,

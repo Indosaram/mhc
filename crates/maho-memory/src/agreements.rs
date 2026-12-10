@@ -198,10 +198,6 @@ impl Agreements {
 /// written under).
 pub const MAX_TEXT_CHARS: usize = 240;
 
-/// The session entry announcing an agreement the facts lane promoted to `needs-human` (an
-/// interface fact: old sessions carry it).
-pub const FLAGGED_ENTRY: &str = "omo-memory:agreement-flagged";
-
 /// Check and tidy an agreement text: one trimmed line, at most [`MAX_TEXT_CHARS`], no comment
 /// markers that would break the entry's metadata comment.
 pub fn validate_text(text: &str) -> Result<String, String> {
@@ -311,7 +307,7 @@ impl Agreements {
         self.entries.iter().position(|entry| entry.id == id)
     }
 
-    /// The data of the [`FLAGGED_ENTRY`] announcing entry `id`.
+    /// The data of the [`crate::cards::AGREEMENT_FLAGGED`] entry announcing entry `id`.
     pub fn flagged_data(&self, id: &str) -> Option<serde_json::Value> {
         let entry = &self.entries[self.position(id)?];
         Some(serde_json::json!({

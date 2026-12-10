@@ -117,7 +117,8 @@ memory engine next to the `retain`/`recall` tools:
 
 - **Store.** Each project gets an identity: `memory.agent` when it is set to something other than
   `auto`, else `<directory name>-<8 hex of SHA-256 of the absolute path>` (a linked git worktree
-  uses its main checkout). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
+  uses its main checkout; an explicit `memory.auto_identity: "path"` gives the worktree its own
+  identity instead). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
   `~/.omo/memory`), a git repository seeded with a persona, a human card, boundaries, a
   self-aware summary, a self-observations log and a `memory-discipline` skill. A session keeps the
   identity it started with (a `memory-binding` session entry). `memory.agents.<identity>.*`
@@ -128,12 +129,22 @@ memory engine next to the `retain`/`recall` tools:
 - **Tools.** `memory_apply_patch` edits the store with an apply_patch envelope and commits the
   change; `memory_search` (`memory.search.enabled`) searches it.
 - **Recall.** On each prompt, up to `memory.recall.max_items` matching notes join the hidden
-  recall message, each shown once per session until it changes (`memory.recall.enabled`).
+  recall message, each shown once per session until it changes (`memory.recall.enabled`). While the
+  agent works, a helper model (the model of `categories.<memory.recall.category>`, else the session
+  model) may point it at one stored note with an `Aha moment!` hint; `memory.recall.tool_budget`,
+  `.max_concurrent_wakes`, `.sidecar_max_tokens`, `.event_caps.*` and `.query_expansion` bound it,
+  and `memory.project_scope.nudge`/`.recall` add the notes of another project's store the agent
+  touches. `memory.nudge.every_user_turns` turns without a save add a reminder to use
+  `memory_apply_patch` (`memory.nudge.enabled`).
 - **Facts.** Every `memory.facts.debounce_settles` settled turns, and at shutdown, a model
   (`memory.facts.model`, else the session model) extracts durable facts into
   `notes/facts/<YYYY-MM>.md` (`memory.facts.enabled`; person facts only with
   `memory.people.enabled`). At exit the remaining conversation is handed to a detached
   `mhc memory run-lane --facts-session`, so quitting never waits on a model.
+- **Agreements.** The same extraction records standing agreements in `system/agreements.md`
+  (`memory.agreements.enabled`): a rule the agent keeps breaking is flagged `needs-human` at
+  `memory.agreements.needs_human_threshold` breaks and announced with a card; `/agreements` lists
+  them and adds, acknowledges (`ack <id>`) or drops them (`memory.agreements.max_items`).
 - **Reflection.** After `memory.reflection.trigger.step_count` steps, after a compaction, or on
   `/reflect [--recent N | --conversation <ids>] [focus]`, a child `mhc` (model of `categories.<memory.reflection.category>`, else the
   session model) revises memory in a git worktree from a detached `mhc memory run-lane`, so the run outlives the
@@ -141,13 +152,19 @@ memory engine next to the `retain`/`recall` tools:
   [--auto | --recent N | --conversation <ids> | --from transcript:<path>] [--to <doc>] [focus]`
   does the same across recent conversations; idle and shutdown dreams follow `memory.dream.*`.
   `mhc memory run-lane --identity <id>` runs a reserved run in the foreground.
+  `memory.reflection.merge: "integration"` keeps each run on a `memory-run/<id>` branch for a manual
+  `git merge`, `memory.reflection.max_concurrent_runs` caps the runs of all identities at once, and
+  `memory.reflection.sandbox` (`auto`, `required`, `off`) runs the child under `bwrap` or
+  `sandbox-exec` where one exists.
 - **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
   when one exists and `memory.sync.enabled` is on.
 - **Recall-only sessions.** A session opened with `context.memory_write = "deny"` keeps
   `recall`, `memory_get` and `memory_search` but not `retain`, `memory_forget` or
   `memory_apply_patch`; `write`/`edit` are refused under the memory root and the mnemopi data
-  directory, `/memory` keeps only `status`, `stats`, `engine` and `search`, `/reflect` and
-  `/dream` are refused, and no facts or reflection run reads the session.
+  directory, `/memory` keeps only `view`, `status`, `stats`, `engine`, `search` and `doctor` (its
+  `--fix` is skipped), `/reflect`, `/dream`, `/remember`, `/init`, `/agreements` changes and the writing
+  forms of `/memfs`, `/memory-repository` and `/facts` are refused, and no facts or reflection run
+  reads the session.
 - **Owner requests.** A supervisor teaches, forgets and corrects memory with the
   `memory_receipts`, `memory_forget` and `memory_correct` extension requests. Taught items are
   committed under `system/owner/`; receipts and suppressed lines are kept in
@@ -157,10 +174,17 @@ memory engine next to the `retain`/`recall` tools:
 
 `/memory` shows what the store has committed (system blocks, other memory paths, skills) and what is
 still uncommitted; `/memory engine` and `mhc memory status` show the identity, store and state;
-`/memory doctor [--json] [--fix [--dry-run]]` checks the store and `/memory unlock <path>` removes a
-stale git lock file after a confirmation. The footer's `mem:<identity> <age>` segment follows the
-store: `*` marks uncommitted changes, `(+N)` unreflected steps, `!N` consecutive failed reflection
-runs and ` sync blocked` a failed push. Skills in `<repo>/skills` join the session's skills.
+`/memory doctor [--json] [--fix [--dry-run]]` checks the store (the built-in `/doctor` adds a one-line
+summary) and `/memory unlock <path>` removes a stale git lock file after a confirmation. The other
+memory commands are `/remember <text>`, `/init`, `/recompile`, `/memfs <status|init|sync|repair|reset|
+backup|restore|diff|tokens>` (`repair` rewrites the store's git hooks and names unnamed skills),
+`/memory-repository <set|unset|status|push> [url]` (a push-only mirror), `/sleeptime`, `/search <query>`,
+`/people`, `/facts [retry]`, `/palace` and `/agreements`. The footer's `mem:<identity> <age>` segment follows
+the store and is refreshed by every command that commits: `*` marks uncommitted changes, `(+N)`
+unreflected steps, `!N` consecutive failed reflection runs and ` sync blocked` a failed push. Skills in
+`<repo>/skills` join the session's skills. `mhc --omo-memory-mcp` serves the git store over MCP (`mhc
+--memory-mcp` still serves the mnemopi banks), and `mhc --memory-hook <stage>` is what the git hooks of
+a store call.
 
 ## Environment variables
 

@@ -14,8 +14,6 @@ pub const MEMFS_SUBCOMMANDS: [&str; 9] = [
 pub const REPOSITORY_HINT: &str = "<set|unset|status|push> [url]";
 /// The prefix of a `/memfs backup` directory next to `repo/`.
 pub const BACKUP_PREFIX: &str = "memory-backup-";
-/// Subject of the commit `/memfs repair` makes.
-pub const SKILL_REPAIR_SUBJECT: &str = "chore(memory): repair skill names";
 
 /// The user message `/remember` sends: an instruction header, a blank line, the text verbatim.
 pub fn remember_message(text: &str) -> String {
@@ -433,83 +431,19 @@ fn push_reply(store: &MemoryStore, url: &str, verb: &str) -> Reply {
     }
 }
 
-/// What the skill frontmatter repair found.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SkillRepair {
-    pub scanned: usize,
-    /// Repository paths that lack (or, after a real run, lacked) `name:`.
-    pub repaired: Vec<String>,
-    pub sha: Option<String>,
-}
-
-fn has_name_key(header: &str) -> bool {
-    header
-        .lines()
-        .any(|line| line.trim_start().starts_with("name:"))
-}
-
-/// Give every `skills/<slug>/SKILL.md` without `name:` a `name: <slug>` line, in one commit.
-pub fn repair_skill_names(store: &MemoryStore, dry_run: bool) -> Result<SkillRepair, String> {
-    let mut report = SkillRepair::default();
-    let skills = store.paths.repo.join("skills");
-    let Ok(entries) = std::fs::read_dir(&skills) else {
-        return Ok(report);
-    };
-    let mut fixes: Vec<(String, String)> = Vec::new();
-    let mut slugs: Vec<String> = entries
-        .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    slugs.sort();
-    for slug in slugs {
-        let path = format!("skills/{slug}/SKILL.md");
-        let Ok(text) = std::fs::read_to_string(store.paths.repo.join(&path)) else {
-            continue;
-        };
-        report.scanned += 1;
-        let fixed = match crate::frontmatter::split_frontmatter(&text) {
-            Some((header, _)) if has_name_key(&header) => continue,
-            Some(_) => {
-                let rest = text
-                    .strip_prefix("---\r\n")
-                    .or_else(|| text.strip_prefix("---\n"))
-                    .unwrap_or(&text);
-                format!("---\nname: {slug}\n{rest}")
-            }
-            None => format!("---\nname: {slug}\n---\n{text}"),
-        };
-        fixes.push((path, fixed));
-    }
-    report.repaired = fixes.iter().map(|(path, _)| path.clone()).collect();
-    if dry_run || fixes.is_empty() {
-        return Ok(report);
-    }
-    let _guard = store.writer_lock("memory-skill-repair")?;
-    for (path, text) in &fixes {
-        crate::engine::write_atomic(&store.paths.repo.join(path), text.as_bytes())?;
-    }
-    report.sha = store.commit_paths(&report.repaired, SKILL_REPAIR_SUBJECT)?;
-    Ok(report)
-}
-
-/// The git-hook refresh of `/memfs repair` (§13.3).
-///
-/// Call site only: the hook writer belongs to the git-hooks module (lane l11). When it lands, this
-/// returns `Some` with the number of hooks it wrote and the report line below appears.
-fn refresh_git_hooks(_store: &MemoryStore) -> Option<Result<usize, String>> {
-    None
-}
-
+/// `/memfs repair` (§3.5): rewrite the git hooks, then name the skills that lack `name:`.
 fn repair(scope: &CommandScope) -> Reply {
     let store = &scope.store;
     let mut lines = Vec::new();
-    match refresh_git_hooks(store) {
-        Some(Ok(count)) => lines.push(format!("Git hooks written: {count}")),
-        Some(Err(error)) => lines.push(format!("Git hooks not written: {error}")),
-        None => {}
+    let mut hooks_failed = false;
+    match crate::git_hooks::repair(&store.paths.repo) {
+        Ok(count) => lines.push(format!("Git hooks written: {count}")),
+        Err(error) => {
+            hooks_failed = true;
+            lines.push(format!("Git hooks not written: {error}"));
+        }
     }
-    match repair_skill_names(store, false) {
+    match crate::memory_doctor::repair_skill_names(store, false) {
         Ok(report) => {
             lines.push(format!("Skill files scanned: {}", report.scanned));
             lines.push(format!("Skill files repaired: {}", report.repaired.len()));
@@ -517,7 +451,12 @@ fn repair(scope: &CommandScope) -> Reply {
                 lines.push(format!("Committed {}.", short_sha(sha)));
                 store.push_in_background(&scope.config);
             }
-            Reply::info(lines.join("\n"))
+            let text = lines.join("\n");
+            if hooks_failed {
+                Reply::warning(text)
+            } else {
+                Reply::info(text)
+            }
         }
         Err(error) => Reply::error(format!("Skill repair failed: {error}")),
     }

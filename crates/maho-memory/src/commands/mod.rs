@@ -1,13 +1,12 @@
 //! The memory slash commands of `docs/cleanroom/specs/memory-surface.md` §3: `/remember`, `/init`,
-//! `/recompile`, `/memfs`, `/memory-repository`, `/sleeptime`, `/search`, `/people`, `/facts`,
-//! `/palace` and the `/memory doctor` checks.
+//! `/recompile`, `/memfs`, `/memory-repository`, `/sleeptime`, `/search`, `/people`, `/facts` and
+//! `/palace`. `/memory` itself, with its `doctor`, is [`crate::memory_command`].
 //!
 //! Every command is a function over a [`CommandScope`] (the session's store and config) and a
 //! [`CommandHost`] (the dialogs and turn control of the session), returning a [`Reply`] that the
 //! extension shows with `ctx.ui.notify`. Keeping the session behind a trait lets the tests drive the
 //! commands without a running agent.
 pub mod facts;
-pub mod health;
 pub mod palace;
 pub mod people;
 pub mod search;
@@ -17,7 +16,7 @@ pub mod store;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use maho_ext_api::{ExtensionContext, NotificationType, UiFuture};
+use maho_ext_api::{NotificationType, UiFuture};
 
 use crate::engine::{EngineConfig, MemoryStore};
 
@@ -94,23 +93,14 @@ pub trait CommandHost: Send + Sync {
     fn wait_for_idle(&self) -> UiFuture<'_, ()>;
     /// Send one user message, which starts a turn.
     fn send_user_message(&self, text: String) -> Result<(), String>;
-    /// The session write policy (§0.4).
+    /// Whether the session may not change memory (`memory_write=deny`, §0.4): every mutating path
+    /// asks this before it writes and answers with [`denied`].
     fn write_denied(&self) -> bool;
 }
 
-/// The single write-policy predicate every mutating memory path calls before it writes (§0.4).
-///
-/// The session write-deny policy (C10/B6) is not implemented by this lane, so nothing is denied
-/// yet; the policy lands here and every command below already consults it.
-pub fn memory_write_denied(_ctx: &ExtensionContext) -> bool {
-    false
-}
-
-/// The refusal a denied session gets for `action`.
+/// The refusal a recall-only session gets for `action`.
 pub fn denied(action: &str) -> Reply {
-    Reply::error(format!(
-        "Memory writes are denied for this session (memory_write policy), so {action} did not run."
-    ))
+    Reply::error(crate::write_guard::refusal_text(action))
 }
 
 /// Arguments split into positionals and flags (§0.3).

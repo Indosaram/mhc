@@ -91,10 +91,10 @@ pub fn panel_status(cwd: &Path) -> Option<PanelStatus> {
         return None;
     }
     let env = maho_config::process_env();
-    let loaded = maho_config::load_native(cwd, &env);
+    let view = crate::engine::load_engine_view(cwd, &env);
     let env: BTreeMap<String, String> = env.into_iter().collect();
     let root = resolve_memory_root(&env, cwd);
-    panel_status_at(&root, &loaded.view, cwd, &env)
+    panel_status_at(&root, &view, cwd, &env)
 }
 
 #[cfg(test)]

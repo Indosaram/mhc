@@ -413,7 +413,7 @@ pub fn run_stdio(args: &[String], cwd: &Path) -> Result<(), String> {
     let identity = parse_args(args)?;
     let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     let root = crate::identity_layout::resolve_memory_root(&env, cwd);
-    let view = maho_config::load_native(cwd, &maho_config::process_env()).view;
+    let view = crate::engine::load_engine_view(cwd, &maho_config::process_env());
     let store = resolve_store(&root, &view, cwd, identity.as_deref()).map(|(store, _)| store);
     let server = LegacyServer::new(store)?;
     let stdin = std::io::stdin();

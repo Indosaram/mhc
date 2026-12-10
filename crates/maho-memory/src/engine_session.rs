@@ -40,8 +40,6 @@ struct SessionState {
     turn_generation: AtomicU64,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
-    /// Cards produced where no entry sender was at hand (the idle-dream timer).
-    deferred_cards: Mutex<Vec<(&'static str, Value)>>,
 }
 
 /// One process's engine.
@@ -163,7 +161,7 @@ fn announce_flagged(store: &MemoryStore, sender: &maho_ext_api::ExtensionApi, fl
         let Some(data) = book.flagged_data(id) else {
             continue;
         };
-        if let Err(error) = sender.append_entry(crate::agreements::FLAGGED_ENTRY, Some(data)) {
+        if let Err(error) = sender.append_entry(crate::cards::AGREEMENT_FLAGGED, Some(data)) {
             crate::engine::warn(&format!("memory agreement notice: {}", error.message));
         }
     }
@@ -375,10 +373,16 @@ impl Engine {
         &self.root
     }
 
+    /// Whether this session may not change memory: it is recall-only (`memory_write=deny`, or a
+    /// recorded binding says so). Every command that writes asks this through its host.
+    pub fn memory_denied(&self) -> bool {
+        self.role.memory_denied()
+    }
+
     /// Whether the facts and reflection lanes may take this session's transcript: never in a
     /// recall-only session (§4.6).
     pub fn lanes_allowed(&self) -> bool {
-        !self.role.memory_denied()
+        !self.memory_denied()
     }
 
     fn warn_off_once(&self, ctx: &ExtensionContext) {
@@ -444,7 +448,6 @@ impl Engine {
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
             tracker: Mutex::default(),
-            deferred_cards: Mutex::default(),
         });
         let Some(sender) = append else {
             return Ok(state);
@@ -685,7 +688,12 @@ impl Engine {
         state: &Arc<SessionState>,
         trigger: &'static str,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
-        if !state.config.flag("/facts/enabled", true) || ctx.session_manager.is_child_session() {
+        // An extraction writes facts and agreements, so a recall-only session never starts one
+        // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
+        if !self.lanes_allowed()
+            || !state.config.flag("/facts/enabled", true)
+            || ctx.session_manager.is_child_session()
+        {
             return None;
         }
         let model = self.facts_model(ctx, &state.config)?;
@@ -734,6 +742,11 @@ impl Engine {
         let sessions_dir = ctx.session_manager.get_session_dir();
         let entries = entries_of(ctx);
         let cwd = self.cwd.clone();
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
             if state.turn_generation.load(Ordering::Relaxed) != generation {
@@ -756,12 +769,10 @@ impl Engine {
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .launched(&result.run.run_id);
                     if result.status == "active" {
-                        let card = launch_card(&state, &session, &result);
-                        state
-                            .deferred_cards
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push(card);
+                        if let Some(sender) = &sender {
+                            let (kind, data) = launch_card(&state, &session, &result);
+                            append_card(sender, kind, data);
+                        }
                         launch_detached(&LaneLaunch {
                             identity: state.store.identity.clone(),
                             cwd: cwd.clone(),
@@ -972,9 +983,8 @@ impl Engine {
         let identity = identity_for(&self.view, &self.cwd);
         let store = MemoryStore::new(&self.root, &identity);
         let config = EngineConfig::for_identity(&self.view, &identity);
-        crate::commands::health::summary_line(&crate::commands::health::run_checks(
-            &store, &config, &self.root,
-        ))
+        crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
+            .summary_line()
     }
 
     fn request_on(
@@ -1071,22 +1081,13 @@ impl Engine {
         }
     }
 
-    /// Deferred launch cards, completion cards of runs this session started, and the health alert.
+    /// Completion cards of runs this session started, and the health alert.
     fn notice_runs(
         &self,
         ctx: &ExtensionContext,
         sender: &maho_ext_api::ExtensionApi,
         state: &Arc<SessionState>,
     ) {
-        let deferred = std::mem::take(
-            &mut *state
-                .deferred_cards
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for (kind, data) in deferred {
-            append_card(sender, kind, data);
-        }
         let (finished, alert) = {
             let mut tracker = state
                 .tracker
@@ -1137,24 +1138,6 @@ impl Engine {
         if let Some(data) = soul_card_data(&store, &config, details) {
             append_card(sender, crate::cards::SOUL_UPDATED, data);
         }
-    }
-
-    /// The session's store for a command, binding the session first when no turn ran yet
-    /// (`memory-surface.md` §0.2). `Err` names why the engine cannot serve it.
-    pub fn command_store(
-        &self,
-        ctx: &ExtensionContext,
-        sender: &maho_ext_api::ExtensionApi,
-    ) -> Result<(MemoryStore, EngineConfig), String> {
-        match self.off_reason.as_deref() {
-            None => {}
-            Some("") => return Err("Memory: the engine is off inside a memory lane.".to_owned()),
-            Some(reason) => return Err(format!("Memory: {reason}.")),
-        }
-        let state = self
-            .session(ctx, &entries_of(ctx), Some(sender))
-            .map_err(|error| format!("Memory: {error}"))?;
-        Ok((state.store.clone(), state.config.clone()))
     }
 
     /// `<repo>/skills` of the session's identity, when the engine is on and the directory exists
@@ -1495,7 +1478,6 @@ mod tests {
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
             tracker: Mutex::default(),
-            deferred_cards: Mutex::default(),
         });
         engine
             .sessions

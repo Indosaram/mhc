@@ -9,6 +9,7 @@ use maho_ext_api::NotificationType;
 use crate::agreements::{Agreements, validate_text};
 use crate::engine::{EngineConfig, MemoryStore, restore_snapshot, snapshot_files};
 use crate::facts_lane::{AGREEMENTS_DESCRIPTION, AGREEMENTS_PATH};
+use crate::write_guard::{SessionRole, write_refusal};
 
 /// The command's argument hint (an interface fact).
 pub const ARGUMENT_HINT: &str = "[list] | add [--project] <text> | ack <id>... | drop <id>...";
@@ -99,10 +100,12 @@ fn commit(
     }
 }
 
-/// Run `/agreements <raw>` against `store`; `today` is `YYYY-MM-DD`.
+/// Run `/agreements <raw>` against `store`; `today` is `YYYY-MM-DD`. A recall-only `role` may list
+/// but not add, acknowledge or drop (`memory-surface.md` §0.4).
 pub fn run(
     store: &MemoryStore,
     config: &EngineConfig,
+    role: &SessionRole,
     session: Option<&str>,
     raw: &str,
     today: &str,
@@ -120,6 +123,9 @@ pub fn run(
             (listing(&read(store)), NotificationType::Info)
         }
         "add" | "ack" | "drop" => {
+            if let Some(reason) = write_refusal(role, &format!("/agreements {verb}")) {
+                return (reason, NotificationType::Error);
+            }
             if store.head().is_none() {
                 return (
                     "/agreements: the memory repository has no commit yet; run /memfs init first."
@@ -218,10 +224,56 @@ mod tests {
     }
 
     #[test]
+    fn a_recall_only_session_lists_but_never_changes_agreements() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let role = SessionRole::default();
+        role.deny_memory_writes();
+        let before = commits(&store);
+        let (listed, level) = run(
+            &store,
+            &EngineConfig::default(),
+            &role,
+            None,
+            "",
+            "2026-12-10",
+        );
+        assert_eq!(level, NotificationType::Info);
+        assert!(listed.contains("NEEDS-HUMAN"), "{listed}");
+        for raw in [
+            "add Keep the build green",
+            "ack abc123abc123",
+            "drop def456def456",
+        ] {
+            let (text, level) = run(
+                &store,
+                &EngineConfig::default(),
+                &role,
+                None,
+                raw,
+                "2026-12-10",
+            );
+            assert_eq!(level, NotificationType::Error, "{raw}");
+            assert!(
+                text.starts_with("memory_write_denied: /agreements "),
+                "{text}"
+            );
+        }
+        assert_eq!(commits(&store), before);
+    }
+
+    #[test]
     fn the_listing_puts_flagged_entries_first() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
-        let (text, level) = run(&store, &EngineConfig::default(), None, "", "2026-12-10");
+        let (text, level) = run(
+            &store,
+            &EngineConfig::default(),
+            &SessionRole::default(),
+            None,
+            "",
+            "2026-12-10",
+        );
         assert_eq!(level, NotificationType::Info);
         assert!(text.starts_with("abc123abc123  [project] [agent] broken x3 NEEDS-HUMAN"));
     }
@@ -234,6 +286,7 @@ mod tests {
         let (text, level) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             Some("s1"),
             "ack abc123abc123",
             "2026-12-10",
@@ -264,6 +317,7 @@ mod tests {
         let (text, _) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             None,
             "drop def456def456 nothing0000",
             "2026-12-10",
@@ -281,6 +335,7 @@ mod tests {
         let (_, level) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             None,
             "ack zzz",
             "2026-12-10",
@@ -297,6 +352,7 @@ mod tests {
         let (text, level) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             None,
             "add sneaky <!-- text",
             "2026-12-10",
@@ -312,6 +368,7 @@ mod tests {
         let (text, level) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             None,
             "add --project \"Run the smoke suite before release\"",
             "2026-12-10",
@@ -337,6 +394,7 @@ mod tests {
         let (text, level) = run(
             &store,
             &EngineConfig::default(),
+            &SessionRole::default(),
             None,
             "ack x",
             "2026-12-10",

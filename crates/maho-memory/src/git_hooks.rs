@@ -8,15 +8,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::engine::{GitOutput, run_git};
+use crate::mirror::{LOG_FILE, URL_KEY};
 
 /// The hook files the engine manages.
 pub const HOOK_NAMES: [&str; 3] = ["pre-commit", "commit-msg", "post-commit"];
 /// Marker line in every hook file this build writes.
 pub const MARKER: &str = "# mhc memory hook; `/memfs repair` rewrites this file.";
-/// The git config key of the push-only mirror.
-pub const MIRROR_URL_KEY: &str = "omo.memoryRepository.url";
-/// The push log in the git directory.
-pub const PUSH_LOG: &str = "memory-repository-push.log";
 
 const USAGE: &str =
     "usage: mhc [--memory-supervisor] --memory-hook pre-commit | commit-msg <message-file>";
@@ -50,9 +47,9 @@ pub fn hook_text(name: &str, launcher: &Path) -> Option<String> {
         ),
         "commit-msg" => "exit 0\n".to_owned(),
         "post-commit" => format!(
-            "url=$(git config --get {MIRROR_URL_KEY}) || exit 0\n\
+            "url=$(git config --get {URL_KEY}) || exit 0\n\
              [ -n \"$url\" ] || exit 0\n\
-             log=\"$(git rev-parse --git-dir)/{PUSH_LOG}\"\n\
+             log=\"$(git rev-parse --git-dir)/{LOG_FILE}\"\n\
              (\n\
              \x20 {{\n\
              \x20   printf -- '--- %s %s %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$(git rev-parse --short HEAD)\" \"$(git rev-parse --abbrev-ref HEAD)\"\n\
@@ -424,8 +421,8 @@ mod tests {
             assert!(text.contains(MARKER), "{name}");
         }
         let post = std::fs::read_to_string(hooks.join("post-commit")).expect("post-commit");
-        assert!(post.contains(MIRROR_URL_KEY));
-        assert!(post.contains(PUSH_LOG));
+        assert!(post.contains(URL_KEY));
+        assert!(post.contains(LOG_FILE));
         assert_eq!(repair(dir.path()).expect("second repair"), 3);
     }
 
@@ -485,7 +482,7 @@ mod tests {
             .expect("git commit");
         assert!(commit.status.success(), "{commit:?}");
         assert!(
-            !dir.path().join(".git").join(PUSH_LOG).exists(),
+            !dir.path().join(".git").join(LOG_FILE).exists(),
             "no mirror configured, so post-commit pushes nothing"
         );
     }

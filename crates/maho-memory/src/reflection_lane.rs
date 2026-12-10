@@ -788,8 +788,37 @@ pub fn orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
     Ok(leftovers)
 }
 
+/// The run branches `memory.reflection.merge: integration` leaves for a manual merge: `memory-run/*`
+/// branches HEAD does not contain yet.
+pub fn unmerged_run_branches(store: &MemoryStore) -> Result<Vec<String>, String> {
+    if store.head().is_none() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("{BRANCH_PREFIX}*");
+    let listing = store.git_ok(
+        &store.paths.repo,
+        &[
+            "branch",
+            "--no-merged",
+            "HEAD",
+            "--list",
+            &pattern,
+            "--format=%(refname:short)",
+        ],
+    )?;
+    let mut branches: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    branches.sort();
+    Ok(branches)
+}
+
 /// Remove the worktree and branch of every run [`orphan_runs`] names, holding the scheduler lock so
-/// no reservation can appear meanwhile; returns the run ids removed.
+/// no reservation can appear meanwhile; returns the run ids removed. A run no reservation owns has
+/// no launcher either (the active reservation records it), so none is still executing one of them.
 pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
     let _guard = scheduler_lock(store)?;
     let orphans = orphan_runs(store)?;
@@ -1417,55 +1446,6 @@ pub fn reservation_line(store: &MemoryStore, config: &EngineConfig) -> String {
     }
 }
 
-/// Run ids that have a worktree under `runtime/worktrees/` but no active or pending reservation.
-pub fn orphan_worktrees(store: &MemoryStore, config: &EngineConfig) -> Vec<String> {
-    let live: std::collections::BTreeSet<String> = match reservations(store, config).read_state() {
-        Ok(state) => state
-            .active
-            .iter()
-            .chain(state.pending.iter())
-            .map(|run| run.run_id.clone())
-            .collect(),
-        Err(_) => return Vec::new(),
-    };
-    let mut orphans: Vec<String> = std::fs::read_dir(&store.paths.worktrees)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter(|entry| entry.path().is_dir())
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .filter(|run_id| !live.contains(run_id))
-                .collect()
-        })
-        .unwrap_or_default();
-    orphans.sort();
-    orphans
-}
-
-/// Remove an orphan run's worktree and branch unless a launcher may still be executing it.
-pub fn remove_orphan_worktree(store: &MemoryStore, run_id: &str) -> Result<(), String> {
-    match crate::stale_holder::classify_reflection_launcher(
-        &store.paths.reflection,
-        &crate::stale_holder::SystemReflectionLockProbe,
-    ) {
-        crate::stale_holder::LauncherVerdict::Live { run_id: live } if live == run_id => {
-            Err(format!("run {run_id} is still held by a live launcher"))
-        }
-        crate::stale_holder::LauncherVerdict::Stuck {
-            run_id: stuck,
-            reason,
-        } if stuck == run_id => Err(format!("run {run_id} cannot be checked: {reason}")),
-        _ => {
-            remove_worktree(
-                store,
-                &store.paths.worktrees.join(run_id),
-                &format!("{BRANCH_PREFIX}{run_id}"),
-            );
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,7 +1940,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = sandbox_config("off");
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Recording::new(Vec::new());
         run_with(&store, &config, &child, true);
         assert_eq!(child.launches(), vec![Vec::<String>::new()]);
@@ -1972,7 +1960,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = sandbox_config("required");
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Recording::new(Vec::new());
         run_with(&store, &config, &child, true);
         let launches = child.launches();
@@ -1989,7 +1985,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = sandbox_config("required");
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Recording::new(Vec::new());
         let reports = run_with(&store, &config, &child, false);
         assert_eq!(reports[0].outcome, ReflectionOutcome::Failed);
@@ -2009,7 +2013,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = sandbox_config("auto");
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Recording::new(Vec::new());
         let reports = run_with(&store, &config, &child, false);
         assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges);
@@ -2032,8 +2044,15 @@ mod tests {
         let view = serde_json::json!({"memory": {"reflection": {"merge": "integration", "sandbox": "off"}}});
         let config = EngineConfig::for_identity(&view, &store.identity);
         let head = store.head();
-        let reserved =
-            request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Writes(vec![(
             "notes/testing.md",
             "---\ndescription: testing habits\n---\nRun the tests first.\n",
@@ -2065,8 +2084,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = EngineConfig::default();
-        let reserved =
-            request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let _held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
             .expect("slot");
         let child = Recording::new(Vec::new());

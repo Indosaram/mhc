@@ -9,7 +9,7 @@ use std::sync::Arc;
 use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionUiDialogOptions, NotificationType};
 use serde_json::json;
 
-use crate::engine_session::Engine;
+use crate::engine_session::{Engine, publish_status};
 use crate::extension::{MemoryContext, run_command};
 use crate::write_guard::{SessionRole, write_refusal};
 use crate::{memory_doctor, memory_view};
@@ -96,8 +96,8 @@ impl MemoryCommand {
     }
 
     fn view(&self, ctx: &ExtensionContext) -> Reply {
-        match self.engine.command_store(ctx, &self.sender) {
-            Ok((store, _)) => match memory_view::committed_view(&store) {
+        match self.engine.command_scope(ctx, &self.sender, true) {
+            Ok(scope) => match memory_view::committed_view(&scope.store) {
                 Ok(text) => info(text),
                 Err(message) => error(message),
             },
@@ -118,12 +118,14 @@ impl MemoryCommand {
             Ok(options) => options,
             Err(message) => return error(message),
         };
-        let (store, config) = match self.engine.command_store(ctx, &self.sender) {
-            Ok(found) => found,
+        // Without a repository the report is its `repository` failure, so the store is not opened.
+        let scope = match self.engine.command_scope(ctx, &self.sender, false) {
+            Ok(scope) => scope,
             Err(message) => return error(message),
         };
+        let store = &scope.store;
         let report =
-            memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis());
+            memory_doctor::run_checks(store, &scope.config, chrono::Utc::now().timestamp_millis());
         let mut fixes = Vec::new();
         if options.fix {
             let has_repository = report.checks.first().is_some_and(|check| {
@@ -132,7 +134,10 @@ impl MemoryCommand {
             if let Some(denial) = write_refusal(&self.role, "/memory doctor --fix") {
                 fixes.push(format!("[fix] skipped: {denial}"));
             } else if has_repository {
-                fixes = memory_doctor::apply_fixes(&store, options.dry_run);
+                fixes = memory_doctor::apply_fixes(store, &scope.config, options.dry_run);
+                if !options.dry_run {
+                    publish_status(ctx, store);
+                }
             } else {
                 fixes.push("[fix] skipped: there is no repository to fix".to_owned());
             }
@@ -147,10 +152,11 @@ impl MemoryCommand {
     }
 
     async fn unlock(&self, ctx: &ExtensionContext, argument: &str) -> Reply {
-        let (store, _) = match self.engine.command_store(ctx, &self.sender) {
-            Ok(found) => found,
+        let scope = match self.engine.command_scope(ctx, &self.sender, true) {
+            Ok(scope) => scope,
             Err(message) => return error(message),
         };
+        let store = &scope.store;
         let target = match memory_view::lock_target(&store.paths.repo, argument) {
             Ok(target) => target,
             Err(message) => return error(format!("Memory: {message}")),
@@ -180,7 +186,7 @@ impl MemoryCommand {
         if !confirmed {
             return info("Memory: the lock file was kept.");
         }
-        match memory_view::remove_lock(&store, &target) {
+        match memory_view::remove_lock(store, &target) {
             Ok(text) => info(text),
             Err(message) => error(format!("Memory: {message}")),
         }

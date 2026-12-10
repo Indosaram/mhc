@@ -20,6 +20,8 @@ pub const USAGE: &str = "Usage: /memory doctor [--json] [--fix [--dry-run]]";
 pub const MIN_FREE_BYTES: u64 = 100 * 1024 * 1024;
 /// The reflection failure streak from which `reflection-health` warns.
 pub const STREAK_WARN_AT: usize = 3;
+/// Subject of the commit a skill-name repair makes.
+pub const SKILL_REPAIR_SUBJECT: &str = "chore(memory): repair skill names";
 
 /// How a check came out; the worst level of a report is the level of the report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -342,6 +344,30 @@ fn worktrees_check(store: &MemoryStore) -> Check {
     }
 }
 
+fn run_branches_check(store: &MemoryStore) -> Check {
+    match crate::reflection_lane::unmerged_run_branches(store) {
+        Ok(branches) if branches.is_empty() => Check::new(
+            "run-branches",
+            Level::Ok,
+            "no reflection run waits for a manual merge",
+        ),
+        Ok(branches) => Check::new(
+            "run-branches",
+            Level::Warn,
+            format!(
+                "reflection runs kept for a manual merge (memory.reflection.merge: integration): {}; run `git merge <branch>` in {}",
+                branches.join(", "),
+                store.paths.repo.display()
+            ),
+        ),
+        Err(error) => Check::new(
+            "run-branches",
+            Level::Warn,
+            format!("the run branches could not be listed: {error}"),
+        ),
+    }
+}
+
 fn reflection_health_check(store: &MemoryStore) -> Check {
     match crate::reflection_lane::newest_record(store) {
         Some(record) if record.consecutive_failures >= STREAK_WARN_AT => Check::new(
@@ -456,7 +482,7 @@ fn facts_check(store: &MemoryStore) -> Check {
             "facts",
             Level::Warn,
             format!(
-                "{} extractions are parked; the oldest stopped on {}",
+                "{} extractions are parked; the oldest stopped on {}; /facts retry clears them",
                 parked.len(),
                 oldest.last_reason.as_str()
             ),
@@ -519,6 +545,7 @@ pub fn run_checks(store: &MemoryStore, config: &EngineConfig, now_ms: i64) -> Re
         persona_check(store),
         locks_check(store),
         worktrees_check(store),
+        run_branches_check(store),
         reflection_health_check(store),
         tokens_check(store, config, now_ms),
         disk_check(store),
@@ -535,6 +562,8 @@ pub fn run_checks(store: &MemoryStore, config: &EngineConfig, now_ms: i64) -> Re
 pub struct SkillRepair {
     pub scanned: usize,
     pub repaired: Vec<String>,
+    /// The commit of a real run that repaired something.
+    pub sha: Option<String>,
 }
 
 fn with_name(slug: &str, text: &str) -> Option<String> {
@@ -578,14 +607,14 @@ pub fn repair_skill_names(store: &MemoryStore, dry_run: bool) -> Result<SkillRep
         std::fs::write(store.paths.repo.join(path), text)
             .map_err(|error| format!("{path}: {error}"))?;
     }
-    store.commit_paths(&report.repaired, "chore(memory): repair skill names")?;
+    report.sha = store.commit_paths(&report.repaired, SKILL_REPAIR_SUBJECT)?;
     Ok(report)
 }
 
 /// The repairs of `--fix`: remove stale locks of dead processes, remove leftover reflection
-/// worktrees and branches nobody owns, and name unnamed skills. One `[fix]` line per action;
-/// `dry_run` only says what would be done.
-pub fn apply_fixes(store: &MemoryStore, dry_run: bool) -> Vec<String> {
+/// worktrees and branches nobody owns, and name unnamed skills (pushing the repair commit like any
+/// engine commit). One `[fix]` line per action; `dry_run` only says what would be done.
+pub fn apply_fixes(store: &MemoryStore, config: &EngineConfig, dry_run: bool) -> Vec<String> {
     let mut lines = Vec::new();
     for lock in stale_locks(store) {
         let name = lock.name();
@@ -630,6 +659,9 @@ pub fn apply_fixes(store: &MemoryStore, dry_run: bool) -> Vec<String> {
                     .iter()
                     .map(|path| format!("[fix] {verb} a name to {path}")),
             );
+            if repair.sha.is_some() {
+                store.push_in_background(config);
+            }
         }
         Err(error) => lines.push(format!("[fix] skill names were not repaired: {error}")),
     }
@@ -818,7 +850,7 @@ mod tests {
         let found = report(&store);
         assert_eq!(check(&found, "locks").level, Level::Warn);
 
-        let planned = apply_fixes(&store, true);
+        let planned = apply_fixes(&store, &EngineConfig::default(), true);
         assert!(lock.exists(), "a dry run changes nothing");
         assert!(
             planned
@@ -827,7 +859,7 @@ mod tests {
             "{planned:?}"
         );
 
-        let done = apply_fixes(&store, false);
+        let done = apply_fixes(&store, &EngineConfig::default(), false);
         assert!(!lock.exists());
         assert!(
             done.iter().any(|line| line.starts_with("[fix] removed")),
@@ -867,6 +899,7 @@ mod tests {
 
         let repaired = repair_skill_names(&store, false).expect("repair");
         assert_eq!(repaired.repaired, [path]);
+        assert!(repaired.sha.is_some(), "a real repair reports its commit");
         let text = std::fs::read_to_string(store.paths.repo.join(path)).expect("skill");
         assert!(text.starts_with("---\nname: demo\n"), "{text}");
         assert_eq!(commits(&store), before + 1);
@@ -878,11 +911,38 @@ mod tests {
     }
 
     #[test]
+    fn a_run_branch_head_does_not_contain_warns_with_the_merge_command() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        assert_eq!(check(&report(&store), "run-branches").level, Level::Ok);
+        let branch = crate::reflection_lane::run_branch("run-7");
+        store
+            .git_ok(&store.paths.repo, &["checkout", "-q", "-b", &branch])
+            .expect("branch");
+        std::fs::write(
+            store.paths.repo.join("notes-run.md"),
+            "---\ndescription: kept for a merge\n---\nbody\n",
+        )
+        .expect("note");
+        store
+            .commit_paths(&["notes-run.md".to_owned()], "work on the run branch")
+            .expect("commit");
+        store
+            .git_ok(&store.paths.repo, &["checkout", "-q", "-"])
+            .expect("back");
+        let found = report(&store);
+        let waiting = check(&found, "run-branches");
+        assert_eq!(waiting.level, Level::Warn);
+        assert!(waiting.detail.contains(&branch), "{waiting:?}");
+        assert!(waiting.detail.contains("git merge"), "{waiting:?}");
+    }
+
+    #[test]
     fn a_fix_on_a_healthy_store_has_nothing_to_do() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         assert_eq!(
-            apply_fixes(&store, false),
+            apply_fixes(&store, &EngineConfig::default(), false),
             ["[fix] nothing needed fixing".to_owned()]
         );
     }

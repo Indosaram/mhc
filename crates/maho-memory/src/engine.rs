@@ -173,6 +173,14 @@ pub fn engine_view<'a>(view: &Value, layers: impl IntoIterator<Item = &'a Value>
     view
 }
 
+/// The engine's config view for `cwd`: the loaded view through [`engine_view`]. Every surface that
+/// derives an identity (the session, `mhc memory status`, the memory MCP server, the panel status)
+/// reads it this way, so they agree on which store a directory uses.
+pub fn load_engine_view(cwd: &Path, env: &maho_config::Env) -> Value {
+    let loaded = maho_config::load_native(cwd, env);
+    engine_view(&loaded.view, loaded.layers.iter().map(|layer| &layer.value))
+}
+
 /// The `memory` config with the identity's `memory.agents.<id>` overrides merged in (§2.3).
 #[derive(Clone, Debug, Default)]
 pub struct EngineConfig {

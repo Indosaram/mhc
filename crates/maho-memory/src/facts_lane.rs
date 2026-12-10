@@ -644,9 +644,9 @@ pub fn apply_chosen_records(
     records: &[FactsExtractionRecord],
 ) -> Result<ChosenRecordsApplied, String> {
     let batch_id = crate::random_ids::random_uuid();
-    let (sha, _applied, _dropped) = store
+    let (sha, _applied, _dropped, _agreements) = store
         .writer_lock("memory-onboarding")
-        .and_then(|_guard| apply_records(store, config, session, records, &batch_id))?;
+        .and_then(|_guard| apply_records(store, config, session, records, &batch_id, None))?;
     let Some(sha) = sha else {
         return Ok(ChosenRecordsApplied::default());
     };
@@ -884,7 +884,9 @@ pub async fn extract(
                         let allowed: Vec<crate::agreements::AgentRecord> = agreement_records
                             .iter()
                             .filter(|record| {
-                                !record.text().is_some_and(|text| suppressions.withholds(text))
+                                !record
+                                    .text()
+                                    .is_some_and(|text| suppressions.withholds(text))
                             })
                             .cloned()
                             .collect();
