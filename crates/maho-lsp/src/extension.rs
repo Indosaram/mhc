@@ -1,5 +1,5 @@
 //! LSP tools, `/lsp` command and post-edit diagnostics on the maho extension API.
-use crate::config::{ConfigPaths, merged_servers};
+use crate::config::{ConfigPaths, ignored_project_commands, merged_servers};
 use crate::hooks::{HookChain, Mutation};
 use crate::manager::{DaemonMode, LspManager, LspManagerOptions};
 use crate::post_edit::{LspDiagnosticsHook, MUTATION_TOOLS, extract_mutated_file_paths};
@@ -369,6 +369,13 @@ impl Extension for LspExtension {
         };
         let config =
             ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
+        for (path, ids) in ignored_project_commands(&config) {
+            maho_ext_api::diagnostic(&format!(
+                "lsp: ignored `command`/`env` of {} in project config {}; a server binary can only be set in the user config (~/.omo/agent/lsp-client.json)",
+                ids.join(", "),
+                path.display()
+            ));
+        }
         let tools = LspTools::new(shared_manager(&options), config.clone());
         for definition in tool_definitions(&tools, &api.cwd) {
             if let Err(error) = api.try_register_tool(definition) {

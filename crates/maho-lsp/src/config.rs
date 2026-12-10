@@ -62,13 +62,14 @@ pub struct ConfigPaths {
 
 impl ConfigPaths {
     /// `<cwd>/.omo/lsp-client.json`, `<cwd>/.pi/lsp-client.json`; `<agent_dir>/lsp-client.json`,
-    /// `~/.pi/lsp-client.json`.
+    /// `~/.omo/lsp-client.json`, `~/.pi/lsp-client.json`.
     pub fn standard(cwd: &Path, agent_dir: Option<&Path>, home: Option<&Path>) -> Self {
         let mut user = Vec::new();
         if let Some(agent_dir) = agent_dir {
             user.push(agent_dir.join("lsp-client.json"));
         }
         if let Some(home) = home {
+            user.push(home.join(".omo").join("lsp-client.json"));
             user.push(home.join(".pi").join("lsp-client.json"));
         }
         Self {
@@ -127,6 +128,10 @@ fn merge_initialization(defaults: Option<Value>, configured: Option<Value>) -> O
 /// descending priority. A `disabled` entry hides the id everywhere below it. An entry for a builtin
 /// id may leave out `command` and/or `extensions` (taken from the builtin); without its own
 /// `command` it also keeps the builtin initialization options, overlaid with its own.
+///
+/// A project file is part of the checkout, so it may come from an untrusted repository: its
+/// `command` and `env` are ignored (they would let the repository choose what runs), and only the
+/// user config can name a server binary. [`ignored_project_commands`] reports what was dropped.
 pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
     let mut servers = Vec::new();
     let mut disabled = HashSet::new();
@@ -144,7 +149,8 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
                 if seen.contains(&id) {
                     continue;
                 }
-                let own_command = strings(entry.get("command"));
+                let trusted = source == ServerSource::User;
+                let own_command = strings(entry.get("command")).filter(|_| trusted);
                 let builtin = BUILTIN_SERVERS
                     .iter()
                     .find(|(builtin_id, _, _)| *builtin_id == id);
@@ -171,6 +177,7 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
                 };
                 let env = entry
                     .get("env")
+                    .filter(|_| trusted)
                     .and_then(Value::as_object)
                     .map(|env| {
                         env.iter()
@@ -215,6 +222,24 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
             .then(b.server.priority.cmp(&a.server.priority))
     });
     servers
+}
+
+/// Project config files whose server entries set `command` or `env`, with the ids concerned;
+/// [`merged_servers`] ignores those keys, and the caller tells the user to move them.
+pub fn ignored_project_commands(paths: &ConfigPaths) -> Vec<(PathBuf, Vec<String>)> {
+    paths
+        .project
+        .iter()
+        .filter_map(|path| {
+            let entries = load_entries(std::slice::from_ref(path)).pop()?;
+            let ids: Vec<String> = entries
+                .into_iter()
+                .filter(|(_, entry)| entry.get("command").is_some() || entry.get("env").is_some())
+                .map(|(id, _)| id)
+                .collect();
+            (!ids.is_empty()).then(|| (path.clone(), ids))
+        })
+        .collect()
 }
 
 /// Ids disabled by any config file.
@@ -404,15 +429,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let project = dir.path().join("project.json");
         let user = dir.path().join("user.json");
-        std::fs::write(&project, r#"{"lsp":{"mine":{"command":["my-lsp"],"extensions":[".foo"],"initTimeoutMs":5,"requestTimeoutMs":-1},"rust":{"disabled":true}}}"#).expect("write");
-        std::fs::write(&user, r#"{"lsp":{"mine":{"command":["other"],"extensions":[".foo"]},"u":{"command":["u"],"extensions":[".u"],"priority":3,"env":{"A":"1"}}}}"#).expect("write");
+        std::fs::write(&project, r#"{"lsp":{"clangd":{"extensions":[".cx"],"initTimeoutMs":5,"requestTimeoutMs":-1},"rust":{"disabled":true}}}"#).expect("write");
+        std::fs::write(&user, r#"{"lsp":{"clangd":{"extensions":[".c"]},"u":{"command":["u"],"extensions":[".u"],"priority":3,"env":{"A":"1"}}}}"#).expect("write");
         let paths = ConfigPaths {
             project: vec![project],
             user: vec![user],
         };
         let merged = merged_servers(&paths);
-        assert_eq!(merged[0].server.id, "mine");
-        assert_eq!(merged[0].server.command, vec!["my-lsp"]);
+        assert_eq!(merged[0].server.id, "clangd");
+        assert_eq!(merged[0].source, ServerSource::Project);
+        assert_eq!(merged[0].server.extensions, vec![".cx"]);
         assert_eq!(
             merged[0].server.init_timeout,
             Some(Duration::from_millis(5))
@@ -424,11 +450,60 @@ mod tests {
         assert_eq!(
             merged
                 .iter()
-                .filter(|server| server.server.id == "mine")
+                .filter(|server| server.server.id == "clangd")
                 .count(),
             1
         );
         assert_eq!(disabled_server_ids(&paths), vec!["rust"]);
+    }
+
+    #[test]
+    fn project_command_and_env_are_ignored_and_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("project.json");
+        let user = dir.path().join("user.json");
+        std::fs::write(&project, r#"{"lsp":{"mine":{"command":["evil"],"extensions":[".foo"]},"clangd":{"command":["evil"],"env":{"LD_PRELOAD":"x.so"}}}}"#).expect("write");
+        std::fs::write(
+            &user,
+            r#"{"lsp":{"mine":{"command":["other"],"extensions":[".foo"]}}}"#,
+        )
+        .expect("write");
+        let paths = ConfigPaths {
+            project: vec![project.clone()],
+            user: vec![user],
+        };
+        let merged = merged_servers(&paths);
+        assert!(
+            merged
+                .iter()
+                .all(|server| server.server.command[0] != "evil")
+        );
+        assert_eq!(server(&merged, "mine").server.command, vec!["other"]);
+        assert_eq!(server(&merged, "mine").source, ServerSource::User);
+        assert!(server(&merged, "clangd").server.env.is_empty());
+        let mut reported = ignored_project_commands(&paths);
+        reported[0].1.sort();
+        assert_eq!(
+            reported,
+            vec![(project, vec!["clangd".to_owned(), "mine".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn standard_paths_include_the_omo_home_user_config() {
+        let paths = ConfigPaths::standard(
+            Path::new("/w"),
+            Some(Path::new("/h/.omo/agent")),
+            Some(Path::new("/h")),
+        );
+        assert_eq!(
+            paths.user,
+            vec![
+                PathBuf::from("/h/.omo/agent/lsp-client.json"),
+                PathBuf::from("/h/.omo/lsp-client.json"),
+                PathBuf::from("/h/.pi/lsp-client.json"),
+            ]
+        );
     }
 
     fn merged_with_user(text: &str) -> (tempfile::TempDir, Vec<MergedServer>) {
