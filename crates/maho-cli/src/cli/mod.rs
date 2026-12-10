@@ -80,3 +80,7 @@ pub mod continue_moved;
 pub mod cross_project_session;
 pub mod print_then_exit;
 pub mod session_opening;
+// docs/cleanroom/specs/cli-surface.md: the public command table, `senpi-install`, `import-omo`.
+pub mod agent_dir_import;
+pub mod command_words;
+pub mod companion_plugin;

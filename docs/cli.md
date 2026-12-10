@@ -29,12 +29,13 @@ message; every other positional argument is a message.
 | `mhc gateway list [--json]` / `mhc gateway send <session> <message…> [--steer] [--from <user>]` | List the live sessions that accept gateway messages, or deliver a message into one (session id, name or unique id prefix). |
 | `mhc schedule <command>` | Schedule and manage background task executions. |
 | `mhc models discover` | Discover and test available model provider endpoints. |
-| `mhc senpi-install` | Install or uninstall the Senpi companion plugin for editor integration. |
+| `mhc senpi-install <install\|uninstall>` | Register (or unregister) the OmO JavaScript Senpi companion plugin in the `packages` list of the shared `settings.json`, backing it up first; prints one JSON line. The plugin is part of the OmO JavaScript distribution and is not shipped with mhc: point `OMO_SENPI_PLUGIN_PATH` at it (default `./packages/omo-senpi/plugin`). |
+| `mhc import-omo [--from <dir>] [--force]` | Copy `settings.json`, `models.json`, `keybindings.json`, `auth.json`, `sessions/` and linked user extension ports from an OmO/senpi agent directory into mhc's agent directory (new files are `0600`). mhc already reads `~/.omo/agent`, so without `--from` this is a no-op unless `MAHO_CODING_AGENT_DIR` points elsewhere. Existing entries are refused unless `--force`. |
+| `mhc memory <command>` | Long-term memory: `status`, `search`, `remember`, `forget`, `update`, `search-sessions`, `prune`, `import-legacy`, `run-lane`, `mcp`. `mhc memory help` prints the full usage. |
 | `mhc host <ensure\|status\|stop\|handoff\|shard-path\|gc>` | Get, inspect or end the shared RPC host daemon; `shard-path` derives a shard path without host contact, `gc` collects dead endpoint records. One JSON line per call. |
 | `mhc host session <open\|close\|unload\|model\|prompt\|steer\|abort\|read\|state\|list\|wait>` | Drive a session on that host from a short-lived client: open (optionally named, modelled and prompted), unload, close, prompt/steer/abort, read transcripts, change model, list sessions, or wait for idle/done. References accept a host session id, durable session id, path or name. |
 
-`install`, `remove`, `update`, `list`, `config`, `auth` and `doctor` accept `--help`;
-`host` prints its usage on an unknown argument.
+Every subcommand above accepts `--help` (or `-h`) and prints its own usage.
 
 `app-server` has been removed. Use `mhc --mode rpc` for process integration over stdin/stdout.
 This is not a drop-in replacement for the Codex app-server protocol; clients must use the mhc RPC protocol.
