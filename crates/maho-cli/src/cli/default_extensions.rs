@@ -111,6 +111,7 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// (`maho-context-files`: `/init-deep`, session-start suggestion).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
+        factory("legacy-switches", super::legacy_switches::LegacySwitches),
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
             "config-hot-reload",
@@ -142,6 +143,10 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory("telemetry", super::usage_stats::extension()),
         factory("git", super::git_tools::extension()),
         factory("skills", super::skill_library::extension()),
+        factory(
+            "skill-pointers",
+            maho_skills::SkillPointerExtension::from_env(),
+        ),
         mit_keyword_factory(maho_config::process_env()),
         factory("mcp-builtins", super::builtin_mcp::extension()),
         factory("git-bash", maho_git_bash::GitBashMcpExtension),
@@ -161,6 +166,15 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
+        factory("ulw-loop", maho_ulw_session::UlwLoopExtension::default()),
+        factory(
+            "ulw-execute-continuation",
+            maho_ulw_session::PlanContinuationExtension::default(),
+        ),
+        factory(
+            "claim-receipt",
+            maho_ultrawork::receipts::ReceiptCheckExtension::default(),
+        ),
     ]
 }
 
@@ -1003,6 +1017,7 @@ mod mit_tests {
         assert_eq!(
             paths,
             [
+                "<builtin:legacy-switches>",
                 "<builtin:config-notices>",
                 "<builtin:config-hot-reload>",
                 "<builtin:model-profile>",
@@ -1015,6 +1030,7 @@ mod mit_tests {
                 "<builtin:telemetry>",
                 "<builtin:git>",
                 "<builtin:skills>",
+                "<builtin:skill-pointers>",
                 "<builtin:ultrawork>",
                 "<builtin:mcp-builtins>",
                 "<builtin:git-bash>",
@@ -1025,7 +1041,10 @@ mod mit_tests {
                 "<builtin:side-panel>",
                 "<builtin:feedback>",
                 "<builtin:x-search>",
-                "<builtin:eni>"
+                "<builtin:eni>",
+                "<builtin:ulw-loop>",
+                "<builtin:ulw-execute-continuation>",
+                "<builtin:claim-receipt>"
             ]
         );
     }

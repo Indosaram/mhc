@@ -38,6 +38,7 @@ pub mod host_session_command;
 pub mod initial_message;
 pub mod interactive_entry;
 pub mod kill_guard_command;
+pub mod legacy_switches;
 pub mod list_models;
 pub mod list_tips;
 pub mod long_term_memory;
