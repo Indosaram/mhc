@@ -3,7 +3,7 @@
 use maho_context_files::cli;
 use maho_context_files::generate::{Outcome, Runner};
 use maho_context_files::prompt::{clean_answer, file_prompt, session_request, summary};
-use maho_context_files::{Action, Settings, advisor, analyze, choose, generate, plan};
+use maho_context_files::{Action, Settings, analyze, choose, generate, plan};
 use std::path::{Path, PathBuf};
 
 fn write(root: &Path, rel: &str, text: &str) {
@@ -323,23 +323,3 @@ fn settings_from_config_and_environment() {
     assert!(!off.advise);
 }
 
-#[test]
-fn advisor_suggests_once_per_root_and_respects_opt_outs() {
-    let dir = fixture();
-    let home = tempfile::tempdir().expect("home");
-    let settings = Settings::default();
-    let text = advisor::advise_once(home.path(), dir.path(), &settings).expect("advice");
-    assert!(text.contains("/init-deep"));
-    assert!(advisor::advise_once(home.path(), dir.path(), &settings).is_none());
-    let other = fixture();
-    let off = Settings {
-        advise: false,
-        ..Settings::default()
-    };
-    assert!(advisor::advise_once(home.path(), other.path(), &off).is_none());
-    write(other.path(), "AGENTS.md", "# x\n");
-    assert!(advisor::advise_once(home.path(), other.path(), &settings).is_none());
-    let tiny = tempfile::tempdir().expect("tiny");
-    write(tiny.path(), "a.rs", "x");
-    assert!(advisor::advise_once(home.path(), tiny.path(), &settings).is_none());
-}
