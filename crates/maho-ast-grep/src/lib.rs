@@ -12,16 +12,17 @@ pub mod extension;
 pub mod hints;
 pub mod params;
 pub mod paths;
+pub mod provision;
 pub mod resolve;
 pub mod schema;
 pub mod server;
 pub mod tools;
 
-pub use error::{ERROR_CODES, Phase, ToolError};
-pub use exec::{AbortHandle, AbortSignal, abort_channel};
+pub use error::{Phase, ToolError, ERROR_CODES};
+pub use exec::{abort_channel, AbortHandle, AbortSignal};
 pub use extension::{AstGrepExtension, SERVER_NAME};
 pub use resolve::Toolchain;
 pub use server::{
-    Server, ServerOptions, ToolReply, USAGE, handle_message, idle_timeout, run_cli, serve,
+    handle_message, idle_timeout, run_cli, serve, Server, ServerOptions, ToolReply, USAGE,
 };
 pub use tools::Context;
