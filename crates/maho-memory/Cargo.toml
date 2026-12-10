@@ -12,6 +12,7 @@ maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-host = { path = "../maho-ext-host" }
 maho-ext-gpt-apply-patch = { path = "../builtins/maho-ext-gpt-apply-patch" }
 maho-ai = { path = "../maho-ai" }
+maho-doctor = { path = "../maho-doctor" }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 wait-timeout = "=0.2.1"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }

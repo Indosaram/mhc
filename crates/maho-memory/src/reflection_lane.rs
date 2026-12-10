@@ -1303,6 +1303,55 @@ pub fn reservation_line(store: &MemoryStore, config: &EngineConfig) -> String {
     }
 }
 
+/// Run ids that have a worktree under `runtime/worktrees/` but no active or pending reservation.
+pub fn orphan_worktrees(store: &MemoryStore, config: &EngineConfig) -> Vec<String> {
+    let live: std::collections::BTreeSet<String> = match reservations(store, config).read_state() {
+        Ok(state) => state
+            .active
+            .iter()
+            .chain(state.pending.iter())
+            .map(|run| run.run_id.clone())
+            .collect(),
+        Err(_) => return Vec::new(),
+    };
+    let mut orphans: Vec<String> = std::fs::read_dir(&store.paths.worktrees)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().is_dir())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|run_id| !live.contains(run_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    orphans.sort();
+    orphans
+}
+
+/// Remove an orphan run's worktree and branch unless a launcher may still be executing it.
+pub fn remove_orphan_worktree(store: &MemoryStore, run_id: &str) -> Result<(), String> {
+    match crate::stale_holder::classify_reflection_launcher(
+        &store.paths.reflection,
+        &crate::stale_holder::SystemReflectionLockProbe,
+    ) {
+        crate::stale_holder::LauncherVerdict::Live { run_id: live } if live == run_id => {
+            Err(format!("run {run_id} is still held by a live launcher"))
+        }
+        crate::stale_holder::LauncherVerdict::Stuck {
+            run_id: stuck,
+            reason,
+        } if stuck == run_id => Err(format!("run {run_id} cannot be checked: {reason}")),
+        _ => {
+            remove_worktree(
+                store,
+                &store.paths.worktrees.join(run_id),
+                &format!("{BRANCH_PREFIX}{run_id}"),
+            );
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
