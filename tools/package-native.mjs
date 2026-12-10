@@ -582,7 +582,7 @@ export async function stage(options) {
 		// pin say so explicitly instead of being mistaken for a drifted source.
 		...(overlay.pinCommit === null ? {} : { pinCommit: overlay.pinCommit }),
 		manifest: LATEST_MANIFEST_NAME,
-		loader: { skillsRoot: SKILLS_DIR, env: "OMO_SENPI_SKILLS_ROOT" },
+		loader: { skillsRoot: SKILLS_DIR, env: "MAHO_SKILLS_ROOT" },
 	};
 	// The staged engine runtime, with the immutable upstream identity it was materialized from.
 	if (browserRuntime !== null) {

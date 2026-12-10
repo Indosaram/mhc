@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 pub const SKILLS_ROOT_ENV: &str = "MAHO_SKILLS_ROOT";
 /// The launcher's legacy name, read only when [`SKILLS_ROOT_ENV`] is unset or empty.
 pub const LEGACY_SKILLS_ROOT_ENV: &str = "OMO_BUNDLED_SKILLS_DIR";
+/// The oldest accepted name, read only when both names above are unset or empty.
+pub const SENPI_SKILLS_ROOT_ENV: &str = "OMO_SENPI_SKILLS_ROOT";
 
 /// Why an override value cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,10 +147,10 @@ impl Default for RootResolver {
 }
 
 impl RootResolver {
-    /// The override that is read: `(variable, value)` of [`SKILLS_ROOT_ENV`] when non-empty,
-    /// else of [`LEGACY_SKILLS_ROOT_ENV`] when non-empty.
+    /// The override that is read: `(variable, value)` of the first non-empty of
+    /// [`SKILLS_ROOT_ENV`], [`LEGACY_SKILLS_ROOT_ENV`] and [`SENPI_SKILLS_ROOT_ENV`].
     pub fn override_value(&self) -> Option<(&'static str, String)> {
-        [SKILLS_ROOT_ENV, LEGACY_SKILLS_ROOT_ENV]
+        [SKILLS_ROOT_ENV, LEGACY_SKILLS_ROOT_ENV, SENPI_SKILLS_ROOT_ENV]
             .into_iter()
             .find_map(|key| {
                 (self.env)(key)
