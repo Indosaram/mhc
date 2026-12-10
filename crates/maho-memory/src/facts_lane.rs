@@ -61,6 +61,63 @@ guesses, plans in progress, temporary state, and anything a reader would learn f
 itself. Write each text as one plain sentence. Emit at most 8 lines. When nothing qualifies, \
 reply with nothing at all.";
 
+const AGREEMENT_PROMPT: &str = "\n\nStanding agreements. The person and the agent keep working \
+agreements (rules the person set for how the agent works). The known ones are listed before the \
+conversation with their ids. When a user message in the conversation shows the agent broke one \
+of them, or the person states a new standing rule for the agent, add a line of this shape (these lines do not count toward the 8-line limit for facts):\n\
+{\"record\":\"record_agreement\",\"action\":\"reaffirm\",\"id\":<listed id>,\"date\":\"YYYY-MM-DD\",\
+\"source\":{\"sessionId\":<conversation id>,\"messageId\":<id of that user message>}} for a known \
+agreement that was broken again, or\n\
+{\"record\":\"record_agreement\",\"action\":\"new\",\"applies\":\"global\" or \"project\",\"text\":\
+<the rule in one line of at most 240 characters>,\"date\":\"YYYY-MM-DD\",\"source\":{...}} for a rule \
+not listed yet. The message id is the one shown in brackets after `user` in the conversation. \
+Only record what a user message says outright.";
+
+/// The known agreements as the facts model sees them: id, scope and text, active ones first.
+fn known_agreements(agreements: &crate::agreements::Agreements) -> String {
+    let mut ordered: Vec<&crate::agreements::Agreement> = agreements
+        .entries
+        .iter()
+        .filter(|entry| !entry.blocks_work())
+        .collect();
+    ordered.extend(agreements.blocking());
+    if ordered.is_empty() {
+        return "Known agreements: none yet.".to_owned();
+    }
+    let lines: Vec<String> = ordered
+        .iter()
+        .map(|entry| format!("- {} [{}] {}", entry.id, entry.scope, entry.text))
+        .collect();
+    format!("Known agreements:\n{}", lines.join("\n"))
+}
+
+fn read_agreements(store: &MemoryStore) -> crate::agreements::Agreements {
+    std::fs::read_to_string(store.paths.repo.join(AGREEMENTS_PATH))
+        .map(|text| crate::agreements::Agreements::parse(&text))
+        .unwrap_or_default()
+}
+
+/// Where agreements live in the repository.
+pub const AGREEMENTS_PATH: &str = "system/agreements.md";
+
+/// The description a new `system/agreements.md` is written with.
+pub const AGREEMENTS_DESCRIPTION: &str =
+    "Agreements - standing working agreements between the person and the agent";
+
+/// `memory.agreements.*` for an identity, or `None` when agreements are off.
+pub fn agreement_limits(config: &EngineConfig) -> Option<crate::agreements::AgentLimits> {
+    config
+        .flag("/agreements/enabled", true)
+        .then(|| crate::agreements::AgentLimits {
+            needs_human_threshold: u32::try_from(
+                config.number("/agreements/needs_human_threshold", 3).max(1),
+            )
+            .unwrap_or(u32::MAX),
+            max_items: usize::try_from(config.number("/agreements/max_items", 64).clamp(8, 256))
+                .unwrap_or(64),
+        })
+}
+
 /// A [`TextModel`] answered by a child `mhc -p --no-tools`: the instructions go in through
 /// `--append-system-prompt`, the transcript through a prompt file, and stdout is the reply.
 pub struct ProcessModel {
@@ -383,6 +440,16 @@ pub fn pending_transcript(
     session: &str,
     entries: &[Value],
 ) -> Option<(String, String)> {
+    pending_turns(store, session, entries).map(|(turns, last)| (render_turns(&turns), last))
+}
+
+/// The turns after the session's watermark that fit one extraction, and the id the watermark
+/// moves to.
+fn pending_turns(
+    store: &MemoryStore,
+    session: &str,
+    entries: &[Value],
+) -> Option<(Vec<crate::engine::Turn>, String)> {
     let consumed = read_consumed(store);
     let start = consumed
         .consumed
@@ -397,7 +464,16 @@ pub fn pending_transcript(
     let turns = conversation_turns(fresh);
     let last = turns.last()?.id.clone();
     let kept = newest_within(&turns, MAX_TRANSCRIPT_CHARS);
-    (!kept.is_empty()).then(|| (render_turns(&kept), last))
+    (!kept.is_empty()).then_some((kept, last))
+}
+
+/// Turns rendered with their message ids, so agreement lines can cite the user message.
+fn render_turns_with_ids(turns: &[crate::engine::Turn]) -> String {
+    turns
+        .iter()
+        .map(|turn| format!("[{} {}]\n{}\n", turn.role, turn.id, turn.text.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn person_slug(book: &crate::people_store::PeopleBook, name: &str) -> (String, bool) {
@@ -415,6 +491,15 @@ fn new_person(slug: &str, name: &str, aliases: &[String]) -> Person {
     Person::parse(slug, &card, &observations)
 }
 
+/// What [`apply_records`] committed: the sha, facts applied, person records dropped, and the
+/// agreement changes.
+type Applied = (
+    Option<String>,
+    usize,
+    usize,
+    crate::agreements::AgentApplied,
+);
+
 /// Write the records and commit them; the caller already holds the writer lock.
 fn apply_records(
     store: &MemoryStore,
@@ -422,7 +507,11 @@ fn apply_records(
     session: &str,
     records: &[FactsExtractionRecord],
     batch_id: &str,
-) -> Result<(Option<String>, usize, usize), String> {
+    agreements: Option<(
+        &[crate::agreements::AgentRecord],
+        crate::agreements::AgentLimits,
+    )>,
+) -> Result<Applied, String> {
     let repo = &store.paths.repo;
     let provenance = format!(
         " (source: conversation {}, not a user decision)",
@@ -488,8 +577,21 @@ fn apply_records(
             }
         }
     }
+    let mut agreement_changes = crate::agreements::AgentApplied::default();
+    if let Some((agent_records, limits)) = agreements
+        && !agent_records.is_empty()
+    {
+        let mut book = read_agreements(store);
+        if book.description.is_none() {
+            book.description = Some(AGREEMENTS_DESCRIPTION.to_owned());
+        }
+        agreement_changes = book.apply_agent(agent_records, limits);
+        if agreement_changes.changed() {
+            writes.insert(AGREEMENTS_PATH.to_owned(), book.render());
+        }
+    }
     if writes.is_empty() {
-        return Ok((None, applied, dropped));
+        return Ok((None, applied, dropped, agreement_changes));
     }
     let paths: BTreeSet<String> = writes.keys().cloned().collect();
     let snapshot = snapshot_files(repo, &paths);
@@ -502,10 +604,18 @@ fn apply_records(
             .map_err(|error| format!("{path}: {error}"))
     });
     let paths: Vec<String> = paths.into_iter().collect();
-    let message = crate::facts_commit::commit_message(batch_id, applied, &[], &[]);
+    let mut message =
+        crate::facts_commit::commit_message(batch_id, applied, &[], &agreement_changes.evicted);
+    if agreement_changes.changed() {
+        message = message.replacen(
+            "\n\n",
+            &format!("\n\n{}\n\n", agreement_changes.summary()),
+            1,
+        );
+    }
     let committed = written.and_then(|()| store.commit_paths(&paths, &message));
     match committed {
-        Ok(sha) => Ok((sha, applied, dropped)),
+        Ok(sha) => Ok((sha, applied, dropped, agreement_changes)),
         Err(error) => {
             restore_snapshot(repo, &snapshot);
             Err(error)
@@ -639,26 +749,60 @@ pub async fn extract(
     if let Some(reason) = blocked(store, session, &now) {
         return FactsOutcome::Skipped(reason);
     }
-    let Some((transcript, last_id)) = pending_transcript(store, session, entries) else {
+    let Some((turns, last_id)) = pending_turns(store, session, entries) else {
         return FactsOutcome::Skipped("no new conversation".to_owned());
     };
+    let limits = agreement_limits(config);
+    let known = limits.map(|_| read_agreements(store));
     let batch_id = crate::random_ids::random_uuid();
-    let user = format!(
-        "Today is {}.\n\nConversation:\n\n{transcript}",
-        now.get(..10).unwrap_or(&now)
-    );
-    let reply = tokio::time::timeout(
-        MODEL_TIMEOUT,
-        model.complete(EXTRACTION_PROMPT.to_owned(), user),
-    )
-    .await
-    .unwrap_or_else(|_| Err("the extraction model did not answer within 120s".to_owned()));
+    let today = now.get(..10).unwrap_or(&now).to_owned();
+    let (system, user) = match &known {
+        Some(known) => (
+            format!("{EXTRACTION_PROMPT}{AGREEMENT_PROMPT}"),
+            format!(
+                "Today is {today}. The conversation id is {session}.\n\n{}\n\nConversation:\n\n{}",
+                known_agreements(known),
+                render_turns_with_ids(&turns)
+            ),
+        ),
+        None => (
+            EXTRACTION_PROMPT.to_owned(),
+            format!(
+                "Today is {today}.\n\nConversation:\n\n{}",
+                render_turns(&turns)
+            ),
+        ),
+    };
+    let reply = tokio::time::timeout(MODEL_TIMEOUT, model.complete(system, user))
+        .await
+        .unwrap_or_else(|_| Err("the extraction model did not answer within 120s".to_owned()));
+    let mut agreement_notes = Vec::new();
+    let reply = reply.map(|reply| {
+        let (facts, lines) = crate::facts_extraction::split_agreement_lines(&reply);
+        let records = match &known {
+            Some(known) => {
+                let ids: BTreeSet<String> =
+                    known.entries.iter().map(|entry| entry.id.clone()).collect();
+                let users: BTreeSet<String> = turns
+                    .iter()
+                    .filter(|turn| turn.role == "user")
+                    .map(|turn| turn.id.clone())
+                    .collect();
+                let (records, _accepted, rejected) =
+                    crate::facts_extraction::accept_agreement_lines(&lines, &ids, &users);
+                agreement_notes.extend(rejected);
+                records
+            }
+            None => Vec::new(),
+        };
+        (facts, records)
+    });
     let outcome = match reply {
         Err(error) => {
             record_failure(store, session, model_failure_reason(&error), &error);
             FactsOutcome::Failed(error)
         }
-        Ok(reply) => match parse_facts_extraction_jsonl(&reply) {
+        Ok((reply, agreement_records)) => match parse_facts_extraction_jsonl(&reply) {
             Err(error) => {
                 record_failure(
                     store,
@@ -670,9 +814,16 @@ pub async fn extract(
             }
             Ok(mut records) => {
                 records.truncate(MAX_RECORDS);
-                let applied = store
-                    .writer_lock("memory-facts")
-                    .and_then(|_guard| apply_records(store, config, session, &records, &batch_id));
+                let applied = store.writer_lock("memory-facts").and_then(|_guard| {
+                    apply_records(
+                        store,
+                        config,
+                        session,
+                        &records,
+                        &batch_id,
+                        limits.map(|limits| (agreement_records.as_slice(), limits)),
+                    )
+                });
                 match applied {
                     Err(error) => {
                         let reason = if error.starts_with("memory is busy") {
@@ -683,7 +834,14 @@ pub async fn extract(
                         record_failure(store, session, reason, &error);
                         FactsOutcome::Failed(error)
                     }
-                    Ok((sha, applied, dropped_people)) => {
+                    Ok((sha, applied, dropped_people, agreements)) => {
+                        agreement_notes.extend(agreements.notes.iter().cloned());
+                        if !agreements.flagged.is_empty() {
+                            agreement_notes.push(format!(
+                                "agreements flagged for the person: {}",
+                                agreements.flagged.join(", ")
+                            ));
+                        }
                         let mut consumed = read_consumed(store);
                         consumed.consumed.insert(
                             session.to_owned(),
@@ -727,6 +885,22 @@ pub async fn extract(
         },
     };
     receipt(store, &batch_id, trigger, &outcome);
+    if !agreement_notes.is_empty() {
+        store.append_receipt(
+            &Receipt::new(
+                ReceiptKind::Facts {
+                    kind: "facts".to_owned(),
+                    batch_id: batch_id.clone(),
+                    trigger: trigger.to_owned(),
+                },
+                ReceiptEvent::NoChange,
+                &now_iso(),
+                &crate::host_identity::hostname(),
+                std::process::id(),
+            )
+            .with_detail(&format!("agreements: {}", agreement_notes.join("; "))),
+        );
+    }
     outcome
 }
 
@@ -892,6 +1066,131 @@ mod tests {
                 .expect("prepare"),
             None
         );
+    }
+
+    struct Capture {
+        reply: String,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Capture {
+        fn new(reply: &str) -> Self {
+            Self {
+                reply: reply.to_owned(),
+                seen: Mutex::default(),
+            }
+        }
+
+        fn last(&self) -> (String, String) {
+            self.seen
+                .lock()
+                .expect("seen")
+                .last()
+                .cloned()
+                .expect("a call")
+        }
+    }
+
+    impl TextModel for Capture {
+        fn complete(&self, system: String, user: String) -> ModelFuture {
+            self.seen.lock().expect("seen").push((system, user));
+            let reply = self.reply.clone();
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+
+    const NEW_AGREEMENT: &str = "{\"record\":\"record_agreement\",\"action\":\"new\",\"applies\":\"project\",\"text\":\"Deploy only on Fridays\",\"date\":\"2026-11-03\",\"source\":{\"sessionId\":\"s-a\",\"messageId\":\"m1\"}}\n";
+
+    async fn run(
+        store: &MemoryStore,
+        config: &EngineConfig,
+        session: &str,
+        model: &dyn TextModel,
+    ) -> FactsOutcome {
+        extract(
+            store,
+            config,
+            session,
+            &conversation(),
+            model,
+            "settle",
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_new_agreement_line_lands_in_the_facts_commit_and_a_replay_changes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let model = Capture::new(NEW_AGREEMENT);
+        let outcome = run(&store, &config, "s-a", &model).await;
+        assert!(
+            matches!(outcome, FactsOutcome::Committed { .. }),
+            "{outcome:?}"
+        );
+        let (system, user) = model.last();
+        assert!(system.contains("record_agreement"));
+        assert!(user.contains("[user m1]"));
+        let text =
+            std::fs::read_to_string(store.paths.repo.join(AGREEMENTS_PATH)).expect("agreements");
+        let book = crate::agreements::Agreements::parse(&text);
+        assert_eq!(book.entries.len(), 1);
+        assert_eq!(
+            (book.entries[0].by.as_str(), book.entries[0].breaks),
+            ("agent", 1)
+        );
+        assert_eq!(book.entries[0].history.len(), 1);
+        let body = store
+            .git_ok(&store.paths.repo, &["log", "-1", "--format=%B"])
+            .expect("log");
+        assert!(body.contains("Agreements: 1 added"), "{body}");
+        let head = store.head();
+        let replay = run(&store, &config, "s-b", &Capture::new(NEW_AGREEMENT)).await;
+        assert_eq!(replay, FactsOutcome::NoFacts);
+        assert_eq!(store.head(), head);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_reaffirm_is_rejected_while_the_facts_still_apply() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let reply = "{\"scope\":\"project\",\"text\":\"Builds use zig cc\",\"date\":\"2026-11-03\"}\n{\"record\":\"record_agreement\",\"action\":\"reaffirm\",\"id\":\"ffffffffffff\",\"date\":\"2026-11-03\",\"source\":{\"sessionId\":\"s-a\",\"messageId\":\"m1\"}}\n";
+        let outcome = run(
+            &store,
+            &EngineConfig::default(),
+            "s-a",
+            &Capture::new(reply),
+        )
+        .await;
+        assert!(
+            matches!(outcome, FactsOutcome::Committed { applied: 1, .. }),
+            "{outcome:?}"
+        );
+        assert!(!store.paths.repo.join(AGREEMENTS_PATH).exists());
+        let receipts =
+            std::fs::read_to_string(crate::receipts::receipts_path(&store.paths.runtime))
+                .expect("receipts");
+        assert!(
+            receipts.contains("not one of the listed agreements"),
+            "{receipts}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agreements_off_lists_none_and_ignores_agreement_lines() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"agreements": {"enabled": false}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let model = Capture::new(NEW_AGREEMENT);
+        let outcome = run(&store, &config, "s-a", &model).await;
+        assert_eq!(outcome, FactsOutcome::NoFacts);
+        let (system, user) = model.last();
+        assert!(!system.contains("record_agreement"));
+        assert!(!user.contains("Known agreements"));
+        assert!(!store.paths.repo.join(AGREEMENTS_PATH).exists());
     }
 
     #[tokio::test]

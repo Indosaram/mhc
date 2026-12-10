@@ -228,6 +228,154 @@ fn invalid(index: usize, message: impl std::fmt::Display) -> FactsExtractionVali
     }
 }
 
+/// The `record` value that marks an agreement line in an extraction reply (`memory-surface.md` §8.1).
+pub const AGREEMENT_RECORD: &str = "record_agreement";
+/// Most agreement lines one batch may carry.
+pub const MAX_AGREEMENT_LINES: usize = 40;
+/// Most bytes of agreement lines one batch may carry.
+pub const MAX_AGREEMENT_BYTES: usize = 20 * 1024;
+
+const AGREEMENT_KEYS: [&str; 7] = [
+    "record", "action", "id", "applies", "text", "date", "source",
+];
+const AGREEMENT_SOURCE_KEYS: [&str; 2] = ["sessionId", "messageId"];
+
+/// Split a reply into its facts lines (returned as one document) and its agreement lines.
+pub fn split_agreement_lines(raw: &str) -> (String, Vec<(String, serde_json::Value)>) {
+    let mut facts = String::new();
+    let mut agreements = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let agreement = serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .filter(|value| {
+                value.get("record").and_then(serde_json::Value::as_str) == Some(AGREEMENT_RECORD)
+            });
+        match agreement {
+            Some(value) => agreements.push((trimmed.to_owned(), value)),
+            None => {
+                facts.push_str(line);
+                facts.push('\n');
+            }
+        }
+    }
+    (facts, agreements)
+}
+
+/// Validate one agreement line against the known agreement ids and the batch's user messages.
+pub fn parse_agreement_line(
+    value: &serde_json::Value,
+    known_ids: &std::collections::BTreeSet<String>,
+    user_messages: &std::collections::BTreeSet<String>,
+) -> Result<crate::agreements::AgentRecord, String> {
+    use crate::agreements::{AgentAction, AgentRecord, validate_text};
+    let object = value
+        .as_object()
+        .ok_or_else(|| "an agreement line must be an object".to_owned())?;
+    if let Some(key) = object
+        .keys()
+        .find(|key| !AGREEMENT_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!("unexpected agreement field: {key}"));
+    }
+    let date = object
+        .get("date")
+        .and_then(serde_json::Value::as_str)
+        .and_then(valid_date)
+        .ok_or_else(|| "agreement date must be YYYY-MM-DD".to_owned())?;
+    let source = object
+        .get("source")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "agreement source is required".to_owned())?;
+    if let Some(key) = source
+        .keys()
+        .find(|key| !AGREEMENT_SOURCE_KEYS.contains(&key.as_str()))
+    {
+        return Err(format!("unexpected agreement source field: {key}"));
+    }
+    let session_id = non_empty_str(source.get("sessionId"))
+        .ok_or_else(|| "agreement source.sessionId is required".to_owned())?;
+    let message_id = non_empty_str(source.get("messageId"))
+        .filter(|id| user_messages.contains(id))
+        .ok_or_else(|| {
+            "agreement source.messageId is not a user message of this batch".to_owned()
+        })?;
+    let text = object
+        .get("text")
+        .map(|text| {
+            text.as_str()
+                .ok_or_else(|| "agreement text must be a string".to_owned())
+                .and_then(validate_text)
+        })
+        .transpose()?;
+    let action = match object.get("action").and_then(serde_json::Value::as_str) {
+        Some("new") => {
+            let applies = object
+                .get("applies")
+                .and_then(serde_json::Value::as_str)
+                .filter(|applies| matches!(*applies, "global" | "project"))
+                .ok_or_else(|| "a new agreement needs applies: global or project".to_owned())?;
+            AgentAction::New {
+                applies: applies.to_owned(),
+                text: text.ok_or_else(|| "a new agreement needs text".to_owned())?,
+            }
+        }
+        Some("reaffirm") => {
+            let id = non_empty_str(object.get("id"))
+                .ok_or_else(|| "a reaffirm needs the agreement id".to_owned())?;
+            if !known_ids.contains(&id) {
+                return Err(format!(
+                    "agreement {id} is not one of the listed agreements"
+                ));
+            }
+            AgentAction::Reaffirm { id, text }
+        }
+        _ => return Err("agreement action must be new or reaffirm".to_owned()),
+    };
+    Ok(AgentRecord {
+        action,
+        date,
+        session_id,
+        message_id,
+    })
+}
+
+/// The agreement lines of one batch that pass every rule, the accepted raw values (for
+/// [`records_hash`]), and one reason per rejected line. Lines past the count or byte cap are
+/// rejected; the other lines still apply.
+pub fn accept_agreement_lines(
+    lines: &[(String, serde_json::Value)],
+    known_ids: &std::collections::BTreeSet<String>,
+    user_messages: &std::collections::BTreeSet<String>,
+) -> (
+    Vec<crate::agreements::AgentRecord>,
+    Vec<serde_json::Value>,
+    Vec<String>,
+) {
+    let mut records = Vec::new();
+    let mut values = Vec::new();
+    let mut rejected = Vec::new();
+    let mut bytes = 0usize;
+    for (index, (line, value)) in lines.iter().enumerate() {
+        bytes += line.len();
+        if index >= MAX_AGREEMENT_LINES || bytes > MAX_AGREEMENT_BYTES {
+            rejected.push(format!(
+                "agreement line {}: over the batch limit",
+                index + 1
+            ));
+            continue;
+        }
+        match parse_agreement_line(value, known_ids, user_messages) {
+            Ok(record) => {
+                records.push(record);
+                values.push(value.clone());
+            }
+            Err(reason) => rejected.push(format!("agreement line {}: {reason}", index + 1)),
+        }
+    }
+    (records, values, rejected)
+}
+
 /// A batch id the recovery envelope may be named after: UUID v4 in canonical 8-4-4-4-12 form.
 ///
 /// Uppercase hex is accepted, because a model that upper-cases its id still produced a unique id; only the

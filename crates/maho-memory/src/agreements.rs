@@ -47,8 +47,19 @@ pub struct Agreement {
     pub last: String,
     /// `active` or `needs-human`; unknown values are preserved verbatim.
     pub status: String,
-    /// Number of `agreement-event` lines that follow the entry.
+    /// Number of `agreement-event` lines after the entry's last acknowledgement.
     pub events: usize,
+    /// The event and acknowledgement lines under the entry, in file order.
+    pub history: Vec<HistoryLine>,
+}
+
+/// One comment line under an agreement entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryLine {
+    /// `<!-- agreement-event: <key> -->`: one recorded break.
+    Event(String),
+    /// `<!-- agreement-ack: <date> -->`: the person reset the count on that date.
+    Ack(String),
 }
 
 impl Agreement {
@@ -90,9 +101,22 @@ impl Agreements {
         let mut entries: Vec<Agreement> = Vec::new();
         let mut trailing = Vec::new();
         for line in body.lines() {
-            if let Some(event) = agreement_event(line) {
+            if let Some(event) = agreement_comment(line, "agreement-event:") {
                 match entries.last_mut() {
-                    Some(entry) if !event.is_empty() => entry.events += 1,
+                    Some(entry) if !event.is_empty() => {
+                        entry.events += 1;
+                        entry.history.push(HistoryLine::Event(event.to_owned()));
+                    }
+                    _ => trailing.push(line.to_owned()),
+                }
+                continue;
+            }
+            if let Some(date) = agreement_comment(line, "agreement-ack:") {
+                match entries.last_mut() {
+                    Some(entry) if !date.is_empty() => {
+                        entry.events = 0;
+                        entry.history.push(HistoryLine::Ack(date.to_owned()));
+                    }
                     _ => trailing.push(line.to_owned()),
                 }
                 continue;
@@ -146,12 +170,15 @@ impl Agreements {
                 entry.last,
                 entry.status
             ));
-            for _ in 0..entry.events {
-                out.push_str("<!-- agreement-event: ");
-                // Events are opaque digests; a re-rendered block keeps them as placeholders so
-                // the shape survives even though the original preimage is not reconstructible.
-                out.push_str(&"0".repeat(64));
-                out.push_str(" -->\n");
+            for line in &entry.history {
+                match line {
+                    HistoryLine::Event(key) => {
+                        out.push_str(&format!("<!-- agreement-event: {key} -->\n"));
+                    }
+                    HistoryLine::Ack(date) => {
+                        out.push_str(&format!("<!-- agreement-ack: {date} -->\n"));
+                    }
+                }
             }
         }
         for line in &self.trailing {
@@ -159,6 +186,310 @@ impl Agreements {
             out.push('\n');
         }
         out
+    }
+}
+
+/// Longest agreement text, in characters (the limit existing `system/agreements.md` entries were
+/// written under).
+pub const MAX_TEXT_CHARS: usize = 240;
+
+/// Check and tidy an agreement text: one trimmed line, at most [`MAX_TEXT_CHARS`], no comment
+/// markers that would break the entry's metadata comment.
+pub fn validate_text(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("the agreement text is empty".to_owned());
+    }
+    if trimmed.contains(['\n', '\r']) {
+        return Err("the agreement text must be one line".to_owned());
+    }
+    if trimmed.contains("<!--") || trimmed.contains("-->") {
+        return Err("the agreement text may not contain `<!--` or `-->`".to_owned());
+    }
+    if trimmed.chars().count() > MAX_TEXT_CHARS {
+        return Err(format!(
+            "the agreement text is longer than {MAX_TEXT_CHARS} characters"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Lowercase with whitespace collapsed: two texts that normalize alike are one agreement.
+pub fn normalize_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The id of a new agreement: the first 12 hex digits of SHA-256 of its normalized text.
+pub fn derive_id(text: &str) -> String {
+    crate::store::sha256_hex(&normalize_text(text))
+        .chars()
+        .take(12)
+        .collect()
+}
+
+/// The key of one recorded break, so a replayed extraction records it once.
+pub fn event_key(id: &str, session_id: &str, message_id: &str) -> String {
+    crate::store::sha256_hex(&format!("{id}\n{session_id}\n{message_id}"))
+}
+
+/// What an extraction asks for one agreement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentAction {
+    New { applies: String, text: String },
+    Reaffirm { id: String, text: Option<String> },
+}
+
+/// One accepted `record_agreement` line of a facts batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub action: AgentAction,
+    pub date: String,
+    pub session_id: String,
+    pub message_id: String,
+}
+
+/// `memory.agreements.needs_human_threshold` and `memory.agreements.max_items`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentLimits {
+    pub needs_human_threshold: u32,
+    pub max_items: usize,
+}
+
+/// What applying a batch of agent records changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentApplied {
+    pub added: Vec<String>,
+    pub reaffirmed: Vec<String>,
+    /// Ids promoted to `needs-human` by this batch.
+    pub flagged: Vec<String>,
+    pub evicted: Vec<String>,
+    /// Records that changed nothing and why, for the receipt.
+    pub notes: Vec<String>,
+}
+
+impl AgentApplied {
+    pub fn changed(&self) -> bool {
+        !self.added.is_empty() || !self.reaffirmed.is_empty() || !self.evicted.is_empty()
+    }
+
+    /// The commit body line counting this batch's agreement changes.
+    pub fn summary(&self) -> String {
+        format!(
+            "Agreements: {} added, {} reaffirmed, {} flagged for the person.",
+            self.added.len(),
+            self.reaffirmed.len(),
+            self.flagged.len()
+        )
+    }
+}
+
+impl Agreements {
+    /// The index of the entry with `id`.
+    pub fn position(&self, id: &str) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    fn position_of(&self, text: &str) -> Option<usize> {
+        let id = derive_id(text);
+        let normalized = normalize_text(text);
+        self.position(&id).or_else(|| {
+            self.entries
+                .iter()
+                .position(|entry| normalize_text(&entry.text) == normalized)
+        })
+    }
+
+    fn record_break(
+        &mut self,
+        index: usize,
+        record: &AgentRecord,
+        text: Option<&str>,
+        limits: AgentLimits,
+        applied: &mut AgentApplied,
+    ) {
+        let entry = &mut self.entries[index];
+        let key = event_key(&entry.id, &record.session_id, &record.message_id);
+        if entry.history.contains(&HistoryLine::Event(key.clone())) {
+            return;
+        }
+        entry.breaks = entry.breaks.saturating_add(1);
+        entry.events += 1;
+        entry.last.clone_from(&record.date);
+        entry.history.push(HistoryLine::Event(key));
+        if entry.by == "agent"
+            && let Some(text) = text
+        {
+            text.clone_into(&mut entry.text);
+        }
+        applied.reaffirmed.push(entry.id.clone());
+        if entry.breaks >= limits.needs_human_threshold && !entry.blocks_work() {
+            "needs-human".clone_into(&mut entry.status);
+            applied.flagged.push(entry.id.clone());
+        }
+    }
+
+    /// Apply a facts batch's agreement records (`memory-surface.md` §8.1).
+    pub fn apply_agent(&mut self, records: &[AgentRecord], limits: AgentLimits) -> AgentApplied {
+        let committed: Vec<String> = self.entries.iter().map(|entry| entry.id.clone()).collect();
+        let mut applied = AgentApplied::default();
+        for record in records {
+            match &record.action {
+                AgentAction::Reaffirm { id, text } => match self.position(id) {
+                    Some(index) => {
+                        self.record_break(index, record, text.as_deref(), limits, &mut applied);
+                    }
+                    None => applied.notes.push(format!(
+                        "agreement {id} was reaffirmed but no longer exists"
+                    )),
+                },
+                AgentAction::New { applies, text } => {
+                    if let Some(index) = self.position_of(text) {
+                        self.record_break(index, record, None, limits, &mut applied);
+                        continue;
+                    }
+                    if self.entries.len() >= limits.max_items {
+                        let oldest = self
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, entry)| {
+                                entry.by == "agent"
+                                    && entry.status == "active"
+                                    && entry.breaks <= 1
+                                    && committed.contains(&entry.id)
+                            })
+                            .min_by(|(_, left), (_, right)| {
+                                (&left.last, &left.since, &left.id).cmp(&(
+                                    &right.last,
+                                    &right.since,
+                                    &right.id,
+                                ))
+                            })
+                            .map(|(index, _)| index);
+                        let Some(oldest) = oldest else {
+                            applied.notes.push(format!(
+                                "new agreement refused: all {} entries are in use and none can be evicted",
+                                self.entries.len()
+                            ));
+                            continue;
+                        };
+                        applied.evicted.push(self.entries.remove(oldest).id);
+                    }
+                    let id = derive_id(text);
+                    let key = event_key(&id, &record.session_id, &record.message_id);
+                    let mut entry = Agreement {
+                        scope: applies.clone(),
+                        text: text.clone(),
+                        id: id.clone(),
+                        by: "agent".to_owned(),
+                        breaks: 1,
+                        since: record.date.clone(),
+                        last: record.date.clone(),
+                        status: "active".to_owned(),
+                        events: 1,
+                        history: vec![HistoryLine::Event(key)],
+                    };
+                    if entry.breaks >= limits.needs_human_threshold {
+                        "needs-human".clone_into(&mut entry.status);
+                        applied.flagged.push(id.clone());
+                    }
+                    self.entries.push(entry);
+                    applied.added.push(id);
+                }
+            }
+        }
+        applied
+    }
+
+    /// `/agreements add`: a person-authored entry; a matching entry is re-attributed to the
+    /// person with the new text and scope, keeping its counts. Returns the entry id.
+    pub fn add_human(&mut self, text: &str, scope: &str, today: &str) -> String {
+        if let Some(index) = self.position_of(text) {
+            let entry = &mut self.entries[index];
+            "human".clone_into(&mut entry.by);
+            text.clone_into(&mut entry.text);
+            scope.clone_into(&mut entry.scope);
+            return entry.id.clone();
+        }
+        let id = derive_id(text);
+        self.entries.push(Agreement {
+            scope: scope.to_owned(),
+            text: text.to_owned(),
+            id: id.clone(),
+            by: "human".to_owned(),
+            breaks: 0,
+            since: today.to_owned(),
+            last: String::new(),
+            status: "active".to_owned(),
+            events: 0,
+            history: Vec::new(),
+        });
+        id
+    }
+
+    /// `/agreements ack`: reset the count of each matching entry; returns (matched, unmatched).
+    pub fn ack(&mut self, ids: &[String], today: &str) -> (Vec<String>, Vec<String>) {
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for id in ids {
+            match self.position(id) {
+                Some(index) => {
+                    let entry = &mut self.entries[index];
+                    entry.breaks = 0;
+                    entry.events = 0;
+                    "active".clone_into(&mut entry.status);
+                    entry.history.push(HistoryLine::Ack(today.to_owned()));
+                    matched.push(id.clone());
+                }
+                None => unmatched.push(id.clone()),
+            }
+        }
+        (matched, unmatched)
+    }
+
+    /// `/agreements drop`: remove each matching entry with its history; returns (matched, unmatched).
+    pub fn drop_ids(&mut self, ids: &[String]) -> (Vec<String>, Vec<String>) {
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for id in ids {
+            match self.position(id) {
+                Some(index) => {
+                    self.entries.remove(index);
+                    matched.push(id.clone());
+                }
+                None => unmatched.push(id.clone()),
+            }
+        }
+        (matched, unmatched)
+    }
+
+    /// The `/agreements` listing: entries needing the person first, then the rest in file order.
+    pub fn listing(&self) -> String {
+        let mut ordered: Vec<&Agreement> = self.blocking().collect();
+        ordered.extend(self.entries.iter().filter(|entry| !entry.blocks_work()));
+        ordered
+            .iter()
+            .map(|entry| {
+                let flag = if entry.blocks_work() {
+                    " NEEDS-HUMAN"
+                } else {
+                    ""
+                };
+                let last = if entry.last.is_empty() {
+                    "never"
+                } else {
+                    entry.last.as_str()
+                };
+                format!(
+                    "{}  [{}] [{}] broken x{}{flag}\n{}\nsince {}, last {last}",
+                    entry.id, entry.scope, entry.by, entry.breaks, entry.text, entry.since
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 }
 
@@ -179,9 +510,9 @@ fn split_frontmatter(source: &str) -> (Option<String>, &str) {
     (description, body)
 }
 
-fn agreement_event(line: &str) -> Option<&str> {
+fn agreement_comment<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     let inner = line.trim().strip_prefix("<!--")?.strip_suffix("-->")?;
-    let value = inner.trim().strip_prefix("agreement-event:")?;
+    let value = inner.trim().strip_prefix(label)?;
     Some(value.trim())
 }
 
@@ -216,6 +547,7 @@ fn parse_entry(line: &str) -> Option<Agreement> {
         last: fields.get("last").copied().unwrap_or_default().to_owned(),
         status: fields.get("status").copied().unwrap_or("active").to_owned(),
         events: 0,
+        history: Vec::new(),
     })
 }
 
@@ -557,6 +889,164 @@ description: Agreements - standing working agreements
         let error = project(&blocks, "2026-11-10").expect_err("needs-human must fail");
         assert!(error.0.contains("137f2b97ee"));
         assert!(error.0.contains("No cloud deploy."));
+    }
+
+    const LIMITS: AgentLimits = AgentLimits {
+        needs_human_threshold: 3,
+        max_items: 64,
+    };
+
+    fn new_record(text: &str, message: &str) -> AgentRecord {
+        AgentRecord {
+            action: AgentAction::New {
+                applies: "project".to_owned(),
+                text: text.to_owned(),
+            },
+            date: "2026-12-10".to_owned(),
+            session_id: "s1".to_owned(),
+            message_id: message.to_owned(),
+        }
+    }
+
+    fn reaffirm(id: &str, message: &str) -> AgentRecord {
+        AgentRecord {
+            action: AgentAction::Reaffirm {
+                id: id.to_owned(),
+                text: None,
+            },
+            date: "2026-12-11".to_owned(),
+            session_id: "s1".to_owned(),
+            message_id: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_new_agreement_is_added_once_and_a_replay_changes_nothing() {
+        let mut agreements = Agreements::default();
+        let applied = agreements.apply_agent(&[new_record("Never force push", "u1")], LIMITS);
+        assert_eq!(applied.added.len(), 1);
+        let entry = &agreements.entries[0];
+        assert_eq!(
+            (entry.by.as_str(), entry.breaks, entry.events),
+            ("agent", 1, 1)
+        );
+        assert_eq!(entry.id, derive_id("never   FORCE push"));
+        let rendered = agreements.render();
+        let mut replayed = Agreements::parse(&rendered);
+        let again = replayed.apply_agent(&[new_record("Never force push", "u1")], LIMITS);
+        assert!(!again.changed(), "{again:?}");
+        assert_eq!(replayed.render(), rendered);
+    }
+
+    #[test]
+    fn three_breaks_from_three_messages_flag_the_agreement_once() {
+        let mut agreements = Agreements::default();
+        agreements.apply_agent(&[new_record("Never force push", "u1")], LIMITS);
+        let id = agreements.entries[0].id.clone();
+        let applied = agreements.apply_agent(&[reaffirm(&id, "u2"), reaffirm(&id, "u3")], LIMITS);
+        assert_eq!(applied.flagged, vec![id.clone()]);
+        assert_eq!(agreements.entries[0].status, "needs-human");
+        assert_eq!(agreements.entries[0].last, "2026-12-11");
+        let later = agreements.apply_agent(&[reaffirm(&id, "u4")], LIMITS);
+        assert!(later.flagged.is_empty());
+        assert_eq!(agreements.entries[0].breaks, 4);
+    }
+
+    #[test]
+    fn a_reaffirm_of_a_vanished_id_is_noted_and_changes_nothing() {
+        let mut agreements = Agreements::default();
+        let applied = agreements.apply_agent(&[reaffirm("000000000000", "u1")], LIMITS);
+        assert!(!applied.changed());
+        assert_eq!(applied.notes.len(), 1);
+    }
+
+    #[test]
+    fn a_full_store_evicts_the_oldest_single_break_agent_entry_or_refuses() {
+        let limits = AgentLimits {
+            needs_human_threshold: 9,
+            max_items: 8,
+        };
+        let mut agreements = Agreements::default();
+        for index in 0..8 {
+            let mut record = new_record(&format!("rule number {index}"), &format!("u{index}"));
+            record.date = format!("2026-12-0{}", index + 1);
+            agreements.apply_agent(&[record], limits);
+        }
+        let oldest = agreements.entries[0].id.clone();
+        let mut stored = Agreements::parse(&agreements.render());
+        let applied = stored.apply_agent(&[new_record("a ninth rule", "u9")], limits);
+        assert_eq!(applied.evicted, vec![oldest]);
+        assert_eq!(stored.entries.len(), 8);
+
+        let mut busy = Agreements::parse(&agreements.render());
+        for entry in &mut busy.entries {
+            entry.breaks = 2;
+        }
+        let refused = busy.apply_agent(&[new_record("a ninth rule", "u9")], limits);
+        assert!(refused.added.is_empty());
+        assert_eq!(refused.notes.len(), 1);
+        assert_eq!(busy.entries.len(), 8);
+    }
+
+    #[test]
+    fn an_ack_resets_the_count_and_keeps_the_history_consistent() {
+        let mut agreements = Agreements::parse(AGREE);
+        let (matched, unmatched) = agreements.ack(&["137f2b97ee".to_owned()], "2026-12-10");
+        assert_eq!((matched.len(), unmatched.len()), (1, 0));
+        let reparsed = Agreements::parse(&agreements.render());
+        let entry = &reparsed.entries[1];
+        assert_eq!((entry.breaks, entry.status.as_str()), (0, "active"));
+        assert!(
+            entry
+                .history
+                .contains(&HistoryLine::Ack("2026-12-10".to_owned()))
+        );
+        assert!(
+            reparsed.mismatches().is_empty(),
+            "{:?}",
+            reparsed.mismatches()
+        );
+    }
+
+    #[test]
+    fn drop_removes_matches_and_reports_the_rest() {
+        let mut agreements = Agreements::parse(AGREE);
+        let (matched, unmatched) =
+            agreements.drop_ids(&["9b79da6144".to_owned(), "nope".to_owned()]);
+        assert_eq!(matched, ["9b79da6144"]);
+        assert_eq!(unmatched, ["nope"]);
+        assert!(!agreements.render().contains("Keep the build green"));
+        assert!(!agreements.render().contains("37c5491d"));
+    }
+
+    #[test]
+    fn a_person_added_agreement_starts_at_zero_and_matching_text_is_reattributed() {
+        let mut agreements = Agreements::parse(AGREE);
+        let reattributed = agreements.add_human("Keep the build green.", "project", "2026-12-10");
+        assert_eq!(reattributed, "9b79da6144");
+        let entry = &agreements.entries[0];
+        assert_eq!(
+            (entry.by.as_str(), entry.breaks, entry.scope.as_str()),
+            ("human", 2, "project")
+        );
+        let fresh = agreements.add_human("Ship on Fridays", "global", "2026-12-10");
+        let entry = &agreements.entries[agreements.position(&fresh).expect("added")];
+        assert_eq!((entry.breaks, entry.last.as_str()), (0, ""));
+        assert!(agreements.listing().contains("last never"));
+        assert!(
+            agreements
+                .listing()
+                .starts_with("137f2b97ee  [project] [agent] broken x8 NEEDS-HUMAN")
+        );
+    }
+
+    #[test]
+    fn agreement_text_is_one_short_line_without_comment_markers() {
+        assert!(validate_text("a <!-- b").is_err());
+        assert!(validate_text("a --> b").is_err());
+        assert!(validate_text("two\nlines").is_err());
+        assert!(validate_text(&"x".repeat(MAX_TEXT_CHARS + 1)).is_err());
+        assert_eq!(validate_text("  fine  ").as_deref(), Ok("fine"));
     }
 
     #[test]

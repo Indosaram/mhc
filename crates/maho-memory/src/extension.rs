@@ -811,6 +811,37 @@ impl Extension for MemoryExtension {
                 );
             }
         }
+        if engine.is_on() {
+            let agreements_engine = Arc::clone(&engine);
+            api.register_command(
+                "agreements",
+                Some(
+                    "Standing agreements: list them, add one, acknowledge or drop flagged ones"
+                        .to_owned(),
+                ),
+                Some(crate::agreements_command::ARGUMENT_HINT.to_owned()),
+                Arc::new(move |raw, ctx| {
+                    let session = ctx.session_manager.session_id().to_owned();
+                    let (text, level) = match agreements_engine.store_for(&session) {
+                        Some((store, config)) => crate::agreements_command::run(
+                            &store,
+                            &config,
+                            Some(&session),
+                            raw,
+                            &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                        ),
+                        None => (
+                            "Memory: the memory engine is off for this session.".to_owned(),
+                            NotificationType::Warning,
+                        ),
+                    };
+                    Box::pin(async move {
+                        ctx.ui.notify(&text, level);
+                        Ok(())
+                    })
+                }),
+            );
+        }
         let command_memory = Arc::clone(&memory);
         let command_engine = Arc::clone(&engine);
         let legacy_root = self.legacy_root.clone();
