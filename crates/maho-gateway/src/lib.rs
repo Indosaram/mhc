@@ -7,11 +7,15 @@
 //! already honoured by `maho-core` — delivered as a steer or a follow-up, with a header naming the
 //! sender so the model does not take it for the user.
 //!
+//! An external gateway program can also keep per-session rules in `gateway.sqlite`; with
+//! `gateway.scopes` configured they are injected into the system prompt ([`rules`]).
+//!
 //! See `PROVENANCE.md` for the MIT sources.
 
 pub mod cli;
 mod extension;
 pub mod message;
+pub mod rules;
 pub mod settings;
 pub mod store;
 pub mod tools;

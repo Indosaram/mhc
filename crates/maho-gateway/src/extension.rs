@@ -2,12 +2,13 @@
 //! sessions, and the `session_list` / `session_send` tools.
 
 use crate::message::Receiver;
+use crate::rules::{RulesInjector, rules_db_path, scopes_from_view};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, VERSION, now};
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
 use maho_ext_api::{
-    AgentToolResult, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionMode, InputSource, ToolDefinition, ToolError,
+    AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi,
+    ExtensionContext, ExtensionEvent, ExtensionMode, InputSource, ToolDefinition, ToolError,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -146,8 +147,51 @@ fn to_result(outcome: ToolOutcome) -> AgentToolResult {
     result
 }
 
+/// Injects the external gateway's per-session rules before each agent start (rules are keyed by
+/// session id and active only while `gateway.scopes` is non-empty).
+fn register_rules(api: &mut ExtensionApi) {
+    let injector: Arc<Mutex<Option<Arc<RulesInjector>>>> = Arc::new(Mutex::new(None));
+    api.on(
+        EventKind::BeforeAgentStart,
+        Arc::new(move |event, ctx| {
+            let injector = Arc::clone(&injector);
+            Box::pin(async move {
+                let ExtensionEvent::BeforeAgentStart(event) = event else {
+                    return Ok(EventResult::None);
+                };
+                let loaded = maho_config::load_native(&ctx.cwd, &maho_config::process_env());
+                let scopes = scopes_from_view(Some(&loaded.view));
+                if scopes.is_empty() {
+                    return Ok(EventResult::None);
+                }
+                let injector = Arc::clone(lock(&injector).get_or_insert_with(|| {
+                    Arc::new(RulesInjector::new(rules_db_path(&ctx.agent_dir)))
+                }));
+                let report = |message: &str| maho_ext_api::diagnostic(message);
+                Ok(
+                    match injector.inject(
+                        &event.system_prompt,
+                        ctx.session_manager.session_id(),
+                        &scopes,
+                        &report,
+                    ) {
+                        Some(system_prompt) => {
+                            EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                                system_prompt: Some(system_prompt),
+                                ..Default::default()
+                            })
+                        }
+                        None => EventResult::None,
+                    },
+                )
+            })
+        }),
+    );
+}
+
 impl Extension for GatewayExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        register_rules(api);
         let settings = self.settings.unwrap_or_else(|| Settings::load(&api.cwd));
         if !settings.enabled {
             return;
