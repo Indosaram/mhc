@@ -576,6 +576,9 @@ pub struct CompactionExecutionError {
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
+/// Terminal message when a pre-output refusal persists after the compact-and-retry attempts.
+pub const REFUSAL_RECOVERY_FAILED_MESSAGE: &str = "The provider's safety classifier still refused after compacting the conversation. Start a new session or rephrase the request.";
+
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
 /// senpi `_promptAgent`: the refusal of an automatic turn after an interrupted run.
@@ -10233,7 +10236,9 @@ impl AgentSession {
 
     /// The overflow predicate of senpi `_checkCompaction`: a confirmed context overflow from the same
     /// source (or while the current context is also at the limit), a recoverable `length` stop from the
-    /// same model, or a Cursor zero-token payload `resource_exhausted`.
+    /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
+    /// from the same model also compacts: the classifier scores the whole context, and resending it
+    /// unchanged gets the same verdict, while a summarized context usually passes.
     fn is_overflow_for_compaction(
         &self,
         message: &maho_ai::types::AssistantMessage,
@@ -10247,6 +10252,7 @@ impl AgentSession {
             && (same_model || current_context_needs_compaction))
             || recoverable_length
             || Self::is_cursor_payload_overflow(message)
+            || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -10803,7 +10809,14 @@ impl AgentSession {
                         will_retry: false,
                         accepted: None,
                         rejection_cause: None,
-                        error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
+                        error_message: Some(
+                            if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
+                                REFUSAL_RECOVERY_FAILED_MESSAGE
+                            } else {
+                                OVERFLOW_RECOVERY_FAILED_MESSAGE
+                            }
+                            .to_owned(),
+                        ),
                     });
                     return Ok(());
                 }

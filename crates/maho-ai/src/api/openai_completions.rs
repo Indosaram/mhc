@@ -1610,7 +1610,7 @@ fn map_stop_reason(reason: Option<&str>) -> (StopReason, Option<String>) {
         "function_call" | "tool_calls" => (StopReason::ToolUse, None),
         "content_filter" => (
             StopReason::Error,
-            Some("Provider finish_reason: content_filter".to_owned()),
+            Some(crate::utils::stop_details::CONTENT_FILTER_STOP_MESSAGE.to_owned()),
         ),
         "network_error" => (
             StopReason::Error,

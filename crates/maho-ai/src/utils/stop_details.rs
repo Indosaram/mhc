@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use crate::types::Usage;
-use crate::types::{AssistantMessage, AssistantStopDetails, StopReason};
+use crate::types::{AssistantMessage, AssistantStopDetails, ContentBlock, StopReason};
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -10,6 +10,24 @@ static ANTHROPIC_POLICY_REFUSAL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)This request triggered restrictions on .+? and was blocked under Anthropic's Usage Policy\b")
         .unwrap_or_else(|e| panic!("{e}"))
 });
+
+/// Error text of an OpenAI-compatible `finish_reason: content_filter` stop.
+pub const CONTENT_FILTER_STOP_MESSAGE: &str = "Provider finish_reason: content_filter";
+
+/// A refusal (typed classifier details, or an OpenAI-compatible `content_filter` finish) that
+/// stopped the turn before any text or tool call. The classifier judged the context, not a reply,
+/// so resending the same context gets the same verdict; only a changed context can pass.
+pub fn is_pre_output_refusal(message: &AssistantMessage) -> bool {
+    let refused = is_classifier_refusal(message)
+        || (message.stop_reason == StopReason::Error
+            && message.error_message.as_deref() == Some(CONTENT_FILTER_STOP_MESSAGE));
+    refused
+        && !message.content.iter().any(|block| match block {
+            ContentBlock::Text(text) => !text.text.trim().is_empty(),
+            ContentBlock::ToolCall(_) => true,
+            _ => false,
+        })
+}
 
 /// Returns true when an assistant response represents a refusal or sensitive stop.
 pub fn is_classifier_refusal(message: &AssistantMessage) -> bool {
@@ -110,6 +128,23 @@ mod tests {
         assert!(is_classifier_refusal(&tool_use_refusal));
         assert!(!is_classifier_refusal(&non_error));
         assert!(!is_classifier_refusal(&absent));
+    }
+
+    #[test]
+    fn a_refusal_counts_as_pre_output_only_while_nothing_was_produced() {
+        let content_filter = message(StopReason::Error, Some(CONTENT_FILTER_STOP_MESSAGE), None);
+        let typed = message(StopReason::Error, None, Some(AssistantStopDetails::Refusal { explanation: None }));
+        let mut after_text = content_filter.clone();
+        after_text.content.push(ContentBlock::Text(crate::types::TextContent {
+            text: "partial answer".into(),
+            ..Default::default()
+        }));
+        let other_error = message(StopReason::Error, Some("Provider finish_reason: network_error"), None);
+
+        assert!(is_pre_output_refusal(&content_filter));
+        assert!(is_pre_output_refusal(&typed));
+        assert!(!is_pre_output_refusal(&after_text));
+        assert!(!is_pre_output_refusal(&other_error));
     }
 
     #[test]
