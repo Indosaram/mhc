@@ -19,11 +19,15 @@ Commands:
   mhc ulw-loop <command>        Manage ulw-loop goals, criteria, and evidence
   mhc schedule <command>        Schedule and manage background task executions
   mhc models discover           Discover available models from providers
-  mhc senpi-install             Install or uninstall the Senpi companion plugin
+  mhc senpi-install <install|uninstall>
+                                 Register the OmO Senpi plugin in shared settings (not shipped with mhc)
+  mhc import-omo [--from <dir>] [--force]
+                                 Import config, auth and sessions from an OmO agent directory
+  mhc memory <command>          Long-term memory: inspect, search, remember/forget, import
   mhc gateway <list|send>       List or message live gateway sessions
   mhc usage [--json]            Show the local usage ledger
   mhc home | setup | init-deep  Agent home, first-run setup, project context files
-  mhc <command> --help          Show help for install/remove/uninstall/update/list/config/auth
+  mhc <command> --help          Every command above accepts --help (or -h) and prints its own usage
 
 Options:
   -                              Wait for stdin to close and prepend it to the prompt (a silent stdin pipe is otherwise skipped after 2 s when a prompt argument is given)

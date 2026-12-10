@@ -22,6 +22,8 @@ pub mod child_process;
 pub mod clipboard_image;
 #[path = "codemode_services.rs"]
 pub mod codemode_services;
+#[path = "command_surface.rs"]
+pub mod command_surface;
 #[path = "config.rs"]
 pub mod config;
 #[path = "credentials.rs"]

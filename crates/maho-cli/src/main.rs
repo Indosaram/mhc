@@ -97,9 +97,11 @@ fn root_metadata_output(argv: &[String], grok: bool) -> Result<Option<String>, S
             )
         )));
     }
-    if argv
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    // A command listed in help answers its own `--help`; only the root and chat argv get the top-level help.
+    if maho_cli::cli::command_words::leading_command_phrase(argv).is_none()
+        && argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let agent = std::path::PathBuf::from(maho_core::config::get_agent_dir());
@@ -175,6 +177,9 @@ fn run() -> Result<(), String> {
         &maho_cli::cli::setup::startup_process_env(&argv, &startup_env),
     );
     if let Some(result) = run_memory_entry(&argv) {
+        return result;
+    }
+    if let Some(result) = run_agent_dir_command_entry(&argv) {
         return result;
     }
     if argv.first().map(String::as_str) == Some("gateway") {
@@ -954,6 +959,20 @@ fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
         }
     }))
 }
+/// `mhc senpi-install` and `mhc import-omo`: both edit the agent directory and need no runtime.
+fn run_agent_dir_command_entry(argv: &[String]) -> Option<Result<(), String>> {
+    let (entry, rest) = argv.split_first()?;
+    let code = match entry.as_str() {
+        "senpi-install" => maho_cli::cli::companion_plugin::run_senpi_install_command(rest),
+        "import-omo" => maho_cli::cli::agent_dir_import::run_import_omo_command(rest),
+        _ => return None,
+    };
+    Some(code.map(|code| {
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }))
+}
 /// senpi \`modes/rpc/session-worker.ts\`: one shared-host session in an isolated process. Stdout is the
 /// protocol channel, so every stray write is routed to stderr first (senpi \`takeOverStdout()\`).
 fn run_rpc_session_worker_entry() -> Result<(), String> {
@@ -990,6 +1009,23 @@ mod metadata_tests {
         let text = root_metadata_output(&argv, false).expect("metadata response");
         // Then help is handled rather than rejected by session validation.
         assert!(text.is_some());
+    }
+
+    #[test]
+    fn command_help_belongs_to_the_command_handler() {
+        // Given help requests for listed commands, including one whose handler comes later in main.
+        for argv in [
+            vec!["doctor", "--help"],
+            vec!["host", "-h"],
+            vec!["models", "discover", "--help"],
+            vec!["senpi-install", "--help"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            // When considering the root metadata fast path.
+            let text = root_metadata_output(&argv, false).expect("metadata response");
+            // Then the top-level help does not answer them.
+            assert!(text.is_none(), "{argv:?}");
+        }
     }
 
     #[test]
