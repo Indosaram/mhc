@@ -141,4 +141,30 @@ mod tests {
         ui.set_status("worker", None);
         assert!(data.get_extension_statuses().is_empty());
     }
+
+    /// task-integration.md §1.6 test 7: both producers fold into one `omo-task` text.
+    #[test]
+    fn task_and_dag_statuses_merge_into_one_task_group() {
+        let (ui, _requests) =
+            crate::interactive_extension_ui::InteractiveExtensionUi::channel(Default::default());
+        let data = InteractiveFooterData {
+            provider: std::sync::Arc::new(
+                maho_core::footer_data_provider::FooterDataProvider::new("/tmp"),
+            ),
+            ui: ui.clone(),
+        };
+        ui.set_status(
+            "omo-task",
+            Some(r#"{"running":1,"completed":1,"total":2,"queued":0,"paused":0,"failed":0}"#),
+        );
+        ui.set_status(
+            "omo-dag",
+            Some(r#"{"running":1,"completed":0,"total":3,"queued":2,"paused":0,"failed":0}"#),
+        );
+        let statuses = data.get_extension_statuses();
+        assert!(!statuses.contains_key("omo-dag"), "{statuses:?}");
+        let text = statuses.get("omo-task").expect("merged task group");
+        assert!(text.contains("2 tasks running"), "{text}");
+        assert!(text.contains("1/5 done"), "{text}");
+    }
 }

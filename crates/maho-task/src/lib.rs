@@ -10,6 +10,7 @@
 //! ([`isolation::WorkspaceIsolation`], [`isolation::TaskObserver`]) implemented elsewhere; post-run
 //! checks plug in through `maho_lsp::hooks`. [`control`] adds `task_send`, the full
 //! `task_cancel` contract and `/task-kill` (`docs/cleanroom/specs/task-control.md`).
+pub mod activity;
 pub mod agents;
 pub mod control;
 pub mod credentials;
@@ -33,9 +34,9 @@ pub use extension::{
     TaskExtension, TaskScope,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
-pub use manager::{SpawnRequest, TaskManager, TaskManagerOptions};
+pub use manager::{ChangeListener, SpawnRequest, TaskManager, TaskManagerOptions};
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
-pub use record::{PendingMessage, StateDir, TaskRecord, TaskStatus};
+pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};
 pub use runner::{CancelToken, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
 pub use settings::{Lineage, PARENT_SESSION_ENV, SpawnedBy, TaskSettings, current_spawned_by};
 pub use summary::{format_duration, format_result, format_result_envelope, status_line};

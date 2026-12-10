@@ -102,6 +102,7 @@ impl NodeExecutor for TaskExecutor {
             })?;
         spawn.quiet = true;
         spawn.group = Some(request.run_id.clone());
+        spawn.owner_kind = Some(maho_task::OwnerKind::Workflow);
         self.manager()
             .start(spawn)
             .map(|record| record.id)
@@ -173,6 +174,13 @@ impl NodeExecutor for TaskExecutor {
 }
 
 static SCHEDULERS: Mutex<Option<HashMap<PathBuf, Arc<WorkflowScheduler>>>> = Mutex::new(None);
+
+/// The scheduler of the task state directory `root`, when this process created one.
+pub(crate) fn existing_scheduler(root: &std::path::Path) -> Option<Arc<WorkflowScheduler>> {
+    lock(&SCHEDULERS)
+        .as_ref()
+        .and_then(|map| map.get(root).cloned())
+}
 
 /// The `workflow` tool and `/dag` as a task addon.
 #[derive(Clone, Debug, Default)]
@@ -297,6 +305,15 @@ impl TaskAddon for WorkflowAddon {
                 }
             }),
         }]
+    }
+
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi, scope: &TaskScope) {
+        maho_task::activity::register_activity(
+            api,
+            maho_task::activity::DAG_STATUS_KEY,
+            maho_task::activity::DAG_WAKE_SOURCE,
+            Arc::new(crate::activity::DagActivity::new(scope.clone())),
+        );
     }
 }
 

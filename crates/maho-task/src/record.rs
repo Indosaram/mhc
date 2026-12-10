@@ -33,6 +33,17 @@ impl TaskStatus {
     }
 }
 
+/// Which delegation feature started a task, when it was not a plain `task` call. Status reporting
+/// uses it to count each unit of work once (task-integration.md §1.3): workflow nodes are reported
+/// with their run, team members and workpool workers as tasks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnerKind {
+    Workflow,
+    Workpool,
+    Team,
+}
+
 /// A message waiting for the task's next run (`docs/cleanroom/specs/task-control.md` §1.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMessage {
@@ -106,6 +117,9 @@ pub struct TaskRecord {
     /// task.md Delta D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started_at_ms: Option<u64>,
+    /// The feature that started the task (`None` = a plain `task` call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_kind: Option<OwnerKind>,
 }
 
 /// Milliseconds since the Unix epoch.
@@ -450,6 +464,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         pending_messages: Vec::new(),
         dropped_providers: Vec::new(),
         pid_started_at_ms: None,
+        owner_kind: None,
     }
 }
 

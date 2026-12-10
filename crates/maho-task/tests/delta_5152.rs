@@ -216,6 +216,7 @@ fn request(cwd: &Path, name: &str, task: &str, choice: ModelChoice) -> SpawnRequ
         quiet: false,
         owner_session: Some("P".into()),
         root_session: Some("P".into()),
+        owner_kind: None,
     }
 }
 
