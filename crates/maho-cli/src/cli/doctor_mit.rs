@@ -1,7 +1,6 @@
 //! `mhc doctor`: the CLI face of [`maho_doctor`], which builds the read-only report of the harness
 //! configuration (sources, load diagnostics, config profile) and of the session-start model
 //! profile resolution. The `/doctor` slash command renders the same report in the TUI.
-//! The `omo` build keeps its own `doctor` module.
 
 pub use maho_doctor::{DoctorReport, available_models};
 

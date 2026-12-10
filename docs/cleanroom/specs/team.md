@@ -133,8 +133,9 @@ by `team_message`/`team_stop`:
 
 ### 3.5 Notifications to the lead
 
-Sent as custom messages (`custom_type = "team-update"`, displayed, follow-up delivery that
-triggers a turn), only when the session has a message sender:
+Sent as custom messages (`custom_type = "team-update"`, displayed, steer delivery that triggers a
+turn: mid-turn the notice reaches the lead at its next tool boundary, an idle lead starts a turn;
+task-integration.md §4), only when the session has a message sender:
 
 - Per settled member run (not when it is immediately resumed with queued messages):
   `[team <name>] <member> <completed|failed|cancelled|interrupted> (task <id>, run N)`, the first
