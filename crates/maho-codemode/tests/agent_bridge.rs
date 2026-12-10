@@ -115,7 +115,7 @@ async fn given_agent_options_when_bridged_then_the_task_tool_gets_its_canonical_
 }
 
 #[tokio::test]
-async fn given_a_schema_without_tools_when_tools_are_requested_then_they_are_dropped_with_one_warning() {
+async fn given_no_tools_in_schema_when_tools_requested_then_dropped_with_one_warning() {
     let fixture = fixture("ok", json!({}));
     let tools = task_schema(&["task", "agent", "background", "model", "name"]);
     let events = Arc::new(Mutex::new(Vec::new()));

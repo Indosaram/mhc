@@ -77,10 +77,7 @@ async fn configured_tool_returns_scalar_transcript() {
     );
     assert_eq!(
         *fixture.calls.lock().unwrap(),
-        [(
-            "named_output".into(),
-            json!({"id":"st_123", "mode":"full"})
-        )]
+        [("named_output".into(), json!({"id":"st_123", "mode":"full"}))]
     );
 }
 
@@ -109,7 +106,7 @@ async fn multiple_ids_preserve_input_order_and_tail_mode() {
 }
 
 #[tokio::test]
-async fn given_two_ids_in_tail_format_when_output_runs_then_each_id_is_one_tail_call_in_input_order() {
+async fn given_two_ids_in_tail_format_then_one_tail_call_each_in_input_order() {
     let fixture = Fixture::default();
     let result = run_eval_output(
         json!({"ids":["A","B"], "format":"tail"}),
