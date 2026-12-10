@@ -763,6 +763,32 @@ impl WorkflowScheduler {
         Ok(lock(&live.run).clone())
     }
 
+    /// Stops the active runs of the caller's session because the user held the session
+    /// (task-integration.md §6), through the user-pause path, and remembers them so the release
+    /// resumes only these. Runs the user stopped explicitly are left as they are. Returns the
+    /// paused run ids.
+    pub fn hold_pause(self: &Arc<Self>, caller: &Caller) -> Vec<String> {
+        let mut paused = Vec::new();
+        for run in self.list(&caller.session_id) {
+            if run.status.is_terminal() || run.user_paused {
+                continue;
+            }
+            if self.user_pause(caller, Some(run.run_id.as_str())).is_ok() {
+                paused.push(run.run_id);
+            }
+        }
+        lock(&self.hold_paused).extend(paused.iter().cloned());
+        paused
+    }
+
+    /// Resumes the runs [`Self::hold_pause`] stopped (those still stopped); returns their ids.
+    pub fn hold_release(self: &Arc<Self>, caller: &Caller) -> Vec<String> {
+        let held = std::mem::take(&mut *lock(&self.hold_paused));
+        held.into_iter()
+            .filter(|run_id| self.user_resume(caller, Some(run_id.as_str())).is_ok())
+            .collect()
+    }
+
     /// The `resume` tool action: always refused (only the user resumes a user-stopped run).
     ///
     /// # Errors

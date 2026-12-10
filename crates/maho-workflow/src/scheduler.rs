@@ -125,6 +125,9 @@ pub struct WorkflowScheduler {
     pending_events: Mutex<Vec<RunEvent>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     stopped: AtomicBool,
+    /// Runs paused because the user held their session (task-integration.md §6); the release
+    /// resumes only these.
+    pub(crate) hold_paused: Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for WorkflowScheduler {
@@ -157,6 +160,7 @@ impl WorkflowScheduler {
             pending_events: Mutex::default(),
             tasks: Mutex::default(),
             stopped: AtomicBool::new(false),
+            hold_paused: Mutex::default(),
         })
     }
 

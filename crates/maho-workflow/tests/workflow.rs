@@ -1177,3 +1177,52 @@ async fn delta_d1_parent_model_survives_retry_and_recovery() {
     };
     assert_eq!(y.parent_model.as_deref(), Some("p/main"));
 }
+
+/// task-integration.md §6 tests 4 and 5: a session hold pauses the session's active runs and the
+/// release resumes them; a run the user paused before the hold stays paused.
+#[tokio::test]
+async fn session_hold_pauses_and_release_resumes_only_held_runs() {
+    let mut h = harness();
+    let held = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("held", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    assert_eq!(h.next_start().await.node, "a");
+    let mine = h
+        .scheduler
+        .start(&h.caller, def("mine", vec![node("x", &[])]))
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    assert_eq!(h.next_start().await.node, "x");
+    h.scheduler
+        .user_pause(&h.caller, Some(mine.as_str()))
+        .expect("explicit pause");
+
+    assert_eq!(h.scheduler.hold_pause(&h.caller), [held.clone()]);
+    let status = |h: &Harness, id: &str| {
+        h.scheduler
+            .list(&h.caller.session_id)
+            .into_iter()
+            .find(|run| run.run_id == id)
+            .expect("run")
+            .status
+    };
+    assert_eq!(status(&h, &held), RunStatus::Paused);
+    assert_eq!(h.state(&held, "a"), NodeState::Paused);
+
+    assert_eq!(h.scheduler.hold_release(&h.caller), [held.clone()]);
+    let restarted = h.next_start().await;
+    assert_eq!(restarted.node, "a");
+    assert_eq!(status(&h, &held), RunStatus::Running);
+    assert_eq!(status(&h, &mine), RunStatus::Paused);
+    assert_eq!(h.state(&mine, "x"), NodeState::Paused);
+    h.no_pending_start();
+}
