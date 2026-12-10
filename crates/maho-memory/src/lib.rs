@@ -66,6 +66,7 @@ pub mod journal;
 pub mod kibitzer;
 pub mod ledger;
 pub mod legacy;
+pub mod legacy_mcp;
 pub mod lock_acquire;
 pub mod lock_record;
 pub mod locks;

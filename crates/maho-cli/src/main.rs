@@ -946,7 +946,7 @@ fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
         std::process::exit(code);
     }
     if memory::MCP_ENTRY_FLAGS.contains(&first) {
-        return Some(memory::run_mcp(&argv[1..]));
+        return Some(memory::run_entry_mcp(first, &argv[1..]));
     }
     if first != "memory" {
         return None;

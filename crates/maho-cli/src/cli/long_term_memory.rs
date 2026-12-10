@@ -99,6 +99,16 @@ pub fn run_mcp(args: &[String]) -> Result<(), String> {
         .map_err(|error| format!("memory MCP server: {error}"))
 }
 
+/// One of [`MCP_ENTRY_FLAGS`]: `--memory-mcp` serves mnemopi, `--omo-memory-mcp` serves the git
+/// memory store as the `omo-memory` server.
+pub fn run_entry_mcp(flag: &str, args: &[String]) -> Result<(), String> {
+    if flag == "--omo-memory-mcp" {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        return maho_memory::legacy_mcp::run_stdio(args, &cwd);
+    }
+    run_mcp(args)
+}
+
 /// `[--memory-supervisor] --memory-hook <stage> [<message-file>]`, as git hooks in older memory
 /// repositories call it: the exit code, or `None` when `argv` is not a hook invocation.
 pub fn run_memory_hook(argv: &[String]) -> Option<i32> {
