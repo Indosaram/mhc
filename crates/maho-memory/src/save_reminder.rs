@@ -119,6 +119,11 @@ impl SaveReminder {
         f(counter)
     }
 
+    /// Whether the session's persisted count was already read, so its entries are not needed.
+    pub fn restored(&self, session: &str) -> bool {
+        self.with(session, None, |counter| counter.restored)
+    }
+
     /// An input arrived; a person's input counts at once so the turn it starts sees it.
     pub fn on_input(&self, session: &str, entries: &[Value], input_id: &str, from_person: bool) {
         if !from_person {

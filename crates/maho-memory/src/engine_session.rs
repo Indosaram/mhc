@@ -300,12 +300,15 @@ impl Engine {
         if !self.is_on() || !from_person {
             return;
         }
-        self.save_reminder.on_input(
-            ctx.session_manager.session_id(),
-            &entries_of(ctx),
-            input_id,
-            from_person,
-        );
+        let session = ctx.session_manager.session_id();
+        // The session's entries are only needed to restore a resumed count, once.
+        let entries = if self.save_reminder.restored(session) {
+            Vec::new()
+        } else {
+            entries_of(ctx)
+        };
+        self.save_reminder
+            .on_input(session, &entries, input_id, from_person);
     }
 
     /// The disposition of an input: an accepted person input is persisted as an
@@ -455,20 +458,20 @@ impl Engine {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 crate::engine_prompt::due_reminder(store, &mut reminders)
             };
-            let save_line = (trigger == "prompt")
-                .then(|| {
-                    self.save_reminder.due_line(
-                        ctx.session_manager.session_id(),
-                        &entries,
-                        store,
-                        &state.config,
-                    )
-                })
-                .flatten();
-            match (repo_reminder, save_line) {
-                (Some(repo), Some(save)) => Some(format!("{repo}\n\n{save}")),
-                (repo, save) => repo.or(save),
-            }
+            // The save reminder ranks below the repository reminders: it waits until none of
+            // those is due, and keeps its place in the meantime.
+            repo_reminder.or_else(|| {
+                (trigger == "prompt")
+                    .then(|| {
+                        self.save_reminder.due_line(
+                            ctx.session_manager.session_id(),
+                            &entries,
+                            store,
+                            &state.config,
+                        )
+                    })
+                    .flatten()
+            })
         };
         let now = chrono::Utc::now().timestamp_millis();
         match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
