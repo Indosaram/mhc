@@ -12,6 +12,7 @@ maho-tui = { path = "../maho-tui" }
 maho-config = { path = "../maho-config" }
 maho-core = { path = "../maho-core" }
 serde_json.workspace = true
+chrono = { workspace = true, features = ["clock", "std"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]

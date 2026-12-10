@@ -13,6 +13,7 @@
 //! - [`goal`]: the goal state file reader with its mtime/size cache (spec 5 Goal).
 //! - [`links`]: the private `mhc-panel:` link scheme (spec 7).
 //! - [`viewer`]: the framed read-only detail viewer (spec 7).
+//! - [`usage`]: the plan usage reader over the process's subscription limit store.
 //! - [`panel`]: the panel controller (state, refresh lifecycle, actions; spec 6-7).
 //! - [`extension`]: the `<builtin:side-panel>` extension wiring it into a session.
 
@@ -27,8 +28,11 @@ pub mod settings;
 pub mod tasks;
 pub mod text;
 pub mod tools;
+pub mod usage;
 pub mod viewer;
 
-pub use extension::{DIFF_COMMAND, FLAG_ALIAS, FLAG_NAME, SidePanelExtension};
+pub use extension::{DIFF_COMMAND, FLAG_ALIAS, FLAG_NAME, MemoryStatus, SidePanelExtension};
 pub use panel::{Panel, PanelHost};
+pub use sections::MemoryInfo;
 pub use settings::{Settings, SettingsError};
+pub use usage::subscription_usage_reader;

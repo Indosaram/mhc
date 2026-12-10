@@ -149,7 +149,21 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory("gateway", super::session_gateway::extension()),
         factory("context-files", super::project_context::extension()),
         factory("approval-gates", maho_approval_gates::ApprovalGates),
-        factory("side-panel", maho_side_panel::SidePanelExtension::default()),
+        factory(
+            "side-panel",
+            maho_side_panel::SidePanelExtension {
+                memory: Some(std::sync::Arc::new(|cwd: &std::path::Path| {
+                    maho_memory::panel_status::panel_status(cwd).map(|status| {
+                        maho_side_panel::MemoryInfo {
+                            identity: status.identity,
+                            rows: status.rows,
+                        }
+                    })
+                })),
+                usage: Some(maho_side_panel::subscription_usage_reader()),
+                ..maho_side_panel::SidePanelExtension::default()
+            },
+        ),
         factory(
             "feedback",
             maho_feedback::FeedbackExtension::with_product_version(
