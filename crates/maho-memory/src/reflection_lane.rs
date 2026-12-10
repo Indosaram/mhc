@@ -69,6 +69,8 @@ pub struct ChildLaunch {
     pub log: PathBuf,
     /// Where the child's stdout goes; may equal `log`.
     pub output: PathBuf,
+    /// An argv prefix the child runs under (the OS sandbox); empty starts it directly.
+    pub wrapper: Vec<String>,
 }
 
 /// Starts the reflection child; tests substitute one that edits the worktree directly.
@@ -95,7 +97,14 @@ impl ReflectionChild for ProcessChild {
         let Ok(log) = out else {
             return ChildExit::StartFailed("cannot open the child output".to_owned());
         };
-        let mut command = Command::new(&self.executable);
+        let mut command = match launch.wrapper.split_first() {
+            Some((program, prefix)) => {
+                let mut command = Command::new(program);
+                command.args(prefix).arg(&self.executable);
+                command
+            }
+            None => Command::new(&self.executable),
+        };
         command
             .args(&launch.args)
             .current_dir(&launch.worktree)
@@ -607,6 +616,29 @@ fn invalid_changes(store: &MemoryStore, worktree: &Path, paths: &BTreeSet<String
 struct Executed {
     outcome: ReflectionOutcome,
     files_changed: usize,
+    sandboxed: bool,
+    detail: Option<String>,
+}
+
+impl Executed {
+    fn new(outcome: ReflectionOutcome, files_changed: usize) -> Self {
+        Self {
+            outcome,
+            files_changed,
+            sandboxed: false,
+            detail: None,
+        }
+    }
+}
+
+/// `memory.reflection.merge: integration` keeps the run branch for a manual merge (§12).
+fn integration_merge(config: &EngineConfig) -> bool {
+    config.text("/reflection/merge").as_deref() == Some("integration")
+}
+
+/// The branch a run commits on.
+pub fn run_branch(run_id: &str) -> String {
+    format!("{BRANCH_PREFIX}{run_id}")
 }
 
 fn execute(
@@ -615,11 +647,9 @@ fn execute(
     child: &dyn ReflectionChild,
     run: &ReservedRun,
     model: Option<&str>,
+    sandbox: &dyn crate::sandbox::SandboxHost,
 ) -> Executed {
-    let failed = |files_changed| Executed {
-        outcome: ReflectionOutcome::Failed,
-        files_changed,
-    };
+    let failed = |files_changed| Executed::new(ReflectionOutcome::Failed, files_changed);
     let trigger = trigger_name(run.request.trigger);
     let branch = format!("{BRANCH_PREFIX}{}", run.run_id);
     let worktree = store.paths.worktrees.join(&run.run_id);
@@ -671,41 +701,72 @@ fn execute(
         .ok()
         .and_then(|value| value.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    let mut env = vec![
+        (LANE_ENV.to_owned(), "reflection".to_owned()),
+        ("MHC_TASK_DEPTH".to_owned(), (depth + 1).to_string()),
+    ];
+    let writable = [
+        worktree.clone(),
+        store.paths.repo.join(".git"),
+        run_dir.clone(),
+    ];
+    let mut sandboxed = false;
+    let mut detail = None;
+    let mut wrapper = Vec::new();
+    match crate::sandbox::plan(
+        crate::sandbox::SandboxMode::from_config(config),
+        sandbox,
+        &writable,
+        &run_dir,
+    ) {
+        crate::sandbox::SandboxPlan::Plain => {}
+        crate::sandbox::SandboxPlan::Wrapped { prefix, temp } => {
+            wrapper = prefix;
+            sandboxed = true;
+            env.push(("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()));
+        }
+        crate::sandbox::SandboxPlan::Unsandboxed { warning } => detail = Some(warning),
+        crate::sandbox::SandboxPlan::Refused { reason } => {
+            return Executed {
+                detail: Some(reason),
+                ..failed(0)
+            };
+        }
+    }
     let launch = ChildLaunch {
         worktree: worktree.clone(),
         args,
-        env: vec![
-            (LANE_ENV.to_owned(), "reflection".to_owned()),
-            ("MHC_TASK_DEPTH".to_owned(), (depth + 1).to_string()),
-        ],
+        env,
         timeout: Duration::from_secs(config.number("/reflection/timeout_minutes", 15).max(1) * 60),
         log: run_dir.join("child.log"),
         output: run_dir.join("child.log"),
+        wrapper,
+    };
+    let finish = |executed: Executed| Executed {
+        sandboxed,
+        detail: detail.clone(),
+        ..executed
     };
     match child.run(&launch) {
         ChildExit::Exited { success: true } => {}
-        ChildExit::Exited { success: false } | ChildExit::StartFailed(_) => return failed(0),
+        ChildExit::Exited { success: false } | ChildExit::StartFailed(_) => {
+            return finish(failed(0));
+        }
         ChildExit::TimedOut => {
-            return Executed {
-                outcome: ReflectionOutcome::TimedOut,
-                files_changed: 0,
-            };
+            return finish(Executed::new(ReflectionOutcome::TimedOut, 0));
         }
     }
     let paths = match changed_paths(store, &worktree) {
         Ok(paths) => paths,
-        Err(_) => return failed(0),
+        Err(_) => return finish(failed(0)),
     };
     if paths.is_empty() {
-        return Executed {
-            outcome: ReflectionOutcome::NoChanges,
-            files_changed: 0,
-        };
+        return finish(Executed::new(ReflectionOutcome::NoChanges, 0));
     }
     let problems = invalid_changes(store, &worktree, &paths);
     if !problems.is_empty() {
         let _ignored = std::fs::write(run_dir.join("rejected.txt"), problems.join("\n"));
-        return failed(paths.len());
+        return finish(failed(paths.len()));
     }
     let list: Vec<String> = paths.iter().cloned().collect();
     let message = format!(
@@ -713,7 +774,10 @@ fn execute(
         run.run_id
     );
     if store.commit_paths_in(&worktree, &list, &message).is_err() {
-        return failed(paths.len());
+        return finish(failed(paths.len()));
+    }
+    if integration_merge(config) {
+        return finish(Executed::new(ReflectionOutcome::AwaitingMerge, paths.len()));
     }
     let merged = store
         .writer_lock("memory-reflection-merge")
@@ -732,6 +796,8 @@ fn execute(
     Executed {
         outcome: merged.unwrap_or(ReflectionOutcome::Failed),
         files_changed: paths.len(),
+        sandboxed,
+        detail,
     }
 }
 
@@ -774,16 +840,29 @@ fn run_one(
     config: &EngineConfig,
     child: &dyn ReflectionChild,
     run: &ReservedRun,
+    sandbox: &dyn crate::sandbox::SandboxHost,
 ) -> Result<RunReport, String> {
     let started = Instant::now();
     let started_at = now_iso();
     let model = child_model(store, config);
-    let executed = execute(store, config, child, run, model.as_deref());
-    remove_worktree(
-        store,
-        &store.paths.worktrees.join(&run.run_id),
-        &format!("{BRANCH_PREFIX}{}", run.run_id),
-    );
+    let mut executed = execute(store, config, child, run, model.as_deref(), sandbox);
+    let worktree = store.paths.worktrees.join(&run.run_id);
+    let branch = run_branch(&run.run_id);
+    if executed.outcome == ReflectionOutcome::AwaitingMerge {
+        let path = worktree.to_string_lossy().into_owned();
+        let _ignored = store.git(&["worktree", "remove", "--force", &path]);
+        let _ignored = store.git(&["worktree", "prune"]);
+        let hint = format!(
+            "left on branch {branch} for a manual merge: run `git merge {branch}` in {}",
+            store.paths.repo.display()
+        );
+        executed.detail = Some(match executed.detail.take() {
+            Some(warning) => format!("{hint}; {warning}"),
+            None => hint,
+        });
+    } else {
+        remove_worktree(store, &worktree, &branch);
+    }
     let finished_at = now_iso();
     let record = RunRecord {
         schema_version: 1,
@@ -802,6 +881,8 @@ fn run_one(
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         files_changed: executed.files_changed,
         consecutive_failures: RunRecord::streak_after(previous_streak(store), executed.outcome),
+        sandboxed: executed.sandboxed,
+        detail: executed.detail.clone(),
     };
     let completions = store.paths.reflection.join("completions");
     let rendered = record.render().map_err(|error| error.to_string())?;
@@ -841,7 +922,7 @@ fn run_one(
     }
     if matches!(
         executed.outcome,
-        ReflectionOutcome::Merged | ReflectionOutcome::NoChanges
+        ReflectionOutcome::Merged | ReflectionOutcome::NoChanges | ReflectionOutcome::AwaitingMerge
     ) {
         finalize_journals(store, run, &finished_at);
     }
@@ -853,7 +934,9 @@ fn run_one(
         );
     }
     let event = match executed.outcome {
-        ReflectionOutcome::Merged => crate::receipts::ReceiptEvent::Committed,
+        ReflectionOutcome::Merged | ReflectionOutcome::AwaitingMerge => {
+            crate::receipts::ReceiptEvent::Committed
+        }
         ReflectionOutcome::NoChanges => crate::receipts::ReceiptEvent::NoChange,
         ReflectionOutcome::ParentDirty | ReflectionOutcome::MergeConflict => {
             crate::receipts::ReceiptEvent::RolledBack
@@ -879,7 +962,10 @@ fn run_one(
             &crate::host_identity::hostname(),
             std::process::id(),
         )
-        .with_detail(&executed.outcome.to_string()),
+        .with_detail(&match &executed.detail {
+            Some(detail) => format!("{}: {detail}", executed.outcome),
+            None => executed.outcome.to_string(),
+        }),
     );
     if executed.outcome == ReflectionOutcome::Merged {
         store.push_in_background(config);
@@ -989,6 +1075,27 @@ fn run_lane_with(
     child: &dyn ReflectionChild,
     probe: &dyn crate::stale_holder::ReflectionLockProbe,
 ) -> Result<Vec<RunReport>, String> {
+    run_lane_in(
+        store,
+        config,
+        child,
+        probe,
+        &crate::sandbox::SystemSandboxHost,
+    )
+}
+
+/// The machine-wide reflection slot directory (`memory.reflection.max_concurrent_runs`, §12).
+pub fn reflection_slots_dir(store: &MemoryStore) -> PathBuf {
+    store.memory_root().join("reflection-slots")
+}
+
+fn run_lane_in(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+    probe: &dyn crate::stale_holder::ReflectionLockProbe,
+    sandbox: &dyn crate::sandbox::SandboxHost,
+) -> Result<Vec<RunReport>, String> {
     let mut reports = Vec::new();
     loop {
         let state = {
@@ -998,6 +1105,13 @@ fn run_lane_with(
                 .map_err(|error| error.to_string())?
         };
         let Some(active) = state.active else {
+            return Ok(reports);
+        };
+        let Some(_slot) = crate::engine::take_slot(
+            &reflection_slots_dir(store),
+            config.number("/reflection/max_concurrent_runs", 1),
+            "memory-reflection-slot",
+        ) else {
             return Ok(reports);
         };
         let lock = crate::locks::run_finalization_lock_path(&store.paths.locks, &active.run_id)
@@ -1010,7 +1124,7 @@ fn run_lane_with(
             return Ok(reports);
         }
         claim_active(store, config, &active.run_id)?;
-        reports.push(run_one(store, config, child, &active)?);
+        reports.push(run_one(store, config, child, &active, sandbox)?);
     }
 }
 
@@ -1252,5 +1366,194 @@ mod tests {
         let store = store(dir.path());
         let reports = run_lane(&store, &EngineConfig::default(), &Writes(Vec::new())).expect("run");
         assert!(reports.is_empty());
+    }
+
+    struct Recording {
+        writes: Vec<(&'static str, &'static str)>,
+        wrappers: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Recording {
+        fn new(writes: Vec<(&'static str, &'static str)>) -> Self {
+            Self {
+                writes,
+                wrappers: std::sync::Mutex::default(),
+            }
+        }
+
+        fn launches(&self) -> Vec<Vec<String>> {
+            self.wrappers.lock().expect("wrappers").clone()
+        }
+    }
+
+    impl ReflectionChild for Recording {
+        fn run(&self, launch: &ChildLaunch) -> ChildExit {
+            self.wrappers
+                .lock()
+                .expect("wrappers")
+                .push(launch.wrapper.clone());
+            Writes(self.writes.clone()).run(launch)
+        }
+    }
+
+    struct FakeHost(bool);
+
+    impl crate::sandbox::SandboxHost for FakeHost {
+        fn os(&self) -> &str {
+            "linux"
+        }
+
+        fn which(&self, program: &str) -> Option<PathBuf> {
+            (self.0 && program == "bwrap").then(|| PathBuf::from("/usr/bin/bwrap"))
+        }
+    }
+
+    fn sandbox_config(mode: &str) -> EngineConfig {
+        let view = serde_json::json!({"memory": {"reflection": {"sandbox": mode}}});
+        EngineConfig::for_identity(&view, "proj-12345678")
+    }
+
+    fn run_with(
+        store: &MemoryStore,
+        config: &EngineConfig,
+        child: &dyn ReflectionChild,
+        bwrap: bool,
+    ) -> Vec<RunReport> {
+        run_lane_in(
+            store,
+            config,
+            child,
+            &crate::stale_holder::SystemReflectionLockProbe,
+            &FakeHost(bwrap),
+        )
+        .expect("run")
+    }
+
+    #[test]
+    fn sandbox_off_starts_the_child_without_a_wrapper() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("off");
+        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let child = Recording::new(Vec::new());
+        run_with(&store, &config, &child, true);
+        assert_eq!(child.launches(), vec![Vec::<String>::new()]);
+        assert!(!newest_record(&store).expect("record").sandboxed);
+    }
+
+    #[test]
+    fn sandbox_required_wraps_the_child_in_bwrap() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("required");
+        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let child = Recording::new(Vec::new());
+        run_with(&store, &config, &child, true);
+        let launches = child.launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(
+            launches[0].first().map(String::as_str),
+            Some("/usr/bin/bwrap")
+        );
+        assert!(newest_record(&store).expect("record").sandboxed);
+    }
+
+    #[test]
+    fn sandbox_required_without_bwrap_fails_without_starting_the_child() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("required");
+        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let child = Recording::new(Vec::new());
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Failed);
+        assert!(child.launches().is_empty());
+        let record = newest_record(&store).expect("record");
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(crate::sandbox::UNAVAILABLE_REASON)),
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_auto_without_bwrap_runs_the_child_and_records_a_warning() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("auto");
+        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let child = Recording::new(Vec::new());
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges);
+        assert_eq!(child.launches().len(), 1);
+        let record = newest_record(&store).expect("record");
+        assert!(!record.sandboxed);
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("without a sandbox")),
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn integration_merge_leaves_the_run_branch_for_a_manual_merge() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"reflection": {"merge": "integration", "sandbox": "off"}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let head = store.head();
+        let reserved =
+            request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let child = Writes(vec![(
+            "notes/testing.md",
+            "---\ndescription: testing habits\n---\nRun the tests first.\n",
+        )]);
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::AwaitingMerge);
+        assert_eq!(store.head(), head);
+        let branch = run_branch(&reserved.run.run_id);
+        assert!(branches(&store).contains(&branch));
+        assert!(!store.paths.worktrees.join(&reserved.run.run_id).exists());
+        let record = newest_record(&store).expect("record");
+        assert_eq!(record.outcome, ReflectionOutcome::AwaitingMerge);
+        assert!(
+            record
+                .render()
+                .expect("render")
+                .contains("\"awaiting_merge\"")
+        );
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(&format!("git merge {branch}")))
+        );
+    }
+
+    #[test]
+    fn a_full_reflection_slot_leaves_the_reservation_active() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let reserved =
+            request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let _held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
+            .expect("slot");
+        let child = Recording::new(Vec::new());
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert!(reports.is_empty());
+        assert!(child.launches().is_empty());
+        assert_eq!(
+            reservations(&store, &config)
+                .read_state()
+                .expect("state")
+                .active
+                .map(|run| run.run_id),
+            Some(reserved.run.run_id)
+        );
     }
 }

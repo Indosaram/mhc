@@ -637,7 +637,11 @@ pub fn run_command(
 
 impl Extension for MemoryExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        let view = maho_config::load_native(&api.cwd, &maho_config::process_env()).view;
+        let loaded = maho_config::load_native(&api.cwd, &maho_config::process_env());
+        let view = crate::engine::engine_view(
+            &loaded.view,
+            loaded.layers.iter().map(|layer| &layer.value),
+        );
         if !memory_enabled(&view) {
             return;
         }

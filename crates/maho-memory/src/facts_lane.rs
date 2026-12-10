@@ -68,6 +68,8 @@ pub struct ProcessModel {
     pub model: Option<String>,
     pub work_dir: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
+    /// `memory.reflection.sandbox`, which also covers this child (`memory-surface.md` §12.1).
+    pub sandbox: crate::sandbox::SandboxMode,
 }
 
 impl ProcessModel {
@@ -100,13 +102,34 @@ impl ProcessModel {
         args.push("--".to_owned());
         args.push(format!("@{}", prompt.display()));
         args.push("Extract the facts from the conversation in the attached file.".to_owned());
+        let mut env = vec![(crate::engine::LANE_ENV.to_owned(), "facts".to_owned())];
+        let mut writable = vec![self.work_dir.clone()];
+        writable.extend(crate::sandbox::agent_lock_files());
+        let wrapper = match crate::sandbox::plan(
+            self.sandbox,
+            &crate::sandbox::SystemSandboxHost,
+            &writable,
+            &self.work_dir,
+        ) {
+            crate::sandbox::SandboxPlan::Plain => Vec::new(),
+            crate::sandbox::SandboxPlan::Wrapped { prefix, temp } => {
+                env.push(("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()));
+                prefix
+            }
+            crate::sandbox::SandboxPlan::Unsandboxed { warning } => {
+                crate::engine::warn(&format!("memory facts child {warning}"));
+                Vec::new()
+            }
+            crate::sandbox::SandboxPlan::Refused { reason } => return Err(reason),
+        };
         Ok(crate::reflection_lane::ChildLaunch {
             worktree: self.cwd.clone(),
             args,
-            env: vec![(crate::engine::LANE_ENV.to_owned(), "facts".to_owned())],
+            env,
             timeout: MODEL_TIMEOUT,
             log: self.work_dir.join("child.log"),
             output: self.work_dir.join("reply.jsonl"),
+            wrapper,
         })
     }
 }
@@ -320,6 +343,9 @@ fn blocked(store: &MemoryStore, session: &str, now: &str) -> Option<String> {
 /// overload, no account available) or a call that never answers is an unavailable model, which
 /// backs off without parking; anything else is a plain failure.
 fn model_failure_reason(error: &str) -> FailureReason {
+    if error.starts_with(crate::sandbox::UNAVAILABLE_REASON) {
+        return FailureReason::SandboxUnavailable;
+    }
     const UNAVAILABLE_STATUSES: [&str; 6] = ["429: ", "500: ", "502: ", "503: ", "504: ", "529: "];
     let unavailable = UNAVAILABLE_STATUSES
         .iter()
@@ -850,6 +876,7 @@ mod tests {
             model: Some("provider/model".to_owned()),
             work_dir: dir.path().join("work"),
             cwd: dir.path().to_path_buf(),
+            sandbox: crate::sandbox::SandboxMode::Off,
         };
         let outcome = run_detached(&store, &config, &snapshot, &model)
             .await
