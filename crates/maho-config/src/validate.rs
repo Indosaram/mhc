@@ -110,6 +110,30 @@ pub struct LayerOutcome {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// `task.*` keys that configured the in-process/host child runner and resident children; they
+/// stay loadable but do nothing (task-integration.md §16).
+pub const TASK_KEYS_WITHOUT_EFFECT: &[&str] = &[
+    "default_execution_mode",
+    "process_runner",
+    "host_engine_policy",
+    "host_idle_exit_ms",
+    "host_shard_prewarm",
+    "residency_max_children",
+    "resident_idle_timeout_ms",
+];
+
+/// The dotted no-effect keys present in a layer.
+fn present_without_effect(layer: &Value) -> Vec<String> {
+    let Some(task) = layer.get("task").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    TASK_KEYS_WITHOUT_EFFECT
+        .iter()
+        .filter(|key| task.contains_key(**key))
+        .map(|key| format!("task.{key}"))
+        .collect()
+}
+
 /// Validates one parsed layer (§4.4), folding legacy fields (§4.5) and canonicalising legacy
 /// names (§4.6). `shown` is the display form of the file path used inside messages.
 pub fn validate_layer(raw: Option<Value>, target: DiagnosticTarget, shown: &str) -> LayerOutcome {
@@ -214,13 +238,59 @@ pub fn validate_layer(raw: Option<Value>, target: DiagnosticTarget, shown: &str)
             .collect();
         diagnostics.push(Diagnostic::new(
             DiagnosticKind::DeprecatedKeys,
-            target,
+            target.clone(),
             format!("{shown}: deprecated name(s): {}", parts.join(", ")),
             renames.into_iter().map(|rename| rename.path).collect(),
+        ));
+    }
+    for key in present_without_effect(&value) {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::DeprecatedKeys,
+            target.clone(),
+            format!(
+                "{shown}: {key} has no effect in this build (delegated tasks always run as one child process per run); the key can be removed"
+            ),
+            vec![key],
         ));
     }
     LayerOutcome {
         value: Some(value),
         diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// task-integration.md §16 tests 4 and 7: a no-effect runner key loads with one notice naming
+    /// it; `exclude_models` is a known key.
+    #[test]
+    fn runner_keys_load_with_a_notice_and_exclude_models_is_known() {
+        let target = DiagnosticTarget::File("/u/omo.jsonc".into());
+        let outcome = validate_layer(
+            Some(json!({"task": {"process_runner": "host"}, "exclude_models": ["x/*"]})),
+            target,
+            "~/.omo/omo.jsonc",
+        );
+        let value = outcome.value.expect("loaded");
+        assert_eq!(value["task"]["process_runner"], json!("host"));
+        assert_eq!(value["exclude_models"], json!(["x/*"]));
+        let notices: Vec<&Diagnostic> = outcome
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.issues == ["task.process_runner"])
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", outcome.diagnostics);
+        assert_eq!(notices[0].kind, DiagnosticKind::DeprecatedKeys);
+        assert!(
+            !outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.kind == DiagnosticKind::UnknownKeys),
+            "{:?}",
+            outcome.diagnostics
+        );
     }
 }

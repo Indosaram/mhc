@@ -16,7 +16,9 @@ whole string must match.
 
 - Top level: every section below, plus `$schema`, the harness blocks `[native]`, `[senpi]`
   (legacy spelling of `[native]`), `[codex]`, `[opencode]`, and `profiles`, `_migrations`,
-  `legacy_migrations`. Unknown keys are removed with a diagnostic (config.md §4.4).
+  `legacy_migrations`, `exclude_models`. Unknown keys are removed with a diagnostic (config.md §4.4).
+- `exclude_models` : array of string (top level only; `provider/model` patterns where `*` matches any
+  run of characters, case-sensitive; delegated model choice never picks a match, task-integration.md §16)
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
   `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp` (same shapes as top level,
@@ -230,21 +232,21 @@ Owner: Phase 2 task (Phase 1 materialises defaults, config.md §6.4)
 - `task.isolation.apply` : boolean default=true
 - `task.isolation.merge` : one of patch|branch default="patch"
 - `task.isolation.commits` : one of generic|ai default="generic"
-- `task.default_execution_mode` : one of auto|in-process|process default="auto"
-- `task.process_runner` : one of host|child-process default="host"
-- `task.host_engine_policy` : one of upgrade|fallback default="upgrade"
-- `task.host_idle_exit_ms` : integer (exclusiveMinimum=0)
-- `task.host_shard_prewarm` : one of off|first-turn|session-start default="first-turn"
+- `task.default_execution_mode` : one of auto|in-process|process default="auto" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.process_runner` : one of host|child-process default="host" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_engine_policy` : one of upgrade|fallback default="upgrade" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_idle_exit_ms` : integer (exclusiveMinimum=0) (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_shard_prewarm` : one of off|first-turn|session-start default="first-turn" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.default_concurrency` : integer (minimum=0) default=5
 - `task.global_concurrency` : integer (minimum=0) default=8
 - `task.provider_concurrency` : map<string,integer (minimum=0)>
 - `task.model_concurrency` : map<string,integer (minimum=0)>
 - `task.max_depth` : integer (minimum=0) default=1
-- `task.residency_max_children` : integer (minimum=0) or const "unlimited" default="unlimited"
+- `task.residency_max_children` : integer (minimum=0) or const "unlimited" default="unlimited" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.ttl_ms` : integer (exclusiveMinimum=0) default=86400000
-- `task.resident_idle_timeout_ms` : integer (minimum=1, maximum=9007199254740991.0) default=900000
+- `task.resident_idle_timeout_ms` : integer (minimum=1, maximum=9007199254740991.0) default=900000 (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.state_dir` : string
-- `task.reattach_on_reconcile` : boolean
+- `task.reattach_on_reconcile` : boolean (alias of `task.resume_children`; an explicit `resume_children` wins)
 - `task.resume_children` : boolean default=true
 - `task.warnings` : object default={"unavailable_categories": true}
 - `task.warnings.unavailable_categories` : boolean default=true

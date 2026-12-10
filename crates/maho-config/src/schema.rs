@@ -761,6 +761,9 @@ fn root() -> Rule {
         f("profiles", map(profile_body())),
         f("_migrations", array(s())),
         f("legacy_migrations", map(Rule::Any)),
+        // Delegated model choice skips `provider/model` references matching these patterns
+        // (`*` = any run of characters; task-integration.md §16).
+        f("exclude_models", array(s())),
     ]);
     obj(fields)
 }
