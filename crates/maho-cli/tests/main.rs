@@ -18,6 +18,8 @@ pub mod brand_startup;
 pub mod changelog;
 #[path = "child_process.rs"]
 pub mod child_process;
+#[path = "claude_plugin_hooks.rs"]
+pub mod claude_plugin_hooks;
 #[path = "clipboard_image.rs"]
 pub mod clipboard_image;
 #[path = "codemode_services.rs"]

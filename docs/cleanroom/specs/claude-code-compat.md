@@ -477,6 +477,14 @@ at a prepared temp tree, project trusted):
   autocomplete; run `/greet Ada` and see the user message `Say hi to Ada.` in the transcript; run a
   routed command and see the task progress followed by the result block.
 
+## Follow-ups (owner decisions 2026-12-10)
+
+- Plugin manifest path overrides (`commands`, `skills`, `mcpServers` fields in `plugin.json`)
+  are not supported in this change; only the default `commands/`, `skills/` and `.mcp.json`
+  locations are read (Open question 4).
+- Claude Code body features (`!\`cmd\``, `@file`, `allowed-tools`, `disable-model-invocation`)
+  stay unimplemented (§13).
+
 ## Leak self-check
 
 - [x] No fenced code block from the SUL tree; the spec has no code blocks at all. JSON fragments in
