@@ -14,6 +14,7 @@ pub mod activity;
 pub mod agents;
 pub mod control;
 pub mod credentials;
+pub mod eval_handles;
 pub mod extension;
 pub mod ids;
 pub mod isolation;
@@ -32,6 +33,7 @@ pub mod usage;
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
+pub use eval_handles::TaskEvalHandles;
 pub use extension::{
     AddonCommand, AddonHandler, AddonTool, HoldChange, KILL_COMMAND, Notifier, TOOL_NAMES,
     TaskAddon, TaskExtension, TaskScope,

@@ -16,8 +16,9 @@ use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::summary::{status_line, task_row};
 use maho_ext_api::{
-    CustomMessage, DeliverAs, Extension, ExtensionApi, ExtensionUi, NotificationType,
-    SendMessageOptions, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    CustomMessage, DeliverAs, EvalHandleKind, Extension, ExtensionApi, ExtensionUi,
+    NotificationType, SendMessageOptions, SharedEvalHandleHost, ToolCall, ToolContent,
+    ToolDefinition, ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -143,6 +144,15 @@ impl TaskScope {
             shared: Arc::clone(&self.shared),
             info: Arc::new(info),
         }
+    }
+    pub(crate) fn addons(&self) -> &[Arc<dyn TaskAddon>] {
+        &self.shared.config.addons
+    }
+    /// The eval handle host of this configuration (delegation-defaults.md §2.3): serves agent
+    /// handles from the calling session's task manager and forwards other kinds to the addon
+    /// that claims them.
+    pub fn eval_handle_host(&self) -> SharedEvalHandleHost {
+        Arc::new(crate::eval_handles::TaskEvalHandles::new(self.clone()))
     }
     /// This scope with `model` as the calling session's model: requests built from it use
     /// `model` as the last model candidate (workflow-dag.md Delta D1). `None` keeps the current
@@ -274,6 +284,15 @@ pub trait TaskAddon: Send + Sync {
     /// The owning session was held or released; the task manager already holds its own queue and
     /// results.
     fn session_hold(&self, _scope: &TaskScope, _change: HoldChange) {}
+    /// Claims eval handles of `kind` (`agent(...)`-style handles of this addon's work, e.g.
+    /// workpools): the host serving them for `scope`'s session. `None` = not this addon's kind.
+    fn eval_handles(
+        &self,
+        _kind: EvalHandleKind,
+        _scope: &TaskScope,
+    ) -> Option<SharedEvalHandleHost> {
+        None
+    }
 }
 
 static MANAGERS: Mutex<Option<HashMap<PathBuf, Arc<TaskManager>>>> = Mutex::new(None);
@@ -655,10 +674,32 @@ async fn run_task_tool(
         }
     }
     let ids: Vec<&str> = started.iter().map(|record| record.id.as_str()).collect();
-    Ok(text_result(
-        sections.join("\n\n"),
-        json!({"ids": ids, "promoted": promoted}),
-    ))
+    let tasks: Vec<Value> = started
+        .iter()
+        .map(|record| {
+            let status = manager
+                .get(&record.id)
+                .map_or(record.status, |current| current.status);
+            json!({"task_id": record.id, "run_epoch": record.runs, "agent": record.agent,
+                "model": record.model, "background": record.background, "status": status.as_str()})
+        })
+        .collect();
+    let mut details = json!({"ids": ids, "tasks": tasks, "promoted": promoted});
+    if let [record] = started.as_slice() {
+        details["task_id"] = json!(record.id);
+        details["run_epoch"] = json!(record.runs);
+        if !record.background
+            && let Some(current) = manager.get(&record.id)
+            && !current.status.is_active()
+        {
+            details["status"] = json!(current.status.as_str());
+            // Only a completed run has a final answer; other outcomes keep the envelope text.
+            if current.status == crate::record::TaskStatus::Completed {
+                details["result"] = json!(manager.state().read_output(&record.id));
+            }
+        }
+    }
+    Ok(text_result(sections.join("\n\n"), details))
 }
 
 /// The budget as a wait limit: `None` = unbounded, zero or negative = promote at once.
@@ -946,21 +987,27 @@ fn define(
 impl TaskExtension {
     fn shared(&self, api: &ExtensionApi) -> Option<Arc<Shared>> {
         let loaded = maho_config::load_native(&api.cwd, &maho_config::process_env());
-        let settings = TaskSettings::from_view(Some(&loaded.view));
-        let lineage = Lineage::current();
+        self.shared_with(api, loaded.view, Lineage::current())
+    }
+
+    /// The session state for configuration `view` in a process at `lineage`; `None` when that
+    /// depth may not spawn (no task tools, no eval handle host).
+    fn shared_with(
+        &self,
+        api: &ExtensionApi,
+        view: Value,
+        lineage: Lineage,
+    ) -> Option<Arc<Shared>> {
+        let settings = TaskSettings::from_view(Some(&view));
         if !can_spawn_at_depth(settings.max_depth, lineage.depth) {
             return None;
         }
-        let discovery = discover(
-            &api.cwd,
-            self.agent_dir.as_deref(),
-            loaded.view.get("agents"),
-        );
-        let steer = steer_channel(self.agent_dir.as_deref(), &loaded.view);
+        let discovery = discover(&api.cwd, self.agent_dir.as_deref(), view.get("agents"));
+        let steer = steer_channel(self.agent_dir.as_deref(), &view);
         Some(Arc::new(Shared {
             config: self.clone(),
             cwd: api.cwd.clone(),
-            view: loaded.view,
+            view,
             settings,
             discovery,
             lineage,
@@ -1020,7 +1067,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
                 let background = bool_param(&params, "background").unwrap_or(false);
                 let record = manager.resume(id, str_param(&params, "prompt"), background).map_err(ToolError::Message)?;
                 if background {
-                    return Ok(text_result(format!("Resumed task {} in the background (run {}).", record.id, record.runs), json!({"id": record.id})));
+                    return Ok(text_result(format!("Resumed task {} in the background (run {}).", record.id, record.runs), json!({"id": record.id, "task_id": record.id, "run_epoch": record.runs})));
                 }
                 let ids = [record.id.clone()];
                 let promoted = wait_foreground(&manager, &ids, info.wait_budget, info.on_update.as_ref(), &cancel).await?;
@@ -1029,7 +1076,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
                 } else {
                     promotion_notice(&record.id, info.wait_budget)
                 };
-                Ok(text_result(text, json!({"id": record.id, "promoted": promoted})))
+                Ok(text_result(text, json!({"id": record.id, "task_id": record.id, "run_epoch": record.runs, "promoted": promoted})))
             }))),
         define(shared, "task_cancel", "Task Cancel",
             "Cancel a delegated task by id or name: a queued task never starts, a running child is stopped, an interrupted task is marked cancelled. Messages still queued for it are dropped. Cancel is final; task_send does not continue a cancelled task.".to_owned(),
@@ -1232,9 +1279,17 @@ impl Extension for TaskExtension {
             );
         }
         register_delegated_inbox(api);
-        let Some(shared) = self.shared(api) else {
-            return;
-        };
+        let shared = self.shared(api);
+        register_shared(api, shared);
+    }
+}
+
+/// Registers the task tools, commands, status sources and the eval handle host of `shared`
+/// (nothing when the session is too deep to spawn).
+fn register_shared(api: &mut ExtensionApi, shared: Option<Arc<Shared>>) {
+    let Some(shared) = shared else {
+        return;
+    };
         for definition in definitions(&shared) {
             let renderers = crate::render::tool_renderers(&definition.name);
             if let Err(error) = api.register_tool_with_renderers(definition, renderers) {
@@ -1346,7 +1401,7 @@ impl Extension for TaskExtension {
         for addon in &shared.config.addons {
             addon.register(api, &base);
         }
-    }
+        api.provide_eval_handle_host(base.eval_handle_host());
 }
 
 #[cfg(test)]
@@ -1879,5 +1934,74 @@ mod tests {
         apply_hold(&shared, SESSION, "resumed", 3);
         assert!(!manager.is_held());
         assert_eq!(*lock(&log.0), [HoldChange::Paused, HoldChange::Released]);
+    }
+
+    struct IdleRunner;
+
+    impl TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a RunSpec,
+            _cancel: CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async { RunOutcome::default() })
+        }
+    }
+
+    fn extension() -> TaskExtension {
+        TaskExtension {
+            agent_dir: None,
+            runner: Arc::new(IdleRunner),
+            available_models: Arc::new(Vec::<String>::new),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            addons: Vec::new(),
+        }
+    }
+
+    fn api(cwd: &Path) -> ExtensionApi {
+        ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("task", cwd.to_path_buf(), Default::default()),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            Default::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        )
+    }
+
+    #[test]
+    fn given_the_task_tools_registered_when_the_eval_kernel_asks_then_a_handle_host_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extension = extension();
+        let mut api = api(dir.path());
+        let shared = extension.shared_with(&api, json!({}), Lineage::default());
+        register_shared(&mut api, shared);
+        assert!(
+            api.runtime
+                .eval_handle_host()
+                .expect("active runtime")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn given_a_session_past_the_depth_limit_when_the_eval_kernel_asks_then_no_handle_host_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extension = extension();
+        let mut api = api(dir.path());
+        let lineage = Lineage {
+            depth: 1,
+            root_session: None,
+        };
+        let shared = extension.shared_with(&api, json!({"task": {"max_depth": 1}}), lineage);
+        assert!(shared.is_none());
+        register_shared(&mut api, shared);
+        assert!(
+            api.runtime
+                .eval_handle_host()
+                .expect("active runtime")
+                .is_none()
+        );
     }
 }
