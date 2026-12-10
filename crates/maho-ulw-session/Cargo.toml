@@ -1,0 +1,23 @@
+[package]
+name = "maho-ulw-session"
+description = "Session hooks for the ulw workflows: ulw-loop run continuation, steering reminder, footer label and prompt steering directives, and ulw-execute plan continuation over .omo/boulder.json."
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "MIT"
+
+[dependencies]
+maho-ext-api = { path = "../maho-ext-api" }
+maho-ext-goal = { path = "../builtins/maho-ext-goal" }
+maho-ultrawork = { path = "../maho-ultrawork" }
+regex.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[dev-dependencies]
+maho-agent = { path = "../maho-agent" }
+maho-ai = { path = "../maho-ai" }
+tempfile.workspace = true
+
+[lints]
+workspace = true

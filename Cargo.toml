@@ -123,6 +123,7 @@ members = [
     # once its crate source and the config owner's resolve_omo_git_master_settings land.
     "crates/vendor/maho-grep",
     "crates/vendor/maho-pty",
+    "crates/maho-ulw-session",
 ]
 # Patched crates.io dependencies; not workspace members, so they keep their upstream lints.
 exclude = ["crates/vendor/portable-pty"]
