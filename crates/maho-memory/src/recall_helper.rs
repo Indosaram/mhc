@@ -1161,11 +1161,6 @@ impl Advisor {
     pub fn project_notice(&self, touched: &Touched) -> CustomMessage {
         crate::project_scope::notice_message(touched, &self.root)
     }
-
-    /// Hold nudges for a session (used by tests and by a failed wake delivery).
-    pub fn hold(&self, session: &str, nudges: &[Nudge]) -> usize {
-        self.kibitzer.accept(session, nudges)
-    }
 }
 
 /// The helper model: `categories.<memory.recall.category>.model`, else the session model.
@@ -1547,7 +1542,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let advisor = advisor(dir.path());
         let nudge = Nudge::new("notes/build.md", "The build note names the test script.");
-        advisor.hold("s1", std::slice::from_ref(&nudge));
+        advisor.kibitzer.accept("s1", std::slice::from_ref(&nudge));
         advisor.on_tool_call("s1", "t1", "bash", &json!({}), "me", &settings());
         let delivery = advisor
             .on_tool_result("s1", "t1", "bash", "ok", RUNNING, &settings())
@@ -1559,7 +1554,7 @@ mod tests {
         advisor.delivered(&delivery, true);
         assert!(advisor.drain_for_prompt("s1").is_none());
 
-        advisor.hold("s2", std::slice::from_ref(&nudge));
+        advisor.kibitzer.accept("s2", std::slice::from_ref(&nudge));
         let pending = ToolResultGate {
             has_pending_messages: true,
             is_idle: false,
@@ -1578,7 +1573,9 @@ mod tests {
     fn a_failed_steer_keeps_the_nudge_for_a_later_boundary() {
         let dir = tempfile::tempdir().expect("dir");
         let advisor = advisor(dir.path());
-        advisor.hold("s1", &[Nudge::new("notes/a.md", "A fact.")]);
+        advisor
+            .kibitzer
+            .accept("s1", &[Nudge::new("notes/a.md", "A fact.")]);
         let delivery = advisor
             .on_tool_result("s1", "t1", "bash", "ok", RUNNING, &settings())
             .expect("steer");
