@@ -472,8 +472,9 @@ Owner: Phase 3 git attribution
 
 - `git_master` : object
 - `git_master.commit_footer` : boolean or string default=false
-- `git_master.include_co_authored_by` : boolean default=false
+- `git_master.include_co_authored_by` : boolean default=true (owner decision 2026-12-10: old runtime default)
 - `git_master.git_env_prefix` : string default="GIT_MASTER=1"
+- `git_master.co_author` : string (trailer identity `Name <email>`; default `mhc <noreply@mhc.invalid>`)
 
 ## `gateway`
 

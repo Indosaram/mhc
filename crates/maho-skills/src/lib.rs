@@ -8,11 +8,13 @@
 //! - the `disabled_skills` denylist from `omo.jsonc` ([`disabled_skills`], [`filter_prompt`]);
 //! - the `skill` tool ([`run_skill_tool`]), which loads a skill or a file inside it, with the
 //!   path rules of oh-my-pi's `skill://` protocol;
-//! - the `/skill` command ([`list_text`], [`detail_text`]).
+//! - the `/skill` command ([`list_text`], [`detail_text`]);
+//! - git-master commit attribution ([`commit_attribution`]) on loaded git-master skill text.
 //!
 //! See `PROVENANCE.md` for the MIT sources.
 
 mod bare_command;
+pub mod commit_attribution;
 mod extension;
 mod prompt;
 pub mod root;
