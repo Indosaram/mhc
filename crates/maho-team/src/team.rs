@@ -1273,6 +1273,7 @@ mod tests {
                 owner_session: None,
                 root_session: None,
                 owner_kind: None,
+                options: Default::default(),
             },
         }
     }

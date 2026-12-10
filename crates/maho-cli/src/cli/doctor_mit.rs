@@ -3,7 +3,6 @@
 //! resolution, project trust, the credential store, task categories and the ast-grep program. This
 //! module adds the package integrity check, which needs the install layout. The `/doctor` slash
 //! command renders the library report in the TUI.
-//! The `omo` build keeps its own `doctor` module.
 
 use crate::native_update::manifest::{relative_path, sha256};
 pub use maho_doctor::{DoctorReport, available_models};

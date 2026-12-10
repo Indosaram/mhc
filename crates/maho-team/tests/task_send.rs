@@ -49,6 +49,7 @@ fn member(dir: &Path, name: &str) -> MemberSpec {
             owner_session: None,
             root_session: None,
             owner_kind: None,
+            options: Default::default(),
         },
     }
 }

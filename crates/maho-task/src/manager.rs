@@ -5,7 +5,7 @@
 use crate::agents::AgentDefinition;
 use crate::credentials::{CredentialFailure, annotate, classify, split_model};
 use crate::ids::{IdAllocator, name_from_task};
-use crate::isolation::{TaskObserver, WorkspaceIsolation};
+use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
     OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
@@ -86,6 +86,62 @@ pub struct SpawnRequest {
     pub root_session: Option<String>,
     /// The feature that starts the task (`None` = a plain `task` call).
     pub owner_kind: Option<OwnerKind>,
+    /// The optional `task` parameters of task-integration.md §9.
+    pub options: TaskOptions,
+}
+
+/// Optional parts of a [`SpawnRequest`] (the `task` tool's `description`, `task_summary`,
+/// `load_skills`, `tools`, `apply` and `merge` parameters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskOptions {
+    /// One-line description recorded instead of the first line of the task.
+    pub description: Option<String>,
+    /// Very short label for tight spaces.
+    pub task_summary: Option<String>,
+    /// Tool allowlist of the child, already reconciled with the agent definition.
+    pub tools: Option<Vec<String>>,
+    /// The `load_skills` block prepended to the first prompt (materialized once at spawn).
+    pub skill_prefix: String,
+    /// Per-task isolation overrides.
+    pub isolation: IsolationOverrides,
+}
+
+/// Longest kept `description`, in characters.
+pub const DESCRIPTION_CHARS: usize = 120;
+/// Longest kept `task_summary`, in characters.
+pub const SUMMARY_CHARS: usize = 60;
+
+/// Longest description taken from a `task_summary`, in characters, ellipsis included
+/// (delegation-defaults.md §3.2).
+pub const SUMMARY_DESCRIPTION_CHARS: usize = 80;
+
+/// `text` trimmed and cut to `max` characters; `None` when empty.
+fn clipped(text: Option<&str>, max: usize) -> Option<String> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(max).collect())
+}
+
+/// The description a task is recorded with: the `description` parameter, else the `task_summary`
+/// (cut with an ellipsis past [`SUMMARY_DESCRIPTION_CHARS`]), else the first line of the task.
+fn describe(options: &TaskOptions, task: &str) -> String {
+    if let Some(description) = clipped(options.description.as_deref(), DESCRIPTION_CHARS) {
+        return description;
+    }
+    if let Some(summary) = clipped(options.task_summary.as_deref(), usize::MAX) {
+        if summary.chars().count() <= SUMMARY_DESCRIPTION_CHARS {
+            return summary;
+        }
+        let mut cut: String = summary.chars().take(SUMMARY_DESCRIPTION_CHARS - 1).collect();
+        cut.push('\u{2026}');
+        return cut;
+    }
+    task.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(DESCRIPTION_CHARS)
+        .collect()
 }
 
 struct Live {
@@ -613,14 +669,7 @@ impl TaskManager {
         let record = TaskRecord {
             id: id.clone(),
             agent: request.agent.name.clone(),
-            description: request
-                .task
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(120)
-                .collect(),
+            description: describe(&request.options, &request.task),
             status: TaskStatus::Queued,
             model: request.choice.model.clone(),
             thinking: request.choice.thinking.clone(),
@@ -636,7 +685,11 @@ impl TaskManager {
             finished_at_ms: None,
             changed_files: Vec::new(),
             hook_notes: Vec::new(),
-            tools: request.agent.tools.clone(),
+            tools: request
+                .options
+                .tools
+                .clone()
+                .or_else(|| request.agent.tools.clone()),
             exclude_tools: exclude,
             isolated: request.isolated,
             group: request.group.clone(),
@@ -656,11 +709,18 @@ impl TaskManager {
             output_tokens: None,
             activity: None,
             delivered_at_ms: None,
+            task_summary: clipped(request.options.task_summary.as_deref(), SUMMARY_CHARS),
+            isolation_apply: request.options.isolation.apply,
+            isolation_merge: request.options.isolation.merge.clone(),
         };
         state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
-        let prompt = compose_prompt(request.context.as_deref(), &request.task);
+        let prompt = format!(
+            "{}{}",
+            request.options.skill_prefix,
+            compose_prompt(request.context.as_deref(), &request.task)
+        );
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
         self.changed(&record);
         Ok(record)
@@ -927,7 +987,20 @@ impl TaskManager {
             }
             None => None,
         };
+        // Process-wide, per-provider and per-model bounds (task-integration.md §16), always taken
+        // in the same order so two runs never wait on each other's pools.
+        let mut pools = Vec::new();
+        for pool in crate::limits::pools_for(&self.options.settings, record.model.as_deref()) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                permit = pool.acquire_owned() => pools.extend(permit.ok()),
+                () = cancel.cancelled() => {}
+            }
+        }
         if cancel.is_cancelled() {
+            drop(pools);
             let settled = self.finish(
                 record,
                 &RunOutcome {
@@ -968,7 +1041,11 @@ impl TaskManager {
         if record.isolated
             && let Some(isolation) = &self.options.isolation
         {
-            match isolation.prepare(&record.id, &record.cwd).await {
+            let overrides = IsolationOverrides::of(&record);
+            match isolation
+                .prepare_with(&record.id, &record.cwd, &overrides)
+                .await
+            {
                 Ok(prepared) => {
                     cwd.clone_from(&prepared.cwd);
                     workspace = Some(prepared);
@@ -979,6 +1056,7 @@ impl TaskManager {
                         ..RunOutcome::default()
                     };
                     drop(permit);
+                    drop(pools);
                     return (self.finish(record, &outcome, notes), prompt);
                 }
             }
@@ -1049,6 +1127,7 @@ impl TaskManager {
         record.pid = spawned.map(|(pid, _)| pid);
         record.pid_started_at_ms = spawned.map(|(_, at)| at);
         drop(permit);
+        drop(pools);
         if let (Some(isolation), Some(workspace)) = (&self.options.isolation, &workspace) {
             match isolation.finish(workspace, outcome.succeeded()).await {
                 Ok(Some(note)) => notes.push(note),
@@ -1477,6 +1556,7 @@ mod tests {
             owner_session: None,
             root_session: None,
             owner_kind: None,
+            options: TaskOptions::default(),
         }
     }
 
@@ -1635,6 +1715,99 @@ mod tests {
         let last = lock(&runner.specs).last().cloned().expect("spec");
         assert_eq!(last.session_id, session);
         assert_eq!(manager.list().len(), 4);
+    }
+
+    /// task-integration.md §16 test 1: with `global_concurrency: 1`, a second manager's task
+    /// only reaches the runner after the first manager's task settled.
+    #[tokio::test]
+    async fn global_concurrency_spans_managers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::default());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let settings = TaskSettings {
+            concurrency: 0,
+            global_concurrency: 1,
+            ..TaskSettings::default()
+        };
+        let managers: Vec<Arc<TaskManager>> = ["one", "two"]
+            .iter()
+            .map(|name| {
+                TaskManager::new(TaskManagerOptions {
+                    state: StateDir::new(dir.path().join(name)),
+                    settings: settings.clone(),
+                    runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+                    isolation: None,
+                    observers: Vec::new(),
+                    hooks: HookChain::default(),
+                    depth: 0,
+                })
+            })
+            .collect();
+        let first = managers[0]
+            .start(request(dir.path(), "first", true))
+            .expect("start");
+        let _first_started = tokio::time::timeout(Duration::from_secs(5), runner.started.acquire())
+            .await
+            .expect("the first run reached the runner")
+            .expect("permit");
+        let second = managers[1]
+            .start(request(dir.path(), "second", true))
+            .expect("start");
+        gate.add_permits(1);
+        let settled = managers[0]
+            .wait(&first.id, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        gate.add_permits(1);
+        let settled = managers[1]
+            .wait(&second.id, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        assert_eq!(runner.peak.load(Ordering::SeqCst), 1);
+    }
+
+    /// task-integration.md §9 tests 1-3 and 5 at the manager: description, summary, skill block
+    /// and tool allowlist reach the record and the child.
+    #[tokio::test]
+    async fn task_options_reach_the_record_and_the_child() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 1);
+        let mut req = request(dir.path(), "the task text", false);
+        req.options = TaskOptions {
+            description: Some("Fix login".into()),
+            task_summary: Some("s".repeat(80)),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            skill_prefix: "# Skill: s\n\nBody\n\n# Task\n\n".into(),
+            isolation: IsolationOverrides::default(),
+        };
+        manager
+            .run(req, &CancelToken::default())
+            .await
+            .expect("run");
+        let record = manager.get("Job").expect("record");
+        assert_eq!(record.description, "Fix login");
+        assert_eq!(
+            record.task_summary.as_deref().map(str::len),
+            Some(SUMMARY_CHARS)
+        );
+        assert_eq!(
+            record.tools.as_deref(),
+            Some(&["read".to_owned(), "grep".to_owned()][..])
+        );
+        let spec = lock(&runner.specs)[0].clone();
+        assert!(
+            spec.prompt
+                .starts_with("# Skill: s\n\nBody\n\n# Task\n\nthe task text"),
+            "{}",
+            spec.prompt
+        );
+        assert_eq!(
+            spec.tools.as_deref(),
+            Some(&["read".to_owned(), "grep".to_owned()][..])
+        );
     }
 
     #[tokio::test]

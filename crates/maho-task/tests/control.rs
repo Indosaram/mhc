@@ -167,6 +167,7 @@ fn request(cwd: &Path, name: &str, task: &str, owner: &str) -> SpawnRequest {
         owner_session: Some(owner.to_owned()),
         root_session: Some(owner.to_owned()),
         owner_kind: None,
+        options: Default::default(),
     }
 }
 

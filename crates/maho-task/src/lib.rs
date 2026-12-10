@@ -19,29 +19,34 @@ pub mod eval_handles;
 pub mod extension;
 pub mod ids;
 pub mod isolation;
+pub(crate) mod limits;
 pub mod manager;
 pub mod models;
 pub mod progress;
 pub mod record;
 pub mod render;
+pub mod rpc;
 pub mod runner;
 pub mod settings;
+pub mod skills;
 pub mod steering;
 pub mod summary;
 pub mod transport;
 pub mod usage;
+pub mod usage_hint;
+pub mod warnings;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use eval_handles::TaskEvalHandles;
 pub use extension::{
-    AddonCommand, AddonHandler, AddonTool, HoldChange, KILL_COMMAND, Notifier, TOOL_NAMES,
-    TaskAddon, TaskExtension, TaskScope,
+    AddonCommand, AddonHandler, AddonRpcHandler, AddonRpcMethod, AddonTool, HoldChange,
+    KILL_COMMAND, Notifier, RpcEmitter, TASK_FLAG, TOOL_NAMES, TaskAddon, TaskExtension, TaskScope,
 };
-pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
+pub use isolation::{IsolatedWorkspace, IsolationOverrides, TaskObserver, WorkspaceIsolation};
 pub use manager::{
-    ChangeListener, RecordListener, SpawnRequest, TaskManager, TaskManagerOptions,
+    ChangeListener, RecordListener, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
     unique_listener_key,
 };
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};

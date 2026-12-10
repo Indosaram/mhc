@@ -55,8 +55,11 @@ for one run, `--no-approve` / `-na` ignores them. `/trust` in the TUI saves the 
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
 | RPC host | `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
 | Misc | `--verbose`, `--list-tips`, `--version` / `-v`, `--help` / `-h` |
+| Delegation | `--no-omo-task` (no `task`, `workflow`, `workpool` or `team_*` tools for the session), `--no-omo-task-usage-hint` (skip the hidden once-per-session guidance for those tools) |
 
-Extensions can register more flags; they are listed at the end of `mhc --help`.
+Extensions can register more flags; they are listed at the end of `mhc --help`. The delegation
+tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
+`"workpool"` for the worker side).
 
 ## Interactive slash commands
 

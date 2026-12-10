@@ -1,5 +1,6 @@
 //! The `task` configuration section (config-keys.md, Part B) as typed settings.
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -96,9 +97,22 @@ pub struct TaskSettings {
     pub completion_transport_limit: usize,
     /// Parent wake batch limit in UTF-16 code units (§9.2).
     pub completion_batch_limit: usize,
+    /// Children running at once in this process across every task manager
+    /// (`task.global_concurrency`, 0 = unlimited; task-integration.md §16).
+    pub global_concurrency: usize,
+    /// Children running at once per provider of the chosen model (`task.provider_concurrency`;
+    /// a missing provider or 0 = unlimited).
+    pub provider_concurrency: BTreeMap<String, usize>,
+    /// Children running at once per `provider/model` (`task.model_concurrency`).
+    pub model_concurrency: BTreeMap<String, usize>,
     /// Re-attach to children that outlived the previous process of this session
     /// (`task.resume_children`, alias `task.reattach_on_reconcile`; task-integration.md §5).
     pub resume_children: bool,
+    /// Settled, delivered records older than this are removed at session start (`task.ttl_ms`).
+    pub ttl: Duration,
+    /// Warn once per session when a category falls back because none of its models is usable
+    /// (`task.warnings.unavailable_categories`).
+    pub warn_unavailable_categories: bool,
 }
 
 impl Default for TaskSettings {
@@ -113,9 +127,29 @@ impl Default for TaskSettings {
             wait_max: Duration::from_millis(600_000),
             completion_transport_limit: DEFAULT_COMPLETION_TRANSPORT_LIMIT,
             completion_batch_limit: DEFAULT_COMPLETION_BATCH_LIMIT,
+            global_concurrency: 8,
+            provider_concurrency: BTreeMap::new(),
+            model_concurrency: BTreeMap::new(),
             resume_children: true,
+            ttl: Duration::from_millis(86_400_000),
+            warn_unavailable_categories: true,
         }
     }
+}
+
+fn limit_map(value: Option<&Value>) -> BTreeMap<String, usize> {
+    value
+        .and_then(Value::as_object)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(key, limit)| {
+                    let limit = usize::try_from(limit.as_u64()?).unwrap_or(usize::MAX);
+                    (!key.trim().is_empty()).then(|| (key.trim().to_owned(), limit))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn u64_at(value: &Value, path: &[&str]) -> Option<u64> {
@@ -172,6 +206,12 @@ impl TaskSettings {
             settings.completion_batch_limit =
                 val.clamp(MIN_COMPLETION_BATCH_LIMIT, MAX_COMPLETION_BATCH_LIMIT);
         }
+        if let Some(n) = u64_at(task, &["global_concurrency"]) {
+            settings.global_concurrency = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        settings.provider_concurrency = limit_map(task.get("provider_concurrency"));
+        settings.model_concurrency = limit_map(task.get("model_concurrency"));
+        // An explicit `resume_children` wins over its alias.
         if let Some(resume) = task
             .get("resume_children")
             .or_else(|| task.get("reattach_on_reconcile"))
@@ -179,7 +219,27 @@ impl TaskSettings {
         {
             settings.resume_children = resume;
         }
+        if let Some(ms) = u64_at(task, &["ttl_ms"]).filter(|ms| *ms > 0) {
+            settings.ttl = Duration::from_millis(ms);
+        }
+        if let Some(warn) = task
+            .get("warnings")
+            .and_then(|warnings| warnings.get("unavailable_categories"))
+            .and_then(Value::as_bool)
+        {
+            settings.warn_unavailable_categories = warn;
+        }
         settings
+    }
+
+    /// Whether category `name` warns when none of its models is usable: its own
+    /// `categories.<name>.warn_unavailable`, else `task.warnings.unavailable_categories`.
+    pub fn warns_for_category(&self, view: Option<&Value>, name: &str) -> bool {
+        view.and_then(|view| view.get("categories"))
+            .and_then(|categories| categories.get(name))
+            .and_then(|fields| fields.get("warn_unavailable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(self.warn_unavailable_categories)
     }
 
     /// `requested` clamped into `[wait_min, wait_max]`; `None` = the default wait.
@@ -236,6 +296,40 @@ mod tests {
             Duration::from_millis(10)
         );
         assert_eq!(TaskSettings::from_view(None), TaskSettings::default());
+    }
+
+    /// task-integration.md §16: the concurrency, re-attach, ttl and warning keys.
+    #[test]
+    fn reads_task_integration_keys() {
+        let defaults = TaskSettings::default();
+        assert_eq!(defaults.global_concurrency, 8);
+        assert!(defaults.resume_children);
+        assert_eq!(defaults.ttl, Duration::from_millis(86_400_000));
+        assert!(defaults.warn_unavailable_categories);
+        let view = json!({"task": {"global_concurrency": 1, "provider_concurrency": {"x": 1},
+            "model_concurrency": {"x/a": 2}, "reattach_on_reconcile": false, "ttl_ms": 1000,
+            "warnings": {"unavailable_categories": false}}});
+        let settings = TaskSettings::from_view(Some(&view));
+        assert_eq!(settings.global_concurrency, 1);
+        assert_eq!(settings.provider_concurrency.get("x"), Some(&1));
+        assert_eq!(settings.model_concurrency.get("x/a"), Some(&2));
+        assert!(!settings.resume_children);
+        assert_eq!(settings.ttl, Duration::from_millis(1000));
+        assert!(!settings.warn_unavailable_categories);
+        // `resume_children` wins over the alias.
+        let both = json!({"task": {"resume_children": true, "reattach_on_reconcile": false}});
+        assert!(TaskSettings::from_view(Some(&both)).resume_children);
+    }
+
+    /// task-integration.md §13 tests 3 and 4: the category key overrides the global switch.
+    #[test]
+    fn category_warning_switch() {
+        let view = json!({"task": {"warnings": {"unavailable_categories": false}},
+            "categories": {"quick": {"warn_unavailable": true}, "deep": {}}});
+        let settings = TaskSettings::from_view(Some(&view));
+        assert!(settings.warns_for_category(Some(&view), "quick"));
+        assert!(!settings.warns_for_category(Some(&view), "deep"));
+        assert!(TaskSettings::default().warns_for_category(None, "deep"));
     }
 
     #[test]
