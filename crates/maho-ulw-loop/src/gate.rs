@@ -41,14 +41,14 @@ impl Surface {
         }
     }
 
-    fn manual_qa_by(self) -> &'static [&'static str] {
+    pub fn manual_qa_by(self) -> &'static [&'static str] {
         match self {
             Self::Lazycodex => &["lazycodex-qa-executor", "main-session"],
             Self::OmoSenpi => &["main-session", "omo-native-qa-executor"],
         }
     }
 
-    fn gate_review_by(self) -> &'static [&'static str] {
+    pub fn gate_review_by(self) -> &'static [&'static str] {
         match self {
             Self::Lazycodex => &[
                 "lazycodeqa-gate-reviewer",
@@ -69,7 +69,7 @@ impl Surface {
         }
     }
 
-    fn code_review_by(self) -> &'static [&'static str] {
+    pub fn code_review_by(self) -> &'static [&'static str] {
         match self {
             Self::Lazycodex => &["lazycodex-code-reviewer", "main-session"],
             Self::OmoSenpi => &[],

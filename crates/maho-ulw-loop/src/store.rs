@@ -508,3 +508,39 @@ pub fn acquire_lock(paths: &SessionPaths, wait: Duration) -> UlwResult<StateLock
         .map_err(|error| UlwError::io(&record_path, &error))?;
     Ok(lock)
 }
+
+/// A published mutation: the new plan, the entries it appended (with `revision` and `id`
+/// assigned) and whatever the edit returned.
+pub struct Mutation<T> {
+    pub plan: Plan,
+    pub entries: Vec<LedgerEntry>,
+    pub value: T,
+}
+
+/// Runs `edit` on the newest plan under the exclusive lock and publishes one revision for the
+/// entries it returns. An edit that returns no entries publishes nothing. A missing plan fails
+/// before the lock is taken, so no session directory is created for it.
+pub fn mutate<T>(
+    paths: &SessionPaths,
+    wait: Duration,
+    edit: impl FnOnce(&mut Plan, &[LedgerEntry]) -> UlwResult<(T, Vec<LedgerEntry>)>,
+) -> UlwResult<Mutation<T>> {
+    require(paths)?;
+    let _lock = acquire_lock(paths, wait)?;
+    let state = require(paths)?;
+    let mut plan = state.plan.clone();
+    let (value, entries) = edit(&mut plan, &state.ledger)?;
+    if entries.is_empty() {
+        return Ok(Mutation {
+            plan: state.plan,
+            entries,
+            value,
+        });
+    }
+    let (plan, entries) = publish(paths, &state.ledger, plan, entries)?;
+    Ok(Mutation {
+        plan,
+        entries,
+        value,
+    })
+}

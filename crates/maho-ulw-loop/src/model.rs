@@ -2,6 +2,7 @@
 //! entries and revision records. Unknown keys are kept through `extra` so a newer writer's fields
 //! survive a round trip.
 
+use crate::error::{UlwError, UlwResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -322,4 +323,9 @@ pub struct RevisionRecord {
 /// Current time as RFC 3339 UTC with milliseconds and `Z`.
 pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Serializes an on-disk document; the failure is reported with its stable code.
+pub fn to_json<T: Serialize>(value: &T) -> UlwResult<Value> {
+    serde_json::to_value(value).map_err(|error| UlwError::serialize(&error))
 }

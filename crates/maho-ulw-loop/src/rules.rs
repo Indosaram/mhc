@@ -350,16 +350,6 @@ pub fn accepted_objectives(plan: &Plan, story: Option<&Story>) -> Vec<String> {
     accepted
 }
 
-/// The session directory segment of `goalsPath`.
-pub fn session_of(plan: &Plan) -> String {
-    let parts: Vec<&str> = plan.goals_path.split('/').collect();
-    if parts.len() >= 2 {
-        parts[parts.len() - 2].to_owned()
-    } else {
-        String::new()
-    }
-}
-
 /// `.omo/evidence/ulw/<sid>/<goalId>/a<attempt>`.
 pub fn attempt_dir(sid: &str, story: &Story) -> String {
     format!(".omo/evidence/ulw/{sid}/{}/a{}", story.id, story.attempt)
