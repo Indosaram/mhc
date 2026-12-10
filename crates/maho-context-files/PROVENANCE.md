@@ -19,3 +19,8 @@
   the omo-gated `maho-cli` modules; `assets/omo*`; `.omo/`; OmO/COMP sources) was opened.
   Thresholds, scoring, prompts, names and the advisor state file are new.
 - Tests were written from the spec; no upstream or OmO fixtures were reused.
+- The init-deep advisor (`advisor.rs`, `advisor_state.rs`, `coverage.rs`, `repo.rs`,
+  `snapshot.rs`, `tests/advisor.rs`) and the conditional `/init-deep` registration are method C
+  from `docs/cleanroom/specs/profile-config-onboarding.md` §6 and
+  `docs/cleanroom/specs/omo-regressions-decisions.md`; state file names, JSON keys, custom types,
+  trigger names and the disable flag are interface facts named there. No SUL source was opened.

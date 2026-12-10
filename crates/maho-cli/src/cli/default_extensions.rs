@@ -167,6 +167,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
         factory("comment-checker", builtin_comment_checker()),
+        factory("fallback-architect", super::fallback_architect::extension()),
     ]
 }
 
@@ -1048,7 +1049,8 @@ mod mit_tests {
                 "<builtin:feedback>",
                 "<builtin:x-search>",
                 "<builtin:eni>",
-                "<builtin:comment-checker>"
+                "<builtin:comment-checker>",
+                "<builtin:fallback-architect>"
             ]
         );
     }

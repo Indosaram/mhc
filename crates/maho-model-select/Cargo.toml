@@ -12,6 +12,7 @@ maho-core = { path = "../maho-core" }
 maho-support = { path = "../maho-support" }
 maho-ai = { path = "../maho-ai" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-tui = { path = "../maho-tui" }
 maho-ext-recommended-models = { path = "../builtins/maho-ext-recommended-models" }
 serde_json = { workspace = true, features = ["preserve_order"] }
 regex.workspace = true

@@ -15,6 +15,7 @@
 //! See `PROVENANCE.md` for the MIT sources.
 
 mod bare_command;
+mod bare_completion;
 pub mod claude_commands;
 mod extension;
 mod prompt;
@@ -22,6 +23,7 @@ pub mod root;
 mod tool;
 
 pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+pub use bare_completion::{BareSkill, BareSkillCompletion, add_bare_items, bare_candidates};
 pub use claude_commands::ClaudeCompatExtension;
 pub use extension::SkillsExtension;
 pub use prompt::filter_prompt;

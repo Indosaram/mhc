@@ -4,6 +4,7 @@
 
 pub mod delegate;
 pub mod ext;
+pub mod fallback_architect;
 pub mod grammar;
 pub mod matching;
 pub mod probe;
@@ -15,6 +16,7 @@ pub use delegate::{
     resolve_delegate_model_gated,
 };
 pub use ext::ModelProfileExtension;
+pub use fallback_architect::FallbackArchitectExtension;
 pub use grammar::{
     ParsedModel, clamp_reasoning, normalize_model, normalize_model_id, normalize_reasoning,
     parse_model_string, parse_variant, split_reasoning_suffix,

@@ -291,6 +291,20 @@ fn chain_candidates(chain: &[ChainRung]) -> Vec<String> {
     out
 }
 
+/// The model references of an enabled configured category, primary first (the same mapping
+/// [`choose_model`] uses); empty when the category is unknown, disabled or names no model.
+pub fn category_models(view: Option<&Value>, name: &str) -> Vec<String> {
+    let Some(fields) = view
+        .and_then(|view| view.get("categories"))
+        .and_then(|categories| categories.get(name))
+        .filter(|fields| fields.get("disable") != Some(&Value::Bool(true)))
+    else {
+        return Vec::new();
+    };
+    let (primary, fallbacks, _) = category_input(fields);
+    primary.into_iter().chain(fallbacks).collect()
+}
+
 fn thinking_of(value: Option<&str>) -> Option<String> {
     let level = normalize_reasoning(value?)?;
     THINKING_LEVELS.contains(&level.as_str()).then_some(level)
