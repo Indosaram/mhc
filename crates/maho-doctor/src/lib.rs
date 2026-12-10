@@ -769,12 +769,32 @@ mod tests {
         std::fs::write(home.join(".omo/omo.jsonc"), content).expect("user config");
     }
 
+    /// A user configuration that disables every built-in category except the `kept` ones (name
+    /// and definition) and also names a disabled category `off`.
+    fn categories_config(kept: &[(&str, serde_json::Value)]) -> String {
+        let mut categories = serde_json::Map::new();
+        for builtin in maho_task::models::BUILTIN_CATEGORIES {
+            categories.insert(
+                builtin.name.to_owned(),
+                serde_json::json!({"disable": true}),
+            );
+        }
+        for (name, definition) in kept {
+            categories.insert((*name).to_owned(), definition.clone());
+        }
+        categories.insert(
+            "off".to_owned(),
+            serde_json::json!({"model": "openai/none", "disable": true}),
+        );
+        serde_json::json!({ "categories": categories }).to_string()
+    }
+
     #[test]
     fn given_category_on_available_model_when_doctor_runs_then_categories_pass() {
         let home = tempfile::tempdir().expect("home");
         write_user_config(
             home.path(),
-            r#"{ "categories": { "quick": { "model": "openai/gpt-x" }, "off": { "model": "openai/none", "disable": true } } }"#,
+            &categories_config(&[("quick", serde_json::json!({"model": "openai/gpt-x"}))]),
         );
         let available = vec!["openai/gpt-x".to_owned()];
         let report = report_in(home.path(), home.path(), Some(&available));
@@ -789,7 +809,7 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         write_user_config(
             home.path(),
-            r#"{ "categories": { "quick": { "model": "openai/gpt-x" }, "off": { "model": "openai/none", "disable": true } } }"#,
+            &categories_config(&[("quick", serde_json::json!({"model": "openai/gpt-x"}))]),
         );
         let report = report_in(home.path(), home.path(), Some(&[]));
         let categories = section(&report, "Task categories");
@@ -821,9 +841,30 @@ mod tests {
     #[test]
     fn given_no_categories_when_doctor_runs_then_categories_pass() {
         let home = tempfile::tempdir().expect("home");
+        write_user_config(home.path(), &categories_config(&[]));
         let report = report_in(home.path(), home.path(), Some(&[]));
         let categories = section(&report, "Task categories");
         assert!(categories[0].starts_with("PASS "), "{categories:?}");
+    }
+
+    #[test]
+    fn given_default_configuration_when_no_model_is_available_then_builtin_categories_warn() {
+        let home = tempfile::tempdir().expect("home");
+        let report = report_in(home.path(), home.path(), Some(&[]));
+        let categories = section(&report, "Task categories");
+        let total = maho_task::models::BUILTIN_CATEGORIES.len();
+        assert!(categories[0].starts_with("WARN "), "{categories:?}");
+        assert!(
+            categories[0].contains(&format!("0 of {total}")),
+            "{categories:?}"
+        );
+        assert!(
+            categories
+                .iter()
+                .any(|line| line.contains("category quick")
+                    && line.contains("categories.quick.model")),
+            "{categories:?}"
+        );
     }
 
     #[test]
