@@ -57,6 +57,11 @@ commit) is reported and that part is skipped for the turn; it never fails the us
      canonicalization beyond what the process gives);
    - id = `<slug>-<hash>`.
 
+   `memory.auto_identity` changes step 2 only when a config layer sets the key explicitly: `path`
+   derives the id from the working directory itself (a linked worktree gets its own identity),
+   `git` resolves a linked worktree first. An unset key behaves as `git`, so existing users keep
+   their identity (owner decision recorded in `omo-regressions-decisions.md`).
+
    Interface fact (must match existing stores): `/home/projects/mhc` → `mhc-e1e16759`,
    `/home/indo/piratetalk` → `piratetalk-900010b4`, `/tmp` → `tmp-e9671acd`, `/` → `agent-8a5edab2`.
 
@@ -269,6 +274,10 @@ When `memory.recall.enabled` is not false, on a non-preview `before_agent_start`
    custom message: when the mnemopi first-turn recall also produced text, both go in the same
    message, mnemopi first.
 
+The mid-task advisor (`memory-surface.md` §6) runs beside this deterministic recall. It shares the
+ledger: notes the ledger already shows are not offered to its helper, a note it points at is
+recorded there, and an accepted compaction clears the ledger so notes may be shown again.
+
 ## 7. Facts lane
 
 When `memory.facts.enabled` is not false.
@@ -432,23 +441,29 @@ per run: run id, trigger, outcome.
 - `/reflect [focus]` and `/dream [focus]`: reserve and start; the notification says whether the run
   started or queued and its id. Disabled lanes say so.
 - `mhc memory status` prints the same engine line for the current directory.
+- `/agreements [list] | add [--project] <text> | ack <id>... | drop <id>...` lists and edits
+  `system/agreements.md` as one commit attributed to the person (`memory-surface.md` §8.2).
 
 ## 10. Config keys used
 
 `memory.enabled`, `memory.agent`, `memory.agents.<id>.*`, `memory.projection.max_entries_per_directory`,
 `memory.projection.max_bytes`, `memory.compile_warn_tokens`, `memory.search.enabled`,
-`memory.recall.enabled`, `memory.recall.max_items`, `memory.facts.enabled`,
+`memory.recall.enabled`, `memory.recall.max_items`, `memory.recall.category`,
+`memory.recall.event_caps.*`, `memory.recall.sidecar_max_tokens`,
+`memory.recall.max_concurrent_wakes`, `memory.recall.tool_budget`, `memory.recall.query_expansion`
+(the advisor, `memory-surface.md` §6), `memory.project_scope.nudge`, `memory.project_scope.recall`,
+`memory.nudge.enabled`, `memory.nudge.every_user_turns` (`memory-surface.md` §7),
+`memory.agreements.enabled`, `memory.agreements.needs_human_threshold`,
+`memory.agreements.max_items` (`memory-surface.md` §8), `memory.auto_identity`, `memory.facts.enabled`,
 `memory.facts.debounce_settles`, `memory.facts.model`, `memory.reflection.enabled`,
 `memory.reflection.trigger.step_count`, `memory.reflection.trigger.on_compaction`,
-`memory.reflection.category`, `memory.reflection.timeout_minutes`, `memory.reflection.merge`,
-`memory.reflection.sandbox`, `memory.dream.*`, `memory.people.*`, `memory.soul.edit_notice`,
+`memory.reflection.category`, `memory.reflection.timeout_minutes`, `memory.reflection.merge`
+(`integration` keeps the run branch for a manual merge), `memory.reflection.max_concurrent_runs`,
+`memory.reflection.sandbox` (`memory-surface.md` §12), `memory.dream.*`, `memory.people.*`, `memory.soul.edit_notice`,
 `memory.write_notice.enabled`, `memory.sync.enabled`, `memory.sync.remote`.
 
-Accepted and inert in this build (documented in `docs/divergences.md`): `memory.nudge.*`,
-`memory.recall.category`, `memory.recall.event_caps.*`, `memory.recall.sidecar_max_tokens`,
-`memory.recall.max_concurrent_wakes`, `memory.recall.tool_budget`, `memory.recall.query_expansion`
-(recall is deterministic, §6: no sidecar model), `memory.agreements.needs_human_threshold` (the
-engine reads statuses, it does not promote them), `memory.reflection.sandbox`.
+Every `memory.*` key in the schema has a consumer; none is accepted and ignored any more
+(`docs/divergences.md` MEM-ENGINE records where each one is read).
 
 ## 11. Test cases (given / when / then)
 

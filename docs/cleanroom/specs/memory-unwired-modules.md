@@ -1,13 +1,14 @@
 # Unwired modules in `maho-memory`
 
-`maho-memory` has 93 source files (92 modules plus `lib.rs`; `recall_order.rs` is a `#[path]`
-submodule of `recall`). After the memory engine of [memory-engine.md](memory-engine.md) was wired,
-**65 are reachable** from a real entry point (`lib.rs` and `recall_order` included) and **28 are
-not**. Those 28 hold 9,044 lines and 440 unit tests that no user can reach. Before the engine the
-split was 22 reachable and 64 unreachable (24,798 lines).
+`maho-memory` has 98 source files (97 modules plus `lib.rs`; `recall_order.rs` is a `#[path]`
+submodule of `recall`). After the memory engine of [memory-engine.md](memory-engine.md) and the
+advisor, save reminder, sandbox and agreements command of [memory-surface.md](memory-surface.md)
+were wired, **72 are reachable** from a real entry point (`lib.rs` and `recall_order` included) and
+**26 are not**. Those 26 hold 8,375 lines and 404 unit tests that no user can reach. Before the
+engine the split was 22 reachable and 64 unreachable (24,798 lines).
 
 The entry points are `extension` (which now mounts the engine), `store`, `recall`, `legacy`,
-`mcp`, `kibitzer`, `reflection` **and the paths `maho-cli` itself reaches into the crate** —
+`mcp`, `reflection` **and the paths `maho-cli` itself reaches into the crate** —
 `banks`, `retention`, `session_provider`/`transcript_search` (`mhc memory search-sessions`),
 `identity_layout`, `engine` (`mhc memory status`) and `engine_session` (`mhc memory run-lane`).
 
@@ -33,6 +34,14 @@ now reaches: `agreements`, `bm25`, `cursor`, `english_stem`, `fact_display`, `fa
 `reflection_machine`, `reflection_reservation`, `reminders`, `seeds`, `select`, `soul_paths` and
 `stale_holder`.
 
+## Wired by the advisor, the save reminder and the agreements command
+
+`recall_helper` (the mid-task advisor, [memory-surface.md](memory-surface.md) §6), `project_scope`
+(§6.5), `save_reminder` (§7), `sandbox` (§12.1) and `agreements_command` (§8.2) are new modules
+reached from `extension` and `engine_session`. They also reach three modules the earlier revision
+of this file listed: `kibitzer` (holding and delivering the advisor's hints), `recall_gate` (hint
+admission) and, through it, `recall_render` (the hint length limit).
+
 ## Still unwired
 
 | tests | modules | why not wired |
@@ -44,16 +53,15 @@ now reaches: `agreements`, `bm25`, `cursor`, `english_stem`, `fact_display`, `fa
 | 63 | `reflection_completion`, `completion_repair`, `description_preflight`, `orphan_sweep` | repairing a finished run's output and reclaiming leftovers of killed runs. The lane validates and merges or rejects whole, and always removes its own worktree and branch; repair and sweep are not specified for it. |
 | 29 | `secret_scan_records` | history-wide secret scan of git objects; the engine checks each written file with `redact` instead. |
 | 15 | `journal` | the transcript journal; the lane reads session entries directly and keeps per-conversation state in `runtime/reflection-sessions/`. |
-| 36 | `recall_gate`, `recall_render` | the sidecar nudge gate and its renderer; engine recall is deterministic (`memory.recall.*` sidecar keys are inert, see `docs/divergences.md` MEM-ENGINE). |
 | 19 | `bm25_store`, `project_corpus` | a persisted BM25 index and project corpus; recall ranks the committed notes in memory per turn. |
 | 47 | `audit`, `broken_links` | corpus audit; no command runs it yet. |
 | 12 | `git_encoding` | path encoding helpers; the engine reads git with `-z`/`core.quotePath` and `git_status`. |
 | 55 | `errno_code`, `fs_resilience`, `lookalike_keys`, `frontmatter_entries` | defensive filesystem and frontmatter plumbing the engine's writes do not route through. |
 
-Every one of the 28 unwired modules appears in a row above. Test counts are measured per module from
+Every one of the 26 unwired modules appears in a row above. Test counts are measured per module from
 its `#[cfg(test)]` block.
 
 ## Open decision
 
-Whether the remaining 28 are wired (a batch facts queue, run repair, audit command) or deleted is
+Whether the remaining 26 are wired (a batch facts queue, run repair, audit command) or deleted is
 still open. Nothing here should be counted as shipped until a caller exists.
