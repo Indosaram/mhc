@@ -13744,6 +13744,226 @@ async fn repeated_recoverable_length_stops_after_two_compact_and_retries() {
     assert_eq!(ends[2].as_deref(), Some(OVERFLOW_RECOVERY_FAILED_MESSAGE));
 }
 
+/// A Claude classifier refusal with no text or tool call, mapped as `anthropic_messages` maps a
+/// `refusal` stop: the verdict on the whole context.
+fn pre_output_refusal() -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("The model refused to complete the request".to_owned()),
+            stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal { explanation: None }),
+            ..Default::default()
+        },
+    )
+}
+
+/// A faux session on `faux/faux-1` (with `faux/faux-2` as its refusal fallback when `fallback`)
+/// whose overflow compactions summarize through an inline extension, so every faux response
+/// answers a turn and none is spent on a summary.
+async fn refusal_recovery_session(
+    responses: Vec<maho_ai::types::AssistantMessage>,
+    fallback: bool,
+) -> AgentSession {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(
+            ["faux-1", "faux-2"]
+                .map(|id| FauxModelDefinition {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(responses.into_iter().map(Into::into).collect());
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .credentials
+        .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+        .expect("stored auth");
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let retry = if fallback {
+        json!({"enabled":true,"maxRetries":1,"baseDelayMs":0,"modelFallback":true,
+            "fallbackChains":{"faux/faux-1":["faux/faux-2"]}})
+    } else {
+        json!({"enabled":true,"maxRetries":1,"baseDelayMs":0,"modelFallback":false})
+    };
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("retry".to_owned(), retry),
+            (
+                "compaction".to_owned(),
+                json!({"keepRecentTokens":1,"reserveTokens":0}),
+            ),
+        ]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
+    });
+    session.rebuild_session_context().expect("context");
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:refusal-recovery>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+}
+
+/// The overflow `CompactionEnd` error of each compact-and-retry and the `AutoRetryStart` count.
+type RefusalRecoveryLog = Arc<Mutex<(Vec<Option<String>>, usize, usize)>>;
+
+fn record_refusal_recovery(
+    session: &AgentSession,
+) -> (RefusalRecoveryLog, AgentSessionSubscription) {
+    let log: RefusalRecoveryLog = Arc::default();
+    let captured = log.clone();
+    let subscription = session.subscribe(Arc::new(move |event| match event {
+        AgentSessionEvent::CompactionEnd {
+            reason: maho_ext_api::CompactionReason::Overflow,
+            error_message,
+            ..
+        } => lock(&captured).0.push(error_message.clone()),
+        AgentSessionEvent::AutoRetryStart { .. } => lock(&captured).1 += 1,
+        AgentSessionEvent::RetryFallbackApplied { .. } => lock(&captured).2 += 1,
+        _ => {}
+    }));
+    (log, subscription)
+}
+
+/// The classifier scores the whole context, so a pre-output refusal compacts and reruns the turn
+/// like an overflow instead of resending the same context through the retry loop.
+#[tokio::test]
+async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
+        ],
+        false,
+    )
+    .await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(*lock(&log), (vec![None], 0, 0));
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("answered")
+    );
+}
+
+/// Refusal recovery spends the overflow rungs: two compact-and-retries, then the refusal message,
+/// with no same-context resend through the retry loop in between.
+#[tokio::test]
+async fn a_persistent_pre_output_refusal_stops_after_the_overflow_rungs() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            pre_output_refusal(),
+            pre_output_refusal(),
+        ],
+        false,
+    )
+    .await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(
+        *lock(&log),
+        (
+            vec![None, None, Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned())],
+            0,
+            0
+        )
+    );
+}
+
+/// Spent rungs hand a still-refused turn to a configured refusal fallback, the retry `will_retry`
+/// announced, instead of ending the episode with the refusal message.
+#[tokio::test]
+async fn a_refusal_the_rungs_cannot_clear_walks_the_configured_fallback() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            pre_output_refusal(),
+            pre_output_refusal(),
+            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
+        ],
+        true,
+    )
+    .await;
+    assert!(session.will_retry(Some(&pre_output_refusal())).await);
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(*lock(&log), (vec![None, None], 1, 1));
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("rescued")
+    );
+}
+
 #[tokio::test]
 async fn truncate_agent_messages_keeps_only_the_last_user_turn() {
     let session = test_session();

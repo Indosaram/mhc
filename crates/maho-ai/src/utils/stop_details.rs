@@ -133,13 +133,23 @@ mod tests {
     #[test]
     fn a_refusal_counts_as_pre_output_only_while_nothing_was_produced() {
         let content_filter = message(StopReason::Error, Some(CONTENT_FILTER_STOP_MESSAGE), None);
-        let typed = message(StopReason::Error, None, Some(AssistantStopDetails::Refusal { explanation: None }));
+        let typed = message(
+            StopReason::Error,
+            None,
+            Some(AssistantStopDetails::Refusal { explanation: None }),
+        );
         let mut after_text = content_filter.clone();
-        after_text.content.push(ContentBlock::Text(crate::types::TextContent {
-            text: "partial answer".into(),
-            ..Default::default()
-        }));
-        let other_error = message(StopReason::Error, Some("Provider finish_reason: network_error"), None);
+        after_text
+            .content
+            .push(ContentBlock::Text(crate::types::TextContent {
+                text: "partial answer".into(),
+                ..Default::default()
+            }));
+        let other_error = message(
+            StopReason::Error,
+            Some("Provider finish_reason: network_error"),
+            None,
+        );
 
         assert!(is_pre_output_refusal(&content_filter));
         assert!(is_pre_output_refusal(&typed));

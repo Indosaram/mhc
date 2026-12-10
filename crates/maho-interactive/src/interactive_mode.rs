@@ -12699,6 +12699,18 @@ impl InteractiveMode {
         let reason = match reason {
             maho_ext_api::CompactionReason::Manual => CompactionStatusReason::Manual,
             maho_ext_api::CompactionReason::Threshold => CompactionStatusReason::Threshold,
+            // The session compacts a pre-output refusal on the overflow route; name the real cause.
+            maho_ext_api::CompactionReason::Overflow
+                if self
+                    .session
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find_map(maho_agent::types::AgentMessage::as_assistant)
+                    .is_some_and(maho_ai::utils::stop_details::is_pre_output_refusal) =>
+            {
+                CompactionStatusReason::Refusal
+            }
             maho_ext_api::CompactionReason::Overflow => CompactionStatusReason::Overflow,
             maho_ext_api::CompactionReason::PrePrompt => CompactionStatusReason::PrePrompt,
             maho_ext_api::CompactionReason::Branch => CompactionStatusReason::Branch,
