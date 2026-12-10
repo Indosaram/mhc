@@ -27,7 +27,7 @@ pub enum EvalHandleBridgeError {
     Arguments(String),
     #[error("eval handle unavailable: no registered host")]
     Unavailable,
-    #[error(transparent)]
+    #[error("{}", host_message(.0))]
     Host(#[from] ExtensionFailure),
     /// An upstream `EvalHandleError` (handles/wait.ts) with its machine code.
     #[error("{code}: {message}")]
@@ -38,8 +38,34 @@ impl EvalHandleBridgeError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::Coded { code, .. } => Some(code),
+            Self::Host(failure) => failure.code.as_deref().and_then(host_code),
             _ => None,
         }
+    }
+}
+
+/// The machine codes an eval handle host reports (interface facts of `eval-virtual-schemas.json`
+/// and the delegation spec), as the static strings the cell protocol carries.
+fn host_code(code: &str) -> Option<&'static str> {
+    [
+        "eval_handle_stale",
+        "eval_handle_forbidden",
+        "eval_handle_operation_unsupported",
+        "eval_handle_lost",
+        "eval_handle_cancelled",
+        "eval_agent_failed",
+        "eval_pool_open",
+        "eval_workpool_failed",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
+/// A host failure as a cell sees it: `<code>: <message>` when the host named a code.
+fn host_message(failure: &ExtensionFailure) -> String {
+    match &failure.code {
+        Some(code) => format!("{code}: {}", failure.message),
+        None => failure.to_string(),
     }
 }
 
