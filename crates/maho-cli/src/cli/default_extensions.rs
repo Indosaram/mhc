@@ -161,6 +161,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
+        factory("fallback-architect", super::fallback_architect::extension()),
     ]
 }
 
@@ -1025,7 +1026,8 @@ mod mit_tests {
                 "<builtin:side-panel>",
                 "<builtin:feedback>",
                 "<builtin:x-search>",
-                "<builtin:eni>"
+                "<builtin:eni>",
+                "<builtin:fallback-architect>"
             ]
         );
     }

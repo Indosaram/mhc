@@ -16,6 +16,7 @@ pub mod deferred_commands;
 pub mod delegation;
 #[path = "doctor_mit.rs"]
 pub mod doctor;
+pub mod fallback_architect;
 pub mod engine_mode_args;
 pub mod extension_providers;
 pub mod extension_registry;
