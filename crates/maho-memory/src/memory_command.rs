@@ -20,8 +20,9 @@ pub const DESCRIPTION: &str = "Long-term memory: view, status, engine, search <q
 pub const HINT: &str = "[view|status|engine|search <query>|forget <id>|update <id> …|prune|import-legacy …|doctor …|unlock <path>]";
 
 /// The single place a session's memory-write policy would refuse a write made by this command
-/// (`memory-surface.md` §0.4). No policy is enforced here yet, so nothing is refused.
-fn write_denied(_ctx: &ExtensionContext) -> Option<String> {
+/// (`memory-surface.md` §0.4): the text naming the policy, or `None`. No policy is enforced here
+/// yet, so nothing is refused; every write below asks this first.
+fn memory_write_denied(_ctx: &ExtensionContext) -> Option<String> {
     None
 }
 
@@ -133,8 +134,10 @@ impl MemoryCommand {
             let has_repository = report.checks.first().is_some_and(|check| {
                 check.name == "repository" && check.level == memory_doctor::Level::Ok
             });
-            if let Some(denial) = write_denied(ctx) {
-                fixes.push(format!("[fix] skipped: {denial}"));
+            if let Some(denial) = memory_write_denied(ctx) {
+                fixes.push(format!(
+                    "[fix] skipped: /memory doctor --fix was refused: {denial}"
+                ));
             } else if has_repository {
                 fixes = memory_doctor::apply_fixes(&store, options.dry_run);
             } else {
@@ -159,8 +162,8 @@ impl MemoryCommand {
             Ok(target) => target,
             Err(message) => return error(format!("Memory: {message}")),
         };
-        if let Some(denial) = write_denied(ctx) {
-            return error(denial);
+        if let Some(denial) = memory_write_denied(ctx) {
+            return error(format!("Memory: /memory unlock was refused: {denial}"));
         }
         if !ctx.has_ui {
             return error(

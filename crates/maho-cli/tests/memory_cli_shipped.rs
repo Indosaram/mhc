@@ -5,8 +5,9 @@
 //! wiring between `run_memory_entry` and the store would pass all of them. These tests only ever talk
 //! to the built binary and to files it creates.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 struct Home {
     root: tempfile::TempDir,
@@ -27,20 +28,45 @@ impl Home {
         self.path().join("agent")
     }
 
-    /// Runs the shipped binary with an environment that cannot reach the developer's own memory store:
+    /// The shipped binary with an environment that cannot reach the developer's own memory store:
     /// `HOME`, the agent directory and the mnemopi data directory all point inside the tempdir, and the
     /// ambient environment is cleared so no `MNEMOPI_DATA_DIR` or `CODING_AGENT_DIR` leaks in.
-    fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mhc"))
+    fn command(&self, dir: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mhc"));
+        command
             .env_clear()
             .env("HOME", self.path())
             .env("CODING_AGENT_DIR", self.agent_dir())
             .env("MNEMOPI_DATA_DIR", self.path().join("mnemopi"))
             .env("PATH", "/usr/bin:/bin")
-            .current_dir(self.path())
+            .current_dir(dir);
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_in(self.path(), args)
+    }
+
+    fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+        self.command(dir).args(args).output().expect("mhc")
+    }
+
+    fn run_with_stdin(&self, args: &[&str], input: &str) -> Output {
+        let mut child = self
+            .command(self.path())
             .args(args)
-            .output()
-            .expect("mhc")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mhc");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write the requests");
+        child.wait_with_output().expect("mhc output")
     }
 }
 
@@ -134,6 +160,170 @@ fn a_search_without_a_query_is_refused() {
     assert_eq!(output.status.code(), Some(1));
     assert!(
         stderr_of(&output).contains("usage: mhc memory search"),
+        "stderr {}",
+        stderr_of(&output)
+    );
+}
+
+fn json_lines(output: &Output) -> Vec<serde_json::Value> {
+    stdout_of(output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect()
+}
+
+const MCP_HANDSHAKE: &str = concat!(
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+);
+
+#[test]
+fn the_legacy_memory_mcp_entry_serves_the_git_store_as_omo_memory() {
+    let home = Home::new();
+    let output = home.run_with_stdin(&["--omo-memory-mcp"], MCP_HANDSHAKE);
+    assert!(output.status.success(), "stderr {}", stderr_of(&output));
+    let replies = json_lines(&output);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "omo-memory");
+    let names: Vec<&str> = replies[1]["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, ["memory_apply_patch", "memory", "memory_search"]);
+}
+
+#[test]
+fn the_plain_memory_mcp_entry_still_answers_as_mnemopi() {
+    let home = Home::new();
+    let output = home.run_with_stdin(&["--memory-mcp"], MCP_HANDSHAKE);
+    assert!(output.status.success(), "stderr {}", stderr_of(&output));
+    let replies = json_lines(&output);
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "mnemopi");
+}
+
+fn session_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn a_supervised_commit_msg_hook_passes_without_starting_a_session() {
+    let home = Home::new();
+    let output = home.run(&[
+        "--memory-supervisor",
+        "--memory-hook",
+        "commit-msg",
+        "/tmp/commit-message",
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr {}",
+        stderr_of(&output)
+    );
+    assert!(session_files(home.path()).is_empty());
+}
+
+#[test]
+fn an_unknown_hook_stage_exits_with_a_usage_error() {
+    let home = Home::new();
+    let output = home.run(&["--memory-hook", "bogus"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr_of(&output).contains("usage: mhc"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[cfg(unix)]
+fn git(home: &Home, dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", "/usr/bin:/bin")
+        .status()
+        .expect("git");
+    assert!(status.success(), "git {args:?}");
+}
+
+#[cfg(unix)]
+fn staged_repo(home: &Home, path: &str, text: &str) -> PathBuf {
+    let repo = home.path().join("store");
+    let target = repo.join(path);
+    std::fs::create_dir_all(target.parent().expect("parent")).expect("dirs");
+    git(home, &repo, &["init", "-q"]);
+    std::fs::write(&target, text).expect("note");
+    git(home, &repo, &["add", "--", path]);
+    repo
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pre_commit_hook_refuses_a_staged_note_without_a_description() {
+    let home = Home::new();
+    let repo = staged_repo(&home, "notes/release.md", "---\ntitle: x\n---\nbody\n");
+    let output = home.run_in(&repo, &["--memory-hook", "pre-commit"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stderr {}",
+        stderr_of(&output)
+    );
+    assert!(
+        stderr_of(&output).contains("notes/release.md"),
+        "{}",
+        stderr_of(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pre_commit_hook_passes_a_valid_staged_note() {
+    let home = Home::new();
+    let repo = staged_repo(
+        &home,
+        "notes/release.md",
+        "---\ndescription: How releases are cut\n---\nFrom main.\n",
+    );
+    let output = home.run_in(&repo, &["--memory-hook", "pre-commit"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr {}",
+        stderr_of(&output)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_pre_commit_hook_refuses_a_staged_note_holding_a_key() {
+    let home = Home::new();
+    let repo = staged_repo(
+        &home,
+        "notes/release.md",
+        "---\ndescription: Release key\n---\nsk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD\n",
+    );
+    let output = home.run_in(&repo, &["--memory-hook", "pre-commit"]);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "stderr {}",
         stderr_of(&output)
     );
