@@ -51,11 +51,7 @@ impl OutputExecuteTool for Fixture {
                     active_tools: vec![],
                 });
             }
-            let target = params
-                .get("task_id")
-                .or_else(|| params.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let target = params["id"].as_str().unwrap_or("");
             Ok(AgentToolResult::text(format!(
                 "TRANSCRIPT:{target}:{}\r\nsecond\r\nthird",
                 params["mode"].as_str().unwrap_or("")
@@ -81,10 +77,7 @@ async fn configured_tool_returns_scalar_transcript() {
     );
     assert_eq!(
         *fixture.calls.lock().unwrap(),
-        [(
-            "named_output".into(),
-            json!({"task_id":"st_123", "mode":"full"})
-        )]
+        [("named_output".into(), json!({"id":"st_123", "mode":"full"}))]
     );
 }
 
@@ -108,7 +101,34 @@ async fn multiple_ids_preserve_input_order_and_tail_mode() {
     );
     assert_eq!(
         fixture.calls.lock().unwrap()[1].1,
-        json!({"name":"reviewer", "mode":"tail"})
+        json!({"id":"reviewer", "mode":"tail"})
+    );
+}
+
+#[tokio::test]
+async fn given_two_ids_in_tail_format_then_one_tail_call_each_in_input_order() {
+    let fixture = Fixture::default();
+    let result = run_eval_output(
+        json!({"ids":["A","B"], "format":"tail"}),
+        "task_output",
+        &fixture,
+        ExecuteToolOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.calls.lock().unwrap(),
+        [
+            ("task_output".to_owned(), json!({"id":"A","mode":"tail"})),
+            ("task_output".to_owned(), json!({"id":"B","mode":"tail"})),
+        ]
+    );
+    assert_eq!(
+        result,
+        EvalOutputResult::Transcripts(vec![
+            "TRANSCRIPT:A:tail\nsecond\nthird".into(),
+            "TRANSCRIPT:B:tail\nsecond\nthird".into()
+        ])
     );
 }
 
@@ -314,7 +334,7 @@ async fn returns_task_output_from_a_real_javascript_cell() {
                     .lock()
                     .expect("calls")
                     .push((name.into(), params.clone()));
-                let target = params["task_id"].as_str().unwrap_or("");
+                let target = params["id"].as_str().unwrap_or("");
                 Ok(AgentToolResult::text(format!(
                     "TRANSCRIPT:{target}:{}\r\nsecond\r\nthird",
                     params["mode"].as_str().unwrap_or("")
@@ -372,7 +392,7 @@ async fn returns_task_output_from_a_real_javascript_cell() {
         *fixture.calls.lock().unwrap(),
         [(
             "task_output".to_owned(),
-            json!({"task_id":"st_123","mode":"full"})
+            json!({"id":"st_123","mode":"full"})
         )]
     );
 }

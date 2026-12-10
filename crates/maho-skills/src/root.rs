@@ -150,13 +150,17 @@ impl RootResolver {
     /// The override that is read: `(variable, value)` of the first non-empty of
     /// [`SKILLS_ROOT_ENV`], [`LEGACY_SKILLS_ROOT_ENV`] and [`SENPI_SKILLS_ROOT_ENV`].
     pub fn override_value(&self) -> Option<(&'static str, String)> {
-        [SKILLS_ROOT_ENV, LEGACY_SKILLS_ROOT_ENV, SENPI_SKILLS_ROOT_ENV]
-            .into_iter()
-            .find_map(|key| {
-                (self.env)(key)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| (key, value))
-            })
+        [
+            SKILLS_ROOT_ENV,
+            LEGACY_SKILLS_ROOT_ENV,
+            SENPI_SKILLS_ROOT_ENV,
+        ]
+        .into_iter()
+        .find_map(|key| {
+            (self.env)(key)
+                .filter(|value| !value.is_empty())
+                .map(|value| (key, value))
+        })
     }
 
     /// The bundled root. `option` (a directory handed in by code) always wins and is never

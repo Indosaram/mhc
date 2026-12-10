@@ -201,6 +201,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             "claim-receipt",
             maho_ultrawork::receipts::ReceiptCheckExtension::default(),
         ),
+        factory("fallback-architect", super::fallback_architect::extension()),
     ]
 }
 
@@ -214,16 +215,34 @@ fn builtin_comment_checker() -> maho_ext_pi_comment_checker::BuiltinCommentCheck
     maho_ext_pi_comment_checker::BuiltinCommentChecker::from_env(
         user_port_installed,
         Arc::new(move |cwd: &std::path::Path| {
-            maho_ext_pi_comment_checker::builtin::enabled_in(&maho_config::load_native(cwd, &env).view)
+            maho_ext_pi_comment_checker::builtin::enabled_in(
+                &maho_config::load_native(cwd, &env).view,
+            )
         }),
     )
 }
 
-fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
-    let legacy_child = env.contains_key("SENPI_TASK_MEMBER")
+/// Whether the process is a delegated child that must not arm the keyword engine from its own
+/// prompt (task-integration.md §11): a `maho-task` child (`MHC_TASK_ID` set, or
+/// `MHC_TASK_DEPTH` above 0) or a child marked by the legacy markers.
+fn delegated_child(env: &maho_config::Env) -> bool {
+    let task_id = env
+        .get(maho_task::settings::TASK_ID_ENV)
+        .is_some_and(|id| !id.trim().is_empty());
+    let nested = env
+        .get(maho_task::settings::DEPTH_ENV)
+        .and_then(|depth| depth.trim().parse::<u32>().ok())
+        .is_some_and(|depth| depth > 0);
+    task_id
+        || nested
+        || env.contains_key("SENPI_TASK_MEMBER")
         || env
             .get("OMO_SENPI_TASK_RPC_CHILD")
-            .is_some_and(|value| value == "1");
+            .is_some_and(|value| value == "1")
+}
+
+fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
+    let delegated = delegated_child(&env);
     factory(
         "ultrawork",
         maho_ultrawork::UltraworkExtension::default().with_keyword_policy(
@@ -231,7 +250,7 @@ fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
                 let options = maho_config::LoadOptions::new(cwd).with_env(env.clone());
                 maho_ultrawork::keyword_activation_allowed(&maho_config::load(&options).view)
             },
-            legacy_child,
+            delegated,
         ),
     )
 }
@@ -253,6 +272,10 @@ pub fn async_factories(factories: Vec<NativeExtensionFactory>) -> Vec<NativeAsyn
         .collect()
 }
 
+/// Builtin ids the settings selection filters besides senpi's builtins: the bundled `codemode`
+/// and the delegation factories (`task` with its addons, the worker-side `workpool`).
+const SELECTABLE_MIT_IDS: &[&str] = &["codemode", "task", "workpool"];
+
 /// senpi `getActiveBuiltinExtensionIds` (`resource-loader.ts`): the settings allowlist
 /// (`enabledBuiltinExtensions`) and denylist (`disabledBuiltinExtensions`) over the pinned builtin
 /// ids and the bundled `codemode` extension.
@@ -269,9 +292,12 @@ impl BuiltinExtensionSelection {
         }
     }
 
-    /// Whether `id` loads; ids outside senpi's builtin and bundled sets are never filtered.
+    /// Whether `id` loads; ids outside senpi's builtin and bundled sets are never filtered, except
+    /// the delegation factories `task` and `workpool` (task-integration.md §15).
     pub fn is_active(&self, id: &str) -> bool {
-        if !super::extension_registry::BUILTIN_EXTENSION_IDS.contains(&id) && id != "codemode" {
+        if !super::extension_registry::BUILTIN_EXTENSION_IDS.contains(&id)
+            && !SELECTABLE_MIT_IDS.contains(&id)
+        {
             return true;
         }
         self.enabled
@@ -1049,6 +1075,88 @@ mod mit_tests {
         }
     }
 
+    /// task-integration.md §11.2 tests 1-4.
+    #[test]
+    fn delegated_children_are_recognised_from_the_environment() {
+        let env = |pairs: &[(&str, &str)]| -> maho_config::Env {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(super::delegated_child(&env(&[("MHC_TASK_DEPTH", "1")])));
+        assert!(super::delegated_child(&env(&[("MHC_TASK_ID", "Fix")])));
+        assert!(!super::delegated_child(&env(&[])));
+        assert!(!super::delegated_child(&env(&[("MHC_TASK_DEPTH", "0")])));
+        assert!(!super::delegated_child(&env(&[("MHC_TASK_ID", " ")])));
+        assert!(super::delegated_child(&env(&[("SENPI_TASK_MEMBER", "")])));
+    }
+
+    /// task-integration.md §11.2 test 1 through a native prompt: a task child passes the keyword
+    /// through without a directive.
+    #[tokio::test]
+    async fn delegated_child_prompt_gets_no_keyword_directive() {
+        use maho_test_support::faux::{FauxResponse, FauxScript};
+        use maho_test_support::faux_session::FauxSession;
+
+        let home = tempfile::tempdir().expect("isolated config home");
+        let dir = home.path().join(".omo");
+        std::fs::create_dir(&dir).expect("create config directory");
+        std::fs::write(
+            dir.join("omo.jsonc"),
+            r#"{"[native]":{"keyword_detector":{"enabled_expansions":["ultrawork"]}}}"#,
+        )
+        .expect("write native keyword policy");
+        let env: maho_config::Env = [
+            ("HOME".into(), home.path().to_string_lossy().into_owned()),
+            ("MHC_TASK_DEPTH".into(), "1".into()),
+        ]
+        .into();
+        let result = FauxSession::new(FauxScript {
+            name: "delegated-keyword".into(),
+            prompt: "ulw review the session export".into(),
+            responses: vec![FauxResponse {
+                content: "Done.".into(),
+                stop_reason: "stop".into(),
+            }],
+        })
+        .with_native_extension(super::mit_keyword_factory(env))
+        .run_native()
+        .await
+        .expect("run the native keyword prompt");
+        let messages = result["messages"].as_array().expect("session messages");
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["customType"] == maho_ultrawork::DIRECTIVE_MESSAGE_TYPE)
+        );
+    }
+
+    /// task-integration.md §15.2 tests 1 and 2: the delegation factories follow the settings
+    /// selection; other MIT ids stay unfiltered.
+    #[test]
+    fn delegation_factories_are_selectable() {
+        let disabled = super::BuiltinExtensionSelection {
+            enabled: None,
+            disabled: vec!["task".into()],
+        };
+        assert!(!disabled.is_active("task"));
+        assert!(disabled.is_active("workpool"));
+        assert!(disabled.is_active("memory"));
+        let enabled = super::BuiltinExtensionSelection {
+            enabled: Some(vec!["task".into()]),
+            disabled: Vec::new(),
+        };
+        assert!(enabled.is_active("task"));
+        assert!(!enabled.is_active("workpool"));
+        assert!(enabled.is_active("memory"));
+        let default = super::BuiltinExtensionSelection {
+            enabled: None,
+            disabled: Vec::new(),
+        };
+        assert!(default.is_active("task") && default.is_active("workpool"));
+    }
+
     #[test]
     fn mit_profile_mounts_the_mit_extensions_in_order() {
         let paths: Vec<String> = super::mit_config_factories()
@@ -1088,8 +1196,8 @@ mod mit_tests {
                 "<builtin:onboarding>",
                 "<builtin:app-toolkits>",
                 "<builtin:ulw-loop>",
-                "<builtin:ulw-execute-continuation>",
-                "<builtin:claim-receipt>"
+                "<builtin:ulw-execute-continuation>",                "<builtin:claim-receipt>",
+                "<builtin:fallback-architect>"
             ]
         );
     }

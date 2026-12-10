@@ -3,7 +3,7 @@ mod download;
 pub mod install;
 mod layout;
 mod lease;
-mod manifest;
+pub(crate) mod manifest;
 mod pointer;
 pub mod release;
 mod retention;

@@ -18,6 +18,8 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "time", "macros", "test-util", "sync"] }
+# Records written by the task crate itself (task-integration.md §2.4 test 6).
+maho-task = { path = "../maho-task" }
 
 [lints]
 workspace = true

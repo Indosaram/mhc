@@ -32,6 +32,12 @@ pub const RECOMMENDED_DEFAULT_MODELS: &[(&str, ThinkingLevel)] = &[
     ("gpt-6.1-sol", ThinkingLevel::Medium),
     ("glm-5.3", ThinkingLevel::Max),
 ];
+/// Small, fast models for quick delegated work (the `fast` delegation lane), best first. Kept
+/// apart from [`RECOMMENDED_DEFAULT_MODELS`], which drives main-session recommendations.
+pub const RECOMMENDED_FAST_MODELS: &[(&str, ThinkingLevel)] = &[
+    ("gpt-6-luna", ThinkingLevel::Low),
+    ("claude-haiku-5-5", ThinkingLevel::Low),
+];
 const CLAUDE_PROVIDERS: &[&str] = &[
     "anthropic-subscription",
     "anthropic",
@@ -55,11 +61,10 @@ const GLM_PROVIDERS: &[&str] = &["zai-coding-plan", "opencode-go"];
 /// Providers serving a recommended model, best first (empty for an unknown id).
 pub fn ranked_providers(model_id: &str) -> &'static [&'static str] {
     match model_id {
-        "claude-opus-5-5" | "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5-5" => {
-            CLAUDE_PROVIDERS
-        }
+        "claude-opus-5-5" | "claude-fable-5-2" | "claude-fable-5-1" | "claude-fable-5-5"
+        | "claude-haiku-5-5" => CLAUDE_PROVIDERS,
         "kimi-k3.1-pro" => KIMI_PROVIDERS,
-        "gpt-6-astra" | "gpt-6.1-sol" => GPT_PROVIDERS,
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6-luna" => GPT_PROVIDERS,
         "glm-5.3" => GLM_PROVIDERS,
         _ => &[],
     }

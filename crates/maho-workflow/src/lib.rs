@@ -16,12 +16,14 @@
 //! - [`addon`]: the `maho-task` addon that registers the tool and command on top of the task
 //!   runner.
 //! - [`activity`]: the `omo-dag` footer status and wake source of this session's runs.
+//! - [`rpc`]: the `omo.dag.*` methods for external clients (task-integration.md §17.3).
 pub mod activity;
 pub mod addon;
 pub mod dag;
 pub mod definition;
 pub mod executor;
 pub mod graph;
+pub mod rpc;
 pub mod scheduler;
 pub mod scheduler_ops;
 pub mod settings;

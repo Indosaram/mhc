@@ -180,6 +180,7 @@ fn spawn_request(dir: &Path, id: &str, task: &str) -> SpawnRequest {
         owner_session: Some("test-session".to_owned()),
         root_session: Some("test-session".to_owned()),
         owner_kind: None,
+        options: Default::default(),
     }
 }
 

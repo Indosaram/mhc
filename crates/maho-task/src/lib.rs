@@ -1,7 +1,8 @@
 //! Delegated subagent tasks for mhc (MIT; see `PROVENANCE.md`).
 //!
-//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task` and `scout`,
-//! markdown files with YAML frontmatter, the `agents` config section), unique task ids, a
+//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task`, `scout` and the
+//! read-only `explore`, `librarian`, `plan-consultant`, `plan-reviewer`, markdown files with YAML
+//! frontmatter, the `agents` config section), built-in and configured categories, unique task ids, a
 //! concurrency limit, foreground and background runs whose results come back as a `<task-result>`
 //! envelope, and follow-up runs that continue a task in its own session. Children run as
 //! non-interactive `mhc -p` processes ([`runner::ProcessRunner`]); models come from
@@ -14,32 +15,45 @@ pub mod activity;
 pub mod agents;
 pub mod control;
 pub mod credentials;
+pub mod eval_handles;
 pub mod extension;
 pub mod ids;
 pub mod isolation;
+pub(crate) mod limits;
 pub mod manager;
 pub mod models;
+pub mod progress;
 pub mod record;
+pub mod render;
+pub mod rpc;
 pub mod runner;
 pub mod settings;
+pub mod skills;
 pub mod steering;
 pub mod summary;
 pub mod transport;
+pub mod usage;
+pub mod usage_hint;
+pub mod warnings;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
+pub use eval_handles::TaskEvalHandles;
 pub use extension::{
-    AddonCommand, AddonHandler, AddonTool, KILL_COMMAND, Notifier, TOOL_NAMES, TaskAddon,
-    TaskExtension, TaskScope,
+    AddonCommand, AddonHandler, AddonRpcHandler, AddonRpcMethod, AddonTool, HoldChange,
+    KILL_COMMAND, Notifier, RpcEmitter, TASK_FLAG, TOOL_NAMES, TaskAddon, TaskExtension, TaskScope,
 };
-pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
-pub use manager::{ChangeListener, SpawnRequest, TaskManager, TaskManagerOptions};
+pub use isolation::{IsolatedWorkspace, IsolationOverrides, TaskObserver, WorkspaceIsolation};
+pub use manager::{
+    ChangeListener, RecordListener, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
+    unique_listener_key,
+};
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};
 pub use runner::{CancelToken, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
 pub use settings::{Lineage, PARENT_SESSION_ENV, SpawnedBy, TaskSettings, current_spawned_by};
-pub use summary::{format_duration, format_result, format_result_envelope, status_line};
+pub use summary::{format_duration, format_result, format_result_envelope, status_line, task_row};
 pub use transport::{
     ChildCompletion, CompletionCapOptions, DEFAULT_COMPLETION_BATCH_LIMIT,
     DEFAULT_COMPLETION_TRANSPORT_LIMIT, MAX_COMPLETION_BATCH_LIMIT, MAX_COMPLETION_TRANSPORT_LIMIT,

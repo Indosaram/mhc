@@ -13,9 +13,10 @@ use crate::skills::{DirSkillResolver, skill_roots};
 use crate::state::codes;
 use crate::store::WorkflowStore;
 use crate::tool::{self, Caller, TOOL_NAME};
-use maho_ext_api::{ToolContent, ToolResult};
+use maho_ext_api::{DeliverAs, ToolContent, ToolResult};
 use maho_task::{
-    AddonCommand, AddonTool, TaskAddon, TaskManager, TaskRecord, TaskScope, TaskStatus,
+    AddonCommand, AddonRpcHandler, AddonRpcMethod, AddonTool, HoldChange, TaskAddon, TaskManager,
+    TaskRecord, TaskScope, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -263,6 +264,23 @@ fn caller(scope: &TaskScope) -> Caller {
 }
 
 impl TaskAddon for WorkflowAddon {
+    /// A held session pauses its active runs; the release resumes the runs the hold paused
+    /// (task-integration.md §6). Without a scheduler this process drives no run of the session.
+    fn session_hold(&self, scope: &TaskScope, change: HoldChange) {
+        let Some(scheduler) = existing_scheduler(&scope.manager().state().root) else {
+            return;
+        };
+        let caller = caller(scope);
+        match change {
+            HoldChange::Paused => {
+                scheduler.hold_pause(&caller);
+            }
+            HoldChange::Released => {
+                scheduler.hold_release(&caller);
+            }
+        }
+    }
+
     fn tools(&self) -> Vec<AddonTool> {
         let addon = self.clone();
         let handler: maho_task::AddonHandler =
@@ -270,8 +288,9 @@ impl TaskAddon for WorkflowAddon {
                 let addon = addon.clone();
                 Box::pin(async move {
                     let scheduler = addon.scheduler(&scope);
-                    let outcome =
-                        tool::run(&scheduler, &caller(&scope), &params, scope.notifier()).await;
+                    // Workflow notices stay follow-ups (task-integration.md §4).
+                    let notifier = scope.notifier_as(DeliverAs::FollowUp);
+                    let outcome = tool::run(&scheduler, &caller(&scope), &params, notifier).await;
                     Ok::<ToolResult, maho_ext_api::ToolError>(ToolResult {
                         content: vec![ToolContent::text(outcome.text)],
                         details: Some(outcome.details),
@@ -287,6 +306,46 @@ impl TaskAddon for WorkflowAddon {
             parameters: tool::parameters(),
             handler,
         }]
+    }
+
+    /// `omo.dag.*` for external clients (task-integration.md §17.3).
+    fn rpc_methods(&self) -> Vec<AddonRpcMethod> {
+        type Method = fn(&Arc<WorkflowScheduler>, &str, &Value, crate::rpc::Emitter) -> Value;
+        let methods: [(&str, Method); 4] = [
+            (crate::rpc::DAG_LIST, |scheduler, session, data, _| {
+                crate::rpc::list(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SNAPSHOT, |scheduler, session, data, _| {
+                crate::rpc::snapshot(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_HISTORY, |scheduler, session, data, _| {
+                crate::rpc::history(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SUBSCRIBE, crate::rpc::subscribe),
+        ];
+        methods
+            .into_iter()
+            .map(|(name, method)| {
+                let addon = self.clone();
+                let handler: AddonRpcHandler = Arc::new(move |scope, data, emit| {
+                    let answer = match scope {
+                        Some(scope) => {
+                            let scheduler = addon.scheduler(&scope);
+                            method(&scheduler, scope.session_id(), &data, emit)
+                        }
+                        None => crate::rpc::error(
+                            "unavailable",
+                            "no session with delegation tools is attached",
+                        ),
+                    };
+                    Box::pin(async move { answer })
+                });
+                AddonRpcMethod {
+                    name: name.to_owned(),
+                    handler,
+                }
+            })
+            .collect()
     }
 
     fn commands(&self) -> Vec<AddonCommand> {

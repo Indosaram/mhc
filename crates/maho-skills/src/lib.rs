@@ -16,6 +16,7 @@
 //! See `PROVENANCE.md` for the MIT sources.
 
 mod bare_command;
+mod bare_completion;
 pub mod claude_commands;
 pub mod commit_attribution;
 mod extension;
@@ -25,14 +26,15 @@ pub mod root;
 mod tool;
 
 pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+pub use bare_completion::{BareSkill, BareSkillCompletion, add_bare_items, bare_candidates};
 pub use claude_commands::ClaudeCompatExtension;
 pub use extension::SkillsExtension;
 pub use pointers::SkillPointerExtension;
 pub use prompt::filter_prompt;
 pub use root::{
     InvalidRoot, LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver,
-    SENPI_SKILLS_ROOT_ENV, SKILLS_ROOT_ENV, bundled_skills_root, bundled_skills_root_from, invalid_root_message,
-    validate_root,
+    SENPI_SKILLS_ROOT_ENV, SKILLS_ROOT_ENV, bundled_skills_root, bundled_skills_root_from,
+    invalid_root_message, validate_root,
 };
 pub use tool::{
     MAX_FILE_BYTES, SkillToolOutcome, TOOL_NAME, detail_text, list_text, run_skill_tool,

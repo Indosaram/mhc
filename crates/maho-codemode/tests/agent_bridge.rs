@@ -58,6 +58,14 @@ async fn isolation_cache_is_shared_by_executor_not_cell() {
     );
 }
 async fn invoke(args: Value, fixture: &Fixture) -> Result<Value, AgentBridgeError> {
+    invoke_with(args, fixture, None, None).await
+}
+async fn invoke_with(
+    args: Value,
+    fixture: &Fixture,
+    tools: Option<&[EvalSchemaToolInfo]>,
+    emit_status: Option<AgentStatusEmitter>,
+) -> Result<Value, AgentBridgeError> {
     AgentBridge::default()
         .run(
             &args,
@@ -65,13 +73,110 @@ async fn invoke(args: Value, fixture: &Fixture) -> Result<Value, AgentBridgeErro
                 call_id: "call",
                 task_tool_name: "task",
                 executor: fixture,
-                tools: None,
+                tools,
                 execute_options: ExecuteToolOptions::default(),
-                emit_status: None,
+                emit_status,
             },
         )
         .await
 }
+/// A `task` tool whose schema lists exactly `properties`.
+fn task_schema(properties: &[&str]) -> Vec<EvalSchemaToolInfo> {
+    let properties = properties
+        .iter()
+        .map(|name| ((*name).to_owned(), json!({})))
+        .collect::<serde_json::Map<_, _>>();
+    vec![EvalSchemaToolInfo {
+        name: "task".into(),
+        exposure: None,
+        eval_only: None,
+        description: None,
+        parameters: Some(json!({"properties": properties})),
+        kernel_prelude: None,
+    }]
+}
+
+#[tokio::test]
+async fn given_agent_options_when_bridged_then_the_task_tool_gets_its_canonical_argument_names() {
+    let fixture = fixture("ok", json!({}));
+    let tools = task_schema(&["task", "agent", "background", "model", "name"]);
+    invoke_with(
+        json!({"prompt":"p","agent":"explore","label":"L","model":"m/x"}),
+        &fixture,
+        Some(&tools),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.calls.lock().unwrap()[0],
+        json!({"task":"p","background":false,"agent":"explore","model":"m/x","name":"L"})
+    );
+}
+
+#[tokio::test]
+async fn given_no_tools_in_schema_when_tools_requested_then_dropped_with_one_warning() {
+    let fixture = fixture("ok", json!({}));
+    let tools = task_schema(&["task", "agent", "background", "model", "name"]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&events);
+    invoke_with(
+        json!({"prompt":"p","tools":["a"]}),
+        &fixture,
+        Some(&tools),
+        Some(Arc::new(move |event| seen.lock().unwrap().push(event))),
+    )
+    .await
+    .unwrap();
+    assert!(fixture.calls.lock().unwrap()[0].get("tools").is_none());
+    let warnings = events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["warning"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("tools"), "{}", warnings[0]);
+}
+
+#[tokio::test]
+async fn given_a_task_id_and_epoch_when_a_handle_is_requested_then_any_task_id_shape_is_accepted() {
+    let value = invoke(
+        json!({"prompt":"p","handle":true}),
+        &fixture("started", json!({"task_id":"FixBug-2","run_epoch":1})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["id"], "FixBug-2");
+    assert_eq!(value["handle"], "agent://FixBug-2");
+    assert_eq!(value["run_epoch"], 1);
+    for details in [
+        json!({"task_id":"bad id!","run_epoch":1}),
+        json!({"task_id":"FixBug-2","run_epoch":0}),
+    ] {
+        assert_eq!(
+            invoke(json!({"prompt":"p","handle":true}), &fixture("x", details))
+                .await
+                .unwrap_err()
+                .code(),
+            Some("invalid_task_handle")
+        );
+    }
+}
+
+#[tokio::test]
+async fn given_a_final_answer_in_details_when_a_schema_is_set_then_data_is_parsed_from_it() {
+    let fixture = fixture(
+        "<task-result id=\"T\" status=\"completed\">\n{\"a\":1}\n</task-result>",
+        json!({"task_id":"T","run_epoch":1,"result":"{\"a\":1}","status":"completed"}),
+    );
+    let value = invoke(json!({"prompt":"p","schema":{}}), &fixture)
+        .await
+        .unwrap();
+    assert_eq!(value["data"], json!({"a":1}));
+    assert_eq!(value["text"], "{\"a\":1}");
+}
+
 #[tokio::test]
 async fn schema_mapping_and_json_parsing() {
     let fixture = fixture("{\"answer\":42}", json!({}));
@@ -79,7 +184,7 @@ async fn schema_mapping_and_json_parsing() {
     assert_eq!(value["data"], json!({"answer":42}));
     assert_eq!(
         fixture.calls.lock().unwrap()[0],
-        json!({"prompt":"solve\n\nRespond ONLY with JSON matching this JSON-Schema:\n{\"type\":\"object\"}","subagent_type":"reviewer","model":"slow","name":"lane","run_in_background":false})
+        json!({"task":"solve\n\nRespond ONLY with JSON matching this JSON-Schema:\n{\"type\":\"object\"}","agent":"reviewer","model":"slow","name":"lane","background":false})
     );
 }
 #[tokio::test]
@@ -118,7 +223,7 @@ async fn valid_handle_comes_from_details_not_prose() {
 }
 #[tokio::test]
 async fn integral_float_epoch_preserves_valid_task_handle() {
-    for epoch in [json!(0.0), json!(3.0)] {
+    for epoch in [json!(1.0), json!(3.0)] {
         let fixture = fixture("ok", json!({"task_id":"st_ab","run_epoch":epoch}));
         let value = invoke(json!({"prompt":"x","handle":true}), &fixture)
             .await
@@ -126,7 +231,7 @@ async fn integral_float_epoch_preserves_valid_task_handle() {
         assert_eq!(value["handle"], "agent://st_ab");
         assert_eq!(value["run_epoch"], epoch);
     }
-    for epoch in [json!(-1.0), json!(0.5)] {
+    for epoch in [json!(-1.0), json!(0.5), json!(0.0)] {
         assert_eq!(
             invoke(
                 json!({"prompt":"x","handle":true}),
@@ -143,9 +248,9 @@ async fn integral_float_epoch_preserves_valid_task_handle() {
 async fn invalid_handle_and_task_error_rejected() {
     for details in [
         json!({}),
-        json!({"task_id":"st_AB","run_epoch":0}),
+        json!({"task_id":"bad id!","run_epoch":1}),
         json!({"task_id":"st_ab","run_epoch":-1}),
-        json!({"task_id":"st_ab","run_epoch":0,"isError":true}),
+        json!({"task_id":"st_ab","run_epoch":1,"isError":true}),
     ] {
         assert_eq!(
             invoke(
@@ -163,7 +268,7 @@ async fn invalid_handle_and_task_error_rejected() {
 async fn unapplied_foreground_isolation_fails_but_handle_preserves_it() {
     let fixture = fixture(
         "{}",
-        json!({"task_id":"st_ab","run_epoch":0,"isolation":{"changes_applied":false,"patch_path":"/artifact/task.patch"}}),
+        json!({"task_id":"st_ab","run_epoch":1,"isolation":{"changes_applied":false,"patch_path":"/artifact/task.patch"}}),
     );
     assert_eq!(
         invoke(json!({"prompt":"x"}), &fixture)
@@ -185,14 +290,7 @@ async fn advertised_isolation_and_progress_forwarded() {
         "ok",
         json!({"task_id":"st_ab","status":"completed","subagent_type":"reviewer"}),
     );
-    let tools = vec![EvalSchemaToolInfo {
-        name: "task".into(),
-        exposure: None,
-        eval_only: None,
-        description: None,
-        parameters: Some(json!({"properties":{"isolated":{}}})),
-        kernel_prelude: None,
-    }];
+    let tools = task_schema(&["isolated", "apply", "merge"]);
     let events = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&events);
     AgentBridge::default()
@@ -235,13 +333,19 @@ async fn forwards_requested_kernel_tool_names_and_still_denies_unknown_arguments
         invoke(json!({"prompt":"x","extra":true}), &fixture).await,
         Err(AgentBridgeError::Arguments(_))
     ));
-    let value = invoke(json!({"prompt":"x","tools":["lookup","pair"]}), &fixture)
-        .await
-        .unwrap();
+    let tools = task_schema(&["tools"]);
+    let value = invoke_with(
+        json!({"prompt":"x","tools":["lookup","pair"]}),
+        &fixture,
+        Some(&tools),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(value, json!({"text":"ok"}));
     assert_eq!(
         *fixture.calls.lock().unwrap(),
-        [json!({"prompt":"x","run_in_background":false,"tools":["lookup","pair"]})]
+        [json!({"task":"x","background":false,"tools":["lookup","pair"]})]
     );
 }
 

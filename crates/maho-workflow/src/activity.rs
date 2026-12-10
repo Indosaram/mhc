@@ -6,7 +6,7 @@ use crate::scheduler::WorkflowScheduler;
 use crate::state::{NodeState, RunStatus, WorkflowRun};
 use maho_ext_api::BackgroundTaskStatus;
 use maho_task::activity::{ActivitySnapshot, ActivitySource, ActivityUnit, WakeItem};
-use maho_task::{ChangeListener, TaskManager, TaskScope};
+use maho_task::{ChangeListener, TaskManager, TaskRecord, TaskScope, unique_listener_key};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -58,7 +58,7 @@ struct Bound {
     session_id: String,
     root: PathBuf,
     manager: Arc<TaskManager>,
-    task_listener: u64,
+    task_listener: String,
     changed: ChangeListener,
     scheduler: Option<(Arc<WorkflowScheduler>, u64)>,
 }
@@ -83,7 +83,12 @@ impl ActivitySource for DagActivity {
     fn bind(&self, session_id: &str, changed: ChangeListener) {
         self.unbind();
         let manager = self.scope.for_session(session_id).manager();
-        let task_listener = manager.add_change_listener(Arc::clone(&changed));
+        let task_listener = unique_listener_key("dag-activity");
+        let wake = Arc::clone(&changed);
+        manager.set_change_listener(
+            &task_listener,
+            Some(Arc::new(move |_record: &TaskRecord| wake())),
+        );
         *lock(&self.bound) = Some(Bound {
             session_id: session_id.to_owned(),
             root: manager.state().root.clone(),
@@ -96,7 +101,9 @@ impl ActivitySource for DagActivity {
 
     fn unbind(&self) {
         if let Some(bound) = lock(&self.bound).take() {
-            bound.manager.remove_change_listener(bound.task_listener);
+            bound
+                .manager
+                .set_change_listener(&bound.task_listener, None);
             if let Some((scheduler, listener)) = bound.scheduler {
                 scheduler.remove_save_listener(listener);
             }

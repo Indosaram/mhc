@@ -49,6 +49,10 @@ pub enum PoolEvent {
     Released {
         session: String,
     },
+    /// A pool's record changed through a yield, `close` or `cancel` in this process.
+    Changed {
+        pool_id: String,
+    },
 }
 
 /// Validated `create` input.
@@ -516,6 +520,9 @@ impl PoolEngine {
             if record.status == PoolStatus::Open {
                 record.status = PoolStatus::Closing;
                 self.commit(&mut record)?;
+                self.emit(vec![PoolEvent::Changed {
+                    pool_id: pool_id.to_owned(),
+                }]);
             }
             record
         };
@@ -554,6 +561,9 @@ impl PoolEngine {
             self.commit(&mut record)?;
             (record, cancel)
         };
+        self.emit(vec![PoolEvent::Changed {
+            pool_id: pool_id.to_owned(),
+        }]);
         if let Some(host) = &self.inner.host {
             for task_id in cancel {
                 host.cancel(&task_id);
@@ -627,7 +637,7 @@ impl PoolEngine {
         results: &[Value],
     ) -> Result<Vec<Value>, PoolError> {
         let owner = self.inner.host.is_some();
-        let receipts = {
+        let (receipts, changed) = {
             let _io = lock(&self.inner.io);
             let mut record = self
                 .inner
@@ -766,9 +776,14 @@ impl PoolEngine {
             if changed {
                 self.commit(&mut record)?;
             }
-            receipts
+            (receipts, changed)
         };
         if owner {
+            if changed {
+                self.emit(vec![PoolEvent::Changed {
+                    pool_id: pool_id.to_owned(),
+                }]);
+            }
             self.maybe_deliver(pool_id, Flush::Auto);
         }
         Ok(receipts)

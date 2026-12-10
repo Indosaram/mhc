@@ -5,15 +5,19 @@
 use crate::agents::AgentDefinition;
 use crate::credentials::{CredentialFailure, annotate, classify, split_model};
 use crate::ids::{IdAllocator, name_from_task};
-use crate::isolation::{TaskObserver, WorkspaceIsolation};
+use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
     OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
 use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
-use crate::steering::{ACT_ON_RECEIVED, Admission, Transcript, read_transcript};
+use crate::steering::{
+    ACT_ON_RECEIVED, Admission, RunEnd, Transcript, last_run_end, read_transcript, session_file,
+};
 use crate::summary::format_result;
+use crate::transport::SettledBatcher;
+use crate::usage::{REFRESH_INTERVAL, UsageTracker};
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,6 +27,10 @@ use std::time::Duration;
 /// Follow-up message of a resume that names none.
 pub const DEFAULT_RESUME_PROMPT: &str =
     "Continue the task where you stopped and finish it. Reply with the final result.";
+
+/// How often a re-attached child (started by an ended process of this session) is checked for
+/// exit. Children started here are awaited without polling.
+const REATTACH_CHECK: Duration = Duration::from_secs(1);
 
 /// Called with the record and its `<task-result>` envelope when a background run settles.
 pub type SettledCallback = Arc<dyn Fn(&TaskRecord, &str) + Send + Sync>;
@@ -34,9 +42,12 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
 
-/// Told that a task record (status, pid, or the run it belongs to) may have changed, or that a
-/// settled run finished its delivery. It runs on the writing thread, possibly while the record lock
-/// is held: a listener only schedules work (wakes a task) and never calls back into the manager.
+/// Told about a task record this manager wrote (status, pid, counters, a new run) and once more when a
+/// settled run finished its delivery. Listeners run on the writing thread with no manager lock held;
+/// a listener only schedules work (wakes a task, republishes a value) and never blocks.
+pub type RecordListener = Arc<dyn Fn(&TaskRecord) + Send + Sync>;
+
+/// A plain "something may have changed" wake callback (activity sources, scheduler saves).
 pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
 pub struct TaskManagerOptions {
@@ -75,6 +86,65 @@ pub struct SpawnRequest {
     pub root_session: Option<String>,
     /// The feature that starts the task (`None` = a plain `task` call).
     pub owner_kind: Option<OwnerKind>,
+    /// The optional `task` parameters of task-integration.md §9.
+    pub options: TaskOptions,
+}
+
+/// Optional parts of a [`SpawnRequest`] (the `task` tool's `description`, `task_summary`,
+/// `load_skills`, `tools`, `apply` and `merge` parameters).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskOptions {
+    /// One-line description recorded instead of the first line of the task.
+    pub description: Option<String>,
+    /// Very short label for tight spaces.
+    pub task_summary: Option<String>,
+    /// Tool allowlist of the child, already reconciled with the agent definition.
+    pub tools: Option<Vec<String>>,
+    /// The `load_skills` block prepended to the first prompt (materialized once at spawn).
+    pub skill_prefix: String,
+    /// Per-task isolation overrides.
+    pub isolation: IsolationOverrides,
+}
+
+/// Longest kept `description`, in characters.
+pub const DESCRIPTION_CHARS: usize = 120;
+/// Longest kept `task_summary`, in characters.
+pub const SUMMARY_CHARS: usize = 60;
+
+/// Longest description taken from a `task_summary`, in characters, ellipsis included
+/// (delegation-defaults.md §3.2).
+pub const SUMMARY_DESCRIPTION_CHARS: usize = 80;
+
+/// `text` trimmed and cut to `max` characters; `None` when empty.
+fn clipped(text: Option<&str>, max: usize) -> Option<String> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(max).collect())
+}
+
+/// The description a task is recorded with: the `description` parameter, else the `task_summary`
+/// (cut with an ellipsis past [`SUMMARY_DESCRIPTION_CHARS`]), else the first line of the task.
+fn describe(options: &TaskOptions, task: &str) -> String {
+    if let Some(description) = clipped(options.description.as_deref(), DESCRIPTION_CHARS) {
+        return description;
+    }
+    if let Some(summary) = clipped(options.task_summary.as_deref(), usize::MAX) {
+        if summary.chars().count() <= SUMMARY_DESCRIPTION_CHARS {
+            return summary;
+        }
+        let mut cut: String = summary
+            .chars()
+            .take(SUMMARY_DESCRIPTION_CHARS - 1)
+            .collect();
+        cut.push('\u{2026}');
+        return cut;
+    }
+    task.lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(DESCRIPTION_CHARS)
+        .collect()
 }
 
 struct Live {
@@ -109,8 +179,23 @@ pub struct TaskManager {
     slots: Option<Arc<tokio::sync::Semaphore>>,
     on_settled: Mutex<Option<SettledCallback>>,
     on_settled_ack: Mutex<Option<SettledAckCallback>>,
-    listeners: Mutex<Vec<(u64, ChangeListener)>>,
-    next_listener: std::sync::atomic::AtomicU64,
+    /// Record listeners by key (a key set again replaces its listener).
+    listeners: Mutex<HashMap<String, RecordListener>>,
+    /// `Some(sequence)` while the owning session is held (task-integration.md §6).
+    hold: tokio::sync::watch::Sender<Option<u64>>,
+    /// The delivery batcher of this manager, once a session sender is bound.
+    batcher: Mutex<Option<Arc<SettledBatcher>>>,
+    /// Agents whose settled tasks are not continued (`resumable: false`).
+    single_run_agents: Mutex<Vec<String>>,
+}
+
+/// A listener key no other owner uses, for listeners added and removed by the same owner
+/// ([`TaskManager::set_change_listener`]).
+#[must_use]
+pub fn unique_listener_key(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}:{id}")
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -172,31 +257,37 @@ impl TaskManager {
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
             listeners: Mutex::default(),
-            next_listener: std::sync::atomic::AtomicU64::new(0),
+            hold: tokio::sync::watch::channel(None).0,
+            batcher: Mutex::default(),
+            single_run_agents: Mutex::default(),
         })
     }
 
-    /// Adds a change listener (see [`ChangeListener`]); returns its id for
-    /// [`TaskManager::remove_change_listener`].
-    pub fn add_change_listener(&self, listener: ChangeListener) -> u64 {
-        let id = self
-            .next_listener
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        lock(&self.listeners).push((id, listener));
-        id
+    /// Sets the agents whose settled tasks [`TaskManager::resume`] refuses to continue.
+    pub fn set_single_run_agents(&self, agents: Vec<String>) {
+        *lock(&self.single_run_agents) = agents;
     }
 
-    pub fn remove_change_listener(&self, id: u64) {
-        lock(&self.listeners).retain(|(listener, _)| *listener != id);
+    /// Sets (or with `None` removes) the record listener stored under `key` (see
+    /// [`RecordListener`]). Owners that add and remove their own listener use
+    /// [`unique_listener_key`].
+    pub fn set_change_listener(&self, key: &str, listener: Option<RecordListener>) {
+        let mut listeners = lock(&self.listeners);
+        match listener {
+            Some(listener) => {
+                listeners.insert(key.to_owned(), listener);
+            }
+            None => {
+                listeners.remove(key);
+            }
+        }
     }
 
-    fn changed(&self) {
-        let listeners: Vec<ChangeListener> = lock(&self.listeners)
-            .iter()
-            .map(|(_, listener)| Arc::clone(listener))
-            .collect();
+    /// Tells the listeners about a written record (called with no manager lock held).
+    fn changed(&self, record: &TaskRecord) {
+        let listeners: Vec<RecordListener> = lock(&self.listeners).values().cloned().collect();
         for listener in listeners {
-            listener();
+            listener(record);
         }
     }
 
@@ -233,13 +324,15 @@ impl TaskManager {
     /// Saves `record`, keeping the pending list stored on disk (the pending list is only changed
     /// through [`TaskManager::update`]).
     fn persist(&self, record: &TaskRecord) {
-        let _io = lock(&self.io);
         let mut record = record.clone();
-        if let Some(stored) = self.options.state.load(&record.id) {
-            record.pending_messages = stored.pending_messages;
+        {
+            let _io = lock(&self.io);
+            if let Some(stored) = self.options.state.load(&record.id) {
+                record.pending_messages = stored.pending_messages;
+            }
+            let _ = self.options.state.save(&record);
         }
-        let _ = self.options.state.save(&record);
-        self.changed();
+        self.changed(&record);
     }
 
     /// Loads, changes and saves the record of `id` under the record lock.
@@ -251,18 +344,21 @@ impl TaskManager {
         id: &str,
         change: impl FnOnce(&mut TaskRecord) -> T,
     ) -> Result<(TaskRecord, T), String> {
-        let _io = lock(&self.io);
-        let mut record = self
-            .options
-            .state
-            .load(id)
-            .ok_or_else(|| format!("Unknown task \"{id}\""))?;
-        let value = change(&mut record);
-        self.options
-            .state
-            .save(&record)
-            .map_err(|error| format!("cannot save the task record: {error}"))?;
-        self.changed();
+        let (record, value) = {
+            let _io = lock(&self.io);
+            let mut record = self
+                .options
+                .state
+                .load(id)
+                .ok_or_else(|| format!("Unknown task \"{id}\""))?;
+            let value = change(&mut record);
+            self.options
+                .state
+                .save(&record)
+                .map_err(|error| format!("cannot save the task record: {error}"))?;
+            (record, value)
+        };
+        self.changed(&record);
         Ok((record, value))
     }
 
@@ -282,6 +378,214 @@ impl TaskManager {
     /// Sets the delivery callback whose returned ack is awaited before waiters wake.
     pub fn set_on_settled_ack(&self, callback: Option<SettledAckCallback>) {
         *lock(&self.on_settled_ack) = callback;
+    }
+
+    /// The delivery batcher of this manager (created on first use).
+    pub(crate) fn settled_batcher(&self) -> Arc<SettledBatcher> {
+        Arc::clone(
+            lock(&self.batcher)
+                .get_or_insert_with(|| Arc::new(SettledBatcher::new(self.hold.subscribe()))),
+        )
+    }
+
+    /// Holds the owning session at pause `sequence` (task-integration.md §6): queued runs do not
+    /// start and settled results stay queued until [`TaskManager::release`]. Running children keep
+    /// running.
+    pub fn hold(&self, sequence: u64) {
+        self.hold.send_modify(|held| {
+            *held = Some(held.map_or(sequence, |current| current.max(sequence)));
+        });
+        self.announce_active();
+    }
+
+    /// Ends the hold when `sequence` is not older than it; returns whether it ended. Queued runs
+    /// start and the results kept during the hold go out together.
+    pub fn release(&self, sequence: u64) -> bool {
+        let released = self.hold.send_if_modified(|held| match *held {
+            Some(current) if sequence >= current => {
+                *held = None;
+                true
+            }
+            _ => false,
+        });
+        if released {
+            self.announce_active();
+        }
+        released
+    }
+
+    /// Tells the listeners about each active record: a hold change moves them between running or
+    /// queued and paused (task-integration.md §1.3) without any record write.
+    fn announce_active(&self) {
+        for record in self.options.state.load_all() {
+            if record.status.is_active() {
+                self.changed(&record);
+            }
+        }
+    }
+
+    /// Whether the owning session is held.
+    pub fn is_held(&self) -> bool {
+        self.hold.borrow().is_some()
+    }
+
+    /// Records that the parent durably recorded the results of the settled tasks `ids`.
+    pub(crate) fn mark_delivered(&self, ids: &[String]) {
+        let at = now_ms();
+        for id in ids {
+            let _ = self.update(id, |record| {
+                // A run that already started again reports its own result later.
+                if !record.status.is_active() && record.delivered_at_ms.is_none() {
+                    record.delivered_at_ms = Some(at);
+                }
+            });
+        }
+    }
+
+    /// Moves the active foreground task `id` to the background (task-integration.md §8): its
+    /// result is then delivered as a message when it settles. Returns `false` when it already
+    /// settled (its result is read inline).
+    pub fn promote(&self, id: &str) -> bool {
+        self.update(id, |record| {
+            let active = record.status.is_active();
+            if active {
+                record.background = true;
+            }
+            active
+        })
+        .is_ok_and(|(_, active)| active)
+    }
+
+    /// Picks up what an ended process of `session` left in this state directory
+    /// (task-integration.md §5): children still running are re-attached (when
+    /// `task.resume_children` allows it) and delivered when they exit; runs whose child is gone are
+    /// settled from the child's transcript; every settled background result the parent never
+    /// recorded is delivered, all in one batch. Returns the ids handed to delivery now.
+    pub fn recover(self: &Arc<Self>, session: &str) -> Vec<String> {
+        let resume_children = self.options.settings.resume_children;
+        let sessions = self.options.state.sessions_dir();
+        let mut found = Vec::new();
+        for record in self.options.state.load_all() {
+            if record.owner_session.as_deref() != Some(session) || self.is_live(&record.id) {
+                continue;
+            }
+            let record = if record.status.is_active() {
+                let alive = record.status == TaskStatus::Running && is_task_child(&record);
+                if alive && resume_children {
+                    self.reattach(record);
+                    continue;
+                }
+                let settled = self.update(&record.id, |stored| {
+                    // The tool call that waited on a foreground run ended with its process: the
+                    // result can only come back as a message now.
+                    stored.background = true;
+                    if alive {
+                        stored.status = TaskStatus::Interrupted;
+                        stored.finished_at_ms.get_or_insert_with(now_ms);
+                    } else {
+                        settle_orphan(stored, &sessions);
+                    }
+                });
+                match settled {
+                    Ok((settled, ())) => settled,
+                    Err(_) => continue,
+                }
+            } else {
+                record
+            };
+            if record.awaits_delivery() {
+                found.push(record);
+            }
+        }
+        self.deliver_found(&found);
+        found.into_iter().map(|record| record.id).collect()
+    }
+
+    /// Hands `records` to delivery as one batch (or to the plain callback when no batcher is
+    /// bound).
+    fn deliver_found(&self, records: &[TaskRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let batcher = lock(&self.batcher).clone();
+        if let Some(batcher) = batcher {
+            // Nobody waits on these results: the acks are not needed.
+            drop(batcher.submit_records(records));
+            return;
+        }
+        let callback = lock(&self.on_settled).clone();
+        if let Some(callback) = callback {
+            for record in records {
+                callback(record, &self.envelope(record));
+            }
+        }
+    }
+
+    /// Follows the running child of `record`, started by an ended process, until it exits; then
+    /// settles it from its transcript and delivers its result. While followed it is live here, so
+    /// waits, cancels and counts treat it like a run started by this process.
+    fn reattach(self: &Arc<Self>, record: TaskRecord) {
+        let cancel = CancelToken::default();
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&self.live).insert(
+            record.id.clone(),
+            Live {
+                cancel: cancel.clone(),
+                done: done_rx,
+                generation,
+            },
+        );
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            let id = record.id.clone();
+            let mut check = tokio::time::interval(REATTACH_CHECK);
+            let mut stopping = false;
+            while child_alive(&record).await {
+                if stopping {
+                    check.tick().await;
+                    continue;
+                }
+                tokio::select! {
+                    _ = check.tick() => {}
+                    () = cancel.cancelled() => {
+                        stopping = true;
+                        if let Some(pid) = record.pid {
+                            terminate(pid);
+                        }
+                    }
+                }
+            }
+            let reason = lock(&manager.cancelling).get(&id).cloned().flatten();
+            let sessions = manager.options.state.sessions_dir();
+            let settled = manager.update(&id, |stored| {
+                stored.background = true;
+                if stopping {
+                    stored.status = TaskStatus::Cancelled;
+                    stored.pending_messages.clear();
+                    stored.finished_at_ms = Some(now_ms());
+                    if reason.is_some() {
+                        stored.error.clone_from(&reason);
+                    }
+                } else {
+                    settle_orphan(stored, &sessions);
+                }
+            });
+            if let Ok((settled, ())) = settled {
+                manager.deliver(&settled).await;
+            }
+            lock(&manager.cancelling).remove(&id);
+            {
+                let mut live = lock(&manager.live);
+                if live
+                    .get(&id)
+                    .is_some_and(|entry| entry.generation == generation)
+                {
+                    live.remove(&id);
+                }
+            }
+            let _ = done_tx.send(true);
+        });
     }
 
     fn is_live(&self, id: &str) -> bool {
@@ -362,7 +666,10 @@ impl TaskManager {
                 Err(error) => return Err(format!("cannot reserve task id {candidate}: {error}")),
             }
         };
-        let mut system = request.agent.system_prompt.clone();
+        let mut system = request
+            .agent
+            .system_prompt
+            .replace(crate::agents::DATE_PLACEHOLDER, &crate::agents::today());
         if let Some(append) = request.choice.prompt_append.as_deref() {
             system.push_str("\n\n");
             system.push_str(append);
@@ -380,14 +687,7 @@ impl TaskManager {
         let record = TaskRecord {
             id: id.clone(),
             agent: request.agent.name.clone(),
-            description: request
-                .task
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(120)
-                .collect(),
+            description: describe(&request.options, &request.task),
             status: TaskStatus::Queued,
             model: request.choice.model.clone(),
             thinking: request.choice.thinking.clone(),
@@ -403,7 +703,11 @@ impl TaskManager {
             finished_at_ms: None,
             changed_files: Vec::new(),
             hook_notes: Vec::new(),
-            tools: request.agent.tools.clone(),
+            tools: request
+                .options
+                .tools
+                .clone()
+                .or_else(|| request.agent.tools.clone()),
             exclude_tools: exclude,
             isolated: request.isolated,
             group: request.group.clone(),
@@ -416,20 +720,34 @@ impl TaskManager {
             dropped_providers: Vec::new(),
             pid_started_at_ms: None,
             owner_kind: request.owner_kind,
+            cost_usd: None,
+            turns: None,
+            tool_calls: None,
+            input_tokens: None,
+            output_tokens: None,
+            activity: None,
+            delivered_at_ms: None,
+            task_summary: clipped(request.options.task_summary.as_deref(), SUMMARY_CHARS),
+            isolation_apply: request.options.isolation.apply,
+            isolation_merge: request.options.isolation.merge.clone(),
         };
         state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
-        let prompt = compose_prompt(request.context.as_deref(), &request.task);
+        let prompt = format!(
+            "{}{}",
+            request.options.skill_prefix,
+            compose_prompt(request.context.as_deref(), &request.task)
+        );
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
-        self.changed();
+        self.changed(&record);
         Ok(record)
     }
 
     /// Runs a finished task again in its own session with a follow-up `prompt`.
     ///
     /// # Errors
-    /// Unknown id, or the task is still active.
+    /// Unknown id, the task is still active, or its agent's tasks are not continued.
     pub fn resume(
         self: &Arc<Self>,
         id: &str,
@@ -452,6 +770,12 @@ impl TaskManager {
                 "Task \"{id}\" ran isolated and cannot be resumed here"
             ));
         }
+        if lock(&self.single_run_agents).contains(&record.agent) {
+            return Err(format!(
+                "Task \"{id}\" ran agent {} whose tasks are not continued; start a fresh task instead",
+                record.agent
+            ));
+        }
         let prompt = prompt
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -472,8 +796,28 @@ impl TaskManager {
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
         self.launch(record.clone(), texts.join("\n\n"), None);
-        self.changed();
+        self.changed(&record);
         Ok(record)
+    }
+
+    /// The text of `record`'s current run, one entry per line: the child's session (latest run),
+    /// else the final answer once settled, else the tail of the stderr log.
+    pub fn run_transcript(&self, record: &TaskRecord) -> Vec<String> {
+        let state = &self.options.state;
+        let session = crate::steering::session_file(&state.sessions_dir(), &record.session_id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| crate::steering::run_lines(&text))
+            .filter(|lines| !lines.is_empty());
+        if let Some(lines) = session {
+            return lines;
+        }
+        let output = state.read_output(&record.id);
+        let text = if !record.status.is_active() && !output.trim().is_empty() {
+            output
+        } else {
+            state.read_log_tail(&record.id, 64 * 1024)
+        };
+        text.lines().map(str::to_owned).collect()
     }
 
     /// The child's transcript of `record`'s session (`None` = not found or unreadable).
@@ -615,7 +959,7 @@ impl TaskManager {
             }
             // The run is over only now that its delivery was handed over: wake sources drain here,
             // never before the message that wakes the parent (task-integration.md §3.3).
-            manager.changed();
+            manager.changed(&settled);
             let _ = done_tx.send(true);
         });
     }
@@ -646,6 +990,11 @@ impl TaskManager {
         mut notes: Vec<String>,
     ) -> (TaskRecord, String) {
         let state = &self.options.state;
+        // A held session starts no queued run until it is released (task-integration.md §6).
+        tokio::select! {
+            () = released(self.hold.subscribe()) => {}
+            () = cancel.cancelled() => {}
+        }
         let permit = match &self.slots {
             Some(slots) => {
                 let slots = Arc::clone(slots);
@@ -656,7 +1005,20 @@ impl TaskManager {
             }
             None => None,
         };
+        // Process-wide, per-provider and per-model bounds (task-integration.md §16), always taken
+        // in the same order so two runs never wait on each other's pools.
+        let mut pools = Vec::new();
+        for pool in crate::limits::pools_for(&self.options.settings, record.model.as_deref()) {
+            if cancel.is_cancelled() {
+                break;
+            }
+            tokio::select! {
+                permit = pool.acquire_owned() => pools.extend(permit.ok()),
+                () = cancel.cancelled() => {}
+            }
+        }
         if cancel.is_cancelled() {
+            drop(pools);
             let settled = self.finish(
                 record,
                 &RunOutcome {
@@ -672,6 +1034,8 @@ impl TaskManager {
             // The first run of a queued task carries the messages sent while it waited.
             let _io = lock(&self.io);
             if let Some(stored) = state.load(&record.id) {
+                // Promoted to the background while it waited (task-integration.md §8).
+                record.background |= stored.background;
                 let texts: Vec<String> = stored
                     .pending_messages
                     .into_iter()
@@ -683,9 +1047,10 @@ impl TaskManager {
             }
             record.pending_messages.clear();
             record.status = TaskStatus::Running;
+            record.reset_run_usage();
             let _ = state.save(&record);
-            self.changed();
         }
+        self.changed(&record);
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
@@ -694,7 +1059,11 @@ impl TaskManager {
         if record.isolated
             && let Some(isolation) = &self.options.isolation
         {
-            match isolation.prepare(&record.id, &record.cwd).await {
+            let overrides = IsolationOverrides::of(&record);
+            match isolation
+                .prepare_with(&record.id, &record.cwd, &overrides)
+                .await
+            {
                 Ok(prepared) => {
                     cwd.clone_from(&prepared.cwd);
                     workspace = Some(prepared);
@@ -705,6 +1074,7 @@ impl TaskManager {
                         ..RunOutcome::default()
                     };
                     drop(permit);
+                    drop(pools);
                     return (self.finish(record, &outcome, notes), prompt);
                 }
             }
@@ -736,26 +1106,46 @@ impl TaskManager {
         let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
         let pid_writer = Arc::clone(&pid_slot);
         let task_id = record.id.clone();
-        let outcome = self
-            .options
-            .runner
-            .run(
-                &spec,
-                cancel,
-                Box::new(move |pid| {
-                    let spawned_at = now_ms();
-                    *lock(&pid_writer) = pid.map(|pid| (pid, spawned_at));
-                    let _ = self.update(&task_id, |r| {
-                        r.pid = pid;
-                        r.pid_started_at_ms = pid.map(|_| spawned_at);
-                    });
-                }),
-            )
-            .await;
+        let mut usage = UsageTracker::start(
+            &state.sessions_dir(),
+            &record.session_id,
+            record.cost_usd.unwrap_or(0.0),
+        );
+        let run = self.options.runner.run(
+            &spec,
+            cancel,
+            Box::new(move |pid| {
+                let spawned_at = now_ms();
+                *lock(&pid_writer) = pid.map(|pid| (pid, spawned_at));
+                let _ = self.update(&task_id, |r| {
+                    r.pid = pid;
+                    r.pid_started_at_ms = pid.map(|_| spawned_at);
+                });
+            }),
+        );
+        tokio::pin!(run);
+        // task-integration.md §2.2: the live counters are re-read at a bounded rate.
+        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        refresh.tick().await;
+        let outcome = loop {
+            tokio::select! {
+                outcome = &mut run => break outcome,
+                _ = refresh.tick() => {
+                    if usage.poll() {
+                        let _ = self.update(&record.id, |stored| usage.apply(stored));
+                    }
+                }
+            }
+        };
+        usage.poll();
+        usage.apply(&mut record);
+        record.activity = None;
         let spawned = *lock(&pid_slot);
         record.pid = spawned.map(|(pid, _)| pid);
         record.pid_started_at_ms = spawned.map(|(_, at)| at);
         drop(permit);
+        drop(pools);
         if let (Some(isolation), Some(workspace)) = (&self.options.isolation, &workspace) {
             match isolation.finish(workspace, outcome.succeeded()).await {
                 Ok(Some(note)) => notes.push(note),
@@ -826,15 +1216,26 @@ impl TaskManager {
         }
         record.finished_at_ms = Some(now_ms());
         record.hook_notes = notes;
-        if record.status == TaskStatus::Cancelled {
-            // Cancel is final: the pending list is dropped with it.
+        {
             let _io = lock(&self.io);
-            record.pending_messages.clear();
+            if let Some(stored) = self.options.state.load(&record.id) {
+                // A foreground run promoted while it ran (task-integration.md §8) settles as a
+                // background one; the pending list is only changed through `update`.
+                record.background |= stored.background;
+                record.pending_messages = stored.pending_messages;
+            }
+            if record.status == TaskStatus::Cancelled {
+                // Cancel is final: the pending list is dropped with it.
+                record.pending_messages.clear();
+            }
+            if !record.background || record.quiet {
+                // The result went back as the tool result, or the task's group reports it:
+                // nothing is left to deliver later (task-integration.md §5).
+                record.delivered_at_ms = Some(now_ms());
+            }
             let _ = self.options.state.save(&record);
-            self.changed();
-        } else {
-            self.persist(&record);
         }
+        self.changed(&record);
         for observer in &self.options.observers {
             observer.finished_in(&record, &self.options.state);
         }
@@ -984,6 +1385,38 @@ impl TaskManager {
     }
 }
 
+/// Resolves once the hold watched by `hold` is released (at once when there is none).
+async fn released(mut hold: tokio::sync::watch::Receiver<Option<u64>>) {
+    let _ = hold.wait_for(Option::is_none).await;
+}
+
+/// Whether the child of `record` still runs (checked off the runtime threads).
+async fn child_alive(record: &TaskRecord) -> bool {
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || is_task_child(&record))
+        .await
+        .unwrap_or(false)
+}
+
+/// Settles an active `record` whose child is gone from the child's transcript: a normal last turn
+/// is `completed`, an errored or aborted one `failed`, none at all `interrupted`.
+fn settle_orphan(record: &mut TaskRecord, sessions_dir: &Path) {
+    let end = session_file(sessions_dir, &record.session_id)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| last_run_end(&text));
+    record.status = match end {
+        Some(RunEnd::Finished) => TaskStatus::Completed,
+        Some(RunEnd::Failed(error)) => {
+            record.error = Some(
+                error.unwrap_or_else(|| "the child's last turn ended with an error".to_owned()),
+            );
+            TaskStatus::Failed
+        }
+        None => TaskStatus::Interrupted,
+    };
+    record.finished_at_ms.get_or_insert_with(now_ms);
+}
+
 /// Drops pending entries whose id the child's transcript already holds (a steer recorded before
 /// the parent restarted; task.md Delta D7).
 fn drop_admitted(pending: &mut Vec<PendingMessage>, transcript: Option<&Transcript>) {
@@ -1003,6 +1436,7 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
     record.error = None;
     record.started_at_ms = now_ms();
     record.finished_at_ms = None;
+    record.delivered_at_ms = None;
     record.changed_files.clear();
     record.hook_notes.clear();
 }
@@ -1140,6 +1574,7 @@ mod tests {
             owner_session: None,
             root_session: None,
             owner_kind: None,
+            options: TaskOptions::default(),
         }
     }
 
@@ -1165,6 +1600,81 @@ mod tests {
         let record = manager.get("Job").expect("record");
         assert_eq!(record.status, TaskStatus::Completed);
         assert_eq!(record.exit_code, Some(0));
+    }
+
+    /// task-integration.md §6 tests 1 and 3: a held session starts no queued task; a resume
+    /// older than the pause does not release it, a matching one does.
+    #[tokio::test]
+    async fn held_session_starts_queued_tasks_after_release() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        manager.hold(4);
+        let record = manager
+            .start(request(dir.path(), "job", true))
+            .expect("start");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(runner.started.available_permits(), 0);
+        assert_eq!(
+            manager.get(&record.id).expect("record").status,
+            TaskStatus::Queued
+        );
+        assert!(!manager.release(3));
+        assert!(manager.is_held());
+        assert!(manager.release(4));
+        let _started = tokio::time::timeout(Duration::from_secs(5), runner.started.acquire())
+            .await
+            .expect("the run starts after the release")
+            .expect("started permit");
+        let settled = manager
+            .wait(&record.id, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+    }
+
+    /// task-integration.md §5.1 step 1 and §8: a foreground result goes back as the tool result,
+    /// so it is marked delivered at settle; a promoted run settles as a background one.
+    #[tokio::test]
+    async fn foreground_marked_delivered_and_promotion_survives_settle() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 2);
+        manager
+            .run(
+                request(dir.path(), "inline", false),
+                &CancelToken::default(),
+            )
+            .await
+            .expect("run");
+        assert!(
+            manager
+                .get("Job")
+                .expect("record")
+                .delivered_at_ms
+                .is_some()
+        );
+
+        let delivered: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&delivered);
+        manager.set_on_settled(Some(Arc::new(move |record, _| {
+            lock(&sink).push(record.id.clone());
+        })));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let mut promoted = request(dir.path(), "promoted later", false);
+        promoted.name = Some("Late".into());
+        manager.start(promoted).expect("start");
+        assert!(manager.promote("Late"));
+        gate.add_permits(1);
+        let settled = manager
+            .wait("Late", Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert!(settled.background);
+        assert!(settled.delivered_at_ms.is_none());
+        assert_eq!(*lock(&delivered), ["Late"]);
+        assert!(!manager.promote("Late"), "a settled run is not promoted");
     }
 
     #[tokio::test]
@@ -1223,6 +1733,123 @@ mod tests {
         let last = lock(&runner.specs).last().cloned().expect("spec");
         assert_eq!(last.session_id, session);
         assert_eq!(manager.list().len(), 4);
+    }
+
+    /// task-integration.md §16 test 1: with `global_concurrency: 1`, a second manager's task
+    /// only reaches the runner after the first manager's task settled.
+    #[tokio::test]
+    async fn global_concurrency_spans_managers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::default());
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *lock(&runner.gate) = Some(Arc::clone(&gate));
+        let settings = TaskSettings {
+            concurrency: 0,
+            global_concurrency: 1,
+            ..TaskSettings::default()
+        };
+        let managers: Vec<Arc<TaskManager>> = ["one", "two"]
+            .iter()
+            .map(|name| {
+                TaskManager::new(TaskManagerOptions {
+                    state: StateDir::new(dir.path().join(name)),
+                    settings: settings.clone(),
+                    runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+                    isolation: None,
+                    observers: Vec::new(),
+                    hooks: HookChain::default(),
+                    depth: 0,
+                })
+            })
+            .collect();
+        let first = managers[0]
+            .start(request(dir.path(), "first", true))
+            .expect("start");
+        let _first_started = tokio::time::timeout(Duration::from_secs(5), runner.started.acquire())
+            .await
+            .expect("the first run reached the runner")
+            .expect("permit");
+        let second = managers[1]
+            .start(request(dir.path(), "second", true))
+            .expect("start");
+        gate.add_permits(1);
+        let settled = managers[0]
+            .wait(&first.id, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        gate.add_permits(1);
+        let settled = managers[1]
+            .wait(&second.id, Some(Duration::from_secs(5)))
+            .await
+            .expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed);
+        assert_eq!(runner.peak.load(Ordering::SeqCst), 1);
+    }
+
+    /// task-integration.md §9 tests 1-3 and 5 at the manager: description, summary, skill block
+    /// and tool allowlist reach the record and the child.
+    #[tokio::test]
+    async fn task_options_reach_the_record_and_the_child() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, runner) = manager(dir.path(), 1);
+        let mut req = request(dir.path(), "the task text", false);
+        req.options = TaskOptions {
+            description: Some("Fix login".into()),
+            task_summary: Some("s".repeat(80)),
+            tools: Some(vec!["read".into(), "grep".into()]),
+            skill_prefix: "# Skill: s\n\nBody\n\n# Task\n\n".into(),
+            isolation: IsolationOverrides::default(),
+        };
+        manager
+            .run(req, &CancelToken::default())
+            .await
+            .expect("run");
+        let record = manager.get("Job").expect("record");
+        assert_eq!(record.description, "Fix login");
+        assert_eq!(
+            record.task_summary.as_deref().map(str::len),
+            Some(SUMMARY_CHARS)
+        );
+        assert_eq!(
+            record.tools.as_deref(),
+            Some(&["read".to_owned(), "grep".to_owned()][..])
+        );
+        let spec = lock(&runner.specs)[0].clone();
+        assert!(
+            spec.prompt
+                .starts_with("# Skill: s\n\nBody\n\n# Task\n\nthe task text"),
+            "{}",
+            spec.prompt
+        );
+        assert_eq!(
+            spec.tools.as_deref(),
+            Some(&["read".to_owned(), "grep".to_owned()][..])
+        );
+    }
+
+    /// delegation-defaults.md §3.2: a `task_summary` stands in for a missing description (cut with
+    /// an ellipsis past 80 characters); without either the first line of the task is used.
+    #[test]
+    fn description_falls_back_to_the_summary_then_the_task() {
+        let options = |description: Option<&str>, summary: Option<&str>| TaskOptions {
+            description: description.map(str::to_owned),
+            task_summary: summary.map(str::to_owned),
+            ..TaskOptions::default()
+        };
+        let long = "s".repeat(120);
+        let from_summary = describe(&options(None, Some(&long)), "first line\nsecond");
+        assert_eq!(from_summary.chars().count(), SUMMARY_DESCRIPTION_CHARS);
+        assert!(from_summary.ends_with('\u{2026}'));
+        assert_eq!(describe(&options(None, Some("short")), "task"), "short");
+        assert_eq!(
+            describe(&options(Some("Fix login"), Some("short")), "task"),
+            "Fix login"
+        );
+        assert_eq!(
+            describe(&options(None, None), "first line\nsecond"),
+            "first line"
+        );
     }
 
     #[tokio::test]

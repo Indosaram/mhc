@@ -1,6 +1,7 @@
 //! The `<builtin:skills>` extension: bundled root, disabled filtering, `skill` tool, `/skill`.
 
 use crate::bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+use crate::bare_completion::{BareSkillCompletion, bare_candidates};
 use crate::commit_attribution::{AttributionSettings, apply_attribution, attribution_trigger};
 use crate::root::{NoticeContext, RootResolver};
 use crate::{TOOL_NAME, detail_text, disabled_skills, filter_prompt, list_text, run_skill_tool};
@@ -9,6 +10,7 @@ use maho_ext_api::{
     ExtensionContext, ExtensionEvent, InputEventResult, InputSource, NotificationType,
     ResourcesDiscoverResult, ToolDefinition, ToolError, ToolResultEventResult,
 };
+use maho_tui::autocomplete::AutocompleteProvider;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -77,6 +79,7 @@ impl Extension for SkillsExtension {
         let this = Arc::new(self.clone());
         // `get_commands` lives on the session runtime; the context carries no command catalog.
         let runtime = api.runtime.clone();
+        let completion_runtime = api.runtime.clone();
         let tool = Arc::clone(&this);
         if let Err(error) = api.register_tool_with_extension_context(
             definition(),
@@ -188,6 +191,36 @@ impl Extension for SkillsExtension {
                     };
                     ctx.ui.notify(&text, NotificationType::Info);
                     Ok(())
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                let runtime = completion_runtime.clone();
+                Box::pin(async move {
+                    if !ctx.has_ui {
+                        return Ok(EventResult::None);
+                    }
+                    // Same rule as the input handler: without a catalog, offer nothing extra.
+                    let Ok(commands) = runtime
+                        .session_actions()
+                        .and_then(|actions| actions.get_commands())
+                    else {
+                        return Ok(EventResult::None);
+                    };
+                    let skills = ctx.get_system_prompt_options().skills;
+                    let disabled = disabled_skills(&ctx.cwd);
+                    let candidates = Arc::new(bare_candidates(&skills, &disabled, &commands));
+                    if !candidates.is_empty() {
+                        ctx.ui.add_autocomplete_provider(Arc::new(
+                            move |inner: Box<dyn AutocompleteProvider>| -> Box<dyn AutocompleteProvider> {
+                                Box::new(BareSkillCompletion::new(inner, Arc::clone(&candidates)))
+                            },
+                        ));
+                    }
+                    Ok(EventResult::None)
                 })
             }),
         );
