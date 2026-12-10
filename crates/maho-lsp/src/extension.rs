@@ -266,9 +266,9 @@ impl Extension for LspExtension {
         }
         // Flag values given on the command line are applied after registration, so a session that
         // starts with the tools switched off drops them from the active set here.
-        let tool_names: Vec<String> = tool_definitions(&tools, &api.cwd)
+        let tool_names: Vec<String> = tool_schemas()
             .into_iter()
-            .map(|definition| definition.name)
+            .map(|schema| schema.name.to_owned())
             .collect();
         let status = |options: LspManagerOptions,
                       runtime: maho_ext_api::ExtensionRuntime,
