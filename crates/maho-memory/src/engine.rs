@@ -32,7 +32,7 @@ pub const SEED_COMMIT_SUBJECT: &str = "chore(memory): seed a new memory store";
 pub const MAX_PROJECTED_FILE_BYTES: u64 = 256 * 1024;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(5);
 const WRITER_LOCK_STEP: Duration = Duration::from_millis(25);
 const SAFE_ID_MAX: usize = 48;
@@ -253,6 +253,8 @@ pub fn binding_data(store: &MemoryStore, now_ms: i64) -> Value {
 #[derive(Debug)]
 pub struct GitOutput {
     pub success: bool,
+    /// The exit code, when the process exited normally.
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -343,6 +345,7 @@ pub fn run_git(
     let stderr = err_reader.join().unwrap_or_default();
     Ok(GitOutput {
         success: status.success(),
+        code: status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -397,7 +400,7 @@ impl MemoryStore {
         }
     }
 
-    fn hooks_dir(&self) -> PathBuf {
+    pub(crate) fn hooks_dir(&self) -> PathBuf {
         self.paths.runtime.join("no-hooks")
     }
 
@@ -618,18 +621,27 @@ impl MemoryStore {
         self.paths.push_queue.join("state.json")
     }
 
-    /// The last push failure, until a later push succeeds.
+    /// The last push failure (sync remote or memory-repository mirror), until a later push of the
+    /// same target succeeds.
     pub fn push_failure(&self) -> Option<String> {
-        let text = std::fs::read_to_string(self.push_state_path()).ok()?;
-        serde_json::from_str::<Value>(&text)
-            .ok()?
-            .get("reason")?
-            .as_str()
-            .map(str::to_owned)
+        std::fs::read_to_string(self.push_state_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| state.get("reason")?.as_str().map(str::to_owned))
+            .or_else(|| crate::mirror::failure(self))
     }
 
-    /// Push the current branch in the background after an engine commit (§3.5).
+    /// Push the current branch in the background after an engine commit (§3.5), and the
+    /// memory-repository mirror when one is configured.
     pub fn push_in_background(&self, config: &EngineConfig) {
+        if crate::mirror::url(self).is_some() {
+            let store = self.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = crate::mirror::push(&store) {
+                    warn(&format!("memory repository push: {error}"));
+                }
+            });
+        }
         if !config.flag("/sync/enabled", true) {
             return;
         }

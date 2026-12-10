@@ -11,6 +11,7 @@ maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-gpt-apply-patch = { path = "../builtins/maho-ext-gpt-apply-patch" }
 maho-ai = { path = "../maho-ai" }
+maho-doctor = { path = "../maho-doctor" }
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 wait-timeout = "=0.2.1"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
@@ -26,7 +27,7 @@ unicode-general-category.workspace = true
 # Process liveness for stale-lock recovery: `kill(pid, 0)` on unix and `OpenProcess` on Windows.
 # Both are safe wrappers, so this crate keeps the workspace's `unsafe_code = "forbid"`.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", features = ["signal", "process"] }
+nix = { version = "=0.30.1", features = ["signal", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }

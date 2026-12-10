@@ -196,7 +196,7 @@ fn failures_path(store: &MemoryStore) -> std::path::PathBuf {
     store.paths.facts_queue.join("failures.json")
 }
 
-fn read_consumed(store: &MemoryStore) -> Consumed {
+pub fn read_consumed(store: &MemoryStore) -> Consumed {
     std::fs::read_to_string(consumed_path(store))
         .ok()
         .and_then(|text| Consumed::parse(&text).ok())
@@ -240,7 +240,7 @@ fn from_reason(reason: FailureReason) -> FactsFailureReason {
     }
 }
 
-fn read_failures(store: &MemoryStore) -> Vec<FailureRecord> {
+pub fn read_failures(store: &MemoryStore) -> Vec<FailureRecord> {
     let Ok(text) = std::fs::read_to_string(failures_path(store)) else {
         return Vec::new();
     };
@@ -273,7 +273,7 @@ fn read_failures(store: &MemoryStore) -> Vec<FailureRecord> {
         .collect()
 }
 
-fn write_failures(store: &MemoryStore, records: &[FailureRecord]) -> Result<(), String> {
+pub fn write_failures(store: &MemoryStore, records: &[FailureRecord]) -> Result<(), String> {
     let entries: Vec<FactsFailureRecord> = records
         .iter()
         .map(|record| FactsFailureRecord {

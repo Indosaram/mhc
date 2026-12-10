@@ -76,6 +76,7 @@ fn scoping() -> Scoping {
 pub fn extension() -> MemoryExtension {
     MemoryExtension {
         scoping: scoping(),
+        sessions_dir: Some(PathBuf::from(maho_core::config::get_sessions_dir())),
         ..MemoryExtension::new(data_dir(), legacy_root())
     }
 }

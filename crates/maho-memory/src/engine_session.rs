@@ -579,11 +579,107 @@ impl Engine {
         dream: bool,
         focus: &str,
     ) -> String {
-        match self.off_reason.as_deref() {
+        match self.off_message() {
             None => self.request_on(ctx, sender, dream, focus),
-            Some("") => "Memory: the engine is off inside a memory lane.".to_owned(),
-            Some(reason) => format!("Memory: {reason}."),
+            Some(message) => message,
         }
+    }
+
+    /// Why the engine is off, as one notice line; `None` when it is on.
+    pub fn off_message(&self) -> Option<String> {
+        match self.off_reason.as_deref()? {
+            "" => Some("Memory: the engine is off inside a memory lane.".to_owned()),
+            reason => Some(format!("Memory: {reason}.")),
+        }
+    }
+
+    /// The config view the engine was created with.
+    pub fn view(&self) -> &Value {
+        &self.view
+    }
+
+    /// The identity this session uses: its binding, else this directory's identity.
+    pub fn session_identity(&self, ctx: &ExtensionContext) -> String {
+        if let Some(state) = self.cached(ctx.session_manager.session_id()) {
+            return state.store.identity.clone();
+        }
+        bound_identity(entries_of(ctx).iter(), &self.root)
+            .unwrap_or_else(|| identity_for(&self.view, &self.cwd))
+    }
+
+    /// The store a slash command works on (memory-surface §0.2). With `open`, the session is bound
+    /// and the store opened (created and seeded when new); without it, nothing is created.
+    pub fn command_scope(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        open: bool,
+    ) -> Result<crate::commands::CommandScope, String> {
+        if let Some(message) = self.off_message() {
+            return Err(message);
+        }
+        let session = ctx.session_manager.session_id().to_owned();
+        let (store, config) = if open {
+            let state = self.session(ctx, &entries_of(ctx), Some(sender))?;
+            (state.store.clone(), state.config.clone())
+        } else {
+            let identity = self.session_identity(ctx);
+            (
+                MemoryStore::new(&self.root, &identity),
+                EngineConfig::for_identity(&self.view, &identity),
+            )
+        };
+        Ok(crate::commands::CommandScope {
+            store,
+            config,
+            session,
+            memory_root: self.root.clone(),
+        })
+    }
+
+    /// `/recompile`: the next turn reports omitted files, the size warning and reminders again.
+    pub fn reset_projection_notices(&self, session: &str) {
+        if let Some(state) = self.cached(session) {
+            state.reported_omitted.store(false, Ordering::Relaxed);
+            state.warned_size.store(false, Ordering::Relaxed);
+            *state
+                .reminders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = RemindersState::default();
+        }
+    }
+
+    /// Start one facts extraction for the current session now; whether one started.
+    pub fn start_facts_now(&self, ctx: &ExtensionContext) -> bool {
+        self.cached(ctx.session_manager.session_id())
+            .and_then(|state| self.start_facts(ctx, &state, "retry"))
+            .is_some()
+    }
+
+    /// The model memory commands answer with: `memory.facts.model`, else the session model.
+    pub fn text_model(
+        &self,
+        ctx: &ExtensionContext,
+        config: &EngineConfig,
+    ) -> Option<RegistryModel> {
+        self.facts_model(ctx, config)
+    }
+
+    /// The one-line memory summary of the built-in `/doctor` for this directory's identity.
+    pub fn doctor_summary(&self) -> String {
+        if let Some(reason) = &self.off_reason {
+            return if reason.is_empty() {
+                "memory: off inside a memory lane".to_owned()
+            } else {
+                format!("memory: off ({reason})")
+            };
+        }
+        let identity = identity_for(&self.view, &self.cwd);
+        let store = MemoryStore::new(&self.root, &identity);
+        let config = EngineConfig::for_identity(&self.view, &identity);
+        crate::commands::health::summary_line(&crate::commands::health::run_checks(
+            &store, &config, &self.root,
+        ))
     }
 
     fn request_on(
@@ -681,6 +777,27 @@ impl Engine {
     }
 }
 
+/// The newest facts receipt as `<event> at <time> (<detail>)`, or `never`.
+pub fn last_facts_run(store: &MemoryStore) -> String {
+    crate::receipts::read_journal(&store.paths.runtime)
+        .ok()
+        .and_then(|log| {
+            log.newest(Some("facts"), Some(1)).first().map(|receipt| {
+                format!(
+                    "{} at {}{}",
+                    receipt.event.as_str(),
+                    receipt.at,
+                    receipt
+                        .detail
+                        .as_deref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )
+            })
+        })
+        .unwrap_or_else(|| "never".to_owned())
+}
+
 /// Identity, store path, HEAD, dirty paths, last facts run, last reflection, reservation.
 pub fn describe_store(store: &MemoryStore, config: &EngineConfig) -> String {
     let head = store.head().map_or_else(
@@ -701,23 +818,7 @@ pub fn describe_store(store: &MemoryStore, config: &EngineConfig) -> String {
             }
         })
         .unwrap_or_else(|error| error);
-    let facts = crate::receipts::read_journal(&store.paths.runtime)
-        .ok()
-        .and_then(|log| {
-            log.newest(Some("facts"), Some(1)).first().map(|receipt| {
-                format!(
-                    "{} at {}{}",
-                    receipt.event.as_str(),
-                    receipt.at,
-                    receipt
-                        .detail
-                        .as_deref()
-                        .map(|detail| format!(" ({detail})"))
-                        .unwrap_or_default()
-                )
-            })
-        })
-        .unwrap_or_else(|| "never".to_owned());
+    let facts = last_facts_run(store);
     let reflection = crate::reflection_lane::newest_record(store).map_or_else(
         || "never".to_owned(),
         |record| {
@@ -828,6 +929,36 @@ mod tests {
         assert_eq!(
             shutdown_handoff(&store, &config, dir.path(), "s1", &[], None),
             None
+        );
+    }
+
+    #[test]
+    fn resetting_notices_lets_the_next_projection_warn_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine = Engine::new(dir.path(), &serde_json::json!({}));
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        let state = Arc::new(SessionState {
+            config: EngineConfig::default(),
+            store,
+            reminders: Mutex::new(RemindersState {
+                emitted_key: Some("dirty".to_owned()),
+            }),
+            reported_omitted: AtomicBool::new(true),
+            warned_size: AtomicBool::new(true),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+        });
+        engine
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert("s1".to_owned(), Arc::clone(&state));
+        engine.reset_projection_notices("s1");
+        assert!(!state.warned_size.load(Ordering::Relaxed));
+        assert!(!state.reported_omitted.load(Ordering::Relaxed));
+        assert_eq!(
+            *state.reminders.lock().expect("reminders"),
+            RemindersState::default()
         );
     }
 
