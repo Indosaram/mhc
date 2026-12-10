@@ -83,13 +83,6 @@ pub enum SandboxPlan {
     Refused { reason: String },
 }
 
-impl SandboxPlan {
-    /// Whether the child runs inside a sandbox.
-    pub fn sandboxed(&self) -> bool {
-        matches!(self, Self::Wrapped { .. })
-    }
-}
-
 fn unavailable(mode: SandboxMode, why: String) -> SandboxPlan {
     match mode {
         SandboxMode::Required => SandboxPlan::Refused {
