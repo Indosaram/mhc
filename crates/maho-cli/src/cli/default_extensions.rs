@@ -1196,7 +1196,8 @@ mod mit_tests {
                 "<builtin:onboarding>",
                 "<builtin:app-toolkits>",
                 "<builtin:ulw-loop>",
-                "<builtin:ulw-execute-continuation>",                "<builtin:claim-receipt>",
+                "<builtin:ulw-execute-continuation>",
+                "<builtin:claim-receipt>",
                 "<builtin:fallback-architect>"
             ]
         );
