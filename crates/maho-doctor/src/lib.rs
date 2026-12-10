@@ -5,10 +5,18 @@
 //! The `omo` build keeps its own `doctor` module.
 
 use maho_model_select::{
-    Exclusions, ProfileResolution, effective_profile, merge_profiles, resolve_default,
-    resolve_profile,
+    Exclusions, ModelProfile, ProfileResolution, declared_providers, effective_profile,
+    merge_profiles, resolve_default, resolve_profile,
 };
 use std::path::Path;
+
+/// `id (Display name)` when the display name differs from the id, else the id.
+fn profile_label(profiles: &[ModelProfile], id: &str) -> String {
+    profiles
+        .iter()
+        .find(|p| p.id == id && p.display_name != id)
+        .map_or_else(|| id.to_owned(), |p| format!("{id} ({})", p.display_name))
+}
 
 /// One report: its lines and the exit code (1 when a check failed).
 #[derive(Debug, PartialEq, Eq)]
@@ -93,8 +101,17 @@ pub fn build_report(
     let active = effective_profile(configured, model_profiles);
     lines.push(format!(
         "  active  {}",
-        active.as_deref().unwrap_or("(default lanes)")
+        active.as_deref().map_or_else(
+            || "(default lanes)".to_owned(),
+            |id| profile_label(&profiles, id)
+        )
     ));
+    let agent_dir = maho_core::config::get_agent_dir_with(
+        &cwd.to_string_lossy(),
+        &loaded.home.to_string_lossy(),
+        env,
+    );
+    let declared = declared_providers(Path::new(&agent_dir));
     let mut failed = false;
     match available {
         None => lines.push("WARN cannot read the available models".to_owned()),
@@ -102,8 +119,8 @@ pub fn build_report(
             lines.push(format!("  models  {} available", available.len()));
             let exclusions = Exclusions::default();
             let result = match &active {
-                Some(name) => resolve_profile(&profiles, name, available, &exclusions),
-                None => resolve_default(&profiles, available, &exclusions),
+                Some(name) => resolve_profile(&profiles, name, available, &exclusions, &declared),
+                None => resolve_default(&profiles, available, &exclusions, &declared),
             };
             match result {
                 ProfileResolution::Resolved {
@@ -114,12 +131,22 @@ pub fn build_report(
                     skipped,
                     ..
                 } => {
+                    if active.is_none() {
+                        lines.push(format!("  lane    {}", profile_label(&profiles, &profile)));
+                    }
                     let reasoning = reasoning.map(|r| format!(" ({r})")).unwrap_or_default();
                     lines.push(format!(
                         "PASS {profile} resolves to {provider}/{model_id}{reasoning}"
                     ));
                     if !skipped.is_empty() {
                         lines.push(format!("  skipped {}", skipped.join(", ")));
+                    }
+                    if let Some(caution) = profiles
+                        .iter()
+                        .find(|p| p.id == profile)
+                        .and_then(|p| p.caution.as_deref())
+                    {
+                        lines.push(format!("  caution {caution}"));
                     }
                 }
                 ProfileResolution::Unavailable { profile, chain } => lines.push(format!(
@@ -215,5 +242,63 @@ mod tests {
                 .contains(&"WARN cannot read the available models".to_owned())
         );
         assert!(!report.failed);
+    }
+
+    #[test]
+    fn given_a_declared_gateway_when_doctor_runs_then_the_default_lane_resolves_on_it() {
+        let home = tempfile::tempdir().expect("home");
+        let env = env_for(home.path());
+        let agent_dir = maho_core::config::get_agent_dir_with(
+            &home.path().to_string_lossy(),
+            &home.path().to_string_lossy(),
+            &env,
+        );
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(
+            Path::new(&agent_dir).join("models.json"),
+            r#"{"providers": {"gw": {"baseUrl": "https://gw.invalid", "models": [{"id": "claude-opus-5-5"}]}}}"#,
+        )
+        .expect("models.json");
+        let available = vec!["gw/claude-opus-5-5".to_owned()];
+        let report = build_report(home.path(), &env, Some(&available));
+        let text = report.lines.join("\n");
+        assert!(
+            text.contains("PASS daily-normal resolves to gw/claude-opus-5-5 (medium)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  lane    daily-normal (Daily \u{00b7} Normal)"),
+            "{text}"
+        );
+        assert!(!text.contains("  caution "), "{text}");
+    }
+
+    #[test]
+    fn given_an_obsessive_profile_when_doctor_runs_then_label_and_caution_are_shown() {
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(home.path().join(".omo")).expect("user dir");
+        std::fs::write(
+            home.path().join(".omo/omo.jsonc"),
+            r#"{ "model_profile": "geeky-normal" }"#,
+        )
+        .expect("user config");
+        let available = vec!["openai/gpt-6.2-astra".to_owned()];
+        let report = build_report(home.path(), &env_for(home.path()), Some(&available));
+        let text = report.lines.join("\n");
+        assert!(
+            text.contains("  active  geeky-normal (Obsessive \u{00b7} Normal)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("PASS geeky-normal resolves to openai/gpt-6.2-astra (medium)"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "  caution {}",
+                maho_model_select::OBSESSIVE_CAUTION
+            )),
+            "{text}"
+        );
     }
 }

@@ -46,6 +46,7 @@ Owner: Phase 1 (model-selection.md §6)
 
 - `model_profiles` : map<string,object>
 - `model_profiles.<name>.display_name` : string
+- `model_profiles.<name>.caution` : string
 - `model_profiles.<name>.family` : one of daily|geeky
 - `model_profiles.<name>.tier` : one of normal|heavy
 - `model_profiles.<name>.models` : array<string or object>

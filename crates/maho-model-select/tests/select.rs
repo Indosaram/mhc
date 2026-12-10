@@ -298,7 +298,7 @@ fn default_lanes_pick_the_first_resolving_profile() {
     let profiles = merge_profiles(None);
     let top = &profiles[0].rungs[0];
     let available = vec![format!("anthropic-subscription/{}", top.model)];
-    let r = resolve_default(&profiles, &available, &Exclusions::default());
+    let r = resolve_default(&profiles, &available, &Exclusions::default(), &[]);
     assert_eq!(
         resolved_model(&r).map(|m| m.0),
         Some("daily-normal".to_string())
@@ -306,13 +306,13 @@ fn default_lanes_pick_the_first_resolving_profile() {
 
     let gpt = &profiles[2].rungs[0];
     let available = vec![format!("chatgpt-subscription/{}", gpt.model)];
-    let r = resolve_default(&profiles, &available, &Exclusions::default());
+    let r = resolve_default(&profiles, &available, &Exclusions::default(), &[]);
     assert_eq!(
         resolved_model(&r).map(|m| m.0),
         Some("geeky-normal".to_string())
     );
 
-    let r = resolve_default(&profiles, &[], &Exclusions::default());
+    let r = resolve_default(&profiles, &[], &Exclusions::default(), &[]);
     assert!(
         matches!(r, ProfileResolution::Unavailable { ref profile, .. } if profile == "daily-normal")
     );
@@ -321,12 +321,7 @@ fn default_lanes_pick_the_first_resolving_profile() {
 #[test]
 fn pins_resolve_with_their_reasoning() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(
-        &profiles,
-        "p/m:high",
-        &list(&["p/m"]),
-        &Exclusions::default(),
-    );
+    let r = resolve_profile(&profiles, "p/m:high", &list(&["p/m"]), &Exclusions::default(), &[]);
     match r {
         ProfileResolution::Resolved {
             provider,
@@ -353,12 +348,7 @@ fn pins_resolve_with_their_reasoning() {
 fn user_entry_replaces_the_builtin_chain() {
     let profiles = merge_profiles(Some(&json!({"daily-normal": {"display_name": "Mine"}})));
     assert_eq!(profiles[0].display_name, "Mine");
-    let r = resolve_profile(
-        &profiles,
-        "daily-normal",
-        &list(&["anthropic-subscription/claude-opus-5-5"]),
-        &Exclusions::default(),
-    );
+    let r = resolve_profile(&profiles, "daily-normal", &list(&["anthropic-subscription/claude-opus-5-5"]), &Exclusions::default(), &[]);
     assert_eq!(
         r,
         ProfileResolution::Empty {
@@ -377,7 +367,7 @@ fn user_rungs_with_providers_match_exactly() {
         resolve_profile(&profiles, "mine", &available, &Exclusions::default()),
         ProfileResolution::Unavailable { .. }
     ));
-    let r = resolve_profile(&profiles, "bare", &available, &Exclusions::default());
+    let r = resolve_profile(&profiles, "bare", &available, &Exclusions::default(), &[]);
     assert_eq!(
         resolved_model(&r).map(|m| (m.1, m.2)),
         Some(("p".to_string(), "m-2024".to_string()))
@@ -387,7 +377,7 @@ fn user_rungs_with_providers_match_exactly() {
 #[test]
 fn unknown_profile_lists_sorted_ids() {
     let profiles = merge_profiles(Some(&json!({"aaa": {}})));
-    match resolve_profile(&profiles, "nope", &[], &Exclusions::default()) {
+    match resolve_profile(&profiles, "nope", &[], &Exclusions::default(), &[]) {
         ProfileResolution::Unknown { known, message, .. } => {
             let mut sorted = known.clone();
             sorted.sort();
@@ -488,7 +478,7 @@ async fn refresh_failure_excludes_the_provider() {
     let profiles = two_rung_profiles();
     let available = list(&["a/m1", "b/m2"]);
     let (result, failures) = probe_and_resolve(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert_eq!(resolved_model(&result).map(|m| m.1), Some("b".to_string()));
@@ -506,7 +496,7 @@ async fn request_failure_excludes_only_the_model() {
     let profiles = merge_profiles(Some(&json!({"lane": {"models": ["a/m1", "a/m3"]}})));
     let available = list(&["a/m1", "a/m3"]);
     let (result, failures) = probe_and_resolve(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert_eq!(resolved_model(&result).map(|m| m.2), Some("m3".to_string()));
@@ -535,7 +525,7 @@ async fn disabled_rotation_probes_only_the_default_credential() {
     let profiles = two_rung_profiles();
     let available = list(&["a/m1"]);
     let _ = probe_and_resolve(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert_eq!(
@@ -553,7 +543,7 @@ async fn pins_are_never_probed() {
     let profiles = merge_profiles(None);
     let available = list(&["p/m"]);
     let (result, failures) = probe_and_resolve(&probe, |ex| {
-        resolve_profile(&profiles, "p/m", &available, ex)
+        resolve_profile(&profiles, "p/m", &available, ex, &[])
     })
     .await;
     assert!(resolved_model(&result).is_some());
