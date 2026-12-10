@@ -487,6 +487,53 @@ fn apply_records(
     }
 }
 
+/// Records written by [`apply_chosen_records`]: the commit, if one was made, and its paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChosenRecordsApplied {
+    pub sha: Option<String>,
+    pub affected_paths: Vec<String>,
+}
+
+/// Writes records someone already chose (the onboarding tour's memory step) in one commit,
+/// taking the writer lock itself; the provenance names `session`.
+///
+/// # Errors
+/// The writer lock could not be taken, or the write or commit failed (nothing is left behind).
+pub fn apply_chosen_records(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    records: &[FactsExtractionRecord],
+) -> Result<ChosenRecordsApplied, String> {
+    let batch_id = crate::random_ids::random_uuid();
+    let (sha, _applied, _dropped) = store
+        .writer_lock("memory-onboarding")
+        .and_then(|_guard| apply_records(store, config, session, records, &batch_id))?;
+    let Some(sha) = sha else {
+        return Ok(ChosenRecordsApplied::default());
+    };
+    let listed = store.git_ok(
+        &store.paths.repo,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            sha.as_str(),
+        ],
+    )?;
+    store.push_in_background(config);
+    Ok(ChosenRecordsApplied {
+        affected_paths: listed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        sha: Some(sha),
+    })
+}
+
 fn receipt(store: &MemoryStore, batch_id: &str, trigger: &str, outcome: &FactsOutcome) {
     let (event, detail, sha) = match outcome {
         FactsOutcome::Committed {

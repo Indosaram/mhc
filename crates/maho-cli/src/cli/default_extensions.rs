@@ -108,8 +108,9 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// panes (`maho-team`); skill support (`maho-skills`: bundled root, `disabled_skills`, the `skill`
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
-/// (`maho-context-files`: `/init-deep`, session-start suggestion), and the post-edit comment
-/// checker (`maho-ext-pi-comment-checker` builtin).
+/// (`maho-context-files`: `/init-deep`, session-start suggestion), the post-edit comment checker
+/// (`maho-ext-pi-comment-checker` builtin) and the in-session onboarding tour (`maho-onboarding`:
+/// `--onboard`, the `onboarding_*` tools, `omo.onboarding.*` RPCs).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
@@ -181,6 +182,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
         factory("comment-checker", builtin_comment_checker()),
+        factory("onboarding", super::onboarding_tour::extension()),
     ]
 }
 
@@ -1062,7 +1064,8 @@ mod mit_tests {
                 "<builtin:feedback>",
                 "<builtin:x-search>",
                 "<builtin:eni>",
-                "<builtin:comment-checker>"
+                "<builtin:comment-checker>",
+                "<builtin:onboarding>"
             ]
         );
     }

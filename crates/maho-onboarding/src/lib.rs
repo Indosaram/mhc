@@ -7,6 +7,7 @@ pub mod cli;
 pub mod flow;
 pub mod host;
 pub mod steps;
+pub mod tour;
 
 pub use flow::{Prompter, Scripted, Stop};
 pub use host::{Choice, ProviderChoice, SetupHost};
