@@ -102,6 +102,8 @@ pub struct TaskManager {
     slots: Option<Arc<tokio::sync::Semaphore>>,
     on_settled: Mutex<Option<SettledCallback>>,
     on_settled_ack: Mutex<Option<SettledAckCallback>>,
+    /// Id of each task whose record was written (status transitions, a new run starting).
+    changes: tokio::sync::broadcast::Sender<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -162,7 +164,19 @@ impl TaskManager {
             slots,
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
+            changes: tokio::sync::broadcast::channel(256).0,
         })
+    }
+
+    /// Subscribes to record changes: yields the id of every task whose record is written (each
+    /// status transition and each run start). Subscribe before triggering the change you await.
+    pub fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
+    }
+
+    fn changed(&self, id: &str) {
+        // No subscriber is not an error: nobody is watching this manager.
+        let _ = self.changes.send(id.to_owned());
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -204,6 +218,7 @@ impl TaskManager {
             record.pending_messages = stored.pending_messages;
         }
         let _ = self.options.state.save(&record);
+        self.changed(&record.id);
     }
 
     /// Loads, changes and saves the record of `id` under the record lock.
@@ -226,6 +241,7 @@ impl TaskManager {
             .state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.changed(id);
         Ok((record, value))
     }
 
@@ -382,6 +398,7 @@ impl TaskManager {
         state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.changed(&record.id);
         let prompt = compose_prompt(request.context.as_deref(), &request.task);
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
         Ok(record)
@@ -432,6 +449,7 @@ impl TaskManager {
             .state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.changed(&record.id);
         self.launch(record.clone(), texts.join("\n\n"), None);
         Ok(record)
     }
@@ -642,6 +660,7 @@ impl TaskManager {
             record.status = TaskStatus::Running;
             let _ = state.save(&record);
         }
+        self.changed(&record.id);
         for observer in &self.options.observers {
             observer.started_in(&record, state);
         }
@@ -787,6 +806,7 @@ impl TaskManager {
             let _io = lock(&self.io);
             record.pending_messages.clear();
             let _ = self.options.state.save(&record);
+            self.changed(&record.id);
         } else {
             self.persist(&record);
         }

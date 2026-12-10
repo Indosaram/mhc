@@ -272,7 +272,7 @@ pub fn send(
                         "Task {id} continues in its own session with the message (run {}); its result is delivered when it finishes.",
                         resumed.runs
                     ),
-                    json!({"id": id, "run": resumed.runs, "session_id": resumed.session_id}),
+                    json!({"id": id, "task_id": id, "run": resumed.runs, "run_epoch": resumed.runs, "session_id": resumed.session_id}),
                 ),
                 Err(error) => Outcome::new(
                     "not_continuable",
@@ -297,7 +297,7 @@ pub fn send(
                             "Task {id} had just finished; it continues with the message (run {}).",
                             resumed.runs
                         ),
-                        json!({"id": id, "run": resumed.runs, "session_id": resumed.session_id}),
+                        json!({"id": id, "task_id": id, "run": resumed.runs, "run_epoch": resumed.runs, "session_id": resumed.session_id}),
                     ),
                     Err(error) => Outcome::new(
                         "not_continuable",
