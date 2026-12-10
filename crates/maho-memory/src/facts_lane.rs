@@ -240,7 +240,7 @@ fn from_reason(reason: FailureReason) -> FactsFailureReason {
     }
 }
 
-fn read_failures(store: &MemoryStore) -> Vec<FailureRecord> {
+pub fn read_failures(store: &MemoryStore) -> Vec<FailureRecord> {
     let Ok(text) = std::fs::read_to_string(failures_path(store)) else {
         return Vec::new();
     };

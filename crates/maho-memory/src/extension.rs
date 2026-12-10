@@ -14,6 +14,7 @@ use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
 use crate::engine_session::Engine;
 use crate::engine_tools;
 use crate::legacy::{ImportOptions, import};
+use crate::memory_command::MemoryCommand;
 use crate::recall::{RecallOptions, RecallResult};
 use crate::store::{RememberOptions, Store};
 use maho_ext_api::{
@@ -631,7 +632,7 @@ pub fn run_command(
             Err(error) => error,
         },
         Some(other) => format!(
-            "Unknown /memory subcommand '{other}'. Use: status, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people]"
+            "Unknown /memory subcommand '{other}'. Use: view, status, engine, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people], doctor [--json] [--fix [--dry-run]], unlock <path>"
         ),
     }
 }
@@ -858,29 +859,22 @@ impl Extension for MemoryExtension {
                 );
             }
         }
-        let command_memory = Arc::clone(&memory);
-        let command_engine = Arc::clone(&engine);
-        let legacy_root = self.legacy_root.clone();
-        let people = people_enabled(&view);
+        let command = Arc::new(MemoryCommand {
+            memory: Arc::clone(&memory),
+            engine: Arc::clone(&engine),
+            sender: Arc::clone(&sender),
+            legacy_root: self.legacy_root.clone(),
+            people: people_enabled(&view),
+        });
         api.register_command(
             "memory",
-            Some("Long-term memory: status, engine, search <query>, import-legacy".to_owned()),
-            Some(
-                "[status|engine|search <query>|import-legacy [--dry-run] [--include-people]]"
-                    .to_owned(),
-            ),
+            Some(crate::memory_command::DESCRIPTION.to_owned()),
+            Some(crate::memory_command::HINT.to_owned()),
             Arc::new(move |raw, ctx| {
-                let text = match raw.split_whitespace().next() {
-                    Some("engine") => command_engine.describe(ctx),
-                    None | Some("status" | "stats") => format!(
-                        "{}\n{}",
-                        command_engine.status_line(),
-                        run_command(&command_memory, &legacy_root, people, raw)
-                    ),
-                    _ => run_command(&command_memory, &legacy_root, people, raw),
-                };
+                let command = Arc::clone(&command);
                 Box::pin(async move {
-                    ctx.ui.notify(&text, NotificationType::Info);
+                    let (text, level) = command.run(raw, ctx).await;
+                    ctx.ui.notify(&text, level);
                     Ok(())
                 })
             }),

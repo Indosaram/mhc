@@ -754,6 +754,46 @@ fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
     let _ignored = store.git(&["branch", "-D", branch]);
 }
 
+/// Run ids that left a worktree under `runtime/worktrees` although no reservation owns them.
+pub fn orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let state = crate::reflection_reservation::read_state(&ReservationPaths::under(
+        &store.paths.reflection,
+    ))
+    .map_err(|error| error.to_string())?;
+    let owned: BTreeSet<String> = state
+        .active
+        .into_iter()
+        .chain(state.pending)
+        .map(|run| run.run_id)
+        .collect();
+    let Ok(listing) = std::fs::read_dir(&store.paths.worktrees) else {
+        return Ok(Vec::new());
+    };
+    let mut leftovers: Vec<String> = listing
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|run_id| !owned.contains(run_id))
+        .collect();
+    leftovers.sort();
+    Ok(leftovers)
+}
+
+/// Remove the worktree and branch of every run [`orphan_runs`] names, holding the scheduler lock so
+/// no reservation can appear meanwhile; returns the run ids removed.
+pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let _guard = scheduler_lock(store)?;
+    let orphans = orphan_runs(store)?;
+    for run_id in &orphans {
+        remove_worktree(
+            store,
+            &store.paths.worktrees.join(run_id),
+            &format!("{BRANCH_PREFIX}{run_id}"),
+        );
+    }
+    Ok(orphans)
+}
+
 fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
     let mut paths = BTreeSet::new();
     for entry in store.status_in(worktree, &[])? {
@@ -1610,5 +1650,30 @@ mod tests {
         );
         assert_eq!(request.target_doc.as_deref(), Some("notes/release.md"));
         assert!(instructions(&request).contains("notes/release.md"));
+    }
+
+    #[test]
+    fn a_worktree_no_reservation_owns_is_an_orphan_and_is_removed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+        let leftover = store.paths.worktrees.join("reflection-run-9");
+        std::fs::create_dir_all(&leftover).expect("leftover directory");
+        assert_eq!(orphan_runs(&store), Ok(vec!["reflection-run-9".to_owned()]));
+        assert_eq!(
+            remove_orphan_runs(&store),
+            Ok(vec!["reflection-run-9".to_owned()])
+        );
+        assert!(!leftover.exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_worktree_of_the_active_run_is_not_an_orphan() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let run_id = orphan(&store, &EngineConfig::default());
+        assert!(store.paths.worktrees.join(&run_id).exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
     }
 }
