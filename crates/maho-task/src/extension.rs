@@ -127,6 +127,16 @@ impl TaskScope {
     pub fn parent_model(&self) -> Option<&str> {
         self.info.parent_model.as_deref()
     }
+    /// This scope as seen from `session_id` (same configuration, cwd and model).
+    #[must_use]
+    pub fn for_session(&self, session_id: &str) -> Self {
+        let mut info = (*self.info).clone();
+        session_id.clone_into(&mut info.session_id);
+        Self {
+            shared: Arc::clone(&self.shared),
+            info: Arc::new(info),
+        }
+    }
     /// This scope with `model` as the calling session's model: requests built from it use
     /// `model` as the last model candidate (workflow-dag.md Delta D1). `None` keeps the current
     /// one.
@@ -235,6 +245,10 @@ pub trait TaskAddon: Send + Sync {
     ) -> Option<Result<ToolResult, String>> {
         None
     }
+    /// Session-level registration (event handlers, status, wake sources) next to the task tools.
+    /// `scope` carries the extension's configuration; [`TaskScope::for_session`] addresses one
+    /// session.
+    fn register(&self, _api: &mut ExtensionApi, _scope: &TaskScope) {}
 }
 
 static MANAGERS: Mutex<Option<HashMap<PathBuf, Arc<TaskManager>>>> = Mutex::new(None);
@@ -399,6 +413,7 @@ fn spawn_request(
         quiet: false,
         owner_session: Some(info.session_id.clone()),
         root_session: Some(shared.lineage.root_of(&info.session_id)),
+        owner_kind: None,
     })
 }
 
@@ -935,6 +950,23 @@ impl Extension for TaskExtension {
                     }),
                 );
             }
+        }
+        let base = TaskScope {
+            info: Arc::new(CallInfo {
+                cwd: shared.cwd.clone(),
+                session_id: String::new(),
+                parent_model: None,
+            }),
+            shared: Arc::clone(&shared),
+        };
+        crate::activity::register_activity(
+            api,
+            crate::activity::TASK_STATUS_KEY,
+            crate::activity::TASK_WAKE_SOURCE,
+            Arc::new(crate::activity::TaskActivity::new(base.clone())),
+        );
+        for addon in &shared.config.addons {
+            addon.register(api, &base);
         }
     }
 }

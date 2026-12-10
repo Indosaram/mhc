@@ -15,6 +15,8 @@
 //! - [`dag`]: the `/dag` command text.
 //! - [`addon`]: the `maho-task` addon that registers the tool and command on top of the task
 //!   runner.
+//! - [`activity`]: the `omo-dag` footer status and wake source of this session's runs.
+pub mod activity;
 pub mod addon;
 pub mod dag;
 pub mod definition;

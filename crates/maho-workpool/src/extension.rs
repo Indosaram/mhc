@@ -239,6 +239,7 @@ impl WorkerHost for TaskHost {
             .map_err(|message| PoolError::new(codes::ADMISSION_REFUSED, message))?;
         spawn.quiet = true;
         spawn.group = Some(request.pool_id.clone());
+        spawn.owner_kind = Some(maho_task::OwnerKind::Workpool);
         spawn.isolated = false;
         if !request.tools.is_empty() {
             // Worker tool allowlist keeps its defaults; the extra tools come through proxies.

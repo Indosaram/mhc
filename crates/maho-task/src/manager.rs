@@ -8,7 +8,7 @@ use crate::ids::{IdAllocator, name_from_task};
 use crate::isolation::{TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
-    PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
+    OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
 use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
@@ -33,6 +33,11 @@ pub type SettledAck = tokio::sync::oneshot::Receiver<()>;
 /// Like [`SettledCallback`], but hands back the [`SettledAck`] the settle waits for before waking
 /// its waiters, so a transport can batch results without blocking a runtime thread.
 pub type SettledAckCallback = Arc<dyn Fn(&TaskRecord, &str) -> SettledAck + Send + Sync>;
+
+/// Told that a task record (status, pid, or the run it belongs to) may have changed, or that a
+/// settled run finished its delivery. It runs on the writing thread, possibly while the record lock
+/// is held: a listener only schedules work (wakes a task) and never calls back into the manager.
+pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -68,6 +73,8 @@ pub struct SpawnRequest {
     pub owner_session: Option<String>,
     /// Root session of the spawning session.
     pub root_session: Option<String>,
+    /// The feature that starts the task (`None` = a plain `task` call).
+    pub owner_kind: Option<OwnerKind>,
 }
 
 struct Live {
@@ -102,6 +109,8 @@ pub struct TaskManager {
     slots: Option<Arc<tokio::sync::Semaphore>>,
     on_settled: Mutex<Option<SettledCallback>>,
     on_settled_ack: Mutex<Option<SettledAckCallback>>,
+    listeners: Mutex<Vec<(u64, ChangeListener)>>,
+    next_listener: std::sync::atomic::AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -162,7 +171,33 @@ impl TaskManager {
             slots,
             on_settled: Mutex::default(),
             on_settled_ack: Mutex::default(),
+            listeners: Mutex::default(),
+            next_listener: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Adds a change listener (see [`ChangeListener`]); returns its id for
+    /// [`TaskManager::remove_change_listener`].
+    pub fn add_change_listener(&self, listener: ChangeListener) -> u64 {
+        let id = self
+            .next_listener
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        lock(&self.listeners).push((id, listener));
+        id
+    }
+
+    pub fn remove_change_listener(&self, id: u64) {
+        lock(&self.listeners).retain(|(listener, _)| *listener != id);
+    }
+
+    fn changed(&self) {
+        let listeners: Vec<ChangeListener> = lock(&self.listeners)
+            .iter()
+            .map(|(_, listener)| Arc::clone(listener))
+            .collect();
+        for listener in listeners {
+            listener();
+        }
     }
 
     /// Sets the channel that steers running children (`None` = sends to a running task are
@@ -204,6 +239,7 @@ impl TaskManager {
             record.pending_messages = stored.pending_messages;
         }
         let _ = self.options.state.save(&record);
+        self.changed();
     }
 
     /// Loads, changes and saves the record of `id` under the record lock.
@@ -226,6 +262,7 @@ impl TaskManager {
             .state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
+        self.changed();
         Ok((record, value))
     }
 
@@ -378,12 +415,14 @@ impl TaskManager {
             pending_messages: Vec::new(),
             dropped_providers: Vec::new(),
             pid_started_at_ms: None,
+            owner_kind: request.owner_kind,
         };
         state
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
         let prompt = compose_prompt(request.context.as_deref(), &request.task);
         self.launch(record.clone(), prompt, request.choice.fallback.clone());
+        self.changed();
         Ok(record)
     }
 
@@ -433,6 +472,7 @@ impl TaskManager {
             .save(&record)
             .map_err(|error| format!("cannot save the task record: {error}"))?;
         self.launch(record.clone(), texts.join("\n\n"), None);
+        self.changed();
         Ok(record)
     }
 
@@ -573,6 +613,9 @@ impl TaskManager {
                     live.remove(&id);
                 }
             }
+            // The run is over only now that its delivery was handed over: wake sources drain here,
+            // never before the message that wakes the parent (task-integration.md §3.3).
+            manager.changed();
             let _ = done_tx.send(true);
         });
     }
@@ -641,6 +684,7 @@ impl TaskManager {
             record.pending_messages.clear();
             record.status = TaskStatus::Running;
             let _ = state.save(&record);
+            self.changed();
         }
         for observer in &self.options.observers {
             observer.started_in(&record, state);
@@ -787,6 +831,7 @@ impl TaskManager {
             let _io = lock(&self.io);
             record.pending_messages.clear();
             let _ = self.options.state.save(&record);
+            self.changed();
         } else {
             self.persist(&record);
         }
@@ -1094,6 +1139,7 @@ mod tests {
             quiet: false,
             owner_session: None,
             root_session: None,
+            owner_kind: None,
         }
     }
 
