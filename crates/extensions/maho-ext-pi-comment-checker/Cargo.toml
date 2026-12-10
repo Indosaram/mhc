@@ -9,11 +9,13 @@ license = "MIT"
 maho-ext-api = { path = "../../maho-ext-api" }
 maho-comment-checker = { path = "../../maho-comment-checker" }
 serde_json = "=1.0.149"
-tokio = { version = "=1.52.3", features = ["process", "io-util", "time", "macros", "rt"] }
+tokio = { version = "=1.52.3", features = ["process", "io-util", "time", "macros", "rt", "sync"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
 maho-ext-host = { path = "../../maho-ext-host" }
+flate2 = "=1.1.8"
+tar = "0.4"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }

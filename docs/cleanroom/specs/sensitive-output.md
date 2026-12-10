@@ -78,9 +78,10 @@ quickly.
 
 ### D3. Comment checker cache-dir name
 
-N-A. The MIT checker (`maho-comment-checker`) finds an external executable (override variable,
-packaged location, `PATH`) and keeps no download cache; a cache-root name that other tools could
-share does not exist in its design.
+APPLIES since tool-integrations.md §1 (E1). The builtin checker downloads the pinned release into
+`~/.omo/runtime/comment-checker/<platform>-<arch>/` and also reads, without writing, the legacy
+cache `oh-my-opencode/bin/` under the user cache directory when its `comment-checker.version`
+marker holds the pinned version.
 
 ### D4. Mapping table
 
@@ -88,7 +89,7 @@ share does not exist in its design.
 | --- | --- | --- | --- |
 | omo-memory-30 | D1 | APPLIES (satisfied by MIT port b0c3883a) | redaction output is user/log visible and a security boundary |
 | omo-memory-31 | D2 | APPLIES (satisfied by MIT port b0c3883a) | same module, name test and delegation |
-| omo-components-08 | D3 | N-A | N-A reason: no cache directory in the MIT comment-checker design |
+| omo-components-08 | D3 | APPLIES (tool-integrations.md §1) | managed download directory plus read-only legacy cache |
 
 Leak self-check:
 - No fenced SUL/TS/Rust code (none used).

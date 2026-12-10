@@ -725,6 +725,10 @@ fn sections(include_gateway: bool) -> Vec<Field> {
                 f("disabled_builtins", array(s())),
             ]),
         ),
+        f(
+            "comment_checker",
+            obj(vec![d("enabled", Rule::Bool, json!(true))]),
+        ),
     ];
     if include_gateway {
         out.push(f("gateway", map(Rule::Any)));
