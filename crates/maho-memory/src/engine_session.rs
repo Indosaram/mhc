@@ -381,7 +381,7 @@ impl Engine {
                 {
                     ctx.ui.notify(
                         &format!(
-                            "Memory: the memory block is about {tokens} tokens, over memory.compile_warn_tokens ({limit})."
+                            "Memory: the memory block is about {tokens} tokens, over memory.compile_warn_tokens ({limit}). /memfs tokens shows what each file costs."
                         ),
                         NotificationType::Warning,
                     );
@@ -496,25 +496,27 @@ impl Engine {
                 &RunSelection::default(),
             );
             match reserved {
-                Ok(Some(result)) if result.status == "active" => {
-                    let card = launch_card(&state, &session, &result);
+                Ok(Some(result)) => {
                     state
                         .tracker
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .launched(&result.run.run_id);
-                    state
-                        .deferred_cards
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(card);
-                    launch_detached(&LaneLaunch {
-                        identity: state.store.identity.clone(),
-                        cwd: cwd.clone(),
-                        facts_session: None,
-                    });
+                    if result.status == "active" {
+                        let card = launch_card(&state, &session, &result);
+                        state
+                            .deferred_cards
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(card);
+                        launch_detached(&LaneLaunch {
+                            identity: state.store.identity.clone(),
+                            cwd: cwd.clone(),
+                            facts_session: None,
+                        });
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => crate::engine::warn(&format!("memory dream: {error}")),
             }
         });
@@ -547,15 +549,17 @@ impl Engine {
                 &entries,
                 sessions_dir.as_deref(),
             ) {
-                Ok(Some(result)) if result.status == "active" => {
+                Ok(Some(result)) => {
                     self.note_launch(ctx, sender, &state, &result);
-                    launch_detached(&LaneLaunch {
-                        identity: state.store.identity.clone(),
-                        cwd: self.cwd.clone(),
-                        facts_session: None,
-                    });
+                    if result.status == "active" {
+                        launch_detached(&LaneLaunch {
+                            identity: state.store.identity.clone(),
+                            cwd: self.cwd.clone(),
+                            facts_session: None,
+                        });
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
             }
         }
@@ -898,8 +902,9 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
     Some(serde_json::json!({"sha": sha, "subject": subject, "affectedPaths": affected}))
 }
 
-/// Publish the footer `memory` status for `store`; a failure keeps the previous value.
-fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
+/// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
+/// commit call this afterwards so the footer follows the change.
+pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
     let now = chrono::Utc::now().timestamp_millis();
     match crate::footer_status::status_value(store, ctx.session_manager.session_id(), now) {
         Ok(value) => ctx
