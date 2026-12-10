@@ -137,6 +137,10 @@ pub struct TaskRecord {
     /// What the running child does now (one line); cleared when the run settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+    /// When the parent session durably recorded this run's result (ms). Absent on a settled
+    /// background run means its result still has to be delivered (task-integration.md §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
 }
 
 impl TaskRecord {
@@ -148,6 +152,11 @@ impl TaskRecord {
         self.input_tokens = None;
         self.output_tokens = None;
         self.activity = None;
+    }
+
+    /// A settled background run whose result the parent has not recorded yet.
+    pub fn awaits_delivery(&self) -> bool {
+        !self.status.is_active() && self.background && !self.quiet && self.delivered_at_ms.is_none()
     }
 }
 
@@ -500,6 +509,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         input_tokens: None,
         output_tokens: None,
         activity: None,
+        delivered_at_ms: None,
     }
 }
 

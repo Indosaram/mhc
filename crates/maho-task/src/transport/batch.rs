@@ -1,6 +1,8 @@
 //! Parent wake batch limiting and overflow manifests (`docs/cleanroom/specs/ultrawork.md` §9.2).
 use super::cap::{count_utf16_code_units, slice_utf16_bounded};
-use maho_ext_api::{CustomMessage, DeliverAs, ExtensionApi, SendMessageOptions, ToolContent};
+use maho_ext_api::{
+    CustomMessage, DeliverAs, ExtensionApi, MessageDeliveryReceipt, SendMessageOptions, ToolContent,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -361,12 +363,26 @@ pub fn deliver_batch(
     batch_limit: usize,
     tasks: &[ChildCompletion],
 ) -> std::io::Result<WakeBatchResult> {
+    send_batch(sender, state_dir, batch_limit, tasks).map(|(res, _)| res)
+}
+
+/// [`deliver_batch`], also returning the host's receipt, which settles once the wake is durably
+/// recorded in the parent's transcript (or dropped).
+///
+/// The wake is a steer that triggers a turn (task-integration.md §4): a parent that is mid-turn
+/// sees the results at its next tool boundary, an idle parent starts a turn with them.
+pub fn send_batch(
+    sender: &ExtensionApi,
+    state_dir: &Path,
+    batch_limit: usize,
+    tasks: &[ChildCompletion],
+) -> std::io::Result<(WakeBatchResult, MessageDeliveryReceipt)> {
     let res = build_wake_batch(
         WakeBatchOptions::new(state_dir).with_limit(batch_limit),
         tasks,
     )?;
-    sender
-        .send_message(
+    let receipt = sender
+        .send_message_with_receipt(
             CustomMessage {
                 custom_type: crate::extension::RESULT_MESSAGE_TYPE.to_owned(),
                 content: vec![ToolContent::text(&res.message)],
@@ -375,9 +391,9 @@ pub fn deliver_batch(
             },
             SendMessageOptions {
                 trigger_turn: true,
-                deliver_as: Some(DeliverAs::FollowUp),
+                deliver_as: Some(DeliverAs::Steer),
             },
         )
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    Ok(res)
+    Ok((res, receipt))
 }

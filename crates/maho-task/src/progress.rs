@@ -173,6 +173,7 @@ mod tests {
                 quiet: false,
                 owner_session: None,
                 root_session: None,
+                owner_kind: None,
             })
             .expect("start");
         let seen: Arc<Mutex<Vec<(tokio::time::Instant, String)>>> = Arc::default();

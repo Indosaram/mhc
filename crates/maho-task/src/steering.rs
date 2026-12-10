@@ -76,6 +76,47 @@ fn completed_assistant(message: Option<&Value>) -> bool {
         )
 }
 
+/// How a child's last run ended, read from its transcript (task-integration.md §5): used to settle
+/// a run whose owning process ended before the child reported back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The last assistant message finished normally.
+    Finished,
+    /// The last assistant message ended in an error or was aborted (its error text, when any).
+    Failed(Option<String>),
+}
+
+/// The end of the last assistant message in `text` (session JSON lines); `None` when there is no
+/// assistant message or the last one stopped for a tool call the child never got to finish.
+pub fn last_run_end(text: &str) -> Option<RunEnd> {
+    let mut end = None;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        end = match message.get("stopReason").and_then(Value::as_str) {
+            Some("stop" | "length") => Some(RunEnd::Finished),
+            Some("error" | "aborted") => Some(RunEnd::Failed(
+                message
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            )),
+            _ => None,
+        };
+    }
+    end
+}
+
 /// The session file of `session_id` under `sessions_dir` (`<timestamp>_<id>.jsonl` or
 /// `<id>.jsonl`, directly or one directory below).
 pub fn session_file(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
@@ -162,6 +203,23 @@ mod tests {
         assert_eq!(transcript.admission("d1"), Admission::Answered);
         assert_eq!(transcript.admission("d2"), Admission::Unanswered);
         assert_eq!(transcript.admission("d3"), Admission::NotAdmitted);
+    }
+
+    #[test]
+    fn last_run_end_reads_the_final_assistant_message() {
+        let user =
+            json!({"type": "message", "message": {"role": "user", "content": []}}).to_string();
+        assert_eq!(last_run_end(&user), None);
+        let finished = [user.clone(), assistant("error"), assistant("stop")].join("\n");
+        assert_eq!(last_run_end(&finished), Some(RunEnd::Finished));
+        let failed = json!({"type": "message", "message": {"role": "assistant",
+            "stopReason": "error", "errorMessage": "rate limited"}})
+        .to_string();
+        assert_eq!(
+            last_run_end(&[assistant("stop"), failed].join("\n")),
+            Some(RunEnd::Failed(Some("rate limited".into())))
+        );
+        assert_eq!(last_run_end(&assistant("toolUse")), None);
     }
 
     #[test]

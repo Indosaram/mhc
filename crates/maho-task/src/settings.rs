@@ -96,6 +96,9 @@ pub struct TaskSettings {
     pub completion_transport_limit: usize,
     /// Parent wake batch limit in UTF-16 code units (§9.2).
     pub completion_batch_limit: usize,
+    /// Re-attach to children that outlived the previous process of this session
+    /// (`task.resume_children`, alias `task.reattach_on_reconcile`; task-integration.md §5).
+    pub resume_children: bool,
 }
 
 impl Default for TaskSettings {
@@ -110,6 +113,7 @@ impl Default for TaskSettings {
             wait_max: Duration::from_millis(600_000),
             completion_transport_limit: DEFAULT_COMPLETION_TRANSPORT_LIMIT,
             completion_batch_limit: DEFAULT_COMPLETION_BATCH_LIMIT,
+            resume_children: true,
         }
     }
 }
@@ -167,6 +171,13 @@ impl TaskSettings {
             let val = usize::try_from(n).unwrap_or(usize::MAX);
             settings.completion_batch_limit =
                 val.clamp(MIN_COMPLETION_BATCH_LIMIT, MAX_COMPLETION_BATCH_LIMIT);
+        }
+        if let Some(resume) = task
+            .get("resume_children")
+            .or_else(|| task.get("reattach_on_reconcile"))
+            .and_then(Value::as_bool)
+        {
+            settings.resume_children = resume;
         }
         settings
     }
@@ -245,6 +256,17 @@ mod tests {
         let s = TaskSettings::from_view(Some(&high));
         assert_eq!(s.completion_transport_limit, MAX_COMPLETION_TRANSPORT_LIMIT);
         assert_eq!(s.completion_batch_limit, MAX_COMPLETION_BATCH_LIMIT);
+    }
+
+    #[test]
+    fn resume_children_switch_and_alias() {
+        assert!(TaskSettings::default().resume_children);
+        let off = json!({"task": {"resume_children": false}});
+        assert!(!TaskSettings::from_view(Some(&off)).resume_children);
+        let alias = json!({"task": {"reattach_on_reconcile": false}});
+        assert!(!TaskSettings::from_view(Some(&alias)).resume_children);
+        let both = json!({"task": {"resume_children": true, "reattach_on_reconcile": false}});
+        assert!(TaskSettings::from_view(Some(&both)).resume_children);
     }
 
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {

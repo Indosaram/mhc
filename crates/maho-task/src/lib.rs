@@ -33,8 +33,8 @@ pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discov
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use extension::{
-    AddonCommand, AddonHandler, AddonTool, KILL_COMMAND, Notifier, TOOL_NAMES, TaskAddon,
-    TaskExtension, TaskScope,
+    AddonCommand, AddonHandler, AddonTool, HoldChange, KILL_COMMAND, Notifier, TOOL_NAMES,
+    TaskAddon, TaskExtension, TaskScope,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
 pub use manager::{

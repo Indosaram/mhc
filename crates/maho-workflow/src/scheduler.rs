@@ -128,6 +128,9 @@ pub struct WorkflowScheduler {
     /// Told after every saved run record (status reporting re-reads the runs).
     save_listeners: Mutex<Vec<(u64, maho_task::ChangeListener)>>,
     next_save_listener: std::sync::atomic::AtomicU64,
+    /// Runs paused because the user held their session (task-integration.md §6); the release
+    /// resumes only these.
+    pub(crate) hold_paused: Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for WorkflowScheduler {
@@ -162,6 +165,7 @@ impl WorkflowScheduler {
             stopped: AtomicBool::new(false),
             save_listeners: Mutex::default(),
             next_save_listener: std::sync::atomic::AtomicU64::new(0),
+            hold_paused: Mutex::default(),
         })
     }
 
