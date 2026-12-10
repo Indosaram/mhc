@@ -189,7 +189,7 @@ fn merge_ledger(
 enum Cached {
     Missing,
     Invalid,
-    Plan(Plan),
+    Plan(Box<Plan>),
 }
 
 fn read_cached_plan(paths: &SessionPaths) -> UlwResult<Cached> {
@@ -207,7 +207,8 @@ fn read_cached_plan(paths: &SessionPaths) -> UlwResult<Cached> {
     if value.get("version").and_then(Value::as_u64) != Some(1) {
         return Ok(Cached::Invalid);
     }
-    Ok(serde_json::from_value::<Plan>(value).map_or(Cached::Invalid, Cached::Plan))
+    Ok(serde_json::from_value::<Plan>(value)
+        .map_or(Cached::Invalid, |plan| Cached::Plan(Box::new(plan))))
 }
 
 fn write_if_changed(paths: &SessionPaths, target: &Path, bytes: &[u8]) -> UlwResult<()> {
@@ -259,21 +260,21 @@ pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
         (Cached::Plan(cached), Some(record)) => {
             let cached_revision = cached.revision.unwrap_or(0);
             if cached.revision.is_some() && cached_revision > record.revision {
-                (cached, false)
+                (*cached, false)
             } else if (cached.revision.is_none() || cached_revision == record.revision)
                 && cached
                     .goals
                     .iter()
                     .any(|story| record.plan.story(&story.id).is_none())
             {
-                let mut cached = cached;
+                let mut cached = *cached;
                 cached.revision = Some(record.revision);
                 (cached, false)
             } else {
                 (record.plan.clone(), true)
             }
         }
-        (Cached::Plan(cached), None) => (cached, false),
+        (Cached::Plan(cached), None) => (*cached, false),
         (_, Some(record)) => (record.plan.clone(), true),
         (Cached::Invalid, None) => {
             return Err(UlwError::new(

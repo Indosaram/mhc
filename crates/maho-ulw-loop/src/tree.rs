@@ -66,3 +66,68 @@ pub fn warnings(plan: &Plan, current: Option<&str>) -> Vec<String> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Criterion, Story};
+
+    fn plan_with_criterion(status: &str, evidence: &str) -> Plan {
+        let criterion = Criterion {
+            id: "C001".to_owned(),
+            status: status.to_owned(),
+            captured_evidence: Some(evidence.to_owned()),
+            ..Criterion::default()
+        };
+        let story = Story {
+            id: "G001".to_owned(),
+            success_criteria: vec![criterion],
+            ..Story::default()
+        };
+        Plan {
+            goals: vec![story],
+            ..Plan::default()
+        }
+    }
+
+    #[test]
+    fn the_last_tree_token_is_the_recorded_tree() {
+        // Given evidence naming two trees, one naming none and one with a token that is too short.
+        // When the recorded tree is read.
+        // Then the later token wins, lowercased, and unusable evidence has none.
+        assert_eq!(
+            recorded_tree("ok @tree:ABC1234 and later @tree:Def5678").as_deref(),
+            Some("def5678")
+        );
+        assert_eq!(recorded_tree("no token here"), None);
+        assert_eq!(recorded_tree("@tree:abc"), None);
+    }
+
+    #[test]
+    fn a_passing_criterion_at_another_tree_warns_and_a_matching_prefix_does_not() {
+        // Given the empty tree as HEAD.
+        let head = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        // When one criterion passed at another tree and one at the HEAD tree.
+        let stale = warnings(
+            &plan_with_criterion("pass", "ok @tree:deadbeef"),
+            Some(head),
+        );
+        let fresh = warnings(&plan_with_criterion("pass", "ok @tree:4b825dc"), Some(head));
+        // Then only the first warns, naming the story and criterion.
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].starts_with(MISMATCH_PREFIX));
+        assert!(stale[0].contains("G001/C001"));
+        assert!(fresh.is_empty());
+    }
+
+    #[test]
+    fn criteria_that_do_not_pass_and_an_unknown_head_never_warn() {
+        // Given evidence with an old tree.
+        let failing = plan_with_criterion("fail", "ok @tree:deadbeef");
+        let passing = plan_with_criterion("pass", "ok @tree:deadbeef");
+        // When the criterion failed, or HEAD cannot be read.
+        // Then there is nothing to warn about.
+        assert!(warnings(&failing, Some("4b825dc")).is_empty());
+        assert!(warnings(&passing, None).is_empty());
+    }
+}

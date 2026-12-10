@@ -485,13 +485,13 @@ impl<'a> Checker<'a> {
         };
         let total = number(self, "totalCriteria");
         let pass = number(self, "passCount");
-        if let (Some(total), Some(pass)) = (total, pass) {
-            if pass < total {
-                self.defect(
-                    "criteriaCoverage.passCount",
-                    format!("passCount {pass} is below totalCriteria {total}"),
-                );
-            }
+        if let (Some(total), Some(pass)) = (total, pass)
+            && pass < total
+        {
+            self.defect(
+                "criteriaCoverage.passCount",
+                format!("passCount {pass} is below totalCriteria {total}"),
+            );
         }
         for key in ["originalIntent", "desiredOutcome", "userOutcomeReview"] {
             self.text(coverage, key, &format!("criteriaCoverage.{key}"));
@@ -669,4 +669,113 @@ pub fn template(surface: Surface, attempt_dir: &str) -> Value {
             "adversarialClassesCovered": [],
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(surface: Surface) -> GateContext {
+        GateContext {
+            surface,
+            repo_root: PathBuf::from("."),
+            attempt_dir: None,
+        }
+    }
+
+    #[test]
+    fn placeholder_spellings_are_not_content_but_real_sentences_are() {
+        // Given the spellings the gate refuses and one real sentence.
+        // When each is checked.
+        // Then the spellings are placeholders and the sentence is not.
+        for text in [
+            "placeholder",
+            "TODO",
+            " tbd ",
+            "n/a",
+            "Stub",
+            "<replace:fill me in>",
+        ] {
+            assert!(is_placeholder(text), "{text}");
+        }
+        assert!(!is_placeholder("ran the migration by hand"));
+    }
+
+    #[test]
+    fn the_surface_follows_the_env_value_and_defaults_to_lazycodex() {
+        // Given env values for the surface.
+        // When they are mapped.
+        // Then only omo-senpi changes the surface.
+        assert_eq!(Surface::from_env(Some("omo-senpi")), Surface::OmoSenpi);
+        assert_eq!(Surface::from_env(Some(" omo-senpi ")), Surface::OmoSenpi);
+        assert_eq!(Surface::from_env(Some("lazycodex")), Surface::Lazycodex);
+        assert_eq!(Surface::from_env(Some("whatever")), Surface::Lazycodex);
+        assert_eq!(Surface::from_env(None), Surface::Lazycodex);
+    }
+
+    #[test]
+    fn an_absent_gate_reports_each_required_section() {
+        // Given no gate at all.
+        // When it is validated.
+        let error = validate(None, &context(Surface::Lazycodex)).expect_err("a missing gate");
+        // Then the four sections are reported and the message opens with the count.
+        assert_eq!(error.code, "ULW_LOOP_QUALITY_GATE_INVALID");
+        assert!(
+            error.message.starts_with("quality gate rejected: 4 defect"),
+            "{}",
+            error.message
+        );
+        let details = error.details.expect("details");
+        let fields: Vec<&str> = details["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|entry| entry["field"].as_str().expect("field"))
+            .collect();
+        for section in ["manualQa", "gateReview", "iteration", "criteriaCoverage"] {
+            assert!(fields.contains(&section), "{section} in {fields:?}");
+        }
+    }
+
+    #[test]
+    fn defects_beyond_twenty_five_are_cut_and_marked_truncated() {
+        // Given a gate with thirty malformed artifact entries.
+        let entries: Vec<Value> = vec![json!(1); 30];
+        let gate = json!({ "manualQa": { "artifactRefs": entries } });
+        // When it is validated.
+        let error = validate(Some(&gate), &context(Surface::Lazycodex)).expect_err("invalid");
+        // Then 25 defects are listed and the cut is flagged.
+        assert!(
+            error
+                .message
+                .starts_with("quality gate rejected: 25+ defect"),
+            "{}",
+            error.message
+        );
+        let details = error.details.expect("details");
+        assert_eq!(details["truncated"], true);
+        assert_eq!(details["fields"].as_array().expect("fields").len(), 25);
+    }
+
+    #[test]
+    fn the_template_has_the_whole_shape_but_fails_until_it_is_filled() {
+        // Given the template of each surface.
+        let lazycodex = template(Surface::Lazycodex, ".omo/evidence/ulw/s/G1/a1");
+        let senpi = template(Surface::OmoSenpi, ".omo/evidence/ulw/s/G1/a1");
+        // When the lazycodex template is validated.
+        let error =
+            validate(Some(&lazycodex), &context(Surface::Lazycodex)).expect_err("placeholders");
+        // Then it is rejected for its placeholders, and the reviewer differs by surface.
+        assert!(
+            error.message.contains("is a placeholder"),
+            "{}",
+            error.message
+        );
+        assert_eq!(lazycodex["gateReview"]["by"], "main-session");
+        assert_eq!(senpi["gateReview"]["by"], "category:deep-high");
+        assert_eq!(
+            lazycodex["manualQa"]["artifactRefs"][1]["path"],
+            ".omo/evidence/ulw/s/G1/a1/data-diff.txt"
+        );
+    }
 }

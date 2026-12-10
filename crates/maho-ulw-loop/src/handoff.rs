@@ -325,3 +325,125 @@ pub fn status_actions(plan: &Plan, sid: &str) -> Vec<String> {
     }
     actions
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(brief: &str) -> Plan {
+        let mut plan = Plan {
+            version: 1,
+            evidence_layout_version: Some(2),
+            goals_path: ".omo/ulw-loop/qa7/goals.json".to_owned(),
+            ledger_path: ".omo/ulw-loop/qa7/ledger.jsonl".to_owned(),
+            codex_goal_mode: Some("aggregate".to_owned()),
+            codex_objective: Some("Finish the whole plan".to_owned()),
+            goals: rules::stories_from_brief(brief, "2026-01-01T00:00:00.000Z"),
+            ..Plan::default()
+        };
+        for story in &mut plan.goals {
+            story.attempt = 1;
+        }
+        plan
+    }
+
+    #[test]
+    fn commands_carry_the_session_flag() {
+        // Given a session id.
+        // When commands are built with and without extra flags.
+        // Then the session flag follows the subcommand.
+        assert_eq!(
+            command("qa7", "status", ""),
+            "mhc ulw-loop status --session-id qa7"
+        );
+        assert_eq!(
+            command("qa7", "complete-goals", "--retry-failed"),
+            "mhc ulw-loop complete-goals --session-id qa7 --retry-failed"
+        );
+    }
+
+    #[test]
+    fn a_story_that_is_not_last_must_not_complete_the_driver_goal() {
+        // Given a two-story aggregate plan.
+        let plan = plan("- first\n- second");
+        // When the first story's instruction is built.
+        let instruction = instruction(&plan, &plan.goals[0], "qa7");
+        // Then it says so, carries the checkpoint command and ends with the create_goal payload.
+        assert_eq!(instruction.objective, "Finish the whole plan");
+        assert!(instruction.text.contains("AGGREGATE"));
+        assert!(instruction.text.contains("is not the final story"));
+        assert!(instruction.text.contains(
+            "mhc ulw-loop checkpoint --session-id qa7 --goal-id G001-first --status complete"
+        ));
+        assert!(instruction.text.contains("create_goal payload:"));
+        assert!(
+            instruction
+                .text
+                .contains("\"objective\": \"Finish the whole plan\"")
+        );
+        assert!(!instruction.text.contains("quality gate"));
+        assert_eq!(
+            instruction.to_json()["json"]["objective"],
+            "Finish the whole plan"
+        );
+    }
+
+    #[test]
+    fn the_final_story_gets_the_quality_gate_procedure_and_the_attempt_directory() {
+        // Given a one-story plan.
+        let plan = plan("- only");
+        // When the instruction is built.
+        let text = instruction(&plan, &plan.goals[0], "qa7").text;
+        // Then the gate procedure, the reviewer categories and the failure path are present.
+        for needle in [
+            "quality gate",
+            "deep-high",
+            "deep-low",
+            "unspecified-high",
+            "unspecified-low",
+            "category:<name>",
+            "--print-template",
+            "record-review-blockers",
+            ".omo/evidence/ulw/qa7/G001-only/a1/",
+            "--status failed",
+            "--retry-failed",
+        ] {
+            assert!(text.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn next_actions_follow_the_state_of_the_run() {
+        // Given an empty plan and a plan with an active story.
+        let empty = Plan::default();
+        let mut active = plan("- first\n- second");
+        active.active_goal_id = Some(active.goals[0].id.clone());
+        // When the next actions are listed.
+        let bootstrap = status_actions(&empty, "qa7");
+        let working = status_actions(&active, "qa7");
+        // Then the empty plan is bootstrapped and the active story names its open criteria.
+        assert!(bootstrap[0].contains("mhc ulw-loop create-goals --session-id qa7"));
+        assert!(working[0].contains("C001, C002, C003"));
+        assert!(working[0].contains("record-evidence --session-id qa7"));
+        // When every criterion of the first story passes, the next action closes it.
+        for criterion in &mut active.goals[0].success_criteria {
+            criterion.status = "pass".to_owned();
+        }
+        let closing = status_actions(&active, "qa7");
+        assert!(closing[0].contains("--status complete"));
+    }
+
+    #[test]
+    fn the_done_line_lists_unresolved_stories_instead_of_claiming_completion() {
+        // Given a plan whose second story failed.
+        let mut plan = plan("- first\n- second");
+        plan.goals[0].status = "complete".to_owned();
+        plan.goals[1].status = "failed".to_owned();
+        // When the done line is built.
+        let line = done_line(&plan);
+        // Then it names the failed story.
+        assert!(line.contains("G002-second"), "{line}");
+        plan.goals[1].status = "complete".to_owned();
+        assert!(done_line(&plan).contains("every story is resolved"));
+    }
+}

@@ -151,3 +151,82 @@ pub fn json_or_path(value: &str, repo_root: &Path) -> Result<Value, JsonInputErr
     serde_json::from_str(&text)
         .map_err(|error| JsonInputError::FileInvalid(format!("{}: {error}", path.display())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(tokens: &[&str]) -> Args {
+        let owned: Vec<String> = tokens.iter().map(|token| (*token).to_owned()).collect();
+        Args::new(&owned)
+    }
+
+    #[test]
+    fn a_value_flag_reads_both_forms_and_trims_when_required() {
+        // Given the space form, the equals form and a blank value.
+        let spaced = args(&["--brief", " text ", "--json"]);
+        let joined = args(&["--brief=text"]);
+        let blank = args(&["--brief", "  "]);
+        // When the values are read.
+        // Then both forms give the value, and a blank one counts as missing when required.
+        assert_eq!(spaced.value("brief").as_deref(), Some(" text "));
+        assert_eq!(spaced.required("brief").as_deref(), Some("text"));
+        assert!(spaced.flag("json"));
+        assert_eq!(joined.required("brief").as_deref(), Some("text"));
+        assert_eq!(blank.required("brief"), None);
+    }
+
+    #[test]
+    fn a_next_token_that_looks_like_a_flag_is_not_taken_as_the_value() {
+        // Given a value flag followed by another flag.
+        let tokens = args(&["--brief", "--json"]);
+        // When the value is read.
+        // Then the flag is absent, although its form is present, and the equals form still works.
+        assert_eq!(tokens.value("brief"), None);
+        assert!(tokens.has_flag_form("brief"));
+        assert_eq!(
+            args(&["--brief=--odd"]).value("brief").as_deref(),
+            Some("--odd")
+        );
+    }
+
+    #[test]
+    fn positionals_skip_flags_and_the_values_of_value_flags() {
+        // Given words mixed with flags.
+        let tokens = args(&[
+            "make",
+            "it",
+            "--session-id",
+            "x",
+            "fast",
+            "--json",
+            "--brief=y",
+        ]);
+        // When the positional words are collected.
+        // Then only the plain words remain, in order.
+        assert_eq!(tokens.positionals(), ["make", "it", "fast"]);
+    }
+
+    #[test]
+    fn json_or_path_reads_inline_json_or_a_file_and_names_what_failed() {
+        // Given a directory with one good and one broken JSON file.
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("good.json"), "{\"a\": 1}").expect("write");
+        std::fs::write(dir.path().join("bad.json"), "not json").expect("write");
+        // When values are read inline, from files and from a missing path.
+        let inline = json_or_path(" [1, 2] ", dir.path());
+        let good = json_or_path("good.json", dir.path());
+        let broken_inline = json_or_path("{oops", dir.path());
+        let broken_file = json_or_path("bad.json", dir.path());
+        let missing = json_or_path("absent.json", dir.path());
+        // Then each case yields its own outcome.
+        assert_eq!(inline.expect("inline"), serde_json::json!([1, 2]));
+        assert_eq!(good.expect("file"), serde_json::json!({"a": 1}));
+        assert!(matches!(
+            broken_inline,
+            Err(JsonInputError::InlineInvalid(_))
+        ));
+        assert!(matches!(broken_file, Err(JsonInputError::FileInvalid(_))));
+        assert!(matches!(missing, Err(JsonInputError::Unreadable(_))));
+    }
+}

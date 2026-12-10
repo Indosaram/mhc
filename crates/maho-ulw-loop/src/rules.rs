@@ -417,3 +417,170 @@ pub fn classify_blocker(evidence: &str) -> Option<BlockerClass> {
         ),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn story(id: &str, status: &str) -> Story {
+        Story {
+            id: id.to_owned(),
+            status: status.to_owned(),
+            ..Story::default()
+        }
+    }
+
+    #[test]
+    fn list_lines_become_distinct_whitespace_collapsed_objectives() {
+        // Given bullets, numbers and a repeated line with odd spacing.
+        let brief = "- add cache\n* add   metrics\n1. add cache\n2) tune   the pool";
+        // When the objectives are derived.
+        // Then each distinct line is one objective.
+        assert_eq!(
+            brief_objectives(brief),
+            ["add cache", "add metrics", "tune the pool"]
+        );
+    }
+
+    #[test]
+    fn paragraphs_are_used_when_there_are_no_list_lines_and_headings_are_skipped() {
+        // Given prose with a heading paragraph.
+        let brief = "First paragraph\ncontinues here\n\n# Heading\n\nSecond paragraph";
+        // When the objectives are derived.
+        // Then the heading is skipped and lines of a paragraph are joined.
+        assert_eq!(
+            brief_objectives(brief),
+            ["First paragraph continues here", "Second paragraph"]
+        );
+        assert_eq!(brief_objectives("# Only a heading").len(), 1);
+    }
+
+    #[test]
+    fn a_list_line_is_cut_at_twelve_hundred_utf16_units() {
+        // Given a list line of 1300 characters.
+        let brief = format!("- {}", "x".repeat(1300));
+        // When the objective is derived.
+        // Then it is cut at 1200 units.
+        assert_eq!(brief_objectives(&brief)[0].chars().count(), 1200);
+    }
+
+    #[test]
+    fn titles_are_cut_past_seventy_two_units_and_ids_are_slugged_and_padded() {
+        // Given titles around the limit, a messy title and a title with no usable characters.
+        let long = "a".repeat(80);
+        // When titles, slugs and ids are derived.
+        // Then the long title ends in an ellipsis at 72 units, the 72-unit one is kept, slugs are
+        // capped at 36 characters without a trailing dash, and an empty slug leaves a bare id.
+        assert_eq!(title_for(&long), format!("{}...", "a".repeat(69)));
+        assert_eq!(title_for(&"a".repeat(72)), "a".repeat(72));
+        assert_eq!(title_for("first line\nsecond line"), "first line");
+        assert_eq!(slug_for("Add Retry -- to /API v2!"), "add-retry-to-api-v2");
+        assert_eq!(slug_for(&format!("{} b", "a".repeat(35))), "a".repeat(35));
+        assert_eq!(story_id(1, "Add retry"), "G001-add-retry");
+        assert_eq!(story_id(12, "!!!"), "G012");
+    }
+
+    #[test]
+    fn the_next_plain_id_follows_the_highest_numeric_prefix() {
+        // Given stories G001-x, G007 and one without a numeric prefix.
+        let plan = Plan {
+            goals: vec![
+                story("G001-x", "pending"),
+                story("G007", "pending"),
+                story("other", "pending"),
+            ],
+            ..Plan::default()
+        };
+        // When ids are allocated with offsets 1 and 2.
+        // Then they follow the highest number.
+        assert_eq!(next_plain_id(&plan, 1), "G008");
+        assert_eq!(next_plain_id(&plan, 2), "G009");
+    }
+
+    #[test]
+    fn the_essential_set_falls_back_to_the_happy_criterion_and_may_be_missing() {
+        // Given stories whose criteria are all non-essential, with and without a happy one.
+        let criterion = |id: &str, model: &str| Criterion {
+            id: id.to_owned(),
+            user_model: model.to_owned(),
+            essential: Some(false),
+            ..Criterion::default()
+        };
+        let with_happy = Story {
+            success_criteria: vec![criterion("C001", "happy"), criterion("C002", "edge")],
+            ..Story::default()
+        };
+        let without_happy = Story {
+            success_criteria: vec![criterion("C002", "edge")],
+            ..Story::default()
+        };
+        // When the essential sets are computed.
+        // Then the happy criterion stands in, and without one there is no set.
+        let set = essential_set(&with_happy).expect("a set");
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].id, "C001");
+        assert!(essential_set(&without_happy).is_none());
+        assert!(!essential_pass(&without_happy));
+    }
+
+    #[test]
+    fn resolution_follows_status_supersession_and_review_links() {
+        // Given a complete story, a superseded story with a complete replacement, a blocked story
+        // and a review-blocked story whose blocker story is still pending.
+        let mut superseded = story("G002", "pending");
+        superseded.steering_status = Some("superseded".to_owned());
+        superseded.superseded_by = vec!["G003".to_owned()];
+        let mut blocked = story("G004", "blocked");
+        blocked.steering_status = Some("blocked".to_owned());
+        let mut review = story("G005", "review_blocked");
+        review.superseded_by = vec!["G006".to_owned()];
+        let plan = Plan {
+            goals: vec![
+                story("G001", "complete"),
+                superseded,
+                story("G003", "complete"),
+                blocked,
+                review,
+                story("G006", "pending"),
+            ],
+            ..Plan::default()
+        };
+        // When each story is checked.
+        let resolved: Vec<bool> = plan.goals.iter().map(|s| is_resolved(&plan, s)).collect();
+        // Then only the complete and the superseded-by-complete stories count as resolved.
+        assert_eq!(resolved, [true, true, true, false, false, false]);
+        assert!(!is_done(&plan));
+        // And the pending story is not the final candidate while the blocked story is unresolved.
+        assert!(!is_final_candidate(&plan, "G006"));
+    }
+
+    #[test]
+    fn the_final_candidate_is_the_last_unresolved_story() {
+        // Given a complete story, a review-blocked story linked to a pending blocker story.
+        let mut review = story("G002", "review_blocked");
+        review.superseded_by = vec!["G003".to_owned()];
+        let plan = Plan {
+            goals: vec![story("G001", "complete"), review, story("G003", "pending")],
+            ..Plan::default()
+        };
+        // When the blocker story is asked whether it is the final candidate.
+        // Then it is, and the review-blocked story is not, and the plan is not done.
+        assert!(is_final_candidate(&plan, "G003"));
+        assert!(!is_final_candidate(&plan, "G002"));
+        assert!(!is_done(&plan));
+    }
+
+    #[test]
+    fn authorization_blockers_need_an_authorization_term_and_a_missing_term() {
+        // Given evidence texts with both terms, one term, and a URL that would match by accident.
+        // When they are classified.
+        // Then only the text with both terms is an external-authorization blocker.
+        assert!(classify_blocker("registry token missing (401)").is_some());
+        assert!(classify_blocker("Credentials are not set for the deploy").is_some());
+        assert!(classify_blocker("the token is valid and accepted").is_none());
+        assert!(classify_blocker("a semicolon is missing").is_none());
+        assert!(classify_blocker("see https://example.com/auth/required for details").is_none());
+        let class = classify_blocker("permission required").expect("classified");
+        assert_eq!(class.signature, EXTERNAL_AUTHORIZATION_SIGNATURE);
+    }
+}

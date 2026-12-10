@@ -87,7 +87,7 @@ fn read_brief(ctx: &Ctx, args: &Args) -> UlwResult<String> {
     let text = if let Some(text) = args.required("brief") {
         text
     } else if let Some(path) = args.required("brief-file") {
-        let full = ctx.paths.repo_root.join(&path);
+        let full = ctx.paths.repo_root.join(path);
         std::fs::read_to_string(&full).map_err(|error| {
             UlwError::new(
                 "ULW_LOOP_BRIEF_FILE_ERROR",
