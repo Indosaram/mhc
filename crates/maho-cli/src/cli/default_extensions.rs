@@ -108,7 +108,8 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// panes (`maho-team`); skill support (`maho-skills`: bundled root, `disabled_skills`, the `skill`
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
-/// (`maho-context-files`: `/init-deep`, session-start suggestion).
+/// (`maho-context-files`: `/init-deep`, session-start suggestion) and the in-session onboarding
+/// tour (`maho-onboarding`: `--onboard`, the `onboarding_*` tools, `omo.onboarding.*` RPCs).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
@@ -161,6 +162,7 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
         factory("eni", maho_ext_eni::EniExtension::new()),
+        factory("onboarding", super::onboarding_tour::extension()),
     ]
 }
 

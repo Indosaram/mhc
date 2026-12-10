@@ -19,3 +19,13 @@
 - No SUL source (`crates/omo/**`, in particular `onboarding`; the omo-gated `maho-cli` modules;
   `assets/omo*`; `.omo/`; OmO/COMP sources) was opened. Prompts and names are new.
 - Tests were written from the spec; no upstream or OmO fixtures were reused.
+
+## Onboarding tour (`src/tour/`)
+
+- Method: **C** (clean room). Built from `docs/cleanroom/specs/profile-config-onboarding.md` §4
+  and the owner answers in `docs/cleanroom/specs/omo-regressions-decisions.md` (Q3: Phase B too;
+  Q4: imports go through `mhc import-omo`). Only the MIT tree and the spec were read.
+- Names the shipped onboarding skill, configs and desktop clients depend on are kept verbatim as
+  interface facts (`--onboard`, `--omo-senpi-onboarding-disabled`, the `onboarding_*` tools,
+  `omo-onboarding:*` message types, the `omo-onboarding` widget, `omo.onboarding.*` RPCs and their
+  wire keys, the state file names). Prompts, messages and tests are new.

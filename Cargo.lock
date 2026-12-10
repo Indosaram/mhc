@@ -4655,10 +4655,16 @@ dependencies = [
 name = "maho-onboarding"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "maho-config",
+ "maho-ext-api",
  "maho-support",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

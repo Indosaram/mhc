@@ -49,6 +49,7 @@ pub mod model_discovery;
 pub mod model_discovery_url;
 pub mod models_command;
 pub mod oauth_providers;
+pub mod onboarding_tour;
 pub mod piped_stdin_options;
 pub mod print_prompt_sizes;
 pub mod project_context;
