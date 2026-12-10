@@ -273,14 +273,6 @@ pub fn essential_set(story: &Story) -> Option<Vec<&Criterion>> {
         .map(|criterion| vec![criterion])
 }
 
-pub fn essential_pass(story: &Story) -> bool {
-    essential_set(story).is_some_and(|set| set.iter().all(|criterion| criterion.is_pass()))
-}
-
-pub fn all_pass(story: &Story) -> bool {
-    story.success_criteria.iter().all(Criterion::is_pass)
-}
-
 pub fn summary(plan: &Plan) -> Value {
     let count = |status: &str| {
         plan.goals
@@ -520,7 +512,6 @@ mod tests {
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].id, "C001");
         assert!(essential_set(&without_happy).is_none());
-        assert!(!essential_pass(&without_happy));
     }
 
     #[test]

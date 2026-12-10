@@ -126,7 +126,7 @@ struct Checker<'a> {
     failed: HashSet<String>,
 }
 
-impl<'a> Checker<'a> {
+impl Checker<'_> {
     fn defect(&mut self, field: &str, message: impl Into<String>) {
         let message = message.into();
         self.failed.insert(field.to_owned());

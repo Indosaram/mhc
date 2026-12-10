@@ -6,16 +6,6 @@ use crate::error::{UlwError, UlwResult};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const STORY_STATUSES: [&str; 7] = [
-    "pending",
-    "in_progress",
-    "complete",
-    "failed",
-    "blocked",
-    "review_blocked",
-    "needs_user_decision",
-];
-
 pub const USER_MODELS: [&str; 4] = ["happy", "edge", "regression", "adversarial"];
 
 fn is_false(value: &bool) -> bool {

@@ -46,7 +46,7 @@ fn concurrent_evidence_recordings_are_all_kept() {
             .collect()
     });
     // Then every call succeeded, all eight criteria pass, and the ledger has eight evidence entries.
-    assert_eq!(codes, vec![0; 8]);
+    assert_eq!(codes, [0; 8]);
     let status = ws.ok(&["status"]);
     assert_eq!(status["summary"]["criteria"]["pass"], 8);
     let evidence_entries = ws

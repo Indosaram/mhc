@@ -33,9 +33,7 @@ pub fn normalize_session_id(raw: &str) -> Option<String> {
         }
         mapped.push(ch);
     }
-    let trimmed = mapped
-        .trim_start_matches('.')
-        .trim_matches(|c| c == '.' || c == '-');
+    let trimmed = mapped.trim_start_matches('.').trim_matches(['.', '-']);
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
