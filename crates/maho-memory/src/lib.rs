@@ -55,6 +55,7 @@ pub mod frontmatter;
 pub mod frontmatter_entries;
 pub mod fs_resilience;
 pub mod git_encoding;
+pub mod git_hooks;
 pub mod git_layout;
 pub mod git_log;
 pub mod git_status;
