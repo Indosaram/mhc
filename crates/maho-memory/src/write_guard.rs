@@ -331,28 +331,38 @@ pub fn filesystem_policy(role: Arc<SessionRole>, roots: Vec<PathBuf>) -> Filesys
 }
 
 /// Why one of the memory extension's own commands is refused, or `None` when it may run. `/memory`
-/// keeps its read-only forms; `/reflect` and `/dream` change memory and are refused outright. An
+/// keeps its read-only forms (`view`, `status`, `engine`, `search` and `doctor`, whose `--fix` asks
+/// [`write_refusal`] itself); `/reflect` and `/dream` change memory and are refused outright. An
 /// effect-denied session runs every memory command.
 pub fn memory_command_refusal(role: &SessionRole, command: &str, args: &str) -> Option<String> {
-    if !role.memory_denied() {
-        return None;
-    }
     let refused = match command {
         "memory" => !matches!(
             args.split_whitespace().next(),
-            None | Some("status" | "stats" | "engine" | "search")
+            None | Some("view" | "status" | "stats" | "engine" | "search" | "doctor")
         ),
         "reflect" | "dream" => true,
         _ => false,
     };
-    refused.then(|| {
-        let shown = format!("/{command} {}", args.trim());
-        format!(
-            "{MEMORY_WRITE_DENIED}: {} is refused because this session is recall-only \
-             (memory_write=deny); only the read-only memory commands run here.",
-            shown.trim_end()
-        )
-    })
+    if !refused {
+        return None;
+    }
+    let shown = format!("/{command} {}", args.trim());
+    write_refusal(role, shown.trim_end())
+}
+
+/// Why `action` is refused in this session, or `None` when it may run: the one predicate every
+/// path that writes memory asks before it writes (`memory-surface.md` §0.4). `action` names the
+/// command or the part of it that writes.
+pub fn write_refusal(role: &SessionRole, action: &str) -> Option<String> {
+    role.memory_denied().then(|| refusal_text(action))
+}
+
+/// The refusal of `action` in a recall-only session, naming the policy and the action.
+pub fn refusal_text(action: &str) -> String {
+    format!(
+        "{MEMORY_WRITE_DENIED}: {action} is refused because this session is recall-only \
+         (memory_write=deny); only the read-only memory commands run here."
+    )
 }
 
 #[cfg(test)]
@@ -567,6 +577,21 @@ mod tests {
     }
 
     #[test]
+    fn the_write_predicate_names_the_action_only_for_a_recall_only_session() {
+        // Given a recall-only session, an effect-denied one and an unrestricted one
+        let recall_only = role(true, false);
+        // When / Then: only the recall-only session refuses, naming the policy and the action
+        let reason = write_refusal(&recall_only, "/memfs reset").expect("refused");
+        assert!(
+            reason.starts_with("memory_write_denied: /memfs reset"),
+            "{reason}"
+        );
+        assert!(reason.contains("memory_write=deny"), "{reason}");
+        assert_eq!(write_refusal(&role(false, true), "/memfs reset"), None);
+        assert_eq!(write_refusal(&SessionRole::default(), "/memfs reset"), None);
+    }
+
+    #[test]
     fn m7_an_earlier_denied_binding_keeps_the_session_denied() {
         // Given a denied binding followed by one without the marker
         let mut first = json!({"identity": "proj-1", "boundAt": 1});
@@ -593,7 +618,15 @@ mod tests {
         // Given a recall-only session
         let recall_only = role(true, false);
         // When / Then
-        for args in ["", "status", "stats", "engine", "search deploy host"] {
+        for args in [
+            "",
+            "view",
+            "status",
+            "stats",
+            "engine",
+            "search deploy host",
+            "doctor --json",
+        ] {
             assert_eq!(
                 memory_command_refusal(&recall_only, "memory", args),
                 None,
@@ -605,6 +638,7 @@ mod tests {
             "update m1 --importance 0.5",
             "prune",
             "import-legacy --dry-run",
+            "unlock .git/index.lock",
             "bogus",
         ] {
             let reason = memory_command_refusal(&recall_only, "memory", args).expect(args);

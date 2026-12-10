@@ -165,6 +165,17 @@ pub async fn apply_patch(
     patch: &str,
     message: Option<&str>,
 ) -> Result<PatchOutcome, String> {
+    apply_patch_with_trailers(store, patch, message, &[]).await
+}
+
+/// [`apply_patch`] with extra commit trailers (`Key: value` lines), such as the session and turn a
+/// save was made in (`memory-surface.md` §7).
+pub async fn apply_patch_with_trailers(
+    store: &MemoryStore,
+    patch: &str,
+    message: Option<&str>,
+    trailers: &[String],
+) -> Result<PatchOutcome, String> {
     let repo = store.paths.repo.clone();
     let hunks = maho_ext_gpt_apply_patch::apply::parse_non_empty_patch(patch)?;
     let mut touched = BTreeSet::new();
@@ -208,13 +219,30 @@ pub async fn apply_patch(
             .collect(),
         Err(error) => vec![error],
     };
+    finish_write(store, touched, &snapshot, failures, message)
+}
+
+/// Validate, then commit or roll back, a write the caller already applied under the writer lock.
+fn finish_write(
+    store: &MemoryStore,
+    touched: BTreeSet<String>,
+    snapshot: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    failures: Vec<String>,
+    message: Option<&str>,
+) -> Result<PatchOutcome, String> {
+    let repo = &store.paths.repo;
     if !failures.is_empty() {
-        restore_snapshot(&repo, &snapshot);
+        restore_snapshot(repo, snapshot);
         return Err(format!("Memory unchanged.\n{}", failures.join("\n")));
     }
     let paths: Vec<String> = touched.into_iter().collect();
     let subject = commit_subject(message, &paths);
-    let committed = store.commit_paths(&paths, &format!("{subject}\n\n{TOOL_COMMIT_TRAILER}"));
+    let mut body = format!("{subject}\n\n{TOOL_COMMIT_TRAILER}");
+    for trailer in trailers {
+        body.push('\n');
+        body.push_str(trailer);
+    }
+    let committed = store.commit_paths(&paths, &body);
     match committed {
         Ok(Some(sha)) => Ok(PatchOutcome {
             soul_edit: touches_soul_path(&paths),
@@ -223,10 +251,62 @@ pub async fn apply_patch(
         }),
         Ok(None) => Err("Memory unchanged: the patch produced no difference.".to_owned()),
         Err(error) => {
-            restore_snapshot(&repo, &snapshot);
+            restore_snapshot(repo, snapshot);
             Err(format!("Memory unchanged: {error}"))
         }
     }
+}
+
+/// Set (`Some(text)`) or remove (`None`) whole files with the same path, read-only, frontmatter,
+/// secret and persona rules as [`apply_patch`], then commit them in one commit.
+pub fn write_files(
+    store: &MemoryStore,
+    changes: &[(String, Option<String>)],
+    message: Option<&str>,
+) -> Result<PatchOutcome, String> {
+    let repo = store.paths.repo.clone();
+    let mut resolved = Vec::new();
+    let mut errors = Vec::new();
+    for (raw, text) in changes {
+        match confined(&repo, raw) {
+            Ok(relative) => resolved.push((relative, text.as_deref())),
+            Err(error) => errors.push(error),
+        }
+    }
+    let touched: BTreeSet<String> = resolved.iter().map(|(path, _)| path.clone()).collect();
+    for path in &touched {
+        if read_only(store, &repo, path) {
+            errors.push(format!("{path}: the file is read-only"));
+        }
+    }
+    for (path, text) in &resolved {
+        if text.is_none() && path == "system/persona.md" {
+            errors.push(format!("{path}: the persona may not be deleted"));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(format!("Memory unchanged.\n{}", errors.join("\n")));
+    }
+    let _guard = store.writer_lock("memory-write-files")?;
+    let snapshot = snapshot_files(&repo, &touched);
+    let mut failures = Vec::new();
+    for (path, text) in &resolved {
+        let target = repo.join(path);
+        let outcome = match text {
+            Some(text) => target
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&target, text)),
+            None => std::fs::remove_file(&target),
+        };
+        if let Err(error) = outcome {
+            failures.push(format!("{path}: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        failures = validate_results(&repo, &touched);
+    }
+    finish_write(store, touched, &snapshot, failures, message)
 }
 
 /// Every working-tree content document, for search and recall.

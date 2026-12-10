@@ -17,8 +17,9 @@ use crate::engine::{
     identity_for, lane_child,
 };
 use crate::facts_lane::{FactsOutcome, ModelFuture, RunningGuard, TextModel};
-use crate::reflection_lane::{ProcessChild, RunReport};
+use crate::reflection_lane::{ProcessChild, RunReport, RunSelection};
 use crate::reflection_machine::DreamOrigin;
+use crate::reflection_reservation::ReservationResult;
 use crate::reminders::RemindersState;
 use crate::write_guard::{self, SessionRole};
 
@@ -37,6 +38,8 @@ struct SessionState {
     warned_size: AtomicBool,
     settles: AtomicU64,
     turn_generation: AtomicU64,
+    /// Runs this session launched or reserved, for the completion and health cards.
+    tracker: Mutex<crate::cards::CompletionTracker>,
 }
 
 /// One process's engine.
@@ -48,13 +51,18 @@ pub struct Engine {
     warned_off: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     role: Arc<SessionRole>,
+    save_reminder: crate::save_reminder::SaveReminder,
+    advisor: Arc<crate::recall_helper::Advisor>,
+    /// The extension API session entries are appended through when a background task finishes.
+    sender: Mutex<Option<Arc<maho_ext_api::ExtensionApi>>>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
+/// The session's entries as JSON values with their `type` and `id`.
+pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
     ctx.session_manager
         .get_entries()
         .into_iter()
@@ -138,6 +146,27 @@ impl TextModel for RegistryModel {
     }
 }
 
+/// Tell the session about agreements a background extraction promoted to `needs-human`, one
+/// `omo-memory:agreement-flagged` entry each (`memory-surface.md` §8.1).
+fn announce_flagged(store: &MemoryStore, sender: &maho_ext_api::ExtensionApi, flagged: &[String]) {
+    if flagged.is_empty() {
+        return;
+    }
+    let book = crate::agreements::Agreements::parse(
+        &store
+            .committed_text(crate::facts_lane::AGREEMENTS_PATH)
+            .unwrap_or_default(),
+    );
+    for id in flagged {
+        let Some(data) = book.flagged_data(id) else {
+            continue;
+        };
+        if let Err(error) = sender.append_entry(crate::cards::AGREEMENT_FLAGGED, Some(data)) {
+            crate::engine::warn(&format!("memory agreement notice: {}", error.message));
+        }
+    }
+}
+
 /// A detached `mhc memory run-lane` to start: the reflection lane, plus a facts hand-off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneLaunch {
@@ -211,7 +240,7 @@ pub fn shutdown_handoff(
             entries,
             sessions_dir,
             DreamOrigin::Shutdown,
-            None,
+            &RunSelection::default(),
         ) {
             Ok(Some(result)) => result.status == "active",
             Ok(None) => false,
@@ -238,14 +267,18 @@ impl Engine {
         } else {
             None
         };
+        let root = crate::identity_layout::resolve_memory_root(&env, cwd);
         Self {
-            root: crate::identity_layout::resolve_memory_root(&env, cwd),
+            advisor: Arc::new(crate::recall_helper::Advisor::new(&root, cwd, view)),
+            root,
             cwd: cwd.to_path_buf(),
             view: view.clone(),
             off_reason,
             warned_off: AtomicBool::new(false),
             sessions: Mutex::default(),
             role: Arc::default(),
+            save_reminder: crate::save_reminder::SaveReminder::new(),
+            sender: Mutex::default(),
         }
     }
 
@@ -254,6 +287,81 @@ impl Engine {
     pub fn with_role(mut self, role: Arc<SessionRole>) -> Self {
         self.role = role;
         self
+    }
+
+    /// Hand the engine the extension API its background tasks append session entries through.
+    pub fn attach_sender(&self, sender: Arc<maho_ext_api::ExtensionApi>) {
+        *self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    }
+
+    /// The mid-task advisor (`memory-surface.md` §6).
+    pub fn advisor(&self) -> Arc<crate::recall_helper::Advisor> {
+        Arc::clone(&self.advisor)
+    }
+
+    /// The store and config of a session that is already bound.
+    pub fn bound_store(&self, session: &str) -> Option<(MemoryStore, EngineConfig)> {
+        self.cached(session)
+            .map(|state| (state.store.clone(), state.config.clone()))
+    }
+
+    /// An input arrived; a person's input counts toward the save reminder (§7).
+    pub fn on_input(&self, ctx: &ExtensionContext, input_id: &str, from_person: bool) {
+        if !self.is_on() || !from_person {
+            return;
+        }
+        let session = ctx.session_manager.session_id();
+        // The session's entries are only needed to restore a resumed count, once.
+        let entries = if self.save_reminder.restored(session) {
+            Vec::new()
+        } else {
+            entries_of(ctx)
+        };
+        self.save_reminder
+            .on_input(session, &entries, input_id, from_person);
+    }
+
+    /// The disposition of an input: an accepted person input is persisted as an
+    /// `omo-memory:accepted-turns` entry (§7).
+    pub fn on_disposition(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        input_id: &str,
+        accepted: bool,
+    ) {
+        let session = ctx.session_manager.session_id();
+        if let Some(data) = self
+            .save_reminder
+            .on_disposition(session, input_id, accepted)
+            && let Err(error) =
+                sender.append_entry(crate::save_reminder::ACCEPTED_TURNS_ENTRY, Some(data))
+        {
+            crate::engine::warn(&format!("memory turn count: {}", error.message));
+        }
+    }
+
+    /// The trailers a `memory_apply_patch` commit in `session` carries, and the turn it records.
+    pub fn save_trailers(&self, session: &str) -> (u64, Vec<String>) {
+        let turn = self.save_reminder.turns(session);
+        if session.is_empty() {
+            return (turn, Vec::new());
+        }
+        (
+            turn,
+            vec![
+                format!("{}: {session}", crate::save_reminder::SESSION_TRAILER),
+                format!("{}: {turn}", crate::save_reminder::TURN_TRAILER),
+            ],
+        )
+    }
+
+    /// A `memory_apply_patch` commit landed: the save reminder's count restarts.
+    pub fn saved(&self, session: &str, turn: u64) {
+        self.save_reminder.on_saved(session, turn);
     }
 
     pub fn is_on(&self) -> bool {
@@ -265,10 +373,16 @@ impl Engine {
         &self.root
     }
 
+    /// Whether this session may not change memory: it is recall-only (`memory_write=deny`, or a
+    /// recorded binding says so). Every command that writes asks this through its host.
+    pub fn memory_denied(&self) -> bool {
+        self.role.memory_denied()
+    }
+
     /// Whether the facts and reflection lanes may take this session's transcript: never in a
     /// recall-only session (§4.6).
     pub fn lanes_allowed(&self) -> bool {
-        !self.role.memory_denied()
+        !self.memory_denied()
     }
 
     fn warn_off_once(&self, ctx: &ExtensionContext) {
@@ -333,6 +447,7 @@ impl Engine {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
         });
         let Some(sender) = append else {
             return Ok(state);
@@ -363,7 +478,9 @@ impl Engine {
 
     /// `session_start`: a binding recorded as recall-only makes the session recall-only, and a
     /// restricted session binds now, recording a fresh binding entry for this open instead of
-    /// waiting for the first turn (§4.2). Returns the identity the session is bound to, if any.
+    /// waiting for the first turn (§4.2); then the away summary, and the footer status of a session
+    /// that is already bound (`memory-surface.md` §1, §11). Returns the identity the session is
+    /// bound to, if any.
     pub fn on_session_start(
         &self,
         ctx: &ExtensionContext,
@@ -373,13 +490,32 @@ impl Engine {
         if write_guard::binding_denies(&entries) {
             self.role.deny_memory_writes();
         }
-        let bound = bound_identity(entries.iter(), &self.root);
-        if !self.is_on() || !self.role.restricted() {
+        let mut bound = bound_identity(entries.iter(), &self.root);
+        if !self.is_on() {
             return Ok(bound);
         }
-        let session = ctx.session_manager.session_id().to_owned();
-        let state = self.bind(&session, bound, Some(sender), true)?;
-        Ok(Some(state.store.identity.clone()))
+        if self.role.restricted() {
+            let session = ctx.session_manager.session_id().to_owned();
+            let state = self.bind(&session, bound.clone(), Some(sender), true)?;
+            bound = Some(state.store.identity.clone());
+        }
+        if ctx.session_manager.is_child_session() {
+            return Ok(bound);
+        }
+        let identity = bound
+            .clone()
+            .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
+        let store = MemoryStore::new(&self.root, &identity);
+        if !store.paths.repo.join(".git").exists() {
+            return Ok(bound);
+        }
+        if let Some(summary) = crate::cards::away_summary(&store, &crate::engine::now_iso()) {
+            append_card(sender, crate::cards::REFLECTION_SUMMARY, summary);
+        }
+        if bound.is_some() {
+            publish_status(ctx, &store);
+        }
+        Ok(bound)
     }
 
     /// The store an owner request in `session` acts on, binding the session the way its first turn
@@ -440,11 +576,27 @@ impl Engine {
         let reminder = if preview {
             None
         } else {
-            let mut reminders = state
-                .reminders
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::engine_prompt::due_reminder(store, &mut reminders)
+            let repo_reminder = {
+                let mut reminders = state
+                    .reminders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::engine_prompt::due_reminder(store, &mut reminders)
+            };
+            // The save reminder ranks below the repository reminders: it waits until none of
+            // those is due, and keeps its place in the meantime.
+            repo_reminder.or_else(|| {
+                (trigger == "prompt")
+                    .then(|| {
+                        self.save_reminder.due_line(
+                            ctx.session_manager.session_id(),
+                            &entries,
+                            store,
+                            &state.config,
+                        )
+                    })
+                    .flatten()
+            })
         };
         let now = chrono::Utc::now().timestamp_millis();
         match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
@@ -468,7 +620,7 @@ impl Engine {
                 {
                     ctx.ui.notify(
                         &format!(
-                            "Memory: the memory block is about {tokens} tokens, over memory.compile_warn_tokens ({limit})."
+                            "Memory: the memory block is about {tokens} tokens, over memory.compile_warn_tokens ({limit}). /memfs tokens shows what each file costs."
                         ),
                         NotificationType::Warning,
                     );
@@ -508,6 +660,10 @@ impl Engine {
                 Err(error) => crate::engine::warn(&format!("memory recall: {error}")),
             }
         }
+        if !preview {
+            self.notice_runs(ctx, sender, &state);
+            publish_status(ctx, &state.store);
+        }
         additions
     }
 
@@ -532,7 +688,12 @@ impl Engine {
         state: &Arc<SessionState>,
         trigger: &'static str,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
-        if !state.config.flag("/facts/enabled", true) || ctx.session_manager.is_child_session() {
+        // An extraction writes facts and agreements, so a recall-only session never starts one
+        // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
+        if !self.lanes_allowed()
+            || !state.config.flag("/facts/enabled", true)
+            || ctx.session_manager.is_child_session()
+        {
             return None;
         }
         let model = self.facts_model(ctx, &state.config)?;
@@ -540,6 +701,11 @@ impl Engine {
         let entries = entries_of(ctx);
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         Some(tokio::spawn(async move {
             let _guard = guard;
             let outcome = crate::facts_lane::extract(
@@ -554,6 +720,9 @@ impl Engine {
             .await;
             if let FactsOutcome::Failed(error) = &outcome {
                 crate::engine::warn(&format!("memory facts: {error}"));
+            }
+            if let (FactsOutcome::Committed { flagged, .. }, Some(sender)) = (&outcome, &sender) {
+                announce_flagged(&state.store, sender, flagged);
             }
             outcome
         }))
@@ -573,6 +742,11 @@ impl Engine {
         let sessions_dir = ctx.session_manager.get_session_dir();
         let entries = entries_of(ctx);
         let cwd = self.cwd.clone();
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
             if state.turn_generation.load(Ordering::Relaxed) != generation {
@@ -585,24 +759,37 @@ impl Engine {
                 &entries,
                 sessions_dir.as_deref(),
                 DreamOrigin::Idle,
-                None,
+                &RunSelection::default(),
             );
             match reserved {
-                Ok(Some(result)) if result.status == "active" => {
-                    launch_detached(&LaneLaunch {
-                        identity: state.store.identity.clone(),
-                        cwd: cwd.clone(),
-                        facts_session: None,
-                    });
+                Ok(Some(result)) => {
+                    state
+                        .tracker
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .launched(&result.run.run_id);
+                    if result.status == "active" {
+                        if let Some(sender) = &sender {
+                            let (kind, data) = launch_card(&state, &session, &result);
+                            append_card(sender, kind, data);
+                        }
+                        launch_detached(&LaneLaunch {
+                            identity: state.store.identity.clone(),
+                            cwd: cwd.clone(),
+                            facts_session: None,
+                        });
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => crate::engine::warn(&format!("memory dream: {error}")),
             }
         });
     }
 
-    /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1).
-    pub fn on_settled(&self, ctx: &ExtensionContext) {
+    /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1);
+    /// then the run cards and the footer status (`memory-surface.md` §1, §11). A recall-only session
+    /// runs none of it (`session-policy.md` §4.6).
+    pub fn on_settled(&self, ctx: &ExtensionContext, sender: &maho_ext_api::ExtensionApi) {
         if !self.lanes_allowed() {
             return;
         }
@@ -630,18 +817,23 @@ impl Engine {
                 &entries,
                 sessions_dir.as_deref(),
             ) {
-                Ok(Some(result)) if result.status == "active" => {
-                    launch_detached(&LaneLaunch {
-                        identity: state.store.identity.clone(),
-                        cwd: self.cwd.clone(),
-                        facts_session: None,
-                    });
+                Ok(Some(result)) => {
+                    self.note_launch(ctx, sender, &state, &result);
+                    if result.status == "active" {
+                        launch_detached(&LaneLaunch {
+                            identity: state.store.identity.clone(),
+                            cwd: self.cwd.clone(),
+                            facts_session: None,
+                        });
+                    }
                 }
-                Ok(_) => {}
+                Ok(None) => {}
                 Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
             }
         }
         self.idle_dream(ctx, &state);
+        self.notice_runs(ctx, sender, &state);
+        publish_status(ctx, &state.store);
     }
 
     /// An accepted compaction marks the conversation for reflection (§8.1).
@@ -683,19 +875,116 @@ impl Engine {
         }
     }
 
-    /// `/reflect [focus]` and `/dream [focus]` (§9).
+    /// `/reflect [--recent N | --conversation <ids>] [focus]` and `/dream [--auto | --recent N |
+    /// --conversation <ids> | --from transcript:<path>] [--to <doc>] [focus]` (§9;
+    /// `memory-surface.md` §4). `Err` carries a usage error or the reason the run was not reserved.
     pub fn request(
         &self,
         ctx: &ExtensionContext,
         sender: &maho_ext_api::ExtensionApi,
         dream: bool,
-        focus: &str,
-    ) -> String {
-        match self.off_reason.as_deref() {
-            None => self.request_on(ctx, sender, dream, focus),
-            Some("") => "Memory: the engine is off inside a memory lane.".to_owned(),
-            Some(reason) => format!("Memory: {reason}."),
+        raw: &str,
+    ) -> Result<String, String> {
+        match self.off_message() {
+            None => self.request_on(ctx, sender, dream, raw),
+            Some(message) => Err(message),
         }
+    }
+
+    /// Why the engine is off, as one notice line; `None` when it is on.
+    pub fn off_message(&self) -> Option<String> {
+        match self.off_reason.as_deref()? {
+            "" => Some("Memory: the engine is off inside a memory lane.".to_owned()),
+            reason => Some(format!("Memory: {reason}.")),
+        }
+    }
+
+    /// The config view the engine was created with.
+    pub fn view(&self) -> &Value {
+        &self.view
+    }
+
+    /// The identity this session uses: its binding, else this directory's identity.
+    pub fn session_identity(&self, ctx: &ExtensionContext) -> String {
+        if let Some(state) = self.cached(ctx.session_manager.session_id()) {
+            return state.store.identity.clone();
+        }
+        bound_identity(entries_of(ctx).iter(), &self.root)
+            .unwrap_or_else(|| identity_for(&self.view, &self.cwd))
+    }
+
+    /// The store a slash command works on (memory-surface §0.2). With `open`, the session is bound
+    /// and the store opened (created and seeded when new); without it, nothing is created.
+    pub fn command_scope(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        open: bool,
+    ) -> Result<crate::commands::CommandScope, String> {
+        if let Some(message) = self.off_message() {
+            return Err(message);
+        }
+        let session = ctx.session_manager.session_id().to_owned();
+        let (store, config) = if open {
+            let state = self.session(ctx, &entries_of(ctx), Some(sender))?;
+            (state.store.clone(), state.config.clone())
+        } else {
+            let identity = self.session_identity(ctx);
+            (
+                MemoryStore::new(&self.root, &identity),
+                EngineConfig::for_identity(&self.view, &identity),
+            )
+        };
+        Ok(crate::commands::CommandScope {
+            store,
+            config,
+            session,
+            memory_root: self.root.clone(),
+        })
+    }
+
+    /// `/recompile`: the next turn reports omitted files, the size warning and reminders again.
+    pub fn reset_projection_notices(&self, session: &str) {
+        if let Some(state) = self.cached(session) {
+            state.reported_omitted.store(false, Ordering::Relaxed);
+            state.warned_size.store(false, Ordering::Relaxed);
+            *state
+                .reminders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = RemindersState::default();
+        }
+    }
+
+    /// Start one facts extraction for the current session now; whether one started.
+    pub fn start_facts_now(&self, ctx: &ExtensionContext) -> bool {
+        self.cached(ctx.session_manager.session_id())
+            .and_then(|state| self.start_facts(ctx, &state, "retry"))
+            .is_some()
+    }
+
+    /// The model memory commands answer with: `memory.facts.model`, else the session model.
+    pub fn text_model(
+        &self,
+        ctx: &ExtensionContext,
+        config: &EngineConfig,
+    ) -> Option<RegistryModel> {
+        self.facts_model(ctx, config)
+    }
+
+    /// The one-line memory summary of the built-in `/doctor` for this directory's identity.
+    pub fn doctor_summary(&self) -> String {
+        if let Some(reason) = &self.off_reason {
+            return if reason.is_empty() {
+                "memory: off inside a memory lane".to_owned()
+            } else {
+                format!("memory: off ({reason})")
+            };
+        }
+        let identity = identity_for(&self.view, &self.cwd);
+        let store = MemoryStore::new(&self.root, &identity);
+        let config = EngineConfig::for_identity(&self.view, &identity);
+        crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
+            .summary_line()
     }
 
     fn request_on(
@@ -703,23 +992,29 @@ impl Engine {
         ctx: &ExtensionContext,
         sender: &maho_ext_api::ExtensionApi,
         dream: bool,
-        focus: &str,
-    ) -> String {
+        raw: &str,
+    ) -> Result<String, String> {
+        let mut selection = crate::run_scope::parse(raw, dream)?;
         let entries = entries_of(ctx);
-        let state = match self.session(ctx, &entries, Some(sender)) {
-            Ok(state) => state,
-            Err(error) => return format!("Memory: {error}"),
-        };
+        let state = self
+            .session(ctx, &entries, Some(sender))
+            .map_err(|error| format!("Memory: {error}"))?;
         if !state.config.flag("/reflection/enabled", true) {
-            return "Memory: reflection is turned off (memory.reflection.enabled).".to_owned();
+            return Err("Memory: reflection is turned off (memory.reflection.enabled).".to_owned());
         }
         if dream && !state.config.flag("/dream/enabled", true) {
-            return "Memory: dreaming is turned off (memory.dream.enabled).".to_owned();
+            return Err("Memory: dreaming is turned off (memory.dream.enabled).".to_owned());
         }
-        let focus = Some(focus.trim().to_owned()).filter(|focus| !focus.is_empty());
+        if let Some(doc) = &selection.target_doc {
+            crate::engine_tools::confined(&state.store.paths.repo, doc)
+                .map_err(|error| format!("Memory: --to {error}"))?;
+        }
+        if let Some(path) = selection.transcript.take() {
+            selection.transcript = Some(self.cwd.join(path));
+        }
         let session = ctx.session_manager.session_id();
+        let sessions_dir = ctx.session_manager.get_session_dir();
         let reserved = if dream {
-            let sessions_dir = ctx.session_manager.get_session_dir();
             crate::reflection_lane::request_dream(
                 &state.store,
                 &state.config,
@@ -727,7 +1022,7 @@ impl Engine {
                 &entries,
                 sessions_dir.as_deref(),
                 DreamOrigin::Manual,
-                focus,
+                &selection,
             )
             .and_then(|result| result.ok_or_else(|| "a dream ran too recently".to_owned()))
         } else {
@@ -736,25 +1031,125 @@ impl Engine {
                 &state.config,
                 session,
                 &entries,
-                focus,
+                sessions_dir.as_deref(),
+                &selection,
             )
         };
         let kind = if dream { "Dream" } else { "Reflection" };
-        match reserved {
-            Ok(result) if result.status == "active" => {
-                launch_detached(&LaneLaunch {
-                    identity: state.store.identity.clone(),
-                    cwd: self.cwd.clone(),
-                    facts_session: None,
-                });
-                format!("{kind} run {} started.", result.run.run_id)
-            }
-            Ok(result) => format!(
-                "{kind} run {} queued behind the run in progress.",
+        let result = reserved.map_err(|error| format!("Memory: {error}"))?;
+        self.note_launch(ctx, sender, &state, &result);
+        let described = crate::run_scope::describe(&selection);
+        let scope_text = if described.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", described.join(", "))
+        };
+        if result.status == "active" {
+            launch_detached(&LaneLaunch {
+                identity: state.store.identity.clone(),
+                cwd: self.cwd.clone(),
+                facts_session: None,
+            });
+            Ok(format!(
+                "{kind} run {} started{scope_text}.",
                 result.run.run_id
-            ),
-            Err(error) => format!("Memory: {error}"),
+            ))
+        } else {
+            Ok(format!(
+                "{kind} run {} queued behind the run in progress{scope_text}.",
+                result.run.run_id
+            ))
         }
+    }
+
+    /// Track a reserved run for its completion card; an active run also gets its launch card.
+    fn note_launch(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        state: &Arc<SessionState>,
+        result: &ReservationResult,
+    ) {
+        state
+            .tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .launched(&result.run.run_id);
+        if result.status == "active" {
+            let (kind, data) = launch_card(state, ctx.session_manager.session_id(), result);
+            append_card(sender, kind, data);
+        }
+    }
+
+    /// Completion cards of runs this session started, and the health alert.
+    fn notice_runs(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        state: &Arc<SessionState>,
+    ) {
+        let (finished, alert) = {
+            let mut tracker = state
+                .tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let finished = tracker.take_finished(&state.store);
+            let alert = if finished.iter().any(|record| record.outcome.is_failure()) {
+                tracker.health(&state.store)
+            } else {
+                None
+            };
+            (finished, alert)
+        };
+        for record in &finished {
+            append_card(
+                sender,
+                crate::cards::REFLECTION_COMPLETION,
+                crate::cards::completion_data(record),
+            );
+            crate::cards::mark_shown(&state.store, &record.run_id);
+            if record.outcome.is_failure() {
+                ctx.ui.notify(
+                    &format!(
+                        "Memory: reflection run {} ended with {}.",
+                        record.run_id, record.outcome
+                    ),
+                    NotificationType::Warning,
+                );
+            }
+        }
+        if let Some(alert) = alert {
+            append_card(sender, crate::cards::HEALTH, alert);
+        }
+    }
+
+    /// After a successful `memory_apply_patch`: refresh the footer, and append the persona card
+    /// when the commit touched a soul file and `memory.soul.edit_notice` is on.
+    pub fn after_patch(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        details: &Value,
+    ) {
+        let Some((store, config)) = self.store_for(ctx.session_manager.session_id()) else {
+            return;
+        };
+        publish_status(ctx, &store);
+        if let Some(data) = soul_card_data(&store, &config, details) {
+            append_card(sender, crate::cards::SOUL_UPDATED, data);
+        }
+    }
+
+    /// `<repo>/skills` of the session's identity, when the engine is on and the directory exists
+    /// (`memory-surface.md` §10).
+    pub fn skills_dir(&self, ctx: &ExtensionContext) -> Option<PathBuf> {
+        if !self.is_on() {
+            return None;
+        }
+        let entries = entries_of(ctx);
+        let identity = bound_identity(entries.iter(), &self.root)
+            .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
+        skills_dir_of(&self.root, &identity)
     }
 
     /// The store a tool call in `session` writes to: its binding, else this directory's identity.
@@ -793,6 +1188,109 @@ impl Engine {
     }
 }
 
+/// `<repo>/skills` of `identity` under the memory `root`, when that directory exists
+/// (`memory-surface.md` §10).
+pub fn skills_dir_of(root: &Path, identity: &str) -> Option<PathBuf> {
+    let skills = MemoryStore::new(root, identity).paths.repo.join("skills");
+    skills.is_dir().then_some(skills)
+}
+
+/// The data of the persona card for the result of a `memory_apply_patch` call: `Some` when the
+/// commit touched a soul file and `memory.soul.edit_notice` is on.
+fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -> Option<Value> {
+    let sha = details.get("sha").and_then(Value::as_str)?;
+    let soul_edit = details.get("soulEdit").and_then(Value::as_bool) == Some(true);
+    if !soul_edit || !config.flag("/soul/edit_notice", true) {
+        return None;
+    }
+    let affected: Vec<String> = details
+        .get("paths")
+        .and_then(Value::as_array)
+        .map(|paths| {
+            paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .filter(|path| crate::soul_paths::touches_soul_path(std::slice::from_ref(path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let subject = store
+        .git_ok(&store.paths.repo, &["log", "-1", "--format=%s", sha])
+        .map(|text| text.trim().to_owned())
+        .unwrap_or_default();
+    Some(serde_json::json!({"sha": sha, "subject": subject, "affectedPaths": affected}))
+}
+
+/// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
+/// commit call this afterwards so the footer follows the change.
+pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
+    let now = chrono::Utc::now().timestamp_millis();
+    match crate::footer_status::status_value(store, ctx.session_manager.session_id(), now) {
+        Ok(value) => ctx
+            .ui
+            .set_status(crate::footer_status::STATUS_KEY, value.as_deref()),
+        Err(error) => crate::engine::warn(&format!("memory status: {error}")),
+    }
+}
+
+/// The launch card of a reserved run.
+fn launch_card(
+    state: &SessionState,
+    session: &str,
+    result: &ReservationResult,
+) -> (&'static str, Value) {
+    let category = state
+        .config
+        .text("/reflection/category")
+        .unwrap_or_else(|| "quick".to_owned());
+    let model = state
+        .config
+        .category_model(&category)
+        .or_else(|| crate::reflection_lane::recorded_session_model(&state.store));
+    let journal = crate::reflection_lane::read_journal_state(&state.store, session);
+    let backlog = journal
+        .total_completed_steps
+        .saturating_sub(journal.reflected_completed_steps);
+    (
+        crate::cards::REFLECTION_LAUNCHED,
+        crate::cards::launched_data(
+            &result.run,
+            &state.store.identity,
+            &category,
+            model.as_deref(),
+            backlog,
+        ),
+    )
+}
+
+fn append_card(sender: &maho_ext_api::ExtensionApi, kind: &str, data: Value) {
+    if let Err(error) = sender.append_entry(kind, Some(data)) {
+        crate::engine::warn(&format!("memory card {kind}: {}", error.message));
+    }
+}
+
+/// The newest facts receipt as `<event> at <time> (<detail>)`, or `never`.
+pub fn last_facts_run(store: &MemoryStore) -> String {
+    crate::receipts::read_journal(&store.paths.runtime)
+        .ok()
+        .and_then(|log| {
+            log.newest(Some("facts"), Some(1)).first().map(|receipt| {
+                format!(
+                    "{} at {}{}",
+                    receipt.event.as_str(),
+                    receipt.at,
+                    receipt
+                        .detail
+                        .as_deref()
+                        .map(|detail| format!(" ({detail})"))
+                        .unwrap_or_default()
+                )
+            })
+        })
+        .unwrap_or_else(|| "never".to_owned())
+}
+
 /// Identity, store path, HEAD, dirty paths, last facts run, last reflection, reservation.
 pub fn describe_store(store: &MemoryStore, config: &EngineConfig) -> String {
     let head = store.head().map_or_else(
@@ -813,23 +1311,7 @@ pub fn describe_store(store: &MemoryStore, config: &EngineConfig) -> String {
             }
         })
         .unwrap_or_else(|error| error);
-    let facts = crate::receipts::read_journal(&store.paths.runtime)
-        .ok()
-        .and_then(|log| {
-            log.newest(Some("facts"), Some(1)).first().map(|receipt| {
-                format!(
-                    "{} at {}{}",
-                    receipt.event.as_str(),
-                    receipt.at,
-                    receipt
-                        .detail
-                        .as_deref()
-                        .map(|detail| format!(" ({detail})"))
-                        .unwrap_or_default()
-                )
-            })
-        })
-        .unwrap_or_else(|| "never".to_owned());
+    let facts = last_facts_run(store);
     let reflection = crate::reflection_lane::newest_record(store).map_or_else(
         || "never".to_owned(),
         |record| {
@@ -880,6 +1362,7 @@ pub async fn run_lane_command(
                 .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
+            sandbox: crate::sandbox::SandboxMode::from_config(&config),
         };
         let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
         let _ignored = std::fs::remove_dir_all(&model.work_dir);
@@ -980,6 +1463,37 @@ mod tests {
     }
 
     #[test]
+    fn resetting_notices_lets_the_next_projection_warn_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine = Engine::new(dir.path(), &serde_json::json!({}));
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        let state = Arc::new(SessionState {
+            config: EngineConfig::default(),
+            store,
+            reminders: Mutex::new(RemindersState {
+                emitted_key: Some("dirty".to_owned()),
+            }),
+            reported_omitted: AtomicBool::new(true),
+            warned_size: AtomicBool::new(true),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+        });
+        engine
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert("s1".to_owned(), Arc::clone(&state));
+        engine.reset_projection_notices("s1");
+        assert!(!state.warned_size.load(Ordering::Relaxed));
+        assert!(!state.reported_omitted.load(Ordering::Relaxed));
+        assert_eq!(
+            *state.reminders.lock().expect("reminders"),
+            RemindersState::default()
+        );
+    }
+
+    #[test]
     fn a_reflection_launch_carries_no_facts_session() {
         let launch = LaneLaunch {
             identity: "proj-12345678".to_owned(),
@@ -1002,5 +1516,47 @@ mod tests {
                 "/tmp/p"
             ]
         );
+    }
+
+    #[test]
+    fn a_soul_edit_gets_a_persona_card_unless_the_notice_is_off() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let sha = store.head().expect("head");
+        let details = serde_json::json!({
+            "sha": sha,
+            "soulEdit": true,
+            "paths": ["system/persona.md", "notes/build.md"],
+        });
+        let data = soul_card_data(&store, &EngineConfig::default(), &details).expect("a card");
+        assert_eq!(data["sha"], sha);
+        assert_eq!(data["subject"], crate::engine::SEED_COMMIT_SUBJECT);
+        assert_eq!(
+            data["affectedPaths"],
+            serde_json::json!(["system/persona.md"])
+        );
+
+        let off = serde_json::json!({"memory": {"soul": {"edit_notice": false}}});
+        let config = EngineConfig::for_identity(&off, &store.identity);
+        assert_eq!(soul_card_data(&store, &config, &details), None);
+
+        let plain = serde_json::json!({"sha": sha, "soulEdit": false, "paths": ["notes/a.md"]});
+        assert_eq!(
+            soul_card_data(&store, &EngineConfig::default(), &plain),
+            None
+        );
+    }
+
+    #[test]
+    fn the_memory_repo_skills_directory_is_offered_once_it_exists() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        assert_eq!(skills_dir_of(dir.path(), "proj-12345678"), None);
+        store.open().expect("open");
+        let skills = skills_dir_of(dir.path(), "proj-12345678").expect("a skills directory");
+        assert_eq!(skills, store.paths.repo.join("skills"));
+        assert!(skills.join("memory-discipline").join("SKILL.md").is_file());
+        assert_eq!(skills_dir_of(dir.path(), "other-00000000"), None);
     }
 }

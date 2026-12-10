@@ -480,6 +480,32 @@ fn resolve_ast_grep(toolchain: &Toolchain) -> Option<PathBuf> {
     })
 }
 
+/// A source of extra lines for the interactive `/doctor`, given the session's working directory.
+pub type ExtraLines = std::sync::Arc<dyn Fn(&Path) -> Vec<String> + Send + Sync>;
+
+static EXTRA_LINES: std::sync::Mutex<std::collections::BTreeMap<String, ExtraLines>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Register (or replace) the extra-line source `name`; an extension that owns a subsystem adds its
+/// one-line summary this way without the interactive mode depending on it.
+pub fn register_extra_lines(name: &str, source: ExtraLines) {
+    EXTRA_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_owned(), source);
+}
+
+/// The lines of every registered source, in name order.
+pub fn extra_lines(cwd: &Path) -> Vec<String> {
+    let sources: Vec<ExtraLines> = EXTRA_LINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .cloned()
+        .collect();
+    sources.iter().flat_map(|source| source(cwd)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +600,15 @@ mod tests {
             "{text}"
         );
         assert!(!report.failed, "{text}");
+    }
+
+    #[test]
+    fn registered_sources_add_their_lines() {
+        register_extra_lines(
+            "test-source",
+            std::sync::Arc::new(|cwd: &Path| vec![format!("seen {}", cwd.display())]),
+        );
+        assert!(extra_lines(Path::new("/w")).contains(&"seen /w".to_owned()));
     }
 
     #[test]

@@ -33,6 +33,11 @@ impl std::fmt::Display for SignatureError {
 
 impl std::error::Error for SignatureError {}
 
+/// The build channel embedded at build time: `release`, `candidate` or `dev`.
+pub fn release_channel() -> &'static str {
+    RELEASE_CHANNEL
+}
+
 /// The `mhc --version --verbose` identity lines: build channel and release key.
 pub fn build_info() -> String {
     format!(

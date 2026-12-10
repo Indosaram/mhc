@@ -9703,11 +9703,10 @@ impl InteractiveMode {
                 .into_iter()
                 .map(|model| format!("{}/{}", model.provider, model.id))
                 .collect::<Vec<_>>();
-            let report = maho_doctor::build_report(
-                &std::path::PathBuf::from(self.session.cwd()),
-                &maho_config::process_env(),
-                Some(&available),
-            );
+            let cwd = std::path::PathBuf::from(self.session.cwd());
+            let mut report =
+                maho_doctor::build_report(&cwd, &maho_config::process_env(), Some(&available));
+            report.lines.extend(maho_doctor::extra_lines(&cwd));
             self.chat.add_component(Rc::new(RefCell::new(
                 maho_tui::components::spacer::Spacer::new(1),
             )));

@@ -32,7 +32,7 @@ pub const SEED_COMMIT_SUBJECT: &str = "chore(memory): seed a new memory store";
 pub const MAX_PROJECTED_FILE_BYTES: u64 = 256 * 1024;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
-const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(5);
 const WRITER_LOCK_STEP: Duration = Duration::from_millis(25);
 const SAFE_ID_MAX: usize = 48;
@@ -125,12 +125,60 @@ pub fn derive_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
     format!("{}-{hash}", safe_form(&slug_source))
 }
 
+/// The identity derived from the working directory itself, without following a linked worktree
+/// to its main checkout (`memory.auto_identity: "path"`).
+pub fn derive_path_identity(cwd: &Path) -> String {
+    let name = cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let hash: String = sha256_hex(&cwd.to_string_lossy()).chars().take(8).collect();
+    format!("{}-{hash}", safe_form(&name))
+}
+
 /// The identity a session in `cwd` uses when it has no binding (§2.1).
 pub fn identity_for(view: &Value, cwd: &Path) -> String {
+    identity_with(view, cwd, &FsLayoutProbe)
+}
+
+/// [`identity_for`] with an explicit layout probe.
+///
+/// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
+/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` (and an unset
+/// key) resolves a linked worktree to its main checkout first.
+pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
     match view.pointer("/memory/agent").and_then(Value::as_str) {
         Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
-        _ => derive_identity(cwd, &FsLayoutProbe),
+        _ => match view
+            .pointer("/memory/auto_identity")
+            .and_then(Value::as_str)
+        {
+            Some("path") => derive_path_identity(cwd),
+            _ => derive_identity(cwd, probe),
+        },
     }
+}
+
+/// The config view the engine reads: `view` without the schema default of
+/// `memory.auto_identity` unless one of the loaded `layers` sets the key explicitly, so an unset key
+/// keeps the identity existing users already have.
+pub fn engine_view<'a>(view: &Value, layers: impl IntoIterator<Item = &'a Value>) -> Value {
+    let explicit = layers
+        .into_iter()
+        .any(|layer| layer.pointer("/memory/auto_identity").is_some());
+    let mut view = view.clone();
+    if !explicit && let Some(memory) = view.get_mut("memory").and_then(Value::as_object_mut) {
+        memory.remove("auto_identity");
+    }
+    view
+}
+
+/// The engine's config view for `cwd`: the loaded view through [`engine_view`]. Every surface that
+/// derives an identity (the session, `mhc memory status`, the memory MCP server, the panel status)
+/// reads it this way, so they agree on which store a directory uses.
+pub fn load_engine_view(cwd: &Path, env: &maho_config::Env) -> Value {
+    let loaded = maho_config::load_native(cwd, env);
+    engine_view(&loaded.view, loaded.layers.iter().map(|layer| &layer.value))
 }
 
 /// The `memory` config with the identity's `memory.agents.<id>` overrides merged in (§2.3).
@@ -253,6 +301,8 @@ pub fn binding_data(store: &MemoryStore, now_ms: i64) -> Value {
 #[derive(Debug)]
 pub struct GitOutput {
     pub success: bool,
+    /// The exit code, when the process exited normally.
+    pub code: Option<i32>,
     pub stdout: Vec<u8>,
     pub stderr: String,
 }
@@ -343,6 +393,7 @@ pub fn run_git(
     let stderr = err_reader.join().unwrap_or_default();
     Ok(GitOutput {
         success: status.success(),
+        code: status.code(),
         stdout,
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
@@ -397,7 +448,7 @@ impl MemoryStore {
         }
     }
 
-    fn hooks_dir(&self) -> PathBuf {
+    pub(crate) fn hooks_dir(&self) -> PathBuf {
         self.paths.runtime.join("no-hooks")
     }
 
@@ -618,18 +669,27 @@ impl MemoryStore {
         self.paths.push_queue.join("state.json")
     }
 
-    /// The last push failure, until a later push succeeds.
+    /// The last push failure (sync remote or memory-repository mirror), until a later push of the
+    /// same target succeeds.
     pub fn push_failure(&self) -> Option<String> {
-        let text = std::fs::read_to_string(self.push_state_path()).ok()?;
-        serde_json::from_str::<Value>(&text)
-            .ok()?
-            .get("reason")?
-            .as_str()
-            .map(str::to_owned)
+        std::fs::read_to_string(self.push_state_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| state.get("reason")?.as_str().map(str::to_owned))
+            .or_else(|| crate::mirror::failure(self))
     }
 
-    /// Push the current branch in the background after an engine commit (§3.5).
+    /// Push the current branch in the background after an engine commit (§3.5), and the
+    /// memory-repository mirror when one is configured.
     pub fn push_in_background(&self, config: &EngineConfig) {
+        if crate::mirror::url(self).is_some() {
+            let store = self.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = crate::mirror::push(&store) {
+                    warn(&format!("memory repository push: {error}"));
+                }
+            });
+        }
         if !config.flag("/sync/enabled", true) {
             return;
         }
@@ -885,6 +945,31 @@ impl Drop for WriterGuard {
     }
 }
 
+/// Take the first free of `count` machine-wide slot locks `<dir>/slot-<k>.lock` without waiting;
+/// `None` when every slot has a live holder. Dead holders are reclaimed by [`try_acquire`].
+pub fn take_slot(dir: &Path, count: u64, purpose: &str) -> Option<WriterGuard> {
+    std::fs::create_dir_all(dir).ok()?;
+    (0..count.max(1)).find_map(|slot| {
+        acquire_lock(
+            &dir.join(format!("slot-{slot}.lock")),
+            purpose,
+            Duration::ZERO,
+        )
+        .ok()
+    })
+}
+
+impl MemoryStore {
+    /// The memory root this store lives under (`<root>/agents/<id>`).
+    pub fn memory_root(&self) -> PathBuf {
+        self.paths
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .map_or_else(|| self.paths.root.clone(), Path::to_path_buf)
+    }
+}
+
 /// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
 pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
     let deadline = Instant::now() + wait;
@@ -984,6 +1069,80 @@ mod tests {
         assert_eq!(
             identity_for(&auto, Path::new("/home/projects/mhc")),
             "mhc-e1e16759"
+        );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn auto_identity_path_keeps_a_linked_worktree_apart_and_git_joins_it_to_main() {
+        let dir = tempfile::tempdir().expect("dir");
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(&main).expect("main");
+        git(&main, &["init", "-q"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let feat = dir.path().join("feat");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                &feat.to_string_lossy(),
+            ],
+        );
+        let path_view = serde_json::json!({"memory": {"auto_identity": "path"}});
+        let git_view = serde_json::json!({"memory": {"auto_identity": "git"}});
+        let unset = serde_json::json!({"memory": {}});
+        let on_feat_path = identity_for(&path_view, &feat);
+        let on_feat_git = identity_for(&git_view, &feat);
+        assert_eq!(on_feat_path, derive_path_identity(&feat));
+        assert!(on_feat_path.starts_with("feat-"), "{on_feat_path}");
+        assert_eq!(on_feat_git, identity_for(&git_view, &main));
+        assert_ne!(on_feat_path, on_feat_git);
+        assert_eq!(identity_for(&unset, &feat), on_feat_git);
+    }
+
+    #[test]
+    fn the_schema_default_of_auto_identity_is_dropped_unless_a_layer_sets_it() {
+        let view = serde_json::json!({"memory": {"auto_identity": "path", "enabled": true}});
+        let silent = serde_json::json!({"memory": {"enabled": true}});
+        let stripped = engine_view(&view, [&silent]);
+        assert_eq!(stripped.pointer("/memory/auto_identity"), None);
+        assert_eq!(
+            stripped.pointer("/memory/enabled"),
+            Some(&Value::Bool(true))
+        );
+        let explicit = serde_json::json!({"memory": {"auto_identity": "path"}});
+        let kept = engine_view(&view, [&silent, &explicit]);
+        assert_eq!(
+            kept.pointer("/memory/auto_identity")
+                .and_then(Value::as_str),
+            Some("path")
         );
     }
 
