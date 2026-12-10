@@ -11,8 +11,11 @@ mod extension;
 mod keywords;
 mod mask;
 mod mask_phrases;
+pub mod receipts;
 mod state;
+pub mod switches;
 mod texts;
+pub mod turn_outcome;
 mod variant;
 
 pub use advice::mask_keyword_advice;
