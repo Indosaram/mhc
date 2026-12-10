@@ -1,8 +1,11 @@
-//! Model choice for a delegated task: an explicit model, a configured category or the agent's own
-//! models, resolved with `maho_model_select::resolve_delegate_model` (spec model-selection §5.4).
+//! Model choice for a delegated task: an explicit model, a category (built-in or configured) or
+//! the agent's own models or lane, resolved with `maho_model_select::resolve_delegate_model`
+//! (spec model-selection §5.4; built-in categories and lanes: delegation-defaults.md §4-§5).
 use crate::agents::AgentDefinition;
+use maho_model_select::transforms::transform_for;
 use maho_model_select::{
-    DelegateChoice, DelegateInput, normalize_reasoning, resolve_delegate_model,
+    ChainRung, DelegateChoice, DelegateInput, delegation_lane, normalize_reasoning,
+    resolve_delegate_model,
 };
 use serde_json::Value;
 
@@ -104,28 +107,188 @@ pub fn resolve_without(
     }
 }
 
-/// Names of the configured, enabled categories.
-pub fn category_names(view: Option<&Value>) -> Vec<String> {
-    view.and_then(|view| view.get("categories"))
-        .and_then(Value::as_object)
-        .map(|categories| {
-            categories
-                .iter()
-                .filter(|(_, fields)| fields.get("disable") != Some(&Value::Bool(true)))
-                .map(|(name, _)| name.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+/// A category that exists without configuration. The user's `categories.<name>` entry layers on
+/// top of it; the configuration view itself never contains these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuiltinCategory {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Delegation lane supplying the default model chain.
+    pub lane: &'static str,
+    pub reasoning: &'static str,
+    pub prompt_append: Option<&'static str>,
 }
 
-/// A configured category's description, for the tool description.
+const DEEP_LOW_APPEND: &str = "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each.";
+
+/// The built-in categories (names are interface facts).
+pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
+    BuiltinCategory {
+        name: "quick",
+        description: "Small chores whose change is already clear, done by a fast model in a few steps (a rename, a version bump, a git operation)",
+        lane: "fast",
+        reasoning: "low",
+        prompt_append: Some(
+            "Make exactly the change that was asked for and leave the code around it alone. Finish with the list of files you touched.",
+        ),
+    },
+    BuiltinCategory {
+        name: "unspecified-low",
+        description: "General work that fits no other category, where a mid-tier model is enough",
+        lane: "standard",
+        reasoning: "medium",
+        prompt_append: None,
+    },
+    BuiltinCategory {
+        name: "unspecified-high",
+        description: "General work that fits no other category but spans several files or needs a careful check (reviews, QA passes)",
+        lane: "heavy",
+        reasoning: "high",
+        prompt_append: Some("Verify your result before you report it."),
+    },
+    BuiltinCategory {
+        name: "deep-low",
+        description: "Longer self-directed work: the subagent investigates, implements and checks a change on its own",
+        lane: "deep",
+        reasoning: "medium",
+        prompt_append: Some(DEEP_LOW_APPEND),
+    },
+    BuiltinCategory {
+        name: "deep-high",
+        description: "Self-directed work like deep-low on an open-ended problem where a stronger model is worth the cost",
+        lane: "deep-heavy",
+        reasoning: "high",
+        prompt_append: Some(
+            "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each, and name the options you considered and why you dropped them.",
+        ),
+    },
+    BuiltinCategory {
+        name: "ultrabrain",
+        description: "Problems that need the strongest reasoning model: algorithms, subtle bugs, trade-off analysis, second opinions",
+        lane: "deep-heavy",
+        reasoning: "xhigh",
+        prompt_append: Some(
+            "Reason the problem through before you touch any file. A short, well-argued answer is worth more than broad edits.",
+        ),
+    },
+    BuiltinCategory {
+        name: "architect",
+        description: "System and API design, module boundaries, migration plans",
+        lane: "heavy",
+        reasoning: "xhigh",
+        prompt_append: Some(
+            "Deliver the design together with its trade-offs. Change code only when the task asks for it.",
+        ),
+    },
+    BuiltinCategory {
+        name: "visual-engineering",
+        description: "User-interface work whose result is judged by how it looks and moves",
+        lane: "standard",
+        reasoning: "medium",
+        prompt_append: Some(
+            "Look at the rendered result (a screenshot or the browser) before you report.",
+        ),
+    },
+    BuiltinCategory {
+        name: "artistry",
+        description: "Problems where the obvious approach is not wanted and several different ideas should be tried",
+        lane: "heavy",
+        reasoning: "high",
+        prompt_append: Some("Try at least two different directions before you settle on one."),
+    },
+    BuiltinCategory {
+        name: "writing",
+        description: "Text deliverables: READMEs, guides, release notes, commit and PR messages",
+        lane: "standard",
+        reasoning: "low",
+        prompt_append: Some("Write in plain, concise language and leave out filler sections."),
+    },
+];
+
+/// The built-in category `name`.
+pub fn builtin_category(name: &str) -> Option<&'static BuiltinCategory> {
+    BUILTIN_CATEGORIES
+        .iter()
+        .find(|category| category.name == name)
+}
+
+/// The user's `categories.<name>` entry (also when it disables the category).
+fn user_category<'a>(view: Option<&'a Value>, name: &str) -> Option<&'a Value> {
+    view?.get("categories")?.get(name)
+}
+
+fn disabled(fields: &Value) -> bool {
+    fields.get("disable") == Some(&Value::Bool(true))
+}
+
+/// Names of the available categories: the built-ins in their order, then the configured ones;
+/// an entry with `disable: true` removes either kind.
+pub fn category_names(view: Option<&Value>) -> Vec<String> {
+    let configured = view
+        .and_then(|view| view.get("categories"))
+        .and_then(Value::as_object);
+    let is_disabled = |name: &str| {
+        configured
+            .and_then(|entries| entries.get(name))
+            .is_some_and(disabled)
+    };
+    let mut names: Vec<String> = BUILTIN_CATEGORIES
+        .iter()
+        .filter(|category| !is_disabled(category.name))
+        .map(|category| category.name.to_owned())
+        .collect();
+    for (name, fields) in configured.into_iter().flatten() {
+        if !disabled(fields) && builtin_category(name).is_none() {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// A category's description (the configured one, else the built-in one), for the tool
+/// description.
 pub fn category_description(view: Option<&Value>, name: &str) -> Option<String> {
-    view?
-        .get("categories")?
-        .get(name)?
-        .get("description")?
-        .as_str()
+    let user = user_category(view, name);
+    if user.is_some_and(disabled) {
+        return None;
+    }
+    user.and_then(|fields| fields.get("description"))
+        .and_then(Value::as_str)
         .map(str::to_owned)
+        .or_else(|| builtin_category(name).map(|category| category.description.to_owned()))
+}
+
+fn unknown_category(view: Option<&Value>, name: &str) -> String {
+    let mut known = category_names(view);
+    known.sort();
+    if known.is_empty() {
+        return format!(
+            "Unknown category \"{name}\": every category is disabled in the configuration"
+        );
+    }
+    format!(
+        "Unknown category \"{name}\". Available categories: {}",
+        known.join(", ")
+    )
+}
+
+/// The rungs of delegation lane `lane` (empty for an unknown lane).
+fn lane_chain(lane: &str) -> Vec<ChainRung> {
+    delegation_lane(lane).unwrap_or_default()
+}
+
+/// `provider/model` candidates of a chain, rung by rung, for the credential re-routing plan.
+fn chain_candidates(chain: &[ChainRung]) -> Vec<String> {
+    let mut out = Vec::new();
+    for rung in chain {
+        for provider in &rung.providers {
+            let candidate = format!("{provider}/{}", transform_for(provider, &rung.model));
+            if !out.contains(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
 }
 
 fn thinking_of(value: Option<&str>) -> Option<String> {
@@ -187,7 +350,7 @@ fn usable(models: &[String]) -> Vec<String> {
 /// Chooses the model, thinking level and category extras for one task.
 ///
 /// # Errors
-/// An unknown or disabled category (the message lists the configured ones).
+/// An unknown or disabled category (the message lists the available ones).
 pub fn choose_model(
     agent: &AgentDefinition,
     request: &ModelRequest<'_>,
@@ -206,57 +369,61 @@ pub fn choose_model(
         choice.source = "explicit".into();
     } else if let Some(category) = request.category.filter(|c| !c.trim().is_empty()) {
         let category = category.trim();
-        let fields = context
-            .view
-            .and_then(|view| view.get("categories"))
-            .and_then(|categories| categories.get(category))
-            .filter(|fields| fields.get("disable") != Some(&Value::Bool(true)));
-        let Some(fields) = fields else {
-            let known = category_names(context.view);
-            return Err(if known.is_empty() {
-                format!(
-                    "Unknown category \"{category}\": no categories are configured (`categories` in omo.jsonc)"
-                )
-            } else {
-                format!(
-                    "Unknown category \"{category}\". Configured categories: {}",
-                    known.join(", ")
-                )
-            });
-        };
-        let (user_model, fallbacks, entry_reasoning) = category_input(fields);
-        input.user_model = user_model;
-        input.user_fallbacks = fallbacks;
-        reasoning = entry_reasoning
-            .or_else(|| {
-                fields
-                    .get("reasoning")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .or_else(|| {
-                ["reasoningEffort", "variant"]
+        let user = user_category(context.view, category);
+        let builtin = builtin_category(category);
+        if user.is_some_and(disabled) || (user.is_none() && builtin.is_none()) {
+            return Err(unknown_category(context.view, category));
+        }
+        if let Some(fields) = user {
+            let (user_model, fallbacks, entry_reasoning) = category_input(fields);
+            input.user_model = user_model;
+            input.user_fallbacks = fallbacks;
+            reasoning = entry_reasoning
+                .or_else(|| {
+                    fields
+                        .get("reasoning")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    ["reasoningEffort", "variant"]
+                        .iter()
+                        .find_map(|key| fields.get(key).and_then(Value::as_str))
+                        .map(str::to_owned)
+                });
+            choice.prompt_append = fields
+                .get("prompt_append")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(Value::Object(tools)) = fields.get("tools") {
+                choice.disabled_tools = tools
                     .iter()
-                    .find_map(|key| fields.get(key).and_then(Value::as_str))
-                    .map(str::to_owned)
-            });
-        choice.prompt_append = fields
-            .get("prompt_append")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let Some(Value::Object(tools)) = fields.get("tools") {
-            choice.disabled_tools = tools
-                .iter()
-                .filter(|(_, enabled)| **enabled == Value::Bool(false))
-                .map(|(name, _)| name.clone())
-                .collect();
+                    .filter(|(_, enabled)| **enabled == Value::Bool(false))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+            }
+        }
+        // The built-in supplies what the user entry leaves out (delegation-defaults.md §5.3).
+        if let Some(builtin) = builtin {
+            input.chain = lane_chain(builtin.lane);
+            if reasoning.is_none() {
+                reasoning = Some(builtin.reasoning.to_owned());
+            }
+            if choice.prompt_append.is_none() {
+                choice.prompt_append = builtin.prompt_append.map(str::to_owned);
+            }
         }
         choice.source = format!("category:{category}");
     } else {
         let mut models = usable(&agent.models).into_iter();
         input.user_model = models.next();
         input.user_fallbacks = models.collect();
-        choice.source = if input.user_model.is_some() {
+        if input.user_model.is_none()
+            && let Some(lane) = agent.lane.as_deref()
+        {
+            input.chain = lane_chain(lane);
+        }
+        choice.source = if input.user_model.is_some() || !input.chain.is_empty() {
             "agent".into()
         } else {
             "parent".into()
@@ -265,16 +432,28 @@ pub fn choose_model(
     if reasoning.is_none() {
         reasoning.clone_from(&agent.thinking_level);
     }
-    let rerouted = choice.source != "explicit" && input.user_model.is_some();
+    // A lane's own reasoning gives way to the category's or agent's.
+    if reasoning.is_some() {
+        for rung in &mut input.chain {
+            rung.variant = None;
+        }
+    }
+    let rerouted =
+        choice.source != "explicit" && (input.user_model.is_some() || !input.chain.is_empty());
     if rerouted {
-        let models: Vec<String> = input
-            .user_model
-            .iter()
-            .chain(&input.user_fallbacks)
-            .cloned()
-            .collect();
+        let models: Vec<String> = if input.user_model.is_some() {
+            input
+                .user_model
+                .iter()
+                .chain(&input.user_fallbacks)
+                .cloned()
+                .collect()
+        } else {
+            chain_candidates(&input.chain)
+        };
         // The parent session's model is the last candidate of a category or agent choice.
         if let Some(parent) = context.parent_model.filter(|p| !p.trim().is_empty())
+            && input.user_model.is_some()
             && input.user_model.as_deref() != Some(parent)
             && !input.user_fallbacks.iter().any(|m| m == parent)
         {
@@ -290,7 +469,18 @@ pub fn choose_model(
     let resolved = resolve_delegate_model(&input);
     match resolved {
         DelegateChoice::Resolved(resolved) => {
-            if resolved.from_fallback {
+            // Without a user model, a result outside the chain and the user fallbacks is the
+            // parent session's model (delegation-defaults.md §5.3 step 5).
+            let parent =
+                input.user_model.is_none() && resolved.rung.is_none() && !resolved.from_fallback;
+            let fell_back = match resolved.rung {
+                Some(index) => index > 0,
+                None => resolved.from_fallback,
+            };
+            if parent {
+                choice.source = "parent".into();
+                choice.fallback = None;
+            } else if fell_back {
                 choice.source = format!("{} (fallback)", choice.source);
             }
             choice.model = Some(resolved.model);
@@ -385,8 +575,208 @@ mod tests {
             },
         )
         .expect_err("disabled");
-        assert!(error.contains("Configured categories: fast"), "{error}");
-        assert_eq!(category_names(Some(&view)), ["fast"]);
+        assert!(error.contains("Available categories: "), "{error}");
+        assert!(error.contains(", fast,"), "{error}");
+        let names = category_names(Some(&view));
+        assert_eq!(names.len(), BUILTIN_CATEGORIES.len() + 1);
+        assert_eq!(names.last().map(String::as_str), Some("fast"));
+    }
+
+    fn agent(name: &str) -> AgentDefinition {
+        bundled_agents()
+            .into_iter()
+            .find(|agent| agent.name == name)
+            .expect("bundled agent")
+    }
+
+    const LUNA: &str = "chatgpt-subscription/gpt-6-luna";
+
+    fn category(name: &str) -> ModelRequest<'_> {
+        ModelRequest {
+            category: Some(name),
+            ..ModelRequest::default()
+        }
+    }
+
+    /// delegation-defaults.md §5.7 tests 1-2.
+    #[test]
+    fn builtin_category_without_configuration() {
+        let view = json!({});
+        let available = vec![LUNA.to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category("quick"),
+            &ModelContext {
+                view: Some(&view),
+                available: &available,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some(LUNA));
+        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        assert_eq!(choice.source, "category:quick");
+        assert_eq!(
+            choice.prompt_append.as_deref(),
+            builtin_category("quick").and_then(|c| c.prompt_append)
+        );
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(plan.models.first().map(String::as_str), Some(LUNA));
+        let cold = choose_model(
+            &task_agent(),
+            &category("quick"),
+            &ModelContext {
+                view: Some(&view),
+                available: &[],
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("no error on a cold cache");
+        assert_eq!(cold.model.as_deref(), Some("p/main"));
+        assert_eq!(cold.source, "parent");
+        let other = vec!["z/unrelated".to_owned()];
+        let none_in_lane = choose_model(
+            &task_agent(),
+            &category("ultrabrain"),
+            &ModelContext {
+                view: Some(&view),
+                available: &other,
+                parent_model: Some("p/main"),
+            },
+        )
+        .expect("falls back to the parent");
+        assert_eq!(none_in_lane.model.as_deref(), Some("p/main"));
+        assert_eq!(none_in_lane.source, "parent");
+        assert_eq!(none_in_lane.thinking.as_deref(), Some("xhigh"));
+    }
+
+    /// delegation-defaults.md §5.7 test 3.
+    #[test]
+    fn user_entry_layers_on_the_builtin() {
+        let view = json!({"categories": {"quick": {"models": ["u/m"]}}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        let choice = choose_model(&task_agent(), &category("quick"), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("u/m"));
+        assert_eq!(choice.source, "category:quick");
+        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            choice.prompt_append.as_deref(),
+            builtin_category("quick").and_then(|c| c.prompt_append)
+        );
+        let view = json!({"categories": {"quick": {"models": ["u/m"], "prompt_append": "P", "reasoning": "high"}}});
+        let choice = choose_model(
+            &task_agent(),
+            &category("quick"),
+            &ModelContext {
+                view: Some(&view),
+                ..context
+            },
+        )
+        .expect("choice");
+        assert_eq!(choice.prompt_append.as_deref(), Some("P"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+    }
+
+    /// delegation-defaults.md §5.7 tests 4-6.
+    #[test]
+    fn category_listing_and_unknown_names() {
+        let builtins: Vec<&str> = BUILTIN_CATEGORIES.iter().map(|c| c.name).collect();
+        assert_eq!(
+            builtins,
+            [
+                "quick",
+                "unspecified-low",
+                "unspecified-high",
+                "deep-low",
+                "deep-high",
+                "ultrabrain",
+                "architect",
+                "visual-engineering",
+                "artistry",
+                "writing"
+            ]
+        );
+        assert_eq!(category_names(Some(&json!({}))), builtins);
+        assert_eq!(category_names(None), builtins);
+        let mine = json!({"categories": {"mine": {"model": "a/b"}}});
+        assert_eq!(category_names(Some(&mine)).len(), 11);
+        assert!(category_description(Some(&json!({})), "writing").is_some());
+
+        let view = json!({"categories": {"writing": {"disable": true}}});
+        let error = choose_model(
+            &task_agent(),
+            &category("writing"),
+            &ModelContext {
+                view: Some(&view),
+                ..ModelContext::default()
+            },
+        )
+        .expect_err("disabled built-in");
+        assert!(error.starts_with("Unknown category \"writing\""), "{error}");
+        let listed: Vec<&str> = error
+            .split_once("Available categories: ")
+            .expect("list")
+            .1
+            .split(", ")
+            .collect();
+        assert_eq!(listed.len(), 9);
+        assert!(!listed.contains(&"writing"));
+        assert_eq!(category_description(Some(&view), "writing"), None);
+
+        let error = choose_model(&task_agent(), &category("nope"), &ModelContext::default())
+            .expect_err("unknown");
+        assert!(error.contains("\"nope\""), "{error}");
+        let mut sorted = builtins.clone();
+        sorted.sort_unstable();
+        assert!(error.ends_with(&sorted.join(", ")), "{error}");
+    }
+
+    /// delegation-defaults.md §4.5 tests 2-3 (model part).
+    #[test]
+    fn agent_lane_then_parent() {
+        let available = vec![LUNA.to_owned()];
+        let context = ModelContext {
+            view: None,
+            available: &available,
+            parent_model: Some("p/main"),
+        };
+        let choice =
+            choose_model(&agent("explore"), &ModelRequest::default(), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some(LUNA));
+        assert_eq!(choice.source, "agent");
+        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        let other = vec!["z/unrelated".to_owned()];
+        let choice = choose_model(
+            &agent("explore"),
+            &ModelRequest::default(),
+            &ModelContext {
+                available: &other,
+                ..context.clone()
+            },
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("p/main"));
+        assert_eq!(choice.source, "parent");
+        let mut configured = agent("explore");
+        configured.models = vec!["x/y".into()];
+        let choice = choose_model(&configured, &ModelRequest::default(), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("x/y"));
+        assert_eq!(choice.source, "agent");
+        let explicit = choose_model(
+            &agent("explore"),
+            &ModelRequest {
+                explicit_model: Some("m/x"),
+                ..ModelRequest::default()
+            },
+            &context,
+        )
+        .expect("choice");
+        assert_eq!(explicit.model.as_deref(), Some("m/x"));
+        assert_eq!(explicit.source, "explicit");
     }
 
     /// workflow-dag.md Delta D1 test 1 / task.md Delta D4: the parent model is the last candidate.

@@ -157,6 +157,81 @@ pub fn read_transcript(sessions_dir: &Path, session_id: &str) -> Option<Transcri
     Some(Transcript::parse(&text))
 }
 
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The latest run of a child session (the entries after its last user message) as plain lines:
+/// assistant text, one line per tool call naming the tool, one line per tool error.
+pub fn run_lines(text: &str) -> Vec<String> {
+    let messages: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|mut entry| entry.get_mut("message").map(Value::take))
+        .collect();
+    let role = |message: &Value| {
+        message
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let start = messages
+        .iter()
+        .rposition(|message| role(message).as_deref() == Some("user"))
+        .map_or(0, |index| index + 1);
+    let mut lines = Vec::new();
+    for message in &messages[start..] {
+        match role(message).as_deref() {
+            Some("assistant") => {
+                for item in message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => lines.extend(
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(str::to_owned),
+                        ),
+                        Some("toolCall") => lines.push(format!(
+                            "[tool call] {}",
+                            item.get("name").and_then(Value::as_str).unwrap_or("?")
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            Some("toolResult") if message.get("isError").and_then(Value::as_bool) == Some(true) => {
+                let detail = content_text(message.get("content"));
+                lines.push(format!(
+                    "[tool error] {}: {}",
+                    message
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    detail.lines().next().unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 /// The delivery id of a steer written to `path` (the gateway names inbox files
 /// `<delivery id>.json`).
 pub fn delivery_id_of(path: &Path) -> Option<String> {
@@ -220,6 +295,38 @@ mod tests {
             Some(RunEnd::Failed(Some("rate limited".into())))
         );
         assert_eq!(last_run_end(&assistant("toolUse")), None);
+    }
+
+    #[test]
+    fn run_lines_render_the_latest_run() {
+        let entry = |message: serde_json::Value| {
+            json!({"type": "message", "id": "m", "parentId": null, "timestamp": "t", "message": message})
+                .to_string()
+        };
+        let text = [
+            json!({"type": "session", "id": "sid"}).to_string(),
+            entry(json!({"role": "user", "content": "first"})),
+            entry(json!({"role": "assistant", "content": [{"type": "text", "text": "old run"}]})),
+            entry(json!({"role": "user", "content": [{"type": "text", "text": "again"}]})),
+            entry(json!({"role": "assistant", "content": [
+                {"type": "text", "text": "line one\nline two"},
+                {"type": "toolCall", "id": "c1", "name": "grep", "arguments": {}}
+            ]})),
+            entry(json!({"role": "toolResult", "toolCallId": "c1", "toolName": "grep", "isError": true,
+                "content": [{"type": "text", "text": "no such file\nmore"}]})),
+            entry(json!({"role": "toolResult", "toolCallId": "c2", "toolName": "read", "isError": false,
+                "content": [{"type": "text", "text": "fine"}]})),
+        ]
+        .join("\n");
+        assert_eq!(
+            run_lines(&text),
+            [
+                "line one",
+                "line two",
+                "[tool call] grep",
+                "[tool error] grep: no such file"
+            ]
+        );
     }
 
     #[test]

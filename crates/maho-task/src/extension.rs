@@ -3,7 +3,7 @@
 //! `task_cancel`, and the `/tasks` command. Background results are delivered back to the session
 //! as a steer when they settle (task-integration.md §4), held while the session is held (§6), and
 //! picked up again when the session restarts (§5).
-use crate::agents::{DEFAULT_AGENT, Discovery, discover};
+use crate::agents::{DEFAULT_AGENT, Discovery, PLAN_REVIEWER, discover, plan_target};
 use crate::control::{self, Caller, ContextUi, GatewaySteer, SteerChannel};
 use crate::isolation::{TaskObserver, WorkspaceIsolation};
 use crate::manager::{SpawnRequest, TaskManager, TaskManagerOptions};
@@ -430,6 +430,7 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
+        manager.set_single_run_agents(self.discovery.non_resumable());
         if let Some(sender) = &self.sender {
             crate::transport::bind_settled_batcher(
                 &manager,
@@ -466,6 +467,66 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
 
 fn bool_param(params: &Value, key: &str) -> Option<bool> {
     params.get(key).and_then(Value::as_bool)
+}
+
+/// Older argument names of `task` (canonical, alias); accepted, never advertised in the schema
+/// (delegation-defaults.md §3.2).
+const TASK_ALIASES: &[(&str, &str)] = &[
+    ("task", "prompt"),
+    ("agent", "subagent_type"),
+    ("background", "run_in_background"),
+];
+/// Older argument names of `task_output` (§3.3).
+const OUTPUT_ALIASES: &[(&str, &str)] = &[("id", "task_id")];
+/// Top-level `task` arguments a `tasks[]` item inherits when it does not set them.
+const INHERITED: &[&str] = &["agent", "category", "model", "load_skills"];
+
+/// `params` with every alias renamed to its canonical argument.
+///
+/// # Errors
+/// An alias and its canonical argument given with different values.
+fn canonical_args(params: &Value, aliases: &[(&str, &str)]) -> Result<Value, String> {
+    let Some(object) = params.as_object() else {
+        return Ok(params.clone());
+    };
+    for (canonical, alias) in aliases {
+        if let (Some(old), Some(new)) = (object.get(*alias), object.get(*canonical))
+            && old != new
+        {
+            return Err(format!(
+                "Conflicting arguments `{canonical}` and `{alias}` (`{alias}` is the older name of `{canonical}`): pass only one of them"
+            ));
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        match aliases.iter().find(|(_, alias)| *alias == key.as_str()) {
+            Some((canonical, _)) => {
+                if !object.contains_key(*canonical) {
+                    out.insert((*canonical).to_owned(), value.clone());
+                }
+            }
+            None => {
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// A `tasks[]` item in canonical form with the top-level defaults it does not set itself.
+fn batch_item(item: &Value, top: &Value) -> Result<Value, String> {
+    let mut item = canonical_args(item, TASK_ALIASES)?;
+    if let Some(object) = item.as_object_mut() {
+        for key in INHERITED {
+            if !object.contains_key(*key)
+                && let Some(value) = top.get(*key)
+            {
+                object.insert((*key).to_owned(), value.clone());
+            }
+        }
+    }
+    Ok(item)
 }
 
 #[derive(Clone)]
@@ -508,6 +569,7 @@ fn spawn_request(
     background: Option<bool>,
     info: &CallInfo,
 ) -> Result<SpawnRequest, String> {
+    let item = &canonical_args(item, TASK_ALIASES)?;
     let task = str_param(item, "task").ok_or("Missing required parameter: task")?;
     let agent_name = str_param(item, "agent").unwrap_or(DEFAULT_AGENT);
     let Some(agent) = shared.discovery.get(agent_name) else {
@@ -516,6 +578,9 @@ fn spawn_request(
             shared.discovery.names().join(", ")
         ));
     };
+    if agent.name == PLAN_REVIEWER {
+        plan_target(task, &info.cwd)?;
+    }
     let choice = choose_model(
         agent,
         &ModelRequest {
@@ -625,10 +690,15 @@ async fn run_task_tool(
     cancel: CancelToken,
 ) -> Result<ToolResult, ToolError> {
     let manager = shared.manager(&info.session_id);
+    let params = canonical_args(&params, TASK_ALIASES).map_err(ToolError::Message)?;
     let context = str_param(&params, "context");
     let background = bool_param(&params, "background");
     let items: Vec<Value> = match params.get("tasks").and_then(Value::as_array) {
-        Some(items) if !items.is_empty() => items.clone(),
+        Some(items) if !items.is_empty() => items
+            .iter()
+            .map(|item| batch_item(item, &params))
+            .collect::<Result<_, _>>()
+            .map_err(ToolError::Message)?,
         _ => vec![params.clone()],
     };
     let mut requests = Vec::new();
@@ -764,15 +834,81 @@ fn promotion_notice(id: &str, budget: Option<f64>) -> String {
     )
 }
 
+/// `task_output` modes (interface facts).
+const OUTPUT_MODES: &[&str] = &["status", "tail", "full"];
+/// Size cap of a `full` transcript.
+const FULL_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// `tail_lines`: an integer (integral floats accepted), default 20, clamped to 1..=200.
+fn tail_lines(params: &Value) -> usize {
+    let requested = params.get("tail_lines").and_then(|value| {
+        value.as_u64().or_else(|| {
+            value
+                .as_f64()
+                .filter(|number| number.fract() == 0.0 && *number >= 0.0)
+                .map(|number| number.min(1_000.0) as u64)
+        })
+    });
+    usize::try_from(requested.unwrap_or(20).clamp(1, 200)).unwrap_or(20)
+}
+
+/// `lines` capped at `limit` bytes: the head and the tail with one elision line between them.
+fn cap_lines(lines: Vec<String>, limit: usize) -> Vec<String> {
+    let total: usize = lines.iter().map(|line| line.len() + 1).sum();
+    if total <= limit {
+        return lines;
+    }
+    let half = limit / 2;
+    let mut head = Vec::new();
+    let mut used = 0;
+    for line in &lines {
+        if used + line.len() + 1 > half {
+            break;
+        }
+        used += line.len() + 1;
+        head.push(line.clone());
+    }
+    let mut tail = Vec::new();
+    used = 0;
+    for line in lines[head.len()..].iter().rev() {
+        if used + line.len() + 1 > half {
+            break;
+        }
+        used += line.len() + 1;
+        tail.push(line.clone());
+    }
+    tail.reverse();
+    let omitted = lines.len() - head.len() - tail.len();
+    head.push(format!("[... {omitted} lines omitted ...]"));
+    head.extend(tail);
+    head
+}
+
 async fn run_output_tool(
     shared: Arc<Shared>,
     params: Value,
     info: CallInfo,
 ) -> Result<ToolResult, ToolError> {
     let manager = shared.manager(&info.session_id);
-    let id = str_param(&params, "id")
+    let params = canonical_args(&params, OUTPUT_ALIASES).map_err(ToolError::Message)?;
+    let requested_id = str_param(&params, "id")
         .ok_or_else(|| ToolError::Message("Missing required parameter: id".into()))?;
-    let record = if bool_param(&params, "wait").unwrap_or(false) {
+    let mode = match str_param(&params, "mode") {
+        None => None,
+        Some(mode) if OUTPUT_MODES.contains(&mode) => Some(mode),
+        Some(other) => {
+            return Err(ToolError::Message(format!(
+                "Unknown mode \"{other}\"; use one of: {}",
+                OUTPUT_MODES.join(", ")
+            )));
+        }
+    };
+    // An id, else the latest task with that name.
+    let id = control::resolve(&manager, requested_id)
+        .map_or_else(|| requested_id.to_owned(), |record| record.id);
+    let id = id.as_str();
+    let waits = matches!(mode, None | Some("full")) && bool_param(&params, "wait").unwrap_or(false);
+    let record = if waits {
         let requested = params
             .get("timeout_ms")
             .and_then(Value::as_u64)
@@ -786,19 +922,45 @@ async fn run_output_tool(
     let Some(record) = record else {
         return Err(ToolError::Message(format!("Unknown task \"{id}\"")));
     };
-    let text = if record.status.is_active() {
-        format!(
+    let mut details = json!({"id": record.id, "status": record.status.as_str()});
+    let text = match mode {
+        None if record.status.is_active() => format!(
             "{}\nThe task is still {}.",
             status_line(&record),
             record.status.as_str()
-        )
-    } else {
-        manager.result_text(id).unwrap_or_default()
+        ),
+        None => manager.result_text(id).unwrap_or_default(),
+        Some("status") => {
+            let mut text = status_line(&record);
+            if !record.status.is_active()
+                && let Some(result) = manager.result_text(id)
+            {
+                text.push_str("\n\n");
+                text.push_str(&result);
+            }
+            text
+        }
+        Some(mode) => {
+            let mut lines = manager.run_transcript(&record);
+            if mode == "tail" {
+                let keep = tail_lines(&params);
+                lines = lines.split_off(lines.len().saturating_sub(keep));
+            } else {
+                lines = cap_lines(lines, FULL_OUTPUT_LIMIT);
+            }
+            details["lines"] = json!(lines.len());
+            let body = lines.join("\n");
+            if mode == "tail" {
+                format!("{}\n{body}", status_line(&record))
+            } else {
+                body
+            }
+        }
     };
-    Ok(text_result(
-        text,
-        json!({"id": record.id, "status": record.status.as_str()}),
-    ))
+    if let Some(mode) = mode {
+        details["mode"] = json!(mode);
+    }
+    Ok(text_result(text, details))
 }
 
 fn list_text(manager: &TaskManager) -> String {
@@ -908,7 +1070,7 @@ A finished task keeps its session: task_resume sends it a follow-up instead of s
     let categories = category_names(Some(&shared.view));
     if !categories.is_empty() {
         text.push_str(
-            "\nCategories (`category` picks the model configured for that kind of work):\n",
+            "\nCategories (`category` picks the model for that kind of work and adds its instructions; without a usable model the task runs on this session's model):\n",
         );
         for name in categories {
             match category_description(Some(&shared.view), &name) {
@@ -924,7 +1086,7 @@ fn task_item_properties() -> Value {
     json!({
         "task": {"type": "string", "description": "Self-contained assignment for the subagent"},
         "agent": {"type": "string", "description": "Agent to run as (default `task`)"},
-        "category": {"type": "string", "description": "Configured category whose model to use"},
+        "category": {"type": "string", "description": "Category (built-in or configured) that picks the model and adds its instructions"},
         "model": {"type": "string", "description": "Explicit `provider/model` (overrides agent and category models)"},
         "name": {"type": "string", "description": "CamelCase id for the task (generated when omitted)"},
         "background": {"type": "boolean", "description": "Return immediately and deliver the result later"},
@@ -1035,7 +1197,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
     let mut task_properties = task_item_properties();
     if let Some(properties) = task_properties.as_object_mut() {
         properties.insert("context".into(), json!({"type": "string", "description": "Shared background for every task of a batch (goal, constraints, interfaces)"}));
-        properties.insert("tasks".into(), json!({"type": "array", "description": "Batch of independent tasks run concurrently", "items": {"type": "object", "properties": task_item_properties(), "required": ["task"]}}));
+        properties.insert("tasks".into(), json!({"type": "array", "description": "Batch of independent tasks run concurrently", "items": {"type": "object", "properties": task_item_properties()}}));
     }
     let id_schema = |extra: Value| {
         let mut properties = json!({"id": {"type": "string", "description": "Task id"}});
@@ -1048,8 +1210,15 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
         define(shared, "task", "Task", tool_description(shared), json!({"type": "object", "properties": task_properties}),
             Arc::new(|shared, params, info, cancel| Box::pin(run_task_tool(shared, params, info, cancel)))),
         define(shared, "task_output", "Task Output",
-            "Get a delegated task's result (`<task-result>`) or its current status. `wait: true` blocks until it settles or `timeout_ms` passes.".to_owned(),
-            id_schema(json!({"wait": {"type": "boolean"}, "timeout_ms": {"type": "number"}})),
+            "Get a delegated task's result (`<task-result>`) or its current status by id or name. `wait: true` blocks until it settles or `timeout_ms` passes. `mode` returns at once: `status` (status line, plus the result once settled), `tail` (status line and the last `tail_lines` lines of the current run), `full` (the current run's transcript, up to 64 KiB; waits only with `wait: true`).".to_owned(),
+            // `id` is not marked required so the older `task_id` still validates; the handler
+            // reports a missing id.
+            json!({"type": "object", "properties": {
+                "id": {"type": "string", "description": "Task id or name"},
+                "wait": {"type": "boolean"}, "timeout_ms": {"type": "number"},
+                "mode": {"type": "string", "enum": OUTPUT_MODES},
+                "tail_lines": {"type": "integer", "description": "Lines for mode `tail` (default 20, 1-200)"}
+            }}),
             Arc::new(|shared, params, info, _| Box::pin(run_output_tool(shared, params, info)))),
         define(shared, "task_list", "Task List",
             "List this session's delegated tasks, newest first, one line each: label and id, status, agent, category or model, bg/fg, pid while running, runs, turns, tool calls, spend, elapsed time and the current activity.".to_owned(),
@@ -1290,118 +1459,115 @@ fn register_shared(api: &mut ExtensionApi, shared: Option<Arc<Shared>>) {
     let Some(shared) = shared else {
         return;
     };
-        for definition in definitions(&shared) {
-            let renderers = crate::render::tool_renderers(&definition.name);
-            if let Err(error) = api.register_tool_with_renderers(definition, renderers) {
-                maho_ext_api::diagnostic(&format!("task: {error}"));
-            }
+    for definition in definitions(&shared) {
+        let renderers = crate::render::tool_renderers(&definition.name);
+        if let Err(error) = api.register_tool_with_renderers(definition, renderers) {
+            maho_ext_api::diagnostic(&format!("task: {error}"));
         }
-        let spend_shared = Arc::clone(&shared);
-        api.on(
-            maho_ext_api::EventKind::SessionStart,
-            Arc::new(move |_event, ctx| {
-                let shared = Arc::clone(&spend_shared);
-                Box::pin(async move {
-                    // task-integration.md §2.3: a resumed session shows its past spend at once.
-                    let session_id = ctx.session_manager.session_id().to_owned();
-                    shared.spend.bind(SpendTarget {
-                        ui: Arc::clone(&ctx.ui),
-                        agent_dir: shared.agent_base(),
-                        state_root: shared.state_root(&session_id),
-                        session_id: session_id.clone(),
-                    });
-                    let _ = shared.manager(&session_id);
-                    shared.spend.publish();
-                    Ok(maho_ext_api::EventResult::None)
-                })
-            }),
-        );
-        register_lifecycle(api, &shared);
-        let command_shared = Arc::clone(&shared);
-        api.register_command(
-            "tasks",
-            Some(
-                "List delegated tasks of this session; --all lists every session's tasks"
-                    .to_owned(),
-            ),
-            Some("[--all]".to_owned()),
-            Arc::new(move |raw, ctx| {
-                let shared = Arc::clone(&command_shared);
+    }
+    let spend_shared = Arc::clone(&shared);
+    api.on(
+        maho_ext_api::EventKind::SessionStart,
+        Arc::new(move |_event, ctx| {
+            let shared = Arc::clone(&spend_shared);
+            Box::pin(async move {
+                // task-integration.md §2.3: a resumed session shows its past spend at once.
                 let session_id = ctx.session_manager.session_id().to_owned();
-                Box::pin(async move {
-                    let (text, kind) = tasks_command_text(&shared, &session_id, raw);
-                    ctx.ui.notify(&text, kind);
-                    Ok(())
-                })
-            }),
-        );
-        let kill_shared = Arc::clone(&shared);
-        api.register_command(
-            KILL_COMMAND,
-            Some("Cancel one of this session's delegated tasks".to_owned()),
-            None,
-            Arc::new(move |_raw, ctx| {
-                let manager = kill_shared.manager(ctx.session_manager.session_id());
-                let session_id = ctx.session_manager.session_id().to_owned();
-                let root_session = kill_shared.lineage.root_of(&session_id);
-                Box::pin(async move {
-                    let caller = Caller {
-                        root_session,
-                        session_id,
+                shared.spend.bind(SpendTarget {
+                    ui: Arc::clone(&ctx.ui),
+                    agent_dir: shared.agent_base(),
+                    state_root: shared.state_root(&session_id),
+                    session_id: session_id.clone(),
+                });
+                let _ = shared.manager(&session_id);
+                shared.spend.publish();
+                Ok(maho_ext_api::EventResult::None)
+            })
+        }),
+    );
+    register_lifecycle(api, &shared);
+    let command_shared = Arc::clone(&shared);
+    api.register_command(
+        "tasks",
+        Some("List delegated tasks of this session; --all lists every session's tasks".to_owned()),
+        Some("[--all]".to_owned()),
+        Arc::new(move |raw, ctx| {
+            let shared = Arc::clone(&command_shared);
+            let session_id = ctx.session_manager.session_id().to_owned();
+            Box::pin(async move {
+                let (text, kind) = tasks_command_text(&shared, &session_id, raw);
+                ctx.ui.notify(&text, kind);
+                Ok(())
+            })
+        }),
+    );
+    let kill_shared = Arc::clone(&shared);
+    api.register_command(
+        KILL_COMMAND,
+        Some("Cancel one of this session's delegated tasks".to_owned()),
+        None,
+        Arc::new(move |_raw, ctx| {
+            let manager = kill_shared.manager(ctx.session_manager.session_id());
+            let session_id = ctx.session_manager.session_id().to_owned();
+            let root_session = kill_shared.lineage.root_of(&session_id);
+            Box::pin(async move {
+                let caller = Caller {
+                    root_session,
+                    session_id,
+                };
+                control::task_kill(&manager, &caller, &ContextUi(ctx)).await;
+                Ok(())
+            })
+        }),
+    );
+    for addon in &shared.config.addons {
+        for command in addon.commands() {
+            let command_shared = Arc::clone(&shared);
+            let handler = Arc::clone(&command.handler);
+            api.register_command(
+                &command.name,
+                Some(command.description.clone()),
+                None,
+                Arc::new(move |raw, ctx| {
+                    let scope = TaskScope {
+                        info: Arc::new(CallInfo {
+                            cwd: command_shared.cwd.clone(),
+                            session_id: ctx.session_manager.session_id().to_owned(),
+                            parent_model: None,
+                            on_update: None,
+                            wait_budget: None,
+                        }),
+                        shared: Arc::clone(&command_shared),
                     };
-                    control::task_kill(&manager, &caller, &ContextUi(ctx)).await;
-                    Ok(())
-                })
-            }),
-        );
-        for addon in &shared.config.addons {
-            for command in addon.commands() {
-                let command_shared = Arc::clone(&shared);
-                let handler = Arc::clone(&command.handler);
-                api.register_command(
-                    &command.name,
-                    Some(command.description.clone()),
-                    None,
-                    Arc::new(move |raw, ctx| {
-                        let scope = TaskScope {
-                            info: Arc::new(CallInfo {
-                                cwd: command_shared.cwd.clone(),
-                                session_id: ctx.session_manager.session_id().to_owned(),
-                                parent_model: None,
-                                on_update: None,
-                                wait_budget: None,
-                            }),
-                            shared: Arc::clone(&command_shared),
-                        };
-                        let text = handler(scope, raw.to_string());
-                        Box::pin(async move {
-                            ctx.ui.notify(&text, NotificationType::Info);
-                            Ok(())
-                        })
-                    }),
-                );
-            }
+                    let text = handler(scope, raw.to_string());
+                    Box::pin(async move {
+                        ctx.ui.notify(&text, NotificationType::Info);
+                        Ok(())
+                    })
+                }),
+            );
         }
-        let base = TaskScope {
-            info: Arc::new(CallInfo {
-                cwd: shared.cwd.clone(),
-                session_id: String::new(),
-                parent_model: None,
-                on_update: None,
-                wait_budget: None,
-            }),
-            shared: Arc::clone(&shared),
-        };
-        crate::activity::register_activity(
-            api,
-            crate::activity::TASK_STATUS_KEY,
-            crate::activity::TASK_WAKE_SOURCE,
-            Arc::new(crate::activity::TaskActivity::new(base.clone())),
-        );
-        for addon in &shared.config.addons {
-            addon.register(api, &base);
-        }
-        api.provide_eval_handle_host(base.eval_handle_host());
+    }
+    let base = TaskScope {
+        info: Arc::new(CallInfo {
+            cwd: shared.cwd.clone(),
+            session_id: String::new(),
+            parent_model: None,
+            on_update: None,
+            wait_budget: None,
+        }),
+        shared: Arc::clone(&shared),
+    };
+    crate::activity::register_activity(
+        api,
+        crate::activity::TASK_STATUS_KEY,
+        crate::activity::TASK_WAKE_SOURCE,
+        Arc::new(crate::activity::TaskActivity::new(base.clone())),
+    );
+    for addon in &shared.config.addons {
+        addon.register(api, &base);
+    }
+    api.provide_eval_handle_host(base.eval_handle_host());
 }
 
 #[cfg(test)]
@@ -2003,5 +2169,520 @@ mod tests {
                 .expect("active runtime")
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    //! delegation-defaults.md §3.7 and §4.5 tests on the task tools, with a fake runner. Every
+    //! wait is on an exact event with a bounded timeout.
+    use super::*;
+    use crate::runner::{BoxFuture, RunOutcome, RunSpec};
+    use tokio::sync::mpsc;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+    /// Models with credentials in every harness: one of the `fast`, `deep` and `heavy` lanes.
+    const AVAILABLE: &[&str] = &[
+        "chatgpt-subscription/gpt-6-luna",
+        "chatgpt-subscription/gpt-6.1-sol",
+        "anthropic-subscription/claude-opus-5-5",
+    ];
+
+    /// Writes `echo:<prompt>`. A prompt containing `hold` first writes a session file whose
+    /// latest run has 30 assistant lines, then waits for [`Fake::release`] (or a cancel). Each
+    /// started run reports its task id on `started`.
+    struct Fake {
+        specs: Mutex<Vec<RunSpec>>,
+        started: mpsc::UnboundedSender<String>,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl TaskRunner for Fake {
+        fn run<'a>(
+            &'a self,
+            spec: &'a RunSpec,
+            cancel: CancelToken,
+            on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async move {
+                on_start(None);
+                lock(&self.specs).push(spec.clone());
+                let hold = spec.prompt.contains("hold");
+                if hold {
+                    let lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
+                    let entries = [
+                        json!({"type": "session", "id": spec.session_id}),
+                        json!({"type": "message", "message": {"role": "user", "content": spec.prompt}}),
+                        json!({"type": "message", "message": {"role": "assistant",
+                            "content": [{"type": "text", "text": lines.join("\n")}]}}),
+                    ];
+                    std::fs::create_dir_all(&spec.sessions_dir).expect("sessions dir");
+                    let text: Vec<String> = entries.iter().map(Value::to_string).collect();
+                    std::fs::write(
+                        spec.sessions_dir.join(format!("{}.jsonl", spec.session_id)),
+                        text.join("\n"),
+                    )
+                    .expect("session file");
+                }
+                let _ = self.started.send(spec.task_id.clone());
+                if hold {
+                    tokio::select! {
+                        permit = self.release.acquire() => permit.expect("semaphore open").forget(),
+                        () = cancel.cancelled() => {
+                            return RunOutcome { cancelled: true, ..RunOutcome::default() };
+                        }
+                    }
+                }
+                std::fs::write(&spec.output_path, format!("echo:{}", spec.prompt)).expect("output");
+                RunOutcome {
+                    exit_code: Some(0),
+                    ..RunOutcome::default()
+                }
+            })
+        }
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        scope: TaskScope,
+        fake: Arc<Fake>,
+        started: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Harness {
+        fn new(view: Value) -> Self {
+            Self::in_dir(tempfile::tempdir().expect("tmp"), view)
+        }
+        fn in_dir(dir: tempfile::TempDir, view: Value) -> Self {
+            let (sender, started) = mpsc::unbounded_channel();
+            let fake = Arc::new(Fake {
+                specs: Mutex::default(),
+                started: sender,
+                release: tokio::sync::Semaphore::new(0),
+            });
+            let config = TaskExtension {
+                agent_dir: Some(dir.path().join("agent")),
+                runner: Arc::clone(&fake) as Arc<dyn TaskRunner>,
+                available_models: Arc::new(|| AVAILABLE.iter().map(|m| (*m).to_owned()).collect()),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: HookChain::default(),
+                addons: Vec::new(),
+            };
+            let scope = TaskScope::detached(config, dir.path().to_path_buf(), "S", view);
+            Self {
+                _dir: dir,
+                scope,
+                fake,
+                started,
+            }
+        }
+        async fn task(&self, params: Value) -> Result<ToolResult, ToolError> {
+            run_task_tool(
+                Arc::clone(&self.scope.shared),
+                params,
+                (*self.scope.info).clone(),
+                CancelToken::default(),
+            )
+            .await
+        }
+        async fn output(&self, params: Value) -> Result<ToolResult, ToolError> {
+            run_output_tool(
+                Arc::clone(&self.scope.shared),
+                params,
+                (*self.scope.info).clone(),
+            )
+            .await
+        }
+        async fn settle(&self, id: &str) -> TaskRecord {
+            let record = tokio::time::timeout(LIMIT, self.scope.manager().wait(id, Some(LIMIT)))
+                .await
+                .expect("settled in time")
+                .expect("record");
+            assert!(!record.status.is_active(), "{id} still {:?}", record.status);
+            record
+        }
+        async fn next_start(&mut self) -> String {
+            tokio::time::timeout(LIMIT, self.started.recv())
+                .await
+                .expect("a run started in time")
+                .expect("runner alive")
+        }
+        fn spec_of(&self, id: &str) -> RunSpec {
+            lock(&self.fake.specs)
+                .iter()
+                .rev()
+                .find(|spec| spec.task_id == id)
+                .cloned()
+                .expect("run spec")
+        }
+    }
+
+    use crate::record::TaskRecord;
+
+    fn record_model(harness: &Harness, id: &str) -> Option<String> {
+        harness
+            .scope
+            .manager()
+            .get(id)
+            .and_then(|record| record.model)
+    }
+
+    fn ids(result: &ToolResult) -> Vec<String> {
+        result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("ids"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn text(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                ToolContent::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn message(error: ToolError) -> String {
+        match error {
+            ToolError::Message(message) => message,
+            other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    /// §3.7 test 1: the older argument names start the task.
+    #[tokio::test]
+    async fn legacy_argument_names_start_a_background_task() {
+        let mut harness = Harness::new(json!({}));
+        let result = harness
+            .task(json!({"prompt": "x", "subagent_type": "scout", "run_in_background": true}))
+            .await
+            .expect("started");
+        let id = ids(&result).pop().expect("one id");
+        assert_eq!(harness.next_start().await, id);
+        let record = harness.settle(&id).await;
+        assert_eq!(record.agent, "scout");
+        assert!(record.background);
+        assert_eq!(harness.spec_of(&id).prompt, "x");
+    }
+
+    /// §3.7 test 2: an alias and its canonical name with different values.
+    #[tokio::test]
+    async fn conflicting_alias_fails_before_spawning() {
+        let harness = Harness::new(json!({}));
+        let error = message(
+            harness
+                .task(json!({"task": "a", "prompt": "b"}))
+                .await
+                .expect_err("conflict"),
+        );
+        assert!(
+            error.contains("`task`") && error.contains("`prompt`"),
+            "{error}"
+        );
+        assert!(harness.scope.manager().list().is_empty());
+        assert!(lock(&harness.fake.specs).is_empty());
+        // Equal values are fine.
+        let result = harness
+            .task(json!({"task": "same", "prompt": "same"}))
+            .await
+            .expect("equal values");
+        assert_eq!(ids(&result).len(), 1);
+    }
+
+    /// §3.2: batch items inherit the top-level agent and accept the aliases themselves.
+    #[tokio::test]
+    async fn batch_items_inherit_and_alias() {
+        let harness = Harness::new(json!({}));
+        let result = harness
+            .task(json!({"subagent_type": "scout", "tasks": [
+                {"prompt": "one"},
+                {"task": "two", "agent": "task"}
+            ]}))
+            .await
+            .expect("batch");
+        let ids = ids(&result);
+        assert_eq!(ids.len(), 2);
+        let manager = harness.scope.manager();
+        let agents: Vec<String> = ids
+            .iter()
+            .map(|id| manager.get(id).expect("record").agent)
+            .collect();
+        assert_eq!(agents, ["scout", "task"]);
+        assert_eq!(harness.spec_of(&ids[0]).prompt, "one");
+    }
+
+    /// §3.7 test 5: `task_output` by `task_id`/name, modes `tail`, `status`, `full`.
+    #[tokio::test]
+    async fn task_output_modes() {
+        let mut harness = Harness::new(json!({}));
+        let result = harness
+            .task(json!({"task": "hold here", "name": "Holder", "background": true}))
+            .await
+            .expect("started");
+        let id = ids(&result).pop().expect("id");
+        assert_eq!(harness.next_start().await, id);
+
+        let tail = harness
+            .output(json!({"task_id": "Holder", "mode": "tail", "tail_lines": 5}))
+            .await
+            .expect("tail");
+        let shown = text(&tail);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), 6, "{shown}");
+        assert!(lines[0].contains(&id), "{shown}");
+        assert_eq!(
+            &lines[1..],
+            ["line 26", "line 27", "line 28", "line 29", "line 30"]
+        );
+        let details = tail.details.expect("details");
+        assert_eq!(details["mode"], "tail");
+        assert_eq!(details["lines"], 5);
+        assert_eq!(details["status"], "running");
+
+        let floats = harness
+            .output(json!({"id": id, "mode": "tail", "tail_lines": 2.0}))
+            .await
+            .expect("integral float");
+        assert_eq!(text(&floats).lines().count(), 3);
+
+        let error = message(
+            harness
+                .output(json!({"id": id, "mode": "bogus"}))
+                .await
+                .expect_err("bad mode"),
+        );
+        assert!(error.contains("status, tail, full"), "{error}");
+        let conflict = message(
+            harness
+                .output(json!({"id": id, "task_id": "Other"}))
+                .await
+                .expect_err("conflict"),
+        );
+        assert!(conflict.contains("`task_id`"), "{conflict}");
+
+        let status = harness
+            .output(json!({"id": id, "mode": "status"}))
+            .await
+            .expect("status");
+        assert!(!text(&status).contains("<task-result"), "{}", text(&status));
+
+        harness.fake.release.add_permits(1);
+        harness.settle(&id).await;
+        let full = harness
+            .output(json!({"id": id, "mode": "full"}))
+            .await
+            .expect("full");
+        assert_eq!(full.details.expect("details")["lines"], 30);
+        let settled = harness
+            .output(json!({"id": id, "mode": "status"}))
+            .await
+            .expect("status");
+        assert!(
+            text(&settled).contains("echo:hold here"),
+            "{}",
+            text(&settled)
+        );
+    }
+
+    #[test]
+    fn full_output_keeps_head_and_tail() {
+        let lines: Vec<String> = (0..100).map(|n| format!("{n:09}")).collect();
+        let capped = cap_lines(lines.clone(), 200);
+        assert_eq!(capped.first(), lines.first());
+        assert_eq!(capped.last(), lines.last());
+        assert!(capped.iter().any(|line| line.contains("lines omitted")));
+        assert!(capped.len() < lines.len());
+        assert_eq!(cap_lines(lines.clone(), 10_000), lines);
+    }
+
+    /// §4.5 test 5: `plan-reviewer` needs one existing plan path.
+    #[tokio::test]
+    async fn plan_reviewer_admission() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(dir.path().join(".omo/plans")).expect("dir");
+        std::fs::write(dir.path().join(".omo/plans/release-notes.md"), "# plan").expect("w");
+        std::fs::write(dir.path().join(".omo/plans/other.md"), "# plan").expect("w");
+        let harness = Harness::in_dir(dir, json!({}));
+        let item = |task: &str| json!({"agent": "plan-reviewer", "task": task});
+        let request = harness
+            .scope
+            .request(&item("Review .omo/plans/release-notes.md"), None)
+            .expect("one plan");
+        assert_eq!(request.agent.name, "plan-reviewer");
+        assert!(
+            harness
+                .scope
+                .request(&item("Review the plan"), None)
+                .is_err()
+        );
+        assert!(
+            harness
+                .scope
+                .request(
+                    &item("Review .omo/plans/release-notes.md and .omo/plans/other.md"),
+                    None
+                )
+                .is_err()
+        );
+        assert!(harness.scope.manager().list().is_empty());
+    }
+
+    /// §4.5 test 6: a settled `plan-reviewer` task is not resumed; `explore` is.
+    #[tokio::test]
+    async fn plan_reviewer_tasks_are_not_resumed() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(dir.path().join(".omo/plans")).expect("dir");
+        std::fs::write(dir.path().join(".omo/plans/release-notes.md"), "# plan").expect("w");
+        let harness = Harness::in_dir(dir, json!({}));
+        let reviewer = harness
+            .task(json!({"agent": "plan-reviewer", "task": "Review .omo/plans/release-notes.md"}))
+            .await
+            .expect("review");
+        let reviewer = ids(&reviewer).pop().expect("id");
+        let explore = harness
+            .task(json!({"subagent_type": "explore", "task": "find the task tool"}))
+            .await
+            .expect("explore");
+        let explore = ids(&explore).pop().expect("id");
+        let manager = harness.scope.manager();
+        let error = manager
+            .resume(&reviewer, None, true)
+            .expect_err("not resumable");
+        assert!(error.contains("fresh task"), "{error}");
+        let resumed = manager
+            .resume(&explore, Some("more"), true)
+            .expect("resumed");
+        assert_eq!(resumed.runs, 2);
+        harness.settle(&explore).await;
+    }
+
+    /// §4.5 tests 3 and 7: config overrides, disabled agents, and the child's `--tools`.
+    #[tokio::test]
+    async fn agent_config_and_tool_allowlist() {
+        let harness = Harness::new(json!({"agents": {
+            "explore": {"models": ["x/y"]},
+            "librarian": {"disable": true}
+        }}));
+        let result = harness
+            .task(json!({"agent": "explore", "task": "where is it"}))
+            .await
+            .expect("explore");
+        let id = ids(&result).pop().expect("id");
+        let record = harness.scope.manager().get(&id).expect("record");
+        assert_eq!(record.model.as_deref(), Some("x/y"));
+        assert_eq!(record.model_source, "agent");
+        let explore = crate::agents::bundled_agents()
+            .into_iter()
+            .find(|agent| agent.name == "explore")
+            .expect("explore");
+        let spec = harness.spec_of(&id);
+        assert_eq!(spec.tools, explore.tools);
+        let args: Vec<String> = crate::runner::ProcessRunner::args(&spec)
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|arg| arg == "--tools")
+            .expect("--tools");
+        assert_eq!(args[at + 1], explore.tools.expect("allowlist").join(","));
+
+        let error = message(
+            harness
+                .task(json!({"subagent_type": "librarian", "task": "docs"}))
+                .await
+                .expect_err("disabled"),
+        );
+        assert!(error.starts_with("Unknown agent \"librarian\""), "{error}");
+        assert!(
+            error.contains("explore") && !error.contains("librarian,"),
+            "{error}"
+        );
+    }
+
+    /// §5.7 test 3 (prompt part) and the librarian's date: the child's system prompt file.
+    #[tokio::test]
+    async fn category_append_and_date_reach_the_prompt_file() {
+        let harness = Harness::new(json!({"categories": {
+            "quick": {"models": ["u/m"], "prompt_append": "P"}
+        }}));
+        let result = harness
+            .task(json!({"category": "quick", "task": "bump it"}))
+            .await
+            .expect("quick");
+        let id = ids(&result).pop().expect("id");
+        let record = harness.scope.manager().get(&id).expect("record");
+        assert_eq!(record.model.as_deref(), Some("u/m"));
+        assert_eq!(record.model_source, "category:quick");
+        let state = harness.scope.manager().state().clone();
+        let prompt = std::fs::read_to_string(state.prompt_path(&id)).expect("prompt");
+        assert!(prompt.ends_with('P'), "{prompt}");
+
+        let result = harness
+            .task(json!({"agent": "librarian", "task": "look it up"}))
+            .await
+            .expect("librarian");
+        let id = ids(&result).pop().expect("id");
+        let prompt = std::fs::read_to_string(state.prompt_path(&id)).expect("prompt");
+        assert!(
+            !prompt.contains(crate::agents::DATE_PLACEHOLDER),
+            "{prompt}"
+        );
+        let date = prompt
+            .split_once("Today's date is ")
+            .map(|(_, rest)| &rest[..10])
+            .expect("date sentence");
+        assert!(
+            date.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 {
+                c == '-'
+            } else {
+                c.is_ascii_digit()
+            }),
+            "{date}"
+        );
+        assert_eq!(record_model(&harness, &id).as_deref(), Some(AVAILABLE[0]));
+    }
+
+    /// §5.7 test 7 (shared entry point): built-in categories through `TaskScope::request`, which
+    /// workflow nodes, workpool agents and team members use.
+    #[tokio::test]
+    async fn scope_requests_use_builtin_categories() {
+        let harness = Harness::new(json!({}));
+        for category in ["quick", "deep-low", "unspecified-high"] {
+            let request = harness
+                .scope
+                .request(&json!({"category": category, "prompt": "go"}), None)
+                .expect("request");
+            assert!(request.background);
+            assert_eq!(request.task, "go");
+            assert!(request.choice.prompt_append.is_some(), "{category}");
+            assert!(
+                request
+                    .choice
+                    .source
+                    .starts_with(&format!("category:{category}")),
+                "{category}: {}",
+                request.choice.source
+            );
+            assert!(request.choice.model.is_some(), "{category}");
+        }
+        let error = harness
+            .scope
+            .request(&json!({"category": "nope", "task": "go"}), None)
+            .expect_err("unknown");
+        assert!(error.contains("quick"), "{error}");
     }
 }

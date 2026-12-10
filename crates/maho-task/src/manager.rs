@@ -126,6 +126,8 @@ pub struct TaskManager {
     hold: tokio::sync::watch::Sender<Option<u64>>,
     /// The delivery batcher of this manager, once a session sender is bound.
     batcher: Mutex<Option<Arc<SettledBatcher>>>,
+    /// Agents whose settled tasks are not continued (`resumable: false`).
+    single_run_agents: Mutex<Vec<String>>,
 }
 
 /// A listener key no other owner uses, for listeners added and removed by the same owner
@@ -198,7 +200,13 @@ impl TaskManager {
             listeners: Mutex::default(),
             hold: tokio::sync::watch::channel(None).0,
             batcher: Mutex::default(),
+            single_run_agents: Mutex::default(),
         })
+    }
+
+    /// Sets the agents whose settled tasks [`TaskManager::resume`] refuses to continue.
+    pub fn set_single_run_agents(&self, agents: Vec<String>) {
+        *lock(&self.single_run_agents) = agents;
     }
 
     /// Sets (or with `None` removes) the record listener stored under `key` (see
@@ -584,7 +592,10 @@ impl TaskManager {
                 Err(error) => return Err(format!("cannot reserve task id {candidate}: {error}")),
             }
         };
-        let mut system = request.agent.system_prompt.clone();
+        let mut system = request
+            .agent
+            .system_prompt
+            .replace(crate::agents::DATE_PLACEHOLDER, &crate::agents::today());
         if let Some(append) = request.choice.prompt_append.as_deref() {
             system.push_str("\n\n");
             system.push_str(append);
@@ -658,7 +669,7 @@ impl TaskManager {
     /// Runs a finished task again in its own session with a follow-up `prompt`.
     ///
     /// # Errors
-    /// Unknown id, or the task is still active.
+    /// Unknown id, the task is still active, or its agent's tasks are not continued.
     pub fn resume(
         self: &Arc<Self>,
         id: &str,
@@ -679,6 +690,12 @@ impl TaskManager {
         if record.isolated && self.options.isolation.is_none() {
             return Err(format!(
                 "Task \"{id}\" ran isolated and cannot be resumed here"
+            ));
+        }
+        if lock(&self.single_run_agents).contains(&record.agent) {
+            return Err(format!(
+                "Task \"{id}\" ran agent {} whose tasks are not continued; start a fresh task instead",
+                record.agent
             ));
         }
         let prompt = prompt
@@ -703,6 +720,26 @@ impl TaskManager {
         self.launch(record.clone(), texts.join("\n\n"), None);
         self.changed(&record);
         Ok(record)
+    }
+
+    /// The text of `record`'s current run, one entry per line: the child's session (latest run),
+    /// else the final answer once settled, else the tail of the stderr log.
+    pub fn run_transcript(&self, record: &TaskRecord) -> Vec<String> {
+        let state = &self.options.state;
+        let session = crate::steering::session_file(&state.sessions_dir(), &record.session_id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| crate::steering::run_lines(&text))
+            .filter(|lines| !lines.is_empty());
+        if let Some(lines) = session {
+            return lines;
+        }
+        let output = state.read_output(&record.id);
+        let text = if !record.status.is_active() && !output.trim().is_empty() {
+            output
+        } else {
+            state.read_log_tail(&record.id, 64 * 1024)
+        };
+        text.lines().map(str::to_owned).collect()
     }
 
     /// The child's transcript of `record`'s session (`None` = not found or unreadable).
