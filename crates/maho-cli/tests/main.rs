@@ -144,6 +144,8 @@ pub mod tool_search;
 pub mod tools_manager;
 #[path = "tools_manager_path_probe.rs"]
 pub mod tools_manager_path_probe;
+#[path = "ulw_loop_cli.rs"]
+pub mod ulw_loop_cli;
 #[path = "utilities.rs"]
 pub mod utilities;
 #[path = "version_check.rs"]
