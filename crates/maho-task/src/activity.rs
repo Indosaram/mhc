@@ -6,7 +6,7 @@
 //! A producer is an [`ActivitySource`] (what is counted) driven by an [`ActivityReporter`] (when it
 //! is published). [`register_activity`] wires a reporter to a session's events.
 use crate::extension::TaskScope;
-use crate::manager::{ChangeListener, TaskManager};
+use crate::manager::{ChangeListener, TaskManager, unique_listener_key};
 use crate::record::{OwnerKind, TaskRecord, TaskStatus};
 use maho_ext_api::{
     BackgroundTaskStatus, BusSubscription, EventBus, EventKind, EventResult, ExtensionApi,
@@ -511,7 +511,7 @@ pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapsho
 struct BoundManager {
     session_id: String,
     manager: Arc<TaskManager>,
-    listener: u64,
+    listener: String,
 }
 
 /// The `omo-task` / `senpi-task` source: the bound session's tasks.
@@ -533,7 +533,8 @@ impl ActivitySource for TaskActivity {
     fn bind(&self, session_id: &str, changed: ChangeListener) {
         self.unbind();
         let manager = self.scope.for_session(session_id).manager();
-        let listener = manager.add_change_listener(changed);
+        let listener = unique_listener_key("task-activity");
+        manager.set_change_listener(&listener, Some(Arc::new(move |_record: &TaskRecord| changed())));
         *lock(&self.bound) = Some(BoundManager {
             session_id: session_id.to_owned(),
             manager,
@@ -543,7 +544,7 @@ impl ActivitySource for TaskActivity {
 
     fn unbind(&self) {
         if let Some(bound) = lock(&self.bound).take() {
-            bound.manager.remove_change_listener(bound.listener);
+            bound.manager.set_change_listener(&bound.listener, None);
         }
     }
 

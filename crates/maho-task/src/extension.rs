@@ -9,13 +9,14 @@ use crate::manager::{SpawnRequest, TaskManager, TaskManagerOptions};
 use crate::models::{
     ModelContext, ModelRequest, category_description, category_names, choose_model,
 };
-use crate::record::{StateDir, default_state_root};
+use crate::progress::{ProgressSink, wait_with_progress};
+use crate::record::{StateDir, TaskRecord, default_state_root, now_ms};
 use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
-use crate::summary::status_line;
+use crate::summary::{status_line, task_row};
 use maho_ext_api::{
-    CustomMessage, DeliverAs, Extension, ExtensionApi, NotificationType, SendMessageOptions,
-    ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    CustomMessage, DeliverAs, Extension, ExtensionApi, ExtensionUi, NotificationType,
+    SendMessageOptions, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ pub const KILL_COMMAND: &str = "task-kill";
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// `custom_type` of a delivered background result.
 pub const RESULT_MESSAGE_TYPE: &str = "task-result";
+/// Key of the manager change listener that republishes the subagent spend.
+const SPEND_LISTENER: &str = "subagent-spend";
 
 pub type ModelLister = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
@@ -113,6 +116,7 @@ impl TaskScope {
             available: OnceLock::new(),
             sender: None,
             steer,
+            spend: Arc::default(),
         });
         Self {
             shared,
@@ -120,6 +124,7 @@ impl TaskScope {
                 cwd,
                 session_id: session_id.to_owned(),
                 parent_model: None,
+                on_update: None,
             }),
         }
     }
@@ -271,6 +276,58 @@ struct Shared {
     sender: Option<Arc<ExtensionApi>>,
     /// Steering channel into running children (task-control.md §1.1).
     steer: Option<Arc<dyn SteerChannel>>,
+    /// Footer subagent spend of the session (task-integration.md §2.3).
+    spend: Arc<SpendPublisher>,
+}
+
+/// Where the subagent spend is published, bound at session start.
+struct SpendTarget {
+    ui: Arc<dyn ExtensionUi>,
+    agent_dir: PathBuf,
+    state_root: PathBuf,
+    session_id: String,
+}
+
+/// Publishes the summed spend of the session's task tree to the footer, skipping repeats.
+#[derive(Default)]
+struct SpendPublisher {
+    target: Mutex<Option<SpendTarget>>,
+    last: Mutex<Option<Option<f64>>>,
+}
+
+impl SpendPublisher {
+    fn bind(&self, target: SpendTarget) {
+        *lock(&self.target) = Some(target);
+        *lock(&self.last) = None;
+    }
+
+    fn publish(&self) {
+        let Some((ui, agent_dir, state_root, session_id)) =
+            lock(&self.target).as_ref().map(|target| {
+                (
+                    Arc::clone(&target.ui),
+                    target.agent_dir.clone(),
+                    target.state_root.clone(),
+                    target.session_id.clone(),
+                )
+            })
+        else {
+            return;
+        };
+        if !ui.supports_subagent_cost() {
+            return;
+        }
+        let total = crate::usage::subagent_spend(&agent_dir, &state_root, &session_id);
+        let value = (total > 0.0).then_some(total);
+        {
+            let mut last = lock(&self.last);
+            if *last == Some(value) {
+                return;
+            }
+            *last = Some(value);
+        }
+        ui.set_subagent_cost(value);
+    }
 }
 
 impl Shared {
@@ -287,12 +344,33 @@ impl Shared {
                 self.cwd.join(dir)
             };
         }
-        let base = self
-            .config
+        default_state_root(&self.agent_base(), session_id)
+    }
+
+    /// The directory whose `tasks/` holds the default state directories.
+    fn agent_base(&self) -> PathBuf {
+        self.config
             .agent_dir
             .clone()
-            .unwrap_or_else(|| self.cwd.join(".omo"));
-        default_state_root(&base, session_id)
+            .unwrap_or_else(|| self.cwd.join(".omo"))
+    }
+
+    /// Every state directory tasks of this agent dir may live in (the configured one included).
+    fn all_state_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.agent_base().join("tasks"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        if self.settings.state_dir.is_some() {
+            let configured = self.state_root("");
+            if !dirs.contains(&configured) {
+                dirs.push(configured);
+            }
+        }
+        dirs
     }
 
     fn manager(&self, session_id: &str) -> Arc<TaskManager> {
@@ -319,6 +397,11 @@ impl Shared {
                 Arc::clone(sender),
                 self.settings.completion_transport_limit,
                 self.settings.completion_batch_limit,
+            );
+            let spend = Arc::clone(&self.spend);
+            manager.set_change_listener(
+                SPEND_LISTENER,
+                Some(Arc::new(move |_record: &TaskRecord| spend.publish())),
             );
         }
         manager
@@ -351,6 +434,8 @@ struct CallInfo {
     cwd: PathBuf,
     session_id: String,
     parent_model: Option<String>,
+    /// The tool call's partial-result callback (live progress, task-integration.md §7.3).
+    on_update: Option<ProgressSink>,
 }
 
 fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
@@ -361,11 +446,13 @@ fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
             parent_model: context
                 .model()
                 .map(|model| format!("{}/{}", model.provider, model.id)),
+            on_update: call.on_update.clone(),
         },
         None => CallInfo {
             cwd: fallback_cwd.to_path_buf(),
             session_id: "default".to_owned(),
             parent_model: None,
+            on_update: call.on_update.clone(),
         },
     }
 }
@@ -522,17 +609,24 @@ async fn run_task_tool(
             ));
         }
     }
-    for record in started.iter().filter(|record| !record.background) {
+    let foreground: Vec<String> = started
+        .iter()
+        .filter(|record| !record.background)
+        .map(|record| record.id.clone())
+        .collect();
+    if !foreground.is_empty() {
         tokio::select! {
-            _ = manager.wait(&record.id, None) => {}
+            () = wait_with_progress(&manager, &foreground, info.on_update.as_ref()) => {}
             () = cancel.cancelled() => {
-                for record in started.iter().filter(|record| !record.background) {
-                    manager.cancel(&record.id);
+                for id in &foreground {
+                    manager.cancel(id);
                 }
                 return Err(ToolError::Aborted);
             }
         }
-        if let Some(text) = manager.result_text(&record.id) {
+    }
+    for id in &foreground {
+        if let Some(text) = manager.result_text(id) {
             sections.push(text);
         }
     }
@@ -578,15 +672,91 @@ async fn run_output_tool(
 }
 
 fn list_text(manager: &TaskManager) -> String {
-    let records = manager.list();
+    rows_text(&manager.list(), now_ms(), "No tasks in this session.")
+}
+
+/// One [`task_row`] per record, newest first; `empty` when there is none.
+fn rows_text(records: &[TaskRecord], now: u64, empty: &str) -> String {
     if records.is_empty() {
-        return "No tasks in this session.".to_owned();
+        return empty.to_owned();
     }
+    let mut records: Vec<&TaskRecord> = records.iter().collect();
+    records.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then(b.id.cmp(&a.id)));
     records
         .iter()
-        .map(status_line)
+        .map(|record| task_row(record, now))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// What `/tasks` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TasksScope {
+    Session,
+    All,
+}
+
+const TASKS_USAGE: &str = "/tasks [--all]";
+
+fn parse_tasks_args(raw: &str) -> Result<TasksScope, String> {
+    match raw.trim() {
+        "" => Ok(TasksScope::Session),
+        "--all" => Ok(TasksScope::All),
+        other => Err(format!(
+            "Unknown argument \"{other}\". Usage: {TASKS_USAGE}"
+        )),
+    }
+}
+
+/// The tasks of every state directory in `dirs` grouped by owning session (a header line per
+/// session), newest session first. Reads records as stored; nothing is written.
+fn all_sessions_text(dirs: &[PathBuf], now: u64) -> String {
+    let mut groups: Vec<(String, Vec<TaskRecord>)> = Vec::new();
+    for dir in dirs {
+        let fallback = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for record in StateDir::new(dir).load_all() {
+            let owner = record
+                .owner_session
+                .clone()
+                .unwrap_or_else(|| fallback.clone());
+            match groups.iter_mut().find(|(session, _)| *session == owner) {
+                Some((_, records)) => records.push(record),
+                None => groups.push((owner, vec![record])),
+            }
+        }
+    }
+    if groups.is_empty() {
+        return "No tasks in any session.".to_owned();
+    }
+    let newest = |records: &[TaskRecord]| records.iter().map(|r| r.started_at_ms).max();
+    groups.sort_by(|a, b| {
+        newest(b.1.as_slice())
+            .cmp(&newest(a.1.as_slice()))
+            .then(a.0.cmp(&b.0))
+    });
+    groups
+        .iter()
+        .map(|(session, records)| format!("session {session}\n{}", rows_text(records, now, "")))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The `/tasks` notice for `raw` arguments.
+fn tasks_command_text(shared: &Shared, session_id: &str, raw: &str) -> (String, NotificationType) {
+    match parse_tasks_args(raw) {
+        Ok(TasksScope::Session) => (
+            list_text(&shared.manager(session_id)),
+            NotificationType::Info,
+        ),
+        Ok(TasksScope::All) => (
+            all_sessions_text(&shared.all_state_dirs(), now_ms()),
+            NotificationType::Info,
+        ),
+        Err(error) => (error, NotificationType::Error),
+    }
 }
 
 fn tool_description(shared: &Shared) -> String {
@@ -707,6 +877,7 @@ impl TaskExtension {
             lineage,
             available: OnceLock::new(),
             steer,
+            spend: Arc::default(),
             sender: Some(Arc::new(ExtensionApi::new(
                 api.registered.clone(),
                 api.profile.clone(),
@@ -745,7 +916,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
             id_schema(json!({"wait": {"type": "boolean"}, "timeout_ms": {"type": "number"}})),
             Arc::new(|shared, params, info, _| Box::pin(run_output_tool(shared, params, info)))),
         define(shared, "task_list", "Task List",
-            "List this session's delegated tasks with their status.".to_owned(),
+            "List this session's delegated tasks, newest first, one line each: label and id, status, agent, category or model, bg/fg, pid while running, runs, turns, tool calls, spend, elapsed time and the current activity.".to_owned(),
             json!({"type": "object", "properties": {}}),
             Arc::new(|shared, _, info, _| Box::pin(async move {
                 let manager = shared.manager(&info.session_id);
@@ -763,7 +934,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
                     return Ok(text_result(format!("Resumed task {} in the background (run {}).", record.id, record.runs), json!({"id": record.id})));
                 }
                 tokio::select! {
-                    _ = manager.wait(&record.id, None) => {}
+                    () = wait_with_progress(&manager, std::slice::from_ref(&record.id), info.on_update.as_ref()) => {}
                     () = cancel.cancelled() => { manager.cancel(&record.id); return Err(ToolError::Aborted); }
                 }
                 Ok(text_result(manager.result_text(&record.id).unwrap_or_default(), json!({"id": record.id})))
@@ -884,24 +1055,57 @@ fn register_delegated_inbox(api: &mut ExtensionApi) {
 
 impl Extension for TaskExtension {
     fn register(&self, api: &mut ExtensionApi) {
+        // Old sessions replay styled even where this session cannot delegate.
+        for &custom_type in crate::render::MESSAGE_TYPES {
+            api.register_message_renderer(
+                custom_type,
+                crate::render::message_renderer(custom_type),
+            );
+        }
         register_delegated_inbox(api);
         let Some(shared) = self.shared(api) else {
             return;
         };
         for definition in definitions(&shared) {
-            if let Err(error) = api.try_register_tool(definition) {
+            let renderers = crate::render::tool_renderers(&definition.name);
+            if let Err(error) = api.register_tool_with_renderers(definition, renderers) {
                 maho_ext_api::diagnostic(&format!("task: {error}"));
             }
         }
+        let spend_shared = Arc::clone(&shared);
+        api.on(
+            maho_ext_api::EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                let shared = Arc::clone(&spend_shared);
+                Box::pin(async move {
+                    // task-integration.md §2.3: a resumed session shows its past spend at once.
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    shared.spend.bind(SpendTarget {
+                        ui: Arc::clone(&ctx.ui),
+                        agent_dir: shared.agent_base(),
+                        state_root: shared.state_root(&session_id),
+                        session_id: session_id.clone(),
+                    });
+                    let _ = shared.manager(&session_id);
+                    shared.spend.publish();
+                    Ok(maho_ext_api::EventResult::None)
+                })
+            }),
+        );
         let command_shared = Arc::clone(&shared);
         api.register_command(
             "tasks",
-            Some("List delegated tasks of this session".to_owned()),
-            None,
-            Arc::new(move |_raw, ctx| {
-                let manager = command_shared.manager(ctx.session_manager.session_id());
+            Some(
+                "List delegated tasks of this session; --all lists every session's tasks"
+                    .to_owned(),
+            ),
+            Some("[--all]".to_owned()),
+            Arc::new(move |raw, ctx| {
+                let shared = Arc::clone(&command_shared);
+                let session_id = ctx.session_manager.session_id().to_owned();
                 Box::pin(async move {
-                    ctx.ui.notify(&list_text(&manager), NotificationType::Info);
+                    let (text, kind) = tasks_command_text(&shared, &session_id, raw);
+                    ctx.ui.notify(&text, kind);
                     Ok(())
                 })
             }),
@@ -939,6 +1143,7 @@ impl Extension for TaskExtension {
                                 cwd: command_shared.cwd.clone(),
                                 session_id: ctx.session_manager.session_id().to_owned(),
                                 parent_model: None,
+                                on_update: None,
                             }),
                             shared: Arc::clone(&command_shared),
                         };
@@ -968,5 +1173,176 @@ impl Extension for TaskExtension {
         for addon in &shared.config.addons {
             addon.register(api, &base);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::sample;
+
+    fn stored(dir: &Path, id: &str, owner: &str, started: u64) {
+        let mut record = sample(id);
+        record.owner_session = Some(owner.to_owned());
+        record.started_at_ms = started;
+        StateDir::new(dir).save(&record).expect("save");
+    }
+
+    /// task-integration.md §12.2 test 1.
+    #[test]
+    fn given_two_sessions_with_one_task_each_then_all_lists_both_under_session_headers() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let first = default_state_root(dir.path(), "S1");
+        let second = default_state_root(dir.path(), "S2");
+        stored(&first, "Alpha", "S1", 10);
+        stored(&second, "Beta", "S2", 20);
+        let own = rows_text(&StateDir::new(&first).load_all(), 100, "none");
+        assert_eq!(own.lines().count(), 1);
+        assert!(own.contains("Alpha"));
+        let all = all_sessions_text(&[first, second], 100);
+        assert_eq!(
+            all.lines()
+                .filter(|line| line.starts_with("session "))
+                .count(),
+            2,
+            "{all}"
+        );
+        let s2 = all.find("session S2").expect("S2 header");
+        let s1 = all.find("session S1").expect("S1 header");
+        assert!(s2 < s1, "newest session first: {all}");
+        assert!(all.contains("Alpha") && all.contains("Beta"));
+        assert_eq!(all_sessions_text(&[], 0), "No tasks in any session.");
+    }
+
+    /// task-integration.md §12.2 test 3.
+    #[test]
+    fn given_an_unknown_argument_then_tasks_names_the_accepted_form() {
+        assert_eq!(parse_tasks_args(""), Ok(TasksScope::Session));
+        assert_eq!(parse_tasks_args(" --all "), Ok(TasksScope::All));
+        let error = parse_tasks_args("--bogus").expect_err("refused");
+        assert!(error.contains("/tasks [--all]"), "{error}");
+    }
+
+    #[test]
+    fn given_several_tasks_then_rows_are_newest_first() {
+        let mut old = sample("Old");
+        old.started_at_ms = 1;
+        let mut new = sample("New");
+        new.started_at_ms = 2;
+        let text = rows_text(&[old, new], 3, "none");
+        assert!(
+            text.find("New").expect("new") < text.find("Old").expect("old"),
+            "{text}"
+        );
+        assert_eq!(rows_text(&[], 0, "none"), "none");
+    }
+
+    #[derive(Default)]
+    struct CostUi {
+        costs: Mutex<Vec<Option<f64>>>,
+    }
+
+    impl ExtensionUi for CostUi {
+        fn supports_subagent_cost(&self) -> bool {
+            true
+        }
+        fn set_subagent_cost(&self, cost: Option<f64>) {
+            lock(&self.costs).push(cost);
+        }
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: maho_ext_api::ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: maho_ext_api::ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: maho_ext_api::ExtensionUiDialogOptions,
+        ) -> maho_ext_api::UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, _: &str, _: NotificationType) {}
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(
+            &self,
+            _: &str,
+            _: Option<maho_ext_api::WidgetContent>,
+            _: maho_ext_api::ExtensionWidgetOptions,
+        ) {
+        }
+        fn set_header(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+        fn set_footer(&self, _: Option<maho_ext_api::ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(
+            &self,
+            _: maho_ext_api::ComponentFactory,
+            _: maho_ext_api::CustomUiOptions,
+        ) -> maho_ext_api::ExtensionFuture<'_, maho_ext_api::JsonValue> {
+            Box::pin(async { Err("UI unavailable".into()) })
+        }
+        fn theme(&self) -> maho_ext_api::Theme {
+            maho_ext_api::Theme::default()
+        }
+    }
+
+    fn costly(dir: &Path, id: &str, root: &str, cost: f64) {
+        let mut record = sample(id);
+        record.session_id = format!("{id}-session");
+        record.root_session = Some(root.to_owned());
+        record.cost_usd = Some(cost);
+        StateDir::new(dir).save(&record).expect("save");
+    }
+
+    /// task-integration.md §2.4 tests 3, 4 and 7: the footer gets the tree's spend at session
+    /// start, unchanged values are not republished, and no spend hides the segment.
+    #[test]
+    fn given_tasks_with_spend_when_the_session_starts_then_the_footer_gets_their_sum() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let own = default_state_root(dir.path(), "P");
+        costly(&own, "A", "P", 0.15);
+        costly(&own, "B", "P", 0.30);
+        costly(&own, "C", "Other", 9.0);
+        let ui = Arc::new(CostUi::default());
+        let publisher = SpendPublisher::default();
+        publisher.bind(SpendTarget {
+            ui: Arc::clone(&ui) as Arc<dyn ExtensionUi>,
+            agent_dir: dir.path().to_path_buf(),
+            state_root: own.clone(),
+            session_id: "P".into(),
+        });
+        publisher.publish();
+        publisher.publish();
+        let costs = lock(&ui.costs).clone();
+        assert_eq!(costs.len(), 1, "{costs:?}");
+        assert!((costs[0].expect("spend") - 0.45).abs() < 1e-9);
+
+        let empty = tempfile::tempdir().expect("tmp");
+        let ui = Arc::new(CostUi::default());
+        let publisher = SpendPublisher::default();
+        publisher.bind(SpendTarget {
+            ui: Arc::clone(&ui) as Arc<dyn ExtensionUi>,
+            agent_dir: empty.path().to_path_buf(),
+            state_root: default_state_root(empty.path(), "P"),
+            session_id: "P".into(),
+        });
+        publisher.publish();
+        assert_eq!(*lock(&ui.costs), vec![None]);
     }
 }

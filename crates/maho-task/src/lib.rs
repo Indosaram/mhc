@@ -19,12 +19,15 @@ pub mod ids;
 pub mod isolation;
 pub mod manager;
 pub mod models;
+pub mod progress;
 pub mod record;
+pub mod render;
 pub mod runner;
 pub mod settings;
 pub mod steering;
 pub mod summary;
 pub mod transport;
+pub mod usage;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
@@ -34,12 +37,15 @@ pub use extension::{
     TaskExtension, TaskScope,
 };
 pub use isolation::{IsolatedWorkspace, TaskObserver, WorkspaceIsolation};
-pub use manager::{ChangeListener, SpawnRequest, TaskManager, TaskManagerOptions};
+pub use manager::{
+    ChangeListener, RecordListener, SpawnRequest, TaskManager, TaskManagerOptions,
+    unique_listener_key,
+};
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};
 pub use runner::{CancelToken, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
 pub use settings::{Lineage, PARENT_SESSION_ENV, SpawnedBy, TaskSettings, current_spawned_by};
-pub use summary::{format_duration, format_result, format_result_envelope, status_line};
+pub use summary::{format_duration, format_result, format_result_envelope, status_line, task_row};
 pub use transport::{
     ChildCompletion, CompletionCapOptions, DEFAULT_COMPLETION_BATCH_LIMIT,
     DEFAULT_COMPLETION_TRANSPORT_LIMIT, MAX_COMPLETION_BATCH_LIMIT, MAX_COMPLETION_TRANSPORT_LIMIT,

@@ -54,7 +54,7 @@ pub struct PendingMessage {
 }
 
 /// One delegated task.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
     pub agent: String,
@@ -120,6 +120,35 @@ pub struct TaskRecord {
     /// The feature that started the task (`None` = a plain `task` call).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_kind: Option<OwnerKind>,
+    /// Spend of the child over every run of this task, in USD (task-integration.md §2.2; the
+    /// side panel reads this name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Assistant messages of the current run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<u32>,
+    /// Tool calls of the current run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    /// What the running child does now (one line); cleared when the run settles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+}
+
+impl TaskRecord {
+    /// Forgets the per-run counters before another run of the same task (the spend is kept: it
+    /// covers every run).
+    pub fn reset_run_usage(&mut self) {
+        self.turns = None;
+        self.tool_calls = None;
+        self.input_tokens = None;
+        self.output_tokens = None;
+        self.activity = None;
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -465,6 +494,12 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         dropped_providers: Vec::new(),
         pid_started_at_ms: None,
         owner_kind: None,
+        cost_usd: None,
+        turns: None,
+        tool_calls: None,
+        input_tokens: None,
+        output_tokens: None,
+        activity: None,
     }
 }
 
