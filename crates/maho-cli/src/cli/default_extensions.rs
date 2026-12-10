@@ -142,6 +142,10 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory("telemetry", super::usage_stats::extension()),
         factory("git", super::git_tools::extension()),
         factory("skills", super::skill_library::extension()),
+        factory(
+            "claude-compat",
+            maho_skills::ClaudeCompatExtension::from_env(),
+        ),
         mit_keyword_factory(maho_config::process_env()),
         factory("mcp-builtins", super::builtin_mcp::extension()),
         factory("git-bash", maho_git_bash::GitBashMcpExtension),
@@ -1015,6 +1019,7 @@ mod mit_tests {
                 "<builtin:telemetry>",
                 "<builtin:git>",
                 "<builtin:skills>",
+                "<builtin:claude-compat>",
                 "<builtin:ultrawork>",
                 "<builtin:mcp-builtins>",
                 "<builtin:git-bash>",

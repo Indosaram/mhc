@@ -124,6 +124,27 @@ fn first_non_empty_line(body: &str) -> Option<&str> {
     body.split('\n').find(|line| !line.trim().is_empty())
 }
 
+/// The listing description of a Markdown command file: the front matter `description`, else its
+/// first non-empty body line, cut to 60 characters with `...` appended when longer.
+pub fn template_description(frontmatter: &serde_json::Value, body: &str) -> String {
+    let description = frontmatter
+        .get("description")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    if !description.is_empty() {
+        return description.to_string();
+    }
+    let Some(first_line) = first_non_empty_line(body) else {
+        return String::new();
+    };
+    let truncated: String = first_line.chars().take(60).collect();
+    if first_line.chars().count() > 60 {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 fn warning(message: String, path: &str) -> ResourceDiagnostic {
     ResourceDiagnostic {
         category: None,
@@ -156,23 +177,7 @@ pub fn load_template_from_file(
         .map(str::to_string)
         .unwrap_or(file_name);
 
-    let mut description = parsed
-        .frontmatter
-        .get("description")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    if description.is_empty()
-        && let Some(first_line) = first_non_empty_line(&parsed.body)
-    {
-        let truncated: String = first_line.chars().take(60).collect();
-        let was_truncated = first_line.chars().count() > 60;
-        description = if was_truncated {
-            format!("{truncated}...")
-        } else {
-            truncated
-        };
-    }
+    let description = template_description(&parsed.frontmatter, &parsed.body);
 
     let argument_hint = parsed
         .frontmatter
