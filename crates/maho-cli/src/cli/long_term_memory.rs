@@ -7,6 +7,7 @@
 use maho_memory::banks::{DEFAULT_BANK, Scoping};
 use maho_memory::legacy::{ImportOptions, default_root, import};
 use maho_memory::{MemoryContext, MemoryExtension, ServerConfig};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Entry flags that start the memory MCP stdio server.
@@ -96,6 +97,31 @@ pub fn run_mcp(args: &[String]) -> Result<(), String> {
     config
         .serve(stdin.lock(), std::io::stdout().lock())
         .map_err(|error| format!("memory MCP server: {error}"))
+}
+
+/// One of [`MCP_ENTRY_FLAGS`]: `--memory-mcp` serves mnemopi, `--omo-memory-mcp` serves the git
+/// memory store as the `omo-memory` server.
+pub fn run_entry_mcp(flag: &str, args: &[String]) -> Result<(), String> {
+    if flag == "--omo-memory-mcp" {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        return maho_memory::legacy_mcp::run_stdio(args, &cwd);
+    }
+    run_mcp(args)
+}
+
+/// `[--memory-supervisor] --memory-hook <stage> [<message-file>]`, as git hooks in older memory
+/// repositories call it: the exit code, or `None` when `argv` is not a hook invocation.
+pub fn run_memory_hook(argv: &[String]) -> Option<i32> {
+    if !maho_memory::git_hooks::is_hook_invocation(argv) {
+        return None;
+    }
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let run = maho_memory::git_hooks::run_hook(argv, &cwd);
+    let mut stderr = std::io::stderr().lock();
+    for line in &run.stderr {
+        let _unwritable = writeln!(stderr, "{line}");
+    }
+    Some(run.code)
 }
 
 /// The first line worth showing for a hit.

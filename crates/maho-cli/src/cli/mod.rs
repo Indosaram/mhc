@@ -4,6 +4,7 @@ pub mod args;
 pub mod attach_args;
 pub mod auth_check;
 pub mod auth_command;
+pub mod brand_badge;
 pub mod browser_automation;
 pub mod builtin_mcp;
 pub mod codemode_services;

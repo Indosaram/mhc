@@ -947,8 +947,11 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
 fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
     use maho_cli::cli::long_term_memory as memory;
     let first = argv.first().map(String::as_str)?;
+    if let Some(code) = memory::run_memory_hook(argv) {
+        std::process::exit(code);
+    }
     if memory::MCP_ENTRY_FLAGS.contains(&first) {
-        return Some(memory::run_mcp(&argv[1..]));
+        return Some(memory::run_entry_mcp(first, &argv[1..]));
     }
     if first != "memory" {
         return None;

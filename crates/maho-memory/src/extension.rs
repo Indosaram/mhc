@@ -14,13 +14,15 @@ use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
 use crate::engine_session::Engine;
 use crate::engine_tools;
 use crate::legacy::{ImportOptions, import};
+use crate::memory_command::MemoryCommand;
 use crate::recall::{RecallOptions, RecallResult};
 use crate::store::{RememberOptions, Store};
 use crate::write_guard::{self, SessionRole};
 use maho_ext_api::{
     BeforeAgentStartEventResult, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, ExtensionFailure, ExtensionRpcRequestHandler, NotificationType, ToolCall,
-    ToolCallEventResult, ToolContent, ToolDefinition, ToolError, ToolResult,
+    ExtensionEvent, ExtensionFailure, ExtensionRpcRequestHandler, NotificationType,
+    ResourceDiscoverEntry, ResourcesDiscoverResult, SourceScope, ToolCall, ToolCallEventResult,
+    ToolContent, ToolDefinition, ToolError, ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -632,7 +634,7 @@ pub fn run_command(
             Err(error) => error,
         },
         Some(other) => format!(
-            "Unknown /memory subcommand '{other}'. Use: status, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people]"
+            "Unknown /memory subcommand '{other}'. Use: view, status, engine, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people], doctor [--json] [--fix [--dry-run]], unlock <path>"
         ),
     }
 }
@@ -669,6 +671,7 @@ impl MemoryExtension {
             return;
         }
         let role = SessionRole::from_profile(&api.profile);
+        crate::cards::register_renderers(api);
         let memory = Arc::new(MemoryContext::new(&self.data_dir, self.scoping, &api.cwd));
         let engine = Arc::new(Engine::new(&api.cwd, view).with_role(Arc::clone(&role)));
         let sender = Arc::new(ExtensionApi::new(
@@ -822,13 +825,36 @@ impl MemoryExtension {
         );
         if engine.is_on() {
             let settle_engine = Arc::clone(&engine);
+            let settle_sender = Arc::clone(&sender);
             api.on(
                 EventKind::AgentSettled,
                 Arc::new(move |_, ctx| {
                     let engine = Arc::clone(&settle_engine);
+                    let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
-                        engine.on_settled(ctx);
+                        engine.on_settled(ctx, &sender);
                         Ok(EventResult::None)
+                    })
+                }),
+            );
+            let skills_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::ResourcesDiscover,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&skills_engine);
+                    Box::pin(async move {
+                        Ok(match engine.skills_dir(ctx) {
+                            Some(skills) => {
+                                EventResult::ResourcesDiscover(ResourcesDiscoverResult {
+                                    skill_paths: vec![ResourceDiscoverEntry {
+                                        path: skills.to_string_lossy().into_owned(),
+                                        scope: Some(SourceScope::User),
+                                    }],
+                                    ..Default::default()
+                                })
+                            }
+                            None => EventResult::None,
+                        })
                     })
                 }),
             );
@@ -854,37 +880,47 @@ impl MemoryExtension {
                     })
                 }),
             );
+            let patch_engine = Arc::clone(&engine);
+            let patch_sender = Arc::clone(&sender);
             api.on(
                 EventKind::ToolResult,
-                Arc::new(|event, ctx| {
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&patch_engine);
+                    let sender = Arc::clone(&patch_sender);
                     Box::pin(async move {
                         if let ExtensionEvent::ToolResult(result) = event
                             && result.tool_name == engine_tools::APPLY_PATCH_TOOL
                             && !result.is_error
                             && let Some(details) = &result.details
-                            && details.get("notify").and_then(Value::as_bool) == Some(true)
-                            && let Some(paths) = details.get("paths").and_then(Value::as_array)
                         {
-                            let paths: Vec<&str> = paths.iter().filter_map(Value::as_str).collect();
-                            ctx.ui.notify(
-                                &format!("Memory updated: {}", paths.join(", ")),
-                                NotificationType::Info,
-                            );
+                            engine.after_patch(ctx, &sender, details);
+                            if details.get("notify").and_then(Value::as_bool) == Some(true)
+                                && let Some(paths) = details.get("paths").and_then(Value::as_array)
+                            {
+                                let paths: Vec<&str> =
+                                    paths.iter().filter_map(Value::as_str).collect();
+                                ctx.ui.notify(
+                                    &format!("Memory updated: {}", paths.join(", ")),
+                                    NotificationType::Info,
+                                );
+                            }
                         }
                         Ok(EventResult::None)
                     })
                 }),
             );
-            for (name, dream, description) in [
+            for (name, dream, description, hint) in [
                 (
                     "reflect",
                     false,
                     "Reflect on this conversation and update persistent memory",
+                    crate::run_scope::REFLECT_HINT,
                 ),
                 (
                     "dream",
                     true,
                     "Reflect across recent conversations and update persistent memory",
+                    crate::run_scope::DREAM_HINT,
                 ),
             ] {
                 let engine = Arc::clone(&engine);
@@ -893,50 +929,46 @@ impl MemoryExtension {
                 api.register_command(
                     name,
                     Some(description.to_owned()),
-                    Some("[focus]".to_owned()),
+                    Some(hint.to_owned()),
                     Arc::new(move |raw, ctx| {
                         if let Some(reason) = write_guard::memory_command_refusal(&role, name, raw)
                         {
                             return refuse_command(ctx, reason);
                         }
-                        let text = engine.request(ctx, &sender, dream, raw);
+                        let outcome = engine.request(ctx, &sender, dream, raw);
                         Box::pin(async move {
-                            ctx.ui.notify(&text, NotificationType::Info);
+                            match outcome {
+                                Ok(text) => ctx.ui.notify(&text, NotificationType::Info),
+                                Err(text) => ctx.ui.notify(&text, NotificationType::Error),
+                            }
                             Ok(())
                         })
                     }),
                 );
             }
         }
-        let command_memory = Arc::clone(&memory);
-        let command_engine = Arc::clone(&engine);
-        let command_role = Arc::clone(&role);
-        let legacy_root = self.legacy_root.clone();
-        let people = people_enabled(view);
+        let command = Arc::new(MemoryCommand {
+            memory: Arc::clone(&memory),
+            engine: Arc::clone(&engine),
+            sender: Arc::clone(&sender),
+            role: Arc::clone(&role),
+            legacy_root: self.legacy_root.clone(),
+            people: people_enabled(view),
+        });
         api.register_command(
             "memory",
-            Some("Long-term memory: status, engine, search <query>, import-legacy".to_owned()),
-            Some(
-                "[status|engine|search <query>|import-legacy [--dry-run] [--include-people]]"
-                    .to_owned(),
-            ),
+            Some(crate::memory_command::DESCRIPTION.to_owned()),
+            Some(crate::memory_command::HINT.to_owned()),
             Arc::new(move |raw, ctx| {
                 if let Some(reason) =
-                    write_guard::memory_command_refusal(&command_role, "memory", raw)
+                    write_guard::memory_command_refusal(&command.role, "memory", raw)
                 {
                     return refuse_command(ctx, reason);
                 }
-                let text = match raw.split_whitespace().next() {
-                    Some("engine") => command_engine.describe(ctx),
-                    None | Some("status" | "stats") => format!(
-                        "{}\n{}",
-                        command_engine.status_line(),
-                        run_command(&command_memory, &legacy_root, people, raw)
-                    ),
-                    _ => run_command(&command_memory, &legacy_root, people, raw),
-                };
+                let command = Arc::clone(&command);
                 Box::pin(async move {
-                    ctx.ui.notify(&text, NotificationType::Info);
+                    let (text, level) = command.run(raw, ctx).await;
+                    ctx.ui.notify(&text, level);
                     Ok(())
                 })
             }),

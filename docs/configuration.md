@@ -135,9 +135,10 @@ memory engine next to the `retain`/`recall` tools:
   `memory.people.enabled`). At exit the remaining conversation is handed to a detached
   `mhc memory run-lane --facts-session`, so quitting never waits on a model.
 - **Reflection.** After `memory.reflection.trigger.step_count` steps, after a compaction, or on
-  `/reflect [focus]`, a child `mhc` (model of `categories.<memory.reflection.category>`, else the
+  `/reflect [--recent N | --conversation <ids>] [focus]`, a child `mhc` (model of `categories.<memory.reflection.category>`, else the
   session model) revises memory in a git worktree from a detached `mhc memory run-lane`, so the run outlives the
-  session; a valid result is merged, and a run whose launcher died is cleaned up and re-run. `/dream [focus]`
+  session; a valid result is merged, and a run whose launcher died is cleaned up and re-run. `/dream
+  [--auto | --recent N | --conversation <ids> | --from transcript:<path>] [--to <doc>] [focus]`
   does the same across recent conversations; idle and shutdown dreams follow `memory.dream.*`.
   `mhc memory run-lane --identity <id>` runs a reserved run in the foreground.
 - **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
@@ -154,7 +155,12 @@ memory engine next to the `retain`/`recall` tools:
   runs never write a suppressed line back. A forget is not erasure: git history, those runtime
   files and existing session transcripts still contain the text.
 
-`/memory engine` and `mhc memory status` show the identity, store and state.
+`/memory` shows what the store has committed (system blocks, other memory paths, skills) and what is
+still uncommitted; `/memory engine` and `mhc memory status` show the identity, store and state;
+`/memory doctor [--json] [--fix [--dry-run]]` checks the store and `/memory unlock <path>` removes a
+stale git lock file after a confirmation. The footer's `mem:<identity> <age>` segment follows the
+store: `*` marks uncommitted changes, `(+N)` unreflected steps, `!N` consecutive failed reflection
+runs and ` sync blocked` a failed push. Skills in `<repo>/skills` join the session's skills.
 
 ## Environment variables
 

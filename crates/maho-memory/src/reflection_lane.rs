@@ -36,6 +36,23 @@ pub const MAX_PAYLOAD_CHARS: usize = 150_000;
 const BRANCH_PREFIX: &str = "memory-run/";
 const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
 
+/// What a manual `/reflect` or `/dream` was asked for, beyond the default (`memory-surface.md` §4):
+/// the conversations it covers, its focus and the document a dream writes into. At most one of
+/// `recent`, `conversations` and `transcript` is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSelection {
+    /// What the run should pay particular attention to.
+    pub focus: Option<String>,
+    /// This conversation plus the newest others that still have unreflected text.
+    pub recent: Option<usize>,
+    /// Exactly these conversations.
+    pub conversations: Option<Vec<String>>,
+    /// A session file imported as the only conversation of a dream.
+    pub transcript: Option<PathBuf>,
+    /// The repository document a dream writes its findings into.
+    pub target_doc: Option<String>,
+}
+
 /// One finished run, as `run-lane` prints it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunReport {
@@ -266,6 +283,10 @@ fn ensure_dream_policy(store: &MemoryStore, config: &EngineConfig) {
     }
 }
 
+fn dream_max_chars(config: &EngineConfig) -> usize {
+    usize::try_from(config.number("/dream/auto_select_max_chars", 150_000)).unwrap_or(150_000)
+}
+
 /// Other conversations of this identity, newest first, within the dream's size limits.
 fn dream_conversations(
     store: &MemoryStore,
@@ -274,8 +295,24 @@ fn dream_conversations(
     current: &str,
 ) -> Vec<CapturedConversation> {
     let max = usize::try_from(config.number("/dream/auto_select_max", 5)).unwrap_or(5);
-    let max_chars =
-        usize::try_from(config.number("/dream/auto_select_max_chars", 150_000)).unwrap_or(150_000);
+    newest_unreflected(
+        store,
+        sessions_dir,
+        current,
+        max.saturating_sub(1),
+        dream_max_chars(config),
+    )
+}
+
+/// Up to `limit` conversations other than `current` that still have unreflected text, newest
+/// first, whose text fits `max_chars` together.
+fn newest_unreflected(
+    store: &MemoryStore,
+    sessions_dir: Option<&Path>,
+    current: &str,
+    limit: usize,
+    max_chars: usize,
+) -> Vec<CapturedConversation> {
     let Some(dir) = sessions_dir else {
         return Vec::new();
     };
@@ -292,7 +329,7 @@ fn dream_conversations(
     let mut out = Vec::new();
     let mut used = 0usize;
     for (_, path) in files {
-        if out.len() + 1 >= max {
+        if out.len() >= limit {
             break;
         }
         let Some((id, entries)) = read_session_file(&path) else {
@@ -323,6 +360,89 @@ fn dream_conversations(
         });
     }
     out
+}
+
+fn capture(
+    store: &MemoryStore,
+    conversation_id: &str,
+    entries: &[Value],
+) -> Option<CapturedConversation> {
+    let transcript = transcript_entries(entries);
+    let state = derive_state(&read_journal_state(store, conversation_id), &transcript);
+    capture_cursor_snapshot_with_max_bytes(&transcript, &state, Some(SNAPSHOT_MAX_BYTES)).map(
+        |snapshot| CapturedConversation {
+            conversation_id: conversation_id.to_owned(),
+            snapshot,
+        },
+    )
+}
+
+/// Snapshots of the named conversations; the current one comes from its journal, the others from
+/// their session files. Naming a conversation without a session file is an error.
+fn capture_named(
+    store: &MemoryStore,
+    sessions_dir: Option<&Path>,
+    ids: &[String],
+    current: &JournalSnapshot,
+) -> Result<Vec<CapturedConversation>, String> {
+    let mut found: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(listing) = sessions_dir.and_then(|dir| std::fs::read_dir(dir).ok()) {
+        for path in listing.flatten().map(|entry| entry.path()) {
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            if let Some((id, entries)) = read_session_file(&path)
+                && ids.contains(&id)
+                && id != current.conversation_id
+            {
+                found.insert(id, entries);
+            }
+        }
+    }
+    let missing: Vec<&str> = ids
+        .iter()
+        .filter(|id| **id != current.conversation_id && !found.contains_key(*id))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "no session file found for conversation {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(ids
+        .iter()
+        .filter_map(|id| {
+            if *id == current.conversation_id {
+                current
+                    .snapshot
+                    .clone()
+                    .map(|snapshot| CapturedConversation {
+                        conversation_id: id.clone(),
+                        snapshot,
+                    })
+            } else {
+                capture(store, id, found.get(id)?)
+            }
+        })
+        .collect())
+}
+
+/// Copy a session file into the identity's transcript staging directory under a fresh
+/// conversation id and capture it whole.
+fn import_transcript(store: &MemoryStore, path: &Path) -> Result<CapturedConversation, String> {
+    if !path.is_file() {
+        return Err(format!("no session file at {}", path.display()));
+    }
+    let (_, entries) = read_session_file(path)
+        .ok_or_else(|| format!("{} is not a session file", path.display()))?;
+    let id = crate::random_ids::random_id();
+    std::fs::create_dir_all(&store.paths.transcripts)
+        .map_err(|error| format!("{}: {error}", store.paths.transcripts.display()))?;
+    let staged = store.paths.transcripts.join(format!("{id}.jsonl"));
+    std::fs::copy(path, &staged).map_err(|error| format!("{}: {error}", staged.display()))?;
+    capture(store, &id, &entries)
+        .ok_or_else(|| format!("{} has no conversation text", path.display()))
 }
 
 fn widen_dream(
@@ -402,30 +522,49 @@ pub fn on_settled(
     reserve(store, config, request).map(Some)
 }
 
-/// `/reflect [focus]`: a manual run for the current conversation.
+/// `/reflect [--recent N | --conversation <ids>] [focus]`: a manual run for the current
+/// conversation, or for the conversations `selection` names.
 pub fn request_reflection(
     store: &MemoryStore,
     config: &EngineConfig,
     session: &str,
     entries: &[Value],
-    focus: Option<String>,
+    sessions_dir: Option<&Path>,
+    selection: &RunSelection,
 ) -> Result<ReservationResult, String> {
+    let current = journal(store, session, entries);
     let evaluated = crate::reflection_machine::evaluate_transitions(
         MachineState {
-            journal: journal(store, session, entries),
+            journal: current.clone(),
             reservation: Default::default(),
             config: trigger_config(config),
         },
         ReflectionEvent::Manual {
-            focus,
-            recent_n: None,
-            conversation_ids: None,
+            focus: selection.focus.clone(),
+            recent_n: selection.recent,
+            conversation_ids: selection.conversations.clone(),
         },
     );
-    match evaluated.action {
-        EvaluationAction::Reserve(request) => reserve(store, config, request),
-        EvaluationAction::None => Err("nothing to reflect on".to_owned()),
+    let EvaluationAction::Reserve(mut request) = evaluated.action else {
+        return Err("nothing to reflect on".to_owned());
+    };
+    if let Some(ids) = &selection.conversations {
+        request.snapshots = capture_named(store, sessions_dir, ids, &current)?;
+    } else if let Some(recent) = selection.recent {
+        for captured in newest_unreflected(
+            store,
+            sessions_dir,
+            session,
+            recent.saturating_sub(1),
+            usize::MAX,
+        ) {
+            request
+                .conversation_ids
+                .push(captured.conversation_id.clone());
+            request.snapshots.push(captured);
+        }
     }
+    reserve(store, config, request)
 }
 
 /// A dream over this and other recent conversations; `None` when an automatic dream is too soon.
@@ -436,29 +575,63 @@ pub fn request_dream(
     entries: &[Value],
     sessions_dir: Option<&Path>,
     origin: DreamOrigin,
-    focus: Option<String>,
+    selection: &RunSelection,
 ) -> Result<Option<ReservationResult>, String> {
     if origin.is_automatic() && dream_too_recent(store, config) {
         return Ok(None);
     }
-    let current = journal(store, session, entries);
     let mut request = ReflectionRequest {
         trigger: ReflectionTrigger::Dream,
         origin: Some(origin),
-        conversation_ids: vec![session.to_owned()],
-        snapshots: current
-            .snapshot
-            .map(|snapshot| CapturedConversation {
+        conversation_ids: Vec::new(),
+        snapshots: Vec::new(),
+        focus: selection.focus.clone(),
+        recent_n: selection.recent,
+        target_doc: selection.target_doc.clone(),
+    };
+    if let Some(path) = &selection.transcript {
+        ensure_dream_policy(store, config);
+        let captured = import_transcript(store, path)?;
+        request
+            .conversation_ids
+            .push(captured.conversation_id.clone());
+        request.snapshots.push(captured);
+    } else if let Some(ids) = &selection.conversations {
+        ensure_dream_policy(store, config);
+        let current = journal(store, session, entries);
+        request.snapshots = capture_named(store, sessions_dir, ids, &current)?;
+        request.conversation_ids = ids.clone();
+    } else {
+        let current = journal(store, session, entries);
+        request.conversation_ids.push(session.to_owned());
+        if let Some(snapshot) = current.snapshot {
+            request.snapshots.push(CapturedConversation {
                 conversation_id: session.to_owned(),
                 snapshot,
-            })
-            .into_iter()
-            .collect(),
-        focus,
-        recent_n: None,
-        target_doc: None,
-    };
-    widen_dream(store, config, &mut request, sessions_dir, session);
+            });
+        }
+        match selection.recent {
+            Some(recent) => {
+                ensure_dream_policy(store, config);
+                for captured in newest_unreflected(
+                    store,
+                    sessions_dir,
+                    session,
+                    recent.saturating_sub(1),
+                    dream_max_chars(config),
+                ) {
+                    request
+                        .conversation_ids
+                        .push(captured.conversation_id.clone());
+                    request.snapshots.push(captured);
+                }
+                if request.snapshots.is_empty() {
+                    return Err("no conversation has new text to dream over".to_owned());
+                }
+            }
+            None => widen_dream(store, config, &mut request, sessions_dir, session),
+        }
+    }
     if origin.is_automatic() && request.snapshots.is_empty() {
         return Ok(None);
     }
@@ -543,6 +716,12 @@ fn instructions(request: &ReflectionRequest) -> String {
              rather than details of any single one.\n",
         );
     }
+    if let Some(doc) = request.target_doc.as_deref() {
+        text.push_str(&format!(
+            "\nPut what this run finds into {doc}; create it with frontmatter and a one-line \
+             description if it does not exist yet.\n"
+        ));
+    }
     text
 }
 
@@ -573,6 +752,46 @@ fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
     }
     let _ignored = store.git(&["worktree", "prune"]);
     let _ignored = store.git(&["branch", "-D", branch]);
+}
+
+/// Run ids that left a worktree under `runtime/worktrees` although no reservation owns them.
+pub fn orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let state = crate::reflection_reservation::read_state(&ReservationPaths::under(
+        &store.paths.reflection,
+    ))
+    .map_err(|error| error.to_string())?;
+    let owned: BTreeSet<String> = state
+        .active
+        .into_iter()
+        .chain(state.pending)
+        .map(|run| run.run_id)
+        .collect();
+    let Ok(listing) = std::fs::read_dir(&store.paths.worktrees) else {
+        return Ok(Vec::new());
+    };
+    let mut leftovers: Vec<String> = listing
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|run_id| !owned.contains(run_id))
+        .collect();
+    leftovers.sort();
+    Ok(leftovers)
+}
+
+/// Remove the worktree and branch of every run [`orphan_runs`] names, holding the scheduler lock so
+/// no reservation can appear meanwhile; returns the run ids removed.
+pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let _guard = scheduler_lock(store)?;
+    let orphans = orphan_runs(store)?;
+    for run_id in &orphans {
+        remove_worktree(
+            store,
+            &store.paths.worktrees.join(run_id),
+            &format!("{BRANCH_PREFIX}{run_id}"),
+        );
+    }
+    Ok(orphans)
 }
 
 fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
@@ -1126,8 +1345,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = EngineConfig::default();
-        let reserved =
-            request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         assert_eq!(reserved.status, "active");
         let child = Writes(vec![(
             "notes/testing.md",
@@ -1170,7 +1396,15 @@ mod tests {
         let store = store(dir.path());
         let config = EngineConfig::default();
         let head = store.head();
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let child = Writes(vec![("notes/bad.md", "no frontmatter\n")]);
         let reports = run_lane(&store, &config, &child).expect("run");
         assert_eq!(reports[0].outcome, ReflectionOutcome::Failed);
@@ -1188,7 +1422,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
         let config = EngineConfig::default();
-        request_reflection(&store, &config, "s1", &entries(), None).expect("reserve");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let reports = run_lane(&store, &config, &Writes(Vec::new())).expect("run");
         assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges);
     }
@@ -1232,7 +1474,15 @@ mod tests {
     }
 
     fn orphan(store: &MemoryStore, config: &EngineConfig) -> String {
-        let reserved = request_reflection(store, config, "s1", &entries(), None).expect("reserve");
+        let reserved = request_reflection(
+            store,
+            config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
         let run_id = reserved.run.run_id;
         let path = store
             .paths
@@ -1302,5 +1552,178 @@ mod tests {
         let store = store(dir.path());
         let reports = run_lane(&store, &EngineConfig::default(), &Writes(Vec::new())).expect("run");
         assert!(reports.is_empty());
+    }
+
+    fn write_session(dir: &Path, id: &str, text: &str) {
+        let lines = [
+            serde_json::json!({"type": "session", "id": id}),
+            serde_json::json!({"type": "message", "id": format!("{id}-u"), "message": {"role": "user", "content": text}}),
+            serde_json::json!({"type": "message", "id": format!("{id}-a"), "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}}),
+        ];
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), body).expect("session file");
+    }
+
+    fn active_request(store: &MemoryStore) -> ReflectionRequest {
+        reservations(store, &EngineConfig::default())
+            .read_state()
+            .expect("state")
+            .active
+            .expect("an active run")
+            .request
+    }
+
+    #[test]
+    fn a_dream_over_the_three_newest_conversations_reserves_three_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        write_session(&sessions, "older-1", "We ship on Tuesdays.");
+        write_session(&sessions, "older-2", "The staging host is slow.");
+        write_session(&sessions, "older-3", "Lint with clippy.");
+        let selection = RunSelection {
+            recent: Some(3),
+            ..RunSelection::default()
+        };
+        request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect("reserve")
+        .expect("a run");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids.len(), 3);
+        assert_eq!(request.conversation_ids[0], "s1");
+        assert_eq!(request.recent_n, Some(3));
+        assert_eq!(request.focus, None);
+    }
+
+    #[test]
+    fn a_reflection_over_named_conversations_needs_their_session_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        write_session(&sessions, "a", "Use the fish shell.");
+        let unknown = RunSelection {
+            conversations: Some(vec!["a".to_owned(), "ghost".to_owned()]),
+            ..RunSelection::default()
+        };
+        let error = request_reflection(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            &unknown,
+        )
+        .expect_err("an unknown conversation");
+        assert!(error.contains("ghost"), "{error}");
+
+        let known = RunSelection {
+            conversations: Some(vec!["a".to_owned(), "s1".to_owned()]),
+            focus: Some("hello".to_owned()),
+            ..RunSelection::default()
+        };
+        request_reflection(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            &known,
+        )
+        .expect("reserve");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids, ["a", "s1"]);
+        assert_eq!(request.snapshots.len(), 2);
+        assert_eq!(request.focus.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_dream_from_a_missing_transcript_names_the_path() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let selection = RunSelection {
+            transcript: Some(dir.path().join("missing.jsonl")),
+            ..RunSelection::default()
+        };
+        let error = request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            None,
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect_err("a missing transcript");
+        assert!(error.contains("missing.jsonl"), "{error}");
+    }
+
+    #[test]
+    fn a_dream_from_a_transcript_stages_it_and_writes_into_the_target_document() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        write_session(dir.path(), "exported", "Releases are cut from main.");
+        let selection = RunSelection {
+            transcript: Some(dir.path().join("exported.jsonl")),
+            target_doc: Some("notes/release.md".to_owned()),
+            ..RunSelection::default()
+        };
+        request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            None,
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect("reserve")
+        .expect("a run");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids.len(), 1);
+        assert_ne!(request.conversation_ids[0], "exported");
+        assert!(
+            store
+                .paths
+                .transcripts
+                .join(format!("{}.jsonl", request.conversation_ids[0]))
+                .is_file()
+        );
+        assert_eq!(request.target_doc.as_deref(), Some("notes/release.md"));
+        assert!(instructions(&request).contains("notes/release.md"));
+    }
+
+    #[test]
+    fn a_worktree_no_reservation_owns_is_an_orphan_and_is_removed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+        let leftover = store.paths.worktrees.join("reflection-run-9");
+        std::fs::create_dir_all(&leftover).expect("leftover directory");
+        assert_eq!(orphan_runs(&store), Ok(vec!["reflection-run-9".to_owned()]));
+        assert_eq!(
+            remove_orphan_runs(&store),
+            Ok(vec!["reflection-run-9".to_owned()])
+        );
+        assert!(!leftover.exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_worktree_of_the_active_run_is_not_an_orphan() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let run_id = orphan(&store, &EngineConfig::default());
+        assert!(store.paths.worktrees.join(&run_id).exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
     }
 }
