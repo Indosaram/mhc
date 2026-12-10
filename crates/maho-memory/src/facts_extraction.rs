@@ -423,6 +423,142 @@ pub fn records_hash(records: &[FactsExtractionRecord], agreements: &[serde_json:
 mod tests {
     use super::*;
 
+    fn agreement_value(action: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut line = serde_json::json!({
+            "record": AGREEMENT_RECORD,
+            "action": action,
+            "date": "2026-12-10",
+            "source": {"sessionId": "s1", "messageId": "u1"},
+        });
+        for (key, value) in extra.as_object().cloned().unwrap_or_default() {
+            line[key] = value;
+        }
+        line
+    }
+
+    fn ids(ids: &[&str]) -> std::collections::BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_reply_splits_into_fact_lines_and_agreement_lines() {
+        let fact =
+            serde_json::json!({"scope": "project", "text": "likes tea", "date": "2026-11-01"});
+        let agreement = agreement_value(
+            "new",
+            serde_json::json!({"applies": "global", "text": "Keep the build green"}),
+        )
+        .to_string();
+        let (facts, lines) =
+            split_agreement_lines(&format!("{fact}\n{agreement}\nnot json at all\n"));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].0, agreement);
+        assert!(facts.contains("likes tea"));
+        assert!(facts.contains("not json at all"));
+        assert!(!facts.contains(AGREEMENT_RECORD));
+    }
+
+    #[test]
+    fn a_new_agreement_needs_scope_text_and_a_user_message_of_the_batch() {
+        let users = ids(&["u1"]);
+        let ok = agreement_value(
+            "new",
+            serde_json::json!({"applies": "project", "text": "  No cloud deploy  "}),
+        );
+        let record = parse_agreement_line(&ok, &ids(&[]), &users).expect("accepted");
+        assert_eq!(record.message_id, "u1");
+        assert_eq!(record.date, "2026-12-10");
+        assert!(matches!(
+            record.action,
+            crate::agreements::AgentAction::New { ref text, .. } if text == "No cloud deploy"
+        ));
+        let mut bad_date =
+            agreement_value("new", serde_json::json!({"applies": "global", "text": "x"}));
+        bad_date["date"] = serde_json::json!("yesterday");
+        let mut assistant_message =
+            agreement_value("new", serde_json::json!({"applies": "global", "text": "x"}));
+        assistant_message["source"]["messageId"] = serde_json::json!("a1");
+        for (label, bad) in [
+            (
+                "no scope",
+                agreement_value("new", serde_json::json!({"text": "x"})),
+            ),
+            (
+                "odd scope",
+                agreement_value("new", serde_json::json!({"applies": "team", "text": "x"})),
+            ),
+            (
+                "no text",
+                agreement_value("new", serde_json::json!({"applies": "global"})),
+            ),
+            (
+                "comment marker",
+                agreement_value(
+                    "new",
+                    serde_json::json!({"applies": "global", "text": "a <!-- b"}),
+                ),
+            ),
+            (
+                "too long",
+                agreement_value(
+                    "new",
+                    serde_json::json!({"applies": "global", "text": "x".repeat(241)}),
+                ),
+            ),
+            (
+                "unknown field",
+                agreement_value(
+                    "new",
+                    serde_json::json!({"applies": "global", "text": "x", "extra": 1}),
+                ),
+            ),
+            ("bad date", bad_date),
+            ("not a user message", assistant_message),
+        ] {
+            assert!(
+                parse_agreement_line(&bad, &ids(&[]), &users).is_err(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reaffirm_must_name_a_listed_agreement() {
+        let users = ids(&["u1"]);
+        let line = agreement_value("reaffirm", serde_json::json!({"id": "abc123abc123"}));
+        assert!(parse_agreement_line(&line, &ids(&["abc123abc123"]), &users).is_ok());
+        assert!(parse_agreement_line(&line, &ids(&[]), &users).is_err());
+        let anonymous = agreement_value("reaffirm", serde_json::json!({}));
+        assert!(parse_agreement_line(&anonymous, &ids(&["abc123abc123"]), &users).is_err());
+    }
+
+    #[test]
+    fn lines_past_the_batch_caps_are_rejected_and_the_rest_still_apply() {
+        let users = ids(&["u1"]);
+        let lines: Vec<(String, serde_json::Value)> = (0..MAX_AGREEMENT_LINES + 2)
+            .map(|index| {
+                let value = agreement_value(
+                    "new",
+                    serde_json::json!({"applies": "global", "text": format!("rule {index}")}),
+                );
+                (value.to_string(), value)
+            })
+            .collect();
+        let (records, accepted, rejected) = accept_agreement_lines(&lines, &ids(&[]), &users);
+        assert_eq!(records.len(), MAX_AGREEMENT_LINES);
+        assert_eq!(accepted.len(), MAX_AGREEMENT_LINES);
+        assert_eq!(rejected.len(), 2);
+
+        let value = agreement_value("new", serde_json::json!({"applies": "global", "text": "x"}));
+        let heavy = vec![
+            ("z".repeat(MAX_AGREEMENT_BYTES), value.clone()),
+            (value.to_string(), value),
+        ];
+        let (records, _, rejected) = accept_agreement_lines(&heavy, &ids(&[]), &users);
+        assert_eq!(records.len(), 1);
+        assert_eq!(rejected.len(), 1);
+    }
+
     fn receipt_json() -> serde_json::Value {
         serde_json::json!({ "source": "agent" })
     }
