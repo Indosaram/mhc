@@ -14,12 +14,14 @@
 
 mod bare_command;
 mod extension;
+pub mod pointers;
 mod prompt;
 pub mod root;
 mod tool;
 
 pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
 pub use extension::SkillsExtension;
+pub use pointers::SkillPointerExtension;
 pub use prompt::filter_prompt;
 pub use root::{
     InvalidRoot, LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver,
