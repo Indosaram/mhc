@@ -1,8 +1,8 @@
 //! Tests written from the v5.1.52 delta of docs/cleanroom/specs/skills.md (D3 cases 1-5).
 
 use maho_skills::{
-    LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver, SKILLS_ROOT_ENV,
-    SkillsExtension,
+    LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver, SENPI_SKILLS_ROOT_ENV,
+    SKILLS_ROOT_ENV, SkillsExtension,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -231,4 +231,57 @@ fn unset_or_empty_value_is_absent_without_notice() {
         assert_eq!(sink.resolve(&resolver, None), Some(s.sibling.clone()));
         assert!(sink.logs().is_empty() && sink.shown().is_empty());
     }
+}
+
+// ---- OMO_SENPI_SKILLS_ROOT (spec profile-config-onboarding §8, D11) -----------------------
+
+#[test]
+fn given_only_the_senpi_name_with_a_valid_dir_then_that_dir_is_the_root() {
+    let s = setup();
+    let root = s.root.to_string_lossy().into_owned();
+    let resolver = resolver(&s.exe, &[(SENPI_SKILLS_ROOT_ENV, root.as_str())]);
+    let sink = Sink::default();
+    assert_eq!(sink.resolve(&resolver, None), Some(s.root.clone()));
+    assert!(sink.logs().is_empty());
+}
+
+#[test]
+fn given_the_bundled_and_senpi_names_both_valid_then_the_bundled_name_wins() {
+    let s = setup();
+    let root = s.root.to_string_lossy().into_owned();
+    let sibling = s.sibling.to_string_lossy().into_owned();
+    let resolver = resolver(
+        &s.exe,
+        &[
+            (LEGACY_SKILLS_ROOT_ENV, root.as_str()),
+            (SENPI_SKILLS_ROOT_ENV, sibling.as_str()),
+        ],
+    );
+    assert_eq!(
+        resolver.override_value(),
+        Some((LEGACY_SKILLS_ROOT_ENV, root.clone()))
+    );
+    assert_eq!(Sink::default().resolve(&resolver, None), Some(s.root.clone()));
+}
+
+#[test]
+fn given_a_relative_senpi_value_then_it_is_reported_once_by_name_and_the_sibling_is_used() {
+    let s = setup();
+    let resolver = resolver(&s.exe, &[(SENPI_SKILLS_ROOT_ENV, "relative/x")]);
+    let sink = Sink::default();
+    assert_eq!(sink.resolve(&resolver, None), Some(s.sibling.clone()));
+    assert_eq!(sink.resolve(&resolver, None), Some(s.sibling.clone()));
+    let logs = sink.logs();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].contains(SENPI_SKILLS_ROOT_ENV), "{}", logs[0]);
+}
+
+#[test]
+fn given_an_empty_senpi_value_then_it_is_ignored() {
+    let s = setup();
+    let resolver = resolver(&s.exe, &[(SENPI_SKILLS_ROOT_ENV, "")]);
+    assert_eq!(resolver.override_value(), None);
+    let sink = Sink::default();
+    assert_eq!(sink.resolve(&resolver, None), Some(s.sibling.clone()));
+    assert!(sink.logs().is_empty());
 }

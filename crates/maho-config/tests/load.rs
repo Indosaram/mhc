@@ -205,6 +205,25 @@ fn unknown_key_is_removed_and_reported() {
 }
 
 #[test]
+fn given_a_profile_caution_then_a_string_is_accepted_and_a_number_is_invalid() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"model_profiles": {"x": {"caution": "One hard task only."}, "y": {"caution": 3}}}"#,
+    );
+    let r = t.load("home");
+    assert_eq!(kinds(&r), vec![DiagnosticKind::InvalidValue]);
+    assert_eq!(
+        r.diagnostics[0].issues,
+        vec!["model_profiles.y.caution".to_string()]
+    );
+    assert_eq!(
+        r.view["model_profiles"]["x"]["caution"],
+        json!("One hard task only.")
+    );
+}
+
+#[test]
 fn invalid_value_prunes_only_its_subtree() {
     let t = Tree::new();
     t.write(

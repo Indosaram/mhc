@@ -23,6 +23,7 @@ nix = { version = "=0.28.0", features = ["signal", "user", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+maho-tui = { path = "../maho-tui" }
 
 [lints]
 workspace = true

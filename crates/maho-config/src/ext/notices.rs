@@ -1,6 +1,7 @@
 //! Startup notices (spec §13): run the startup migration and a load once per extension instance,
 //! then show what happened on the first `session_start`.
 
+use super::advisories::{DEVIN_ADVISORY, legacy_files_notice, selector_notice};
 use crate::env::Env;
 use crate::load::{LoadResult, load_native};
 use crate::migrate::plans::{StartupMigration, run_startup_migration};
@@ -81,6 +82,7 @@ pub fn compute_notices(migration: &StartupMigration, load: &LoadResult) -> Vec<S
             format!("{PRODUCT}: configuration problems: {}", messages.join("; ")),
         ));
     }
+    out.extend(selector_notice(&load.view, &DEVIN_ADVISORY));
     out
 }
 
@@ -156,7 +158,11 @@ pub fn startup_notices(
     let (env, home) = startup_env(env);
     let migration = migrate(cwd, &env, home.as_deref());
     let loaded = load(cwd, &env);
-    compute_notices(&migration, &loaded)
+    let mut notices = compute_notices(&migration, &loaded);
+    if let Some(home) = &home {
+        notices.extend(legacy_files_notice(cwd, &env, home));
+    }
+    notices
 }
 
 /// The startup-notices extension.

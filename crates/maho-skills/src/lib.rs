@@ -23,7 +23,7 @@ pub use extension::SkillsExtension;
 pub use prompt::filter_prompt;
 pub use root::{
     InvalidRoot, LEGACY_SKILLS_ROOT_ENV, NoticeContext, NoticeLedger, RootResolver,
-    SKILLS_ROOT_ENV, bundled_skills_root, bundled_skills_root_from, invalid_root_message,
+    SENPI_SKILLS_ROOT_ENV, SKILLS_ROOT_ENV, bundled_skills_root, bundled_skills_root_from, invalid_root_message,
     validate_root,
 };
 pub use tool::{

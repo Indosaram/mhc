@@ -216,6 +216,7 @@ pub fn model_ref() -> Rule {
 fn model_profiles() -> Rule {
     map(obj(vec![
         f("display_name", s()),
+        f("caution", s()),
         f("family", e(&["daily", "geeky"])),
         f("tier", e(&["normal", "heavy"])),
         f("models", array(model_ref())),

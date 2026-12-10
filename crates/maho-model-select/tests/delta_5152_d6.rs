@@ -20,7 +20,7 @@ fn kimi_ranking() -> Vec<String> {
     ))
 }
 
-// 1. The Kimi rung names kimi-k3.1-pro with the recommended ranking and level.
+// 1. The Kimi rung names kimi-k3.1-pro on the Kimi providers at max.
 #[test]
 fn daily_normal_kimi_rung_follows_recommended_data() {
     let profiles = builtin_profiles();
@@ -40,7 +40,9 @@ fn daily_normal_kimi_rung_follows_recommended_data() {
     }
 }
 
-// 2. Every rung of every built-in profile has a non-empty provider list (both gate states).
+// 2. Every rung of every built-in profile has a non-empty provider list and a reasoning level
+// (both gate states). Providers are explicit per rung (spec profile-config-onboarding §2.2), so
+// they may differ from the recommended ranking.
 #[test]
 fn every_builtin_rung_has_providers() {
     for released in [false, true] {
@@ -52,24 +54,12 @@ fn every_builtin_rung_has_providers() {
                     profile.id,
                     rung.model
                 );
-                assert_eq!(
-                    rung.providers,
-                    list(maho_ext_recommended_models::ranked_providers(&rung.model)),
-                    "{}: rung {} providers differ from the ranking",
+                assert!(
+                    rung.reasoning.is_some(),
+                    "{}: rung {} has no level",
                     profile.id,
                     rung.model
                 );
-                let data_level = maho_ext_recommended_models::RECOMMENDED_DEFAULT_MODELS
-                    .iter()
-                    .any(|(id, _)| *id == rung.model);
-                if data_level {
-                    assert!(
-                        rung.reasoning.is_some(),
-                        "{}: rung {} has no level",
-                        profile.id,
-                        rung.model
-                    );
-                }
             }
         }
     }
@@ -79,18 +69,14 @@ fn every_builtin_rung_has_providers() {
 #[test]
 fn kimi_rung_does_not_match_through_unlisted_gateway() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(
-        &profiles,
-        "daily-normal",
-        &list(&["acme-gateway/kimi-k3.1-pro"]),
-        &Exclusions::default(),
-    );
+    let r = resolve_profile(&profiles, "daily-normal", &list(&["acme-gateway/kimi-k3.1-pro"]), &Exclusions::default(), &[]);
     assert_eq!(
         r,
         ProfileResolution::Unavailable {
             profile: "daily-normal".into(),
             chain: list(&[
                 "anthropic-subscription/claude-opus-5-5",
+                "anthropic-subscription/claude-fable-5-2",
                 "kimi-coding/kimi-k3.1-pro",
                 "zai-coding-plan/glm-5.3",
             ]),
@@ -102,12 +88,7 @@ fn kimi_rung_does_not_match_through_unlisted_gateway() {
 #[test]
 fn kimi_rung_matches_bare_kimi_coding_id() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(
-        &profiles,
-        "daily-normal",
-        &list(&["kimi-coding/k3.1-pro"]),
-        &Exclusions::default(),
-    );
+    let r = resolve_profile(&profiles, "daily-normal", &list(&["kimi-coding/k3.1-pro"]), &Exclusions::default(), &[]);
     assert_eq!(
         r,
         ProfileResolution::Resolved {
@@ -115,7 +96,10 @@ fn kimi_rung_matches_bare_kimi_coding_id() {
             provider: "kimi-coding".into(),
             model_id: "k3.1-pro".into(),
             reasoning: Some("max".into()),
-            skipped: list(&["anthropic-subscription/claude-opus-5-5"]),
+            skipped: list(&[
+                "anthropic-subscription/claude-opus-5-5",
+                "anthropic-subscription/claude-fable-5-2",
+            ]),
             pinned: false,
         }
     );
