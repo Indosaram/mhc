@@ -1,16 +1,15 @@
 //! LSP tools, `/lsp` command and post-edit diagnostics on the maho extension API.
 use crate::config::{ConfigPaths, ignored_project_commands, merged_servers};
 use crate::hooks::{HookChain, Mutation};
-use crate::manager::{DaemonMode, LspManager, LspManagerOptions};
+use crate::manager::{DaemonMode, LspManager, LspManagerOptions, default_daemon_mode};
 use crate::post_edit::{LspDiagnosticsHook, MUTATION_TOOLS, extract_mutated_file_paths};
 use crate::servers::{BUILTIN_SERVERS, INSTALL_RECIPES};
-use crate::tools::{LspTools, ToolOutput};
+use crate::tools::{LspTools, ToolOutput, ToolSchema, call_tool, tool_schemas};
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, FlagType, FlagValue,
     NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolExecutionMode,
     ToolExposure, ToolHookStatusUpdater, ToolResult, ToolResultEventResult,
 };
-use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -103,22 +102,6 @@ impl LspExtension {
     }
 }
 
-#[cfg(unix)]
-fn default_daemon_mode() -> DaemonMode {
-    match crate::daemon::daemon_binary() {
-        Some(binary) => DaemonMode::Auto {
-            binary,
-            socket: crate::daemon::default_socket_path(),
-        },
-        None => DaemonMode::Off,
-    }
-}
-
-#[cfg(not(unix))]
-fn default_daemon_mode() -> DaemonMode {
-    DaemonMode::Off
-}
-
 fn result(output: ToolOutput) -> ToolResult {
     ToolResult {
         content: vec![ToolContent::text(output.text)],
@@ -128,49 +111,14 @@ fn result(output: ToolOutput) -> ToolResult {
     }
 }
 
-fn string_param(params: &Value, key: &str) -> Result<String, ToolError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| ToolError::Message(format!("Missing required parameter: {key}")))
-}
-
-fn number_param(params: &Value, key: &str) -> Result<u32, ToolError> {
-    params
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .map(|value| value as u32)
-        .ok_or_else(|| ToolError::Message(format!("Missing required parameter: {key}")))
-}
-
-type Operation = Arc<
-    dyn Fn(
-            LspTools,
-            PathBuf,
-            Value,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<ToolOutput, ToolError>> + Send>,
-        > + Send
-        + Sync,
->;
-
-fn define(
-    tools: &LspTools,
-    fallback_cwd: &Path,
-    name: &str,
-    label: &str,
-    description: &str,
-    parameters: Value,
-    operation: Operation,
-) -> ToolDefinition {
+fn define(tools: &LspTools, fallback_cwd: &Path, schema: ToolSchema) -> ToolDefinition {
     let tools = tools.clone();
     let fallback_cwd = fallback_cwd.to_path_buf();
+    let name = schema.name;
     let mut definition = ToolDefinition::new(
         name,
-        description,
-        parameters,
+        schema.description,
+        schema.parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let tools = tools.clone();
             let cwd = call.context.map_or_else(
@@ -178,17 +126,18 @@ fn define(
                 |context| context.cwd().to_path_buf(),
             );
             let params = call.params.clone();
-            let operation = Arc::clone(&operation);
             let signal = call.signal.clone();
             Box::pin(async move {
                 tokio::select! {
-                    output = operation(tools, cwd, params) => output.map(result),
+                    output = call_tool(&tools, &cwd, name, &params) => output
+                        .map(result)
+                        .map_err(|error| ToolError::Message(error.to_string())),
                     () = signal.cancelled() => Err(ToolError::Aborted),
                 }
             })
         }),
     );
-    definition.label = label.to_owned();
+    definition.label = schema.label.to_owned();
     definition.exposure = Some(ToolExposure::Search);
     definition.search_group = Some(SEARCH_GROUP.to_owned());
     definition.allow_lazy_activation = Some(true);
@@ -198,6 +147,9 @@ fn define(
             .map(|keyword| (*keyword).to_owned())
             .collect(),
     );
+    if name == "lsp_rename" {
+        definition.execution_mode = Some(ToolExecutionMode::Sequential);
+    }
     definition
 }
 
@@ -245,188 +197,13 @@ fn search_keywords(name: &str) -> &'static [&'static str] {
     }
 }
 
-fn lsp_error(error: crate::error::LspError) -> ToolError {
-    ToolError::Message(error.to_string())
-}
-
-fn position_schema(extra: Value, required: &[&str]) -> Value {
-    let mut properties = json!({
-        "filePath": {"type": "string", "description": "Path to the source file"},
-        "line": {"type": "number", "description": "1-based line of the symbol"},
-        "character": {"type": "number", "description": "0-based column of the symbol on that line"}
-    });
-    if let (Some(target), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
-        target.extend(extra.clone());
-    }
-    json!({"type": "object", "properties": properties, "required": required})
-}
 
 /// The six tool definitions over `tools`.
 pub fn tool_definitions(tools: &LspTools, cwd: &Path) -> Vec<ToolDefinition> {
-    let diagnostics = define(
-        tools,
-        cwd,
-        "lsp_diagnostics",
-        "LSP Diagnostics",
-        "Get errors, warnings, and hints from the language server BEFORE running build. Works for both single files and directories - file extension is auto-detected for directories.",
-        json!({"type": "object", "properties": {
-            "filePath": {"type": "string", "description": "File or directory path to check diagnostics for"},
-            "severity": {"type": "string", "enum": ["error", "warning", "information", "hint", "all"], "description": "Filter by severity level"}
-        }, "required": ["filePath"]}),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                tools
-                    .diagnostics(&cwd, &file, params.get("severity").and_then(Value::as_str))
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    let definition = define(
-        tools,
-        cwd,
-        "lsp_goto_definition",
-        "LSP Goto Definition",
-        "Jump to symbol definition. Find WHERE something is defined.",
-        position_schema(json!({}), &["filePath", "line", "character"]),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                tools
-                    .goto_definition(
-                        &cwd,
-                        &file,
-                        number_param(&params, "line")?,
-                        number_param(&params, "character")?,
-                    )
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    let references = define(
-        tools,
-        cwd,
-        "lsp_find_references",
-        "LSP Find References",
-        "Find ALL usages/references of a symbol across the entire workspace.",
-        position_schema(
-            json!({"includeDeclaration": {"type": "boolean", "description": "Include the declaration itself (default: true)"}}),
-            &["filePath", "line", "character"],
-        ),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                let include = params
-                    .get("includeDeclaration")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                tools
-                    .find_references(
-                        &cwd,
-                        &file,
-                        number_param(&params, "line")?,
-                        number_param(&params, "character")?,
-                        include,
-                    )
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    let symbols = define(
-        tools,
-        cwd,
-        "lsp_symbols",
-        "LSP Symbols",
-        "Get symbols from a file (document) or search across the workspace. Use scope='document' for a file outline, scope='workspace' for project-wide symbol search.",
-        json!({"type": "object", "properties": {
-            "filePath": {"type": "string", "description": "File path used as LSP context"},
-            "scope": {"type": "string", "enum": ["document", "workspace"], "description": "'document' for file symbols, 'workspace' for project-wide search"},
-            "query": {"type": "string", "description": "Symbol name to search (required for workspace scope)"},
-            "limit": {"type": "number", "description": "Max results (default: 200)"}
-        }, "required": ["filePath", "scope"]}),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                let scope = string_param(&params, "scope")?;
-                let limit = params
-                    .get("limit")
-                    .and_then(Value::as_f64)
-                    .filter(|limit| *limit >= 0.0)
-                    .map(|limit| limit as usize);
-                tools
-                    .symbols(
-                        &cwd,
-                        &file,
-                        &scope,
-                        params.get("query").and_then(Value::as_str),
-                        limit,
-                    )
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    let prepare = define(
-        tools,
-        cwd,
-        "lsp_prepare_rename",
-        "LSP Prepare Rename",
-        "Check if rename is valid at a given position. Use BEFORE lsp_rename.",
-        position_schema(json!({}), &["filePath", "line", "character"]),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                tools
-                    .prepare_rename(
-                        &cwd,
-                        &file,
-                        number_param(&params, "line")?,
-                        number_param(&params, "character")?,
-                    )
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    let mut rename = define(
-        tools,
-        cwd,
-        "lsp_rename",
-        "LSP Rename",
-        "Rename symbol across the entire workspace. APPLIES changes to all files.",
-        position_schema(
-            json!({"newName": {"type": "string", "description": "New symbol name"}}),
-            &["filePath", "line", "character", "newName"],
-        ),
-        Arc::new(|tools, cwd, params| {
-            Box::pin(async move {
-                let file = string_param(&params, "filePath")?;
-                let new_name = string_param(&params, "newName")?;
-                tools
-                    .rename(
-                        &cwd,
-                        &file,
-                        number_param(&params, "line")?,
-                        number_param(&params, "character")?,
-                        &new_name,
-                    )
-                    .await
-                    .map_err(lsp_error)
-            })
-        }),
-    );
-    rename.execution_mode = Some(ToolExecutionMode::Sequential);
-    vec![
-        diagnostics,
-        definition,
-        references,
-        symbols,
-        prepare,
-        rename,
-    ]
+    tool_schemas()
+        .into_iter()
+        .map(|schema| define(tools, cwd, schema))
+        .collect()
 }
 
 fn status_text(manager: &LspManager) -> Option<String> {
@@ -757,6 +534,7 @@ async fn run_install(id: &str, ctx: &maho_ext_api::ExtensionContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn six_tools_with_upstream_names() {

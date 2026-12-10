@@ -17,7 +17,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "time", "sync", "net"] }
+tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "time", "sync", "net", "io-std"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "user"] }

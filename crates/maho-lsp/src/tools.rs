@@ -643,6 +643,194 @@ fn recover(
     }
 }
 
+/// Name, label, description and JSON input schema of one LSP tool, shared by the in-process
+/// extension and the `mhc-lsp mcp` server so both expose the same interface.
+#[derive(Clone, Debug)]
+pub struct ToolSchema {
+    pub name: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub parameters: Value,
+}
+
+fn position_schema(extra: Value, required: &[&str]) -> Value {
+    let mut properties = json!({
+        "filePath": {"type": "string", "description": "Path to the source file"},
+        "line": {"type": "number", "description": "1-based line of the symbol"},
+        "character": {"type": "number", "description": "0-based column of the symbol on that line"}
+    });
+    if let (Some(target), Some(extra)) = (properties.as_object_mut(), extra.as_object()) {
+        target.extend(extra.clone());
+    }
+    json!({"type": "object", "properties": properties, "required": required})
+}
+
+/// The six LSP tools in their fixed order.
+pub fn tool_schemas() -> Vec<ToolSchema> {
+    vec![
+        ToolSchema {
+            name: "lsp_diagnostics",
+            label: "LSP Diagnostics",
+            description: "Get errors, warnings, and hints from the language server BEFORE running build. Works for both single files and directories - file extension is auto-detected for directories.",
+            parameters: json!({"type": "object", "properties": {
+                "filePath": {"type": "string", "description": "File or directory path to check diagnostics for"},
+                "severity": {"type": "string", "enum": ["error", "warning", "information", "hint", "all"], "description": "Filter by severity level"}
+            }, "required": ["filePath"]}),
+        },
+        ToolSchema {
+            name: "lsp_goto_definition",
+            label: "LSP Goto Definition",
+            description: "Jump to symbol definition. Find WHERE something is defined.",
+            parameters: position_schema(json!({}), &["filePath", "line", "character"]),
+        },
+        ToolSchema {
+            name: "lsp_find_references",
+            label: "LSP Find References",
+            description: "Find ALL usages/references of a symbol across the entire workspace.",
+            parameters: position_schema(
+                json!({"includeDeclaration": {"type": "boolean", "description": "Include the declaration itself (default: true)"}}),
+                &["filePath", "line", "character"],
+            ),
+        },
+        ToolSchema {
+            name: "lsp_symbols",
+            label: "LSP Symbols",
+            description: "Get symbols from a file (document) or search across the workspace. Use scope='document' for a file outline, scope='workspace' for project-wide symbol search.",
+            parameters: json!({"type": "object", "properties": {
+                "filePath": {"type": "string", "description": "File path used as LSP context"},
+                "scope": {"type": "string", "enum": ["document", "workspace"], "description": "'document' for file symbols, 'workspace' for project-wide search"},
+                "query": {"type": "string", "description": "Symbol name to search (required for workspace scope)"},
+                "limit": {"type": "number", "description": "Max results (default: 200)"}
+            }, "required": ["filePath", "scope"]}),
+        },
+        ToolSchema {
+            name: "lsp_prepare_rename",
+            label: "LSP Prepare Rename",
+            description: "Check if rename is valid at a given position. Use BEFORE lsp_rename.",
+            parameters: position_schema(json!({}), &["filePath", "line", "character"]),
+        },
+        ToolSchema {
+            name: "lsp_rename",
+            label: "LSP Rename",
+            description: "Rename symbol across the entire workspace. APPLIES changes to all files.",
+            parameters: position_schema(
+                json!({"newName": {"type": "string", "description": "New symbol name"}}),
+                &["filePath", "line", "character", "newName"],
+            ),
+        },
+    ]
+}
+
+/// Why a tool call produced no output.
+#[derive(Debug)]
+pub enum CallError {
+    /// Bad or missing arguments, or an unknown tool name.
+    Invalid(String),
+    Lsp(LspError),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::Lsp(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+fn string_param(params: &Value, key: &str) -> Result<String, CallError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| CallError::Invalid(format!("Missing required parameter: {key}")))
+}
+
+fn number_param(params: &Value, key: &str) -> Result<u32, CallError> {
+    params
+        .get(key)
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value as u32)
+        .ok_or_else(|| CallError::Invalid(format!("Missing required parameter: {key}")))
+}
+
+/// Runs the tool `name` with JSON `params`; relative paths resolve against `cwd`.
+pub async fn call_tool(
+    tools: &LspTools,
+    cwd: &Path,
+    name: &str,
+    params: &Value,
+) -> Result<ToolOutput, CallError> {
+    let output = match name {
+        "lsp_diagnostics" => {
+            let file = string_param(params, "filePath")?;
+            tools
+                .diagnostics(cwd, &file, params.get("severity").and_then(Value::as_str))
+                .await
+        }
+        "lsp_goto_definition" => {
+            let file = string_param(params, "filePath")?;
+            let (line, character) = (
+                number_param(params, "line")?,
+                number_param(params, "character")?,
+            );
+            tools.goto_definition(cwd, &file, line, character).await
+        }
+        "lsp_find_references" => {
+            let file = string_param(params, "filePath")?;
+            let (line, character) = (
+                number_param(params, "line")?,
+                number_param(params, "character")?,
+            );
+            let include = params
+                .get("includeDeclaration")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            tools
+                .find_references(cwd, &file, line, character, include)
+                .await
+        }
+        "lsp_symbols" => {
+            let file = string_param(params, "filePath")?;
+            let scope = string_param(params, "scope")?;
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_f64)
+                .filter(|limit| *limit >= 0.0)
+                .map(|limit| limit as usize);
+            tools
+                .symbols(
+                    cwd,
+                    &file,
+                    &scope,
+                    params.get("query").and_then(Value::as_str),
+                    limit,
+                )
+                .await
+        }
+        "lsp_prepare_rename" => {
+            let file = string_param(params, "filePath")?;
+            let (line, character) = (
+                number_param(params, "line")?,
+                number_param(params, "character")?,
+            );
+            tools.prepare_rename(cwd, &file, line, character).await
+        }
+        "lsp_rename" => {
+            let file = string_param(params, "filePath")?;
+            let new_name = string_param(params, "newName")?;
+            let (line, character) = (
+                number_param(params, "line")?,
+                number_param(params, "character")?,
+            );
+            tools.rename(cwd, &file, line, character, &new_name).await
+        }
+        other => return Err(CallError::Invalid(format!("Unknown tool: {other}"))),
+    };
+    output.map_err(CallError::Lsp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
