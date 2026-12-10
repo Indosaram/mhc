@@ -53,13 +53,18 @@ pub struct Engine {
     warned_off: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     role: Arc<SessionRole>,
+    save_reminder: crate::save_reminder::SaveReminder,
+    advisor: Arc<crate::recall_helper::Advisor>,
+    /// The extension API session entries are appended through when a background task finishes.
+    sender: Mutex<Option<Arc<maho_ext_api::ExtensionApi>>>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
+/// The session's entries as JSON values with their `type` and `id`.
+pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
     ctx.session_manager
         .get_entries()
         .into_iter()
@@ -140,6 +145,27 @@ impl TextModel for RegistryModel {
             let _ignored = stream.cancel().await;
             outcome.map(|()| reply)
         })
+    }
+}
+
+/// Tell the session about agreements a background extraction promoted to `needs-human`, one
+/// `omo-memory:agreement-flagged` entry each (`memory-surface.md` §8.1).
+fn announce_flagged(store: &MemoryStore, sender: &maho_ext_api::ExtensionApi, flagged: &[String]) {
+    if flagged.is_empty() {
+        return;
+    }
+    let book = crate::agreements::Agreements::parse(
+        &store
+            .committed_text(crate::facts_lane::AGREEMENTS_PATH)
+            .unwrap_or_default(),
+    );
+    for id in flagged {
+        let Some(data) = book.flagged_data(id) else {
+            continue;
+        };
+        if let Err(error) = sender.append_entry(crate::agreements::FLAGGED_ENTRY, Some(data)) {
+            crate::engine::warn(&format!("memory agreement notice: {}", error.message));
+        }
     }
 }
 
@@ -243,14 +269,18 @@ impl Engine {
         } else {
             None
         };
+        let root = crate::identity_layout::resolve_memory_root(&env, cwd);
         Self {
-            root: crate::identity_layout::resolve_memory_root(&env, cwd),
+            advisor: Arc::new(crate::recall_helper::Advisor::new(&root, cwd, view)),
+            root,
             cwd: cwd.to_path_buf(),
             view: view.clone(),
             off_reason,
             warned_off: AtomicBool::new(false),
             sessions: Mutex::default(),
             role: Arc::default(),
+            save_reminder: crate::save_reminder::SaveReminder::new(),
+            sender: Mutex::default(),
         }
     }
 
@@ -259,6 +289,81 @@ impl Engine {
     pub fn with_role(mut self, role: Arc<SessionRole>) -> Self {
         self.role = role;
         self
+    }
+
+    /// Hand the engine the extension API its background tasks append session entries through.
+    pub fn attach_sender(&self, sender: Arc<maho_ext_api::ExtensionApi>) {
+        *self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    }
+
+    /// The mid-task advisor (`memory-surface.md` §6).
+    pub fn advisor(&self) -> Arc<crate::recall_helper::Advisor> {
+        Arc::clone(&self.advisor)
+    }
+
+    /// The store and config of a session that is already bound.
+    pub fn bound_store(&self, session: &str) -> Option<(MemoryStore, EngineConfig)> {
+        self.cached(session)
+            .map(|state| (state.store.clone(), state.config.clone()))
+    }
+
+    /// An input arrived; a person's input counts toward the save reminder (§7).
+    pub fn on_input(&self, ctx: &ExtensionContext, input_id: &str, from_person: bool) {
+        if !self.is_on() || !from_person {
+            return;
+        }
+        let session = ctx.session_manager.session_id();
+        // The session's entries are only needed to restore a resumed count, once.
+        let entries = if self.save_reminder.restored(session) {
+            Vec::new()
+        } else {
+            entries_of(ctx)
+        };
+        self.save_reminder
+            .on_input(session, &entries, input_id, from_person);
+    }
+
+    /// The disposition of an input: an accepted person input is persisted as an
+    /// `omo-memory:accepted-turns` entry (§7).
+    pub fn on_disposition(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        input_id: &str,
+        accepted: bool,
+    ) {
+        let session = ctx.session_manager.session_id();
+        if let Some(data) = self
+            .save_reminder
+            .on_disposition(session, input_id, accepted)
+            && let Err(error) =
+                sender.append_entry(crate::save_reminder::ACCEPTED_TURNS_ENTRY, Some(data))
+        {
+            crate::engine::warn(&format!("memory turn count: {}", error.message));
+        }
+    }
+
+    /// The trailers a `memory_apply_patch` commit in `session` carries, and the turn it records.
+    pub fn save_trailers(&self, session: &str) -> (u64, Vec<String>) {
+        let turn = self.save_reminder.turns(session);
+        if session.is_empty() {
+            return (turn, Vec::new());
+        }
+        (
+            turn,
+            vec![
+                format!("{}: {session}", crate::save_reminder::SESSION_TRAILER),
+                format!("{}: {turn}", crate::save_reminder::TURN_TRAILER),
+            ],
+        )
+    }
+
+    /// A `memory_apply_patch` commit landed: the save reminder's count restarts.
+    pub fn saved(&self, session: &str, turn: u64) {
+        self.save_reminder.on_saved(session, turn);
     }
 
     pub fn is_on(&self) -> bool {
@@ -468,11 +573,27 @@ impl Engine {
         let reminder = if preview {
             None
         } else {
-            let mut reminders = state
-                .reminders
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::engine_prompt::due_reminder(store, &mut reminders)
+            let repo_reminder = {
+                let mut reminders = state
+                    .reminders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::engine_prompt::due_reminder(store, &mut reminders)
+            };
+            // The save reminder ranks below the repository reminders: it waits until none of
+            // those is due, and keeps its place in the meantime.
+            repo_reminder.or_else(|| {
+                (trigger == "prompt")
+                    .then(|| {
+                        self.save_reminder.due_line(
+                            ctx.session_manager.session_id(),
+                            &entries,
+                            store,
+                            &state.config,
+                        )
+                    })
+                    .flatten()
+            })
         };
         let now = chrono::Utc::now().timestamp_millis();
         match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
@@ -572,6 +693,11 @@ impl Engine {
         let entries = entries_of(ctx);
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         Some(tokio::spawn(async move {
             let _guard = guard;
             let outcome = crate::facts_lane::extract(
@@ -586,6 +712,9 @@ impl Engine {
             .await;
             if let FactsOutcome::Failed(error) = &outcome {
                 crate::engine::warn(&format!("memory facts: {error}"));
+            }
+            if let (FactsOutcome::Committed { flagged, .. }, Some(sender)) = (&outcome, &sender) {
+                announce_flagged(&state.store, sender, flagged);
             }
             outcome
         }))
@@ -1250,6 +1379,7 @@ pub async fn run_lane_command(
                 .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
+            sandbox: crate::sandbox::SandboxMode::from_config(&config),
         };
         let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
         let _ignored = std::fs::remove_dir_all(&model.work_dir);

@@ -165,6 +165,17 @@ pub async fn apply_patch(
     patch: &str,
     message: Option<&str>,
 ) -> Result<PatchOutcome, String> {
+    apply_patch_with_trailers(store, patch, message, &[]).await
+}
+
+/// [`apply_patch`] with extra commit trailers (`Key: value` lines), such as the session and turn a
+/// save was made in (`memory-surface.md` §7).
+pub async fn apply_patch_with_trailers(
+    store: &MemoryStore,
+    patch: &str,
+    message: Option<&str>,
+    trailers: &[String],
+) -> Result<PatchOutcome, String> {
     let repo = store.paths.repo.clone();
     let hunks = maho_ext_gpt_apply_patch::apply::parse_non_empty_patch(patch)?;
     let mut touched = BTreeSet::new();
@@ -226,7 +237,12 @@ fn finish_write(
     }
     let paths: Vec<String> = touched.into_iter().collect();
     let subject = commit_subject(message, &paths);
-    let committed = store.commit_paths(&paths, &format!("{subject}\n\n{TOOL_COMMIT_TRAILER}"));
+    let mut body = format!("{subject}\n\n{TOOL_COMMIT_TRAILER}");
+    for trailer in trailers {
+        body.push('\n');
+        body.push_str(trailer);
+    }
+    let committed = store.commit_paths(&paths, &body);
     match committed {
         Ok(Some(sha)) => Ok(PatchOutcome {
             soul_edit: touches_soul_path(&paths),

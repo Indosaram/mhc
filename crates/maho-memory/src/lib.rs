@@ -17,6 +17,7 @@
 //! sessions write to a per-project bank and also recall the global bank by default
 //! ([`banks::Scoping`]). There are no embeddings and no LLM consolidation step in this port.
 pub mod agreements;
+pub mod agreements_command;
 pub mod audit;
 pub mod banks;
 pub mod bm25;
@@ -88,11 +89,13 @@ pub mod payload_cap;
 pub mod people_store;
 pub mod person_index;
 pub mod project_corpus;
+pub mod project_scope;
 pub mod prompt;
 pub mod prompt_render;
 pub mod random_ids;
 pub mod recall;
 pub mod recall_gate;
+pub mod recall_helper;
 pub mod recall_planner;
 pub mod recall_render;
 pub mod recall_strategy;
@@ -108,6 +111,8 @@ pub mod reflection_reservation;
 pub mod reminders;
 pub mod retention;
 pub mod run_scope;
+pub mod sandbox;
+pub mod save_reminder;
 mod schema;
 pub mod secret_scan_records;
 pub mod seeds;

@@ -32,9 +32,9 @@ One agreement is one list item in `system/agreements.md`:
 | `text` | free text, one line | the agreement itself, in the person's words |
 | `id` | 12 lowercase hex | stable id; new entries get a fresh one, existing ids never change |
 | `by` | `agent` (observed) | who recorded it; treat as an open string, do not enumerate |
-| `n` | integer ≥ 1 | how many times the agreement has been **broken** |
+| `n` | integer ≥ 0 | how many times the agreement has been **broken** (0 on an entry a person added or acknowledged) |
 | `since` | `YYYY-MM-DD` | first recording |
-| `last` | `YYYY-MM-DD` | most recent break (not most recent edit) |
+| `last` | `YYYY-MM-DD` | most recent break (not most recent edit); absent on an entry a person added until its first break |
 | `status` | `active` \| `needs-human` | `needs-human` once `n` crosses the threshold (observed at `n ≥ 3` in every promotion, `n = 2` left `active`) |
 
 Rules:
@@ -60,6 +60,9 @@ Every break appends one line immediately after its entry:
 - The value is a 64-hex digest, unique per event; the spec does not require a particular preimage,
   only that equal events dedupe and different events differ.
 - Events are append-only history. Never delete an event to decrement `n`; `n` counts events.
+- A person's acknowledgement adds `<!-- agreement-ack: <date> -->` after the entry's event lines and
+  resets `n` to 0. Events before the newest ack stay as history; only the events after it are counted
+  against `n` in the cross-check.
 
 ## 3. Projection into the system prompt
 
@@ -115,26 +118,20 @@ reflection/dream runs, kibitzer. Those are separate specs.
   explicitly rather than inherit the mismatch.
 - `by:` values other than `agent` were not observed. Treat the field as open.
 
-## 6. Not ported: agreement mutation
+## 6. Agreement mutation
 
-The reference package has `agreements/{types,format,record,mutate}.rs` with typed enums
-(`AgreementScope`, `AgreementAuthor`, `AgreementStatus`), a reword/ack/drop implementation, and
-`add_human_agreement` / `ack_agreement` / `drop_agreement`. None of it is reproduced in this crate.
+This crate started as a reader and projection. It now also writes `system/agreements.md`, in two
+places that share the pure functions in `agreements.rs` and commit under the memory writer lock
+(behaviour: [memory-surface.md](memory-surface.md) §8):
 
-That code is not missing from the product: it backs the `/agreements` command in
-`crates/omo/components/maho-omo-memory/src/commands/agreements.rs`, which is where the person's own
-edits to `system/agreements.md` are applied. That command is part of the omo build and works today.
-
-The MIT profile here has no command surface for agreements at all — nothing constructs an
-`AgreementItem`, and nothing consumes `Agreements` outside this module's own tests. Porting the
-mutation functions would create a second writer of the same file with no caller, and two writers of
-`system/agreements.md` that disagree is worse than one: `by: human` items are exactly the ones the
-reference refuses to let automation edit.
-
-`agreements.rs` here stays a **reader and projection**: it parses the file, reports break-count
-mismatches, blocks work on `needs-human`, and projects system blocks into the prompt. That is the
-whole surface this profile needs.
-
-Revisit when the MIT profile gains an agreements command. At that point the writer should be
-designed against the same guard the reference uses (automation may not edit a human item), not
-inherited by copy.
+- the facts lane applies `record_agreement` lines from the extraction reply (`Agreements::apply_agent`):
+  a break is recorded once per source message (the event key is a digest of the agreement id, the
+  session id and the message id), `n` reaching `memory.agreements.needs_human_threshold` promotes the
+  entry to `needs-human`, and a full file evicts the oldest committed single-break agent entry. The
+  guard from the reference stays: automation only bumps `n` and `last` of an entry the person wrote
+  and never rewrites, acknowledges or drops it (only agent-authored entries may take new text);
+- `/agreements add|ack|drop` (`agreements_command`) is the person's writer. `ack` resets the count and the
+  status and records `<!-- agreement-ack: <date> -->` after the entry's event lines; the cross-check
+  in `Agreement::history_mismatch` counts only the events after the newest ack, so an acknowledged
+  entry is consistent. `drop` removes the entry with its event and ack lines. An entry the person
+  adds has `n: 0` and no `last` field until its first break.

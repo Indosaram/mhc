@@ -60,6 +60,9 @@ pub enum ReflectionOutcome {
     Failed,
     #[serde(rename = "timed_out")]
     TimedOut,
+    /// `memory.reflection.merge: integration`: committed on the run branch, left for a manual merge.
+    #[serde(rename = "awaiting_merge")]
+    AwaitingMerge,
 }
 
 impl ReflectionOutcome {
@@ -86,6 +89,7 @@ impl fmt::Display for ReflectionOutcome {
             Self::DirtyUncommitted => "dirty_uncommitted",
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
+            Self::AwaitingMerge => "awaiting_merge",
         };
         f.write_str(name)
     }
@@ -405,7 +409,10 @@ pub fn complete_transition(
     let Some(active_run) = state.active.take() else {
         return Err(format!("Reflection run is not active: {run_id}"));
     };
-    let succeeded = outcome == ReflectionOutcome::Merged || outcome == ReflectionOutcome::NoChanges;
+    let succeeded = matches!(
+        outcome,
+        ReflectionOutcome::Merged | ReflectionOutcome::NoChanges | ReflectionOutcome::AwaitingMerge
+    );
     let finalize = if succeeded {
         active_run.request.snapshots.clone()
     } else {

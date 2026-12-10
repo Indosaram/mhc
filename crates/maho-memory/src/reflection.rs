@@ -149,6 +149,12 @@ pub struct RunRecord {
     /// The failure streak after this run.
     #[serde(rename = "consecutiveFailures")]
     pub consecutive_failures: usize,
+    /// Whether the child ran inside the OS sandbox (`memory.reflection.sandbox`).
+    #[serde(default)]
+    pub sandboxed: bool,
+    /// A warning or failure reason worth keeping with the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl RunRecord {
@@ -252,8 +258,11 @@ mod tests {
             duration_ms: 89_823,
             files_changed: 0,
             consecutive_failures: 0,
+            sandboxed: true,
+            detail: None,
         };
         let rendered = record.render().expect("render");
+        assert!(rendered.contains("\"sandboxed\": true"));
         assert!(rendered.contains("\"trigger\": \"dream\""));
         assert!(rendered.contains("\"outcome\": \"no_changes\""));
         assert!(rendered.contains("\"runId\": \"reflection-run-22\""));

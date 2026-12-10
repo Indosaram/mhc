@@ -187,7 +187,11 @@ pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("status") => {
-            let view = maho_config::load_native(&cwd, &maho_config::process_env()).view;
+            let loaded = maho_config::load_native(&cwd, &maho_config::process_env());
+            let view = maho_memory::engine::engine_view(
+                &loaded.view,
+                loaded.layers.iter().map(|layer| &layer.value),
+            );
             let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
             let root = maho_memory::identity_layout::resolve_memory_root(&env, &cwd);
             print(&maho_memory::engine::status_line(&root, &view, &cwd));
