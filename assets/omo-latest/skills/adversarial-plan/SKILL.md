@@ -14,7 +14,7 @@ Throughout, "the plan skill" means the harness's planning skill (in mhc today: `
 
 ## 0. Preconditions — check before anything else
 
-1. **Tools present.** `team_create`, `task_send` and `team_delete` must all be callable in this session. If any is missing, stop and tell the user: *"Adversarial planning needs the team and task tools, which are turned off in this session. Enable the team/task component and run this again."* Call nothing else.
+1. **Tools present.** `team_create`, `task_send` and `team_stop` must all be callable in this session. If any is missing, stop and tell the user: *"Adversarial planning needs the team and task tools, which are turned off in this session. Enable the team/task component and run this again."* Call nothing else.
 2. **You are the top-level session.** Team tools only work for a lead; a spawned child cannot create a team. If you are running as a child/subagent, stop and tell the user: *"This has to be started from the main session, not from inside a delegated task."* Do not call `team_create`.
 
 ## 1. Start
@@ -52,9 +52,9 @@ Stance:
 Output:
 - Numbered items only. Each item at most three sentences.
 - No preamble, no hedging words, no summary paragraph.
-- Address every reply to the lead with task_send (to: "lead").
+- Your reply to each round is your final answer for that run; the lead receives it when you finish.
 
-You will receive tasks from the lead in rounds. Do only what the current round asks.
+You will receive tasks from the lead in rounds. Do only what the current round asks. For now, reply READY and stop.
 ```
 
 ## 3. Create the team
@@ -63,33 +63,31 @@ Exactly one call:
 
 ```json
 team_create({
-  "inline_spec": {
-    "name": "adversarial-plan",
-    "description": "Hostile multi-angle review feeding a separate planner",
-    "members": [
-      { "name": "minimalist",   "category": "unspecified-low",  "prompt": "<from template>", "summary": "simplicity critic" },
-      { "name": "breakage",     "category": "unspecified-high", "prompt": "<from template>", "summary": "failure-mode critic" },
-      { "name": "evidence",     "category": "deep-low",         "prompt": "<from template>", "summary": "evidence auditor" },
-      { "name": "structure",    "category": "ultrabrain",       "prompt": "<from template>", "summary": "architecture critic" },
-      { "name": "alternatives", "category": "artistry",         "prompt": "<from template>", "summary": "reframing critic" }
-    ]
-  }
+  "name": "adversarial-plan",
+  "context": "Hostile multi-angle review feeding a separate planner",
+  "members": [
+    { "name": "minimalist",   "category": "unspecified-low",  "task": "<from template>" },
+    { "name": "breakage",     "category": "unspecified-high", "task": "<from template>" },
+    { "name": "evidence",     "category": "deep-low",         "task": "<from template>" },
+    { "name": "structure",    "category": "ultrabrain",       "task": "<from template>" },
+    { "name": "alternatives", "category": "artistry",         "task": "<from template>" }
+  ]
 })
 ```
 
 - Do not add a lead member; you are the lead automatically.
-- Save the returned `team_run_id`. Every later `task_send` and `team_delete` needs it.
+- Keep the team **name** `team_create` returns (`adversarial-plan`). Every later `task_send` targets `adversarial-plan/<member>` (or `adversarial-plan/*` for all), and `team_stop` takes it as `team`.
 - **Retry rule:** if the call fails because `deep-low` does not resolve, retry **once** with the same spec minus `evidence`, and tell the user the panel is down to four. Any other failure: report it and stop.
 
 ## 4. How waiting works
 
-- `task_send` is fire-and-forget. Members answer with `task_send` to `"lead"`; their replies show up as notifications at your next tool boundary or when you go idle. You may end your turn while waiting.
+- `task_send` is fire-and-forget. Each message starts a member run, and the member's reply is that run's final answer; it shows up as a team update notification at your next tool boundary or when you go idle. You may end your turn while waiting.
 - Members never see each other's messages. They only know what you forward.
-- **Gate:** a round starts only when every expected reply from the previous round is in. If one member is clearly lagging, send it one nudge (`task_send` to that member; `team_status` with the `team_run_id` can show whether it is still working). If it still does not answer, declare it stalled, tell the user, and continue without it. Never drop a lane silently.
+- **Gate:** a round starts only when every expected reply from the previous round is in. If one member is clearly lagging, send it one nudge (`task_send` to that member; `team_members` with `team: "adversarial-plan"` shows whether it is still working). If it still does not answer, declare it stalled, tell the user, and continue without it. Never drop a lane silently.
 
 ## 5. Round 1 — independent findings
 
-Send to all members (`task_send` with `to: "*"`, or one per member):
+Send to all members (`task_send` with `to: "adversarial-plan/*"`, or one per member):
 
 ```
 ROUND 1. Request (verbatim): <user request>
@@ -214,7 +212,7 @@ Your obligations:
 Only after the planner has returned and its output has been shown:
 
 ```json
-team_delete({ "team_run_id": "<id>", "force": true })
+team_stop({ "team": "adversarial-plan" })
 ```
 
 Confirm in one line that the panel was shut down. If it fails, show the error and give the user the exact call above to retry. Teardown is final; the team cannot be resumed.

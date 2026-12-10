@@ -66,7 +66,7 @@ The workflow's orchestration steps map to these mhc tools:
 | Steer, re-task, or revive a worker | `task_send` |
 | Stop a runaway | `task_cancel` |
 | Wait for a worker | nothing: its completion arrives as a notification carrying the result |
-| Team lanes | `team_create`, `team_status`, `team_delete`; shared board on `task_create` / `task_list` / `task_update` |
+| Team lanes | `team_create`, `team_members`, `team_stop`; shared board on `team_task_create` / `team_task_list` / `team_task_update` |
 | Live checklist | `todo` (`op: "init"`, `"append"`, `"start"`, `"done"`, `"drop"`) |
 | Goal driver | `get_goal`, `create_goal`, `update_goal` |
 

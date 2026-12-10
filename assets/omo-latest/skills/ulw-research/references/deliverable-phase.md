@@ -61,7 +61,7 @@ QA tiers: **light** never calls `report-tools.mjs`: it rereads the answer once a
 Never block collection on the shape of the deliverable, and never guess it either. Read sections 1-6 of this reference before writing the brief, then:
 
 1. **Derive first.** Name the lane (`template-strict`, `template-vibe`, `no-format`, `edit-existing`) and the promised formats from the request and its destination (section 3). When the request refers to an existing deliverable, decide its state with `node "$SKILL_DIR/scripts/report-tools.mjs" outcome state --deliverable <path> --session-dir "$SESSION_DIR"`: `partial` resumes the skeleton on disk, `complete` means edit-existing and never a regenerated report. `$SKILL_DIR` is this skill's own directory, the folder containing this SKILL.md.
-2. **Read the requester's format memory** with the memory tool when the harness exposes one: the pointer `system/human/report-style.md`, then `reference/human-report-style.md`; take the choice recorded for the most similar context (same destination kind and audience) as the first option.
+2. **Read the requester's format memory** when the memory tools (`memory_apply_patch`, `memory_search`) are present: the pointer `system/human/report-style.md` is already in your prompt; open `reference/human-report-style.md` from the memory repository with `read` (find it with `memory_search` when you lack the path); take the choice recorded for the most similar context (same destination kind and audience) as the first option.
 3. **Ask only what is still missing**: at most the three format questions below (destination and format, audience and length, template lineage) in one call to the harness question tool (`ask_user_question` or `request_user_input`), non-blocking where the harness supports it, each with its default first, a free-text "describe the format" path, and "don't care, you decide". Collection starts without waiting; a late answer is folded in until the assembly worker starts, and after that it becomes a re-render request.
 4. **Settle source fidelity in the same step.** Seven fields under `## Fidelity` in `brief.md` say what the report must stay faithful to; [fidelity.md](fidelity.md) lists each field's values and default. Infer every field before asking anything; an explicit word in the request decides a field (`answered_by: request`), the destination, the sources, and the Phase 0 axes supply the rest (`answered_by: default`):
    - `as of`: a version, release, tag, commit, date, quarter, "as of", "current", or "latest" in the request decides it; a pointed-at repository anchors on its HEAD or tag at run start, pointed-at documents on their own revisions, and a comparison of two anchors records `multiple: <a>, <b>; rows tagged`. Default `latest at run start, <run date>`, the date of the `$SESSION_DIR` timestamp. Ask when the topic is version-bound or time-sensitive (software, APIs, standards, prices, rates, rankings, laws, programs, schedules) and nothing names an anchor; a stable topic takes the default silently.
@@ -105,7 +105,7 @@ Phase 5 opens by turning the recorded fields into `design-spec.md`.
 
 ## 5. Report-format memory episodes
 
-When the memory tool is present, the requester's report-format choices are kept as an append-only episode log, so a repeat requester is not asked the same question twice. When no memory tool is present, skip this section silently.
+When the `memory_apply_patch` tool is present, the requester's report-format choices are kept as an append-only episode log in the memory repository, so a repeat requester is not asked the same question twice. When it is absent, skip this section silently. Every write is one `memory_apply_patch` call (`patch`: an apply_patch envelope with paths relative to the memory repository; `message`: a short commit subject); each file keeps frontmatter with a one-line `description:`.
 
 - Pointer: `system/human/report-style.md`, projected every session. One line naming the log, plus the generalizations currently in force.
 - Episode log: `reference/human-report-style.md`, one line per episode, newest last:
@@ -118,7 +118,7 @@ Qualification (write after delivery, only when one of these holds): `declared` -
 
 Read-time generalization (before the interview): a similar context is one with the same destination kind and audience. Consistent similar episodes supply Q1's first option; a `declared` similar episode skips the question it answers. One session never flips a default: a single `observed` episode that disagrees with the rest changes nothing.
 
-Pruning: keep the log near 15 lines. When it grows past that, prune the oldest episodes that agree with the majority for their context first. Never prune a `declared` episode or a minority episode (the only one recording a different choice for its context). Update the pointer in the same memory commit when a generalization changes.
+Pruning: keep the log near 15 lines. When it grows past that, prune the oldest episodes that agree with the majority for their context first. Never prune a `declared` episode or a minority episode (the only one recording a different choice for its context). Update the pointer in the same `memory_apply_patch` call when a generalization changes.
 
 ## 6. design-spec.md
 
@@ -209,7 +209,7 @@ The last thing the user reads states, in one compact block, what the answer is m
 
 Never ship the artifact without this block, and never fill it from memory — paste the printed block and read the rest off the journal.
 
-**Record the format choice.** After delivery, when the harness exposes a memory tool and the run qualifies (the user declared a preference, or made the same unsolicited choice on 2+ runs), append one episode line to `reference/human-report-style.md` in the grammar of section 5, and update the `system/human/report-style.md` pointer when a generalization changed.
+**Record the format choice.** After delivery, when `memory_apply_patch` is present and the run qualifies (the user declared a preference, or made the same unsolicited choice on 2+ runs), append one episode line to `reference/human-report-style.md` in the grammar of section 5 with one `memory_apply_patch` call, and update the `system/human/report-style.md` pointer when a generalization changed.
 Team disband: see the `SKILL.md` failure-modes table.
 
 ## 7. Delivery gates, in order

@@ -139,7 +139,7 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 | `MHC_MEMORY_LANE` | Set (to `reflection` or `facts`) by the memory engine for the children it starts; a process with it set runs no memory engine of its own. Not meant to be set by hand. |
 | `PI_OFFLINE` | `1`/`true`/`yes` disables startup network operations (same as `--offline`). |
 | `PI_PACKAGE_DIR` | Override the package directory (resources beside the executable). |
-| `OMO_SENPI_SKILLS_ROOT` | Override the builtin skills root (default `<executable dir>/skills`). |
+| `MAHO_SKILLS_ROOT` | Override the bundled skills root: an absolute path to a readable directory (default `<executable dir>/skills`; an invalid value is ignored with a notice). When it is unset or empty, the legacy aliases `OMO_BUNDLED_SKILLS_DIR` and then `OMO_SENPI_SKILLS_ROOT` are read. |
 | `OMO_SENPI_DISABLED` | Disable the OmO feature layer. |
 | `PI_RULES_DISABLED`, `PI_RULES_MAX_RULE_CHARS`, `PI_RULES_MAX_RESULT_CHARS` | Builtin rules switch and size caps. |
 | `PI_TELEMETRY` | Override install telemetry when set to `1`/`true`/`yes` (force enable) or `0`/`false`/`no` (force disable), taking precedence over the `enableInstallTelemetry` setting. |

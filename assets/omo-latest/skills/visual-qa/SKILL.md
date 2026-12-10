@@ -291,7 +291,7 @@ Items A13, B8, E7, F8 and F9 adapt Impeccable's craft-floor reference (Apache-2.
 
 This independent review is REQUIRED before any "done" claim. Do not self-review inside the main agent and call the UI verified - a self-graded pass is the failure mode this step exists to stop. Dispatch it yourself, every time, without waiting to be told. Give each reviewer the captures for every enumerated page from Step 2, not a sample, tell it the page count so it can confirm none were skipped, and paste the checklist sections it owns verbatim. This dispatch is review round 1 of the budget in Step 4.
 
-Dispatch each reviewer with `task`, setting `subagent_type` to your read-only review agent (written as `"reviewer"` below; use whatever name your agent configuration gives the read-only reviewer) and `run_in_background=true`. Put the whole prompt in the call: the reviewer starts with no parent history and must not need any. Reviewers are one-shot: do not run them as `team_*` members or as steps of a long-lived `workflow`, and never re-task a finished reviewer. Every re-review is a new `task` call carrying the new evidence.
+Dispatch each reviewer with `task`, using `category="unspecified-high"` and `run_in_background=true`, and keep the read-only instruction in its prompt. Put the whole prompt in the call: the reviewer starts with no parent history and must not need any. Reviewers are one-shot: do not run them as `team_*` members or as steps of a long-lived `workflow`, and never re-task a finished reviewer. Every re-review is a new `task` call carrying the new evidence.
 
 Send BOTH calls in a single message so they run concurrently. Each reviewer is read-only: it reviews and reports, it cannot modify files. Each returns PASS, REVISE, or FAIL with concrete, located findings. Pass A proves the surface is a real design-system implementation, not a mock-only or faked-image substitute, and judges behaviour and required content: motion, states, keyboard, platform (checklist G-J). Pass B directly opens screenshots and judges what is seen: layout, hierarchy, text, targets, themes, consistency (checklist A-F), reference fidelity, before/after pairs, and CJK.
 
@@ -300,7 +300,7 @@ Paste evidence directly into each prompt: source code, the plain-text TUI captur
 ### Pass A - Design-system and functional integrity (deeper, strict)
 
 ```
-task(subagent_type="reviewer",
+task(category="unspecified-high",
   run_in_background=true,
   load_skills=[],
   description="Visual QA pass A: design-system and functional integrity",
@@ -354,7 +354,7 @@ BLOCKING: items that must be fixed; empty if PASS
 ### Pass B - Visual fidelity and CJK precision (focused)
 
 ```
-task(subagent_type="reviewer",
+task(category="unspecified-high",
   run_in_background=true,
   load_skills=[],
   description="Visual QA pass B: visual fidelity and CJK precision",
@@ -488,7 +488,7 @@ node "$SKILL_DIR/scripts/visual-qa.mjs" image-diff <reference.png> <actual.png>
 2. Code-level design-system fidelity (code reviewer). Dispatch with `task`, as a fresh one-shot reviewer:
 
    `````
-   task(subagent_type="reviewer",
+   task(category="unspecified-high",
      run_in_background=true,
      load_skills=[],
      description="Clone/design-system fidelity review",

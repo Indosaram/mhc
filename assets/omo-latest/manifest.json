@@ -50,7 +50,7 @@
     "AGENTS.md": {
       "path": "skills/AGENTS.md",
       "source": "packages/omo-senpi/skills/AGENTS.md",
-      "sha256": "c69b3f5b7d0d00f1b8d5955396066325b5641bef419be931a0c3a6ada6b0dad0",
+      "sha256": "eac53dc7f3d7704d54b0b1568cfa38b0160a8cc4298fb5736e79b1bf4d2dcf66",
       "note": "Pool-root developer doc with mhc-specific routing notes; not a staged skill."
     }
   },
@@ -90,14 +90,14 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 11930,
-        "sha256": "240a2916d210e008ef52f438052cc12c0f0d75e1b23e96182edc01460cd7c90b",
+        "bytes": 11947,
+        "sha256": "f53842754df2805c07b7809ecb8852e59e885b5f527ef36187714720b7b14e61",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/adversarial-plan/SKILL.md"
       },
       {
         "path": "tests/static-check.mjs",
-        "bytes": 2470,
-        "sha256": "d650c4c3e0905e4c9d925b0bf2a293ad7d7527b101abadd4eb8f10ca58d67c31",
+        "bytes": 2492,
+        "sha256": "67d7f7c8e6e9b56cabb338677ad558dc60c9c0468343fe5cb147a47fafeb58cb",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/adversarial-plan/tests/static-check.mjs"
       }
     ],
@@ -122,8 +122,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 13371,
-        "sha256": "2be8973cc11ddda56da2cf74630c56561701ed1a40b329a5c4d895a1708e00d1",
+        "bytes": 13540,
+        "sha256": "2bb4e97dec0ca77a837e4dbe3764deace487c32b7194effc7eefbf58bc87a1e8",
         "source": "lazycodex@75b01747:plugins/omo/skills/ast-grep/SKILL.md (MIT)"
       },
       {
@@ -576,8 +576,8 @@
       },
       {
         "path": "references/methodology/02-investigate.md",
-        "bytes": 9445,
-        "sha256": "b2d6236f201b532495ed650f7ec2ab001f092ba945f0edbacdb2d18c40b24464",
+        "bytes": 9594,
+        "sha256": "ee8a3c7c13ccf1ad84e190eb4e468eea2d1cbde6f03081c4bf41eccb193cae71",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/02-investigate.md (MIT)"
       },
       {
@@ -588,8 +588,8 @@
       },
       {
         "path": "references/methodology/04-oracle-triple.md",
-        "bytes": 6734,
-        "sha256": "dff93abea2c0ed61bc49bfc944d6e43ed6e624671322ed890f42934f04b10493",
+        "bytes": 6731,
+        "sha256": "4aea936601582e081231a3335001fdc3fc8ac955dd8fd01997dd756b1aa6c3cc",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/04-oracle-triple.md (MIT)"
       },
       {
@@ -618,8 +618,8 @@
       },
       {
         "path": "references/methodology/partial-runtime-evidence.md",
-        "bytes": 10697,
-        "sha256": "820c1ce061a9cbef3145d3ede253e4e21c3fa384935ac2e76008b391945feb2a",
+        "bytes": 10696,
+        "sha256": "77665d2c48753333d3e390f14c5039a15c0591f226efde53bdd8fc93e8f188ef",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/partial-runtime-evidence.md (MIT)"
       },
       {
@@ -2148,14 +2148,14 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 9239,
-        "sha256": "2e05bafa7218cef59c1f6e63e220ef33c9e457f2983ae4696e9bf60d82160530",
+        "bytes": 9208,
+        "sha256": "7a1dde8c9b1e0f12aef9d61d129a05556e12abf8d569adc9c1e9b4d6588004fd",
         "source": "mhc clean-room (spec only; MIT (c) 2026 Indo Yoon): skills/give-me-tips/SKILL.md"
       },
       {
         "path": "tests/static-check.mjs",
-        "bytes": 3566,
-        "sha256": "7f8e0017b7337dd9ee7fec8a9390068c37e7f6e37ed547075d9f24575aa890bd",
+        "bytes": 3534,
+        "sha256": "620068b37b416343e0e0536aad9909f581c99c89e09a3e22e90a1974514931ff",
         "source": "mhc clean-room (spec only; MIT (c) 2026 Indo Yoon): skills/give-me-tips/tests/static-check.mjs"
       }
     ],
@@ -2168,8 +2168,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25847,
-        "sha256": "68d3af3890cfeab7b8aeb89ec0f28fb3a4f9fe165779ba229c2ee08326dd6046",
+        "bytes": 25904,
+        "sha256": "6f15de96246ada108b8a81b96da057b7adb893807c7759b2aee00091cb3c2c34",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/SKILL.md"
       },
       {
@@ -2200,140 +2200,140 @@
     "lsp-setup": [
       {
         "path": "SKILL.md",
-        "bytes": 5560,
-        "sha256": "ced2c8d02f8cd22d2ad896c619850806a95efbef40c9b66ff40fcea336e18797",
+        "bytes": 5382,
+        "sha256": "4df9ca0af526baa08ab592bd8374e25f599fefd239eeb2449a2afb266e17b32b",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/SKILL.md (MIT)"
       },
       {
         "path": "references/bash/README.md",
-        "bytes": 2124,
-        "sha256": "e559fbfcbbe1a03a7f8a32241d324aca9fcf4f6e8a7d58181e37224f411d78a2",
+        "bytes": 2418,
+        "sha256": "c19738ef7eecbb52d652612cd04799b5329bca65bd21513a864c40acf665bfed",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/bash/README.md (MIT)"
       },
       {
         "path": "references/c-cpp/README.md",
-        "bytes": 2488,
-        "sha256": "ae3962f7c1246e3ac0e584884b5e77d0de586b9d0eadf16c6ebb8aa8a58417ef",
+        "bytes": 2724,
+        "sha256": "649c9bce804271b10e749f87e8bd81ec3003d42dda98838f92aa2997049718ce",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/c-cpp/README.md (MIT)"
       },
       {
         "path": "references/csharp/README.md",
-        "bytes": 2508,
-        "sha256": "c87244f6ba9cbc531fa9dc015a70fc73cee26b494ad4e0bcf0a1d3c72079b88d",
+        "bytes": 2744,
+        "sha256": "26c734bc642a24314dde1b3de3019c985ecc847da9bad52d13154124f4ec01cc",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/csharp/README.md (MIT)"
       },
       {
         "path": "references/dart/README.md",
-        "bytes": 1903,
-        "sha256": "dc9e2b41d43f9a35d28f752780813932a80dc1370d3393740d0bd38d7f3197d1",
+        "bytes": 2139,
+        "sha256": "75dd34e5f808dca306a0564032cea12f78d69c079158bc87c91a56a4e722b9a9",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/dart/README.md (MIT)"
       },
       {
         "path": "references/elixir/README.md",
-        "bytes": 2150,
-        "sha256": "0b5b6a48a913f165a929a39a9e3be198193dc67ba4b8f1a4b64f04e287a4660c",
+        "bytes": 2386,
+        "sha256": "df5bff98106cb20f0943ed5f0faebbc346341d4d4bd0444b392330bc0f3a9787",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/elixir/README.md (MIT)"
       },
       {
         "path": "references/go/README.md",
-        "bytes": 1958,
-        "sha256": "8e5e9e2dc38c89d49760462403ed1fb11903c4742b2f070c1afe6f8d113bdc80",
+        "bytes": 2194,
+        "sha256": "a1047320ca53d4c60fcc1c42d02cc903b7d78fb2500d6e15adf5c158bf13f1a5",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/go/README.md (MIT)"
       },
       {
         "path": "references/haskell/README.md",
-        "bytes": 2307,
-        "sha256": "77a7b0ef0491f6ebb9ca075cf899a07c79dddc906aa193ba5048e353035472b7",
+        "bytes": 2543,
+        "sha256": "47d92ceb8caf7f46829528a702faba87e9cf8b38560175f3dd839e9c6030bd84",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/haskell/README.md (MIT)"
       },
       {
         "path": "references/java/README.md",
-        "bytes": 2625,
-        "sha256": "9d5a8cb92cef00d9501a1fbba17d5053582235ca3b6e0755d243b6ca45771521",
+        "bytes": 2920,
+        "sha256": "210f934a9520b3720300187c906daada4cd71c7ad4ec4947a39c49827af5f9b1",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/java/README.md (MIT)"
       },
       {
         "path": "references/julia/README.md",
-        "bytes": 2335,
-        "sha256": "e03e37768363662303a879afdc8458d7d233666f519ebc1605c1f41edaab50bd",
+        "bytes": 2629,
+        "sha256": "e3d0806a861cef03bb579ceb6795eb9b0baca1d44672696c5d4a8e52ec3c7103",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/julia/README.md (MIT)"
       },
       {
         "path": "references/kotlin/README.md",
-        "bytes": 2495,
-        "sha256": "c5813606710179db98148c0db7c117e50a60eed3c439b1f8b775084161be56df",
+        "bytes": 2789,
+        "sha256": "78f4efba0540d7044e755ec1e5583512986a51995fd0620d9b68aecc57614306",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/kotlin/README.md (MIT)"
       },
       {
         "path": "references/lua/README.md",
-        "bytes": 2084,
-        "sha256": "f533b59997f8bc9925f3b11b54bc8e036d75e4dab7955b5b0c9cb15ea83f4bc5",
+        "bytes": 2320,
+        "sha256": "1b772e029e3796f70610e410798fd8f39b19e957fc0fb0c7f7b163d391d21153",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/lua/README.md (MIT)"
       },
       {
         "path": "references/php/README.md",
-        "bytes": 1928,
-        "sha256": "2be8639cde943a631ecdf94b2a6f95d1f09dc9a4238fe5fef44cad823e6f2403",
+        "bytes": 2164,
+        "sha256": "9ee88d2311a0bba91753cd48b3e0e226e51ee424cbdc65d9ec30e708674c1447",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/php/README.md (MIT)"
       },
       {
         "path": "references/python/README.md",
-        "bytes": 3010,
-        "sha256": "df95e1b807c44de9691694395c5d43d60351edc066ae96987b47e4c6769fcc6f",
+        "bytes": 3246,
+        "sha256": "57382023beb87956c72264e501a6fc9551763fd3d295b540b0066262618349e0",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/python/README.md (MIT)"
       },
       {
         "path": "references/ruby/README.md",
-        "bytes": 2388,
-        "sha256": "b2c057589b609fb7af99ef570b1fd809b5f12c0f1d8e055c80533c7afc40b14e",
+        "bytes": 2624,
+        "sha256": "b8cddac9ab7d85aba9638651adae0d6d48b30876a8b2b41e69e57eb54f22f7cc",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/ruby/README.md (MIT)"
       },
       {
         "path": "references/rust/README.md",
-        "bytes": 2028,
-        "sha256": "4f88a325ba280b71575ebfd348900de8e3d0fb359c05a9b3d71422b8aaa139fa",
+        "bytes": 2264,
+        "sha256": "c2356acd412c8e97aebefa0990baa969546a211a6c9bc502a0d0c228b2bfe531",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/rust/README.md (MIT)"
       },
       {
         "path": "references/swift/README.md",
-        "bytes": 2289,
-        "sha256": "9da823941c8118d001616ba4ab5a646f33d599eaabdbbcce44f9b811388bac28",
+        "bytes": 2525,
+        "sha256": "c391fe538fdae7d772502d5ab20e181ef0aa9ca8edc9936f52d7a787953b581c",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/swift/README.md (MIT)"
       },
       {
         "path": "references/terraform/README.md",
-        "bytes": 2233,
-        "sha256": "8649c4a100ea743a94a8fbf8c44d7771cc7a4e6c1778e80fb95130957b75c478",
+        "bytes": 2469,
+        "sha256": "aafc0595130aedd330213fd86002b40b6bf82ab7e72b0979bd37a3ca45645e55",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/terraform/README.md (MIT)"
       },
       {
         "path": "references/typescript/README.md",
-        "bytes": 3265,
-        "sha256": "e77eafe8b87113384caf0b3da0f8c0b4b1ae14ad600003199ded8536e1b84ff1",
+        "bytes": 3501,
+        "sha256": "4b9e9b9676ef1e846c2339c436247c38b88d2b84af9f9ebed1050c24c7be2759",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/typescript/README.md (MIT)"
       },
       {
         "path": "references/yaml/README.md",
-        "bytes": 2377,
-        "sha256": "aeb7da40037cd74a5d9d1ca787d576c362ce74aa43d130ecddad81eefec9cfcc",
+        "bytes": 2613,
+        "sha256": "40f5a8033f0bd1905a0e29c908eb613e84dd8eacaee1dceade02d543a956c76c",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/yaml/README.md (MIT)"
       },
       {
         "path": "references/zig/README.md",
-        "bytes": 1743,
-        "sha256": "1fe334a8d4dd1641d94bbe54e48cfdf20807765286b4299259db80863e9e982d",
+        "bytes": 1979,
+        "sha256": "fbe12d8664b61f612e885c9decc14800f488817ebfb0eaaa7c7f5fae93f3dae8",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/references/zig/README.md (MIT)"
       },
       {
         "path": "scripts/detect-lsp.ts",
-        "bytes": 6631,
-        "sha256": "b05f8cc92a01c6877760d82c48c4a74588a7e2cd01f927924abbba35660c64cc",
+        "bytes": 6669,
+        "sha256": "391dc4c63a4da2a98039c220e4f66d8f813a326801b600d772127a89e2088ddc",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/scripts/detect-lsp.ts (MIT)"
       },
       {
         "path": "scripts/lsp-server-table.ts",
-        "bytes": 5239,
-        "sha256": "0380487e1cf0637a114ecce50b37d6e87178e9094b1c67d8ca33e8718e4c0cbe",
+        "bytes": 5195,
+        "sha256": "6b3d676e0334b23dcfab07480e8f286976f06da05d5c8237ba494c482d0c790d",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/scripts/lsp-server-table.ts (MIT)"
       },
       {
@@ -2341,12 +2341,6 @@
         "bytes": 397,
         "sha256": "a12a98f24065aafb6d8781d8b6731754a0692374871b9ee3d4db70a218505b92",
         "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/scripts/tsconfig.json (MIT)"
-      },
-      {
-        "path": "scripts/verify-lsp.ts",
-        "bytes": 5218,
-        "sha256": "ad6be2c4d4d5256b5a49cbb9e4fb7ce41a903c45a9c19d9445eb780f3779a2a1",
-        "source": "lazycodex@75b01747:plugins/omo/skills/lsp-setup/scripts/verify-lsp.ts (MIT)"
       }
     ],
     "onboarding": [
@@ -2364,8 +2358,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 21577,
-        "sha256": "1c6bcc6bf1229174701129ccee31fed94a8f36577a3598412d63c35f4154121b",
+        "bytes": 22182,
+        "sha256": "8673efab525ea0965eb89b4cfb9ed05028c68bd25ffbb0e0d681c65b66c0ad24",
         "source": "mhc clean-room (spec only; MIT (c) 2026 Indo Yoon): skills/onboarding/SKILL.md"
       },
       {
@@ -2394,8 +2388,8 @@
       },
       {
         "path": "tests/static-check.sh",
-        "bytes": 4352,
-        "sha256": "2e758c1c2b84cf4d5f1957baedd4ccfc8e75bd5836816637ae3c17fe6741ab28",
+        "bytes": 4368,
+        "sha256": "b74bd48fa57dcfac9324c1d8d656192af836f905df7108fac9b087ec0b20561a",
         "source": "mhc clean-room (spec only; MIT (c) 2026 Indo Yoon): skills/onboarding/tests/static-check.sh"
       }
     ],
@@ -2914,16 +2908,16 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25380,
-        "sha256": "656e8075371d4d9b7dcd30ba4b45550f40b53621d4050b353d25ec5539054cac",
+        "bytes": 25568,
+        "sha256": "c6310162e0e64af080901e7b5fa2e6f512d202a2137d8be5f9c29ca99d515083",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/refactor/SKILL.md"
       }
     ],
     "remove-ai-slops": [
       {
         "path": "SKILL.md",
-        "bytes": 21498,
-        "sha256": "66eaf508a04507682d3c50033988f0e13979d44e0c9fd4bc6e4fc44ab6fd89df",
+        "bytes": 21487,
+        "sha256": "2b767f132fbfcc40ee4c8305c5eed4a44b63b1c76076a0fb5c49ea3d760401aa",
         "source": "lazycodex@75b01747:plugins/omo/skills/remove-ai-slops/SKILL.md (MIT)"
       }
     ],
@@ -2936,8 +2930,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 17975,
-        "sha256": "0999825c21b814765de842943b899ba007671d0ccc9c854523797e4552be02e3",
+        "bytes": 18015,
+        "sha256": "3d1c4fd5175541145b15f412f249e9c66aa0eb9ef1b3bb58d7c331ff4d427fb3",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/review-work/SKILL.md"
       }
     ],
@@ -3272,16 +3266,16 @@
     "ulw-execute": [
       {
         "path": "SKILL.md",
-        "bytes": 27110,
-        "sha256": "4e0664736de2834240ee0970d28bb4c4c809a379d034a896cb42cde61f7b67fd",
+        "bytes": 27135,
+        "sha256": "4f3c40a7fdb25b06182f05b646ef7fd18774b627c60d7de51d6680c44390ae33",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-execute/SKILL.md (MIT)"
       }
     ],
     "ulw-loop": [
       {
         "path": "SKILL.md",
-        "bytes": 8850,
-        "sha256": "51ffe10f66773518d94fd259b7f88e279111f5d2c6fceaea484b0599501bffa4",
+        "bytes": 8864,
+        "sha256": "873b3f0cba75ec8aad9d6c2c3df6481ebb6e7122abd6f8b8835f583c3ff1000d",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-loop/SKILL.md (MIT)"
       },
       {
@@ -3300,8 +3294,8 @@
     "ulw-plan": [
       {
         "path": "SKILL.md",
-        "bytes": 15596,
-        "sha256": "c2a9dbe7e64b96a8baa3b6620835de9900433e44feb67220719b5590c4d11953",
+        "bytes": 15644,
+        "sha256": "46eb7df845216cff5ed14c2fd319ff4ce28e9ac4c0f858511340c08318d1661a",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-plan/SKILL.md (MIT)"
       },
       {
@@ -3350,14 +3344,14 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25597,
-        "sha256": "40d47ea9e22ef4c12ae484b161d0da8e9724067e0c4c083222dd4ff539a1cb20",
+        "bytes": 25617,
+        "sha256": "2e4fe54b7ac10360dedad1d45bb0676b31f500639657a3b91a5a820c42c2a066",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/SKILL.md (MIT), mhc-adapted"
       },
       {
         "path": "references/deliverable-phase.md",
-        "bytes": 70849,
-        "sha256": "5439fc6b6c34ff7334734de9f7b1c933a334d869e695fda9b51a3f719f0d99b1",
+        "bytes": 71284,
+        "sha256": "0564f0b9f9bb4d0f20e8add20b1b1590155d328038eb2b7783603ad75b865ba5",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/deliverable-phase.md (MIT)"
       },
       {
@@ -3964,8 +3958,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 49580,
-        "sha256": "aee62d5f1281b986281d82a3503e9fdc1f3a3b105d9cbd689f1037858abf7b8d",
+        "bytes": 49515,
+        "sha256": "c274906b50dbd67dba1572ee6f2a63fe505744423fdb0277306859a523594377",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/visual-qa/SKILL.md"
       },
       {
@@ -7138,12 +7132,12 @@
   "loader": {
     "env": "OMO_SENPI_SKILLS_ROOT",
     "skillsRoot": "skills",
-    "resolution": "crates/omo/maho-omo/src/component_list.rs: SKILLS_ROOT_ENV + builtin_skills_root() (a set non-empty env root wins, else <exe dir>/skills, else relative skills); consumed in crates/maho-cli/src/cli/omo_mount.rs:38-40 (env root -> OMO_SENPI_PLUGIN_ROOT/skills -> builtin_skills_root). The staged manifest records sources.latestAssets.loader = { skillsRoot: \"skills\", env: \"OMO_SENPI_SKILLS_ROOT\" }.",
-    "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed tree is then exercised through the native app-server: `mhc app-server --listen stdio://` with MAHO_CODING_AGENT_DIR=<install> and JSON-RPC `skills/list` (crates/maho-server/src/app_server/skills.rs). The OMO packaged root itself (OMO_SENPI_SKILLS_ROOT -> builtin_skills_root()) is consumed by the onboarding, init-deep-advisor and skill-pointers components and by the telemetry skill_loaded event (crates/omo/components/maho-omo-telemetry/src/omo_native_tools.rs::builtin_skill_name); it has no CLI/RPC list surface of its own."
+    "resolution": "crates/maho-skills/src/root.rs: SKILLS_ROOT_ENV (MAHO_SKILLS_ROOT), then the legacy aliases OMO_BUNDLED_SKILLS_DIR and OMO_SENPI_SKILLS_ROOT; the first non-empty value that is an absolute, listable directory wins, else <exe dir>/skills. The staged manifest records sources.latestAssets.loader = { skillsRoot: \"skills\", env: \"OMO_SENPI_SKILLS_ROOT\" } (the legacy alias, as tools/package-native.mjs writes it).",
+    "invocation": "bun tools/package-native.mjs --binary <mhc> --output <install> --skill-source latest --git-bash-binary <omo-git-bash> --omowright-runtime <materialized runtime dir>; the installed mhc then resolves the staged tree through crates/maho-skills/src/root.rs (bundled skill root beside the executable)."
   },
   "contentBinding": {
-    "files": 662,
-    "declaredSha256": 662,
+    "files": 661,
+    "declaredSha256": 661,
     "unbound": 0,
     "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
   }

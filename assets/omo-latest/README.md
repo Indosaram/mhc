@@ -71,7 +71,7 @@ git-bash flag — there are no aliases. The staged manifest declares the sibling
 | `poolDocs` | pool-root docs carried but not staged as skills |
 | `skills` | per skill, the exact file list with `path`/`bytes`/`sha256`/upstream `source` |
 | `targets` | the H1–H13 inventory with per-row file lists |
-| `loader` | the installed-loader binding: `OMO_SENPI_SKILLS_ROOT` → `<install>/skills`, consumed by `omo_mount.rs` |
+| `loader` | the installed-loader binding: `<install>/skills`, overridable with `MAHO_SKILLS_ROOT` (`OMO_SENPI_SKILLS_ROOT` is a legacy alias), resolved by `crates/maho-skills/src/root.rs` |
 | `contentBinding` | complete-content binding: see `contentBinding` counts, the rest bound at the gate |
 | `browserRuntime` | the `browser` skill's build-materialized engine runtime: skill, target dir, materializer, immutable `omowright` identity, version and the exact runtime files |
 

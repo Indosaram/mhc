@@ -170,8 +170,6 @@ export const LANGUAGES: readonly LanguageServer[] = [
 ] as const
 
 export const PROJECT_CONFIG_FILES: readonly string[] = [
-	".codex/lsp-client.json",
-	".opencode/lsp.json",
-	".omo/lsp.json",
 	".omo/lsp-client.json",
+	".pi/lsp-client.json",
 ] as const

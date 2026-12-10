@@ -289,7 +289,7 @@ Wait for the run with `tool.workflow({ action: "wait", run_id })` (detached by d
 
 If `tool.workflow` is not exposed in this session, keep every file contract above (same prompts, report and digest paths, verify script) and run the waves as batches of `task` calls:
 
-1. Scanners: `task(category="quick", load_skills=[], run_in_background=true, prompt=<scanner prompt>)`, launched in batches (e.g. 8 at a time, or the session's background-task cap). Wait for each batch with `task_status`; do **not** call `task_output` on scanner tasks.
+1. Scanners: `task(category="quick", load_skills=[], run_in_background=true, prompt=<scanner prompt>)`, launched in batches (e.g. 8 at a time, or the session's background-task cap). Wait for each batch's completion notifications (use `task_list` to check what is still running); do **not** call `task_output` on scanner tasks.
 2. Writers: same, with `category="unspecified-high"`, `load_skills=["init-deep"]`, once every scanner is done.
 3. Root writer, then verifier, each as one `task`. The verifier writes `verify.txt`; the main session reads only that.
 4. Repairs: `task_send` (or a fresh `task` with the writer prompt + the FAIL line) to the owning writer, then re-run the verifier task.

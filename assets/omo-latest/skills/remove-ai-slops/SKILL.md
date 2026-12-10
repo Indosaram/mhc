@@ -170,7 +170,7 @@ Files are processed by `deep-low` category agents with the `$omo:remove-ai-slops
 1. Slice the in-scope file list into chunks of up to 5 files.
 2. For each chunk, launch all `task` calls **in a single message**, every one with `run_in_background=true`.
 3. End your turn. Wait for the system to send `<system-reminder>` notifications as each task finishes.
-4. Once all 5 in the batch complete, collect each result via `background_output(task_id=...)`.
+4. Once all 5 in the batch complete, collect each result via `task_output(id=...)`.
 5. Launch the next batch of 5. Repeat until every file is processed.
 6. If total files ≤ 5, launch all in one batch.
 
