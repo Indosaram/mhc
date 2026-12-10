@@ -931,6 +931,7 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
         "home" => Ok(maho_cli::cli::user_home::run_home_command(rest)),
         "setup" => maho_cli::cli::first_run::run_setup_command(rest),
         "init-deep" => maho_cli::cli::project_context::run_init_deep_command(rest),
+        "ulw-loop" => Ok(maho_ulw_loop::run_cli(rest)),
         _ => return None,
     };
     Some(code.map(|code| {

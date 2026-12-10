@@ -92,6 +92,8 @@ maho-gateway = { path = "../maho-gateway" }
 maho-agent-home = { path = "../maho-agent-home" }
 maho-onboarding = { path = "../maho-onboarding" }
 maho-context-files = { path = "../maho-context-files" }
+# `mhc ulw-loop`: the session-scoped goal loop CLI, dispatched before extension loading.
+maho-ulw-loop = { path = "../maho-ulw-loop" }
 rpassword = "=7.5.4"
 maho-ext-loop-guard = { path = "../builtins/maho-ext-loop-guard" }
 maho-ext-kill-guard = { path = "../builtins/maho-ext-kill-guard" }
