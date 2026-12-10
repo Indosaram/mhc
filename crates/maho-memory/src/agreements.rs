@@ -159,15 +159,20 @@ impl Agreements {
             out.push_str("---\n");
         }
         for entry in &self.entries {
+            // A person-added entry has no break yet, so it carries no `last` at all.
+            let last = if entry.last.is_empty() {
+                String::new()
+            } else {
+                format!("; last: {}", entry.last)
+            };
             out.push_str(&format!(
-                "- [{}] {} <!-- id: {}; by: {}; n: {}; since: {}; last: {}; status: {} -->\n",
+                "- [{}] {} <!-- id: {}; by: {}; n: {}; since: {}{last}; status: {} -->\n",
                 entry.scope,
                 entry.text,
                 entry.id,
                 entry.by,
                 entry.breaks,
                 entry.since,
-                entry.last,
                 entry.status
             ));
             for line in &entry.history {
@@ -192,6 +197,10 @@ impl Agreements {
 /// Longest agreement text, in characters (the limit existing `system/agreements.md` entries were
 /// written under).
 pub const MAX_TEXT_CHARS: usize = 240;
+
+/// The session entry announcing an agreement the facts lane promoted to `needs-human` (an
+/// interface fact: old sessions carry it).
+pub const FLAGGED_ENTRY: &str = "omo-memory:agreement-flagged";
 
 /// Check and tidy an agreement text: one trimmed line, at most [`MAX_TEXT_CHARS`], no comment
 /// markers that would break the entry's metadata comment.
@@ -290,6 +299,17 @@ impl Agreements {
     /// The index of the entry with `id`.
     pub fn position(&self, id: &str) -> Option<usize> {
         self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    /// The data of the [`FLAGGED_ENTRY`] announcing entry `id`.
+    pub fn flagged_data(&self, id: &str) -> Option<serde_json::Value> {
+        let entry = &self.entries[self.position(id)?];
+        Some(serde_json::json!({
+            "id": entry.id,
+            "text": entry.text,
+            "n": entry.breaks,
+            "by": entry.by,
+        }))
     }
 
     fn position_of(&self, text: &str) -> Option<usize> {
@@ -1038,6 +1058,33 @@ description: Agreements - standing working agreements
                 .listing()
                 .starts_with("137f2b97ee  [project] [agent] broken x8 NEEDS-HUMAN")
         );
+    }
+
+    #[test]
+    fn a_person_added_agreement_carries_no_last_field_and_round_trips() {
+        let mut agreements = Agreements::default();
+        let id = agreements.add_human("Ship on Fridays", "global", "2026-12-10");
+        let rendered = agreements.render();
+        assert!(
+            rendered.contains("since: 2026-12-10; status: active -->"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("last:"), "{rendered}");
+        let reparsed = Agreements::parse(&rendered);
+        assert_eq!(reparsed.render(), rendered);
+        let entry = &reparsed.entries[reparsed.position(&id).expect("entry")];
+        assert_eq!(entry.last, "");
+    }
+
+    #[test]
+    fn a_flagged_entry_announces_its_id_text_count_and_author() {
+        let agreements = Agreements::parse(AGREE);
+        let data = agreements.flagged_data("137f2b97ee").expect("entry");
+        assert_eq!(data["id"], "137f2b97ee");
+        assert_eq!(data["text"], "No cloud deploy.");
+        assert_eq!(data["n"], 8);
+        assert_eq!(data["by"], "agent");
+        assert!(agreements.flagged_data("missing").is_none());
     }
 
     #[test]

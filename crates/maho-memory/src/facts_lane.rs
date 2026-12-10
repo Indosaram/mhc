@@ -264,6 +264,8 @@ pub enum FactsOutcome {
         sha: String,
         applied: usize,
         dropped_people: usize,
+        /// Agreement ids this batch promoted to `needs-human`.
+        flagged: Vec<String>,
     },
     Failed(String),
 }
@@ -629,6 +631,7 @@ fn receipt(store: &MemoryStore, batch_id: &str, trigger: &str, outcome: &FactsOu
             sha,
             applied,
             dropped_people,
+            ..
         } => (
             ReceiptEvent::Committed,
             format!("applied {applied}, dropped {dropped_people} person record(s)"),
@@ -722,6 +725,7 @@ impl FactsOutcome {
                 sha,
                 applied,
                 dropped_people,
+                ..
             } => format!(
                 "facts committed {} ({applied} applied, {dropped_people} person record(s) dropped)",
                 sha.chars().take(8).collect::<String>()
@@ -875,6 +879,7 @@ pub async fn extract(
                                     sha,
                                     applied,
                                     dropped_people,
+                                    flagged: agreements.flagged,
                                 }
                             }
                             None => FactsOutcome::NoFacts,
@@ -1150,6 +1155,24 @@ mod tests {
         let replay = run(&store, &config, "s-b", &Capture::new(NEW_AGREEMENT)).await;
         assert_eq!(replay, FactsOutcome::NoFacts);
         assert_eq!(store.head(), head);
+    }
+
+    #[tokio::test]
+    async fn an_agreement_that_reaches_the_threshold_is_reported_as_flagged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"agreements": {"needs_human_threshold": 1}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let outcome = run(&store, &config, "s-a", &Capture::new(NEW_AGREEMENT)).await;
+        let flagged = match outcome {
+            FactsOutcome::Committed { flagged, .. } => flagged,
+            other => panic!("expected a commit, got {other:?}"),
+        };
+        let text =
+            std::fs::read_to_string(store.paths.repo.join(AGREEMENTS_PATH)).expect("agreements");
+        let book = crate::agreements::Agreements::parse(&text);
+        assert_eq!(flagged, vec![book.entries[0].id.clone()]);
+        assert_eq!(book.entries[0].status, "needs-human");
     }
 
     #[tokio::test]

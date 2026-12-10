@@ -48,6 +48,8 @@ pub struct Engine {
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     save_reminder: crate::save_reminder::SaveReminder,
     advisor: Arc<crate::recall_helper::Advisor>,
+    /// The extension API session entries are appended through when a background task finishes.
+    sender: Mutex<Option<Arc<maho_ext_api::ExtensionApi>>>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
@@ -136,6 +138,27 @@ impl TextModel for RegistryModel {
             let _ignored = stream.cancel().await;
             outcome.map(|()| reply)
         })
+    }
+}
+
+/// Tell the session about agreements a background extraction promoted to `needs-human`, one
+/// `omo-memory:agreement-flagged` entry each (`memory-surface.md` §8.1).
+fn announce_flagged(store: &MemoryStore, sender: &maho_ext_api::ExtensionApi, flagged: &[String]) {
+    if flagged.is_empty() {
+        return;
+    }
+    let book = crate::agreements::Agreements::parse(
+        &store
+            .committed_text(crate::facts_lane::AGREEMENTS_PATH)
+            .unwrap_or_default(),
+    );
+    for id in flagged {
+        let Some(data) = book.flagged_data(id) else {
+            continue;
+        };
+        if let Err(error) = sender.append_entry(crate::agreements::FLAGGED_ENTRY, Some(data)) {
+            crate::engine::warn(&format!("memory agreement notice: {}", error.message));
+        }
     }
 }
 
@@ -249,7 +272,16 @@ impl Engine {
             warned_off: AtomicBool::new(false),
             sessions: Mutex::default(),
             save_reminder: crate::save_reminder::SaveReminder::new(),
+            sender: Mutex::default(),
         }
+    }
+
+    /// Hand the engine the extension API its background tasks append session entries through.
+    pub fn attach_sender(&self, sender: Arc<maho_ext_api::ExtensionApi>) {
+        *self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
     }
 
     /// The mid-task advisor (`memory-surface.md` §6).
@@ -523,6 +555,11 @@ impl Engine {
         let entries = entries_of(ctx);
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         Some(tokio::spawn(async move {
             let _guard = guard;
             let outcome = crate::facts_lane::extract(
@@ -537,6 +574,9 @@ impl Engine {
             .await;
             if let FactsOutcome::Failed(error) = &outcome {
                 crate::engine::warn(&format!("memory facts: {error}"));
+            }
+            if let (FactsOutcome::Committed { flagged, .. }, Some(sender)) = (&outcome, &sender) {
+                announce_flagged(&state.store, sender, flagged);
             }
             outcome
         }))

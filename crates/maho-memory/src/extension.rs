@@ -657,6 +657,7 @@ impl Extension for MemoryExtension {
             api.events.clone(),
             api.runtime.clone(),
         ));
+        engine.attach_sender(Arc::clone(&sender));
         let mut definitions = tool_definitions(&memory);
         if engine.is_on() {
             definitions.extend(engine_tool_definitions(&engine, &view));
