@@ -42,6 +42,8 @@ pub struct ModelChoice {
     /// The candidates a first run may be re-routed to when its provider cannot authenticate
     /// (task.md Delta D4); `None` for an explicit or parent-only choice.
     pub fallback: Option<FallbackPlan>,
+    /// Set when the requested category's own models are all unusable (task-integration.md §13).
+    pub unavailable: Option<CategoryUnavailable>,
 }
 
 /// The inputs of a category's or agent's model choice, kept so a first run that fails with a
@@ -184,25 +186,230 @@ fn usable(models: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The `exclude_models` patterns of the configuration view (task-integration.md §16).
+pub fn exclude_patterns(view: Option<&Value>) -> Vec<String> {
+    string_list(view.and_then(|view| view.get("exclude_models")))
+}
+
+/// Whether `text` matches `pattern`, where `*` stands for any run of characters (`/`
+/// included); everything else matches literally and case-sensitively.
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return text.is_empty();
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// The first `exclude_models` pattern that matches the `provider/model` reference `model`.
+pub fn excluded_by<'a>(patterns: &'a [String], model: &str) -> Option<&'a str> {
+    patterns
+        .iter()
+        .find(|pattern| glob_matches(pattern, model.trim()))
+        .map(String::as_str)
+}
+
+/// Removes the excluded entries from `models`; returns the removed ones in order.
+fn drop_excluded(patterns: &[String], models: &mut Vec<String>) -> Vec<String> {
+    let mut removed = Vec::new();
+    models.retain(|model| {
+        let keep = excluded_by(patterns, model).is_none();
+        if !keep {
+            removed.push(model.clone());
+        }
+        keep
+    });
+    removed
+}
+
+/// A configured category whose own models all lack usable credentials, so the task runs on a
+/// fallback (task-integration.md §13).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CategoryUnavailable {
+    pub category: String,
+    /// The category's models, in the order they were tried.
+    pub attempted: Vec<String>,
+    /// Providers among `attempted` without any usable model.
+    pub missing_providers: Vec<String>,
+    /// The model the task runs on instead (`None` = the child's own default).
+    pub used_model: Option<String>,
+}
+
+/// The models a category (or, without one, the agent) lists, in order, before `exclude_models`
+/// and availability are applied; `None` for an unknown or disabled category.
+pub fn listed_candidates(
+    agent: &AgentDefinition,
+    category: Option<&str>,
+    view: Option<&Value>,
+) -> Option<Vec<String>> {
+    let Some(category) = category.map(str::trim).filter(|c| !c.is_empty()) else {
+        return Some(usable(&agent.models));
+    };
+    let fields = view?
+        .get("categories")?
+        .get(category)
+        .filter(|fields| fields.get("disable") != Some(&Value::Bool(true)))?;
+    let (first, rest, _) = category_input(fields);
+    Some(first.into_iter().chain(rest).collect())
+}
+
+/// Whether `model` is in the credentialed list (a bare id matches any provider's model).
+pub fn is_available(available: &[String], model: &str) -> bool {
+    if model.contains('/') {
+        available.iter().any(|candidate| candidate == model)
+    } else {
+        available
+            .iter()
+            .any(|candidate| candidate.rsplit('/').next() == Some(model))
+    }
+}
+
+/// The unavailability report for a category whose own models are all unusable, `None` when one
+/// of them is usable or when availability is unknown (`available` empty).
+fn category_unavailable(
+    category: &str,
+    attempted: &[String],
+    available: &[String],
+    used_model: Option<&str>,
+) -> Option<CategoryUnavailable> {
+    if available.is_empty()
+        || attempted.is_empty()
+        || attempted.iter().any(|model| is_available(available, model))
+    {
+        return None;
+    }
+    let mut missing_providers: Vec<String> = Vec::new();
+    for provider in attempted.iter().filter_map(|model| provider_part(model)) {
+        let usable = available
+            .iter()
+            .any(|candidate| provider_part(candidate) == Some(provider));
+        if !usable && !missing_providers.iter().any(|known| known == provider) {
+            missing_providers.push(provider.to_owned());
+        }
+    }
+    Some(CategoryUnavailable {
+        category: category.to_owned(),
+        attempted: attempted.to_vec(),
+        missing_providers,
+        used_model: used_model.map(str::to_owned),
+    })
+}
+
+/// One model of the credentialed catalog, as far as fast-tier inheritance needs it
+/// (task-integration.md §10).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogModel {
+    /// `provider/id`.
+    pub reference: String,
+    /// The catalog lists the model on the priority service tier.
+    pub priority: bool,
+    /// The catalog's `upstreamModelId`, when present.
+    pub upstream_id: Option<String>,
+}
+
+/// Suffix of a model's priority-tier catalog sibling (an interface fact of the model catalog).
+pub const FAST_SUFFIX: &str = "-fast";
+
+/// The priority-tier sibling of `model` (`provider/id` → `provider/id-fast`) when the catalog
+/// lists it on the same provider, on the priority tier, and (when it names one) with `id` as its
+/// upstream model.
+pub fn fast_sibling(model: &str, catalog: &[CatalogModel]) -> Option<String> {
+    let (provider, id) = crate::credentials::split_model(model)?;
+    if id.ends_with(FAST_SUFFIX) {
+        return None;
+    }
+    let sibling = format!("{provider}/{id}{FAST_SUFFIX}");
+    catalog
+        .iter()
+        .find(|entry| {
+            entry.reference == sibling
+                && entry.priority
+                && entry
+                    .upstream_id
+                    .as_deref()
+                    .is_none_or(|upstream| upstream == id)
+        })
+        .map(|entry| entry.reference.clone())
+}
+
+/// Moves a category- or agent-chosen model, and each fallback candidate independently, to its
+/// priority-tier sibling (the parent runs in fast mode). An explicit model is kept literally
+/// (owner decision Q4). Returns whether the chosen model changed.
+pub fn inherit_fast_tier(choice: &mut ModelChoice, catalog: &[CatalogModel]) -> bool {
+    if choice.source.starts_with("explicit") {
+        return false;
+    }
+    if let Some(plan) = &mut choice.fallback {
+        for model in plan.models.iter_mut().chain(plan.parent_model.iter_mut()) {
+            if let Some(sibling) = fast_sibling(model, catalog) {
+                if !plan.available.contains(&sibling) {
+                    plan.available.push(sibling.clone());
+                }
+                *model = sibling;
+            }
+        }
+    }
+    let Some(sibling) = choice
+        .model
+        .as_deref()
+        .and_then(|model| fast_sibling(model, catalog))
+    else {
+        return false;
+    };
+    choice.model = Some(sibling);
+    choice.source = format!("{} (fast)", choice.source);
+    true
+}
+
 /// Chooses the model, thinking level and category extras for one task.
 ///
+/// Models matching `exclude_models` (task-integration.md §16) are never chosen: an excluded
+/// explicit model is an error, excluded category/agent candidates and an excluded parent model are
+/// skipped, and a choice with every candidate excluded is an error.
+///
 /// # Errors
-/// An unknown or disabled category (the message lists the configured ones).
+/// An unknown or disabled category (the message lists the configured ones), an excluded explicit
+/// model, or every candidate excluded.
 pub fn choose_model(
     agent: &AgentDefinition,
     request: &ModelRequest<'_>,
     context: &ModelContext<'_>,
 ) -> Result<ModelChoice, String> {
+    let exclude = exclude_patterns(context.view);
+    let requested_parent = context.parent_model.filter(|p| !p.trim().is_empty());
+    let parent_excluded = requested_parent.and_then(|p| excluded_by(&exclude, p));
+    let parent = requested_parent.filter(|_| parent_excluded.is_none());
     let mut choice = ModelChoice::default();
     let mut input = DelegateInput {
         available: context.available.to_vec(),
-        system_default: context.parent_model.map(str::to_owned),
+        system_default: parent.map(str::to_owned),
         has_model_cache: !context.available.is_empty(),
         ..DelegateInput::default()
     };
     let mut reasoning = None;
+    let mut excluded: Vec<String> = Vec::new();
+    let mut category_models: Option<(String, Vec<String>)> = None;
     if let Some(model) = request.explicit_model.filter(|m| !m.trim().is_empty()) {
-        input.user_model = Some(model.trim().to_owned());
+        let model = model.trim();
+        if let Some(pattern) = excluded_by(&exclude, model) {
+            return Err(format!(
+                "Model \"{model}\" is excluded by the exclude_models pattern \"{pattern}\"; pick another model"
+            ));
+        }
+        input.user_model = Some(model.to_owned());
         choice.source = "explicit".into();
     } else if let Some(category) = request.category.filter(|c| !c.trim().is_empty()) {
         let category = category.trim();
@@ -225,8 +432,12 @@ pub fn choose_model(
             });
         };
         let (user_model, fallbacks, entry_reasoning) = category_input(fields);
-        input.user_model = user_model;
-        input.user_fallbacks = fallbacks;
+        let mut models: Vec<String> = user_model.into_iter().chain(fallbacks).collect();
+        excluded = drop_excluded(&exclude, &mut models);
+        category_models = Some((category.to_owned(), models.clone()));
+        let mut models = models.into_iter();
+        input.user_model = models.next();
+        input.user_fallbacks = models.collect();
         reasoning = entry_reasoning
             .or_else(|| {
                 fields
@@ -253,7 +464,9 @@ pub fn choose_model(
         }
         choice.source = format!("category:{category}");
     } else {
-        let mut models = usable(&agent.models).into_iter();
+        let mut models = usable(&agent.models);
+        excluded = drop_excluded(&exclude, &mut models);
+        let mut models = models.into_iter();
         input.user_model = models.next();
         input.user_fallbacks = models.collect();
         choice.source = if input.user_model.is_some() {
@@ -261,6 +474,21 @@ pub fn choose_model(
         } else {
             "parent".into()
         };
+    }
+    if choice.source != "explicit" && input.user_model.is_none() && parent.is_none() {
+        if let Some(pattern) = parent_excluded {
+            excluded.extend(requested_parent.map(str::to_owned));
+            return Err(format!(
+                "Every candidate model is excluded by exclude_models (\"{pattern}\" and others): {}",
+                excluded.join(", ")
+            ));
+        }
+        if !excluded.is_empty() {
+            return Err(format!(
+                "Every candidate model is excluded by exclude_models: {}",
+                excluded.join(", ")
+            ));
+        }
     }
     if reasoning.is_none() {
         reasoning.clone_from(&agent.thinking_level);
@@ -274,7 +502,7 @@ pub fn choose_model(
             .cloned()
             .collect();
         // The parent session's model is the last candidate of a category or agent choice.
-        if let Some(parent) = context.parent_model.filter(|p| !p.trim().is_empty())
+        if let Some(parent) = parent
             && input.user_model.as_deref() != Some(parent)
             && !input.user_fallbacks.iter().any(|m| m == parent)
         {
@@ -282,7 +510,7 @@ pub fn choose_model(
         }
         choice.fallback = Some(FallbackPlan {
             models,
-            parent_model: context.parent_model.map(str::to_owned),
+            parent_model: parent.map(str::to_owned),
             available: context.available.to_vec(),
             reasoning: reasoning.clone(),
         });
@@ -298,11 +526,23 @@ pub fn choose_model(
                 thinking_of(resolved.variant.as_deref()).or(thinking_of(reasoning.as_deref()));
         }
         DelegateChoice::Deferred | DelegateChoice::None => {
-            choice.model = context.parent_model.map(str::to_owned);
+            choice.model = parent.map(str::to_owned);
+            if choice.model.is_none() && parent_excluded.is_some() {
+                // Never fall back to an excluded parent: the first remaining candidate runs.
+                choice.model.clone_from(&input.user_model);
+            }
             choice.thinking = thinking_of(reasoning.as_deref());
             choice.source = "parent".into();
             choice.fallback = None;
         }
+    }
+    if let Some((category, models)) = category_models {
+        choice.unavailable = category_unavailable(
+            &category,
+            &models,
+            context.available,
+            choice.model.as_deref(),
+        );
     }
     Ok(choice)
 }
@@ -481,5 +721,217 @@ mod tests {
         assert_eq!(choice.model.as_deref(), Some("m/agent"));
         assert_eq!(choice.thinking.as_deref(), Some("high"));
         assert_eq!(choice.source, "agent");
+    }
+
+    fn category_view(models: Value) -> Value {
+        json!({"categories": {"c": {"models": models}}})
+    }
+
+    fn by_category<'a>(
+        view: &'a Value,
+        available: &'a [String],
+        parent: Option<&'a str>,
+    ) -> ModelContext<'a> {
+        ModelContext {
+            view: Some(view),
+            available,
+            parent_model: parent,
+        }
+    }
+
+    fn category_request() -> ModelRequest<'static> {
+        ModelRequest {
+            category: Some("c"),
+            ..ModelRequest::default()
+        }
+    }
+
+    #[test]
+    fn glob_patterns_match_whole_references() {
+        assert!(glob_matches("deepseek/*", "deepseek/a"));
+        assert!(glob_matches("*", "x/y"));
+        assert!(glob_matches("*/mini*", "openai/gpt/mini-2"));
+        assert!(glob_matches("x/b", "x/b"));
+        assert!(!glob_matches("x/b", "x/bb"));
+        assert!(!glob_matches("X/*", "x/b"));
+        assert!(!glob_matches("a*c", "ab"));
+    }
+
+    /// task-integration.md §16 test 5: an excluded category model is skipped.
+    #[test]
+    fn excluded_category_models_are_skipped() {
+        let mut view = category_view(json!(["deepseek/a", "x/b"]));
+        view["exclude_models"] = json!(["deepseek/*"]);
+        let available = vec!["deepseek/a".to_owned(), "x/b".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, None),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("x/b"));
+        assert_eq!(choice.fallback.expect("plan").models, ["x/b"]);
+    }
+
+    /// task-integration.md §16 test 6: an excluded explicit model is an error naming it.
+    #[test]
+    fn excluded_explicit_model_is_an_error() {
+        let view = json!({"exclude_models": ["x/b"]});
+        let error = choose_model(
+            &task_agent(),
+            &ModelRequest {
+                explicit_model: Some("x/b"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                ..ModelContext::default()
+            },
+        )
+        .expect_err("excluded");
+        assert!(error.contains("x/b"), "{error}");
+    }
+
+    /// task-integration.md §16: every candidate excluded, parent included, is an error rather
+    /// than a silent fallback to the excluded parent.
+    #[test]
+    fn all_candidates_excluded_is_an_error() {
+        let mut view = category_view(json!(["x/a"]));
+        view["exclude_models"] = json!(["x/*", "p/*"]);
+        let available = vec!["x/a".to_owned(), "p/main".to_owned()];
+        let error = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect_err("all excluded");
+        assert!(error.contains("x/a") && error.contains("p/main"), "{error}");
+        // An excluded parent is never the last candidate.
+        let mut view = category_view(json!(["x/a"]));
+        view["exclude_models"] = json!(["p/*"]);
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("x/a"));
+        assert_eq!(choice.fallback.expect("plan").parent_model, None);
+    }
+
+    /// task-integration.md §13 test 1: the category's only model lacks credentials, so the
+    /// task runs on the parent model and the choice reports why.
+    #[test]
+    fn unusable_category_is_reported() {
+        let view = category_view(json!(["x/a"]));
+        let available = vec!["y/b".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("y/b")),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("y/b"));
+        let report = choice.unavailable.expect("report");
+        assert_eq!(report.category, "c");
+        assert_eq!(report.attempted, ["x/a"]);
+        assert_eq!(report.missing_providers, ["x"]);
+        assert_eq!(report.used_model.as_deref(), Some("y/b"));
+    }
+
+    /// task-integration.md §13 test 5: a usable first model produces no report; unknown
+    /// availability produces none either.
+    #[test]
+    fn usable_category_is_not_reported() {
+        let view = category_view(json!(["x/a", "z/c"]));
+        let available = vec!["x/a".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("y/b")),
+        )
+        .expect("choice");
+        assert_eq!(choice.unavailable, None);
+        let unknown = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &[], Some("y/b")),
+        )
+        .expect("choice");
+        assert_eq!(unknown.unavailable, None);
+    }
+
+    fn catalog(entries: &[(&str, bool, Option<&str>)]) -> Vec<CatalogModel> {
+        entries
+            .iter()
+            .map(|(reference, priority, upstream)| CatalogModel {
+                reference: (*reference).to_owned(),
+                priority: *priority,
+                upstream_id: upstream.map(str::to_owned),
+            })
+            .collect()
+    }
+
+    fn category_choice_on(model: &str) -> ModelChoice {
+        ModelChoice {
+            model: Some(model.to_owned()),
+            source: "category:c".into(),
+            ..ModelChoice::default()
+        }
+    }
+
+    /// task-integration.md §10 tests 1-5.
+    #[test]
+    fn fast_tier_moves_to_the_priority_sibling() {
+        let fast = catalog(&[("p/m", false, None), ("p/m-fast", true, Some("m"))]);
+        let mut choice = category_choice_on("p/m");
+        assert!(inherit_fast_tier(&mut choice, &fast));
+        assert_eq!(choice.model.as_deref(), Some("p/m-fast"));
+        assert_eq!(choice.source, "category:c (fast)");
+
+        let other = catalog(&[("p/m-fast", true, Some("other"))]);
+        let mut choice = category_choice_on("p/m");
+        assert!(!inherit_fast_tier(&mut choice, &other));
+        assert_eq!(choice.model.as_deref(), Some("p/m"));
+
+        // Parent not in fast mode: the caller passes no catalog.
+        let mut choice = category_choice_on("p/m");
+        assert!(!inherit_fast_tier(&mut choice, &[]));
+        assert_eq!(choice.model.as_deref(), Some("p/m"));
+
+        let mut choice = category_choice_on("p/m-fast");
+        assert!(!inherit_fast_tier(&mut choice, &fast));
+        assert_eq!(choice.model.as_deref(), Some("p/m-fast"));
+
+        // A sibling outside the credentialed catalog is not used.
+        let credentialed = catalog(&[("p/m", false, None)]);
+        let mut choice = category_choice_on("p/m");
+        assert!(!inherit_fast_tier(&mut choice, &credentialed));
+        assert_eq!(choice.model.as_deref(), Some("p/m"));
+    }
+
+    /// Owner decision Q4: an explicit model is respected literally; fallback candidates map
+    /// independently.
+    #[test]
+    fn fast_tier_keeps_explicit_models_and_maps_fallbacks() {
+        let fast = catalog(&[("p/m-fast", true, None), ("q/n-fast", true, Some("n"))]);
+        let mut explicit = ModelChoice {
+            model: Some("p/m".into()),
+            source: "explicit".into(),
+            ..ModelChoice::default()
+        };
+        assert!(!inherit_fast_tier(&mut explicit, &fast));
+        assert_eq!(explicit.model.as_deref(), Some("p/m"));
+        let mut choice = category_choice_on("p/m");
+        choice.fallback = Some(FallbackPlan {
+            models: vec!["p/m".into(), "q/n".into(), "r/o".into()],
+            parent_model: None,
+            available: vec!["p/m".into(), "q/n".into(), "r/o".into()],
+            reasoning: None,
+        });
+        assert!(inherit_fast_tier(&mut choice, &fast));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(plan.models, ["p/m-fast", "q/n-fast", "r/o"]);
+        assert!(plan.available.contains(&"q/n-fast".to_owned()));
     }
 }

@@ -17,7 +17,7 @@ pub use backend::BackendKind;
 pub use lifecycle::{BRANCH_PREFIX, MERGED_DIR, Prepared};
 pub use settings::{BackendChoice, IsolationSettings, MergeMode, WORKTREE_DIR_ENV, base_dir};
 
-use maho_task::isolation::{IsolatedWorkspace, WorkspaceIsolation};
+use maho_task::isolation::{IsolatedWorkspace, IsolationOverrides, WorkspaceIsolation};
 use maho_task::runner::BoxFuture;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,31 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `settings` with a task's `apply`/`merge` overrides applied (task-integration.md §9).
+///
+/// # Errors
+/// A `merge` override other than `patch` or `branch`.
+pub fn with_overrides(
+    mut settings: IsolationSettings,
+    overrides: &IsolationOverrides,
+) -> Result<IsolationSettings, String> {
+    if let Some(apply) = overrides.apply {
+        settings.apply = apply;
+    }
+    if let Some(merge) = overrides.merge.as_deref() {
+        settings.merge = match merge.trim() {
+            "patch" => MergeMode::Patch,
+            "branch" => MergeMode::Branch,
+            other => {
+                return Err(format!(
+                    "invalid merge mode \"{other}\" (expected \"patch\" or \"branch\")"
+                ));
+            }
+        };
+    }
+    Ok(settings)
 }
 
 /// `task.isolation` of the merged config (user + project files, environment) for `cwd`.
@@ -82,7 +107,22 @@ impl TaskIsolation {
     /// # Errors
     /// See [`lifecycle::prepare`].
     pub fn prepare_blocking(&self, task_id: &str, cwd: &Path) -> Result<IsolatedWorkspace, String> {
-        let settings = (self.settings)(cwd);
+        self.prepare_blocking_with(task_id, cwd, &IsolationOverrides::default())
+    }
+
+    /// Synchronous [`WorkspaceIsolation::prepare_with`]: the configured settings with the task's
+    /// `apply`/`merge` overrides laid over them, kept with the prepared workspace so `finish`
+    /// follows them.
+    ///
+    /// # Errors
+    /// An invalid `merge` override, or see [`lifecycle::prepare`].
+    pub fn prepare_blocking_with(
+        &self,
+        task_id: &str,
+        cwd: &Path,
+        overrides: &IsolationOverrides,
+    ) -> Result<IsolatedWorkspace, String> {
+        let settings = with_overrides((self.settings)(cwd), overrides)?;
         let prepared = lifecycle::prepare(&self.root, task_id, cwd, &settings)?;
         let handle = prepared.base.to_string_lossy().into_owned();
         let workspace = IsolatedWorkspace {
@@ -111,6 +151,11 @@ impl TaskIsolation {
     }
 }
 
+static NO_OVERRIDES: IsolationOverrides = IsolationOverrides {
+    apply: None,
+    merge: None,
+};
+
 impl WorkspaceIsolation for TaskIsolation {
     fn name(&self) -> &str {
         "workspace"
@@ -121,13 +166,25 @@ impl WorkspaceIsolation for TaskIsolation {
         task_id: &'a str,
         cwd: &'a Path,
     ) -> BoxFuture<'a, Result<IsolatedWorkspace, String>> {
+        self.prepare_with(task_id, cwd, &NO_OVERRIDES)
+    }
+
+    fn prepare_with<'a>(
+        &'a self,
+        task_id: &'a str,
+        cwd: &'a Path,
+        overrides: &'a IsolationOverrides,
+    ) -> BoxFuture<'a, Result<IsolatedWorkspace, String>> {
         let this = self.clone();
         let task_id = task_id.to_owned();
         let cwd = cwd.to_path_buf();
+        let overrides = overrides.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || this.prepare_blocking(&task_id, &cwd))
-                .await
-                .map_err(|error| format!("isolation setup panicked: {error}"))?
+            tokio::task::spawn_blocking(move || {
+                this.prepare_blocking_with(&task_id, &cwd, &overrides)
+            })
+            .await
+            .map_err(|error| format!("isolation setup panicked: {error}"))?
         })
     }
 
@@ -143,5 +200,40 @@ impl WorkspaceIsolation for TaskIsolation {
                 .await
                 .map_err(|error| format!("isolation teardown panicked: {error}"))?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// task-integration.md §9 tests 6 and 7: a task's `apply`/`merge` override the configured
+    /// settings for that task only; an unknown merge mode is refused.
+    #[test]
+    fn task_overrides_replace_the_configured_settings() {
+        let configured = IsolationSettings::default();
+        let kept = with_overrides(
+            configured.clone(),
+            &IsolationOverrides {
+                apply: Some(false),
+                merge: Some("branch".into()),
+            },
+        )
+        .expect("valid");
+        assert!(!kept.apply);
+        assert_eq!(kept.merge, MergeMode::Branch);
+        assert_eq!(
+            with_overrides(configured.clone(), &IsolationOverrides::default()).expect("valid"),
+            configured
+        );
+        let error = with_overrides(
+            configured,
+            &IsolationOverrides {
+                apply: None,
+                merge: Some("squash".into()),
+            },
+        )
+        .expect_err("invalid");
+        assert!(error.contains("squash"), "{error}");
     }
 }

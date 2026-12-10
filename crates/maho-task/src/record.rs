@@ -106,6 +106,33 @@ pub struct TaskRecord {
     /// task.md Delta D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started_at_ms: Option<u64>,
+    /// Very short label for tight spaces (`task_summary`, at most 60 characters;
+    /// task-integration.md §9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_summary: Option<String>,
+    /// Per-task override of `task.isolation.apply` for an isolated task (`apply` parameter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_apply: Option<bool>,
+    /// Per-task override of `task.isolation.merge` (`patch` or `branch`) for an isolated task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_merge: Option<String>,
+}
+
+impl TaskRecord {
+    /// The label shown where space is tight: `task_summary`, else the name, else the
+    /// description, else the id (task-integration.md §9).
+    pub fn display_label(&self) -> &str {
+        [
+            self.task_summary.as_deref(),
+            self.name.as_deref(),
+            Some(self.description.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|label| !label.is_empty())
+        .unwrap_or(self.id.as_str())
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -417,6 +444,68 @@ pub fn default_state_root(agent_dir: &Path, session_id: &str) -> PathBuf {
     agent_dir.join("tasks").join(session)
 }
 
+/// Whether a stored record has nothing left to hand to its parent: a foreground or quiet task,
+/// or one whose result delivery was confirmed (`delivered_at_ms`, task-integration.md §5).
+fn nothing_to_deliver(record: &TaskRecord, raw: &serde_json::Value) -> bool {
+    !record.background
+        || record.quiet
+        || raw
+            .get("delivered_at_ms")
+            .is_some_and(|value| !value.is_null())
+}
+
+/// `task.ttl_ms` (task-integration.md §16): removes the records of `state` that settled more than
+/// `ttl_ms` before `now_ms` and have nothing left to deliver, with their output, log, prompt and
+/// session files. Active and undelivered records stay. Returns the removed ids.
+pub fn sweep_expired(state: &StateDir, ttl_ms: u64, now_ms: u64) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(&state.root) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".json") else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_value::<TaskRecord>(raw.clone()) else {
+            continue;
+        };
+        let expired = record
+            .finished_at_ms
+            .is_some_and(|finished| now_ms.saturating_sub(finished) > ttl_ms);
+        if record.status.is_active() || !expired || !nothing_to_deliver(&record, &raw) {
+            continue;
+        }
+        for path in [
+            state.output_path(id),
+            state.log_path(id),
+            state.prompt_path(id),
+            state.record_path(id),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+        let session = record.session_id.trim();
+        if !session.is_empty()
+            && let Ok(sessions) = std::fs::read_dir(state.sessions_dir())
+        {
+            for file in sessions.filter_map(Result::ok) {
+                if file.file_name().to_string_lossy().contains(session) {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
+        removed.push(id.to_owned());
+    }
+    removed.sort();
+    removed
+}
+
 #[cfg(test)]
 pub(crate) fn sample(id: &str) -> TaskRecord {
     TaskRecord {
@@ -450,6 +539,9 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         pending_messages: Vec::new(),
         dropped_providers: Vec::new(),
         pid_started_at_ms: None,
+        task_summary: None,
+        isolation_apply: None,
+        isolation_merge: None,
     }
 }
 
@@ -529,5 +621,62 @@ mod tests {
             default_state_root(Path::new("/a"), "x/y"),
             PathBuf::from("/a/tasks/x_y")
         );
+    }
+
+    /// task-integration.md §16 test 3: expired delivered records go, undelivered ones stay.
+    #[test]
+    fn ttl_sweep_keeps_active_and_undelivered_records() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = StateDir::new(dir.path());
+        let now = 10_000;
+        let mut done = sample("Done");
+        done.status = TaskStatus::Completed;
+        done.background = true;
+        done.finished_at_ms = Some(now - 2_000);
+        done.session_id = "done-session".into();
+        state.save(&done).expect("save");
+        std::fs::write(state.output_path("Done"), "out").expect("out");
+        std::fs::create_dir_all(state.sessions_dir()).expect("sessions");
+        let session_file = state.sessions_dir().join("2026_done-session.jsonl");
+        std::fs::write(&session_file, "{}").expect("session");
+        // Mark it delivered the way the delivery marker is stored.
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.record_path("Done")).expect("read"))
+                .expect("json");
+        raw["delivered_at_ms"] = serde_json::json!(now - 1_500);
+        std::fs::write(state.record_path("Done"), raw.to_string()).expect("write");
+        let mut waiting = done.clone();
+        waiting.id = "Waiting".into();
+        waiting.session_id = "waiting-session".into();
+        state.save(&waiting).expect("save");
+        let mut recent = done.clone();
+        recent.id = "Recent".into();
+        recent.background = false;
+        recent.finished_at_ms = Some(now - 500);
+        state.save(&recent).expect("save");
+        let mut running = sample("Running");
+        running.finished_at_ms = None;
+        state.save(&running).expect("save");
+        assert_eq!(sweep_expired(&state, 1_000, now), ["Done"]);
+        assert!(!state.record_path("Done").exists());
+        assert!(!state.output_path("Done").exists());
+        assert!(!session_file.exists());
+        for kept in ["Waiting", "Recent", "Running"] {
+            assert!(state.record_path(kept).exists(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn display_label_prefers_the_summary() {
+        let mut record = sample("Id");
+        assert_eq!(record.display_label(), "do it");
+        record.name = Some("Named".into());
+        assert_eq!(record.display_label(), "Named");
+        record.task_summary = Some("short".into());
+        assert_eq!(record.display_label(), "short");
+        record.task_summary = None;
+        record.name = None;
+        record.description = " ".into();
+        assert_eq!(record.display_label(), "Id");
     }
 }

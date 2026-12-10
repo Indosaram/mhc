@@ -14,6 +14,10 @@ maho-lsp = { path = "../maho-lsp" }
 maho-ext-api = { path = "../maho-ext-api" }
 # Steering channel and delegated-run inbox (task-control.md §1.1).
 maho-gateway = { path = "../maho-gateway" }
+# `load_skills` lookup (front matter, bundled skills root; task-integration.md §9).
+maho-skills = { path = "../maho-skills" }
+# Catalog service tiers for fast-tier inheritance (task-integration.md §10).
+maho-ai = { path = "../maho-ai" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 serde_yaml.workspace = true

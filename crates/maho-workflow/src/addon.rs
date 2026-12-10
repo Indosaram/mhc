@@ -15,7 +15,8 @@ use crate::store::WorkflowStore;
 use crate::tool::{self, Caller, TOOL_NAME};
 use maho_ext_api::{ToolContent, ToolResult};
 use maho_task::{
-    AddonCommand, AddonTool, TaskAddon, TaskManager, TaskRecord, TaskScope, TaskStatus,
+    AddonCommand, AddonRpcHandler, AddonRpcMethod, AddonTool, TaskAddon, TaskManager, TaskRecord,
+    TaskScope, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -279,6 +280,46 @@ impl TaskAddon for WorkflowAddon {
             parameters: tool::parameters(),
             handler,
         }]
+    }
+
+    /// `omo.dag.*` for external clients (task-integration.md §17.3).
+    fn rpc_methods(&self) -> Vec<AddonRpcMethod> {
+        type Method = fn(&Arc<WorkflowScheduler>, &str, &Value, crate::rpc::Emitter) -> Value;
+        let methods: [(&str, Method); 4] = [
+            (crate::rpc::DAG_LIST, |scheduler, session, data, _| {
+                crate::rpc::list(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SNAPSHOT, |scheduler, session, data, _| {
+                crate::rpc::snapshot(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_HISTORY, |scheduler, session, data, _| {
+                crate::rpc::history(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SUBSCRIBE, crate::rpc::subscribe),
+        ];
+        methods
+            .into_iter()
+            .map(|(name, method)| {
+                let addon = self.clone();
+                let handler: AddonRpcHandler = Arc::new(move |scope, data, emit| {
+                    let answer = match scope {
+                        Some(scope) => {
+                            let scheduler = addon.scheduler(&scope);
+                            method(&scheduler, scope.session_id(), &data, emit)
+                        }
+                        None => crate::rpc::error(
+                            "unavailable",
+                            "no session with delegation tools is attached",
+                        ),
+                    };
+                    Box::pin(async move { answer })
+                });
+                AddonRpcMethod {
+                    name: name.to_owned(),
+                    handler,
+                }
+            })
+            .collect()
     }
 
     fn commands(&self) -> Vec<AddonCommand> {

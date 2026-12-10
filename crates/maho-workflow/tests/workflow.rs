@@ -1177,3 +1177,69 @@ async fn delta_d1_parent_model_survives_retry_and_recovery() {
     };
     assert_eq!(y.parent_model.as_deref(), Some("p/main"));
 }
+
+/// task-integration.md §17.5 test 4: an unknown status filter is refused.
+#[tokio::test]
+async fn rpc_dag_list_rejects_unknown_statuses() {
+    let h = harness();
+    let answer =
+        maho_workflow::rpc::list(&h.scheduler, "parent-1", &json!({"statuses": ["bogus"]}));
+    assert_eq!(answer["ok"], json!(false));
+    assert_eq!(answer["error"]["code"], "invalid_arguments");
+    let empty = maho_workflow::rpc::list(&h.scheduler, "parent-1", &json!({}));
+    assert_eq!(empty["ok"], json!(true));
+    assert_eq!(empty["value"]["runs"], json!([]));
+    assert_eq!(empty["value"]["limit"], 100);
+}
+
+/// task-integration.md §17.5 test 5: another session's run is not served.
+#[tokio::test]
+async fn rpc_dag_snapshot_of_another_session_is_not_owned() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("owned", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let _a = h.next_start().await;
+    let foreign =
+        maho_workflow::rpc::snapshot(&h.scheduler, "someone-else", &json!({"runId": run}));
+    assert_eq!(foreign["error"]["code"], "run_not_owned");
+    let own = maho_workflow::rpc::snapshot(&h.scheduler, "parent-1", &json!({"runId": run}));
+    assert_eq!(own["ok"], json!(true));
+    assert_eq!(own["value"]["runId"], json!(run));
+    let missing = maho_workflow::rpc::snapshot(&h.scheduler, "parent-1", &json!({"runId": "nope"}));
+    assert_eq!(missing["error"]["code"], "run_not_found");
+}
+
+/// task-integration.md §17.5 test 6: after subscribing, a node settling produces at least one
+/// `omo.dag.event` past the subscription's high-water mark.
+#[tokio::test]
+async fn rpc_dag_subscribe_forwards_journal_appends() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("sub", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let emit: maho_workflow::rpc::Emitter = Arc::new(move |name: &str, payload: &Value| {
+        let _ = tx.send((name.to_owned(), payload.clone()));
+    });
+    let answer =
+        maho_workflow::rpc::subscribe(&h.scheduler, "parent-1", &json!({"runId": run}), emit);
+    assert_eq!(answer["ok"], json!(true));
+    assert_eq!(answer["value"]["eventName"], maho_workflow::rpc::DAG_EVENT);
+    let high = answer["value"]["highWaterSeq"]
+        .as_u64()
+        .expect("high-water mark");
+    h.exec.complete(&a.task);
+    let (name, event) = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .expect("an event within the limit")
+        .expect("emitter open");
+    assert_eq!(name, maho_workflow::rpc::DAG_EVENT);
+    assert_eq!(event["runId"], json!(run));
+    assert!(event["seq"].as_u64().expect("seq") > high, "{event}");
+}

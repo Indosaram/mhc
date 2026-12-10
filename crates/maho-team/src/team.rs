@@ -1271,6 +1271,7 @@ mod tests {
                 quiet: false,
                 owner_session: None,
                 root_session: None,
+                options: Default::default(),
             },
         }
     }
