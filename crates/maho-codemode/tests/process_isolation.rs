@@ -197,19 +197,97 @@ async fn direct_process_preserves_state_and_replaces_crashed_child() {
     assert_eq!(persisted["valueRepr"], "42");
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     assert_eq!(persisted["memory"]["measure"], "footprint");
-    let crashed = cell(&kernel, "crash", "process.exit(9)").await;
+    let crashed = cell(&kernel, "crash", "process.kill(process.pid, 'SIGKILL')").await;
     assert_eq!(crashed["ok"], false);
-    assert_eq!(crashed["error"]["name"], "JavaScriptWorkerExitedError");
-    assert_eq!(
-        crashed["error"]["message"],
-        "JavaScript worker exited with code 9"
-    );
     let replaced = cell(&kernel, "replaced", "typeof processMarker").await;
     assert_eq!(replaced["valueRepr"], "\"undefined\"");
     assert_eq!(replaced["kernelState"], "restarted");
     let next = cell(&kernel, "next", "1+1").await;
     assert!(next.get("kernelState").is_none());
     kernel.close().await.expect("close");
+}
+
+async fn process_kernel(session: &str) -> JavaScriptKernel {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        JavaScriptKernel::start_with_memory(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            session,
+            JavaScriptKernelStart {
+                isolation: JsIsolation::Process,
+                parallel_pool_width: 2,
+                session_env: None,
+                connection: connection(),
+                names: Arc::new(|| Ok((vec![], vec![]))),
+                shutdown: AbortController::new(),
+                memory: KernelMemoryThresholds {
+                    gc_watermark_bytes: u64::MAX,
+                    notice_bytes: u64::MAX,
+                    ceiling_bytes: u64::MAX,
+                },
+                env_passthrough: None,
+                inherited_env: None,
+                kill_guard: None,
+            },
+        ),
+    )
+    .await
+    .expect("bounded start")
+    .expect("process kernel")
+}
+
+#[tokio::test]
+async fn given_a_global_when_a_cell_calls_process_exit_then_the_cell_fails_and_the_kernel_keeps_its_globals() {
+    let kernel = process_kernel("process-exit-guard").await;
+    let pid = kernel.pid().expect("child pid");
+    cell(&kernel, "define", "globalThis.m = 41").await;
+
+    let exited = cell(&kernel, "exit", "process.exit(9)").await;
+    assert_eq!(exited["ok"], false);
+    assert_eq!(exited["error"]["name"], "ProcessExitInCell");
+    let message = exited["error"]["message"].as_str().expect("message");
+    assert!(message.contains("process.exit(9)"), "{message}");
+
+    let kept = cell(&kernel, "kept", "m + 1").await;
+    assert_eq!(kept["valueRepr"], "42");
+    assert!(kept.get("kernelState").is_none());
+    assert_eq!(kernel.pid(), Some(pid));
+
+    let bare = cell(&kernel, "bare", "process.exit()").await;
+    assert_eq!(bare["error"]["name"], "ProcessExitInCell");
+    let message = bare["error"]["message"].as_str().expect("message");
+    assert!(message.contains("process.exit(0)"), "{message}");
+
+    let dir = tempfile::tempdir().expect("module dir");
+    let module = dir.path().join("exits.mjs");
+    std::fs::write(&module, "process.exit(1);\nexport const never = true;\n").expect("module");
+    let url = format!("file://{}", module.to_string_lossy().replace('\\', "/"));
+    let url = if url.starts_with("file:///") {
+        url
+    } else {
+        url.replacen("file://", "file:///", 1)
+    };
+    let imported = cell(&kernel, "import", &format!("await import({url:?})")).await;
+    assert_eq!(imported["ok"], false);
+    assert_eq!(imported["error"]["name"], "ProcessExitInCell");
+    let message = imported["error"]["message"].as_str().expect("message");
+    assert!(message.contains("process.exit(1)"), "{message}");
+
+    let survived = cell(&kernel, "survived", "m").await;
+    assert_eq!(survived["valueRepr"], "41");
+    assert!(survived.get("kernelState").is_none());
+    kernel.close().await.expect("close");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn given_the_exit_guard_when_the_host_closes_the_channel_then_the_kernel_process_ends() {
+    let kernel = process_kernel("process-exit-close").await;
+    let pid = kernel.pid().expect("child pid");
+    cell(&kernel, "exit", "process.exit(2)").await;
+    // close() returns after the kernel actor has observed the child's exit.
+    kernel.close().await.expect("close");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
 #[test]
