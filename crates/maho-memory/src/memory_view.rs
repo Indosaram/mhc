@@ -179,7 +179,7 @@ pub fn lock_target(repo: &Path, raw: &str) -> Result<LockTarget, String> {
             "{raw} is outside the memory repository's .git directory"
         ));
     }
-    let path = parent.join(&name);
+    let path = parent.join(name);
     let metadata =
         std::fs::symlink_metadata(&path).map_err(|_| format!("{raw}: no such lock file"))?;
     if metadata.file_type().is_symlink() {
