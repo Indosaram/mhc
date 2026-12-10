@@ -47,6 +47,7 @@ members = [
     "crates/maho-agent-home",
     "crates/maho-onboarding",
     "crates/maho-context-files",
+    "crates/maho-ulw-loop",
     "crates/builtins/maho-ext-account",
     "crates/builtins/maho-ext-anthropic-bash",
     "crates/builtins/maho-ext-anthropic-subscription",

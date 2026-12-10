@@ -1,0 +1,21 @@
+[package]
+name = "maho-ulw-loop"
+description = "ulw-loop state machine behind `mhc ulw-loop`: session-scoped goal plans with criteria, evidence, steering, validation batches and a quality gate, stored as immutable revisions under .omo/ulw-loop/<session-id>/."
+version.workspace = true
+edition.workspace = true
+publish = false
+license = "MIT"
+
+[dependencies]
+chrono = { workspace = true, features = ["clock", "std"] }
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
