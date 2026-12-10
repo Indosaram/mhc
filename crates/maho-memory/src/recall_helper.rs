@@ -206,6 +206,26 @@ pub fn notes_of(store: &MemoryStore, qualify: Option<&str>) -> Vec<Note> {
         .collect()
 }
 
+/// [`notes_of`] without the notes that restate a line the store's owner asked memory to forget
+/// (`session-policy.md` §10.6). A store whose suppressions cannot be read offers no note: the
+/// advisor must not point at what it cannot filter.
+fn unsuppressed_notes(store: &MemoryStore, qualify: Option<&str>) -> Vec<Note> {
+    let suppressions = match crate::owner_requests::Suppressions::load(store) {
+        Ok(suppressions) => suppressions,
+        Err(error) => {
+            crate::engine::warn(&format!(
+                "memory advisor: hints withheld, the owner suppressions cannot be read: {error}"
+            ));
+            return Vec::new();
+        }
+    };
+    let mut notes = notes_of(store, qualify);
+    notes.retain(|note| {
+        !suppressions.withholds(&note.description) && !suppressions.withholds(&note.body)
+    });
+    notes
+}
+
 fn documents(notes: &[Note]) -> Vec<RecallDocument> {
     notes
         .iter()
@@ -1046,12 +1066,12 @@ impl Advisor {
         let advisor = Arc::clone(self);
         Some(Box::pin(async move {
             let _slot = slot;
-            let mut notes = notes_of(&request.store, None);
+            let mut notes = unsuppressed_notes(&request.store, None);
             surfaced.extend(ledger_surfaced(&request.store, &request.session, &notes));
             if settings.project_recall {
                 for identity in advisor.recent_projects(&request.session) {
                     let store = MemoryStore::new(&advisor.root, &identity);
-                    notes.extend(notes_of(&store, Some(&identity)));
+                    notes.extend(unsuppressed_notes(&store, Some(&identity)));
                 }
             }
             let mut texts = texts;
@@ -1764,6 +1784,44 @@ mod tests {
         assert!(ledger_surfaced(&store, "s2", &notes).is_empty());
         advisor.on_compact("s1", Some(&store));
         assert!(ledger_surfaced(&store, "s1", &notes).is_empty());
+    }
+
+    #[test]
+    fn a_note_containing_a_forgotten_line_is_never_offered_to_the_helper() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        for (name, body) in [
+            ("hosts", "We always say: Deploy to host A on Fridays.\n"),
+            ("build", "Run the tests with scripts/verify-local.sh.\n"),
+        ] {
+            std::fs::write(
+                store.paths.repo.join(format!("notes/{name}.md")),
+                format!("---\ndescription: a note about {name}\n---\n{body}"),
+            )
+            .expect("note");
+        }
+        store
+            .commit_paths(
+                &["notes/hosts.md".to_owned(), "notes/build.md".to_owned()],
+                "notes",
+            )
+            .expect("commit");
+        crate::owner_requests::handle(
+            crate::owner_requests::FORGET_REQUEST,
+            &store,
+            "owner",
+            false,
+            json!({"sourceId": "f1", "text": "Deploy to host A on Fridays."}),
+        )
+        .expect("forget");
+        let keys: Vec<String> = unsuppressed_notes(&store, None)
+            .into_iter()
+            .map(|note| note.key)
+            .collect();
+        assert!(keys.contains(&"notes/build.md".to_owned()), "{keys:?}");
+        assert!(!keys.contains(&"notes/hosts.md".to_owned()), "{keys:?}");
     }
 
     #[tokio::test]
