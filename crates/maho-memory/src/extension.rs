@@ -13,12 +13,16 @@
 use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
 use crate::engine_session::Engine;
 use crate::engine_tools;
+use crate::kibitzer::DeliveryVia;
 use crate::legacy::{ImportOptions, import};
 use crate::recall::{RecallOptions, RecallResult};
+use crate::recall_helper::{Advisor, Delivery, Settings as AdvisorSettings};
 use crate::store::{RememberOptions, Store};
 use maho_ext_api::{
-    BeforeAgentStartEventResult, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    BeforeAgentStartEventResult, CustomMessage, DeliverAs, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionContext, ExtensionEvent, InputDisposition, InputSource,
+    NotificationType, SendMessageOptions, ToolCall, ToolContent, ToolDefinition, ToolError,
+    ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -699,7 +703,7 @@ impl Extension for MemoryExtension {
                         && recalled
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(session);
+                            .insert(session.clone());
                     let mut blocks = Vec::new();
                     let mut details = json!({});
                     if first
@@ -713,6 +717,25 @@ impl Extension for MemoryExtension {
                     if let Some(notes) = engine_turn.recall {
                         blocks.push(notes);
                         details["notes"] = json!(true);
+                    }
+                    if !event.preview && event.trigger == "prompt" {
+                        let advisor = engine.advisor();
+                        if let Some((_, config)) = engine.bound_store(&session) {
+                            advisor.on_prompt(
+                                &session,
+                                &event.prompt,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                        }
+                        if let Some(delivery) = advisor.drain_for_prompt(&session) {
+                            blocks.push(crate::recall_helper::recall_text(&delivery.nudges));
+                            details["nudges"] = json!(delivery.nudges.len());
+                            append_entry(
+                                &sender,
+                                crate::recall_helper::NUDGED_ENTRY,
+                                delivery.entry(),
+                            );
+                        }
                     }
                     let message = (!blocks.is_empty()).then(|| CustomMessage {
                         custom_type: RECALL_MESSAGE_TYPE.into(),
@@ -730,12 +753,19 @@ impl Extension for MemoryExtension {
         );
         if engine.is_on() {
             let settle_engine = Arc::clone(&engine);
+            let settle_sender = Arc::clone(&sender);
             api.on(
                 EventKind::AgentSettled,
                 Arc::new(move |_, ctx| {
                     let engine = Arc::clone(&settle_engine);
+                    let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
                         engine.on_settled(ctx);
+                        let advisor = engine.advisor();
+                        if let Some(delivery) = advisor.on_settled(ctx.session_manager.session_id())
+                        {
+                            send_delivery(&advisor, &sender, &delivery);
+                        }
                         Ok(EventResult::None)
                     })
                 }),
@@ -747,6 +777,14 @@ impl Extension for MemoryExtension {
                     let engine = Arc::clone(&compact_engine);
                     Box::pin(async move {
                         engine.on_compact(ctx, event);
+                        if let ExtensionEvent::SessionCompact(
+                            maho_ext_api::SessionCompactEvent::Accepted { .. },
+                        ) = event
+                        {
+                            engine
+                                .advisor()
+                                .on_compact(ctx.session_manager.session_id());
+                        }
                         Ok(EventResult::None)
                     })
                 }),
@@ -757,15 +795,166 @@ impl Extension for MemoryExtension {
                 Arc::new(move |_, ctx| {
                     let engine = Arc::clone(&shutdown_engine);
                     Box::pin(async move {
+                        engine
+                            .advisor()
+                            .on_shutdown(ctx.session_manager.session_id());
                         engine.on_shutdown(ctx);
                         Ok(EventResult::None)
                     })
                 }),
             );
+            let input_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::Input,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&input_engine);
+                    Box::pin(async move {
+                        if let ExtensionEvent::Input(input) = event {
+                            engine.on_input(
+                                ctx,
+                                &input.input_id,
+                                input.source != InputSource::Extension,
+                            );
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let disposition_engine = Arc::clone(&engine);
+            let disposition_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::InputDisposition,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&disposition_engine);
+                    let sender = Arc::clone(&disposition_sender);
+                    Box::pin(async move {
+                        if let ExtensionEvent::InputDisposition {
+                            input_id,
+                            disposition,
+                        } = event
+                        {
+                            let accepted = matches!(
+                                disposition,
+                                InputDisposition::Started | InputDisposition::Queued
+                            );
+                            engine.on_disposition(ctx, &sender, input_id, accepted);
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let call_engine = Arc::clone(&engine);
+            let call_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::ToolCall,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&call_engine);
+                    let sender = Arc::clone(&call_sender);
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::ToolCall(call) = event
+                            && let Some((store, config)) = engine.bound_store(session)
+                        {
+                            let advisor = engine.advisor();
+                            let touched = advisor.on_tool_call(
+                                session,
+                                &call.tool_call_id,
+                                &call.tool_name,
+                                &call.input,
+                                &store.identity,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                            if let Some(touched) = touched {
+                                let notice = advisor.project_notice(&touched);
+                                let steer = SendMessageOptions {
+                                    trigger_turn: false,
+                                    deliver_as: Some(DeliverAs::Steer),
+                                };
+                                if let Err(error) = sender.send_message(notice, steer) {
+                                    maho_ext_api::diagnostic(&format!(
+                                        "memory project notice: {}",
+                                        error.message
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let turn_engine = Arc::clone(&engine);
+            let turn_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::TurnEnd,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&turn_engine);
+                    let sender = Arc::clone(&turn_sender);
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::TurnEnd { message, .. } = event
+                            && let Some(assistant) = message.as_assistant()
+                            && let Some((_, config)) = engine.bound_store(session)
+                        {
+                            let text: String = assistant
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    maho_ext_api::ContentBlock::Text(text) => {
+                                        Some(text.text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            engine.advisor().on_assistant(
+                                session,
+                                &text,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                        }
+                        start_wake(&engine, &sender, ctx);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let result_engine = Arc::clone(&engine);
+            let result_sender = Arc::clone(&sender);
             api.on(
                 EventKind::ToolResult,
-                Arc::new(|event, ctx| {
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&result_engine);
+                    let sender = Arc::clone(&result_sender);
                     Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::ToolResult(result) = event
+                            && let Some((_, config)) = engine.bound_store(session)
+                        {
+                            let output: String = result
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    ToolContent::Text { text, .. } => Some(text.as_str()),
+                                    ToolContent::Image { .. } => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let gate = crate::kibitzer::ToolResultGate {
+                                has_pending_messages: ctx.has_pending_messages().unwrap_or(true),
+                                is_idle: ctx.is_idle(),
+                            };
+                            let advisor = engine.advisor();
+                            if let Some(delivery) = advisor.on_tool_result(
+                                session,
+                                &result.tool_call_id,
+                                &result.tool_name,
+                                &output,
+                                gate,
+                                &AdvisorSettings::from_config(&config),
+                            ) {
+                                send_delivery(&advisor, &sender, &delivery);
+                            }
+                            start_wake(&engine, &sender, ctx);
+                        }
                         if let ExtensionEvent::ToolResult(result) = event
                             && result.tool_name == engine_tools::APPLY_PATCH_TOOL
                             && !result.is_error
@@ -872,6 +1061,82 @@ impl Extension for MemoryExtension {
     }
 }
 
+fn append_entry(sender: &ExtensionApi, kind: &str, data: Value) {
+    if let Err(error) = sender.append_entry(kind, Some(data)) {
+        maho_ext_api::diagnostic(&format!("memory {kind}: {}", error.message));
+    }
+}
+
+/// Send an advisor delivery: a steer between tool calls, or a turn-starting wake message.
+fn send_delivery(advisor: &Advisor, sender: &ExtensionApi, delivery: &Delivery) {
+    let options = match delivery.via {
+        DeliveryVia::Steer => SendMessageOptions {
+            trigger_turn: false,
+            deliver_as: Some(DeliverAs::Steer),
+        },
+        DeliveryVia::Wake | DeliveryVia::Prompt => SendMessageOptions {
+            trigger_turn: true,
+            deliver_as: None,
+        },
+    };
+    let sent = sender.send_message(delivery.message(), options);
+    advisor.delivered(delivery, sent.is_ok());
+    match sent {
+        Ok(()) => append_entry(sender, crate::recall_helper::NUDGED_ENTRY, delivery.entry()),
+        Err(error) => maho_ext_api::diagnostic(&format!("memory advisor: {}", error.message)),
+    }
+}
+
+/// Start the advisor's helper for this session when it may wake (`memory-surface.md` §6.3).
+fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionContext) {
+    let session = ctx.session_manager.session_id().to_owned();
+    let Some((store, config)) = engine.bound_store(&session) else {
+        return;
+    };
+    let settings = AdvisorSettings::from_config(&config);
+    if !settings.enabled || ctx.session_manager.is_child_session() {
+        return;
+    }
+    let advisor = engine.advisor();
+    let model = match crate::recall_helper::resolve_model(
+        &ctx.model_registry,
+        ctx.model.as_ref(),
+        &config,
+        &settings,
+        &ctx.cwd,
+    ) {
+        Ok(model) => model,
+        Err(cause) => {
+            if let Some(data) = advisor.unavailable(&session, &settings.category, &cause) {
+                append_entry(sender, crate::recall_helper::UNAVAILABLE_ENTRY, data);
+            }
+            return;
+        }
+    };
+    let request = crate::recall_helper::WakeRequest {
+        session: session.clone(),
+        store,
+        config,
+        model,
+        entries: crate::engine_session::entries_of(ctx),
+    };
+    let Some(wake) = advisor.begin_wake(request, false) else {
+        return;
+    };
+    let task_advisor = Arc::clone(&advisor);
+    let task_sender = Arc::clone(sender);
+    let task = tokio::spawn(async move {
+        let report = wake.await;
+        if let Some(gate) = report.gate {
+            append_entry(&task_sender, crate::recall_helper::GATE_ENTRY, gate);
+        }
+        if let Some(delivery) = report.delivery {
+            send_delivery(&task_advisor, &task_sender, &delivery);
+        }
+    });
+    advisor.track(&session, task.abort_handle());
+}
+
 fn session_of(call: &ToolCall<'_>) -> String {
     call.context
         .map(|context| context.session_manager().session_id().to_owned())
@@ -904,9 +1169,16 @@ pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDe
                 let (store, config) = engine.store_for(&session).ok_or_else(|| {
                     ToolError::Message("Persistent memory is not available.".into())
                 })?;
-                let outcome = engine_tools::apply_patch(&store, &patch, message.as_deref())
-                    .await
-                    .map_err(ToolError::Message)?;
+                let (turn, trailers) = engine.save_trailers(&session);
+                let outcome = engine_tools::apply_patch_with_trailers(
+                    &store,
+                    &patch,
+                    message.as_deref(),
+                    &trailers,
+                )
+                .await
+                .map_err(ToolError::Message)?;
+                engine.saved(&session, turn);
                 let (write_notice, soul_notice) = engine_tools::notices(&config);
                 Ok(text_result(
                     outcome.render(soul_notice),

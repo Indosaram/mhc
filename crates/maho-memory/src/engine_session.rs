@@ -46,13 +46,16 @@ pub struct Engine {
     off_reason: Option<String>,
     warned_off: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    save_reminder: crate::save_reminder::SaveReminder,
+    advisor: Arc<crate::recall_helper::Advisor>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
     std::env::vars().collect()
 }
 
-fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
+/// The session's entries as JSON values with their `type` and `id`.
+pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
     ctx.session_manager
         .get_entries()
         .into_iter()
@@ -236,14 +239,81 @@ impl Engine {
         } else {
             None
         };
+        let root = crate::identity_layout::resolve_memory_root(&env, cwd);
         Self {
-            root: crate::identity_layout::resolve_memory_root(&env, cwd),
+            advisor: Arc::new(crate::recall_helper::Advisor::new(&root, cwd, view)),
+            root,
             cwd: cwd.to_path_buf(),
             view: view.clone(),
             off_reason,
             warned_off: AtomicBool::new(false),
             sessions: Mutex::default(),
+            save_reminder: crate::save_reminder::SaveReminder::new(),
         }
+    }
+
+    /// The mid-task advisor (`memory-surface.md` §6).
+    pub fn advisor(&self) -> Arc<crate::recall_helper::Advisor> {
+        Arc::clone(&self.advisor)
+    }
+
+    /// The store and config of a session that is already bound.
+    pub fn bound_store(&self, session: &str) -> Option<(MemoryStore, EngineConfig)> {
+        self.cached(session)
+            .map(|state| (state.store.clone(), state.config.clone()))
+    }
+
+    /// An input arrived; a person's input counts toward the save reminder (§7).
+    pub fn on_input(&self, ctx: &ExtensionContext, input_id: &str, from_person: bool) {
+        if !self.is_on() || !from_person {
+            return;
+        }
+        self.save_reminder.on_input(
+            ctx.session_manager.session_id(),
+            &entries_of(ctx),
+            input_id,
+            from_person,
+        );
+    }
+
+    /// The disposition of an input: an accepted person input is persisted as an
+    /// `omo-memory:accepted-turns` entry (§7).
+    pub fn on_disposition(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+        input_id: &str,
+        accepted: bool,
+    ) {
+        let session = ctx.session_manager.session_id();
+        if let Some(data) = self
+            .save_reminder
+            .on_disposition(session, input_id, accepted)
+            && let Err(error) =
+                sender.append_entry(crate::save_reminder::ACCEPTED_TURNS_ENTRY, Some(data))
+        {
+            crate::engine::warn(&format!("memory turn count: {}", error.message));
+        }
+    }
+
+    /// The trailers a `memory_apply_patch` commit in `session` carries, and the turn it records.
+    pub fn save_trailers(&self, session: &str) -> (u64, Vec<String>) {
+        let turn = self.save_reminder.turns(session);
+        if session.is_empty() {
+            return (turn, Vec::new());
+        }
+        (
+            turn,
+            vec![
+                format!("{}: {session}", crate::save_reminder::SESSION_TRAILER),
+                format!("{}: {turn}", crate::save_reminder::TURN_TRAILER),
+            ],
+        )
+    }
+
+    /// A `memory_apply_patch` commit landed: the save reminder's count restarts.
+    pub fn saved(&self, session: &str, turn: u64) {
+        self.save_reminder.on_saved(session, turn);
     }
 
     pub fn is_on(&self) -> bool {
@@ -346,11 +416,27 @@ impl Engine {
         let reminder = if preview {
             None
         } else {
-            let mut reminders = state
-                .reminders
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            crate::engine_prompt::due_reminder(store, &mut reminders)
+            let repo_reminder = {
+                let mut reminders = state
+                    .reminders
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                crate::engine_prompt::due_reminder(store, &mut reminders)
+            };
+            let save_line = (trigger == "prompt")
+                .then(|| {
+                    self.save_reminder.due_line(
+                        ctx.session_manager.session_id(),
+                        &entries,
+                        store,
+                        &state.config,
+                    )
+                })
+                .flatten();
+            match (repo_reminder, save_line) {
+                (Some(repo), Some(save)) => Some(format!("{repo}\n\n{save}")),
+                (repo, save) => repo.or(save),
+            }
         };
         let now = chrono::Utc::now().timestamp_millis();
         match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
