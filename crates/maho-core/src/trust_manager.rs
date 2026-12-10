@@ -325,6 +325,18 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
         return true;
     }
 
+    // Claude Code project commands and skills become prompts, so they need the trust prompt too.
+    // In the home directory `.claude` is the user's own Claude directory, not a project's.
+    if current_dir != home_dir {
+        let claude_dir = Path::new(&current_dir).join(".claude");
+        if ["commands", "skills"]
+            .iter()
+            .any(|entry| claude_dir.join(entry).is_dir())
+        {
+            return true;
+        }
+    }
+
     loop {
         let agents_skills_dir = PathBuf::from(&current_dir)
             .join(".agents")
@@ -831,6 +843,30 @@ mod tests {
 
         std::fs::create_dir_all(std::path::Path::new(&cwd).join(".agents/skills")).expect("mkdir");
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    #[test]
+    fn claude_project_commands_or_skills_require_trust() {
+        // Given a project with only a Claude Code commands (then skills) directory
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".claude")).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // When the commands directory exists, then the project needs trust
+        std::fs::create_dir_all(project.join(".claude/commands")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+        std::fs::remove_dir_all(project.join(".claude/commands")).expect("remove");
+
+        // When only the skills directory exists, then the project needs trust
+        std::fs::create_dir_all(project.join(".claude/skills")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // The user's own ~/.claude in the home directory is not a project resource
+        std::fs::create_dir_all(tmp.path().join(".claude/commands")).expect("mkdir");
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
     }
 
     #[test]

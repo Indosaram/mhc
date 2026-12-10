@@ -8,17 +8,21 @@
 //! - the `disabled_skills` denylist from `omo.jsonc` ([`disabled_skills`], [`filter_prompt`]);
 //! - the `skill` tool ([`run_skill_tool`]), which loads a skill or a file inside it, with the
 //!   path rules of oh-my-pi's `skill://` protocol;
-//! - the `/skill` command ([`list_text`], [`detail_text`]).
+//! - the `/skill` command ([`list_text`], [`detail_text`]);
+//! - Claude Code compatibility ([`claude_commands`]): `.claude/commands` Markdown commands,
+//!   installed Claude Code plugins' commands and skills, and the Claude skill roots.
 //!
 //! See `PROVENANCE.md` for the MIT sources.
 
 mod bare_command;
+pub mod claude_commands;
 mod extension;
 mod prompt;
 pub mod root;
 mod tool;
 
 pub use bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+pub use claude_commands::ClaudeCompatExtension;
 pub use extension::SkillsExtension;
 pub use prompt::filter_prompt;
 pub use root::{
