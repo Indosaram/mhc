@@ -20,6 +20,7 @@ use crate::facts_lane::{FactsOutcome, ModelFuture, RunningGuard, TextModel};
 use crate::reflection_lane::{ProcessChild, RunReport};
 use crate::reflection_machine::DreamOrigin;
 use crate::reminders::RemindersState;
+use crate::write_guard::{self, SessionRole};
 
 /// What the engine adds to one turn.
 #[derive(Debug, Default)]
@@ -46,6 +47,7 @@ pub struct Engine {
     off_reason: Option<String>,
     warned_off: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
+    role: Arc<SessionRole>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
@@ -243,11 +245,30 @@ impl Engine {
             off_reason,
             warned_off: AtomicBool::new(false),
             sessions: Mutex::default(),
+            role: Arc::default(),
         }
+    }
+
+    /// The engine of a session with this role (`session-policy.md` §4).
+    #[must_use]
+    pub fn with_role(mut self, role: Arc<SessionRole>) -> Self {
+        self.role = role;
+        self
     }
 
     pub fn is_on(&self) -> bool {
         self.off_reason.is_none()
+    }
+
+    /// The memory root every identity lives under.
+    pub fn memory_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether the facts and reflection lanes may take this session's transcript: never in a
+    /// recall-only session (§4.6).
+    pub fn lanes_allowed(&self) -> bool {
+        !self.role.memory_denied()
     }
 
     fn warn_off_once(&self, ctx: &ExtensionContext) {
@@ -281,7 +302,24 @@ impl Engine {
         if let Some(state) = self.cached(&session) {
             return Ok(state);
         }
-        let bound = bound_identity(entries.iter(), &self.root);
+        self.bind(
+            &session,
+            bound_identity(entries.iter(), &self.root),
+            append,
+            false,
+        )
+    }
+
+    /// Open the store of `bound` (else this directory's identity) for `session`. With a sender the
+    /// session is cached and a binding entry is appended when it had none or when `record` asks for
+    /// one; a recall-only session's binding carries the denial marker (§4.2).
+    fn bind(
+        &self,
+        session: &str,
+        bound: Option<String>,
+        append: Option<&maho_ext_api::ExtensionApi>,
+        record: bool,
+    ) -> Result<Arc<SessionState>, String> {
         let identity = bound
             .clone()
             .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
@@ -299,17 +337,73 @@ impl Engine {
         let Some(sender) = append else {
             return Ok(state);
         };
-        if bound.is_none() {
-            let data = binding_data(&state.store, chrono::Utc::now().timestamp_millis());
+        if record || bound.is_none() {
             sender
-                .append_entry(BINDING_ENTRY_TYPE, Some(data))
+                .append_entry(
+                    BINDING_ENTRY_TYPE,
+                    Some(self.binding_entry_data(&state.store)),
+                )
                 .map_err(|error| error.message)?;
         }
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(session, Arc::clone(&state));
+            .insert(session.to_owned(), Arc::clone(&state));
         Ok(state)
+    }
+
+    /// The data of a new binding entry: a recall-only session's carries the denial marker.
+    fn binding_entry_data(&self, store: &MemoryStore) -> Value {
+        let mut data = binding_data(store, chrono::Utc::now().timestamp_millis());
+        if self.role.memory_denied() {
+            write_guard::mark_binding(&mut data);
+        }
+        data
+    }
+
+    /// `session_start`: a binding recorded as recall-only makes the session recall-only, and a
+    /// restricted session binds now, recording a fresh binding entry for this open instead of
+    /// waiting for the first turn (§4.2). Returns the identity the session is bound to, if any.
+    pub fn on_session_start(
+        &self,
+        ctx: &ExtensionContext,
+        sender: &maho_ext_api::ExtensionApi,
+    ) -> Result<Option<String>, String> {
+        let entries = entries_of(ctx);
+        if write_guard::binding_denies(&entries) {
+            self.role.deny_memory_writes();
+        }
+        let bound = bound_identity(entries.iter(), &self.root);
+        if !self.is_on() || !self.role.restricted() {
+            return Ok(bound);
+        }
+        let session = ctx.session_manager.session_id().to_owned();
+        let state = self.bind(&session, bound, Some(sender), true)?;
+        Ok(Some(state.store.identity.clone()))
+    }
+
+    /// The store an owner request in `session` acts on, binding the session the way its first turn
+    /// would when it is not bound yet (`session-policy.md` §9).
+    pub fn owner_store(
+        &self,
+        session: &str,
+        bound: Option<String>,
+        sender: &maho_ext_api::ExtensionApi,
+    ) -> Result<MemoryStore, String> {
+        if let Some(reason) = &self.off_reason {
+            return Err(if reason.is_empty() {
+                "the memory engine is off inside a memory lane".to_owned()
+            } else {
+                reason.clone()
+            });
+        }
+        if let Some(state) = self.cached(session) {
+            return Ok(state.store.clone());
+        }
+        Ok(self
+            .bind(session, bound, Some(sender), false)?
+            .store
+            .clone())
     }
 
     /// Projection, reminder and note recall for one `before_agent_start` (§4, §6).
@@ -379,8 +473,17 @@ impl Engine {
                         NotificationType::Warning,
                     );
                 }
-                additions.system_prompt =
-                    Some(crate::engine_prompt::place(system_prompt, &projected.block));
+                let placed = crate::engine_prompt::place(system_prompt, &projected.block);
+                if !preview
+                    && let Err(error) = crate::owner_requests::mark_applied(
+                        store,
+                        ctx.session_manager.session_id(),
+                        &placed,
+                    )
+                {
+                    crate::engine::warn(&format!("memory owner receipts: {error}"));
+                }
+                additions.system_prompt = Some(placed);
             }
             Err(error) => ctx.ui.notify(
                 &format!("Memory projection: {error}"),
@@ -500,6 +603,9 @@ impl Engine {
 
     /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1).
     pub fn on_settled(&self, ctx: &ExtensionContext) {
+        if !self.lanes_allowed() {
+            return;
+        }
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
             return;
         };
@@ -545,6 +651,9 @@ impl Engine {
         else {
             return;
         };
+        if !self.lanes_allowed() {
+            return;
+        }
         if let Some(state) = self.cached(ctx.session_manager.session_id()) {
             crate::reflection_lane::note_compaction(&state.store, ctx.session_manager.session_id());
         }
@@ -552,6 +661,9 @@ impl Engine {
 
     /// `session_shutdown`: one last extraction and, when configured, a detached dream (§7.1, §8.3).
     pub fn on_shutdown(&self, ctx: &ExtensionContext) {
+        if !self.lanes_allowed() {
+            return;
+        }
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
             return;
         };
@@ -829,6 +941,42 @@ mod tests {
             shutdown_handoff(&store, &config, dir.path(), "s1", &[], None),
             None
         );
+    }
+
+    fn denied_role() -> Arc<SessionRole> {
+        let role = Arc::new(SessionRole::default());
+        role.deny_memory_writes();
+        role
+    }
+
+    #[test]
+    fn m6_only_a_recall_only_binding_carries_the_denial_marker() {
+        // Given one store and two engines, one recall-only
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        let view = serde_json::json!({});
+        let denied = Engine::new(dir.path(), &view).with_role(denied_role());
+        let open = Engine::new(dir.path(), &view);
+        // When each builds the data of a binding entry
+        let marked = denied.binding_entry_data(&store);
+        let plain = open.binding_entry_data(&store);
+        // Then only the recall-only binding is marked, and both name the identity
+        assert_eq!(marked["memoryWrite"], "deny");
+        assert!(plain.get("memoryWrite").is_none());
+        assert_eq!(marked["identity"], "proj-12345678");
+        assert_eq!(plain["identity"], "proj-12345678");
+    }
+
+    #[test]
+    fn m8_a_recall_only_engine_gates_every_lane_hook() {
+        // Given a recall-only engine and an unrestricted one
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let denied = Engine::new(dir.path(), &view).with_role(denied_role());
+        let open = Engine::new(dir.path(), &view);
+        // When / Then: settle, compaction and shutdown hand-offs are closed for the first only
+        assert!(!denied.lanes_allowed());
+        assert!(open.lanes_allowed());
     }
 
     #[test]

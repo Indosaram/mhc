@@ -123,6 +123,17 @@ memory engine next to the `retain`/`recall` tools:
   `mhc memory run-lane --identity <id>` runs a reserved run in the foreground.
 - **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
   when one exists and `memory.sync.enabled` is on.
+- **Recall-only sessions.** A session opened with `context.memory_write = "deny"` keeps
+  `recall`, `memory_get` and `memory_search` but not `retain`, `memory_forget` or
+  `memory_apply_patch`; `write`/`edit` are refused under the memory root and the mnemopi data
+  directory, `/memory` keeps only `status`, `stats`, `engine` and `search`, `/reflect` and
+  `/dream` are refused, and no facts or reflection run reads the session.
+- **Owner requests.** A supervisor teaches, forgets and corrects memory with the
+  `memory_receipts`, `memory_forget` and `memory_correct` extension requests. Taught items are
+  committed under `system/owner/`; receipts and suppressed lines are kept in
+  `runtime/owner-receipts.jsonl` and `runtime/suppressions.jsonl`, and the facts and reflection
+  runs never write a suppressed line back. A forget is not erasure: git history, those runtime
+  files and existing session transcripts still contain the text.
 
 `/memory engine` and `mhc memory status` show the identity, store and state.
 
