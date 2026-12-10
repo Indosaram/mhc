@@ -803,3 +803,54 @@ fn t26_context_without_token_count_shows_placeholder() {
     assert!(!heading.starts_with("CONTEXT 0"), "{heading}");
     assert!(rows.iter().any(|r| r.contains("measuring")));
 }
+
+#[tokio::test]
+async fn t27_wired_usage_and_memory_readers_render_their_sections() {
+    // given a panel with the subscription usage mapping and a memory reader wired in
+    let home = tempfile::tempdir().expect("tempdir");
+    let (host, _rx) = TestHost::new(repo_git("", String::new()));
+    let mut panel_env = env(home.path());
+    panel_env.usage = Some(Arc::new(|provider: Option<String>| {
+        let accounts = vec![maho_core::subscription_limits::limit_store::AccountLimits {
+            provider: "anthropic".into(),
+            account: "default".into(),
+            windows: vec![maho_core::subscription_limits::limit_windows::LimitWindow {
+                id: "claude:5h".into(),
+                label: "5h".into(),
+                window_minutes: Some(300),
+                used_percent: 41.0,
+                resets_at: None,
+            }],
+            reported_at: "2026-12-10T12:00:00Z".into(),
+            plan: None,
+            error: None,
+        }];
+        let windows = maho_side_panel::usage::usage_windows(
+            &accounts,
+            provider.as_deref(),
+            chrono::Utc::now(),
+        );
+        Box::pin(async move { windows }) as HostFuture<Option<Vec<sections::UsageWindow>>>
+    }));
+    panel_env.memory = Some(Arc::new(|| {
+        Some(sections::MemoryInfo {
+            identity: "repo-1a2b3c4d".into(),
+            rows: vec!["HEAD 0badf00d · 0 uncommitted".into()],
+        })
+    }));
+    let mut settings = enabled();
+    settings.sections.usage = true;
+    let panel = Panel::new(host.clone(), settings, panel_env);
+    panel.start();
+    // when usage and memory are refreshed
+    panel.refresh_usage().await;
+    panel.refresh_memory(true);
+    // then both sections are rendered
+    let rows = sections::compose(&panel.view(), 60, &plain);
+    assert!(rows.iter().any(|r| r.starts_with("USAGE")), "{rows:?}");
+    assert!(rows.iter().any(|r| r.starts_with("5h ") && r.contains("41%")), "{rows:?}");
+    assert!(
+        rows.iter().any(|r| r.contains("MEMORY repo-1a2b3c4d")),
+        "{rows:?}"
+    );
+}

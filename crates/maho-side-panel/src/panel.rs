@@ -60,8 +60,9 @@ pub trait PanelHost: Send + Sync {
 
 /// Reads the memory store status (`None` = nothing resolves).
 pub type MemoryReader = Arc<dyn Fn() -> Option<MemoryInfo> + Send + Sync>;
-/// Reads plan usage windows (`None` = missing credentials or a failed poll).
-pub type UsageReader = Arc<dyn Fn() -> HostFuture<Option<Vec<UsageWindow>>> + Send + Sync>;
+/// Reads plan usage windows for the session's current model provider (`None` = no account data).
+pub type UsageReader =
+    Arc<dyn Fn(Option<String>) -> HostFuture<Option<Vec<UsageWindow>>> + Send + Sync>;
 
 /// Session facts fixed at session start.
 #[derive(Clone, Default)]
@@ -501,8 +502,17 @@ impl Panel {
         let Some(reader) = self.env.usage.clone() else {
             return;
         };
-        let generation = self.lock().generation;
-        let windows = reader().await.unwrap_or_default();
+        let (generation, provider) = {
+            let st = self.lock();
+            let provider = st
+                .facts
+                .model_id
+                .as_deref()
+                .and_then(|model| model.split_once('/'))
+                .map(|(provider, _)| provider.to_owned());
+            (st.generation, provider)
+        };
+        let windows = reader(provider).await.unwrap_or_default();
         let mut st = self.lock();
         if st.generation == generation && st.mounted.is_some() {
             st.usage = windows;

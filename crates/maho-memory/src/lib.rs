@@ -73,6 +73,7 @@ pub mod mcp;
 pub mod normalize;
 pub mod orphan_sweep;
 pub mod owner_requests;
+pub mod panel_status;
 pub mod paths;
 pub mod payload_cap;
 pub mod people_store;

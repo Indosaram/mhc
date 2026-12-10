@@ -638,6 +638,7 @@ impl DelegatedEndpoint {
             cwd: cwd.to_owned(),
             pid: std::process::id(),
             started_at: maho_gateway::store::now(),
+            ..Endpoint::default()
         })?;
         Ok(Self {
             store,

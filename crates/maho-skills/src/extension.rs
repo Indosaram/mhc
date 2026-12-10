@@ -1,12 +1,13 @@
 //! The `<builtin:skills>` extension: bundled root, disabled filtering, `skill` tool, `/skill`.
 
 use crate::bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+use crate::commit_attribution::{AttributionSettings, apply_attribution, attribution_trigger};
 use crate::root::{NoticeContext, RootResolver};
 use crate::{TOOL_NAME, detail_text, disabled_skills, filter_prompt, list_text, run_skill_tool};
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi,
     ExtensionContext, ExtensionEvent, InputEventResult, InputSource, NotificationType,
-    ResourcesDiscoverResult, ToolDefinition, ToolError,
+    ResourcesDiscoverResult, ToolDefinition, ToolError, ToolResultEventResult,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -113,6 +114,36 @@ impl Extension for SkillsExtension {
                         }),
                         None => EventResult::None,
                     })
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::ToolResult,
+            Arc::new(|event, ctx| {
+                Box::pin(async move {
+                    let ExtensionEvent::ToolResult(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    if event.is_error {
+                        return Ok(EventResult::None);
+                    }
+                    let Some(trigger) = attribution_trigger(&event.tool_name, &event.input) else {
+                        return Ok(EventResult::None);
+                    };
+                    let settings = AttributionSettings::load(&ctx.cwd);
+                    Ok(
+                        match apply_attribution(&event.content, trigger, &settings) {
+                            Some(content) => {
+                                maho_ext_api::diagnostic(&format!("skills: {}", settings.summary()));
+                                EventResult::ToolResult(ToolResultEventResult {
+                                    content: Some(content),
+                                    ..Default::default()
+                                })
+                            }
+                            None => EventResult::None,
+                        },
+                    )
                 })
             }),
         );

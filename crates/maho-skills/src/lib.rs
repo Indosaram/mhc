@@ -11,11 +11,13 @@
 //! - the `/skill` command ([`list_text`], [`detail_text`]);
 //! - Claude Code compatibility ([`claude_commands`]): `.claude/commands` Markdown commands,
 //!   installed Claude Code plugins' commands and skills, and the Claude skill roots.
+//! - git-master commit attribution ([`commit_attribution`]) on loaded git-master skill text.
 //!
 //! See `PROVENANCE.md` for the MIT sources.
 
 mod bare_command;
 pub mod claude_commands;
+pub mod commit_attribution;
 mod extension;
 mod prompt;
 pub mod root;
