@@ -16,8 +16,8 @@ use crate::steering::{
     ACT_ON_RECEIVED, Admission, RunEnd, Transcript, last_run_end, read_transcript, session_file,
 };
 use crate::summary::format_result;
-use crate::usage::{REFRESH_INTERVAL, UsageTracker};
 use crate::transport::SettledBatcher;
+use crate::usage::{REFRESH_INTERVAL, UsageTracker};
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -132,7 +132,10 @@ fn describe(options: &TaskOptions, task: &str) -> String {
         if summary.chars().count() <= SUMMARY_DESCRIPTION_CHARS {
             return summary;
         }
-        let mut cut: String = summary.chars().take(SUMMARY_DESCRIPTION_CHARS - 1).collect();
+        let mut cut: String = summary
+            .chars()
+            .take(SUMMARY_DESCRIPTION_CHARS - 1)
+            .collect();
         cut.push('\u{2026}');
         return cut;
     }
@@ -392,18 +395,33 @@ impl TaskManager {
         self.hold.send_modify(|held| {
             *held = Some(held.map_or(sequence, |current| current.max(sequence)));
         });
+        self.announce_active();
     }
 
     /// Ends the hold when `sequence` is not older than it; returns whether it ended. Queued runs
     /// start and the results kept during the hold go out together.
     pub fn release(&self, sequence: u64) -> bool {
-        self.hold.send_if_modified(|held| match *held {
+        let released = self.hold.send_if_modified(|held| match *held {
             Some(current) if sequence >= current => {
                 *held = None;
                 true
             }
             _ => false,
-        })
+        });
+        if released {
+            self.announce_active();
+        }
+        released
+    }
+
+    /// Tells the listeners about each active record: a hold change moves them between running or
+    /// queued and paused (task-integration.md §1.3) without any record write.
+    fn announce_active(&self) {
+        for record in self.options.state.load_all() {
+            if record.status.is_active() {
+                self.changed(&record);
+            }
+        }
     }
 
     /// Whether the owning session is held.
@@ -1807,6 +1825,30 @@ mod tests {
         assert_eq!(
             spec.tools.as_deref(),
             Some(&["read".to_owned(), "grep".to_owned()][..])
+        );
+    }
+
+    /// delegation-defaults.md §3.2: a `task_summary` stands in for a missing description (cut with
+    /// an ellipsis past 80 characters); without either the first line of the task is used.
+    #[test]
+    fn description_falls_back_to_the_summary_then_the_task() {
+        let options = |description: Option<&str>, summary: Option<&str>| TaskOptions {
+            description: description.map(str::to_owned),
+            task_summary: summary.map(str::to_owned),
+            ..TaskOptions::default()
+        };
+        let long = "s".repeat(120);
+        let from_summary = describe(&options(None, Some(&long)), "first line\nsecond");
+        assert_eq!(from_summary.chars().count(), SUMMARY_DESCRIPTION_CHARS);
+        assert!(from_summary.ends_with('\u{2026}'));
+        assert_eq!(describe(&options(None, Some("short")), "task"), "short");
+        assert_eq!(
+            describe(&options(Some("Fix login"), Some("short")), "task"),
+            "Fix login"
+        );
+        assert_eq!(
+            describe(&options(None, None), "first line\nsecond"),
+            "first line"
         );
     }
 

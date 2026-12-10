@@ -461,12 +461,15 @@ fn counted(record: &TaskRecord, session_id: &str) -> bool {
         && record.owner_kind != Some(OwnerKind::Workflow)
 }
 
-fn task_counts(status: TaskStatus) -> BackgroundTaskStatus {
+/// What one task adds to the footer value: an active task of a held session (task-integration.md
+/// §6) counts as paused instead of running or queued.
+fn task_counts(status: TaskStatus, held: bool) -> BackgroundTaskStatus {
     let mut counts = BackgroundTaskStatus {
         total: 1,
         ..BackgroundTaskStatus::default()
     };
     match status {
+        TaskStatus::Running | TaskStatus::Queued if held => counts.paused = 1,
         TaskStatus::Running => counts.running = 1,
         TaskStatus::Queued => counts.queued = 1,
         TaskStatus::Completed => counts.completed = 1,
@@ -480,6 +483,7 @@ fn task_counts(status: TaskStatus) -> BackgroundTaskStatus {
 /// until its run left the manager, which happens after its result was handed to the parent.
 pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapshot {
     let mut snapshot = ActivitySnapshot::default();
+    let held = manager.is_held();
     for record in manager.list() {
         if !counted(&record, session_id) {
             continue;
@@ -488,21 +492,14 @@ pub fn task_snapshot(manager: &TaskManager, session_id: &str) -> ActivitySnapsho
         if active || manager.live_here(&record.id) {
             snapshot.waiting.push(WakeItem {
                 id: record.id.clone(),
-                description: record.name.clone().unwrap_or_else(|| {
-                    record
-                        .description
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .to_owned()
-                }),
+                description: record.display_label().to_owned(),
                 started_at_ms: record.started_at_ms,
             });
         }
         snapshot.units.push(ActivityUnit {
+            counts: task_counts(record.status, held),
             id: record.id,
             active,
-            counts: task_counts(record.status),
         });
     }
     snapshot
@@ -534,7 +531,10 @@ impl ActivitySource for TaskActivity {
         self.unbind();
         let manager = self.scope.for_session(session_id).manager();
         let listener = unique_listener_key("task-activity");
-        manager.set_change_listener(&listener, Some(Arc::new(move |_record: &TaskRecord| changed())));
+        manager.set_change_listener(
+            &listener,
+            Some(Arc::new(move |_record: &TaskRecord| changed())),
+        );
         *lock(&self.bound) = Some(BoundManager {
             session_id: session_id.to_owned(),
             manager,
@@ -707,6 +707,7 @@ mod tests {
                     owner_session: Some(SESSION.to_owned()),
                     root_session: Some(SESSION.to_owned()),
                     owner_kind: None,
+                    options: Default::default(),
                 })
                 .expect("start")
         }
@@ -915,6 +916,19 @@ mod tests {
         assert_eq!(stopped[0]["activeCount"], 0);
     }
 
+    /// task-integration.md §6.2 test 6: the active tasks of a held session count as paused.
+    #[test]
+    fn held_tasks_count_as_paused() {
+        let running = task_counts(TaskStatus::Running, true);
+        assert_eq!((running.paused, running.running, running.total), (1, 0, 1));
+        let queued = task_counts(TaskStatus::Queued, true);
+        assert_eq!((queued.paused, queued.queued, queued.total), (1, 0, 1));
+        assert_eq!(
+            task_counts(TaskStatus::Completed, true),
+            task_counts(TaskStatus::Completed, false)
+        );
+    }
+
     #[test]
     fn window_opens_counts_members_and_settles() {
         let unit = |id: &str, active: bool, counts: BackgroundTaskStatus| ActivityUnit {
@@ -922,8 +936,8 @@ mod tests {
             active,
             counts,
         };
-        let running = task_counts(TaskStatus::Running);
-        let done = task_counts(TaskStatus::Completed);
+        let running = task_counts(TaskStatus::Running, false);
+        let done = task_counts(TaskStatus::Completed, false);
         let mut window = StatusWindow::default();
         assert_eq!(window.update(&[unit("old", false, done)]), None);
         let tally = window

@@ -2,7 +2,7 @@
 //! (`docs/cleanroom/specs/task-integration.md` §7.3).
 use crate::manager::TaskManager;
 use crate::record::{TaskRecord, now_ms};
-use crate::summary::{display_label, format_elapsed, format_spend};
+use crate::summary::{format_elapsed, format_spend};
 use crate::usage::REFRESH_INTERVAL;
 use maho_ext_api::{ToolContent, ToolError, ToolResult};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ pub type ProgressSink = Arc<dyn Fn(ToolResult) -> Result<(), ToolError> + Send +
 /// One line per child: label, status, elapsed time, turns, tool calls, spend and activity.
 pub fn progress_line(record: &TaskRecord, now: u64) -> String {
     let mut parts = vec![
-        display_label(record).to_owned(),
+        record.display_label().to_owned(),
         record.status.as_str().to_owned(),
         format_elapsed(now.saturating_sub(record.started_at_ms)),
         format!("turns:{}", record.turns.unwrap_or(0)),
@@ -43,7 +43,7 @@ pub fn progress_result(records: &[TaskRecord], now: u64) -> ToolResult {
         .map(|record| {
             json!({
                 "id": record.id,
-                "label": display_label(record),
+                "label": record.display_label(),
                 "agent": record.agent,
                 "status": record.status.as_str(),
                 "elapsed_ms": now.saturating_sub(record.started_at_ms),
@@ -174,6 +174,7 @@ mod tests {
                 owner_session: None,
                 root_session: None,
                 owner_kind: None,
+                options: Default::default(),
             })
             .expect("start");
         let seen: Arc<Mutex<Vec<(tokio::time::Instant, String)>>> = Arc::default();

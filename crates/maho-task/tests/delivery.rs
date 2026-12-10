@@ -180,6 +180,7 @@ fn background(dir: &Path, name: &str, task: &str) -> SpawnRequest {
         owner_session: Some(SESSION.to_owned()),
         root_session: Some(SESSION.to_owned()),
         owner_kind: None,
+        options: Default::default(),
     }
 }
 

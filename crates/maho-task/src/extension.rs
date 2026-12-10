@@ -2432,6 +2432,7 @@ mod tests {
             sender: Some(sender),
             steer: None,
             spend: Arc::default(),
+            runtime: None,
         })
     }
 
@@ -2441,11 +2442,8 @@ mod tests {
 
     fn info(dir: &Path, wait_budget: Option<f64>) -> CallInfo {
         CallInfo {
-            cwd: dir.to_path_buf(),
-            session_id: SESSION.to_owned(),
-            parent_model: None,
-            on_update: None,
             wait_budget,
+            ..CallInfo::plain(dir.to_path_buf(), SESSION)
         }
     }
 

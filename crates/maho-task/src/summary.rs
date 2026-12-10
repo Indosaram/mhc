@@ -181,16 +181,6 @@ pub fn status_line(record: &TaskRecord) -> String {
 /// Longest activity excerpt in a task row.
 pub const ROW_ACTIVITY_CHARS: usize = 50;
 
-/// The name a person knows the task by: its name, else its description, else its id.
-pub fn display_label(record: &TaskRecord) -> &str {
-    record
-        .name
-        .as_deref()
-        .filter(|name| !name.trim().is_empty())
-        .or_else(|| Some(record.description.as_str()).filter(|text| !text.trim().is_empty()))
-        .unwrap_or(record.id.as_str())
-}
-
 /// Elapsed time as `<s>s`, `<m>m<ss>s` or `<h>h<mm>m`.
 pub fn format_elapsed(ms: u64) -> String {
     let seconds = ms / 1_000;
@@ -222,7 +212,7 @@ fn route(record: &TaskRecord) -> (Option<String>, bool) {
 /// One detailed line per task for `/tasks` and `task_list` (task-integration.md §12.1); parts
 /// that are unknown are left out. `now_ms` is the clock for running tasks.
 pub fn task_row(record: &TaskRecord, now_ms: u64) -> String {
-    let label = display_label(record);
+    let label = record.display_label();
     let mut parts = vec![if label == record.id {
         label.to_owned()
     } else {

@@ -298,27 +298,22 @@ mod tests {
         assert_eq!(TaskSettings::from_view(None), TaskSettings::default());
     }
 
-    /// task-integration.md §16: the concurrency, re-attach, ttl and warning keys.
+    /// task-integration.md §16: the concurrency, ttl and warning keys.
     #[test]
     fn reads_task_integration_keys() {
         let defaults = TaskSettings::default();
         assert_eq!(defaults.global_concurrency, 8);
-        assert!(defaults.resume_children);
         assert_eq!(defaults.ttl, Duration::from_millis(86_400_000));
         assert!(defaults.warn_unavailable_categories);
         let view = json!({"task": {"global_concurrency": 1, "provider_concurrency": {"x": 1},
-            "model_concurrency": {"x/a": 2}, "reattach_on_reconcile": false, "ttl_ms": 1000,
+            "model_concurrency": {"x/a": 2}, "ttl_ms": 1000,
             "warnings": {"unavailable_categories": false}}});
         let settings = TaskSettings::from_view(Some(&view));
         assert_eq!(settings.global_concurrency, 1);
         assert_eq!(settings.provider_concurrency.get("x"), Some(&1));
         assert_eq!(settings.model_concurrency.get("x/a"), Some(&2));
-        assert!(!settings.resume_children);
         assert_eq!(settings.ttl, Duration::from_millis(1000));
         assert!(!settings.warn_unavailable_categories);
-        // `resume_children` wins over the alias.
-        let both = json!({"task": {"resume_children": true, "reattach_on_reconcile": false}});
-        assert!(TaskSettings::from_view(Some(&both)).resume_children);
     }
 
     /// task-integration.md §13 tests 3 and 4: the category key overrides the global switch.

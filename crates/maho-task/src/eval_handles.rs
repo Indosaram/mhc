@@ -6,7 +6,7 @@
 use crate::control;
 use crate::extension::TaskScope;
 use crate::manager::{TaskManager, unique_listener_key};
-use crate::record::{StateDir, TaskRecord, TaskStatus};
+use crate::record::{TaskRecord, TaskStatus};
 use maho_ext_api::{
     EvalHandleCallContext, EvalHandleCancelReceipt, EvalHandleError, EvalHandleHost,
     EvalHandleKind, EvalHandleOutcome, EvalHandleOutputRequest, EvalHandleOutputSnapshot,
@@ -216,96 +216,6 @@ impl EvalHandleUpdateStream for Merged {
             std::task::Poll::Pending
         }
     }
-}
-
-/// The text of `record`'s current run (spec §3.3), first source that has any: the child's
-/// session file rendered as plain lines, the final answer once settled, the stderr log tail.
-pub fn run_transcript(state: &StateDir, record: &TaskRecord) -> String {
-    if let Some(path) = crate::steering::session_file(&state.sessions_dir(), &record.session_id)
-        && let Ok(text) = std::fs::read_to_string(path)
-    {
-        let lines = render_session(&text, record.runs);
-        if !lines.is_empty() {
-            return lines.join("\n");
-        }
-    }
-    if !record.status.is_active() {
-        let answer = state.read_output(&record.id);
-        if !answer.is_empty() {
-            return answer;
-        }
-    }
-    state.read_log_tail(&record.id, 64 * 1024)
-}
-
-/// Plain lines of run `run` of a session file: assistant text, one line per tool call naming
-/// the tool, one line per failed tool result. Run `n` starts at the `n`-th user message (the
-/// last one when the file has fewer).
-fn render_session(text: &str, run: u32) -> Vec<String> {
-    let messages: Vec<Value> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-        .filter_map(|entry| entry.get("message").cloned())
-        .collect();
-    let users: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter(|(_, message)| message.get("role").and_then(Value::as_str) == Some("user"))
-        .map(|(index, _)| index)
-        .collect();
-    let wanted = usize::try_from(run.max(1) - 1).unwrap_or(usize::MAX);
-    let start = users
-        .get(wanted)
-        .or_else(|| users.last())
-        .map_or(0, |index| index + 1);
-    let mut lines = Vec::new();
-    for message in &messages[start.min(messages.len())..] {
-        match message.get("role").and_then(Value::as_str) {
-            Some("assistant") => {
-                for block in message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    match block.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(text) = block.get("text").and_then(Value::as_str)
-                                && !text.trim().is_empty()
-                            {
-                                lines.push(text.trim_end().to_owned());
-                            }
-                        }
-                        Some("toolCall") => lines.push(format!(
-                            "[tool call] {}",
-                            block.get("name").and_then(Value::as_str).unwrap_or("?")
-                        )),
-                        _ => {}
-                    }
-                }
-            }
-            Some("toolResult") if message.get("isError") == Some(&Value::Bool(true)) => {
-                let detail = message
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .find_map(|block| block.get("text").and_then(Value::as_str))
-                    .and_then(|text| text.lines().next())
-                    .unwrap_or_default();
-                lines.push(format!(
-                    "[tool error] {}: {detail}",
-                    message
-                        .get("toolName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("?")
-                ));
-            }
-            _ => {}
-        }
-    }
-    lines
 }
 
 /// Where an agent ref stands against its task record.
@@ -583,7 +493,7 @@ impl TaskEvalHandles {
     ) -> Result<EvalHandleOutputSnapshot, ExtensionFailure> {
         let manager = self.manager(context);
         let record = Self::current(&manager, &reference, &context.owner_session_id)?;
-        let text = run_transcript(manager.state(), &record);
+        let text = manager.run_transcript(&record).join("\n");
         Ok(slice_output(reference, &text, request))
     }
 

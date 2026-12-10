@@ -267,11 +267,7 @@ impl TaskAddon for WorkflowAddon {
     /// A held session pauses its active runs; the release resumes the runs the hold paused
     /// (task-integration.md §6). Without a scheduler this process drives no run of the session.
     fn session_hold(&self, scope: &TaskScope, change: HoldChange) {
-        let root = scope.manager().state().root.clone();
-        let Some(scheduler) = lock(&SCHEDULERS)
-            .as_ref()
-            .and_then(|map| map.get(&root).cloned())
-        else {
+        let Some(scheduler) = existing_scheduler(&scope.manager().state().root) else {
             return;
         };
         let caller = caller(scope);
