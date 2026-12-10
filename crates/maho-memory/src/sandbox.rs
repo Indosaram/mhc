@@ -29,12 +29,16 @@ impl SandboxMode {
     }
 }
 
-/// What the host offers a sandbox: the platform and the programs on `PATH`.
+/// What the host offers a sandbox: the platform, the programs on `PATH` and whether they work.
 pub trait SandboxHost: Send + Sync {
     /// `std::env::consts::OS` on the real host.
     fn os(&self) -> &str;
     /// The full path of `program` when it is on `PATH`.
     fn which(&self, program: &str) -> Option<PathBuf>;
+    /// Whether `argv` (a sandbox command line ending in a harmless program) runs to a successful
+    /// exit here. An installed sandbox program can still be unusable, for example when the kernel
+    /// refuses it a new namespace.
+    fn runs(&self, argv: &[String]) -> bool;
 }
 
 /// The machine this process runs on.
@@ -50,6 +54,19 @@ impl SandboxHost for SystemSandboxHost {
         std::env::split_paths(&path)
             .map(|dir| dir.join(program))
             .find(|candidate| candidate.is_file())
+    }
+
+    fn runs(&self, argv: &[String]) -> bool {
+        let Some((program, args)) = argv.split_first() else {
+            return false;
+        };
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 }
 
@@ -137,6 +154,11 @@ pub fn plan(
                 "--proc".to_owned(),
                 "/proc".to_owned(),
             ];
+            let mut probe = prefix.clone();
+            probe.extend(["--".to_owned(), "true".to_owned()]);
+            if !host.runs(&probe) {
+                return unavailable(mode, "bwrap cannot create a sandbox here".to_owned());
+            }
             for path in &granted {
                 let path = path.to_string_lossy().into_owned();
                 prefix.extend(["--bind".to_owned(), path.clone(), path]);
@@ -149,6 +171,15 @@ pub fn plan(
             let Some(exec) = host.which("sandbox-exec") else {
                 return unavailable(mode, "sandbox-exec is not on PATH".to_owned());
             };
+            let probe = [
+                exec.to_string_lossy().into_owned(),
+                "-p".to_owned(),
+                "(version 1)(allow default)".to_owned(),
+                "/usr/bin/true".to_owned(),
+            ];
+            if !host.runs(&probe) {
+                return unavailable(mode, "sandbox-exec cannot start a sandbox here".to_owned());
+            }
             SandboxPlan::Wrapped {
                 prefix: vec![
                     exec.to_string_lossy().into_owned(),
@@ -180,6 +211,7 @@ mod tests {
     struct Host {
         os: &'static str,
         programs: Vec<&'static str>,
+        works: bool,
     }
 
     impl SandboxHost for Host {
@@ -192,6 +224,10 @@ mod tests {
                 .contains(&program)
                 .then(|| PathBuf::from("/usr/bin").join(program))
         }
+
+        fn runs(&self, _argv: &[String]) -> bool {
+            self.works
+        }
     }
 
     #[test]
@@ -200,6 +236,7 @@ mod tests {
         let host = Host {
             os: "linux",
             programs: vec!["bwrap"],
+            works: true,
         };
         assert_eq!(
             plan(SandboxMode::Off, &host, &[], dir.path()),
@@ -213,6 +250,7 @@ mod tests {
         let host = Host {
             os: "linux",
             programs: Vec::new(),
+            works: true,
         };
         let required = plan(SandboxMode::Required, &host, &[], dir.path());
         assert!(
@@ -227,6 +265,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sandbox_program_that_cannot_run_is_unavailable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let host = Host {
+            os: "linux",
+            programs: vec!["bwrap"],
+            works: false,
+        };
+        let required = plan(SandboxMode::Required, &host, &[], dir.path());
+        assert!(
+            matches!(&required, SandboxPlan::Refused { reason } if reason.contains("cannot create a sandbox")),
+            "{required:?}"
+        );
+        let auto = plan(SandboxMode::Auto, &host, &[], dir.path());
+        assert!(
+            matches!(&auto, SandboxPlan::Unsandboxed { warning } if warning.contains("cannot create a sandbox")),
+            "{auto:?}"
+        );
+    }
+
+    #[test]
     fn bwrap_binds_every_writable_path_and_a_private_temp() {
         let dir = tempfile::tempdir().expect("dir");
         let worktree = dir.path().join("wt");
@@ -234,6 +292,7 @@ mod tests {
         let host = Host {
             os: "linux",
             programs: vec!["bwrap"],
+            works: true,
         };
         let SandboxPlan::Wrapped { prefix, temp } = plan(
             SandboxMode::Auto,
@@ -267,6 +326,7 @@ mod tests {
         let host = Host {
             os: "linux",
             programs: vec!["bwrap"],
+            works: true,
         };
         let missing = dir.path().join("auth.json.lock");
         assert!(matches!(
@@ -281,6 +341,7 @@ mod tests {
         let host = Host {
             os: "windows",
             programs: Vec::new(),
+            works: true,
         };
         assert!(matches!(
             plan(SandboxMode::Auto, &host, &[], dir.path()),
@@ -294,6 +355,7 @@ mod tests {
         let host = Host {
             os: "macos",
             programs: vec!["sandbox-exec"],
+            works: true,
         };
         let SandboxPlan::Wrapped { prefix, .. } = plan(
             SandboxMode::Required,

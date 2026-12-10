@@ -1406,6 +1406,10 @@ mod tests {
         fn which(&self, program: &str) -> Option<PathBuf> {
             (self.0 && program == "bwrap").then(|| PathBuf::from("/usr/bin/bwrap"))
         }
+
+        fn runs(&self, _argv: &[String]) -> bool {
+            self.0
+        }
     }
 
     fn sandbox_config(mode: &str) -> EngineConfig {
