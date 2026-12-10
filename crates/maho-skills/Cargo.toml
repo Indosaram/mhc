@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
 maho-config = { path = "../maho-config" }
+maho-tui = { path = "../maho-tui" }
 serde_json.workspace = true
 
 [dev-dependencies]
