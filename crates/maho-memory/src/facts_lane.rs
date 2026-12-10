@@ -118,6 +118,7 @@ impl TextModel for ProcessModel {
         Box::pin(async move {
             let launch = prepared?;
             let output = launch.output.clone();
+            let log = launch.log.clone();
             let exit = tokio::task::spawn_blocking(move || child.run(&launch))
                 .await
                 .map_err(|error| error.to_string())?;
@@ -126,7 +127,14 @@ impl TextModel for ProcessModel {
                     std::fs::read_to_string(output).map_err(|error| error.to_string())
                 }
                 crate::reflection_lane::ChildExit::Exited { success: false } => {
-                    Err("the extraction child exited with an error".to_owned())
+                    let cause = std::fs::read_to_string(&log).unwrap_or_default();
+                    match cause.lines().rev().find(|line| !line.trim().is_empty()) {
+                        Some(line) => Err(format!(
+                            "the extraction child exited with an error: {}",
+                            line.trim()
+                        )),
+                        None => Err("the extraction child exited with an error".to_owned()),
+                    }
                 }
                 crate::reflection_lane::ChildExit::TimedOut => {
                     Err("the extraction child timed out".to_owned())
@@ -305,6 +313,23 @@ fn blocked(store: &MemoryStore, session: &str, now: &str) -> Option<String> {
             .as_deref()
             .filter(|at| *at > now)
             .map(|at| format!("backing off until {at}")),
+    }
+}
+
+/// The reason a failed model call is recorded under: a provider that refuses for now (rate limit,
+/// overload, no account available) or a call that never answers is an unavailable model, which
+/// backs off without parking; anything else is a plain failure.
+fn model_failure_reason(error: &str) -> FailureReason {
+    const UNAVAILABLE_STATUSES: [&str; 6] = ["429: ", "500: ", "502: ", "503: ", "504: ", "529: "];
+    let unavailable = UNAVAILABLE_STATUSES
+        .iter()
+        .any(|status| error.starts_with(status) || error.contains(&format!(": {status}")))
+        || error.contains("timed out")
+        || error.contains("did not answer within");
+    if unavailable {
+        FailureReason::QuickCategoryUnavailable
+    } else {
+        FailureReason::Other
     }
 }
 
@@ -604,7 +629,7 @@ pub async fn extract(
     .unwrap_or_else(|_| Err("the extraction model did not answer within 120s".to_owned()));
     let outcome = match reply {
         Err(error) => {
-            record_failure(store, session, FailureReason::Other, &error);
+            record_failure(store, session, model_failure_reason(&error), &error);
             FactsOutcome::Failed(error)
         }
         Ok(reply) => match parse_facts_extraction_jsonl(&reply) {
@@ -682,6 +707,30 @@ pub async fn extract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_refusals_and_silence_count_as_an_unavailable_model() {
+        for error in [
+            r#"503: {"message":"no available accounts for this model"}"#,
+            "429: rate limited",
+            "the extraction child exited with an error: 503: {\"message\":\"overloaded\"}",
+            "the extraction child timed out",
+            "the extraction model did not answer within 120s",
+        ] {
+            assert_eq!(
+                model_failure_reason(error),
+                FailureReason::QuickCategoryUnavailable,
+                "{error}"
+            );
+        }
+        for error in [
+            "400: bad request",
+            "the extraction child exited with an error",
+            "no such file",
+        ] {
+            assert_eq!(model_failure_reason(error), FailureReason::Other, "{error}");
+        }
+    }
 
     struct Fixed(String);
 

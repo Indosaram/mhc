@@ -62,6 +62,16 @@ impl FailureReason {
     pub fn parks_immediately(self) -> bool {
         matches!(self, Self::PayloadEntryOversize | Self::SecretLikeContent)
     }
+
+    /// Whether reaching [`PARK_AT_STREAK`] parks the entry.
+    ///
+    /// An unavailable model (a provider outage, an exhausted account pool, a model that stops
+    /// answering) is the one failure that waiting does fix, however long it lasts. Parking it would
+    /// drop the conversation's facts for good after a few hours of outage, so it keeps backing off at
+    /// the longest step instead.
+    pub fn parks_on_streak(self) -> bool {
+        !matches!(self, Self::QuickCategoryUnavailable)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +273,9 @@ fn next_record(
     // failure. Only an explicit clear (a retry request or a success) leaves the parked state, so a
     // failure that arrives after that is a fresh streak.
     let was_parked = previous.is_some_and(|record| record.state == FailureState::Parked);
-    let parks = was_parked || input.reason.parks_immediately() || streak >= PARK_AT_STREAK;
+    let parks = was_parked
+        || input.reason.parks_immediately()
+        || (streak >= PARK_AT_STREAK && input.reason.parks_on_streak());
 
     let now_millis = parse_millis(&input.now).unwrap_or(0);
     let first_failure_at = previous.map_or_else(
@@ -459,6 +471,26 @@ mod tests {
             "the original park time stands"
         );
         assert_eq!(ledger[0].streak, 2);
+    }
+
+    #[test]
+    fn an_unavailable_model_keeps_backing_off_past_the_park_streak() {
+        let mut ledger = Vec::new();
+        for index in 0..PARK_AT_STREAK + 2 {
+            ledger = apply(
+                ledger,
+                FailureReason::QuickCategoryUnavailable,
+                "2026-11-10T00:00:00.000Z",
+                &format!("f{index}"),
+            );
+        }
+        assert_eq!(ledger[0].state, FailureState::Backoff);
+        assert_eq!(ledger[0].streak, PARK_AT_STREAK + 2);
+        assert_eq!(
+            ledger[0].next_eligible_at.as_deref(),
+            Some("2026-11-10T02:00:00.000Z")
+        );
+        assert_eq!(ledger[0].parked_at, None);
     }
 
     #[test]

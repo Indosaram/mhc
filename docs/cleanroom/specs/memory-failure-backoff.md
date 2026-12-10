@@ -20,7 +20,12 @@ of waiting two hours for a sixth attempt. `delay_for` clamps at both ends, so a 
 
 - the record was already parked
 - the reason parks immediately: `payload_entry_oversize`, `secret_like_content`
-- the streak reaches `PARK_AT_STREAK` (5)
+- the streak reaches `PARK_AT_STREAK` (5), unless the reason is `quick_category_unavailable`
+
+DIVERGENCE(upstream): `quick_category_unavailable` never parks on streak. The facts lane records it
+for a model that is unavailable for now: a provider refusal with status 429, 500, 502, 503, 504 or 529,
+or a call that times out. Waiting is exactly what fixes that, so the entry keeps backing off at the
+longest step (two hours) instead of losing the conversation's facts after a few hours of outage.
 
 The two immediate-park reasons are not about severity but about futility: an oversized entry stays
 oversized, and content that looks like a secret stays rejected however often it is resubmitted.
