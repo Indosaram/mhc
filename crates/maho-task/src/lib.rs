@@ -1,7 +1,8 @@
 //! Delegated subagent tasks for mhc (MIT; see `PROVENANCE.md`).
 //!
-//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task` and `scout`,
-//! markdown files with YAML frontmatter, the `agents` config section), unique task ids, a
+//! The task model follows the MIT oh-my-pi task tool: named agents (bundled `task`, `scout` and the
+//! read-only `explore`, `librarian`, `plan-consultant`, `plan-reviewer`, markdown files with YAML
+//! frontmatter, the `agents` config section), built-in and configured categories, unique task ids, a
 //! concurrency limit, foreground and background runs whose results come back as a `<task-result>`
 //! envelope, and follow-up runs that continue a task in its own session. Children run as
 //! non-interactive `mhc -p` processes ([`runner::ProcessRunner`]); models come from
