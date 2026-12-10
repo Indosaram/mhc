@@ -106,6 +106,17 @@ pub struct TaskRecord {
     /// task.md Delta D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started_at_ms: Option<u64>,
+    /// When the parent session durably recorded this run's result (ms). Absent on a settled
+    /// background run means its result still has to be delivered (task-integration.md §5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
+}
+
+impl TaskRecord {
+    /// A settled background run whose result the parent has not recorded yet.
+    pub fn awaits_delivery(&self) -> bool {
+        !self.status.is_active() && self.background && !self.quiet && self.delivered_at_ms.is_none()
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -450,6 +461,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         pending_messages: Vec::new(),
         dropped_providers: Vec::new(),
         pid_started_at_ms: None,
+        delivered_at_ms: None,
     }
 }
 

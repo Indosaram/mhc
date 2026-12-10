@@ -1,7 +1,8 @@
 //! The delegation tools on the maho extension API: `task` (spawn one or a batch, foreground or
 //! background), `task_output` (retrieve or wait for a result), `task_list`, `task_resume`,
 //! `task_cancel`, and the `/tasks` command. Background results are delivered back to the session
-//! as a follow-up message when they settle.
+//! as a steer when they settle (task-integration.md §4), held while the session is held (§6), and
+//! picked up again when the session restarts (§5).
 use crate::agents::{DEFAULT_AGENT, Discovery, discover};
 use crate::control::{self, Caller, ContextUi, GatewaySteer, SteerChannel};
 use crate::isolation::{TaskObserver, WorkspaceIsolation};
@@ -120,6 +121,7 @@ impl TaskScope {
                 cwd,
                 session_id: session_id.to_owned(),
                 parent_model: None,
+                wait_budget: None,
             }),
         }
     }
@@ -166,8 +168,14 @@ impl TaskScope {
         request.background = true;
         Ok(request)
     }
-    /// The session's message sender, when it has one.
+    /// The session's message sender, when it has one. Notices go out as steers (task-integration.md
+    /// §4): a lead that is mid-turn reads them at its next tool boundary.
     pub fn notifier(&self) -> Option<Notifier> {
+        self.notifier_as(DeliverAs::Steer)
+    }
+
+    /// [`TaskScope::notifier`] with an explicit delivery mode (workflow notices stay follow-ups).
+    pub fn notifier_as(&self, deliver_as: DeliverAs) -> Option<Notifier> {
         let sender = self.shared.sender.clone()?;
         Some(Arc::new(
             move |custom_type: &str, text: &str, details: Value| {
@@ -181,13 +189,22 @@ impl TaskScope {
                         },
                         SendMessageOptions {
                             trigger_turn: true,
-                            deliver_as: Some(DeliverAs::FollowUp),
+                            deliver_as: Some(deliver_as),
                         },
                     )
                     .map_err(|error| error.to_string())
             },
         ))
     }
+}
+
+/// A change of the owning session's hold (task-integration.md §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldChange {
+    /// The user stopped the session: make no progress they did not ask for.
+    Paused,
+    /// The hold ended (a resume at least as new as the pause): continue.
+    Released,
 }
 
 /// Handler of an addon tool.
@@ -235,6 +252,9 @@ pub trait TaskAddon: Send + Sync {
     ) -> Option<Result<ToolResult, String>> {
         None
     }
+    /// The owning session was held or released; the task manager already holds its own queue and
+    /// results.
+    fn session_hold(&self, _scope: &TaskScope, _change: HoldChange) {}
 }
 
 static MANAGERS: Mutex<Option<HashMap<PathBuf, Arc<TaskManager>>>> = Mutex::new(None);
@@ -337,6 +357,9 @@ struct CallInfo {
     cwd: PathBuf,
     session_id: String,
     parent_model: Option<String>,
+    /// The prompt-cache-safe foreground wait budget in seconds (`None` = unbounded;
+    /// task-integration.md §8).
+    wait_budget: Option<f64>,
 }
 
 fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
@@ -347,11 +370,13 @@ fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
             parent_model: context
                 .model()
                 .map(|model| format!("{}/{}", model.provider, model.id)),
+            wait_budget: context.get_prompt_cache_safe_wait_seconds(),
         },
         None => CallInfo {
             cwd: fallback_cwd.to_path_buf(),
             session_id: "default".to_owned(),
             parent_model: None,
+            wait_budget: None,
         },
     }
 }
@@ -507,22 +532,88 @@ async fn run_task_tool(
             ));
         }
     }
-    for record in started.iter().filter(|record| !record.background) {
-        tokio::select! {
-            _ = manager.wait(&record.id, None) => {}
-            () = cancel.cancelled() => {
-                for record in started.iter().filter(|record| !record.background) {
-                    manager.cancel(&record.id);
-                }
-                return Err(ToolError::Aborted);
-            }
-        }
-        if let Some(text) = manager.result_text(&record.id) {
+    let foreground: Vec<String> = started
+        .iter()
+        .filter(|record| !record.background)
+        .map(|record| record.id.clone())
+        .collect();
+    let promoted = wait_foreground(&manager, &foreground, info.wait_budget, &cancel).await?;
+    for id in &foreground {
+        if promoted.contains(id) {
+            sections.push(promotion_notice(id, info.wait_budget));
+        } else if let Some(text) = manager.result_text(id) {
             sections.push(text);
         }
     }
     let ids: Vec<&str> = started.iter().map(|record| record.id.as_str()).collect();
-    Ok(text_result(sections.join("\n\n"), json!({"ids": ids})))
+    Ok(text_result(
+        sections.join("\n\n"),
+        json!({"ids": ids, "promoted": promoted}),
+    ))
+}
+
+/// The budget as a wait limit: `None` = unbounded, zero or negative = promote at once.
+fn wait_limit(budget: Option<f64>) -> Option<Duration> {
+    let seconds = budget?;
+    if seconds.is_nan() || seconds <= 0.0 {
+        return Some(Duration::ZERO);
+    }
+    // An infinite or unrepresentable budget does not bound the wait.
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// Waits for the foreground runs `ids`, at most the prompt-cache-safe `budget` (seconds) in total
+/// (task-integration.md §8), so the parent's prompt cache does not expire while it waits. Runs
+/// still active when the budget runs out are moved to the background; their ids are returned and
+/// their results are delivered when they settle. A cancelled call cancels the runs.
+async fn wait_foreground(
+    manager: &Arc<TaskManager>,
+    ids: &[String],
+    budget: Option<f64>,
+    cancel: &CancelToken,
+) -> Result<Vec<String>, ToolError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = async {
+        for id in ids {
+            manager.wait(id, None).await;
+        }
+    };
+    let finished = async {
+        match wait_limit(budget) {
+            Some(limit) => tokio::time::timeout(limit, all).await.is_ok(),
+            None => {
+                all.await;
+                true
+            }
+        }
+    };
+    tokio::select! {
+        finished = finished => {
+            if finished {
+                return Ok(Vec::new());
+            }
+        }
+        () = cancel.cancelled() => {
+            for id in ids {
+                manager.cancel(id);
+            }
+            return Err(ToolError::Aborted);
+        }
+    }
+    Ok(ids
+        .iter()
+        .filter(|id| manager.promote(id))
+        .cloned()
+        .collect())
+}
+
+fn promotion_notice(id: &str, budget: Option<f64>) -> String {
+    let seconds = budget.unwrap_or(0.0).max(0.0);
+    format!(
+        "Task {id} is still running and now continues in the background: waiting longer than {seconds} s would let this conversation's prompt cache expire. Its result is delivered to you automatically when it finishes, so keep working or end your turn; do not poll for it."
+    )
 }
 
 async fn run_output_tool(
@@ -579,7 +670,7 @@ fn tool_description(shared: &Shared) -> String {
         "Delegate work to a subagent that runs as its own mhc session with a fresh context.\n\
 Give `task` a self-contained assignment (target files, the change, how to tell it is done); the subagent cannot see this conversation. \
 Use `tasks` with a shared `context` to run several independent subagents concurrently. \
-Foreground calls return each `<task-result>`; `background: true` returns an id at once and the result is delivered as a follow-up message when the subagent finishes (do not poll; use task_output only when blocked on it). \
+Foreground calls return each `<task-result>` (a foreground task that outlasts the prompt-cache wait budget moves to the background); `background: true` returns an id at once and the result is delivered as a message when the subagent finishes, also in the middle of a turn (do not poll; use task_output only when blocked on it). \
 A finished task keeps its session: task_resume sends it a follow-up instead of starting over.\n\nAgents:\n",
     );
     for agent in &shared.discovery.agents {
@@ -747,11 +838,14 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
                 if background {
                     return Ok(text_result(format!("Resumed task {} in the background (run {}).", record.id, record.runs), json!({"id": record.id})));
                 }
-                tokio::select! {
-                    _ = manager.wait(&record.id, None) => {}
-                    () = cancel.cancelled() => { manager.cancel(&record.id); return Err(ToolError::Aborted); }
-                }
-                Ok(text_result(manager.result_text(&record.id).unwrap_or_default(), json!({"id": record.id})))
+                let ids = [record.id.clone()];
+                let promoted = wait_foreground(&manager, &ids, info.wait_budget, &cancel).await?;
+                let text = if promoted.is_empty() {
+                    manager.result_text(&record.id).unwrap_or_default()
+                } else {
+                    promotion_notice(&record.id, info.wait_budget)
+                };
+                Ok(text_result(text, json!({"id": record.id, "promoted": promoted})))
             }))),
         define(shared, "task_cancel", "Task Cancel",
             "Cancel a delegated task by id or name: a queued task never starts, a running child is stopped, an interrupted task is marked cancelled. Messages still queued for it are dropped. Cancel is final; task_send does not continue a cancelled task.".to_owned(),
@@ -867,6 +961,82 @@ fn register_delegated_inbox(api: &mut ExtensionApi) {
     );
 }
 
+/// Session lifecycle of the delegation tools: results an ended process of this session left
+/// behind are picked up at start (task-integration.md §5), and a held session holds its tasks and
+/// the addons' work (§6).
+fn register_lifecycle(api: &mut ExtensionApi, shared: &Arc<Shared>) {
+    let start_shared = Arc::clone(shared);
+    api.on(
+        maho_ext_api::EventKind::SessionStart,
+        Arc::new(move |event, ctx| {
+            // A new or forked session has nothing of its own to pick up; a diagnostic start runs
+            // no turn.
+            let recover = matches!(
+                event,
+                maho_ext_api::ExtensionEvent::SessionStart(start)
+                    if !start.sizes_only
+                        && !matches!(
+                            start.reason,
+                            maho_ext_api::SessionReason::New | maho_ext_api::SessionReason::Fork
+                        )
+            );
+            let shared = Arc::clone(&start_shared);
+            Box::pin(async move {
+                if recover {
+                    let session = ctx.session_manager.session_id().to_owned();
+                    shared.manager(&session).recover(&session);
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        }),
+    );
+    let hold_shared = Arc::clone(shared);
+    api.on(
+        maho_ext_api::EventKind::SessionHoldChanged,
+        Arc::new(move |event, ctx| {
+            let change = match event {
+                maho_ext_api::ExtensionEvent::SessionHoldChanged {
+                    change, pause_seq, ..
+                } => Some((change.clone(), *pause_seq)),
+                _ => None,
+            };
+            let shared = Arc::clone(&hold_shared);
+            Box::pin(async move {
+                if let Some((change, sequence)) = change {
+                    apply_hold(&shared, ctx.session_manager.session_id(), &change, sequence);
+                }
+                Ok(maho_ext_api::EventResult::None)
+            })
+        }),
+    );
+}
+
+/// Applies a `session_hold_changed` event (`paused`/`resumed` at `sequence`) to the session's
+/// task manager and, when it changed the hold, to the addons.
+fn apply_hold(shared: &Arc<Shared>, session_id: &str, change: &str, sequence: u64) {
+    let manager = shared.manager(session_id);
+    let change = match change {
+        "paused" => {
+            manager.hold(sequence);
+            HoldChange::Paused
+        }
+        "resumed" if manager.release(sequence) => HoldChange::Released,
+        _ => return,
+    };
+    let scope = TaskScope {
+        shared: Arc::clone(shared),
+        info: Arc::new(CallInfo {
+            cwd: shared.cwd.clone(),
+            session_id: session_id.to_owned(),
+            parent_model: None,
+            wait_budget: None,
+        }),
+    };
+    for addon in &shared.config.addons {
+        addon.session_hold(&scope, change);
+    }
+}
+
 impl Extension for TaskExtension {
     fn register(&self, api: &mut ExtensionApi) {
         register_delegated_inbox(api);
@@ -878,6 +1048,7 @@ impl Extension for TaskExtension {
                 maho_ext_api::diagnostic(&format!("task: {error}"));
             }
         }
+        register_lifecycle(api, &shared);
         let command_shared = Arc::clone(&shared);
         api.register_command(
             "tasks",
@@ -924,6 +1095,7 @@ impl Extension for TaskExtension {
                                 cwd: command_shared.cwd.clone(),
                                 session_id: ctx.session_manager.session_id().to_owned(),
                                 parent_model: None,
+                                wait_budget: None,
                             }),
                             shared: Arc::clone(&command_shared),
                         };
@@ -936,5 +1108,370 @@ impl Extension for TaskExtension {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{BoxFuture, RunOutcome, RunSpec};
+    use maho_ext_api::{
+        ExtensionActions, ExtensionFailure, ExtensionRuntime, ExtensionSessionProfile,
+        LoadedExtension, SendUserMessageOptions, ToolInfo, UserMessageContent,
+    };
+    use tokio::sync::{Semaphore, mpsc};
+
+    const LIMIT: Duration = Duration::from_secs(10);
+    const SESSION: &str = "parent";
+
+    struct Sink {
+        sent: Mutex<Vec<(CustomMessage, SendMessageOptions)>>,
+        signal: mpsc::UnboundedSender<()>,
+    }
+
+    impl Sink {
+        fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+            let (signal, rx) = mpsc::unbounded_channel();
+            (
+                Arc::new(Self {
+                    sent: Mutex::default(),
+                    signal,
+                }),
+                rx,
+            )
+        }
+    }
+
+    impl ExtensionActions for Sink {
+        fn send_message(
+            &self,
+            message: CustomMessage,
+            options: SendMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            lock(&self.sent).push((message, options));
+            let _ = self.signal.send(());
+            Ok(())
+        }
+        fn send_user_message(
+            &self,
+            _: UserMessageContent,
+            _: SendUserMessageOptions,
+        ) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn append_entry(&self, _: &str, _: Option<Value>) -> Result<(), ExtensionFailure> {
+            Ok(())
+        }
+        fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Runs whose prompt contains `hold` finish only when the test adds a `gate` permit.
+    struct GateRunner {
+        gate: Semaphore,
+    }
+
+    impl Default for GateRunner {
+        fn default() -> Self {
+            Self {
+                gate: Semaphore::new(0),
+            }
+        }
+    }
+
+    impl TaskRunner for GateRunner {
+        fn run<'a>(
+            &'a self,
+            spec: &'a RunSpec,
+            cancel: CancelToken,
+            on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> BoxFuture<'a, RunOutcome> {
+            Box::pin(async move {
+                on_start(None);
+                if spec.prompt.contains("hold") {
+                    tokio::select! {
+                        permit = self.gate.acquire() => {
+                            if let Ok(permit) = permit {
+                                permit.forget();
+                            }
+                        }
+                        () = cancel.cancelled() => {
+                            return RunOutcome { cancelled: true, ..RunOutcome::default() };
+                        }
+                    }
+                }
+                let _ = std::fs::write(&spec.output_path, format!("done {}", spec.task_id));
+                RunOutcome {
+                    exit_code: Some(0),
+                    ..RunOutcome::default()
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct HoldLog(Mutex<Vec<HoldChange>>);
+
+    impl TaskAddon for HoldLog {
+        fn tools(&self) -> Vec<AddonTool> {
+            Vec::new()
+        }
+        fn session_hold(&self, _scope: &TaskScope, change: HoldChange) {
+            lock(&self.0).push(change);
+        }
+    }
+
+    fn shared_with(
+        dir: &Path,
+        runner: &Arc<GateRunner>,
+        sink: &Arc<Sink>,
+        addons: Vec<Arc<dyn TaskAddon>>,
+    ) -> Arc<Shared> {
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(Arc::clone(sink) as Arc<dyn ExtensionActions>);
+        let sender = Arc::new(ExtensionApi::new(
+            LoadedExtension::new("task", dir.to_path_buf(), Default::default()),
+            ExtensionSessionProfile::default(),
+            Default::default(),
+            runtime,
+        ));
+        let view = json!({});
+        Arc::new(Shared {
+            config: TaskExtension {
+                agent_dir: None,
+                runner: Arc::clone(runner) as Arc<dyn TaskRunner>,
+                available_models: Arc::new(|| vec!["p/m".to_owned()]),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: HookChain::default(),
+                addons,
+            },
+            cwd: dir.to_path_buf(),
+            settings: TaskSettings::from_view(Some(&view)),
+            discovery: discover(dir, None, None),
+            view,
+            lineage: Lineage::default(),
+            available: OnceLock::new(),
+            sender: Some(sender),
+            steer: None,
+        })
+    }
+
+    fn shared(dir: &Path, runner: &Arc<GateRunner>, sink: &Arc<Sink>) -> Arc<Shared> {
+        shared_with(dir, runner, sink, Vec::new())
+    }
+
+    fn info(dir: &Path, wait_budget: Option<f64>) -> CallInfo {
+        CallInfo {
+            cwd: dir.to_path_buf(),
+            session_id: SESSION.to_owned(),
+            parent_model: None,
+            wait_budget,
+        }
+    }
+
+    fn item(name: &str, task: &str) -> Value {
+        json!({"task": task, "name": name, "model": "p/m", "background": false})
+    }
+
+    fn text_of(result: &ToolResult) -> String {
+        result
+            .content
+            .iter()
+            .filter_map(|part| match part {
+                ToolContent::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// task-integration.md §4 test 3: team notices are steers that trigger a turn; workflow
+    /// notices keep follow-up delivery.
+    #[tokio::test]
+    async fn notices_are_steered_and_workflow_notices_stay_follow_ups() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let team = scope.notifier().expect("a sender");
+        team("team-update", "[team crew] Ana completed", json!({})).expect("sent");
+        let workflow = scope.notifier_as(DeliverAs::FollowUp).expect("a sender");
+        workflow("workflow-update", "run finished", json!({})).expect("sent");
+
+        let sent = lock(&sink.sent);
+        assert_eq!(sent[0].0.custom_type, "team-update");
+        assert_eq!(sent[0].1.deliver_as, Some(DeliverAs::Steer));
+        assert!(sent[0].1.trigger_turn);
+        assert_eq!(sent[1].1.deliver_as, Some(DeliverAs::FollowUp));
+    }
+
+    /// task-integration.md §8 test 1: a foreground run that outlasts the budget is promoted, and
+    /// its result arrives later as a `task-result` message.
+    #[tokio::test(start_paused = true)]
+    async fn foreground_run_is_promoted_when_the_budget_runs_out() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, mut rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+
+        let result = run_task_tool(
+            Arc::clone(&shared),
+            item("Slow", "hold until the test releases it"),
+            info(dir.path(), Some(1.0)),
+            CancelToken::default(),
+        )
+        .await
+        .expect("tool result");
+        let details = result.details.clone().expect("details");
+        assert_eq!(details["promoted"], json!(["Slow"]));
+        let text = text_of(&result);
+        assert!(
+            text.contains("Slow") && text.contains("background"),
+            "{text}"
+        );
+        let manager = shared.manager(SESSION);
+        let record = manager.get("Slow").expect("record");
+        assert!(record.background);
+        assert!(record.status.is_active());
+        assert!(lock(&sink.sent).is_empty());
+
+        runner.gate.add_permits(1);
+        tokio::time::timeout(LIMIT, rx.recv())
+            .await
+            .expect("the result is delivered")
+            .expect("sink open");
+        let sent = lock(&sink.sent);
+        assert_eq!(sent[0].0.custom_type, RESULT_MESSAGE_TYPE);
+        match &sent[0].0.content[0] {
+            ToolContent::Text { text, .. } => assert!(text.contains("id=\"Slow\""), "{text}"),
+            _ => panic!("text content"),
+        }
+    }
+
+    /// task-integration.md §8 test 2: a run that finishes within the budget is returned inline.
+    #[tokio::test]
+    async fn run_within_the_budget_is_returned_inline() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+
+        let result = run_task_tool(
+            Arc::clone(&shared),
+            item("Fast", "quick job"),
+            info(dir.path(), Some(3_600.0)),
+            CancelToken::default(),
+        )
+        .await
+        .expect("tool result");
+        assert_eq!(
+            result.details.clone().expect("details")["promoted"],
+            json!([])
+        );
+        let text = text_of(&result);
+        assert!(text.contains("status=\"completed\""), "{text}");
+        assert!(text.contains("done Fast"), "{text}");
+        assert!(
+            !shared
+                .manager(SESSION)
+                .get("Fast")
+                .expect("record")
+                .background
+        );
+    }
+
+    /// task-integration.md §8 test 3: without a budget the tool waits for the run, however long.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_budget_the_tool_waits() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+
+        let call = tokio::spawn(run_task_tool(
+            Arc::clone(&shared),
+            item("Patient", "hold for a long time"),
+            info(dir.path(), None),
+            CancelToken::default(),
+        ));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(3_600)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!call.is_finished(), "the tool is still waiting");
+
+        runner.gate.add_permits(1);
+        let result = tokio::time::timeout(LIMIT, call)
+            .await
+            .expect("the tool returns")
+            .expect("join")
+            .expect("tool result");
+        assert_eq!(
+            result.details.clone().expect("details")["promoted"],
+            json!([])
+        );
+        assert!(text_of(&result).contains("done Patient"));
+    }
+
+    /// task-integration.md §8 test 4: in a batch, the run that finished is inline and only the
+    /// other one is promoted.
+    #[tokio::test(start_paused = true)]
+    async fn batch_promotes_only_the_unfinished_run() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+
+        let result = run_task_tool(
+            Arc::clone(&shared),
+            json!({"tasks": [item("Quick", "quick job"), item("Slow", "hold on")]}),
+            info(dir.path(), Some(1.0)),
+            CancelToken::default(),
+        )
+        .await
+        .expect("tool result");
+        assert_eq!(
+            result.details.clone().expect("details")["promoted"],
+            json!(["Slow"])
+        );
+        let text = text_of(&result);
+        assert!(text.contains("done Quick"), "{text}");
+        assert!(!text.contains("done Slow"), "{text}");
+        let manager = shared.manager(SESSION);
+        assert!(!manager.get("Quick").expect("record").background);
+        assert!(manager.get("Slow").expect("record").background);
+        runner.gate.add_permits(1);
+        manager.wait("Slow", Some(LIMIT)).await.expect("record");
+    }
+
+    /// task-integration.md §6: a pause holds the session's manager and reaches the addons; a
+    /// resume older than the pause is ignored; a matching one releases both.
+    #[tokio::test]
+    async fn session_hold_reaches_the_manager_and_the_addons() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let log = Arc::new(HoldLog::default());
+        let shared = shared_with(
+            dir.path(),
+            &Arc::new(GateRunner::default()),
+            &sink,
+            vec![Arc::clone(&log) as Arc<dyn TaskAddon>],
+        );
+        let manager = shared.manager(SESSION);
+
+        apply_hold(&shared, SESSION, "paused", 3);
+        assert!(manager.is_held());
+        apply_hold(&shared, SESSION, "resumed", 2);
+        assert!(manager.is_held());
+        apply_hold(&shared, SESSION, "resumed", 3);
+        assert!(!manager.is_held());
+        assert_eq!(*lock(&log.0), [HoldChange::Paused, HoldChange::Released]);
     }
 }
