@@ -14,8 +14,11 @@ Owner decision for this file (overrides README rules 3/4): every listed feature 
 when it originated in OmO. Externally visible names stay verbatim; internal identifiers are
 neutral and are only suggestions.
 
-E4 and E5 (LSP user config path and project-command trust) are already fixed in HEAD
-(`crates/maho-lsp/src/extension.rs:372-378` reports ignored project commands) and are not covered.
+E4 and E5 (LSP user config path and project-command trust) are not covered here. E4 was already
+fixed in HEAD. E5 is specified in `lsp.md` D5: a project config never sets a server `command`
+or `env`, is ignored apart from `disabled` until the project is trusted, and a project's
+`node_modules/.bin` supplies server programs (and, per `post-edit-format.md` §3, formatters)
+only for a trusted project.
 
 | Id | Defect | Section | Recommendation |
 | --- | --- | --- | --- |
@@ -936,8 +939,10 @@ exported session (`/export`) or an RPC `get_state` system prompt that the block 
   tools with the same names and input schemas as the in-process tools (`maho-lsp`
   `tool_definitions`). It uses the shared language-server daemon when available (same
   `DaemonMode` choice as `LspExtension::from_env`), else runs servers in-process. User config
-  comes from the same `ConfigPaths::standard` as the extension, with the process cwd as the
-  project root; project-local `command`/`env` stay ignored (E5 rule). Responds to
+  comes from the same `ConfigPaths::standard` as the extension (agent dir from the same
+  `*_CODING_AGENT_DIR` variables), with the process cwd as the project root. The MCP client
+  gives no trust decision, so the project counts as untrusted (`lsp.md` D5): project config
+  applies only as `disabled` and its `node_modules/.bin` is not searched. Responds to
   `initialize` (server name `mhc-lsp`, version = crate version, tools capability),
   `notifications/initialized`, `tools/list`, `tools/call` (result content = the tool's text
   output, `isError` on tool errors), `ping`; unknown methods get JSON-RPC error -32601. EOF on
