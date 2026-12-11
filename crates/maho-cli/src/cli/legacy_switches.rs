@@ -107,7 +107,9 @@ pub fn due_notices(runtime: &ExtensionRuntime) -> Vec<String> {
     let mut notices = Vec::new();
     for flag in inert_flags_set(runtime) {
         if first_use(&flag) {
-            notices.push(format!("--{flag} is accepted for compatibility but has no effect in this build."));
+            notices.push(format!(
+                "--{flag} is accepted for compatibility but has no effect in this build."
+            ));
         }
     }
     if workflow_layer_disabled(runtime) && first_use(GLOBAL_DISABLE_FLAG) {
@@ -157,7 +159,11 @@ mod tests {
 
     fn api() -> ExtensionApi {
         ExtensionApi::new(
-            LoadedExtension::new("<builtin:legacy-switches>", "/tmp".into(), SourceInfo::default()),
+            LoadedExtension::new(
+                "<builtin:legacy-switches>",
+                "/tmp".into(),
+                SourceInfo::default(),
+            ),
             ExtensionSessionProfile::default(),
             EventBus::default(),
             ExtensionRuntime::default(),

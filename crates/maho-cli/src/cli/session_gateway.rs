@@ -49,7 +49,11 @@ impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
         let settings = maho_team::PaneSettings::from_process_env();
         if let Some(backend) = maho_team::detect(&settings, &|key| std::env::var(key).ok()) {
             let mut command = vec!["env".to_owned()];
-            command.extend(env_pairs.iter().map(|(key, value)| format!("{key}={value}")));
+            command.extend(
+                env_pairs
+                    .iter()
+                    .map(|(key, value)| format!("{key}={value}")),
+            );
             command.push(exe.to_string_lossy().into_owned());
             command.extend(session_args.iter().cloned());
             let request = maho_team::PaneRequest {

@@ -1023,8 +1023,8 @@ pub async fn mount_agent_session_runtime(
     // git engine off) has no binding to write and is served by the exclusions alone.
     if role_policy.role_restricted()
         && !role_policy.binding_recorded(bindings_before, &entries_after)
-        && !(registered.contains("recall")
-            && !maho_memory::engine_session::Engine::new(Path::new(&cwd), &serde_json::Value::Null)
+        && (!registered.contains("recall")
+            || maho_memory::engine_session::Engine::new(Path::new(&cwd), &serde_json::Value::Null)
                 .is_on())
     {
         created.session.dispose().await;

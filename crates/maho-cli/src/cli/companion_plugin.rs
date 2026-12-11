@@ -215,8 +215,11 @@ fn validate_plugin_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The original bytes (`None` when absent) and the parsed object.
-fn read_settings(path: &Path) -> Result<(Option<Vec<u8>>, Map<String, Value>), String> {
+/// A settings file as read: its original bytes (`None` when absent) and the parsed object.
+type SettingsFile = (Option<Vec<u8>>, Map<String, Value>);
+
+/// Reads the settings file at `path`; a missing file reads as an empty object.
+fn read_settings(path: &Path) -> Result<SettingsFile, String> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -25,10 +25,11 @@ pub fn startup_process_env(
         next.insert("PI_OFFLINE".to_owned(), "1".to_owned());
         next.insert("PI_SKIP_VERSION_CHECK".to_owned(), "1".to_owned());
     }
-    if !env.contains_key("PYTHONDONTWRITEBYTECODE") && !env.contains_key("PYTHONPYCACHEPREFIX") {
-        if let Some(prefix) = python_pycache_prefix(env) {
-            next.insert("PYTHONPYCACHEPREFIX".to_owned(), prefix);
-        }
+    if !env.contains_key("PYTHONDONTWRITEBYTECODE")
+        && !env.contains_key("PYTHONPYCACHEPREFIX")
+        && let Some(prefix) = python_pycache_prefix(env)
+    {
+        next.insert("PYTHONPYCACHEPREFIX".to_owned(), prefix);
     }
     next
 }
