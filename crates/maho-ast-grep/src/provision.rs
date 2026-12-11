@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Pinned ast-grep release (public MIT project `ast-grep/ast-grep`).
 pub const VERSION: &str = "0.43.0";
@@ -55,6 +56,13 @@ pub const PINNED_ASSETS: [PinnedAsset; 6] = [
         sha256: "a4febbc8c48671e5729d85e29e4ebe5a051b7250d19545bca18e725ccf40ef61",
     },
 ];
+
+/// Time allowed to open the connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest pause between two reads of the response before the download is abandoned.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for the whole download.
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
 /// Downloads a URL into memory. Production uses [`http_fetcher`]; tests inject a fake.
@@ -173,11 +181,27 @@ pub fn offline_from_env() -> bool {
     })
 }
 
-/// HTTPS downloads with the process proxy settings; non-2xx statuses are errors.
+/// HTTPS downloads with the process proxy settings and the default time limits; non-2xx
+/// statuses are errors.
 pub fn http_fetcher() -> Fetcher {
-    Arc::new(|url: String| -> FetchFuture {
+    http_fetcher_with(CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT)
+}
+
+/// [`http_fetcher`] with explicit limits: a server that stops answering ends the attempt with an
+/// error instead of leaving the background task alive for the rest of the process.
+pub fn http_fetcher_with(connect: Duration, idle: Duration, total: Duration) -> Fetcher {
+    let client = reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(idle)
+        .timeout(total)
+        .build()
+        .map_err(|error| error.to_string());
+    Arc::new(move |url: String| -> FetchFuture {
+        let client = client.clone();
         Box::pin(async move {
-            let response = reqwest::get(&url)
+            let response = client?
+                .get(&url)
+                .send()
                 .await
                 .map_err(|error| error.to_string())?;
             let status = response.status();
@@ -459,6 +483,33 @@ mod tests {
         harness.provisioner.offline = true;
         assert_eq!(harness.provisioner.run().await, Outcome::Offline);
         assert_eq!(harness.fetches.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let holder = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let fetch = http_fetcher_with(
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+        );
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            fetch(format!("http://{address}/app.zip")),
+        )
+        .await
+        .expect("a stalled download must end without the caller's own deadline");
+        assert!(outcome.is_err(), "{outcome:?}");
+        holder.abort();
     }
 
     #[test]
