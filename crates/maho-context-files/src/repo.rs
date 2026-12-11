@@ -10,12 +10,33 @@ use std::process::{Command, Stdio};
 /// Paths a drift measurement ignores besides `AGENTS.md` files: the snapshot itself.
 const SNAPSHOT_PATHS: [&str; 2] = [".mhc/init-deep.json", ".omo/init-deep.json"];
 
-/// Trimmed stdout of a successful `git -C <dir> <args>`.
+/// Command-line overrides that keep a repository's own configuration from running programs while
+/// the advisor reads it. The advisor runs at session start before any project-trust decision, so
+/// a planted `.git/config` must not get code execution: no fsmonitor hook, no hooks, no pager, no
+/// external diff or textconv driver (the drift diffs also pass `--no-ext-diff --no-textconv`).
+/// Command-line `-c` values win over every config file.
+const HARDENING: [&str; 7] = [
+    "--no-pager",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.untrackedCache=false",
+];
+
+/// Trimmed stdout of a successful `git -C <dir> <args>`, run with [`HARDENING`] so repository
+/// configuration cannot launch programs.
 pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args(HARDENING)
         .args(args)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_EXTERNAL_DIFF")
+        .env_remove("GIT_PAGER")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -98,14 +119,38 @@ pub fn drift(root: &Path, snapshot: &SnapshotData, now_ms: i64) -> Option<Drift>
     let commits_since = git(root, &["rev-list", "--count", &range])?
         .parse::<u64>()
         .ok()?;
-    let changed = git(root, &["diff", "--name-only", "-M", sha, "HEAD", "--"])?;
+    let changed = git(
+        root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-M",
+            sha,
+            "HEAD",
+            "--",
+        ],
+    )?;
     let touched = changed
         .lines()
         .filter(|line| !line.trim().is_empty() && !excluded(line))
         .count();
     let tracked = git(root, &["ls-files"])?;
     let tracked: Vec<&str> = tracked.lines().filter(|line| !line.is_empty()).collect();
-    let numstat = git(root, &["diff", "--numstat", "-M", sha, "HEAD", "--"])?;
+    let numstat = git(
+        root,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--numstat",
+            "-M",
+            sha,
+            "HEAD",
+            "--",
+        ],
+    )?;
     let mut churn = 0_u64;
     for line in numstat.lines() {
         let mut fields = line.splitn(3, '\t');

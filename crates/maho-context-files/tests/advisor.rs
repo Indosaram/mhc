@@ -192,6 +192,46 @@ fn heavy_line_churn_in_one_commit_is_loc_churn() {
     assert_eq!(proposal.trigger, Trigger::LocChurn);
 }
 
+/// Given a repository whose own `.git/config` names an fsmonitor hook, when the advisor reads it
+/// (tracked root AGENTS.md, snapshot drift including `ls-files`), then the hook never runs: the
+/// advisor works before any trust decision, so repository config must not launch programs.
+#[cfg(unix)]
+#[test]
+fn planted_fsmonitor_hook_never_runs_during_advisor_reads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = repo();
+    for i in 0..10 {
+        write(dir.path(), &format!("src/f{i}.rs"), &"x\n".repeat(10));
+    }
+    let base = commit_all(dir.path(), "base");
+    write(dir.path(), "src/f0.rs", &"x\n".repeat(64));
+    commit_all(dir.path(), "grow one file");
+    snapshot(dir.path(), &base, NOW);
+
+    let outside = tempfile::tempdir().expect("outside");
+    let marker = outside.path().join("fsmonitor-ran");
+    let hook = outside.path().join("hook.sh");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .expect("hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    git(
+        dir.path(),
+        &["config", "core.fsmonitor", &hook.display().to_string()],
+    );
+
+    let _ = maho_context_files::repo::root_agents_tracked(dir.path());
+    let proposal = evaluate(dir.path(), NOW).expect("eligible");
+    assert_eq!(proposal.trigger, Trigger::LocChurn);
+    assert!(
+        !marker.exists(),
+        "the repository-configured fsmonitor hook ran during an advisor read"
+    );
+}
+
 #[test]
 fn old_snapshot_is_snapshot_age_and_small_drift_is_not_eligible() {
     let dir = repo();
