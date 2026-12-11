@@ -142,6 +142,11 @@ impl LspTools {
         Self { manager, config }
     }
 
+    /// The same server pool with another config (e.g. one resolved for the caller's project trust).
+    pub fn with_config(&self, config: ConfigPaths) -> Self {
+        Self::new(Arc::clone(&self.manager), config)
+    }
+
     fn resolve(&self, cwd: &Path, file_path: &str) -> PathBuf {
         let path = Path::new(file_path);
         if path.is_absolute() {

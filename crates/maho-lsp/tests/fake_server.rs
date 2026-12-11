@@ -39,6 +39,7 @@ fn workspace(python: &Path) -> (tempfile::TempDir, LspTools) {
         ConfigPaths {
             project: vec![],
             user: vec![config],
+            trusted_project: None,
         },
     );
     (dir, tools)

@@ -1,14 +1,15 @@
 //! LSP tools, `/lsp` command and post-edit diagnostics on the maho extension API.
-use crate::config::{ConfigPaths, ignored_project_commands, merged_servers};
+use crate::config::{ConfigPaths, ignored_project_settings, merged_servers};
 use crate::hooks::{HookChain, Mutation};
 use crate::manager::{DaemonMode, LspManager, LspManagerOptions, default_daemon_mode};
 use crate::post_edit::{LspDiagnosticsHook, MUTATION_TOOLS, extract_mutated_file_paths};
 use crate::servers::{BUILTIN_SERVERS, INSTALL_RECIPES};
 use crate::tools::{LspTools, ToolOutput, ToolSchema, call_tool, tool_schemas};
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, FlagType, FlagValue,
-    NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolExecutionMode,
-    ToolExposure, ToolHookStatusUpdater, ToolResult, ToolResultEventResult,
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
+    ExtensionRuntime, FlagType, FlagValue, NotificationType, RegisteredTool, ToolCall, ToolContent,
+    ToolContext, ToolDefinition, ToolError, ToolExecutionMode, ToolExposure, ToolHookStatusUpdater,
+    ToolResult, ToolResultEventResult,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,37 @@ pub const POST_EDIT_DIAGNOSTICS_FLAG: &str = "omo-senpi-lsp-post-edit-diagnostic
 pub const SEARCH_GROUP: &str = "lsp";
 /// Tool-hook status shown while post-edit diagnostics run.
 pub const POST_EDIT_STATUS: &str = "Checking LSP diagnostics";
+/// What a tool call or `/lsp` answers while [`TOOLS_ENABLED_FLAG`] is off.
+pub const TOOLS_OFF: &str =
+    "LSP is turned off for this session (--omo-senpi-lsp-tools-enabled=false).";
+
+fn tools_enabled(runtime: &ExtensionRuntime) -> bool {
+    flag_enabled(runtime.get_flag(TOOLS_ENABLED_FLAG))
+}
+
+/// Whether the person trusts the project a tool call runs in; a host that offers no extension
+/// context counts as untrusted.
+fn call_project_trusted(context: &dyn ToolContext) -> bool {
+    context
+        .as_any()
+        .and_then(|any| any.downcast_ref::<ExtensionContext>())
+        .is_some_and(ExtensionContext::is_project_trusted)
+}
+
+/// Startup notice for project settings [`merged_servers`] ignores.
+fn ignored_settings_notice(path: &Path, ids: &[String], trusted: bool) -> String {
+    let ids = ids.join(", ");
+    let path = path.display();
+    if trusted {
+        format!(
+            "lsp: ignored `command`/`env` of {ids} in project config {path}; only the user config (~/.omo/agent/lsp-client.json) can choose a server program or its environment"
+        )
+    } else {
+        format!(
+            "lsp: ignored the settings of {ids} in project config {path} because the project is not trusted; until it is, a project config can only disable servers, and server programs are not looked up in its node_modules/.bin"
+        )
+    }
+}
 
 /// A switch flag's value: off for boolean `false` or the strings `false`/`0`/`off`/`no` (any
 /// case); on otherwise, including when unset. The CLI hands `--name=value` over as a string.
@@ -100,6 +132,12 @@ impl LspExtension {
             post_edit_diagnostics: true,
         }
     }
+
+    /// The config files for work in `cwd`, with the project's trust as the session sees it now.
+    pub fn config_for(&self, cwd: &Path, project_trusted: bool) -> ConfigPaths {
+        ConfigPaths::standard(cwd, self.agent_dir.as_deref(), self.home.as_deref())
+            .with_project_trust(cwd, project_trusted)
+    }
 }
 
 fn result(output: ToolOutput) -> ToolResult {
@@ -111,8 +149,19 @@ fn result(output: ToolOutput) -> ToolResult {
     }
 }
 
-fn define(tools: &LspTools, fallback_cwd: &Path, schema: ToolSchema) -> ToolDefinition {
+/// One tool over the shared pool. Each call reads the on/off switch and the project's trust at
+/// call time: flags given on the command line arrive after registration, and trust can change
+/// during a session.
+fn define(
+    extension: &LspExtension,
+    tools: &LspTools,
+    runtime: &ExtensionRuntime,
+    fallback_cwd: &Path,
+    schema: ToolSchema,
+) -> ToolDefinition {
+    let extension = extension.clone();
     let tools = tools.clone();
+    let runtime = runtime.clone();
     let fallback_cwd = fallback_cwd.to_path_buf();
     let name = schema.name;
     let mut definition = ToolDefinition::new(
@@ -120,14 +169,18 @@ fn define(tools: &LspTools, fallback_cwd: &Path, schema: ToolSchema) -> ToolDefi
         schema.description,
         schema.parameters,
         Arc::new(move |call: ToolCall<'_>| {
-            let tools = tools.clone();
-            let cwd = call.context.map_or_else(
-                || fallback_cwd.clone(),
-                |context| context.cwd().to_path_buf(),
-            );
+            let enabled = tools_enabled(&runtime);
+            let (cwd, trusted) = match call.context {
+                Some(context) => (context.cwd().to_path_buf(), call_project_trusted(context)),
+                None => (fallback_cwd.clone(), false),
+            };
+            let tools = tools.with_config(extension.config_for(&cwd, trusted));
             let params = call.params.clone();
             let signal = call.signal.clone();
             Box::pin(async move {
+                if !enabled {
+                    return Err(ToolError::Message(TOOLS_OFF.to_owned()));
+                }
                 tokio::select! {
                     output = call_tool(&tools, &cwd, name, &params) => output
                         .map(result)
@@ -197,11 +250,16 @@ fn search_keywords(name: &str) -> &'static [&'static str] {
     }
 }
 
-/// The six tool definitions over `tools`.
-pub fn tool_definitions(tools: &LspTools, cwd: &Path) -> Vec<ToolDefinition> {
+/// The six tool definitions over the shared pool in `tools`.
+pub fn tool_definitions(
+    extension: &LspExtension,
+    tools: &LspTools,
+    runtime: &ExtensionRuntime,
+    cwd: &Path,
+) -> Vec<ToolDefinition> {
     tool_schemas()
         .into_iter()
-        .map(|schema| define(tools, cwd, schema))
+        .map(|schema| define(extension, tools, runtime, cwd, schema))
         .collect()
 }
 
@@ -223,6 +281,41 @@ fn status_text(manager: &LspManager) -> Option<String> {
         parts.push(format!("init {initializing}"));
     }
     Some(parts.join(" "))
+}
+
+/// Takes the LSP tools out of the session's active set and out of lazy activation, so tool search
+/// cannot bring them back while the switch is off.
+fn withdraw_tools(runtime: &ExtensionRuntime, registered: Vec<RegisteredTool>) {
+    let actions = match runtime.session_actions() {
+        Ok(actions) => actions,
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!("lsp: {}", error.message));
+            return;
+        }
+    };
+    let names: Vec<String> = registered
+        .iter()
+        .map(|tool| tool.definition.name.clone())
+        .collect();
+    for mut tool in registered {
+        tool.definition.allow_lazy_activation = Some(false);
+        if let Err(error) = actions.install_registered_tool(tool) {
+            maho_ext_api::diagnostic(&format!("lsp: {}", error.message));
+        }
+    }
+    let kept = match actions.get_active_tools() {
+        Ok(active) => active
+            .into_iter()
+            .filter(|name| !names.contains(name))
+            .collect(),
+        Err(error) => {
+            maho_ext_api::diagnostic(&format!("lsp: {}", error.message));
+            return;
+        }
+    };
+    if let Err(error) = actions.set_active_tools(kept) {
+        maho_ext_api::diagnostic(&format!("lsp: {}", error.message));
+    }
 }
 
 impl Extension for LspExtension {
@@ -248,50 +341,50 @@ impl Extension for LspExtension {
             daemon: self.daemon.clone(),
             ..LspManagerOptions::default()
         };
-        let config =
-            ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
-        for (path, ids) in ignored_project_commands(&config) {
-            maho_ext_api::diagnostic(&format!(
-                "lsp: ignored `command`/`env` of {} in project config {}; a server binary can only be set in the user config (~/.omo/agent/lsp-client.json)",
-                ids.join(", "),
-                path.display()
-            ));
-        }
-        let tools = LspTools::new(shared_manager(&options), config.clone());
-        for definition in tool_definitions(&tools, &api.cwd) {
+        // Untrusted until a call proves otherwise; every use resolves its own config.
+        let tools = LspTools::new(shared_manager(&options), self.config_for(&api.cwd, false));
+        for definition in tool_definitions(self, &tools, &api.runtime, &api.cwd) {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("lsp: {error}"));
             }
         }
         // Flag values given on the command line are applied after registration, so a session that
-        // starts with the tools switched off drops them from the active set here.
+        // starts with the tools switched off takes them out of the active set and out of lazy
+        // activation here; the executors refuse to run while the switch is off in any case.
         let tool_names: Vec<String> = tool_schemas()
             .into_iter()
             .map(|schema| schema.name.to_owned())
             .collect();
+        let registered_tools: Vec<RegisteredTool> = api
+            .registered
+            .tools
+            .iter()
+            .filter(|tool| tool_names.contains(&tool.definition.name))
+            .cloned()
+            .collect();
         let status = |options: LspManagerOptions,
-                      runtime: maho_ext_api::ExtensionRuntime,
-                      drop_tools: Option<Vec<String>>|
+                      runtime: ExtensionRuntime,
+                      on_start: Option<(LspExtension, Vec<RegisteredTool>)>|
          -> maho_ext_api::ExtensionHandler {
             Arc::new(move |_event, ctx| {
                 let manager = shared_manager(&options);
                 let runtime = runtime.clone();
-                let drop_tools = drop_tools.clone();
+                let on_start = on_start.clone();
                 Box::pin(async move {
-                    if !flag_enabled(runtime.get_flag(TOOLS_ENABLED_FLAG)) {
-                        if let Some(names) = drop_tools
-                            && let Ok(actions) = runtime.session_actions()
-                            && let Ok(active) = actions.get_active_tools()
-                        {
-                            let kept = active
-                                .into_iter()
-                                .filter(|name| !names.contains(name))
-                                .collect();
-                            if let Err(error) = actions.set_active_tools(kept) {
-                                maho_ext_api::diagnostic(&format!("lsp: {}", error.message));
-                            }
+                    if !tools_enabled(&runtime) {
+                        if let Some((_, registered)) = on_start {
+                            withdraw_tools(&runtime, registered);
                         }
                         return Ok(EventResult::None);
+                    }
+                    if let Some((extension, _)) = on_start {
+                        let trusted = ctx.is_project_trusted();
+                        let config = extension.config_for(&ctx.cwd, trusted);
+                        for (path, ids) in ignored_project_settings(&config) {
+                            maho_ext_api::diagnostic(&ignored_settings_notice(
+                                &path, &ids, trusted,
+                            ));
+                        }
                     }
                     ctx.ui
                         .set_status(STATUS_KEY, status_text(&manager).as_deref());
@@ -301,7 +394,11 @@ impl Extension for LspExtension {
         };
         api.on(
             EventKind::SessionStart,
-            status(options.clone(), api.runtime.clone(), Some(tool_names)),
+            status(
+                options.clone(),
+                api.runtime.clone(),
+                Some((self.clone(), registered_tools)),
+            ),
         );
         api.on(
             EventKind::TurnEnd,
@@ -309,15 +406,15 @@ impl Extension for LspExtension {
         );
         if self.post_edit_diagnostics && flag_enabled(api.get_flag(POST_EDIT_DIAGNOSTICS_FLAG)) {
             let hook_tools = tools.clone();
+            let extension = self.clone();
             let runtime = api.runtime.clone();
             api.on(
                 EventKind::ToolResult,
                 Arc::new(move |event, ctx| {
-                    let chain = HookChain::default().with_hook(Arc::new(LspDiagnosticsHook {
-                        tools: hook_tools.clone(),
-                    }));
-                    let enabled = flag_enabled(runtime.get_flag(TOOLS_ENABLED_FLAG))
+                    let enabled = tools_enabled(&runtime)
                         && flag_enabled(runtime.get_flag(POST_EDIT_DIAGNOSTICS_FLAG));
+                    let hook_tools = hook_tools.clone();
+                    let extension = extension.clone();
                     Box::pin(async move {
                         let ExtensionEvent::ToolResult(event) = event else {
                             return Ok(EventResult::None);
@@ -332,6 +429,10 @@ impl Extension for LspExtension {
                         if files.is_empty() {
                             return Ok(EventResult::None);
                         }
+                        let config = extension.config_for(&ctx.cwd, ctx.is_project_trusted());
+                        let chain = HookChain::default().with_hook(Arc::new(LspDiagnosticsHook {
+                            tools: hook_tools.with_config(config),
+                        }));
                         let mutation = Mutation {
                             tool_name: event.tool_name.clone(),
                             tool_call_id: event.tool_call_id.clone(),
@@ -370,15 +471,23 @@ impl Extension for LspExtension {
             }),
         );
         let command_options = options;
+        let command_extension = self.clone();
+        let command_runtime = api.runtime.clone();
         api.register_command(
             "lsp",
             Some("Inspect active LSP servers, install or warm up servers".to_owned()),
             Some("[status|install <id>|warmup <id>]".to_owned()),
             Arc::new(move |raw, ctx| {
                 let manager = shared_manager(&command_options);
-                let config = config.clone();
+                let enabled = tools_enabled(&command_runtime);
+                let extension = command_extension.clone();
                 let args = raw.trim().to_owned();
                 Box::pin(async move {
+                    if !enabled {
+                        ctx.ui.notify(TOOLS_OFF, NotificationType::Warning);
+                        return Ok(());
+                    }
+                    let config = extension.config_for(&ctx.cwd, ctx.is_project_trusted());
                     if let Some(id) = args.strip_prefix("install") {
                         let id = id.trim();
                         if id.is_empty() {
@@ -423,6 +532,7 @@ impl Extension for LspExtension {
                                 && crate::config::is_server_installed(
                                     &merged.server.command,
                                     &ctx.cwd,
+                                    config.trusted_project.as_deref(),
                                 )
                             {
                                 seen.push(merged.server.id);
@@ -541,7 +651,12 @@ mod tests {
             LspManager::new(LspManagerOptions::default()),
             ConfigPaths::default(),
         );
-        let definitions = tool_definitions(&tools, Path::new("/"));
+        let definitions = tool_definitions(
+            &LspExtension::default(),
+            &tools,
+            &ExtensionRuntime::default(),
+            Path::new("/"),
+        );
         let names: Vec<&str> = definitions
             .iter()
             .map(|definition| definition.name.as_str())
@@ -716,5 +831,203 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(calls[0].starts_with("status:") && calls[0].len() > "status:".len());
         assert_eq!(calls[1], "chain");
+    }
+
+    use maho_ext_api::{
+        AbortSignal, BuildSystemPromptOptions, ComponentFactory, CustomUiOptions, ExtensionFuture,
+        ExtensionMode, ExtensionUi, ExtensionUiDialogOptions, ExtensionWidgetOptions, Model,
+        ModelRegistry, SessionEntry, SessionManager, Theme, ToolSessionManager, UiFuture,
+        WidgetContent,
+    };
+    use serde_json::Value;
+
+    struct Session;
+    impl ToolSessionManager for Session {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl SessionManager for Session {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    struct Registry;
+    impl ModelRegistry for Registry {
+        fn get_all(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn get_available(&self) -> Vec<Model> {
+            Vec::new()
+        }
+        fn find(&self, _: &str, _: &str) -> Option<Model> {
+            None
+        }
+        fn has_configured_auth(&self, _: &Model) -> bool {
+            false
+        }
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+    /// Records every notification.
+    #[derive(Default)]
+    struct Ui(Mutex<Vec<(String, NotificationType)>>);
+    impl ExtensionUi for Ui {
+        fn select<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a [String],
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn confirm<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn input<'a>(
+            &'a self,
+            _: &'a str,
+            _: Option<&'a str>,
+            _: ExtensionUiDialogOptions,
+        ) -> UiFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+        fn notify(&self, message: &str, kind: NotificationType) {
+            lock(&self.0).push((message.to_owned(), kind));
+        }
+        fn set_status(&self, _: &str, _: Option<&str>) {}
+        fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {}
+        fn set_header(&self, _: Option<ComponentFactory>) {}
+        fn set_footer(&self, _: Option<ComponentFactory>) {}
+        fn set_title(&self, _: &str) {}
+        fn paste_to_editor(&self, _: &str) {}
+        fn set_editor_text(&self, _: &str) {}
+        fn get_editor_text(&self) -> String {
+            String::new()
+        }
+        fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, Value> {
+            Box::pin(async { Err("UI unavailable".into()) })
+        }
+        fn theme(&self) -> Theme {
+            Theme::default()
+        }
+    }
+
+    fn context(cwd: &Path, ui: Arc<Ui>, trusted: bool) -> ExtensionContext {
+        ExtensionContext {
+            ui,
+            mode: ExtensionMode::Tui,
+            has_ui: true,
+            cwd: cwd.to_path_buf(),
+            agent_dir: cwd.join("agent"),
+            session_manager: Arc::new(Session),
+            model_registry: Arc::new(Registry),
+            model: None,
+            thinking_level: None,
+            service_tier: None,
+            effective_service_tier: None,
+            scoped_models: Vec::new(),
+            goal_store_file: None,
+            loaded_extension_paths: Vec::new(),
+            signal: None,
+            steering_signal: None,
+            is_idle_fn: Arc::new(|| true),
+            wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
+            is_project_trusted_fn: Arc::new(move || trusted),
+            is_compacting_fn: Arc::new(|| false),
+            get_system_prompt_fn: Arc::new(String::new),
+            get_system_prompt_options_fn: Arc::new(BuildSystemPromptOptions::default),
+            registered_mcp_servers: Vec::new(),
+            update_tool_hook_status: None,
+            idle_coordinator: None,
+            logger: None,
+            defer_macrotask: None,
+            compaction_signal: Default::default(),
+        }
+    }
+
+    // RevTools #3: the switch given on the command line lands after registration; a tool call
+    // must still honour it.
+    #[tokio::test]
+    async fn given_the_tools_flag_turned_off_after_registration_when_a_tool_runs_then_it_refuses() {
+        let api = registered_with(&[]);
+        assert_eq!(api.registered.tools.len(), 6);
+        api.set_flag(TOOLS_ENABLED_FLAG, FlagValue::String("false".into()));
+        let dir = tempfile::tempdir().expect("cwd");
+        let ctx = context(dir.path(), Arc::new(Ui::default()), true);
+        for tool in &api.registered.tools {
+            let outcome = (tool.definition.execute)(ToolCall {
+                id: "call-1",
+                params: json!({"filePath": "a.no-such-language", "line": 1, "character": 0, "newName": "b", "query": "x"}),
+                signal: AbortSignal::default(),
+                on_update: None,
+                context: Some(&ctx),
+            })
+            .await;
+            assert!(
+                matches!(&outcome, Err(ToolError::Message(text)) if text == TOOLS_OFF),
+                "{} ran with the switch off",
+                tool.definition.name
+            );
+        }
+    }
+
+    async fn run_lsp_command(api: &ExtensionApi, args: &str) -> Vec<(String, NotificationType)> {
+        let command = api
+            .registered
+            .commands
+            .iter()
+            .find(|command| command.name == "lsp")
+            .expect("/lsp registered");
+        let dir = tempfile::tempdir().expect("cwd");
+        let ui = Arc::new(Ui::default());
+        let ctx = context(dir.path(), Arc::clone(&ui), true);
+        (command.handler)(args, &ctx).await.expect("/lsp");
+        lock(&ui.0).clone()
+    }
+
+    // RevTools #3: `/lsp` (which can install and start servers) honours the switch at call time.
+    #[tokio::test]
+    async fn given_the_tools_flag_turned_off_after_registration_when_lsp_runs_then_it_only_says_so()
+    {
+        let api = registered_with(&[]);
+        api.set_flag(TOOLS_ENABLED_FLAG, FlagValue::Boolean(false));
+        for args in ["status", "warmup zls", "install zls", ""] {
+            assert_eq!(
+                run_lsp_command(&api, args).await,
+                vec![(TOOLS_OFF.to_owned(), NotificationType::Warning)],
+                "/lsp {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn given_the_tools_flag_on_when_lsp_status_runs_then_it_reports_servers() {
+        let api = registered_with(&[]);
+        let notes = run_lsp_command(&api, "status").await;
+        assert_eq!(notes.len(), 1);
+        assert_ne!(notes[0].0, TOOLS_OFF);
+        assert_eq!(notes[0].1, NotificationType::Info);
     }
 }
