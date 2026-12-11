@@ -104,7 +104,8 @@ fn read_existing(root: PathBuf) -> impl Fn(&str, &str) -> Option<String> {
 
 impl Extension for ContextFilesExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        api.register_flag(
+        // A legacy OmO switch name: accepted on the command line, never advertised.
+        api.register_flag_hidden(
             DISABLE_FLAG,
             FlagType::Boolean {
                 default: Some(false),

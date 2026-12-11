@@ -473,7 +473,8 @@ impl Extension for TourExtension {
             },
             Some("Start the guided tour of mhc in this session".to_owned()),
         );
-        api.register_flag(
+        // A legacy OmO switch name: accepted on the command line, never advertised.
+        api.register_flag_hidden(
             DISABLE_FLAG,
             FlagType::Boolean {
                 default: Some(false),
