@@ -138,6 +138,43 @@ fn delegated_sessions_register_nothing() {
 }
 
 #[test]
+fn task_children_register_nothing() {
+    // Given a maho-task child environment (task id and depth set) and a top-level one.
+    let register = |extension: SkillPointerExtension| {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut api = ExtensionApi::new(
+            LoadedExtension::new(
+                "<builtin:skill-pointers>",
+                dir.path().into(),
+                SourceInfo::default(),
+            ),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        extension.register(&mut api);
+        api.registered.handlers.contains_key(&EventKind::Input)
+    };
+    let child = |name: &str| match name {
+        "MHC_TASK_ID" => Some("Child".to_owned()),
+        "MHC_TASK_DEPTH" => Some("1".to_owned()),
+        _ => None,
+    };
+    let depth_only = |name: &str| (name == "MHC_TASK_DEPTH").then(|| "2".to_owned());
+    // When the pointer hook registers.
+    // Then a child gets no input hook, and the top-level session does.
+    assert!(!register(
+        SkillPointerExtension::default().with_environment(child)
+    ));
+    assert!(!register(
+        SkillPointerExtension::default().with_environment(depth_only)
+    ));
+    assert!(register(
+        SkillPointerExtension::default().with_environment(|_| None)
+    ));
+}
+
+#[test]
 fn a_streaming_steer_ends_with_the_pointer_block() {
     let root = all_skills();
     let blocks = pointer_blocks("ulw plan this", Some(root.path()), STATE);

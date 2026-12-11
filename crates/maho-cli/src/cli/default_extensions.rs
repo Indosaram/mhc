@@ -224,22 +224,9 @@ fn builtin_comment_checker() -> maho_ext_pi_comment_checker::BuiltinCommentCheck
 }
 
 /// Whether the process is a delegated child that must not arm the keyword engine from its own
-/// prompt (task-integration.md §11): a `maho-task` child (`MHC_TASK_ID` set, or
-/// `MHC_TASK_DEPTH` above 0) or a child marked by the legacy markers.
+/// prompt (task-integration.md §11); the rule is shared with the skill pointers.
 fn delegated_child(env: &maho_config::Env) -> bool {
-    let task_id = env
-        .get(maho_task::settings::TASK_ID_ENV)
-        .is_some_and(|id| !id.trim().is_empty());
-    let nested = env
-        .get(maho_task::settings::DEPTH_ENV)
-        .and_then(|depth| depth.trim().parse::<u32>().ok())
-        .is_some_and(|depth| depth > 0);
-    task_id
-        || nested
-        || env.contains_key("SENPI_TASK_MEMBER")
-        || env
-            .get("OMO_SENPI_TASK_RPC_CHILD")
-            .is_some_and(|value| value == "1")
+    maho_ultrawork::switches::delegated_child(|name| env.get(name).cloned())
 }
 
 fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
@@ -1091,6 +1078,15 @@ mod mit_tests {
         assert!(!super::delegated_child(&env(&[("MHC_TASK_DEPTH", "0")])));
         assert!(!super::delegated_child(&env(&[("MHC_TASK_ID", " ")])));
         assert!(super::delegated_child(&env(&[("SENPI_TASK_MEMBER", "")])));
+        // The shared rule reads the variables the task runner actually sets.
+        assert_eq!(
+            maho_ultrawork::switches::TASK_ID_ENV,
+            maho_task::settings::TASK_ID_ENV
+        );
+        assert_eq!(
+            maho_ultrawork::switches::TASK_DEPTH_ENV,
+            maho_task::settings::DEPTH_ENV
+        );
     }
 
     /// task-integration.md §11.2 test 1 through a native prompt: a task child passes the keyword

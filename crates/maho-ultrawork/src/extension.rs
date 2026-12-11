@@ -65,10 +65,7 @@ fn variant_of(ctx: &ExtensionContext) -> Variant {
 
 fn is_delegated(profile_role: Option<&str>, legacy_child: Option<bool>) -> bool {
     profile_role.is_some_and(|role| !role.is_empty())
-        || legacy_child.unwrap_or_else(|| {
-            std::env::var_os("SENPI_TASK_MEMBER").is_some()
-                || std::env::var_os("OMO_SENPI_TASK_RPC_CHILD").is_some_and(|value| value == "1")
-        })
+        || legacy_child.unwrap_or_else(crate::switches::process_is_delegated_child)
 }
 
 impl Extension for UltraworkExtension {

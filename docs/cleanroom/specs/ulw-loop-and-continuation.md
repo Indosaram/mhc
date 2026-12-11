@@ -1500,9 +1500,10 @@ it.
 **On `Input`, return without changes when any of these holds:**
 - the source is `Extension`;
 - the text is empty;
-- the session is delegated: profile `session_context.role` is non-empty, or env
-  `SENPI_TASK_MEMBER` is non-empty, or `OMO_SENPI_TASK_RPC_CHILD=1`. This is the same rule as
-  `maho-ultrawork/src/extension.rs:63-70`;
+- the session is delegated: profile `session_context.role` is non-empty, or the process is a
+  delegated child by the rule the keyword engine uses (`maho_ultrawork::switches::delegated_child`:
+  `MHC_TASK_ID` non-blank, `MHC_TASK_DEPTH` above 0, `SENPI_TASK_MEMBER` present, or
+  `OMO_SENPI_TASK_RPC_CHILD=1`). Both hooks call that one function;
 - a disable flag is set: `skill-pointers-disabled` / `omo-senpi-skill-pointers-disabled`, or the
   global switch.
 
@@ -1597,7 +1598,8 @@ glow.
    is sent instead of the mode block.
 5. **Given** "/skill:ulw-loop go", **then** no ulw-loop pointer is sent.
 6. **Given** a root dir without `ulw-plan/SKILL.md`, **then** no ulw-plan pointer is sent.
-7. **Given** a delegated session (`session_context.role = "task"`), **then** nothing is sent.
+7. **Given** a delegated session (`session_context.role = "task"`, or a task child environment
+   with `MHC_TASK_ID` / `MHC_TASK_DEPTH>0`), **then** nothing is sent.
 8. **Given** streaming steer input "ulw plan this", **then** the transformed text ends with the
    `<omo-ulw-plan-pointer>` block.
 9. **Given** a pointer block pasted back as input, **then** it triggers nothing (masking).
