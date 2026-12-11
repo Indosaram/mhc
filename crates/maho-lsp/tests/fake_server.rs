@@ -35,9 +35,10 @@ fn workspace(python: &Path) -> (tempfile::TempDir, LspTools) {
     };
     let tools = LspTools::new(
         LspManager::new(options),
+        // A project file cannot name a server command, so the fake server is a user-level entry.
         ConfigPaths {
-            project: vec![config],
-            user: vec![],
+            project: vec![],
+            user: vec![config],
         },
     );
     (dir, tools)
