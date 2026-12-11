@@ -1023,6 +1023,55 @@ async fn untrusted_project_skips_current_config_but_keeps_user_discovery() {
 }
 
 #[tokio::test]
+async fn untrusted_project_skips_legacy_pi_resources_but_a_trusted_one_keeps_them() {
+    for trusted in [false, true] {
+        // Given one legacy `.pi` resource of every kind in the project
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut settings = settings(trusted);
+        let pi = dir.path().join(".pi");
+        put(&pi.join("extensions/legacy.ts"), "legacy");
+        put(
+            &pi.join("skills/legacy-skill/SKILL.md"),
+            "---\nname: legacy-skill\ndescription: probe\n---\nbody",
+        );
+        put(&pi.join("prompts/legacy.md"), "legacy prompt");
+        put(&pi.join("themes/legacy.json"), "{}");
+        put(&pi.join("hooks/legacy.json"), "{}");
+        let manager = manager(&dir, &mut settings, Arc::new(FakeRunner::default()));
+        // When
+        let paths = manager.resolve(None).await.expect("resolve");
+        // Then they are found only when the project is trusted
+        for (kind, resources) in [
+            ("extensions", &paths.extensions),
+            ("skills", &paths.skills),
+            ("prompts", &paths.prompts),
+            ("themes", &paths.themes),
+            ("hooks", &paths.hooks),
+        ] {
+            let legacy: Vec<_> = resources
+                .iter()
+                .filter(|resource| {
+                    Path::new(&resource.path)
+                        .components()
+                        .any(|part| part.as_os_str() == ".pi")
+                })
+                .collect();
+            assert_eq!(
+                legacy.len(),
+                usize::from(trusted),
+                "{kind} (trusted: {trusted})"
+            );
+            assert!(
+                legacy
+                    .iter()
+                    .all(|resource| resource.metadata.scope == SourceScope::Project),
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn autoload_delta_changes_only_explicitly_matched_resources() {
     // Given
     let dir = tempfile::tempdir().expect("tempdir");
