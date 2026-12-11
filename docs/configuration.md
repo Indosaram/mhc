@@ -28,6 +28,8 @@ problems and the model the session-start model profile resolves to. In a session
 renders the same report without leaving the TUI.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
+`mhc import-omo` copies settings, models, keybindings, auth, sessions and linked user extension
+ports over from `~/.omo/agent` (see [cli.md](cli.md)).
 
 ## Keys only the user config may set
 
