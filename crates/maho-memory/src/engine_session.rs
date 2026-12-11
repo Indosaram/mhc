@@ -570,7 +570,17 @@ impl Engine {
         if !preview {
             state.turn_generation.fetch_add(1, Ordering::Relaxed);
             if let Some(model) = &ctx.model {
-                crate::reflection_lane::remember_session_model(store, Some(&model_ref(model)));
+                let available: Vec<String> = ctx
+                    .model_registry
+                    .get_available()
+                    .iter()
+                    .map(model_ref)
+                    .collect();
+                crate::reflection_lane::remember_session_model(
+                    store,
+                    Some(&model_ref(model)),
+                    &available,
+                );
             }
         }
         let reminder = if preview {
@@ -1287,10 +1297,7 @@ fn launch_card(
         .config
         .text("/reflection/category")
         .unwrap_or_else(|| "quick".to_owned());
-    let model = state
-        .config
-        .category_model(&category)
-        .or_else(|| crate::reflection_lane::recorded_session_model(&state.store));
+    let model = crate::reflection_lane::child_model(&state.store, &state.config);
     let journal = crate::reflection_lane::read_journal_state(&state.store, session);
     let backlog = journal
         .total_completed_steps
@@ -1402,7 +1409,7 @@ pub async fn run_lane_command(
             }),
             model: config
                 .text("/facts/model")
-                .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
+                .or_else(|| crate::reflection_lane::child_model(&store, &config)),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
             memory_root: store.memory_root(),

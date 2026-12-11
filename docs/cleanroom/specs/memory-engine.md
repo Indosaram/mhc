@@ -321,7 +321,7 @@ In a session the call goes through `ExtensionContext::model_registry` (`get_api_
 `-p --mode text --no-tools --no-session --no-context-files --no-skills [--model <m>]
 --append-system-prompt <instructions file> -- @<transcript file> "<short task line>"`, environment
 `MHC_MEMORY_LANE=facts`, stdout read as the reply, killed after 120 s. Its model is
-`memory.facts.model`, else the session model last recorded for the identity.
+`memory.facts.model`, else the lane-child model of §8.2 step 4.
 
 ### 7.4 Apply
 
@@ -389,8 +389,11 @@ run's launcher in `active.lock`, so its own crash is detectable the same way.
    `-p --mode text --session-dir runtime/reflection/runs/<run-id>/session`
    `[--model <m>] --append-system-prompt instructions.md -- "<short task line naming conversations.md>"`,
    cwd = the worktree, environment `MHC_MEMORY_LANE=reflection` (§1) and `MHC_TASK_DEPTH` = parent
-   depth + 1. Model: `categories.<memory.reflection.category>.model` when configured, else the
-   session's model. Bounded by `memory.reflection.timeout_minutes` (kill on expiry → `timed_out`).
+   depth + 1. Model: the first candidate of category `memory.reflection.category` (default
+   `quick`; configured models first, then the built-in category's lane) that the session recorded
+   credentials for (`runtime/reflection/lane.json` `available`, written each turn with the session
+   model), else the recorded session model. Without a credentials record only a configured category
+   model is used before the session model. Bounded by `memory.reflection.timeout_minutes` (kill on expiry → `timed_out`).
 5. Outcome:
    - child failed to start or exited non-zero → `failed`;
    - no changes in the worktree → `no_changes`;

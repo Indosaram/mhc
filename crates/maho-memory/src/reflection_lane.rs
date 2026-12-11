@@ -483,13 +483,17 @@ fn reserve(
         .map_err(|error| error.to_string())
 }
 
-/// Record the model the lane child should use when no category model is configured.
-pub fn remember_session_model(store: &MemoryStore, model: Option<&str>) {
+/// Record what a lane child, which has no model registry of its own, chooses its model from: the
+/// session's model (the last fallback) and `available`, the `provider/id` of every model the
+/// session has credentials for.
+pub fn remember_session_model(store: &MemoryStore, model: Option<&str>, available: &[String]) {
     let Some(model) = model else { return };
     let path = store.paths.reflection.join("lane.json");
     let written = write_atomic(
         &path,
-        serde_json::json!({ "model": model }).to_string().as_bytes(),
+        serde_json::json!({ "model": model, "available": available })
+            .to_string()
+            .as_bytes(),
     );
     if let Err(error) = written {
         crate::engine::warn(&format!("memory lane settings: {error}"));
@@ -734,21 +738,43 @@ fn instructions(request: &ReflectionRequest) -> String {
     text
 }
 
-/// The session model last recorded for this identity.
-pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
+fn lane_settings(store: &MemoryStore) -> Option<Value> {
     std::fs::read_to_string(store.paths.reflection.join("lane.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("model")?.as_str().map(str::to_owned))
 }
 
-fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
+/// The session model last recorded for this identity.
+pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
+    lane_settings(store).and_then(|value| value.get("model")?.as_str().map(str::to_owned))
+}
+
+/// The model of a lane child (reflection, dream, detached facts): the first model of category
+/// `memory.reflection.category` (default `quick`) with credentials, through the same candidates
+/// as the advisor (configured models first, then the built-in lane), else the recorded session
+/// model. Credentials are those the session recorded; without that record only a model the person
+/// configured for the category is trusted, since a built-in lane model may have no login here.
+pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
     let category = config
         .text("/reflection/category")
         .unwrap_or_else(|| "quick".to_owned());
-    config
-        .category_model(&category)
-        .or_else(|| recorded_session_model(store))
+    let available: Option<Vec<String>> = lane_settings(store).and_then(|value| {
+        value.get("available")?.as_array().map(|models| {
+            models
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    let chosen = match available {
+        Some(available) => config
+            .category_candidates(&category)
+            .into_iter()
+            .find(|candidate| maho_task::models::is_available(&available, candidate)),
+        None => config.category_model(&category),
+    };
+    chosen.or_else(|| recorded_session_model(store))
 }
 
 fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
@@ -2187,5 +2213,52 @@ mod tests {
         let reports = run_with(&store, &config, &child, false);
         assert_eq!(reports.len(), 1);
         assert!(!take_slot_wait(&store, &config));
+    }
+
+    /// Given no category configuration and a session with credentials for a built-in fast model,
+    /// when a lane child picks its model, then it runs on that fast model, not the session model.
+    #[test]
+    fn a_lane_child_resolves_the_built_in_quick_lane_before_the_session_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let fast = config
+            .category_candidates("quick")
+            .last()
+            .cloned()
+            .expect("the quick category has fast candidates");
+        remember_session_model(
+            &store,
+            Some("big/opus"),
+            &[fast.clone(), "big/opus".to_owned()],
+        );
+        assert_eq!(child_model(&store, &config), Some(fast));
+        // No credentialed category model: the recorded session model.
+        remember_session_model(&store, Some("big/opus"), &["big/opus".to_owned()]);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("big/opus"));
+    }
+
+    #[test]
+    fn a_configured_category_model_comes_first_for_a_lane_child() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"categories": {"quick": {"model": "acme/small"}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let mut available = config.category_candidates("quick");
+        available.push("big/opus".to_owned());
+        remember_session_model(&store, Some("big/opus"), &available);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        // A record from before credentials were recorded trusts only the configured model.
+        std::fs::write(
+            store.paths.reflection.join("lane.json"),
+            r#"{"model": "big/opus"}"#,
+        )
+        .expect("old record");
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        let unconfigured = EngineConfig::default();
+        assert_eq!(
+            child_model(&store, &unconfigured).as_deref(),
+            Some("big/opus")
+        );
     }
 }
