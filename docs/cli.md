@@ -40,7 +40,8 @@ Every subcommand above accepts `--help` (or `-h`) and prints its own usage.
 `app-server` has been removed. Use `mhc --mode rpc` for process integration over stdin/stdout.
 This is not a drop-in replacement for the Codex app-server protocol; clients must use the mhc RPC protocol.
 
-Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project extensions, hooks)
+Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project extensions, hooks,
+language servers and formatters in `node_modules/.bin`)
 for one run, `--no-approve` / `-na` ignores them. `/trust` in the TUI saves the decision.
 
 ## Main options

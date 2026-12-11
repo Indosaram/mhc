@@ -304,7 +304,9 @@ pub fn project_agents_skill_dirs(cwd: &str, home_dir: Option<&str>) -> Vec<Strin
     dirs
 }
 
-/// True when cwd has project-local resources that must be gated by project trust.
+/// True when cwd has project-local resources that must be gated by project trust: project config
+/// resources, Claude Code commands and skills, and, in cwd or a parent folder, `.agents/skills` or a
+/// `node_modules/.bin` directory.
 pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) -> bool {
     let home = home_dir
         .map(str::to_owned)
@@ -355,6 +357,15 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
             .to_string_lossy()
             .into_owned();
         if agents_skills_dir != user_agents_skills_dir && Path::new(&agents_skills_dir).exists() {
+            return true;
+        }
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream
+        // asks for trust only for project config resources and `.agents/skills`, so a checkout that
+        // holds only a `node_modules/.bin` is trusted by default; mhc asks, because language servers
+        // and formatters run programs from it. In the home directory it is the user's own, not a
+        // project's.
+        let bin_dir = Path::new(&current_dir).join("node_modules").join(".bin");
+        if current_dir != home_dir && bin_dir.is_dir() {
             return true;
         }
         match parent_dir(&current_dir) {
@@ -856,15 +867,13 @@ mod tests {
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
     }
 
-    // RevSecurity #3: a project whose only config is an LSP remap (plus a planted
-    // `node_modules/.bin` server) must not be trusted by default.
+    // RevSecurity #3: a project whose only config is an LSP remap must not be trusted by default.
     #[test]
     fn a_project_lsp_config_requires_trust() {
         let tmp = crate::test_support::isolated_tempdir();
         let home = tmp.path().to_string_lossy().into_owned();
         let project = tmp.path().join("project");
-        std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
-        std::fs::write(project.join("node_modules/.bin/zls"), "").expect("write");
+        std::fs::create_dir_all(&project).expect("mkdir");
         let cwd = project.to_string_lossy().into_owned();
         assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
 
@@ -877,6 +886,65 @@ mod tests {
             );
             std::fs::remove_dir_all(project.join(dir)).expect("remove");
         }
+    }
+
+    // A checkout's own `node_modules/.bin` supplies programs mhc runs (language servers,
+    // formatters), so a project holding only that, with no mhc config at all, must not be
+    // trusted by default.
+    #[test]
+    fn a_project_node_modules_bin_requires_trust() {
+        // Given a project, with a package below it, that holds no trust-requiring resource
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        let package = project.join("packages/app");
+        std::fs::create_dir_all(&package).expect("mkdir");
+        let project_cwd = project.to_string_lossy().into_owned();
+        let package_cwd = package.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(
+            &project_cwd,
+            Some(&home)
+        ));
+
+        // A `node_modules` without a `.bin` holds no program to run
+        std::fs::create_dir_all(project.join("node_modules/pkg")).expect("mkdir");
+        assert!(!has_trust_requiring_project_resources(
+            &project_cwd,
+            Some(&home)
+        ));
+
+        // When a language server is planted in `node_modules/.bin`, then the project needs trust
+        std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
+        std::fs::write(project.join("node_modules/.bin/zls"), "").expect("write");
+        assert!(has_trust_requiring_project_resources(
+            &project_cwd,
+            Some(&home)
+        ));
+
+        // And so does a session started in a package below it, which searches the parent's `.bin`
+        assert!(has_trust_requiring_project_resources(
+            &package_cwd,
+            Some(&home)
+        ));
+    }
+
+    #[test]
+    fn the_home_directorys_own_node_modules_bin_does_not_require_trust() {
+        // Given a home directory with its own `node_modules/.bin` and a project below it
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::create_dir_all(tmp.path().join("node_modules/.bin")).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+
+        // Then it is no project resource, neither for the home directory nor for a project below
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // But the project's own `node_modules/.bin` still is
+        std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
     }
 
     #[test]

@@ -71,7 +71,9 @@ command lines are interface facts: conventions of the external formatters):
 - Binary lookup: project-local tool directories first (for example `node_modules/.bin` up
   from the cwd), then `PATH`. Use the same resolver the LSP server installer uses. The
   project-local directories belong to the checkout, so they are searched only when the person
-  trusts the project; for an untrusted project only `PATH` is used. The language-server
+  trusts the project; for an untrusted project only `PATH` is used. A project that holds a
+  `node_modules/.bin` directory needs a trust decision itself (`lsp.md` D5), so it is asked about
+  instead of being trusted by default. The language-server
   formatting path likewise resolves servers for the project's trust (`lsp.md` D5).
 
 ## 4. Configuration
