@@ -1392,6 +1392,42 @@ pub fn reflection_slots_dir(store: &MemoryStore) -> PathBuf {
     store.memory_root().join("reflection-slots")
 }
 
+/// The marker naming the active run that `run-lane` left behind because every machine-wide slot
+/// was taken.
+fn slot_wait_path(store: &MemoryStore) -> PathBuf {
+    store.paths.reflection.join("slot-wait")
+}
+
+/// Whether the active run waits for a machine-wide slot that is free now, in which case the
+/// caller must start `run-lane` again. Nothing else would: the run stays active with no runner,
+/// and new triggers only merge into pending. The marker is consumed, so one settle relaunches
+/// once; a run whose slot is still taken keeps waiting.
+pub fn take_slot_wait(store: &MemoryStore, config: &EngineConfig) -> bool {
+    let marker = slot_wait_path(store);
+    let Ok(waiting) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    // A busy or unreadable scheduler keeps the marker for the next settle.
+    let Ok(guard) = scheduler_lock(store) else {
+        return false;
+    };
+    let Ok(state) = reservations(store, config).read_state() else {
+        return false;
+    };
+    drop(guard);
+    if state.active.is_none_or(|run| run.run_id != waiting.trim()) {
+        let _stale = std::fs::remove_file(&marker);
+        return false;
+    }
+    let free = crate::engine::take_slot(
+        &reflection_slots_dir(store),
+        config.number("/reflection/max_concurrent_runs", 1),
+        "memory-reflection-slot-probe",
+    )
+    .is_some();
+    free && std::fs::remove_file(&marker).is_ok()
+}
+
 fn run_lane_in(
     store: &MemoryStore,
     config: &EngineConfig,
@@ -1415,8 +1451,13 @@ fn run_lane_in(
             config.number("/reflection/max_concurrent_runs", 1),
             "memory-reflection-slot",
         ) else {
+            // The reservation stays active, and later triggers only merge into pending, so record
+            // that it waits: a later settle of this identity starts `run-lane` again once a slot
+            // is free (`take_slot_wait`).
+            write_atomic(&slot_wait_path(store), active.run_id.as_bytes())?;
             return Ok(reports);
         };
+        let _cleared = std::fs::remove_file(slot_wait_path(store));
         let lock = crate::locks::run_finalization_lock_path(&store.paths.locks, &active.run_id)
             .map_err(|error| error.to_string())?;
         let Ok(_running) = acquire_lock(&lock, "memory-reflection-run", Duration::ZERO) else {
@@ -2123,10 +2164,10 @@ mod tests {
             &RunSelection::default(),
         )
         .expect("reserve");
-        let _held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
+        let held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
             .expect("slot");
         let child = Recording::new(Vec::new());
-        let reports = run_lane(&store, &config, &child).expect("run");
+        let reports = run_with(&store, &config, &child, false);
         assert!(reports.is_empty());
         assert!(child.launches().is_empty());
         assert_eq!(
@@ -2137,5 +2178,14 @@ mod tests {
                 .map(|run| run.run_id),
             Some(reserved.run.run_id)
         );
+        // While the slot is held the run keeps waiting; once it is free, exactly one relaunch is due.
+        assert!(!take_slot_wait(&store, &config));
+        drop(held);
+        assert!(take_slot_wait(&store, &config));
+        assert!(!take_slot_wait(&store, &config));
+        // The relaunched runner takes the slot and runs the stranded reservation.
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports.len(), 1);
+        assert!(!take_slot_wait(&store, &config));
     }
 }

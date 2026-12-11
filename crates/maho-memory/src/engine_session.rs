@@ -831,6 +831,15 @@ impl Engine {
                 Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
             }
         }
+        // A run left active while every machine-wide slot was taken has no runner; start one
+        // again once a slot is free.
+        if crate::reflection_lane::take_slot_wait(&state.store, &state.config) {
+            launch_detached(&LaneLaunch {
+                identity: state.store.identity.clone(),
+                cwd: self.cwd.clone(),
+                facts_session: None,
+            });
+        }
         self.idle_dream(ctx, &state);
         self.notice_runs(ctx, sender, &state);
         publish_status(ctx, &state.store);
