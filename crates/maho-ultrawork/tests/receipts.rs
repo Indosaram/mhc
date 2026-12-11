@@ -314,3 +314,50 @@ fn timeline_ignores_background_shells_until_their_notification() {
     assert_eq!(timeline.checks[0].entry_id, "n1");
     assert_eq!(timeline.checks[0].outcome, Outcome::Passed);
 }
+
+#[tokio::test]
+async fn an_unbacked_claim_in_a_real_session_is_recorded_as_a_verdict_entry() {
+    use maho_test_support::faux::{FauxResponse, FauxScript};
+    use maho_test_support::faux_session::FauxSession;
+    // Given the claim-receipt hook mounted in a faux session whose model claims success without
+    // running anything.
+    let handle = FauxSession::new(FauxScript {
+        name: "claim-receipt".into(),
+        prompt: "fix it".into(),
+        responses: vec![FauxResponse {
+            content: CLAIM.into(),
+            stop_reason: "stop".into(),
+        }],
+    })
+    .with_native_extension(maho_ext_host::loader::NativeExtensionFactory {
+        path: "<builtin:claim-receipt>".into(),
+        source_info: maho_ext_api::SourceInfo::default(),
+        extension: Box::new(ReceiptCheckExtension::default()),
+    })
+    .run_native_handle()
+    .await
+    .expect("native faux session");
+    // When one prompt runs to its settle.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        handle.prompt("fix it".to_owned()),
+    )
+    .await
+    .expect("the prompt finishes in time")
+    .expect("prompt task")
+    .expect("prompt");
+    // Then the session holds exactly one verdict entry, flagged, and no nudge (shadow mode).
+    let entries = handle.entries();
+    let verdict: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["customType"] == VERDICT_TYPE)
+        .collect();
+    assert_eq!(verdict.len(), 1, "{entries:?}");
+    assert_eq!(verdict[0]["data"]["flagged"], true);
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry["customType"] == NUDGE_TYPE)
+    );
+    handle.close().await;
+}

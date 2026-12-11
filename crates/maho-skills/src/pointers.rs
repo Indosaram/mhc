@@ -218,10 +218,8 @@ pub fn pointer_blocks(text: &str, root: Option<&Path>, state_dir: &str) -> Vec<P
     blocks
 }
 
-fn delegated(role: Option<&str>) -> bool {
-    role.is_some_and(|role| !role.is_empty())
-        || std::env::var("SENPI_TASK_MEMBER").is_ok_and(|value| !value.is_empty())
-        || std::env::var("OMO_SENPI_TASK_RPC_CHILD").is_ok_and(|value| value == "1")
+fn delegated(role: Option<&str>, delegated_child: bool) -> bool {
+    role.is_some_and(|role| !role.is_empty()) || delegated_child
 }
 
 /// A steer's text with every block appended, one per line.
@@ -232,15 +230,34 @@ pub fn steer_text(text: &str, blocks: Vec<PointerBlock>) -> String {
 }
 
 /// The pointer hook (factory `skill-pointers`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SkillPointerExtension {
     /// Resolves the bundled root exactly as the skills extension does.
     pub skills: SkillsExtension,
+    /// The process is a delegated child (the keyword engine's rule,
+    /// [`maho_ultrawork::switches::delegated_child`]); such a session gets no pointers.
+    delegated_child: bool,
+}
+
+impl Default for SkillPointerExtension {
+    fn default() -> Self {
+        Self {
+            skills: SkillsExtension::default(),
+            delegated_child: maho_ultrawork::switches::process_is_delegated_child(),
+        }
+    }
 }
 
 impl SkillPointerExtension {
     pub fn from_env() -> Self {
         Self::default()
+    }
+
+    /// Decides delegation from `get` instead of this process's environment.
+    #[must_use]
+    pub fn with_environment(mut self, get: impl Fn(&str) -> Option<String>) -> Self {
+        self.delegated_child = maho_ultrawork::switches::delegated_child(get);
+        self
     }
 }
 
@@ -263,7 +280,7 @@ impl Extension for SkillPointerExtension {
         let off =
             Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
         let role = api.profile.session_context.get("role").cloned();
-        if off() || delegated(role.as_deref()) {
+        if off() || delegated(role.as_deref(), self.delegated_child) {
             return;
         }
         let sender = Arc::new(ExtensionApi::new(

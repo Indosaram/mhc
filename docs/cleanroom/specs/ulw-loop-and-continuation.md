@@ -490,6 +490,9 @@ Every embedded command uses the `mhc ulw-loop` form and includes `--session-id <
   - blank evidence: `ulw_loop_evidence_required`.
     These two lowercase codes are kept verbatim.
 - **`--status complete`:**
+  An unparsable driver snapshot is reported before steps 1 and 2: when step 1 or 2 fails and the
+  snapshot is also unparsable, the error is `CODEX_GOAL_SNAPSHOT_ERROR`. Only a quality-gate
+  failure (step 4) is merged with it.
   1. If the story is the `finalGoalId` of a validation batch: every other member must be
      resolved (else `ULW_LOOP_VALIDATION_BATCH_OPEN`, details `batchId`, `open[]`), and
      `--quality-gate-json` must be given (else `ULW_LOOP_VALIDATION_BATCH_GATE_REQUIRED`).
@@ -950,7 +953,8 @@ CLI and never writes plan state.
 - At least one story satisfies all of the following:
   - `steeringStatus` is neither `superseded` nor `blocked`;
   - `status` ∈ {`pending`, `in_progress`};
-  - it has no criteria, or at least one criterion is not `pass`.
+  - it has no criteria, or at least one criterion is not `pass`, or it is the final candidate
+    (§2.6), whose completing checkpoint with the quality gate is still due.
 - A missing plan, an unreadable plan or a missing scope means inactive.
 
 **Status snapshot:** the canonical JSON text `{ok, plan, summary}` of the current plan. It is used
@@ -961,13 +965,13 @@ only to detect change between turns.
 | Event | Behaviour |
 | --- | --- |
 | `SessionStart` | Read the run state; publish or clear the footer (§3.3). |
-| `ToolResult` of `create_goal`, `update_goal`, `bash`, `interactive_bash` | Stat `goals.json` and `revisions/` of this session's scope. If neither exists, do nothing. If their mtimes equal the last observed pair, reuse the cached activity. Otherwise re-read and cache it. Then update the footer. |
+| `ToolResult` of `create_goal`, `update_goal`, `bash`, `interactive_bash`, `eval` (in code mode `bash` runs inside `eval`) | Stat `goals.json` and `revisions/` of this session's scope. If neither exists, do nothing. If their mtimes equal the last observed pair, reuse the cached activity. Otherwise re-read and cache it. Then update the footer. |
 | `ToolResult` of `edit`, `write`, `apply_patch` without error | Mark "this turn made a successful edit". |
 | `Input` from the user (source not `Extension`) | Reset all per-session continuation state and the mtime cache. If the input is a steer during a running turn (`streaming_behavior` set) and the run is active, append (after a blank line) the **steering reminder** to the input text. |
 | `Input` with source `Extension` | Leave it alone. |
-| `AgentEnd` | Clear any pending decision. If the session's consecutive continuation count is ≥ **10**, skip. If plan continuation (§4) has continuable work for this session, skip: plan continuation takes precedence and the two never both fire. Otherwise read the run state, update the footer and the mtime cache, and store a *pending decision*: the turn payload (the messages from the last assistant message on, plus `aborted` and `will_retry`), the status snapshot and the active flag. |
+| `AgentEnd` | Clear any pending decision. If the session's consecutive continuation count is ≥ **10**, skip. If plan continuation (§4) is not switched off (§4.5) and has continuable work for this session, skip: plan continuation takes precedence and the two never both fire. Otherwise read the run state, update the footer and the mtime cache, and store a *pending decision*: the turn payload (the messages from the last assistant message on, plus `aborted` and `will_retry`), the status snapshot and the active flag. |
 | `AgentSettled` | Take the pending decision (none → nothing). Apply the stop rules (§3.2). If they allow it, increment the consecutive count and send the continuation. |
-| `SessionBeforeSwitch`, `SessionShutdown` | Stop the footer animation, clear the `ulw-loop` status and drop caches. |
+| `SessionBeforeSwitch`, `SessionShutdown` | Stop the footer animation, clear the `ulw-loop` status, drop caches and the session's continuation state. |
 
 ### 3.2 Continuation and stop rules
 
@@ -986,7 +990,8 @@ only to detect change between turns.
 2. **Inactive run:** clear the remembered snapshot, reset the idle counter, no continuation.
 3. **Progress:**
    - Compute a worktree fingerprint: a hash of `git status --porcelain=v1 -z` plus
-     `git diff --stat` in cwd. It is absent when git fails.
+     `git diff --stat` in cwd. It is absent when git fails. It is computed only when a pending
+     decision with a clean turn and an active run exists, and off the async worker.
    - Progress means any of:
      - the status snapshot differs from the remembered one;
      - a successful edit happened this turn;
@@ -1497,9 +1502,10 @@ it.
 **On `Input`, return without changes when any of these holds:**
 - the source is `Extension`;
 - the text is empty;
-- the session is delegated: profile `session_context.role` is non-empty, or env
-  `SENPI_TASK_MEMBER` is non-empty, or `OMO_SENPI_TASK_RPC_CHILD=1`. This is the same rule as
-  `maho-ultrawork/src/extension.rs:63-70`;
+- the session is delegated: profile `session_context.role` is non-empty, or the process is a
+  delegated child by the rule the keyword engine uses (`maho_ultrawork::switches::delegated_child`:
+  `MHC_TASK_ID` non-blank, `MHC_TASK_DEPTH` above 0, `SENPI_TASK_MEMBER` present, or
+  `OMO_SENPI_TASK_RPC_CHILD=1`). Both hooks call that one function;
 - a disable flag is set: `skill-pointers-disabled` / `omo-senpi-skill-pointers-disabled`, or the
   global switch.
 
@@ -1594,7 +1600,8 @@ glow.
    is sent instead of the mode block.
 5. **Given** "/skill:ulw-loop go", **then** no ulw-loop pointer is sent.
 6. **Given** a root dir without `ulw-plan/SKILL.md`, **then** no ulw-plan pointer is sent.
-7. **Given** a delegated session (`session_context.role = "task"`), **then** nothing is sent.
+7. **Given** a delegated session (`session_context.role = "task"`, or a task child environment
+   with `MHC_TASK_ID` / `MHC_TASK_DEPTH>0`), **then** nothing is sent.
 8. **Given** streaming steer input "ulw plan this", **then** the transformed text ends with the
    `<omo-ulw-plan-pointer>` block.
 9. **Given** a pointer block pasted back as input, **then** it triggers nothing (masking).
@@ -1620,7 +1627,7 @@ tool call loads the ulw-loop skill.
 | The idle-injection coordinator batched continuations with other wakes. | **Replaced** by direct `send_message` (FollowUp, trigger turn). | HEAD has no coordinator (`idle_coordinator` is never set). Wake batching belongs to the A-series. |
 | A JS-SDK "toolkit dispatch" surface (`operation` + `args` objects, `ULW_LOOP_OPERATION_UNKNOWN`/`_UNHANDLED`) existed behind the CLI. | **Not restored.** | Nothing in mhc or the skills calls it; the skills use the CLI only. |
 | The Codex registered-agent-role reader (`.codex/agents`, `config.toml` `[agents.*]`). | **Not restored.** | Unused by the CLI path. |
-| Structured steering directives typed into prompts (`OMO_ULW_LOOP_STEER: {…}` and three aliases), which the skill says are accepted. | **Not restored as session behaviour.** The parser existed but was never wired in mhc. | The CLI accepts the same JSON through `--proposals-json`. See Q2. |
+| Structured steering directives typed into prompts (`OMO_ULW_LOOP_STEER: {…}` and the aliases `omo.ulw-loop.steer:`, `omo ulw-loop steer:`, `ulw-loop steer:`), which the skill says are accepted. | **Restored (owner decision Q2).** The ulw-loop hook's `Input` handler applies them in process through `maho_ulw_loop::steer::directive::apply_prompt` (one implementation, the CLI's validation and ledger), off the async worker. Object and array forms are accepted, `source` is forced to `user_prompt_submit`, and the note appended to the prompt reports each directive as applied, already applied, or not applied with its reasons; a missing plan or other failure is reported in the note and logged. | Same proposal schema as `steer --proposals-json`. |
 
 ## 9. Leak self-check (README checklist)
 

@@ -239,6 +239,32 @@ fn an_unusable_driver_snapshot_has_its_own_code() {
 }
 
 #[test]
+fn a_bad_snapshot_is_reported_before_pending_criteria() {
+    // Given a story whose criteria are still pending.
+    let ws = Workspace::new();
+    ws.ok(&["create-goals", "--brief", "- first\n- second"]);
+    ws.ok(&["complete-goals"]);
+    // When it is checkpointed complete with a snapshot that is neither JSON nor a file.
+    let error = ws.err(&[
+        "checkpoint",
+        "--goal-id",
+        "G001-first",
+        "--status",
+        "complete",
+        "--evidence",
+        "done, I think",
+        "--codex-goal-json",
+        "not-json-and-no-file",
+    ]);
+    // Then the snapshot error comes first, not the criteria gate, and the story is unchanged.
+    assert_eq!(error["code"], "CODEX_GOAL_SNAPSHOT_ERROR");
+    assert_eq!(
+        ws.ok(&["status"])["plan"]["goals"][0]["status"],
+        "in_progress"
+    );
+}
+
+#[test]
 fn a_gate_failure_and_a_bad_snapshot_are_reported_together() {
     // Given a final story without a gate.
     let (ws, _dir) = plan_ready_for_the_gate();

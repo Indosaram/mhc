@@ -10,8 +10,8 @@ use crate::checklist::Checklist;
 use crate::log_info;
 use maho_ext_api::{
     CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionHandler, FlagType, InputEventResult, InputSource, LifecycleApi,
-    SendMessageOptions, ToolContent,
+    ExtensionEvent, ExtensionHandler, ExtensionRuntime, FlagType, InputEventResult, InputSource,
+    LifecycleApi, SendMessageOptions, ToolContent,
 };
 use maho_ultrawork::switches::component_disabled;
 use maho_ultrawork::turn_outcome::{TurnPayload, check_turn_outcome};
@@ -71,11 +71,20 @@ struct WorkSeen {
     reported: bool,
 }
 
-/// Per-process plan continuation state, keyed by session id.
+/// Per-process plan continuation state, keyed by session id (works are tracked per session too, so
+/// [`PlanContinuation::forget`] frees everything a session left behind).
 #[derive(Clone, Default)]
 pub struct PlanContinuation {
     sessions: Arc<Mutex<HashMap<String, PlanSessionState>>>,
-    works: Arc<Mutex<HashMap<String, WorkSeen>>>,
+    works: Arc<Mutex<HashMap<String, HashMap<String, WorkSeen>>>>,
+}
+
+/// True when plan continuation is switched off on `runtime`: its own flag, a legacy alias, or the
+/// global switch. The ulw-loop hook only yields to plan continuation while this is false.
+pub fn plan_continuation_disabled(runtime: &ExtensionRuntime) -> bool {
+    let mut flags = vec![DISABLE_FLAG];
+    flags.extend(LEGACY_DISABLE_FLAGS);
+    component_disabled(runtime, &flags)
 }
 
 /// The open work of `session_id` under `cwd`, with its checklist, when it can be continued.
@@ -213,12 +222,38 @@ impl PlanContinuation {
         PlanDecision::Continue(continuation_text(&work, &checklist, cwd, session))
     }
 
+    /// Drops everything kept for `session` (on session shutdown).
+    pub fn forget(&self, session: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+        self.works
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+    }
+
+    /// True while any state is kept for `session`.
+    pub fn tracks(&self, session: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(session)
+            || self
+                .works
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(session)
+    }
+
     /// Returns the run id to report when this session's work just turned `completed`.
     pub fn observe_completion(&self, cwd: &Path, session: &str) -> Option<String> {
         let BoulderRead::Work(work) = read_work(cwd, session) else {
             return None;
         };
-        let mut works = self.works.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.works.lock().unwrap_or_else(PoisonError::into_inner);
+        let works = all.entry(session.to_owned()).or_default();
         let first_sight = !works.contains_key(&work.work_id);
         let seen = works.entry(work.work_id.clone()).or_default();
         match work.status.as_deref() {
@@ -272,9 +307,7 @@ impl Extension for PlanContinuationExtension {
             Some("Stop continuing open ulw-execute plans automatically".into()),
         );
         let runtime = api.runtime.clone();
-        let mut flags = vec![DISABLE_FLAG];
-        flags.extend(LEGACY_DISABLE_FLAGS);
-        let off = Arc::new(move || component_disabled(&runtime, &flags));
+        let off = Arc::new(move || plan_continuation_disabled(&runtime));
         if off() {
             return;
         }
@@ -381,5 +414,15 @@ impl Extension for PlanContinuationExtension {
             })
         });
         api.on(EventKind::AgentSettled, on_settled);
+
+        let state = self.state.clone();
+        let on_shutdown: ExtensionHandler = Arc::new(move |_event, ctx| {
+            let state = state.clone();
+            Box::pin(async move {
+                state.forget(&session_of(ctx));
+                Ok(EventResult::None)
+            })
+        });
+        api.on(EventKind::SessionShutdown, on_shutdown);
     }
 }

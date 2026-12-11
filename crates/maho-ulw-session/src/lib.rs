@@ -2,7 +2,8 @@
 //!
 //! - [`UlwLoopExtension`] (factory `ulw-loop`, §3): continues an open `mhc ulw-loop` run after a
 //!   clean turn, reminds a mid-turn steer of the open run, shows the `ulw-loop` footer label,
-//!   reports run completion and applies `OMO_ULW_LOOP_STEER: {...}` prompt directives;
+//!   reports run completion and applies `OMO_ULW_LOOP_STEER: {...}` prompt directives in process
+//!   through `maho_ulw_loop::steer::directive`;
 //! - [`PlanContinuationExtension`] (factory `ulw-execute-continuation`, §4): continues an open
 //!   ulw-execute plan from `.omo/boulder.json`.
 //!
@@ -14,7 +15,6 @@ pub mod footer;
 pub mod plan_continuation;
 pub mod plan_state;
 pub mod session;
-pub mod steer_directive;
 
 pub use plan_continuation::PlanContinuationExtension;
 pub use session::UlwLoopExtension;

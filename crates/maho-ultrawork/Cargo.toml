@@ -14,5 +14,10 @@ maho-agent = { path = "../maho-agent" }
 regex.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+maho-ext-host = { path = "../maho-ext-host" }
+maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
 [lints]
 workspace = true

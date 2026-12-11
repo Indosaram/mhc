@@ -1,20 +1,27 @@
 //! `OMO_ULW_LOOP_STEER: {...}` directives typed into a prompt (owner decision Q2). A directive is
-//! the name, a colon and a JSON proposal object, or an array of them for an all-or-nothing batch.
+//! one of the names the ulw-loop skill documents (`OMO_ULW_LOOP_STEER`, `omo.ulw-loop.steer`,
+//! `omo ulw-loop steer`, `ulw-loop steer`), a colon and a JSON proposal object, or an array of them
+//! for an all-or-nothing batch.
 //! The session hook passes the user's prompt to [`apply_prompt`]; the proposals then go through
 //! the same validation and ledger recording as `mhc ulw-loop steer`, with the source fixed to
 //! `user_prompt_submit` and a signature that keeps a retyped directive from applying twice.
 
-use super::{Item, apply};
+use super::{apply, Item};
 use crate::error::UlwResult;
 use crate::model::now_rfc3339;
 use crate::rules::collapse_ws;
 use crate::store::{self, SessionPaths};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-/// The directive names a prompt may use.
-pub const DIRECTIVE_NAMES: [&str; 1] = ["OMO_ULW_LOOP_STEER"];
+/// The directive names a prompt may use: the canonical name and the aliases the skill promises.
+pub const DIRECTIVE_NAMES: [&str; 4] = [
+    "OMO_ULW_LOOP_STEER",
+    "omo.ulw-loop.steer",
+    "omo ulw-loop steer",
+    "ulw-loop steer",
+];
 const SOURCE: &str = "user_prompt_submit";
 
 /// A well-formed directive found in a prompt.
@@ -113,12 +120,13 @@ pub fn scan(prompt: &str) -> Scan {
     scan
 }
 
-/// The earliest directive name at or after `from`.
+/// The earliest directive name at or after `from`; on equal starts the longer name wins, so
+/// `omo ulw-loop steer` is never read as its `ulw-loop steer` tail.
 fn next_name(prompt: &str, from: usize) -> Option<(usize, &'static str)> {
     DIRECTIVE_NAMES
         .iter()
         .filter_map(|name| prompt[from..].find(name).map(|found| (from + found, *name)))
-        .min_by_key(|(start, _)| *start)
+        .min_by_key(|(start, name)| (*start, std::cmp::Reverse(name.len())))
 }
 
 /// What one directive of a prompt did.
