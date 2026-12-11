@@ -122,16 +122,38 @@ pub const TASK_KEYS_WITHOUT_EFFECT: &[&str] = &[
     "resident_idle_timeout_ms",
 ];
 
-/// The dotted no-effect keys present in a layer.
+const HARNESS_BLOCKS: [&str; 3] = ["[native]", "[senpi]", "[codex]"];
+
+/// The dotted no-effect keys present in a layer: under the top-level `task`, under each harness
+/// block's `task`, and under the same places inside every `profiles.<name>`.
 fn present_without_effect(layer: &Value) -> Vec<String> {
-    let Some(task) = layer.get("task").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    TASK_KEYS_WITHOUT_EFFECT
-        .iter()
-        .filter(|key| task.contains_key(**key))
-        .map(|key| format!("task.{key}"))
-        .collect()
+    let mut found = Vec::new();
+    collect_without_effect(layer, "", &mut found);
+    if let Some(profiles) = layer.get("profiles").and_then(Value::as_object) {
+        for (name, profile) in profiles {
+            collect_without_effect(profile, &format!("profiles.{name}."), &mut found);
+        }
+    }
+    found
+}
+
+fn collect_without_effect(section: &Value, prefix: &str, found: &mut Vec<String>) {
+    let blocks = std::iter::once((String::new(), Some(section))).chain(
+        HARNESS_BLOCKS
+            .iter()
+            .map(|block| (format!("{block}."), section.get(*block))),
+    );
+    for (block, value) in blocks {
+        let Some(task) = value.and_then(|v| v.get("task")).and_then(Value::as_object) else {
+            continue;
+        };
+        found.extend(
+            TASK_KEYS_WITHOUT_EFFECT
+                .iter()
+                .filter(|key| task.contains_key(**key))
+                .map(|key| format!("{prefix}{block}task.{key}")),
+        );
+    }
 }
 
 /// Validates one parsed layer (§4.4), folding legacy fields (§4.5) and canonicalising legacy
@@ -289,6 +311,42 @@ mod tests {
                 .diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic.kind == DiagnosticKind::UnknownKeys),
+            "{:?}",
+            outcome.diagnostics
+        );
+    }
+
+    // RevWiring L1: the same keys inside a harness block or a profile get the notice too.
+    #[test]
+    fn runner_keys_in_harness_blocks_and_profiles_get_the_notice() {
+        let target = DiagnosticTarget::File("/u/omo.jsonc".into());
+        let outcome = validate_layer(
+            Some(json!({
+                "[native]": {"task": {"process_runner": "host"}},
+                "[senpi]": {"task": {"host_idle_exit_ms": 5}},
+                "profiles": {"work": {
+                    "task": {"residency_max_children": 2},
+                    "[native]": {"task": {"host_engine_policy": "fallback"}}
+                }}
+            })),
+            target,
+            "~/.omo/omo.jsonc",
+        );
+        let mut noticed: Vec<String> = outcome
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.kind == DiagnosticKind::DeprecatedKeys)
+            .flat_map(|diagnostic| diagnostic.issues.clone())
+            .collect();
+        noticed.sort();
+        assert_eq!(
+            noticed,
+            [
+                "[native].task.process_runner",
+                "[senpi].task.host_idle_exit_ms",
+                "profiles.work.[native].task.host_engine_policy",
+                "profiles.work.task.residency_max_children",
+            ],
             "{:?}",
             outcome.diagnostics
         );
