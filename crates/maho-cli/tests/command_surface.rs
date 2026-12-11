@@ -167,6 +167,23 @@ fn an_unknown_word_falls_through_to_the_top_level_help() {
 }
 
 #[test]
+fn host_session_help_prints_its_own_usage() {
+    // Given the sandbox.
+    let sandbox = Sandbox::new();
+    for flag in ["--help", "-h"] {
+        // When asking `host session` for help.
+        let output = sandbox.run(&["host", "session", flag]);
+        // Then it exits 0 with its usage under the mhc command name.
+        let stdout = stdout_of(&output);
+        assert!(output.status.success(), "{flag}: {}", stderr_of(&output));
+        assert!(
+            stdout.starts_with("Usage: mhc host session"),
+            "{flag}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn memory_help_lists_its_subcommands() {
     // Given the sandbox.
     let sandbox = Sandbox::new();

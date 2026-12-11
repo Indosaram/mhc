@@ -876,6 +876,9 @@ struct AgentSessionState {
     pending_next_turn_messages: Vec<AgentMessage>,
     pending_custom_messages: Vec<maho_agent::harness::messages::CustomMessage>,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
+    /// The context signal of each extension command still running, by invocation. A user abort
+    /// fires them; a command runs before any turn exists, so no turn signal reaches it.
+    extension_command_signals: BTreeMap<String, maho_ext_api::AbortSignal>,
     compaction_extension_signal: Option<maho_ext_api::AbortSignal>,
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
     session_title_abort_controller: Option<maho_ai::utils::abort::AbortController>,
@@ -1948,6 +1951,21 @@ struct PromptStartGuard<'a>(&'a AgentSession);
 struct MessagePersistenceGuard<'a> {
     session: &'a AgentSession,
     id: uuid::Uuid,
+}
+
+/// Unregisters a running extension command's abort signal when the command ends or is dropped.
+struct ExtensionCommandSignalGuard<'a> {
+    session: &'a AgentSession,
+    key: String,
+}
+
+impl Drop for ExtensionCommandSignalGuard<'_> {
+    fn drop(&mut self) {
+        self.session
+            .state()
+            .extension_command_signals
+            .remove(&self.key);
+    }
 }
 
 impl Drop for MessagePersistenceGuard<'_> {
@@ -4935,6 +4953,7 @@ impl AgentSession {
             pending_next_turn_messages: Vec::new(),
             pending_custom_messages: Vec::new(),
             extension_event_signal: None,
+            extension_command_signals: BTreeMap::new(),
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
             session_title_abort_controller: None,
@@ -8871,6 +8890,15 @@ impl AgentSession {
         self.state().user_aborted = true;
         self.state().abort_source = Some(maho_ext_api::AbortSource::User);
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
+            signal.abort();
+        }
+        let command_signals: Vec<_> = self
+            .state()
+            .extension_command_signals
+            .values()
+            .cloned()
+            .collect();
+        for signal in command_signals {
             signal.abort();
         }
         self.abort_compaction();
@@ -14910,11 +14938,20 @@ impl AgentSession {
             },"origin":match info.origin { maho_ext_api::SourceOrigin::Package => "package", maho_ext_api::SourceOrigin::TopLevel => "top-level" },
                 "baseDir":info.base_dir}
         }) });
-        let context = runner
+        let mut context = runner
             .create_command_context(Arc::new(SessionExtensionActions(Arc::downgrade(
                 &self.inner,
             ))))
             .map_err(|error| error.to_string())?;
+        // The command gets its own signal that a user abort fires while it runs; the turn signal
+        // `create_command_context` copied is absent or stale here, since no turn is running.
+        let command_signal = maho_ext_api::AbortSignal::default();
+        let key = uuid::Uuid::new_v4().to_string();
+        self.state()
+            .extension_command_signals
+            .insert(key.clone(), command_signal.clone());
+        let _command_signal = ExtensionCommandSignalGuard { session: self, key };
+        context.context.signal = Some(command_signal);
         if let Err(error) = runner.invoke_command(name, args, &context).await {
             let error = ExtensionError {
                 extension_path: format!("command:{name}"),
