@@ -92,6 +92,8 @@ struct FakeHost {
     model: Mutex<Option<String>>,
     renamed: Mutex<Option<String>>,
     closed: Mutex<bool>,
+    /// Background jobs of the running turn; emptied by `stop_turn_jobs`.
+    turn_jobs: Mutex<Vec<maho_ext_api::BackgroundJob>>,
 }
 
 impl ControlHost for FakeHost {
@@ -103,6 +105,9 @@ impl ControlHost for FakeHost {
     }
     fn interrupt(&self) -> Result<(), String> {
         Ok(())
+    }
+    fn stop_turn_jobs(&self) -> Vec<maho_ext_api::BackgroundJob> {
+        std::mem::take(&mut *self.turn_jobs.lock().expect("turn jobs lock"))
     }
     fn close(&self) -> Result<(), String> {
         *self.closed.lock().expect("closed flag lock") = true;
@@ -576,6 +581,38 @@ fn given_an_entry_longer_than_max_bytes_when_reading_on_then_it_is_skipped_whole
     assert_eq!(skipped.cursor, first.cursor + long.len() as u64);
     let next = threads::read_transcript(&file, Some(skipped.cursor), 200).expect("read");
     assert_eq!(next.text, "assistant: after");
+}
+
+#[tokio::test]
+async fn given_a_running_turn_with_background_jobs_when_interrupted_then_they_are_stopped_and_reported()
+ {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    register(&fx, TARGET, None, true);
+    let host = FakeHost {
+        running: Some(format!("turn-{TARGET}")),
+        turn_jobs: Mutex::new(vec![maho_ext_api::BackgroundJob {
+            id: "explore-1".into(),
+            description: "Look for callers".into(),
+            started_at_ms: 1,
+        }]),
+        ..FakeHost::default()
+    };
+    let interrupted = call_with_target(
+        env(&fx, CALLER),
+        "thread_interrupt",
+        json!({"thread": TARGET}),
+        &fx.store,
+        &host,
+    )
+    .await;
+    let details = ok(&interrupted);
+    assert_eq!(details["interrupted"], true);
+    assert_eq!(
+        details["background"],
+        json!([{"id": "explore-1", "description": "Look for callers"}])
+    );
+    assert!(host.turn_jobs.lock().expect("turn jobs lock").is_empty());
 }
 
 /// Simulates a launched session: it takes its boot record, registers and reports back.

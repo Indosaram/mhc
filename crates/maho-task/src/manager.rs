@@ -1359,6 +1359,32 @@ impl TaskManager {
             .ok_or_else(|| format!("task {} disappeared", record.id))
     }
 
+    /// Active background tasks that `session_id` spawned at or after `since_ms` (Unix ms).
+    pub fn background_jobs_of(&self, session_id: &str, since_ms: u64) -> Vec<TaskRecord> {
+        self.list()
+            .into_iter()
+            .filter(|record| {
+                record.background
+                    && record.status.is_active()
+                    && record.owner_session.as_deref() == Some(session_id)
+                    && record.started_at_ms >= since_ms
+            })
+            .collect()
+    }
+
+    /// Cancels `job_id` when it is one of [`Self::background_jobs_of`] `session_id`; `false`
+    /// otherwise.
+    pub fn stop_background_job(&self, session_id: &str, job_id: &str) -> bool {
+        let owned = self
+            .background_jobs_of(session_id, 0)
+            .iter()
+            .any(|record| record.id == job_id);
+        if owned {
+            self.cancel(job_id);
+        }
+        owned
+    }
+
     /// Cancels `id`: a run owned here is stopped through its token; an orphaned running child
     /// (owned by an ended process) is signalled directly. Returns a status message.
     pub fn cancel(&self, id: &str) -> String {

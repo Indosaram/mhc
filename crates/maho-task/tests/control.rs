@@ -190,6 +190,36 @@ fn endpoint(session_id: &str) -> Endpoint {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_background_tasks_of_two_sessions_when_one_turn_stops_its_jobs_then_only_those_stop()
+{
+    let mut fx = Fixture::new(2);
+    let turn_start = maho_task::record::now_ms();
+    let mine = fx.start("Mine", "hold mine", "s1");
+    assert_eq!(fx.next_start().await, "hold mine");
+    let theirs = fx.start("Theirs", "hold theirs", "s2");
+    assert_eq!(fx.next_start().await, "hold theirs");
+
+    let listed: Vec<String> = fx
+        .manager
+        .background_jobs_of("s1", turn_start)
+        .into_iter()
+        .map(|record| record.id)
+        .collect();
+    assert_eq!(listed, vec![mine.id.clone()]);
+    assert!(fx.manager.background_jobs_of("s1", u64::MAX).is_empty());
+
+    assert!(!fx.manager.stop_background_job("s1", &theirs.id));
+    assert!(fx.manager.stop_background_job("s1", &mine.id));
+    assert_eq!(fx.settle(&mine.id).await.status, TaskStatus::Cancelled);
+    assert_eq!(
+        fx.manager.get(&theirs.id).expect("theirs").status,
+        TaskStatus::Running
+    );
+    fx.runner.release();
+    assert_eq!(fx.settle(&theirs.id).await.status, TaskStatus::Completed);
+}
+
 /// Acceptance test 1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_to_a_queued_task_queues_in_order_for_the_first_run() {

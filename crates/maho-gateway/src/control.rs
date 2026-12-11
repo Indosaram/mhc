@@ -157,6 +157,8 @@ pub trait ControlHost {
     /// # Errors
     /// The host refused.
     fn interrupt(&self) -> Result<(), String>;
+    /// Stops the background jobs the running turn started; returns the stopped ones.
+    fn stop_turn_jobs(&self) -> Vec<maho_ext_api::BackgroundJob>;
     /// Ends the session process cleanly.
     ///
     /// # Errors
@@ -215,9 +217,16 @@ pub fn apply_controls(store: &Store, session_id: &str, host: &dyn ControlHost) -
                     (Some(running), Some(wanted)) if running != *wanted => {
                         Err(format!("turn {wanted} is not the running turn ({running})"))
                     }
-                    (Some(_), _) => host
-                        .interrupt()
-                        .map(|()| serde_json::json!({"interrupted": true, "background": []})),
+                    (Some(_), _) => host.interrupt().map(|()| {
+                        let background: Vec<Value> = host
+                            .stop_turn_jobs()
+                            .into_iter()
+                            .map(|job| {
+                                serde_json::json!({"id": job.id, "description": job.description})
+                            })
+                            .collect();
+                        serde_json::json!({"interrupted": true, "background": background})
+                    }),
                 }
             }
             ControlAction::Close { .. } => {
