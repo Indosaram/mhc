@@ -31,6 +31,7 @@ fn release_configuration_does_not_expose_private_addresses_or_user_directories()
         "scripts/release-linux.sh",
         "scripts/release-windows.ps1",
         "scripts/release-macos.sh",
+        "scripts/release-macos-sign.sh",
         "docs/release.md",
     ] {
         let text = std::fs::read_to_string(root.join(path)).expect("release file");

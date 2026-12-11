@@ -103,6 +103,16 @@ pub const EFFECT_TOOLS_DENY_CAPABILITY: &str = "effect_tools_deny";
 pub const TOOLS_EXCLUDE_CAPABILITY: &str = "tools_exclude";
 /// The host registers the typed supervisor work tools for `context.supervisor_tools = "work"`.
 pub const SUPERVISOR_WORK_TOOLS_CAPABILITY: &str = "supervisor_work_tools";
+/// The `submit` work tool sends the hub's scope hints and done checks: optional `project`, `cwd`
+/// and typed `checks` (command, pr_merged, file_hash, json_field, http, owner_confirms).
+pub const SUPERVISOR_SUBMIT_SCOPE_CAPABILITY: &str = "supervisor_submit_scope";
+/// The work tools include `supervisor_recommend_option` (action `recommend_option`).
+pub const SUPERVISOR_RECOMMEND_OPTION_CAPABILITY: &str = "supervisor_recommend_option";
+/// The work tools include the secretary tools (`supervisor_remind`, `supervisor_watch`,
+/// `supervisor_schedule`, `supervisor_jobs`, `supervisor_cancel_job`, `calendar_list`,
+/// `calendar_propose_event`, `calendar_decide`); the name is the Ferryx hub's
+/// `secretary::instructions::CAPABILITY`.
+pub const SUPERVISOR_SECRETARY_TOOLS_CAPABILITY: &str = "supervisor_secretary_tools";
 /// The memory extension serves session-routed `memory_receipts` extension requests: owner teach
 /// receipts idempotent by source message id, with distinct accepted/persisted/applied states.
 /// Like `memory_forget`, it names what this build serves; a session whose memory extension did not
