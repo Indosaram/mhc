@@ -10,34 +10,38 @@ use crate::sensitive_output::redact_sensitive_output;
 
 /// senpi `appendDebugLogEntry(header, text)`.
 pub fn append_debug_log_entry(header: &str, text: &str) {
-    let debug_log_path = get_debug_log_path();
+    append_debug_log_entry_to(Path::new(&get_debug_log_path()), header, text);
+}
+
+/// [`append_debug_log_entry`] into the debug log at `debug_log_path`.
+pub fn append_debug_log_entry_to(debug_log_path: &Path, header: &str, text: &str) {
     let prefix = format!(
         "[{}] {header}\n",
         Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
     );
     let redacted = redact_sensitive_output(text);
     let suffix = if redacted.ends_with('\n') { "" } else { "\n" };
-    if let Some(parent) = Path::new(&debug_log_path).parent() {
+    if let Some(parent) = debug_log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&debug_log_path)
+        .open(debug_log_path)
     {
         let _ = file.write_all(format!("{prefix}{redacted}{suffix}").as_bytes());
     }
-    set_private_mode(&debug_log_path);
+    set_private_mode(debug_log_path);
 }
 
 #[cfg(unix)]
-fn set_private_mode(path: &str) {
+fn set_private_mode(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
 #[cfg(not(unix))]
-fn set_private_mode(_path: &str) {}
+fn set_private_mode(_path: &Path) {}
 
 /// Records a debug-level note in the brand debug log.
 pub fn append_debug_note(text: &str) {
