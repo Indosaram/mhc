@@ -3,7 +3,11 @@
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
 //! process-wide log hook and a safe PATH lookup, plus a few string helpers.
 
+#[cfg(feature = "download")]
+pub mod archive;
 pub mod atomic;
+#[cfg(feature = "download")]
+pub mod download;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;

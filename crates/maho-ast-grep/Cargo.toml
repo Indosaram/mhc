@@ -8,10 +8,8 @@ license = "MIT"
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
+maho-support = { path = "../maho-support", features = ["download"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
-reqwest = { workspace = true, features = ["rustls-tls"] }
-sha2.workspace = true
-zip = { version = "=9.2.2", default-features = false, features = ["deflate"] }
 tokio = { workspace = true, features = ["rt", "macros", "io-util", "io-std", "process", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -19,7 +17,8 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util", "io-std", "net", "process", "time", "sync"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "io-util", "io-std", "process", "time", "sync"] }
+zip = { version = "=9.2.2", default-features = false, features = ["deflate"] }
 
 [[bin]]
 name = "mhc-ast-grep"

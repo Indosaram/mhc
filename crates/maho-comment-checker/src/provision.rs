@@ -3,12 +3,14 @@
 //! when none is.
 
 use crate::binary::{BINARY_ENV, BinaryLookup, resolve_binary};
-use sha2::{Digest, Sha256};
+pub use maho_support::archive::ArchiveKind;
+use maho_support::archive::extract;
+pub use maho_support::download::{FetchFuture, Fetcher, hex_digest};
+use maho_support::download::{
+    Limits, http_fetcher, make_executable, offline_from_env, verify_digest,
+};
 use std::ffi::OsString;
-use std::future::Future;
-use std::io::Read;
-use std::path::{Component, Path, PathBuf};
-use std::pin::Pin;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,16 +53,13 @@ pub const PINNED_ASSETS: [PinnedAsset; 5] = [
     },
 ];
 
-/// Time allowed to open the connection.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Longest pause between two reads of the response before the download is abandoned.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound for the whole download (the archive is about 50 MB).
-pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Download limits (the archive is about 50 MB).
+pub const DOWNLOAD_LIMITS: Limits = Limits {
+    connect: Duration::from_secs(15),
+    idle: Duration::from_secs(30),
+    total: Duration::from_secs(180),
+};
 
-pub type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
-/// Downloads a URL into memory. Production uses [`http_fetcher`]; tests inject a fake.
-pub type Fetcher = Arc<dyn Fn(String) -> FetchFuture + Send + Sync>;
 /// Receives single-line diagnostics.
 pub type Reporter = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -84,50 +83,6 @@ pub fn download_url(asset: &str) -> String {
     format!(
         "https://github.com/code-yeongyu/go-claude-code-comment-checker/releases/download/v{VERSION}/{asset}"
     )
-}
-
-/// Lowercase hex SHA-256 of `bytes`.
-pub fn hex_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// HTTPS downloads with the process proxy settings and the default time limits; non-2xx
-/// statuses are errors.
-pub fn http_fetcher() -> Fetcher {
-    http_fetcher_with(CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT)
-}
-
-/// [`http_fetcher`] with explicit limits: a server that stops answering ends the download with an
-/// error instead of holding the caller forever.
-pub fn http_fetcher_with(connect: Duration, idle: Duration, total: Duration) -> Fetcher {
-    let client = reqwest::Client::builder()
-        .connect_timeout(connect)
-        .read_timeout(idle)
-        .timeout(total)
-        .build()
-        .map_err(|error| error.to_string());
-    Arc::new(move |url: String| -> FetchFuture {
-        let client = client.clone();
-        Box::pin(async move {
-            let response = client?
-                .get(&url)
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("HTTP {}", status.as_u16()));
-            }
-            response
-                .bytes()
-                .await
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| error.to_string())
-        })
-    })
 }
 
 /// Everything binary resolution and the download read; [`Locator::from_env`] fills it from the
@@ -183,14 +138,9 @@ impl Locator {
             legacy_cache_root,
             platform: platform.to_owned(),
             arch: arch.to_owned(),
-            offline: std::env::var("PI_OFFLINE").is_ok_and(|value| {
-                !matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "" | "0" | "false" | "no" | "off"
-                )
-            }),
+            offline: offline_from_env(),
             pins: PINNED_ASSETS.to_vec(),
-            fetch: http_fetcher(),
+            fetch: http_fetcher(DOWNLOAD_LIMITS),
             report: Arc::new(|line: &str| eprintln!("{line}")),
         }
     }
@@ -303,13 +253,7 @@ impl Locator {
         let bytes = (self.fetch)(url.clone())
             .await
             .map_err(|error| format!("download of {url} failed: {error}"))?;
-        let actual = hex_digest(&bytes);
-        if actual != pin.sha256 {
-            return Err(format!(
-                "checksum mismatch for {asset}: expected {}, got {actual}",
-                pin.sha256
-            ));
-        }
+        verify_digest(&asset, &bytes, pin.sha256)?;
         let kind = if asset.ends_with(".zip") {
             ArchiveKind::Zip
         } else {
@@ -323,12 +267,6 @@ impl Locator {
 /// Whether `dir` holds the marker of the pinned version.
 pub fn marker_matches(dir: &Path) -> bool {
     std::fs::read_to_string(dir.join(VERSION_MARKER)).is_ok_and(|text| text.trim() == VERSION)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArchiveKind {
-    TarGz,
-    Zip,
 }
 
 /// Extracts `bytes` into a staging directory beside `target`, then replaces `target` with it and
@@ -354,11 +292,7 @@ pub fn install(
     ));
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
-    let result = match kind {
-        ArchiveKind::TarGz => extract_tar_gz(bytes, &staging),
-        ArchiveKind::Zip => extract_zip(bytes, &staging),
-    }
-    .and_then(|()| {
+    let result = extract(bytes, kind, &staging).and_then(|()| {
         let binary = staging.join(binary_name);
         if !binary.is_file() {
             return Err(format!("the archive has no {binary_name}"));
@@ -375,134 +309,6 @@ pub fn install(
         let _ = std::fs::remove_dir_all(&staging);
     }
     result.map(|()| target.join(binary_name))
-}
-
-/// A relative path made only of normal components, or an error naming it.
-fn contained(path: &Path) -> Result<Option<PathBuf>, String> {
-    let mut clean = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => clean.push(part),
-            Component::CurDir => {}
-            _ => {
-                return Err(format!(
-                    "archive entry {} escapes the destination",
-                    path.display()
-                ));
-            }
-        }
-    }
-    if clean.starts_with("__MACOSX") || clean.as_os_str().is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(clean))
-}
-
-/// A link target must stay inside the destination when resolved from the link's directory.
-fn check_link(entry: &Path, target: &Path) -> Result<(), String> {
-    let escapes = || {
-        format!(
-            "archive link {} points outside the destination",
-            entry.display()
-        )
-    };
-    if target.is_absolute() {
-        return Err(escapes());
-    }
-    let mut depth = entry.components().count().saturating_sub(1) as isize;
-    for component in target.components() {
-        match component {
-            Component::ParentDir => depth -= 1,
-            Component::Normal(_) => depth += 1,
-            Component::CurDir => {}
-            _ => return Err(escapes()),
-        }
-        if depth < 0 {
-            return Err(escapes());
-        }
-    }
-    Ok(())
-}
-
-fn write_file(destination: &Path, relative: &Path, reader: &mut dyn Read) -> Result<(), String> {
-    let path = destination.join(relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let mut file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
-    std::io::copy(reader, &mut file).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn extract_tar_gz(bytes: &[u8], destination: &Path) -> Result<(), String> {
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    for entry in archive.entries().map_err(|error| error.to_string())? {
-        let mut entry = entry.map_err(|error| error.to_string())?;
-        let raw = entry
-            .path()
-            .map_err(|error| error.to_string())?
-            .into_owned();
-        let Some(relative) = contained(&raw)? else {
-            continue;
-        };
-        let kind = entry.header().entry_type();
-        if kind.is_symlink() || kind.is_hard_link() {
-            if let Some(target) = entry.link_name().map_err(|error| error.to_string())? {
-                check_link(&relative, &target)?;
-            }
-            continue;
-        }
-        if kind.is_dir() {
-            std::fs::create_dir_all(destination.join(&relative))
-                .map_err(|error| error.to_string())?;
-        } else if kind.is_file() {
-            write_file(destination, &relative, &mut entry)?;
-        }
-    }
-    Ok(())
-}
-
-fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|error| format!("not a zip archive: {error}"))?;
-    for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-        let name = entry
-            .name()
-            .map_err(|error| error.to_string())?
-            .replace('\\', "/");
-        let Some(relative) = contained(Path::new(&name))? else {
-            continue;
-        };
-        if entry.is_symlink() {
-            let mut target = String::new();
-            entry
-                .read_to_string(&mut target)
-                .map_err(|error| error.to_string())?;
-            check_link(&relative, Path::new(&target))?;
-            continue;
-        }
-        if entry.is_dir() {
-            std::fs::create_dir_all(destination.join(&relative))
-                .map_err(|error| error.to_string())?;
-        } else {
-            write_file(destination, &relative, &mut entry)?;
-        }
-    }
-    Ok(())
-}
-
-fn make_executable(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -574,33 +380,6 @@ mod tests {
             lines,
             root,
         }
-    }
-
-    #[tokio::test]
-    async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
-        let holder = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                open.push(socket);
-            }
-        });
-        let fetch = http_fetcher_with(
-            std::time::Duration::from_secs(2),
-            std::time::Duration::from_millis(200),
-            std::time::Duration::from_millis(500),
-        );
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            fetch(format!("http://{address}/asset.tar.gz")),
-        )
-        .await
-        .expect("a stalled download must end without the caller's own deadline");
-        assert!(outcome.is_err(), "{outcome:?}");
-        holder.abort();
     }
 
     #[tokio::test]

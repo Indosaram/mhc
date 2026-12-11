@@ -2,12 +2,11 @@
 //! resolver already probes (`~/.omo/runtime/ast-grep/<platform>-<arch>/`).
 
 use crate::resolve::{Toolchain, probe};
-use sha2::{Digest, Sha256};
+use maho_support::archive::zip_entry;
+pub use maho_support::download::{FetchFuture, Fetcher, hex_digest, offline_from_env};
+use maho_support::download::{Limits, http_fetcher, make_executable, verify_digest};
 use std::collections::HashSet;
-use std::future::Future;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,16 +56,13 @@ pub const PINNED_ASSETS: [PinnedAsset; 6] = [
     },
 ];
 
-/// Time allowed to open the connection.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Longest pause between two reads of the response before the download is abandoned.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Upper bound for the whole download.
-pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Download limits of the background install.
+pub const DOWNLOAD_LIMITS: Limits = Limits {
+    connect: Duration::from_secs(15),
+    idle: Duration::from_secs(30),
+    total: Duration::from_secs(300),
+};
 
-pub type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
-/// Downloads a URL into memory. Production uses [`http_fetcher`]; tests inject a fake.
-pub type Fetcher = Arc<dyn Fn(String) -> FetchFuture + Send + Sync>;
 /// Receives the single-line diagnostics of an attempt.
 pub type Reporter = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -97,7 +93,7 @@ impl Provisioner {
             toolchain: Toolchain::from_env(),
             offline: offline_from_env(),
             pins: PINNED_ASSETS.to_vec(),
-            fetch: http_fetcher(),
+            fetch: http_fetcher(DOWNLOAD_LIMITS),
             report: Arc::new(|line: &str| maho_ext_api::diagnostic(line)),
         }
     }
@@ -149,12 +145,8 @@ impl Provisioner {
             Ok(bytes) => bytes,
             Err(error) => return self.fail(format!("download of {url} failed: {error}")),
         };
-        let actual = hex_digest(&bytes);
-        if actual != pin.sha256 {
-            return self.fail(format!(
-                "checksum mismatch for {asset}: expected {}, got {actual}",
-                pin.sha256
-            ));
+        if let Err(mismatch) = verify_digest(&asset, &bytes, pin.sha256) {
+            return self.fail(mismatch);
         }
         let windows = self.toolchain.platform == "win32";
         match install(&bytes, &target, windows) {
@@ -162,59 +154,6 @@ impl Provisioner {
             Err(error) => self.fail(format!("install from {asset} failed: {error}")),
         }
     }
-}
-
-pub fn hex_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// `PI_OFFLINE` as mhc sets it for `--offline`.
-pub fn offline_from_env() -> bool {
-    std::env::var("PI_OFFLINE").is_ok_and(|value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "" | "0" | "false" | "no" | "off"
-        )
-    })
-}
-
-/// HTTPS downloads with the process proxy settings and the default time limits; non-2xx
-/// statuses are errors.
-pub fn http_fetcher() -> Fetcher {
-    http_fetcher_with(CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT)
-}
-
-/// [`http_fetcher`] with explicit limits: a server that stops answering ends the attempt with an
-/// error instead of leaving the background task alive for the rest of the process.
-pub fn http_fetcher_with(connect: Duration, idle: Duration, total: Duration) -> Fetcher {
-    let client = reqwest::Client::builder()
-        .connect_timeout(connect)
-        .read_timeout(idle)
-        .timeout(total)
-        .build()
-        .map_err(|error| error.to_string());
-    Arc::new(move |url: String| -> FetchFuture {
-        let client = client.clone();
-        Box::pin(async move {
-            let response = client?
-                .get(&url)
-                .send()
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("HTTP {}", status.as_u16()));
-            }
-            response
-                .bytes()
-                .await
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| error.to_string())
-        })
-    })
 }
 
 static ATTEMPTED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
@@ -240,67 +179,11 @@ pub fn spawn_once(provisioner: Provisioner) -> Option<tokio::task::JoinHandle<Ou
     Some(tokio::spawn(async move { provisioner.run().await }))
 }
 
-fn zip64_end_locator(bytes: &[u8]) -> bool {
-    const END: &[u8; 4] = b"PK\x05\x06";
-    const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
-    let search_from = bytes.len().saturating_sub(22 + 0xFFFF);
-    let Some(end) = bytes[search_from..]
-        .windows(4)
-        .rposition(|window| window == END)
-        .map(|offset| search_from + offset)
-    else {
-        return false;
-    };
-    end >= 20 && &bytes[end - 20..end - 16] == ZIP64_LOCATOR
-}
-
 /// Writes the `ast-grep` entry (else `sg`) of the zip `bytes` to `<target>/sg` (`sg.exe`),
 /// through a temporary file in `target` and a rename. No other entry is written.
 pub fn install(bytes: &[u8], target: &Path, windows: bool) -> Result<PathBuf, String> {
-    if zip64_end_locator(bytes) {
-        return Err("Zip64 archives are not supported".to_owned());
-    }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|error| format!("not a zip archive: {error}"))?;
     let suffix = if windows { ".exe" } else { "" };
-    let wanted = [format!("ast-grep{suffix}"), format!("sg{suffix}")];
-    let mut index = None;
-    for name in &wanted {
-        for position in 0..archive.len() {
-            let entry = archive
-                .by_index(position)
-                .map_err(|error| error.to_string())?;
-            let entry_name = entry.name().map_err(|error| error.to_string())?;
-            let base = entry_name.rsplit(['/', '\\']).next().unwrap_or_default();
-            if !entry.is_dir() && base == name.as_str() {
-                index = Some(position);
-                break;
-            }
-        }
-        if index.is_some() {
-            break;
-        }
-    }
-    let Some(index) = index else {
-        return Err(format!(
-            "the archive has no {} or {} entry",
-            wanted[0], wanted[1]
-        ));
-    };
-    let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
-    if !matches!(
-        entry.compression(),
-        zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
-    ) {
-        return Err(format!(
-            "unsupported compression method {:?}",
-            entry.compression()
-        ));
-    }
-    let mut contents = Vec::new();
-    entry
-        .read_to_end(&mut contents)
-        .map_err(|error| format!("cannot read the program entry: {error}"))?;
+    let contents = zip_entry(bytes, &[format!("ast-grep{suffix}"), format!("sg{suffix}")])?;
     std::fs::create_dir_all(target).map_err(|error| error.to_string())?;
     let final_path = target.join(format!("sg{suffix}"));
     let temporary = target.join(format!(".sg-{}.tmp", std::process::id()));
@@ -312,19 +195,6 @@ pub fn install(bytes: &[u8], target: &Path, windows: bool) -> Result<PathBuf, St
         return Err(error.to_string());
     }
     Ok(final_path)
-}
-
-fn make_executable(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -483,33 +353,6 @@ mod tests {
         harness.provisioner.offline = true;
         assert_eq!(harness.provisioner.run().await, Outcome::Offline);
         assert_eq!(harness.fetches.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
-        let holder = tokio::spawn(async move {
-            let mut open = Vec::new();
-            while let Ok((socket, _)) = listener.accept().await {
-                open.push(socket);
-            }
-        });
-        let fetch = http_fetcher_with(
-            Duration::from_secs(2),
-            Duration::from_millis(200),
-            Duration::from_millis(500),
-        );
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(20),
-            fetch(format!("http://{address}/app.zip")),
-        )
-        .await
-        .expect("a stalled download must end without the caller's own deadline");
-        assert!(outcome.is_err(), "{outcome:?}");
-        holder.abort();
     }
 
     #[test]
