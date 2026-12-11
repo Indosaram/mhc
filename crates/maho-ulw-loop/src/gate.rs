@@ -4,6 +4,7 @@
 use crate::args::json_or_path;
 use crate::error::{UlwError, UlwResult};
 use serde_json::{Map, Value, json};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -324,13 +325,14 @@ impl Checker<'_> {
                         self.file(path, &format!("{field}.path"));
                     }
                     if let Some(id) = id {
-                        if known.contains_key(&id) {
-                            self.defect(
+                        match known.entry(id) {
+                            Entry::Occupied(taken) => self.defect(
                                 &format!("{field}.id"),
-                                format!("duplicate artifact id \"{id}\""),
-                            );
-                        } else {
-                            known.insert(id, kind.unwrap_or_default());
+                                format!("duplicate artifact id \"{}\"", taken.key()),
+                            ),
+                            Entry::Vacant(free) => {
+                                free.insert(kind.unwrap_or_default());
+                            }
                         }
                     }
                 }
@@ -499,7 +501,7 @@ impl Checker<'_> {
         match coverage.get("adversarialClassesCovered") {
             Some(Value::Array(items)) => {
                 for (index, item) in items.iter().enumerate() {
-                    if !item.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                    if item.as_str().is_none_or(|text| text.trim().is_empty()) {
                         self.defect(
                             &format!("criteriaCoverage.adversarialClassesCovered[{index}]"),
                             "must be a non-empty string",

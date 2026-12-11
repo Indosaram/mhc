@@ -65,7 +65,7 @@ impl Snapshot {
         } else {
             ["objective", "goal", "description", "title"]
                 .iter()
-                .find_map(|key| lookup(*key))
+                .find_map(|key| lookup(key))
         };
         let status = if goal.is_none() {
             DriverStatus::Unknown

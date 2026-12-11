@@ -50,7 +50,7 @@ impl Args {
     /// True when a boolean flag such as `--json` appears anywhere.
     pub fn flag(&self, name: &str) -> bool {
         let long = format!("--{name}");
-        self.tokens.iter().any(|token| *token == long)
+        self.tokens.contains(&long)
     }
 
     /// True when the value flag appears in either form, even without a usable value.
