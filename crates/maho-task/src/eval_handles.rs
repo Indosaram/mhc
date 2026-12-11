@@ -171,10 +171,11 @@ pub fn watch_changes<E: Clone + Send + 'static>(
         }
     });
     let abort = task.abort_handle();
-    let end = Arc::new(WatchEnd(Mutex::new(Some(Box::new(move || {
+    let finish: Box<dyn FnOnce() + Send> = Box::new(move || {
         abort.abort();
         on_close();
-    })))));
+    });
+    let end = Arc::new(WatchEnd(Mutex::new(Some(finish))));
     let closer = Arc::clone(&end);
     EvalHandleWatch {
         initial,
