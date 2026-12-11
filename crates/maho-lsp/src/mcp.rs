@@ -43,6 +43,35 @@ pub fn program_stem(program: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Variables that move mhc's agent directory, in the order mhc reads them.
+const AGENT_DIR_VARIABLES: [&str; 4] = [
+    "MAHO_CODING_AGENT_DIR",
+    "SENPI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_DIR",
+    "OMO_CODING_AGENT_DIR",
+];
+
+/// The agent directory the in-process extension uses: the first of [`AGENT_DIR_VARIABLES`] that
+/// is set (a leading `~` stands for `home`; a set but empty value means the default), else
+/// `<home>/.omo/agent`. `lookup` reads one environment variable.
+pub fn agent_dir(lookup: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
+    let configured = AGENT_DIR_VARIABLES
+        .iter()
+        .find_map(|name| lookup(name))
+        .filter(|value| !value.is_empty());
+    match configured {
+        Some(value) if value == "~" => home.map(Path::to_path_buf),
+        Some(value) => match value
+            .strip_prefix("~/")
+            .or_else(|| value.strip_prefix("~\\"))
+        {
+            Some(rest) => home.map(|home| home.join(rest)),
+            None => Some(PathBuf::from(value)),
+        },
+        None => home.map(|home| home.join(".omo").join("agent")),
+    }
+}
+
 /// The tool host behind the MCP server.
 pub struct McpServer {
     tools: LspTools,
@@ -55,12 +84,14 @@ impl McpServer {
     }
 
     /// The process working directory as project root, the user `lsp-client.json` files the
-    /// extension reads, and the same daemon choice as the extension.
+    /// extension reads, and the same daemon choice as the extension. The MCP client gives no
+    /// word on project trust, so the project counts as untrusted: its config can only disable
+    /// servers, and its `node_modules/.bin` is not searched.
     pub fn from_env() -> std::io::Result<Self> {
         let cwd = std::env::current_dir()?;
         let home =
             std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
-        let agent_dir = home.as_ref().map(|home| home.join(".omo").join("agent"));
+        let agent_dir = agent_dir(|name| std::env::var(name).ok(), home.as_deref());
         let config = ConfigPaths::standard(&cwd, agent_dir.as_deref(), home.as_deref());
         let manager = LspManager::new(LspManagerOptions {
             daemon: default_daemon_mode(),
@@ -219,6 +250,46 @@ mod tests {
         assert_eq!(alias_args("lsp-daemon", vec!["daemon".into()]), ["serve"]);
         assert!(alias_args("mhc-lsp", vec![]).is_empty());
         assert_eq!(program_stem("/opt/mhc/lsp-daemon.exe"), "lsp-daemon");
+    }
+
+    fn agent_dir_with(vars: &[(&str, &str)]) -> Option<PathBuf> {
+        agent_dir(
+            |name| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            },
+            Some(Path::new("/h")),
+        )
+    }
+
+    // RevTools #10: `mhc-lsp mcp` reads the same user config as the extension, which follows
+    // `MAHO_CODING_AGENT_DIR` and its legacy spellings.
+    #[test]
+    fn given_an_agent_dir_variable_when_resolving_then_the_mcp_server_follows_it() {
+        assert_eq!(
+            agent_dir_with(&[("MAHO_CODING_AGENT_DIR", "/custom/agent")]),
+            Some(PathBuf::from("/custom/agent"))
+        );
+        assert_eq!(
+            agent_dir_with(&[("OMO_CODING_AGENT_DIR", "~/elsewhere")]),
+            Some(PathBuf::from("/h/elsewhere"))
+        );
+        assert_eq!(
+            agent_dir_with(&[
+                ("SENPI_CODING_AGENT_DIR", "/senpi"),
+                ("MAHO_CODING_AGENT_DIR", "/maho")
+            ]),
+            Some(PathBuf::from("/maho"))
+        );
+        assert_eq!(
+            agent_dir_with(&[
+                ("MAHO_CODING_AGENT_DIR", ""),
+                ("SENPI_CODING_AGENT_DIR", "/senpi")
+            ]),
+            Some(PathBuf::from("/h/.omo/agent"))
+        );
+        assert_eq!(agent_dir_with(&[]), Some(PathBuf::from("/h/.omo/agent")));
     }
 
     #[tokio::test]
