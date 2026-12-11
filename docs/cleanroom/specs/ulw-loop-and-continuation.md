@@ -490,6 +490,9 @@ Every embedded command uses the `mhc ulw-loop` form and includes `--session-id <
   - blank evidence: `ulw_loop_evidence_required`.
     These two lowercase codes are kept verbatim.
 - **`--status complete`:**
+  An unparsable driver snapshot is reported before steps 1 and 2: when step 1 or 2 fails and the
+  snapshot is also unparsable, the error is `CODEX_GOAL_SNAPSHOT_ERROR`. Only a quality-gate
+  failure (step 4) is merged with it.
   1. If the story is the `finalGoalId` of a validation batch: every other member must be
      resolved (else `ULW_LOOP_VALIDATION_BATCH_OPEN`, details `batchId`, `open[]`), and
      `--quality-gate-json` must be given (else `ULW_LOOP_VALIDATION_BATCH_GATE_REQUIRED`).

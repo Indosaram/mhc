@@ -141,18 +141,16 @@ fn apply(
     }
 }
 
-fn complete(
-    ctx: &Ctx,
-    plan: &mut Plan,
+/// Steps 1 and 2 of a completing checkpoint: the batch this story closes is ready, and the
+/// criteria gate holds.
+fn preconditions(
+    plan: &Plan,
+    goal_id: &str,
+    is_final: bool,
+    closing: Option<&ValidationBatch>,
     input: &Input,
-    evidence: &str,
-    now: &str,
-) -> UlwResult<(Outcome, Vec<LedgerEntry>)> {
-    let goal_id = input.goal_id.as_str();
-    let is_final = rules::is_final_candidate(plan, goal_id);
-    let closing: Option<ValidationBatch> = batches::batch_closed_by(plan, goal_id).cloned();
-
-    if let Some(batch) = &closing {
+) -> UlwResult<()> {
+    if let Some(batch) = closing {
         let open = batches::open_members(plan, batch);
         if !open.is_empty() {
             return Err(UlwError::new(
@@ -176,7 +174,26 @@ fn complete(
             .with_details(json!({ "batchId": batch.batch_id })));
         }
     }
-    criteria_gate(plan, goal_id, is_final, closing.as_ref())?;
+    criteria_gate(plan, goal_id, is_final, closing)
+}
+
+fn complete(
+    ctx: &Ctx,
+    plan: &mut Plan,
+    input: &Input,
+    evidence: &str,
+    now: &str,
+) -> UlwResult<(Outcome, Vec<LedgerEntry>)> {
+    let goal_id = input.goal_id.as_str();
+    let is_final = rules::is_final_candidate(plan, goal_id);
+    let closing: Option<ValidationBatch> = batches::batch_closed_by(plan, goal_id).cloned();
+
+    // An unparsable driver snapshot is an argument error: it is reported before the batch and
+    // criteria preconditions, so one round trip fixes it. Only quality-gate defects (step 4) are
+    // reported together with it.
+    if let Err(error) = preconditions(plan, goal_id, is_final, closing.as_ref(), input) {
+        return Err(input.snapshot_error.clone().unwrap_or(error));
+    }
 
     let (expected, accepted) = {
         let story = plan
