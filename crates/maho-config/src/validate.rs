@@ -122,7 +122,8 @@ pub const TASK_KEYS_WITHOUT_EFFECT: &[&str] = &[
     "resident_idle_timeout_ms",
 ];
 
-const HARNESS_BLOCKS: [&str; 3] = ["[native]", "[senpi]", "[codex]"];
+// `[senpi]` has already been renamed to `[native]` by the time this runs.
+const HARNESS_BLOCKS: [&str; 2] = ["[native]", "[codex]"];
 
 /// The dotted no-effect keys present in a layer: under the top-level `task`, under each harness
 /// block's `task`, and under the same places inside every `profiles.<name>`.
@@ -323,7 +324,7 @@ mod tests {
         let outcome = validate_layer(
             Some(json!({
                 "[native]": {"task": {"process_runner": "host"}},
-                "[senpi]": {"task": {"host_idle_exit_ms": 5}},
+                "[codex]": {"task": {"host_idle_exit_ms": 5}},
                 "profiles": {"work": {
                     "task": {"residency_max_children": 2},
                     "[native]": {"task": {"host_engine_policy": "fallback"}}
@@ -342,8 +343,8 @@ mod tests {
         assert_eq!(
             noticed,
             [
+                "[codex].task.host_idle_exit_ms",
                 "[native].task.process_runner",
-                "[senpi].task.host_idle_exit_ms",
                 "profiles.work.[native].task.host_engine_policy",
                 "profiles.work.task.residency_max_children",
             ],
