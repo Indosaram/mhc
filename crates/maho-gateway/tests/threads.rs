@@ -560,6 +560,24 @@ fn given_two_answers_racing_for_one_question_then_one_is_delivered() {
     assert_eq!(fx.store.pending(CALLER).len(), 1);
 }
 
+#[test]
+fn given_an_entry_longer_than_max_bytes_when_reading_on_then_it_is_skipped_whole() {
+    let fx = fixture();
+    let file = fx.cwd.join("long.jsonl");
+    let long = session_line("user", &"x".repeat(4096));
+    append(&file, &session_line("user", "first"));
+    append(&file, &long);
+    append(&file, &session_line("assistant", "after"));
+    let first = threads::read_transcript(&file, Some(0), 200).expect("read");
+    assert_eq!(first.text, "user: first");
+    let skipped = threads::read_transcript(&file, Some(first.cursor), 200).expect("read");
+    assert!(skipped.truncated);
+    assert!(skipped.text.contains("skipped"), "{}", skipped.text);
+    assert_eq!(skipped.cursor, first.cursor + long.len() as u64);
+    let next = threads::read_transcript(&file, Some(skipped.cursor), 200).expect("read");
+    assert_eq!(next.text, "assistant: after");
+}
+
 /// Simulates a launched session: it takes its boot record, registers and reports back.
 #[derive(Debug)]
 struct FakeLauncher {

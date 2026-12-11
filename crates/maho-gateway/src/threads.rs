@@ -766,6 +766,23 @@ fn last_assistant_text(bytes: &[u8]) -> Option<String> {
         .find_map(|(_, text)| text)
 }
 
+/// The offset just past the first newline at or after `from`, `None` when the file ends first.
+fn line_end(file: &mut std::fs::File, from: u64) -> std::io::Result<Option<u64>> {
+    file.seek(SeekFrom::Start(from))?;
+    let mut offset = from;
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if let Some(newline) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+            return Ok(Some(offset + newline as u64 + 1));
+        }
+        offset += read as u64;
+    }
+}
+
 /// Reads the transcript of `path` from byte `cursor` (omitted = the tail of `max_bytes`, from
 /// the first complete entry), at most `max_bytes`, whole lines only.
 ///
@@ -785,6 +802,7 @@ pub fn read_transcript(
     file.seek(SeekFrom::Start(start))?;
     let mut buffer = vec![0_u8; usize::try_from(take).unwrap_or(usize::MAX)];
     file.read_exact(&mut buffer)?;
+    let read_end = start + take;
     if cursor.is_none() && start > 0 {
         match buffer.iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
@@ -794,19 +812,30 @@ pub fn read_transcript(
             None => buffer.clear(),
         }
     }
-    let mut complete = buffer
+    let complete = buffer
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |newline| newline + 1);
     let truncated = len - start > max_bytes;
-    if complete == 0 && truncated {
-        complete = buffer.len();
-    }
     buffer.truncate(complete);
-    let rendered: Vec<(String, Option<String>)> = String::from_utf8_lossy(&buffer)
-        .lines()
-        .filter_map(render_entry)
-        .collect();
+    let mut advance = complete as u64;
+    let mut rendered: Vec<(String, Option<String>)> = Vec::new();
+    if complete == 0 && truncated {
+        // The entry at `start` alone is longer than `max_bytes`: step over it whole so the next
+        // read starts on an entry boundary. An entry still being written is left for later.
+        if let Some(end) = line_end(&mut file, read_end)? {
+            advance = end - start;
+            rendered.push((
+                format!("[one entry of {advance} bytes is larger than max_bytes and was skipped]"),
+                None,
+            ));
+        }
+    }
+    rendered.extend(
+        String::from_utf8_lossy(&buffer)
+            .lines()
+            .filter_map(render_entry),
+    );
     let mut latest_output = rendered.iter().rev().find_map(|(_, text)| text.clone());
     if latest_output.is_none() {
         let from = len.saturating_sub(LATEST_OUTPUT_SCAN_BYTES);
@@ -821,7 +850,7 @@ pub fn read_transcript(
             .map(|(line, _)| line)
             .collect::<Vec<_>>()
             .join("\n"),
-        cursor: start + complete as u64,
+        cursor: start + advance,
         truncated,
         latest_output,
     })
