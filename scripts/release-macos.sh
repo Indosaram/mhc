@@ -5,6 +5,8 @@
 #   <version>     MHC_BUILD_VERSION, e.g. 2026.10.23
 #   <output-dir>  receives mhc-macos-aarch64.tar.gz and mhc-macos-aarch64.tar.gz.sha256
 # Needs: cargo, bun, node, git, protoc. Honors CARGO_TARGET_DIR. Never uploads anything.
+# Output carries linker ad-hoc signatures unless MHC_MAC_SIGN_IDENTITY or MHC_MAC_SIGN_ENV
+# is set, in which case scripts/release-macos-sign.sh signs and notarizes the archive.
 set -euo pipefail
 
 version="${1:?usage: release-macos.sh <version> <output-dir>}"
@@ -59,5 +61,17 @@ bun tools/package-native.mjs --verify-only "$stage"
 "$stage/mhc" --version
 
 scripts/package-archive.sh "$work/dist" "$name"
+if [ -n "${MHC_MAC_SIGN_ENV:-}" ] || [ -n "${MHC_MAC_SIGN_IDENTITY:-}" ]; then
+  (
+    if [ -n "${MHC_MAC_SIGN_ENV:-}" ]; then
+      [ -f "$MHC_MAC_SIGN_ENV" ] || { echo "release-macos: MHC_MAC_SIGN_ENV not found: $MHC_MAC_SIGN_ENV" >&2; exit 1; }
+      set -a
+      # shellcheck disable=SC1090,SC1091
+      . "$MHC_MAC_SIGN_ENV"
+      set +a
+    fi
+    bash "$repo/scripts/release-macos-sign.sh" "$work/dist/$name.tar.gz"
+  )
+fi
 mv "$work/dist/$name.tar.gz" "$work/dist/$name.tar.gz.sha256" "$outdir/"
 echo "wrote $outdir/$name.tar.gz"

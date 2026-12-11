@@ -30,6 +30,16 @@ local directory, so the real values cannot be committed.
 |---|---|
 | `MHC_WIN_HOST` | **required**; ssh destination of the Windows builder |
 | `MHC_MAC_HOST` | **required**; ssh destination of the Apple Silicon builder |
+| `MHC_MAC_SIGN_HOST` | **required** for signing/publishing; ssh destination of the macOS host that runs `codesign` and `xcrun notarytool` (kept separate from `MHC_MAC_HOST` when the builder does not hold the signing identity or notary credentials) |
+| `MHC_MAC_SIGN_BASE` | scratch base directory on the signing mac; default `$HOME/build` (must not contain spaces) |
+| `MHC_MAC_SIGN_ENV` | optional shell file located on `MHC_MAC_SIGN_HOST`, sourced before `scripts/release-macos-sign.sh` |
+| `MHC_MAC_SIGN_IDENTITY` | Developer ID Application certificate name or 40-hex SHA-1 (set in `MHC_MAC_SIGN_ENV` or forwarded from the driver env) |
+| `MHC_MAC_SIGN_TEAM_ID` | optional 10-character Apple Team ID checked on every signed executable (auto-parsed when the identity ends with `(TEAMID)`) |
+| `MHC_MAC_NOTARY_PROFILE` | `xcrun notarytool` keychain profile name (mutually exclusive with the API key triplet below) |
+| `MHC_MAC_NOTARY_KEY`, `MHC_MAC_NOTARY_KEY_ID`, `MHC_MAC_NOTARY_ISSUER` | App Store Connect API `.p8` key path (on the signing mac), key ID and issuer UUID |
+| `MHC_MAC_KEYCHAIN` | optional keychain path on the signing mac; default `~/Library/Keychains/login.keychain-db` |
+| `MHC_MAC_KEYCHAIN_PASSWORD_FILE` | optional path (on the signing mac) holding the keychain password for unattended SSH unlock |
+| `MHC_ALLOW_UNSIGNED_MACOS` | set to `1` with `--build-only` to skip macOS signing/notarization during local diagnostics; rejected for published releases |
 | `MHC_WIN_BASE` | base directory on the Windows builder; default `%USERPROFILE%/build` |
 | `MHC_MAC_BASE` | base directory on the mac; default `$HOME/build` |
 | `MHC_WIN_TARGET_DIR` | cargo cache on the Windows builder; default `%USERPROFILE%/build/mhc-release-target` |
@@ -45,8 +55,8 @@ local directory, so the real values cannot be committed.
 | `MHC_RELEASE_ENV` | file holding the above; sourced when set |
 
 The driver itself needs `bash`, `git`, `node`, `bun`, `gh`, `minisign`, `ssh` and
-`scp`. `MHC_WIN_BASE` and `MHC_MAC_BASE` must not contain spaces: the assets are
-collected with scp, which passes its remote path through verbatim.
+`scp`. `MHC_WIN_BASE`, `MHC_MAC_BASE` and `MHC_MAC_SIGN_BASE` must not contain spaces:
+the assets are collected with scp, which passes its remote path through verbatim.
 
 ### Output is never a directory the operator already owns
 
@@ -191,6 +201,36 @@ when it is missing. The driver always runs the scripts from the checkout of the
 built commit.
 
 ## Signing and publishing
+
+### macOS Developer ID signing and notarization
+
+`scripts/release-macos.sh` leaves binaries linker ad-hoc signed unless
+`MHC_MAC_SIGN_IDENTITY` or `MHC_MAC_SIGN_ENV` is set. `scripts/release-all.sh` refuses to
+publish without `MHC_MAC_SIGN_HOST`: during preflight it streams `scripts/release-macos-sign.sh`,
+`scripts/package-archive.sh` and `tools/package-native.mjs` from the release commit to the
+signing mac and verifies both non-interactive `codesign` access (with a probe binary) and
+`xcrun notarytool history` before starting any compilation.
+
+After `mhc-macos-aarch64.tar.gz` is built, `scripts/release-macos-sign.sh`:
+
+1. Verifies the unpacked archive against `manifest.json` and rejects any Mach-O binary outside `manifest.executables`.
+2. Strips stray extended attributes and signs every declared executable with `--options runtime --timestamp`.
+3. Checks `codesign --verify --strict`, hardened runtime flag, timestamp, absence of `adhoc`/`linker-signed`, expected Team ID and `mhc --version`.
+4. Submits the signed executables in a temporary zip via `xcrun notarytool submit --wait --output-format json` and fails closed unless the parsed JSON `status` is `Accepted`.
+5. Updates `manifest.executables` via `bun tools/package-native.mjs --refresh-executables` (which re-runs full verification) and repacks with `scripts/package-archive.sh`.
+
+Non-interactive SSH sessions on macOS do not inherit the unlocked GUI login keychain. Unlock
+it beforehand (`security unlock-keychain ~/Library/Keychains/login.keychain-db`) or point
+`MHC_MAC_KEYCHAIN_PASSWORD_FILE` at a mode-`600` file on the signing mac. When resuming a
+run via `MHC_RELEASE_RUN`, `.macos-signed.sha256` inside the run directory avoids repeating
+notarization when the tarball's SHA-256 still matches, and automatically re-signs if a new
+unsigned tarball was dropped in (for instance after building macOS manually over a relay).
+
+Because `mhc` keeps the stable root launcher across updates, pre-existing macOS installs keep
+their earlier launcher at `~/.local/share/mhc/mhc` until copied once from the signed package
+(`cp ~/.local/share/mhc/versions/<version>/mhc-launcher ~/.local/share/mhc/mhc`).
+
+### Archive minisign signing and GitHub Release
 
 The real minisign key lives at `~/.config/mhc-release/mhc-release.key` with its
 password beside it; the public half is published as `mhc-release.pub`. Sign each
