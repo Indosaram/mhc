@@ -48,13 +48,19 @@ static LEADING_MARKERS: LazyLock<Regex> =
     LazyLock::new(|| re(r"^\s*(?:\[(?:Image|Pasted text)[^\]]*\]\s*)*"));
 static SLASH_FORM: LazyLock<Regex> = LazyLock::new(|| re(r"^/(?:skill:)?ulw-research(?:\s|$)"));
 static VERB_FORM: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^(?:please\s+|now\s+)?(?:run|start|launch|begin|kick\s+off|do|use|invoke|execute|fire\s+up|go\s+with)\s+(?:an?\s+|the\s+)?ulw[\s-]*research\b")
+    re(
+        r"(?i)^(?:please\s+|now\s+)?(?:run|start|launch|begin|kick\s+off|do|use|invoke|execute|fire\s+up|go\s+with)\s+(?:an?\s+|the\s+)?ulw[\s-]*research\b",
+    )
 });
 static VERB_FOLLOWER: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^(?:$|[\s]*[.,;:!)\]]|\s+(?:on|for|about|into|to|of|regarding|over|around|across|against|with|now|please|in|so)\b|\s*[\p{Hangul}])")
+    re(
+        r"(?i)^(?:$|[\s]*[.,;:!)\]]|\s+(?:on|for|about|into|to|of|regarding|over|around|across|against|with|now|please|in|so)\b|\s*[\p{Hangul}])",
+    )
 });
 static KOREAN_FORM: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^ulw[\s-]*research\s*(?:으로|로|를|을)?\s*(?:실행|돌려|돌리|시작|진행|해\s*줘|해줘|해)")
+    re(
+        r"(?i)^ulw[\s-]*research\s*(?:으로|로|를|을)?\s*(?:실행|돌려|돌리|시작|진행|해\s*줘|해줘|해)",
+    )
 });
 
 fn after_markers(text: &str) -> &str {
@@ -86,7 +92,9 @@ fn already_loaded(text: &str, skill: &str) -> bool {
 
 fn ships(root: Option<&Path>, skill: &str) -> bool {
     match root {
-        Some(root) if std::fs::read_dir(root).is_ok() => root.join(skill).join("SKILL.md").is_file(),
+        Some(root) if std::fs::read_dir(root).is_ok() => {
+            root.join(skill).join("SKILL.md").is_file()
+        }
         _ => true,
     }
 }
@@ -237,7 +245,7 @@ impl SkillPointerExtension {
 }
 
 fn state_dir_for(session_id: &str) -> String {
-    let name = maho_ulw_session::plan_state::normalize_session_id(session_id)
+    let name = maho_ulw_loop::scope::normalize_session_id(session_id)
         .unwrap_or_else(|| "<session id>".to_owned());
     format!(".omo/ulw-loop/{name}/")
 }
@@ -252,7 +260,8 @@ impl Extension for SkillPointerExtension {
             Some("Stop adding skill location hints for ulw plan / ulw loop / ulw research".into()),
         );
         let runtime = api.runtime.clone();
-        let off = Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
+        let off =
+            Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
         let role = api.profile.session_context.get("role").cloned();
         if off() || delegated(role.as_deref()) {
             return;

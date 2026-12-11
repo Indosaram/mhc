@@ -3,7 +3,7 @@
 //! Each directive is a steering proposal object. They are applied to the session's plan through
 //! the `mhc ulw-loop steer --proposals-json` command, which owns validation and the store lock.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 

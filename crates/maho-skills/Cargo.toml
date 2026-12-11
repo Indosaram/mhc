@@ -18,7 +18,7 @@ maho-core = { path = "../maho-core" }
 maho-ai = { path = "../maho-ai" }
 maho-model-select = { path = "../maho-model-select" }
 maho-ultrawork = { path = "../maho-ultrawork" }
-maho-ulw-session = { path = "../maho-ulw-session" }
+maho-ulw-loop = { path = "../maho-ulw-loop" }
 regex.workspace = true
 
 [dev-dependencies]

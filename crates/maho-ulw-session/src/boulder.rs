@@ -158,9 +158,8 @@ pub fn read_work(cwd: &Path, session_id: &str) -> BoulderRead {
     let key = session_key(session_id);
     let mut best: Option<&Work> = None;
     for work in works.iter().filter(|work| work.session_ids.contains(&key)) {
-        let stamp = |work: &Work| {
-            timestamp_ms(work.updated_at.as_deref().or(work.started_at.as_deref()))
-        };
+        let stamp =
+            |work: &Work| timestamp_ms(work.updated_at.as_deref().or(work.started_at.as_deref()));
         if best.is_none_or(|current| stamp(work) > stamp(current)) {
             best = Some(work);
         }

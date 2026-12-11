@@ -3,7 +3,9 @@
 //! When a session's plan still has open checkboxes after a clean turn, a hidden follow-up turn is
 //! started so the work keeps going without the user saying "continue".
 
-use crate::boulder::{BOULDER_PATH, BoulderRead, Work, is_continuable, read_work, session_key, work_checklist};
+use crate::boulder::{
+    BOULDER_PATH, BoulderRead, Work, is_continuable, read_work, session_key, work_checklist,
+};
 use crate::checklist::Checklist;
 use crate::log_info;
 use maho_ext_api::{
@@ -96,13 +98,18 @@ pub fn has_continuable_work(cwd: &Path, session_id: &str) -> bool {
 }
 
 /// The hidden continuation prompt.
-pub fn continuation_text(work: &Work, checklist: &Checklist, cwd: &Path, session_id: &str) -> String {
+pub fn continuation_text(
+    work: &Work,
+    checklist: &Checklist,
+    cwd: &Path,
+    session_id: &str,
+) -> String {
     let plan = crate::boulder::plan_path(cwd, work);
     let next = match (&checklist.next, checklist.next_is_final_wave) {
         (Some(row), false) => format!("Next open row: {row}"),
-        (Some(row), true) => format!(
-            "Only the final verification section is left; its next open row: {row}"
-        ),
+        (Some(row), true) => {
+            format!("Only the final verification section is left; its next open row: {row}")
+        }
         (None, _) => "Only the final verification section is left.".to_owned(),
     };
     let worktree = work.worktree_path.as_deref().map_or(String::new(), |path| {
@@ -159,7 +166,10 @@ impl PlanContinuation {
     /// Decides whether the settled turn is followed by a plan continuation.
     pub fn on_settled(&self, cwd: &Path, session: &str) -> PlanDecision {
         let turn = self.with_session(session, |state| state.turn.take());
-        if turn.as_ref().is_none_or(|turn| check_turn_outcome(turn).is_err()) {
+        if turn
+            .as_ref()
+            .is_none_or(|turn| check_turn_outcome(turn).is_err())
+        {
             return PlanDecision::Skip(PlanSkip::TurnOutcome);
         }
         if self.with_session(session, |state| state.consecutive) >= CONTINUATION_CAP {
@@ -241,11 +251,7 @@ fn session_of(ctx: &ExtensionContext) -> String {
     ctx.session_manager.session_id().to_owned()
 }
 
-fn report_completion(
-    lifecycle: &dyn LifecycleApi,
-    ctx: &ExtensionContext,
-    run_id: Option<String>,
-) {
+fn report_completion(lifecycle: &dyn LifecycleApi, ctx: &ExtensionContext, run_id: Option<String>) {
     if let Some(run_id) = run_id
         && let Err(error) = lifecycle.mark_run_completed(&run_id)
     {
@@ -274,7 +280,8 @@ impl Extension for PlanContinuationExtension {
         }
         let lifecycle: Arc<dyn LifecycleApi> = Arc::new(api.lifecycle());
 
-        let (state, disabled, life) = (self.state.clone(), Arc::clone(&off), Arc::clone(&lifecycle));
+        let (state, disabled, life) =
+            (self.state.clone(), Arc::clone(&off), Arc::clone(&lifecycle));
         let on_input: ExtensionHandler = Arc::new(move |event, ctx| {
             let (state, disabled, life) = (state.clone(), Arc::clone(&disabled), Arc::clone(&life));
             Box::pin(async move {
@@ -286,7 +293,11 @@ impl Extension for PlanContinuationExtension {
                 }
                 let session = session_of(ctx);
                 state.on_user_input(&session);
-                report_completion(life.as_ref(), ctx, state.observe_completion(&ctx.cwd, &session));
+                report_completion(
+                    life.as_ref(),
+                    ctx,
+                    state.observe_completion(&ctx.cwd, &session),
+                );
                 if input.streaming_behavior.is_some() && has_continuable_work(&ctx.cwd, &session) {
                     return Ok(EventResult::Input(InputEventResult::Transform {
                         text: format!("{}\n\n{}", input.text, steering_reminder()),
@@ -331,10 +342,17 @@ impl Extension for PlanContinuationExtension {
                     return Ok(EventResult::None);
                 }
                 let session = session_of(ctx);
-                report_completion(life.as_ref(), ctx, state.observe_completion(&ctx.cwd, &session));
+                report_completion(
+                    life.as_ref(),
+                    ctx,
+                    state.observe_completion(&ctx.cwd, &session),
+                );
                 match state.on_settled(&ctx.cwd, &session) {
                     PlanDecision::Skip(reason) => {
-                        log_info(ctx, &format!("ulw-execute continuation skipped: {}", reason.token()));
+                        log_info(
+                            ctx,
+                            &format!("ulw-execute continuation skipped: {}", reason.token()),
+                        );
                     }
                     PlanDecision::Continue(text) => {
                         let sent = sender.send_message(

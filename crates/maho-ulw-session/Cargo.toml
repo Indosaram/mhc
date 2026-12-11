@@ -10,6 +10,7 @@ license = "MIT"
 maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-goal = { path = "../builtins/maho-ext-goal" }
 maho-ultrawork = { path = "../maho-ultrawork" }
+maho-ulw-loop = { path = "../maho-ulw-loop" }
 regex.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "time"] }

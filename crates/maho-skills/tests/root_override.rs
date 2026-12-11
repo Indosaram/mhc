@@ -261,7 +261,10 @@ fn given_the_bundled_and_senpi_names_both_valid_then_the_bundled_name_wins() {
         resolver.override_value(),
         Some((LEGACY_SKILLS_ROOT_ENV, root.clone()))
     );
-    assert_eq!(Sink::default().resolve(&resolver, None), Some(s.root.clone()));
+    assert_eq!(
+        Sink::default().resolve(&resolver, None),
+        Some(s.root.clone())
+    );
 }
 
 #[test]

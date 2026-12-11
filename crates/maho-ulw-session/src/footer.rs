@@ -38,7 +38,10 @@ fn lock(inner: &Mutex<AnimatorInner>) -> std::sync::MutexGuard<'_, AnimatorInner
     inner.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn run_timer(weak: Weak<Mutex<AnimatorInner>>, ui: Arc<dyn ExtensionUi>) -> Option<tokio::task::JoinHandle<()>> {
+fn run_timer(
+    weak: Weak<Mutex<AnimatorInner>>,
+    ui: Arc<dyn ExtensionUi>,
+) -> Option<tokio::task::JoinHandle<()>> {
     let handle = tokio::runtime::Handle::try_current().ok()?;
     Some(handle.spawn(async move {
         let mut interval = tokio::time::interval(FRAME_INTERVAL);

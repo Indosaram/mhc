@@ -82,7 +82,10 @@ impl AttributionSettings {
             }
             _ => {}
         }
-        if let Some(enabled) = section.get("include_co_authored_by").and_then(Value::as_bool) {
+        if let Some(enabled) = section
+            .get("include_co_authored_by")
+            .and_then(Value::as_bool)
+        {
             settings.co_authored_by = enabled;
         }
         if let Some(author) = section
@@ -372,7 +375,9 @@ mod tests {
 
     #[test]
     fn all_disabled_leaves_the_result_unchanged() {
-        let settings = settings(json!({"git_master": {"git_env_prefix": "", "commit_footer": false, "include_co_authored_by": false}}));
+        let settings = settings(
+            json!({"git_master": {"git_env_prefix": "", "commit_footer": false, "include_co_authored_by": false}}),
+        );
         assert_eq!(
             apply_attribution(
                 &[ToolContent::text(SKILL)],
@@ -385,7 +390,9 @@ mod tests {
 
     #[test]
     fn footer_and_trailer_append_one_directive_block() {
-        let settings = settings(json!({"git_master": {"commit_footer": "Made with mhc", "include_co_authored_by": true}}));
+        let settings = settings(
+            json!({"git_master": {"commit_footer": "Made with mhc", "include_co_authored_by": true}}),
+        );
         let out = apply_attribution(
             &[ToolContent::text(SKILL)],
             AttributionTrigger::Read,

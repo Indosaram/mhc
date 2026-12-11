@@ -58,7 +58,8 @@ fn plan(created: &str, story_status: &str, criterion: &str, complete: bool) -> V
                 "status": criterion}]}]
     });
     if complete {
-        plan["aggregateCompletion"] = json!({"status": "complete", "completedAt": created, "evidence": "ok"});
+        plan["aggregateCompletion"] =
+            json!({"status": "complete", "completedAt": created, "evidence": "ok"});
     }
     plan
 }
@@ -82,7 +83,10 @@ fn session_ids_normalize_into_directory_names() {
     assert_eq!(normalize_session_id("a/b").as_deref(), Some("a-b"));
     assert_eq!(normalize_session_id("../x y").as_deref(), Some("x-y"));
     assert_eq!(normalize_session_id(".."), None);
-    assert_eq!(normalize_session_id("team/a b").as_deref(), Some("team-a-b"));
+    assert_eq!(
+        normalize_session_id("team/a b").as_deref(),
+        Some("team-a-b")
+    );
 }
 
 #[test]
@@ -103,8 +107,14 @@ fn clean_turn_on_an_active_run_continues_once() {
 #[test]
 fn three_idle_settles_stop_and_an_edit_resets_the_counter() {
     let engine = LoopEngine::default();
-    assert_eq!(settle(&engine, active_run("same"), Some(1)), SettleDecision::Continue);
-    assert_eq!(settle(&engine, active_run("same"), Some(1)), SettleDecision::Continue);
+    assert_eq!(
+        settle(&engine, active_run("same"), Some(1)),
+        SettleDecision::Continue
+    );
+    assert_eq!(
+        settle(&engine, active_run("same"), Some(1)),
+        SettleDecision::Continue
+    );
     assert_eq!(
         settle(&engine, active_run("same"), Some(1)),
         SettleDecision::Skip(LoopSkip::Idle)
@@ -114,7 +124,10 @@ fn three_idle_settles_stop_and_an_edit_resets_the_counter() {
     settle(&engine, active_run("same"), Some(1));
     settle(&engine, active_run("same"), Some(1));
     engine.note_edit("s");
-    assert_eq!(settle(&engine, active_run("same"), Some(1)), SettleDecision::Continue);
+    assert_eq!(
+        settle(&engine, active_run("same"), Some(1)),
+        SettleDecision::Continue
+    );
 }
 
 #[test]
@@ -156,7 +169,11 @@ fn aborted_retrying_or_errored_turns_never_continue() {
 #[test]
 fn a_completed_run_is_inactive_and_does_not_continue() {
     let dir = tempfile::tempdir().expect("dir");
-    write_plan(dir.path(), "s", &plan("2026-12-01T00:00:00.000Z", "complete", "pass", true));
+    write_plan(
+        dir.path(),
+        "s",
+        &plan("2026-12-01T00:00:00.000Z", "complete", "pass", true),
+    );
     let read = read_plan(&session_dir(dir.path(), "s").expect("scope"));
     let run = RunState::from_read(&read);
     assert!(!run.active);
@@ -194,7 +211,11 @@ fn steer_while_streaming_gets_the_reminder_only_when_the_run_is_open() {
     let (text, _) = hook.transform_user_input(dir.path(), "s", "also handle the edge case", true);
     assert_eq!(text, None, "no run, no change");
 
-    write_plan(dir.path(), "s", &plan("2026-12-01T00:00:00.000Z", "in_progress", "pending", false));
+    write_plan(
+        dir.path(),
+        "s",
+        &plan("2026-12-01T00:00:00.000Z", "in_progress", "pending", false),
+    );
     let (text, _) = hook.transform_user_input(dir.path(), "s", "also handle the edge case", true);
     let text = text.expect("transformed");
     assert!(text.starts_with("also handle the edge case\n\n"));
@@ -208,7 +229,8 @@ fn steer_while_streaming_gets_the_reminder_only_when_the_run_is_open() {
 #[test]
 fn steer_directives_are_applied_through_the_cli_with_prompt_defaults() {
     let calls = Arc::new(Mutex::new(Vec::new()));
-    let hook = UlwLoopExtension::default().with_steer_applier(recording_applier(Arc::clone(&calls)));
+    let hook =
+        UlwLoopExtension::default().with_steer_applier(recording_applier(Arc::clone(&calls)));
     let dir = tempfile::tempdir().expect("dir");
     let prompt = "please OMO_ULW_LOOP_STEER: {\"kind\":\"add_subgoal\",\"title\":\"Docs\",\"objective\":\"Write docs {draft}\",\"evidence\":\"asked\",\"rationale\":\"needed\"} thanks";
     let (text, warning) = hook.transform_user_input(dir.path(), "s", prompt, false);
@@ -305,11 +327,19 @@ fn run_completion_is_reported_once_and_never_for_an_inherited_run() {
     let created = "2026-12-02T08:00:00.000Z";
     let observer = RunCompletion::default();
     assert_eq!(
-        observer.observe(&PlanRead::Plan(plan(created, "in_progress", "pending", false))),
+        observer.observe(&PlanRead::Plan(plan(
+            created,
+            "in_progress",
+            "pending",
+            false
+        ))),
         None
     );
     let complete = PlanRead::Plan(plan(created, "complete", "pass", true));
-    assert_eq!(observer.observe(&complete), Some(format!("ulw-loop:{created}")));
+    assert_eq!(
+        observer.observe(&complete),
+        Some(format!("ulw-loop:{created}"))
+    );
     assert_eq!(observer.observe(&complete), None);
 
     let inherited = RunCompletion::default();
@@ -329,11 +359,10 @@ fn reader_prefers_newer_records_and_keeps_hand_added_stories() {
     )
     .expect("record");
     let mut cached = recorded.clone();
-    cached["goals"]
-        .as_array_mut()
-        .expect("goals")
-        .push(json!({"id": "G002", "title": "t", "objective": "o", "status": "pending",
-            "attempt": 0, "successCriteria": []}));
+    cached["goals"].as_array_mut().expect("goals").push(
+        json!({"id": "G002", "title": "t", "objective": "o", "status": "pending",
+            "attempt": 0, "successCriteria": []}),
+    );
     std::fs::write(scope.join("goals.json"), cached.to_string()).expect("cached");
     let PlanRead::Plan(chosen) = read_plan(&scope) else {
         panic!("plan expected");
@@ -342,7 +371,10 @@ fn reader_prefers_newer_records_and_keeps_hand_added_stories() {
     assert!(is_active(&chosen));
 
     std::fs::write(scope.join("goals.json"), "{\"version\": 2}").expect("bad");
-    assert!(matches!(read_plan(&scope), PlanRead::Plan(_)), "record still wins");
+    assert!(
+        matches!(read_plan(&scope), PlanRead::Plan(_)),
+        "record still wins"
+    );
     let empty = tempfile::tempdir().expect("dir");
     assert_eq!(read_plan(empty.path()), PlanRead::Missing);
 }
@@ -352,7 +384,11 @@ fn legacy_disable_flag_registers_no_handlers() {
     let dir = tempfile::tempdir().expect("dir");
     let make_api = || {
         ExtensionApi::new(
-            LoadedExtension::new("<builtin:ulw-loop>", dir.path().into(), SourceInfo::default()),
+            LoadedExtension::new(
+                "<builtin:ulw-loop>",
+                dir.path().into(),
+                SourceInfo::default(),
+            ),
             ExtensionSessionProfile::default(),
             EventBus::default(),
             ExtensionRuntime::default(),
@@ -367,5 +403,10 @@ fn legacy_disable_flag_registers_no_handlers() {
 
     let mut enabled = make_api();
     UlwLoopExtension::default().register(&mut enabled);
-    assert!(enabled.registered.handlers.contains_key(&EventKind::AgentSettled));
+    assert!(
+        enabled
+            .registered
+            .handlers
+            .contains_key(&EventKind::AgentSettled)
+    );
 }

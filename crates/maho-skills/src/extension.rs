@@ -138,7 +138,10 @@ impl Extension for SkillsExtension {
                     Ok(
                         match apply_attribution(&event.content, trigger, &settings) {
                             Some(content) => {
-                                maho_ext_api::diagnostic(&format!("skills: {}", settings.summary()));
+                                maho_ext_api::diagnostic(&format!(
+                                    "skills: {}",
+                                    settings.summary()
+                                ));
                                 EventResult::ToolResult(ToolResultEventResult {
                                     content: Some(content),
                                     ..Default::default()
@@ -218,7 +221,7 @@ impl Extension for SkillsExtension {
                             move |inner: Box<dyn AutocompleteProvider>| -> Box<dyn AutocompleteProvider> {
                                 Box::new(BareSkillCompletion::new(inner, Arc::clone(&candidates)))
                             },
-                        ));
+                        ))?;
                     }
                     Ok(EventResult::None)
                 })

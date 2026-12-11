@@ -3,38 +3,16 @@
 //! This reader never writes: it picks the plan the CLI would use from the cached `goals.json` and
 //! the newest revision record, without refreshing the materialized views.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Directory under the repo root that holds every session's state.
 pub const STATE_ROOT: &str = ".omo/ulw-loop";
 
-/// The directory name for a session id, or `None` when nothing usable is left.
-pub fn normalize_session_id(raw: &str) -> Option<String> {
-    let joined = raw
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
-        .collect::<Vec<_>>()
-        .join("-");
-    let mut mapped = String::with_capacity(joined.len());
-    for character in joined.chars() {
-        let character = if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
-        {
-            character
-        } else {
-            '-'
-        };
-        if character == '-' && mapped.ends_with('-') {
-            continue;
-        }
-        mapped.push(character);
-    }
-    let trimmed = mapped
-        .trim_start_matches('.')
-        .trim_matches(|character| character == '.' || character == '-');
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-}
+/// The directory name for a session id, or `None` when nothing usable is left. This is the
+/// `mhc ulw-loop` writer's own function, so the reader and the writer always pick the same directory.
+pub use maho_ulw_loop::scope::normalize_session_id;
 
 /// `<cwd>/.omo/ulw-loop/<normalized id>`, when the id normalizes to something.
 pub fn session_dir(cwd: &Path, session_id: &str) -> Option<PathBuf> {
@@ -67,7 +45,7 @@ fn newest_record(dir: &Path) -> Option<(u64, Value)> {
             Some((stem.parse().ok()?, path))
         })
         .collect();
-    numbered.sort_by(|left, right| right.0.cmp(&left.0));
+    numbered.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     numbered.into_iter().find_map(|(number, path)| {
         let record: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
         let plan = record.get("plan")?;

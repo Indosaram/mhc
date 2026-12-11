@@ -2,12 +2,12 @@
 
 use maho_agent::types::AgentMessage;
 use maho_ai::types::{AssistantMessage, Message};
+use maho_ultrawork::turn_outcome::TurnPayload;
 use maho_ulw_session::boulder::{BoulderRead, read_work};
 use maho_ulw_session::checklist::parse_checklist;
 use maho_ulw_session::plan_continuation::{
     PlanContinuation, PlanDecision, PlanSkip, has_continuable_work,
 };
-use maho_ultrawork::turn_outcome::TurnPayload;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
@@ -74,14 +74,23 @@ fn unchanged_state_retries_twice_then_waits_for_progress() {
     write(&dir.path().join(PLAN), THREE_ROWS);
     let state = PlanContinuation::default();
     for _ in 0..3 {
-        assert!(matches!(settle(&state, dir.path()), PlanDecision::Continue(_)));
+        assert!(matches!(
+            settle(&state, dir.path()),
+            PlanDecision::Continue(_)
+        ));
     }
     assert_eq!(
         settle(&state, dir.path()),
         PlanDecision::Skip(PlanSkip::RetryBudgetSpent)
     );
-    write(&dir.path().join(PLAN), &THREE_ROWS.replace("- [ ] 2.", "- [x] 2."));
-    assert!(matches!(settle(&state, dir.path()), PlanDecision::Continue(_)));
+    write(
+        &dir.path().join(PLAN),
+        &THREE_ROWS.replace("- [ ] 2.", "- [x] 2."),
+    );
+    assert!(matches!(
+        settle(&state, dir.path()),
+        PlanDecision::Continue(_)
+    ));
 }
 
 #[test]
@@ -98,7 +107,11 @@ fn finished_works_stop_and_paused_works_continue() {
         let dir = tempfile::tempdir().expect("dir");
         boulder(dir.path(), status, json!(["senpi:S"]), None);
         write(&dir.path().join(PLAN), THREE_ROWS);
-        assert_eq!(has_continuable_work(dir.path(), "S"), continuable, "{status}");
+        assert_eq!(
+            has_continuable_work(dir.path(), "S"),
+            continuable,
+            "{status}"
+        );
     }
 }
 

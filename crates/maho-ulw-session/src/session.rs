@@ -3,7 +3,9 @@
 
 use crate::footer::FooterAnimator;
 use crate::plan_continuation::has_continuable_work;
-use crate::plan_state::{PlanRead, is_active, is_complete, read_plan, session_dir, status_snapshot};
+use crate::plan_state::{
+    PlanRead, is_active, is_complete, read_plan, session_dir, status_snapshot,
+};
 use crate::steer_directive::{SteerApplier, cli_applier, find_directives, outcome_note};
 use crate::{log_info, log_warn};
 use maho_ext_api::{
@@ -147,7 +149,8 @@ impl LoopEngine {
                 state.idle = 0;
                 return SettleDecision::Skip(LoopSkip::Inactive);
             }
-            let snapshot_changed = state.snapshot.is_some() && state.snapshot != pending.run.snapshot;
+            let snapshot_changed =
+                state.snapshot.is_some() && state.snapshot != pending.run.snapshot;
             let tree_changed = matches!(
                 (state.fingerprint, fingerprint),
                 (Some(before), Some(after)) if before != after
@@ -284,7 +287,9 @@ fn session_of(ctx: &ExtensionContext) -> String {
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|meta| meta.modified()).ok()
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 impl UlwLoopExtension {
@@ -314,10 +319,16 @@ impl UlwLoopExtension {
         if let Some(run_id) = self.completion.observe(&read)
             && let Err(error) = lifecycle.mark_run_completed(&run_id)
         {
-            log_warn(ctx, &format!("ulw-loop: could not report {run_id} as completed: {error:?}"));
+            log_warn(
+                ctx,
+                &format!("ulw-loop: could not report {run_id} as completed: {error:?}"),
+            );
         }
         let run = RunState::from_read(&read);
-        let stamp = (modified(&dir.join("goals.json")), modified(&dir.join("revisions")));
+        let stamp = (
+            modified(&dir.join("goals.json")),
+            modified(&dir.join("revisions")),
+        );
         *self.cache.lock().unwrap_or_else(PoisonError::into_inner) = StateCache {
             stamp: Some(stamp),
             run: run.clone(),
@@ -329,11 +340,18 @@ impl UlwLoopExtension {
         let Some(dir) = session_dir(&ctx.cwd, &session_of(ctx)) else {
             return RunState::default();
         };
-        let stamp = (modified(&dir.join("goals.json")), modified(&dir.join("revisions")));
+        let stamp = (
+            modified(&dir.join("goals.json")),
+            modified(&dir.join("revisions")),
+        );
         if stamp == (None, None) {
             return self.cached_run();
         }
-        let cached = self.cache.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         if cached.stamp == Some(stamp) {
             return cached.run;
         }
@@ -341,7 +359,11 @@ impl UlwLoopExtension {
     }
 
     fn cached_run(&self) -> RunState {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner).run.clone()
+        self.cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .run
+            .clone()
     }
 
     fn driver_goal_active(&self, ctx: &ExtensionContext) -> bool {
@@ -404,7 +426,10 @@ impl UlwLoopExtension {
                     "ulw-loop: steering directive for session {session} failed: {error}"
                 ));
             }
-            transformed = format!("{transformed}\n\n{}", outcome_note(directives.len(), &result));
+            transformed = format!(
+                "{transformed}\n\n{}",
+                outcome_note(directives.len(), &result)
+            );
         }
         let run_open = session_dir(cwd, session)
             .is_some_and(|dir| matches!(read_plan(&dir), PlanRead::Plan(plan) if is_active(&plan)));
@@ -425,7 +450,8 @@ impl Extension for UlwLoopExtension {
             Some("Stop continuing open ulw-loop runs automatically".into()),
         );
         let runtime = api.runtime.clone();
-        let off = Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
+        let off =
+            Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
         if off() {
             return;
         }
@@ -526,9 +552,14 @@ impl Extension for UlwLoopExtension {
                     run
                 });
                 match decision {
-                    EndDecision::SkipCap => log_info(ctx, "ulw-loop continuation skipped: cap reached"),
+                    EndDecision::SkipCap => {
+                        log_info(ctx, "ulw-loop continuation skipped: cap reached")
+                    }
                     EndDecision::SkipPlanPrecedence => {
-                        log_info(ctx, "ulw-loop continuation skipped: plan continuation owns the turn");
+                        log_info(
+                            ctx,
+                            "ulw-loop continuation skipped: plan continuation owns the turn",
+                        );
                     }
                     EndDecision::Pending => {}
                 }
@@ -539,7 +570,8 @@ impl Extension for UlwLoopExtension {
 
         let (this, disabled) = (self.clone(), Arc::clone(&off));
         let on_settled: ExtensionHandler = Arc::new(move |event, ctx| {
-            let (this, disabled, sender) = (this.clone(), Arc::clone(&disabled), Arc::clone(&sender));
+            let (this, disabled, sender) =
+                (this.clone(), Arc::clone(&disabled), Arc::clone(&sender));
             Box::pin(async move {
                 if !matches!(event, ExtensionEvent::AgentSettled) || disabled() {
                     return Ok(EventResult::None);
