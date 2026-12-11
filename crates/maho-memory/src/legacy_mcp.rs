@@ -116,7 +116,10 @@ pub fn resolve_store(
 /// One server: its store (or why it has none) and the runtime the patch tool needs.
 pub struct LegacyServer {
     store: Result<MemoryStore, String>,
+    config: EngineConfig,
     runtime: tokio::runtime::Runtime,
+    /// Push threads of the writes so far, joined before the server returns.
+    pushes: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 fn param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -196,7 +199,42 @@ impl LegacyServer {
             .enable_all()
             .build()
             .map_err(|error| format!("memory MCP runtime: {error}"))?;
-        Ok(Self { store, runtime })
+        Ok(Self {
+            store,
+            config: EngineConfig::default(),
+            runtime,
+            pushes: std::sync::Mutex::default(),
+        })
+    }
+
+    /// The identity's engine config, which decides where a write is pushed.
+    pub fn with_config(mut self, config: EngineConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Publish a write like every engine commit: the sync remote and the memory-repository mirror.
+    fn published(&self, store: &MemoryStore) {
+        let started = store.push_in_background(&self.config);
+        self.pushes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(started);
+    }
+
+    /// Wait for the pushes of every write so far; the process exits right after the last request.
+    pub fn finish_pushes(&self) {
+        let pushes = std::mem::take(
+            &mut *self
+                .pushes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for push in pushes {
+            if push.join().is_err() {
+                crate::engine::warn("memory MCP: a push thread panicked");
+            }
+        }
     }
 
     fn store(&self) -> Result<&MemoryStore, String> {
@@ -225,6 +263,7 @@ impl LegacyServer {
                 let outcome = self
                     .runtime
                     .block_on(apply_patch(store, patch, Some(reason)))?;
+                self.published(store);
                 Ok(changed(&outcome))
             }
             "memory" => self.memory(store, args),
@@ -334,6 +373,7 @@ impl LegacyServer {
             }
         };
         let outcome = write_files(store, &changes, Some(reason))?;
+        self.published(store);
         Ok(changed(&outcome))
     }
 
@@ -414,12 +454,18 @@ pub fn run_stdio(args: &[String], cwd: &Path) -> Result<(), String> {
     let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
     let root = crate::identity_layout::resolve_memory_root(&env, cwd);
     let view = crate::engine::load_engine_view(cwd, &maho_config::process_env());
-    let store = resolve_store(&root, &view, cwd, identity.as_deref()).map(|(store, _)| store);
-    let server = LegacyServer::new(store)?;
+    let resolved = resolve_store(&root, &view, cwd, identity.as_deref());
+    let config = resolved
+        .as_ref()
+        .map(|(_, config)| config.clone())
+        .unwrap_or_default();
+    let server = LegacyServer::new(resolved.map(|(store, _)| store))?.with_config(config);
     let stdin = std::io::stdin();
-    server
+    let served = server
         .serve(stdin.lock(), std::io::stdout().lock())
-        .map_err(|error| format!("memory MCP server: {error}"))
+        .map_err(|error| format!("memory MCP server: {error}"));
+    server.finish_pushes();
+    served
 }
 
 #[cfg(test)]
@@ -493,6 +539,39 @@ mod tests {
             .git_ok(&store.paths.repo, &["log", "-1", "--format=%s"])
             .expect("log");
         assert_eq!(subject.trim(), "note how releases are cut");
+    }
+
+    /// Given a configured memory-repository mirror, when a legacy MCP client creates a note, then
+    /// the commit reaches the mirror once the server's pushes finish.
+    #[test]
+    fn a_legacy_write_is_pushed_to_the_mirror() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, store) = server(&dir.path().join("mem"));
+        let mirror = dir.path().join("mirror.git");
+        let created = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&mirror)
+            .status()
+            .expect("git");
+        assert!(created.success());
+        crate::mirror::set_url(&store, &mirror.to_string_lossy()).expect("url");
+        let result = call(
+            &server,
+            "memory",
+            json!({"command": "create", "reason": "note how releases are cut", "file_path": "notes/release.md", "description": "How releases are cut", "file_text": "From main, tagged."}),
+        );
+        assert!(result.get("isError").is_none(), "{result}");
+        server.finish_pushes();
+        let pushed = std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "-q", "refs/heads/main"])
+            .current_dir(&mirror)
+            .output()
+            .expect("git");
+        assert!(pushed.status.success());
+        assert_eq!(
+            Some(String::from_utf8_lossy(&pushed.stdout).trim().to_owned()),
+            store.head()
+        );
     }
 
     #[test]

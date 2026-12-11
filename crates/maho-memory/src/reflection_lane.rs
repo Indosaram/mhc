@@ -483,13 +483,17 @@ fn reserve(
         .map_err(|error| error.to_string())
 }
 
-/// Record the model the lane child should use when no category model is configured.
-pub fn remember_session_model(store: &MemoryStore, model: Option<&str>) {
+/// Record what a lane child, which has no model registry of its own, chooses its model from: the
+/// session's model (the last fallback) and `available`, the `provider/id` of every model the
+/// session has credentials for.
+pub fn remember_session_model(store: &MemoryStore, model: Option<&str>, available: &[String]) {
     let Some(model) = model else { return };
     let path = store.paths.reflection.join("lane.json");
     let written = write_atomic(
         &path,
-        serde_json::json!({ "model": model }).to_string().as_bytes(),
+        serde_json::json!({ "model": model, "available": available })
+            .to_string()
+            .as_bytes(),
     );
     if let Err(error) = written {
         crate::engine::warn(&format!("memory lane settings: {error}"));
@@ -734,21 +738,43 @@ fn instructions(request: &ReflectionRequest) -> String {
     text
 }
 
-/// The session model last recorded for this identity.
-pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
+fn lane_settings(store: &MemoryStore) -> Option<Value> {
     std::fs::read_to_string(store.paths.reflection.join("lane.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("model")?.as_str().map(str::to_owned))
 }
 
-fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
+/// The session model last recorded for this identity.
+pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
+    lane_settings(store).and_then(|value| value.get("model")?.as_str().map(str::to_owned))
+}
+
+/// The model of a lane child (reflection, dream, detached facts): the first model of category
+/// `memory.reflection.category` (default `quick`) with credentials, through the same candidates
+/// as the advisor (configured models first, then the built-in lane), else the recorded session
+/// model. Credentials are those the session recorded; without that record only a model the person
+/// configured for the category is trusted, since a built-in lane model may have no login here.
+pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
     let category = config
         .text("/reflection/category")
         .unwrap_or_else(|| "quick".to_owned());
-    config
-        .category_model(&category)
-        .or_else(|| recorded_session_model(store))
+    let available: Option<Vec<String>> = lane_settings(store).and_then(|value| {
+        value.get("available")?.as_array().map(|models| {
+            models
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    let chosen = match available {
+        Some(available) => config
+            .category_candidates(&category)
+            .into_iter()
+            .find(|candidate| maho_task::models::is_available(&available, candidate)),
+        None => config.category_model(&category),
+    };
+    chosen.or_else(|| recorded_session_model(store))
 }
 
 fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
@@ -996,18 +1022,23 @@ fn execute(
         (LANE_ENV.to_owned(), "reflection".to_owned()),
         ("MHC_TASK_DEPTH".to_owned(), (depth + 1).to_string()),
     ];
-    let writable = [
-        worktree.clone(),
-        store.paths.repo.join(".git"),
-        run_dir.clone(),
-    ];
+    let mut protected = vec![store.memory_root()];
+    protected.extend(crate::sandbox::protected_agent_paths(sandbox));
+    let grants = crate::sandbox::Grants {
+        run: vec![
+            worktree.clone(),
+            store.paths.repo.join(".git"),
+            run_dir.clone(),
+        ],
+        protected,
+    };
     let mut sandboxed = false;
     let mut detail = None;
     let mut wrapper = Vec::new();
     match crate::sandbox::plan(
         crate::sandbox::SandboxMode::from_config(config),
         sandbox,
-        &writable,
+        &grants,
         &run_dir,
     ) {
         crate::sandbox::SandboxPlan::Plain => {}
@@ -1387,6 +1418,42 @@ pub fn reflection_slots_dir(store: &MemoryStore) -> PathBuf {
     store.memory_root().join("reflection-slots")
 }
 
+/// The marker naming the active run that `run-lane` left behind because every machine-wide slot
+/// was taken.
+fn slot_wait_path(store: &MemoryStore) -> PathBuf {
+    store.paths.reflection.join("slot-wait")
+}
+
+/// Whether the active run waits for a machine-wide slot that is free now, in which case the
+/// caller must start `run-lane` again. Nothing else would: the run stays active with no runner,
+/// and new triggers only merge into pending. The marker is consumed, so one settle relaunches
+/// once; a run whose slot is still taken keeps waiting.
+pub fn take_slot_wait(store: &MemoryStore, config: &EngineConfig) -> bool {
+    let marker = slot_wait_path(store);
+    let Ok(waiting) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    // A busy or unreadable scheduler keeps the marker for the next settle.
+    let Ok(guard) = scheduler_lock(store) else {
+        return false;
+    };
+    let Ok(state) = reservations(store, config).read_state() else {
+        return false;
+    };
+    drop(guard);
+    if state.active.is_none_or(|run| run.run_id != waiting.trim()) {
+        let _stale = std::fs::remove_file(&marker);
+        return false;
+    }
+    let free = crate::engine::take_slot(
+        &reflection_slots_dir(store),
+        config.number("/reflection/max_concurrent_runs", 1),
+        "memory-reflection-slot-probe",
+    )
+    .is_some();
+    free && std::fs::remove_file(&marker).is_ok()
+}
+
 fn run_lane_in(
     store: &MemoryStore,
     config: &EngineConfig,
@@ -1410,8 +1477,13 @@ fn run_lane_in(
             config.number("/reflection/max_concurrent_runs", 1),
             "memory-reflection-slot",
         ) else {
+            // The reservation stays active, and later triggers only merge into pending, so record
+            // that it waits: a later settle of this identity starts `run-lane` again once a slot
+            // is free (`take_slot_wait`).
+            write_atomic(&slot_wait_path(store), active.run_id.as_bytes())?;
             return Ok(reports);
         };
+        let _cleared = std::fs::remove_file(slot_wait_path(store));
         let lock = crate::locks::run_finalization_lock_path(&store.paths.locks, &active.run_id)
             .map_err(|error| error.to_string())?;
         let Ok(_running) = acquire_lock(&lock, "memory-reflection-run", Duration::ZERO) else {
@@ -1898,7 +1970,8 @@ mod tests {
         }
     }
 
-    struct FakeHost(bool);
+    /// A Linux host with or without a working `bwrap`, whose home is a temp dir.
+    struct FakeHost(bool, PathBuf);
 
     impl crate::sandbox::SandboxHost for FakeHost {
         fn os(&self) -> &str {
@@ -1911,6 +1984,14 @@ mod tests {
 
         fn runs(&self, _argv: &[String]) -> bool {
             self.0
+        }
+
+        fn home(&self) -> PathBuf {
+            self.1.clone()
+        }
+
+        fn var(&self, _key: &str) -> Option<String> {
+            None
         }
     }
 
@@ -1930,7 +2011,7 @@ mod tests {
             config,
             child,
             &crate::stale_holder::SystemReflectionLockProbe,
-            &FakeHost(bwrap),
+            &FakeHost(bwrap, store.memory_root().join("home")),
         )
         .expect("run")
     }
@@ -1978,6 +2059,22 @@ mod tests {
             Some("/usr/bin/bwrap")
         );
         assert!(newest_record(&store).expect("record").sandboxed);
+        // The child is a whole session: its agent home stays writable, the store does not.
+        let home = store.memory_root().join("home");
+        let bound = |flag: &str, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            launches[0]
+                .windows(3)
+                .position(|w| w[0] == flag && w[1] == path && w[2] == path)
+        };
+        let agent_home = bound("--bind", &home.join(".omo")).expect("agent home");
+        let memory = bound("--ro-bind", &store.memory_root()).expect("memory root");
+        let worktree = bound("--bind", &store.paths.repo.join(".git")).expect("git dir");
+        assert!(
+            agent_home < memory && memory < worktree,
+            "{:?}",
+            launches[0]
+        );
     }
 
     #[test]
@@ -2093,10 +2190,10 @@ mod tests {
             &RunSelection::default(),
         )
         .expect("reserve");
-        let _held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
+        let held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
             .expect("slot");
         let child = Recording::new(Vec::new());
-        let reports = run_lane(&store, &config, &child).expect("run");
+        let reports = run_with(&store, &config, &child, false);
         assert!(reports.is_empty());
         assert!(child.launches().is_empty());
         assert_eq!(
@@ -2106,6 +2203,62 @@ mod tests {
                 .active
                 .map(|run| run.run_id),
             Some(reserved.run.run_id)
+        );
+        // While the slot is held the run keeps waiting; once it is free, exactly one relaunch is due.
+        assert!(!take_slot_wait(&store, &config));
+        drop(held);
+        assert!(take_slot_wait(&store, &config));
+        assert!(!take_slot_wait(&store, &config));
+        // The relaunched runner takes the slot and runs the stranded reservation.
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports.len(), 1);
+        assert!(!take_slot_wait(&store, &config));
+    }
+
+    /// Given no category configuration and a session with credentials for a built-in fast model,
+    /// when a lane child picks its model, then it runs on that fast model, not the session model.
+    #[test]
+    fn a_lane_child_resolves_the_built_in_quick_lane_before_the_session_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let fast = config
+            .category_candidates("quick")
+            .last()
+            .cloned()
+            .expect("the quick category has fast candidates");
+        remember_session_model(
+            &store,
+            Some("big/opus"),
+            &[fast.clone(), "big/opus".to_owned()],
+        );
+        assert_eq!(child_model(&store, &config), Some(fast));
+        // No credentialed category model: the recorded session model.
+        remember_session_model(&store, Some("big/opus"), &["big/opus".to_owned()]);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("big/opus"));
+    }
+
+    #[test]
+    fn a_configured_category_model_comes_first_for_a_lane_child() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"categories": {"quick": {"model": "acme/small"}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let mut available = config.category_candidates("quick");
+        available.push("big/opus".to_owned());
+        remember_session_model(&store, Some("big/opus"), &available);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        // A record from before credentials were recorded trusts only the configured model.
+        std::fs::write(
+            store.paths.reflection.join("lane.json"),
+            r#"{"model": "big/opus"}"#,
+        )
+        .expect("old record");
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        let unconfigured = EngineConfig::default();
+        assert_eq!(
+            child_model(&store, &unconfigured).as_deref(),
+            Some("big/opus")
         );
     }
 }

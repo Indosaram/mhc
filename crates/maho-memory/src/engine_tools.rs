@@ -222,6 +222,20 @@ pub async fn apply_patch_with_trailers(
     finish_write(store, touched, &snapshot, failures, message, trailers)
 }
 
+/// [`apply_patch_with_trailers`], then publish the commit like every other engine commit
+/// (`memory-surface.md` §0.2): the sync remote and the memory-repository mirror. Returns the push
+/// threads with the outcome.
+pub async fn apply_patch_and_push(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    patch: &str,
+    message: Option<&str>,
+    trailers: &[String],
+) -> Result<(PatchOutcome, Vec<std::thread::JoinHandle<()>>), String> {
+    let outcome = apply_patch_with_trailers(store, patch, message, trailers).await?;
+    Ok((outcome, store.push_in_background(config)))
+}
+
 /// Validate, then commit or roll back, a write the caller already applied under the writer lock.
 fn finish_write(
     store: &MemoryStore,
@@ -394,6 +408,47 @@ mod tests {
         let projected = crate::engine_prompt::project(&store, &EngineConfig::default(), 0, None)
             .expect("project");
         assert!(projected.block.contains("notes/x.md"));
+    }
+
+    fn bare_mirror(store: &MemoryStore, dir: &Path) -> std::path::PathBuf {
+        let mirror = dir.join("mirror.git");
+        let created = std::process::Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&mirror)
+            .status()
+            .expect("git");
+        assert!(created.success());
+        crate::mirror::set_url(store, &mirror.to_string_lossy()).expect("url");
+        mirror
+    }
+
+    fn mirror_main(mirror: &Path) -> Option<String> {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--verify", "-q", "refs/heads/main"])
+            .current_dir(mirror)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
+    /// Given a configured memory-repository mirror, when the agent saves through the patch tool,
+    /// then the new commit reaches the mirror.
+    #[tokio::test]
+    async fn a_patch_commit_is_pushed_to_the_mirror() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("mem"));
+        let mirror = bare_mirror(&store, dir.path());
+        let patch = "*** Begin Patch\n*** Add File: notes/x.md\n+---\n+description: build notes\n+---\n+use zig cc\n*** End Patch";
+        let (_outcome, pushes) =
+            apply_patch_and_push(&store, &EngineConfig::default(), patch, None, &[])
+                .await
+                .expect("apply");
+        for push in pushes {
+            push.join().expect("push thread");
+        }
+        assert!(mirror_main(&mirror).is_some());
+        assert_eq!(mirror_main(&mirror), store.head());
     }
 
     #[tokio::test]

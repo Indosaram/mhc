@@ -570,7 +570,17 @@ impl Engine {
         if !preview {
             state.turn_generation.fetch_add(1, Ordering::Relaxed);
             if let Some(model) = &ctx.model {
-                crate::reflection_lane::remember_session_model(store, Some(&model_ref(model)));
+                let available: Vec<String> = ctx
+                    .model_registry
+                    .get_available()
+                    .iter()
+                    .map(model_ref)
+                    .collect();
+                crate::reflection_lane::remember_session_model(
+                    store,
+                    Some(&model_ref(model)),
+                    &available,
+                );
             }
         }
         let reminder = if preview {
@@ -831,6 +841,15 @@ impl Engine {
                 Err(error) => crate::engine::warn(&format!("memory reflection: {error}")),
             }
         }
+        // A run left active while every machine-wide slot was taken has no runner; start one
+        // again once a slot is free.
+        if crate::reflection_lane::take_slot_wait(&state.store, &state.config) {
+            launch_detached(&LaneLaunch {
+                identity: state.store.identity.clone(),
+                cwd: self.cwd.clone(),
+                facts_session: None,
+            });
+        }
         self.idle_dream(ctx, &state);
         self.notice_runs(ctx, sender, &state);
         publish_status(ctx, &state.store);
@@ -971,8 +990,15 @@ impl Engine {
         self.facts_model(ctx, config)
     }
 
-    /// The one-line memory summary of the built-in `/doctor` for this directory's identity.
-    pub fn doctor_summary(&self) -> String {
+    /// Whether this engine has bound `session` to a store.
+    pub fn binds(&self, session: &str) -> bool {
+        self.cached(session).is_some()
+    }
+
+    /// The one-line memory summary of the built-in `/doctor` run by `session` in `cwd`: the
+    /// store the session is bound to, else the identity of `cwd` (not necessarily this engine's
+    /// directory).
+    pub fn doctor_summary(&self, cwd: &Path, session: &str) -> String {
         if let Some(reason) = &self.off_reason {
             return if reason.is_empty() {
                 "memory: off inside a memory lane".to_owned()
@@ -980,11 +1006,38 @@ impl Engine {
                 format!("memory: off ({reason})")
             };
         }
-        let identity = identity_for(&self.view, &self.cwd);
-        let store = MemoryStore::new(&self.root, &identity);
-        let config = EngineConfig::for_identity(&self.view, &identity);
-        crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
-            .summary_line()
+        crate::engine::blocking_in_place(|| {
+            let (store, config) = self.doctor_target(cwd, session);
+            crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
+                .summary_line()
+        })
+    }
+
+    /// The store `/doctor` summarises: the session's bound one, else the identity of `cwd`.
+    fn doctor_target(&self, cwd: &Path, session: &str) -> (MemoryStore, EngineConfig) {
+        if let Some(bound) = self.bound_store(session) {
+            return bound;
+        }
+        let view = if cwd == self.cwd {
+            self.view.clone()
+        } else {
+            crate::engine::load_engine_view(cwd, &maho_config::process_env())
+        };
+        self.doctor_store(cwd, &view)
+    }
+
+    /// The store and config `/doctor` summarises for `cwd` under `view`.
+    fn doctor_store(&self, cwd: &Path, view: &Value) -> (MemoryStore, EngineConfig) {
+        let root = if cwd == self.cwd {
+            self.root.clone()
+        } else {
+            crate::identity_layout::resolve_memory_root(&process_env(), cwd)
+        };
+        let identity = identity_for(view, cwd);
+        (
+            MemoryStore::new(&root, &identity),
+            EngineConfig::for_identity(view, &identity),
+        )
     }
 
     fn request_on(
@@ -1225,12 +1278,26 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
 /// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
 /// commit call this afterwards so the footer follows the change.
 pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
-    let now = chrono::Utc::now().timestamp_millis();
-    match crate::footer_status::status_value(store, ctx.session_manager.session_id(), now) {
-        Ok(value) => ctx
-            .ui
-            .set_status(crate::footer_status::STATUS_KEY, value.as_deref()),
-        Err(error) => crate::engine::warn(&format!("memory status: {error}")),
+    // The value needs git calls, so it is computed on the blocking pool when a runtime is there;
+    // the ticket keeps a slow, older computation from replacing a newer value.
+    let ticket = crate::footer_status::ticket();
+    let ui = Arc::clone(&ctx.ui);
+    let store = store.clone();
+    let session = ctx.session_manager.session_id().to_owned();
+    let publish = move || {
+        let now = chrono::Utc::now().timestamp_millis();
+        match crate::footer_status::status_value(&store, &session, now) {
+            Ok(value) => {
+                crate::footer_status::apply_in_order(&session, ticket, || {
+                    ui.set_status(crate::footer_status::STATUS_KEY, value.as_deref());
+                });
+            }
+            Err(error) => crate::engine::warn(&format!("memory status: {error}")),
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => drop(handle.spawn_blocking(publish)),
+        Err(_) => publish(),
     }
 }
 
@@ -1244,10 +1311,7 @@ fn launch_card(
         .config
         .text("/reflection/category")
         .unwrap_or_else(|| "quick".to_owned());
-    let model = state
-        .config
-        .category_model(&category)
-        .or_else(|| crate::reflection_lane::recorded_session_model(&state.store));
+    let model = crate::reflection_lane::child_model(&state.store, &state.config);
     let journal = crate::reflection_lane::read_journal_state(&state.store, session);
     let backlog = journal
         .total_completed_steps
@@ -1359,9 +1423,10 @@ pub async fn run_lane_command(
             }),
             model: config
                 .text("/facts/model")
-                .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
+                .or_else(|| crate::reflection_lane::child_model(&store, &config)),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
+            memory_root: store.memory_root(),
             sandbox: crate::sandbox::SandboxMode::from_config(&config),
         };
         let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
@@ -1380,6 +1445,54 @@ pub async fn run_lane_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Given an engine created for one directory, when `/doctor` runs in a session of another
+    /// directory, then the summary is about that other directory's store.
+    #[test]
+    fn the_doctor_summary_reads_the_store_of_the_asked_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let view = serde_json::json!({});
+        let engine = Engine::new(&second, &view);
+        let (store, _) = engine.doctor_store(&first, &view);
+        assert_eq!(store.identity, identity_for(&view, &first));
+        assert_ne!(store.identity, identity_for(&view, &second));
+    }
+
+    /// Given a session bound to an identity other than its directory's, when it runs `/doctor`,
+    /// then the memory line is about the bound store; an unbound session gets the directory's.
+    #[test]
+    fn the_doctor_summary_follows_the_session_binding() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let engine = Engine::new(dir.path(), &view);
+        let bound = MemoryStore::new(dir.path(), "bound-elsewhere-1234");
+        let state = Arc::new(SessionState {
+            config: EngineConfig::for_identity(&view, &bound.identity),
+            store: bound,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+        });
+        engine
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert("s1".to_owned(), state);
+        assert!(engine.binds("s1"));
+        assert_eq!(
+            engine.doctor_target(dir.path(), "s1").0.identity,
+            "bound-elsewhere-1234"
+        );
+        assert!(!engine.binds("s2"));
+        assert_eq!(
+            engine.doctor_target(dir.path(), "s2").0.identity,
+            identity_for(&view, dir.path())
+        );
+    }
 
     fn entries() -> Vec<Value> {
         vec![

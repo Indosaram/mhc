@@ -106,10 +106,26 @@ impl GitLayoutProbe for FsLayoutProbe {
     }
 }
 
-/// The identity derived from a working directory (§2.1 step 2).
+/// The identity derived from a working directory (§2.1 step 2) when `memory.auto_identity` is
+/// unset: the identity existing stores carry, so a linked worktree root keeps the hash of its main
+/// checkout path with a trailing separator.
 pub fn derive_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.legacy_hash_source.clone())
+}
+
+/// The identity for an explicit `memory.auto_identity: "git"`: a linked worktree resolves to the
+/// same identity as its main checkout reached directly.
+pub fn derive_git_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.hash_source.clone())
+}
+
+fn derive_with(
+    cwd: &Path,
+    probe: &dyn GitLayoutProbe,
+    hashed: fn(&crate::git_layout::LinkedWorktreeSource) -> PathBuf,
+) -> String {
     let (hash_source, slug_source) = match resolve_linked_worktree_source(cwd, probe) {
-        Some(source) => (source.hash_source, source.slug_source),
+        Some(source) => (hashed(&source), source.slug_source),
         None => {
             let name = cwd
                 .file_name()
@@ -144,8 +160,9 @@ pub fn identity_for(view: &Value, cwd: &Path) -> String {
 /// [`identity_for`] with an explicit layout probe.
 ///
 /// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
-/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` (and an unset
-/// key) resolves a linked worktree to its main checkout first.
+/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` resolves a
+/// linked worktree to its main checkout's identity, and an unset key keeps the identity linked
+/// worktrees had before the key existed ([`derive_identity`]).
 pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
     match view.pointer("/memory/agent").and_then(Value::as_str) {
         Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
@@ -154,6 +171,7 @@ pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> St
             .and_then(Value::as_str)
         {
             Some("path") => derive_path_identity(cwd),
+            Some("git") => derive_git_identity(cwd, probe),
             _ => derive_identity(cwd, probe),
         },
     }
@@ -245,6 +263,14 @@ impl EngineConfig {
             .map(str::trim)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
+    }
+
+    /// The model references of category `name`, primary first: the configured models, then the
+    /// candidates of a built-in category's delegation lane (the built-in `quick` runs on the fast
+    /// lane even when nothing is configured).
+    pub fn category_candidates(&self, name: &str) -> Vec<String> {
+        let view = serde_json::json!({ "categories": self.categories });
+        maho_task::models::category_models(Some(&view), name)
     }
 
     /// `categories.<name>.model`, or the first of `categories.<name>.models`.
@@ -477,6 +503,16 @@ impl MemoryStore {
 
     /// Make the store usable; idempotent (§3.1). Returns whether it seeded a new store.
     pub fn open(&self) -> Result<bool, String> {
+        self.prepare()?;
+        if self.head().is_some() {
+            return Ok(false);
+        }
+        let guard = self.writer_lock("memory-seed")?;
+        self.seed(&guard)
+    }
+
+    /// Create the store's directories and the repository with its local identity.
+    fn prepare(&self) -> Result<(), String> {
         let directories = [
             &self.paths.repo,
             &self.paths.locks,
@@ -517,10 +553,21 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
+        Ok(())
+    }
+
+    /// [`MemoryStore::open`] for a caller that already holds the writer lock (`/memfs reset`
+    /// replaces the repository and seeds the new one in one critical section).
+    pub fn open_holding(&self, writer: &WriterGuard) -> Result<bool, String> {
+        self.prepare()?;
         if self.head().is_some() {
             return Ok(false);
         }
-        let _guard = self.writer_lock("memory-seed")?;
+        self.seed(writer)
+    }
+
+    /// Write and commit the seed files; the writer lock is held by the caller.
+    fn seed(&self, _writer: &WriterGuard) -> Result<bool, String> {
         let mut written = Vec::new();
         for seed in crate::seeds::default_seed_files() {
             let target = self.paths.repo.join(&seed.relative_path);
@@ -680,18 +727,20 @@ impl MemoryStore {
     }
 
     /// Push the current branch in the background after an engine commit (§3.5), and the
-    /// memory-repository mirror when one is configured.
-    pub fn push_in_background(&self, config: &EngineConfig) {
+    /// memory-repository mirror when one is configured. Returns the push threads, which a
+    /// short-lived process (the memory MCP server) joins before it exits; a session ignores them.
+    pub fn push_in_background(&self, config: &EngineConfig) -> Vec<std::thread::JoinHandle<()>> {
+        let mut pushes = Vec::new();
         if crate::mirror::url(self).is_some() {
             let store = self.clone();
-            std::thread::spawn(move || {
+            pushes.push(std::thread::spawn(move || {
                 if let Err(error) = crate::mirror::push(&store) {
                     warn(&format!("memory repository push: {error}"));
                 }
-            });
+            }));
         }
         if !config.flag("/sync/enabled", true) {
-            return;
+            return pushes;
         }
         let remote = config.text("/sync/remote").or_else(|| {
             self.git(&["remote", "get-url", "origin"])
@@ -699,9 +748,12 @@ impl MemoryStore {
                 .filter(|output| output.success)
                 .map(|_| "origin".to_owned())
         });
-        let Some(remote) = remote else { return };
+        let Some(remote) = remote else {
+            return pushes;
+        };
         let store = self.clone();
-        std::thread::spawn(move || store.push_now(&remote));
+        pushes.push(std::thread::spawn(move || store.push_now(&remote)));
+        pushes
     }
 
     fn push_now(&self, remote: &str) {
@@ -970,6 +1022,29 @@ impl MemoryStore {
     }
 }
 
+/// Run blocking file and git work on tokio's blocking pool, so an event handler or a wake future
+/// does not hold up an async worker thread for the length of a git call.
+pub async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("background task failed: {error}"))
+}
+
+/// Run blocking `work` from synchronous code that may sit on an async worker: on a multi-thread
+/// runtime the worker hands its other tasks off while `work` runs; elsewhere (no runtime, or a
+/// current-thread runtime that cannot do that) it runs inline.
+pub fn blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 /// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
 pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
     let deadline = Instant::now() + wait;
@@ -1058,6 +1133,25 @@ mod tests {
         assert_eq!(derive_identity(Path::new("/"), &probe), "agent-8a5edab2");
     }
 
+    #[tokio::test]
+    async fn blocking_work_runs_off_the_calling_worker() {
+        let caller = std::thread::current().id();
+        let worker = off_worker(|| std::thread::current().id())
+            .await
+            .expect("blocking pool");
+        assert_ne!(worker, caller);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_in_place_runs_on_a_multi_thread_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
+    #[test]
+    fn blocking_in_place_runs_inline_without_a_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
     #[test]
     fn a_configured_agent_name_is_made_safe() {
         let view = serde_json::json!({"memory": {"agent": "My Agent"}});
@@ -1124,7 +1218,24 @@ mod tests {
         assert!(on_feat_path.starts_with("feat-"), "{on_feat_path}");
         assert_eq!(on_feat_git, identity_for(&git_view, &main));
         assert_ne!(on_feat_path, on_feat_git);
-        assert_eq!(identity_for(&unset, &feat), on_feat_git);
+        // An unset key keeps the identity existing stores were created under: the main checkout
+        // path with the trailing separator `Path::join("")` leaves.
+        let real_main = main.canonicalize().expect("main");
+        let legacy_hash: String = sha256_hex(&real_main.join("").to_string_lossy())
+            .chars()
+            .take(8)
+            .collect();
+        let main_name = main
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let on_feat_unset = identity_for(&unset, &feat);
+        assert_eq!(
+            on_feat_unset,
+            format!("{}-{legacy_hash}", safe_form(&main_name))
+        );
+        assert_ne!(on_feat_unset, on_feat_git);
+        assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
     }
 
     #[test]

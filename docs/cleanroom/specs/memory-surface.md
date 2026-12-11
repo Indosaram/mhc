@@ -944,11 +944,19 @@ the facts child when extraction is handed to `run-lane --facts-session`.
   reading the whole filesystem, but writes only to: the run's worktree, the repository's git common
   dir (`repo/.git`, needed for worktree commits), the run directory
   `runtime/reflection/runs/<run-id>/` (payload, child session dir), the system temp dir via a
-  private temp directory, and the agent's `settings.json.lock`/`auth.json.lock` lock files (for the
-  facts child only, which must refresh auth). Linux: `bwrap` (read-only bind of `/`, writable binds
-  of the listed paths, `--dev /dev --proc /proc`, network shared). macOS: `sandbox-exec` with a
-  generated profile that denies `file-write*` except the listed paths. Other platforms: unavailable.
-- Unavailable (tool missing, platform unsupported, or a lock path cannot be granted): `auto` runs
+  private temp directory, and the child's own session state. Both children are whole `mhc -p`
+  sessions: they take the auth store lock on `auth.json` itself, the `~/.omo/.migration.lock`
+  migration lock, and write the usage ledger, the delegated-run inbox and logs. So the `~/.omo`
+  home, the agent dir (also when `MAHO_CODING_AGENT_DIR` moves it elsewhere) and the user cache
+  dir `<cache>/mhc` are writable (created when missing). Inside them the memory root, the agent's
+  `extensions`/`skills`/`bin` dirs and an existing `omo.jsonc`/`omo.json` stay read-only;
+  the run paths above are writable again inside the memory root. Linux: `bwrap` (read-only bind of
+  `/`, then writable binds of the state dirs, read-only binds of the protected paths, writable binds
+  of the run paths, in that order, `--dev /dev --proc /proc`, network shared). macOS:
+  `sandbox-exec` with a generated profile that denies `file-write*` and then, in the same order
+  (the last matching rule wins), allows the state dirs, denies the protected paths and allows the
+  run paths. Other platforms: unavailable.
+- Unavailable (tool missing, platform unsupported, or a run path cannot be granted): `auto` runs
   unsandboxed and records a warning in the run record (`detail`) and receipt; `required` does not
   start the child, outcome `failed`, reason `sandbox_unavailable`.
 - The run record gains `sandboxed: true|false` (serialized `sandboxed`).

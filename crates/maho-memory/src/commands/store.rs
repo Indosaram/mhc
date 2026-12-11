@@ -390,6 +390,12 @@ async fn reset(store: &MemoryStore, host: &dyn CommandHost, force: bool) -> Repl
             "Resetting memory needs confirmation; without a UI pass --force: /memfs reset --force.",
         );
     }
+    // One critical section from the backup to the new store: a merge commit landing in between
+    // would be in neither, and another session must not open or seed the half-replaced store.
+    let guard = match store.writer_lock("memory-reset") {
+        Ok(guard) => guard,
+        Err(error) => return Reply::error(format!("Reset failed, nothing changed: {error}")),
+    };
     let saved = if store.paths.repo.is_dir() {
         match backup(store) {
             Ok(path) => Some(path),
@@ -398,11 +404,9 @@ async fn reset(store: &MemoryStore, host: &dyn CommandHost, force: bool) -> Repl
     } else {
         None
     };
-    let removed = match store.writer_lock("memory-reset") {
-        Ok(_guard) => remove_repo(store),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = removed.and_then(|()| store.open().map(drop)) {
+    let replaced = remove_repo(store).and_then(|()| store.open_holding(&guard).map(drop));
+    drop(guard);
+    if let Err(error) = replaced {
         return Reply::error(format!("Reset failed: {error}"));
     }
     let head = store
@@ -722,6 +726,37 @@ mod tests {
             "keep me\n"
         );
         assert!(backups(&scope.store).is_empty());
+    }
+
+    /// Given another writer holding the store, when `/memfs reset --force` runs, then it changes
+    /// nothing (no backup taken outside the lock); once the writer is gone the reset backs up and
+    /// reseeds within its own lock.
+    #[test]
+    fn reset_takes_the_writer_lock_before_the_backup() {
+        let dir = tempfile::tempdir().expect("dir");
+        let scope = scope(dir.path(), json!({}));
+        let persona = scope.store.paths.repo.join("system/persona.md");
+        std::fs::write(&persona, "keep me\n").expect("edit");
+        let held = scope.store.writer_lock("another writer").expect("lock");
+        let reply = block(memfs(&scope, &FakeHost::default(), "reset --force"));
+        assert_eq!(reply.level, super::super::Level::Error, "{}", reply.text);
+        assert!(
+            backups(&scope.store).is_empty(),
+            "no backup outside the lock"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&persona).expect("persona"),
+            "keep me\n"
+        );
+        drop(held);
+        let reply = block(memfs(&scope, &FakeHost::default(), "reset --force"));
+        assert_eq!(reply.level, super::super::Level::Info, "{}", reply.text);
+        assert_eq!(backups(&scope.store).len(), 1);
+        assert!(scope.store.head().is_some(), "the new store is seeded");
+        assert_ne!(
+            std::fs::read_to_string(&persona).unwrap_or_default(),
+            "keep me\n"
+        );
     }
 
     #[test]

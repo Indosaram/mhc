@@ -84,7 +84,7 @@ impl MemoryCommand {
                 self.engine.status_line(),
                 run_command(&self.memory, &self.legacy_root, self.people, raw)
             )),
-            "doctor" => self.doctor(ctx, rest),
+            "doctor" => self.doctor(ctx, rest).await,
             "unlock" => self.unlock(ctx, rest).await,
             _ => info(run_command(
                 &self.memory,
@@ -113,7 +113,7 @@ impl MemoryCommand {
         info(with_bank_line(&view, &self.memory.status_text()))
     }
 
-    fn doctor(&self, ctx: &ExtensionContext, args: &str) -> Reply {
+    async fn doctor(&self, ctx: &ExtensionContext, args: &str) -> Reply {
         let options = match memory_doctor::parse_options(args) {
             Ok(options) => options,
             Err(message) => return error(message),
@@ -123,24 +123,39 @@ impl MemoryCommand {
             Ok(scope) => scope,
             Err(message) => return error(message),
         };
-        let store = &scope.store;
-        let report =
-            memory_doctor::run_checks(store, &scope.config, chrono::Utc::now().timestamp_millis());
-        let mut fixes = Vec::new();
-        if options.fix {
-            let has_repository = report.checks.first().is_some_and(|check| {
-                check.name == "repository" && check.level == memory_doctor::Level::Ok
-            });
-            if let Some(denial) = write_refusal(&self.role, "/memory doctor --fix") {
-                fixes.push(format!("[fix] skipped: {denial}"));
-            } else if has_repository {
-                fixes = memory_doctor::apply_fixes(store, &scope.config, options.dry_run);
-                if !options.dry_run {
-                    publish_status(ctx, store);
+        let denial = options
+            .fix
+            .then(|| write_refusal(&self.role, "/memory doctor --fix"))
+            .flatten();
+        // The checks and fixes run git; keep them off the async worker.
+        let (store, config) = (scope.store.clone(), scope.config.clone());
+        let checked = crate::engine::off_worker(move || {
+            let report =
+                memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis());
+            let mut fixes = Vec::new();
+            let mut fixed = false;
+            if options.fix {
+                let has_repository = report.checks.first().is_some_and(|check| {
+                    check.name == "repository" && check.level == memory_doctor::Level::Ok
+                });
+                if let Some(denial) = denial {
+                    fixes.push(format!("[fix] skipped: {denial}"));
+                } else if has_repository {
+                    fixes = memory_doctor::apply_fixes(&store, &config, options.dry_run);
+                    fixed = !options.dry_run;
+                } else {
+                    fixes.push("[fix] skipped: there is no repository to fix".to_owned());
                 }
-            } else {
-                fixes.push("[fix] skipped: there is no repository to fix".to_owned());
             }
+            (report, fixes, fixed)
+        })
+        .await;
+        let (report, fixes, fixed) = match checked {
+            Ok(checked) => checked,
+            Err(message) => return error(message),
+        };
+        if fixed {
+            publish_status(ctx, &scope.store);
         }
         let text = doctor_text(&report, options, &fixes);
         let level = match report.level() {

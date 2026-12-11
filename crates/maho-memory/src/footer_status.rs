@@ -3,6 +3,10 @@
 //! Behaviour spec: `docs/cleanroom/specs/memory-surface.md` §1. The value names the bound identity,
 //! how old the store's last commit is, and flags that ask the person to look: uncommitted changes,
 //! an unreflected backlog in this conversation, a reflection failure streak, and a failed push.
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::engine::MemoryStore;
 
 /// Status key the footer pins to the right edge of the status row.
@@ -22,6 +26,30 @@ pub struct StatusParts {
     pub backlog: usize,
     pub streak: usize,
     pub sync_blocked: bool,
+}
+
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
+static APPLIED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// The order of one status computation; a later ticket was asked for later.
+pub fn ticket() -> u64 {
+    NEXT_TICKET.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Run `apply` (publishing a value computed under `ticket`) unless a value asked for later has
+/// already been published for `session`. Values are computed off the event thread and can finish
+/// out of order; an older one must not overwrite a newer one. Whether `apply` ran.
+pub fn apply_in_order(session: &str, ticket: u64, apply: impl FnOnce()) -> bool {
+    let mut applied = APPLIED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = applied.entry(session.to_owned()).or_insert(0);
+    if ticket <= *last {
+        return false;
+    }
+    *last = ticket;
+    apply();
+    true
 }
 
 /// `just now`, `<n>m ago`, `<n>h ago` or `<n>d ago`, floored.
@@ -125,6 +153,21 @@ pub fn status_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Given two status values computed off the event thread, when the one asked for first
+    /// finishes last, then it does not overwrite the newer one.
+    #[test]
+    fn an_older_status_never_overwrites_a_newer_one() {
+        let session = "footer-order-test-session";
+        let (first, second) = (ticket(), ticket());
+        let mut shown = Vec::new();
+        assert!(apply_in_order(session, second, || shown.push("second")));
+        assert!(!apply_in_order(session, first, || shown.push("first")));
+        assert_eq!(shown, ["second"]);
+        let third = ticket();
+        assert!(apply_in_order(session, third, || shown.push("third")));
+        assert_eq!(shown, ["second", "third"]);
+    }
 
     fn parts(identity: &str) -> StatusParts {
         StatusParts {
