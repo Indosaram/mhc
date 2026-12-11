@@ -382,6 +382,7 @@ impl WorkflowScheduler {
         }
         run.status = RunStatus::Cancelled;
         run.user_paused = false;
+        run.held = false;
         run.finished_at = Some(now);
         let run_id = run.run_id.clone();
         self.journal(&run_id, "run_cancelled", None, json!({"reason": reason}));
@@ -709,6 +710,8 @@ impl WorkflowScheduler {
         }
         run.status = RunStatus::Paused;
         run.user_paused = true;
+        // An explicit stop supersedes a hold: only the user's resume restarts the run now.
+        run.held = false;
         let run_id = run.run_id.clone();
         self.journal(&run_id, "paused_by_user", None, Value::Null);
         self.persist(&mut run);
@@ -763,30 +766,62 @@ impl WorkflowScheduler {
         Ok(lock(&live.run).clone())
     }
 
-    /// Stops the active runs of the caller's session because the user held the session
-    /// (task-integration.md §6), through the user-pause path, and remembers them so the release
-    /// resumes only these. Runs the user stopped explicitly are left as they are. Returns the
-    /// paused run ids.
+    /// Holds the active runs of the caller's session because the user held the session
+    /// (task-integration.md §6): no node is dispatched until [`Self::hold_release`], while nodes
+    /// already running keep running (their results are kept, as for held tasks). The hold is
+    /// recorded on the run, apart from an explicit user pause, which it never touches. Returns the
+    /// held run ids.
     pub fn hold_pause(self: &Arc<Self>, caller: &Caller) -> Vec<String> {
-        let mut paused = Vec::new();
+        let mut held = Vec::new();
         for run in self.list(&caller.session_id) {
-            if run.status.is_terminal() || run.user_paused {
+            if run.status.is_terminal() || run.user_paused || run.held {
                 continue;
             }
-            if self.user_pause(caller, Some(run.run_id.as_str())).is_ok() {
-                paused.push(run.run_id);
+            let Ok(live) = self.access(caller, Some(run.run_id.as_str())) else {
+                continue;
+            };
+            let mut run = lock(&live.run);
+            if run.status.is_terminal() || run.user_paused || run.held {
+                continue;
             }
+            run.held = true;
+            run.status = RunStatus::Paused;
+            let run_id = run.run_id.clone();
+            self.journal(&run_id, "held", None, Value::Null);
+            self.persist(&mut run);
+            held.push(run_id);
         }
-        lock(&self.hold_paused).extend(paused.iter().cloned());
-        paused
+        held
     }
 
-    /// Resumes the runs [`Self::hold_pause`] stopped (those still stopped); returns their ids.
+    /// Ends the hold of the caller's runs [`Self::hold_pause`] held and continues them; returns
+    /// their ids.
     pub fn hold_release(self: &Arc<Self>, caller: &Caller) -> Vec<String> {
-        let held = std::mem::take(&mut *lock(&self.hold_paused));
-        held.into_iter()
-            .filter(|run_id| self.user_resume(caller, Some(run_id.as_str())).is_ok())
-            .collect()
+        let mut released = Vec::new();
+        for run in self.list(&caller.session_id) {
+            if !run.held {
+                continue;
+            }
+            let Ok(live) = self.access(caller, Some(run.run_id.as_str())) else {
+                continue;
+            };
+            {
+                let mut run = lock(&live.run);
+                if !run.held {
+                    continue;
+                }
+                run.held = false;
+                if run.status == RunStatus::Paused && !run.user_paused {
+                    run.status = RunStatus::Running;
+                }
+                let run_id = run.run_id.clone();
+                self.journal(&run_id, "hold_released", None, Value::Null);
+                self.persist(&mut run);
+                released.push(run_id);
+            }
+            self.pump(&live);
+        }
+        released
     }
 
     /// The `resume` tool action: always refused (only the user resumes a user-stopped run).

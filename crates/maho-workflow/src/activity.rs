@@ -22,6 +22,12 @@ fn node_counts(run: &WorkflowRun) -> BackgroundTaskStatus {
     for node in run.nodes.values() {
         counts.total += 1;
         match node.state {
+            // A held run's unfinished nodes are paused, like held tasks (task-integration.md §6).
+            NodeState::Scheduled | NodeState::Running | NodeState::Pending | NodeState::Blocked
+                if run.held =>
+            {
+                counts.paused += 1;
+            }
             NodeState::Scheduled | NodeState::Running => counts.running += 1,
             NodeState::Pending | NodeState::Blocked => counts.queued += 1,
             NodeState::Paused => counts.paused += 1,
@@ -184,6 +190,7 @@ mod tests {
             error: None,
             amendments: 0,
             user_paused: false,
+            held: false,
             guidance: Vec::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),

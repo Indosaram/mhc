@@ -1178,8 +1178,9 @@ async fn delta_d1_parent_model_survives_retry_and_recovery() {
     assert_eq!(y.parent_model.as_deref(), Some("p/main"));
 }
 
-/// task-integration.md §6 tests 4 and 5: a session hold pauses the session's active runs and the
-/// release resumes them; a run the user paused before the hold stays paused.
+/// task-integration.md §6 tests 4 and 5 (RevTask #7): a session hold stops dispatch without
+/// killing running nodes and is recorded apart from a user pause; the release continues the held
+/// run; a run the user paused before the hold stays paused.
 #[tokio::test]
 async fn session_hold_pauses_and_release_resumes_only_held_runs() {
     let mut h = harness();
@@ -1193,7 +1194,8 @@ async fn session_hold_pauses_and_release_resumes_only_held_runs() {
         .run
         .run_id
         .clone();
-    assert_eq!(h.next_start().await.node, "a");
+    let a = h.next_start().await;
+    assert_eq!(a.node, "a");
     let mine = h
         .scheduler
         .start(&h.caller, def("mine", vec![node("x", &[])]))
@@ -1206,31 +1208,69 @@ async fn session_hold_pauses_and_release_resumes_only_held_runs() {
         .user_pause(&h.caller, Some(mine.as_str()))
         .expect("explicit pause");
 
+    // Given a held session.
     assert_eq!(
         h.scheduler.hold_pause(&h.caller),
         std::slice::from_ref(&held)
     );
-    let status = |h: &Harness, id: &str| {
+    let run_of = |h: &Harness, id: &str| {
         h.scheduler
             .list(&h.caller.session_id)
             .into_iter()
             .find(|run| run.run_id == id)
             .expect("run")
-            .status
     };
-    assert_eq!(status(&h, &held), RunStatus::Paused);
-    assert_eq!(h.state(&held, "a"), NodeState::Paused);
+    // Then the run is paused by the hold, not by the user, and node a keeps running.
+    let paused = run_of(&h, &held);
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert!(paused.held && !paused.user_paused);
+    assert_eq!(h.state(&held, "a"), NodeState::Running);
+    assert!(!lock(&h.exec.cancelled).contains(&a.task));
 
+    // When node a finishes during the hold, then node b is not dispatched.
+    h.exec.complete(&a.task);
+    assert_eq!(h.node_settled("a").await, NodeState::Completed);
+    h.no_pending_start();
+
+    // When the hold ends, then the run continues with node b.
     assert_eq!(
         h.scheduler.hold_release(&h.caller),
         std::slice::from_ref(&held)
     );
-    let restarted = h.next_start().await;
-    assert_eq!(restarted.node, "a");
-    assert_eq!(status(&h, &held), RunStatus::Running);
-    assert_eq!(status(&h, &mine), RunStatus::Paused);
+    assert_eq!(h.next_start().await.node, "b");
+    let resumed = run_of(&h, &held);
+    assert_eq!(resumed.status, RunStatus::Running);
+    assert!(!resumed.held);
+    assert_eq!(run_of(&h, &mine).status, RunStatus::Paused);
     assert_eq!(h.state(&mine, "x"), NodeState::Paused);
     h.no_pending_start();
+}
+
+/// RevTask #7: a run held when its owner process ended is not mistaken for a user pause; the next
+/// owner continues it.
+#[tokio::test]
+async fn held_run_continues_after_its_owner_ends() {
+    // Given a run held while its first node runs, and its owner gone.
+    let mut h = harness();
+    let run = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("lapse", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    let a = h.next_start().await;
+    h.scheduler.hold_pause(&h.caller);
+    h.scheduler.shutdown();
+    h.exec.complete(&a.task);
+    // When another process recovers it.
+    let successor = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    assert!(successor.recover(&h.caller.session_id).contains(&run));
+    // Then it continues without a user resume.
+    assert_eq!(h.next_start().await.node, "b");
 }
 
 /// task-integration.md §17.5 test 4: an unknown status filter is refused.

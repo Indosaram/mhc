@@ -128,9 +128,6 @@ pub struct WorkflowScheduler {
     /// Told after every saved run record (status reporting re-reads the runs).
     save_listeners: Mutex<Vec<(u64, maho_task::ChangeListener)>>,
     next_save_listener: std::sync::atomic::AtomicU64,
-    /// Runs paused because the user held their session (task-integration.md §6); the release
-    /// resumes only these.
-    pub(crate) hold_paused: Mutex<BTreeSet<String>>,
 }
 
 impl std::fmt::Debug for WorkflowScheduler {
@@ -165,7 +162,6 @@ impl WorkflowScheduler {
             stopped: AtomicBool::new(false),
             save_listeners: Mutex::default(),
             next_save_listener: std::sync::atomic::AtomicU64::new(0),
-            hold_paused: Mutex::default(),
         })
     }
 
@@ -432,6 +428,7 @@ impl WorkflowScheduler {
             error: None,
             amendments: 0,
             user_paused: false,
+            held: false,
             guidance: Vec::new(),
             diagnostics: diagnostics.clone(),
             warnings: warnings.clone(),
@@ -913,6 +910,13 @@ impl WorkflowScheduler {
         {
             let mut run = lock(&live.run);
             let run_id = run.run_id.clone();
+            // A session hold belongs to the process that ended; this one starts unheld.
+            if run.held {
+                run.held = false;
+                if run.status == RunStatus::Paused && !run.user_paused {
+                    run.status = RunStatus::Running;
+                }
+            }
             let paused = run.user_paused;
             self.journal(
                 &run_id,
