@@ -290,18 +290,4 @@ mod tests {
         );
         assert_eq!(id, format!("sha256:{}", sha256(manifest.as_bytes())));
     }
-
-    #[test]
-    fn only_well_formed_ids_parse() {
-        assert!(
-            parse_runtime_build_id(&serde_json::json!(format!("sha256:{}", "a".repeat(64))))
-                .is_some()
-        );
-        assert!(
-            parse_runtime_build_id(&serde_json::json!(format!("sha256:{}", "A".repeat(64))))
-                .is_none()
-        );
-        assert!(parse_runtime_build_id(&serde_json::json!("sha1:abc")).is_none());
-        assert!(parse_runtime_build_id(&serde_json::json!(1)).is_none());
-    }
 }

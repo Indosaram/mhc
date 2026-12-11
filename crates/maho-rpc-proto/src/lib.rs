@@ -31,6 +31,20 @@ pub mod runtime_build_id {
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
         .then_some(text)
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn only_well_formed_ids_parse() {
+            assert!(parse_runtime_build_id(&json!(format!("sha256:{}", "a".repeat(64)))).is_some());
+            assert!(parse_runtime_build_id(&json!(format!("sha256:{}", "A".repeat(64)))).is_none());
+            assert!(parse_runtime_build_id(&json!("sha1:abc")).is_none());
+            assert!(parse_runtime_build_id(&json!(1)).is_none());
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
