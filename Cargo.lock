@@ -4643,6 +4643,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-gpt-apply-patch",
  "maho-ext-host",
+ "maho-task",
  "nix 0.30.1",
  "rusqlite",
  "serde",
@@ -5127,8 +5128,11 @@ dependencies = [
  "maho-agent",
  "maho-ai",
  "maho-ext-api",
+ "maho-ext-host",
+ "maho-test-support",
  "regex",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -5152,6 +5156,8 @@ dependencies = [
  "maho-ai",
  "maho-ext-api",
  "maho-ext-goal",
+ "maho-ext-host",
+ "maho-test-support",
  "maho-ultrawork",
  "maho-ulw-loop",
  "regex",
