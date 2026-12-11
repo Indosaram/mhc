@@ -1206,7 +1206,10 @@ async fn session_hold_pauses_and_release_resumes_only_held_runs() {
         .user_pause(&h.caller, Some(mine.as_str()))
         .expect("explicit pause");
 
-    assert_eq!(h.scheduler.hold_pause(&h.caller), [held.clone()]);
+    assert_eq!(
+        h.scheduler.hold_pause(&h.caller),
+        std::slice::from_ref(&held)
+    );
     let status = |h: &Harness, id: &str| {
         h.scheduler
             .list(&h.caller.session_id)
@@ -1218,7 +1221,10 @@ async fn session_hold_pauses_and_release_resumes_only_held_runs() {
     assert_eq!(status(&h, &held), RunStatus::Paused);
     assert_eq!(h.state(&held, "a"), NodeState::Paused);
 
-    assert_eq!(h.scheduler.hold_release(&h.caller), [held.clone()]);
+    assert_eq!(
+        h.scheduler.hold_release(&h.caller),
+        std::slice::from_ref(&held)
+    );
     let restarted = h.next_start().await;
     assert_eq!(restarted.node, "a");
     assert_eq!(status(&h, &held), RunStatus::Running);
