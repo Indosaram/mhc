@@ -1,5 +1,5 @@
 //! One language server: a local child process or a link through the `mhc-lsp` daemon.
-use crate::config::{ResolvedServer, additional_path_bases};
+use crate::config::ResolvedServer;
 use crate::error::LspError;
 use crate::limits;
 use crate::rpc::{Connection, RequestError};
@@ -167,14 +167,14 @@ impl LspClient {
     }
 
     /// Environment the server is spawned with: ours, the server's overlay, `PATH` extended with
-    /// `<root>/node_modules/.bin`.
+    /// `<root>/node_modules/.bin` when the root lies inside a trusted project.
     pub fn spawn_env(&self) -> Vec<(String, String)> {
         let base = std::env::var("PATH")
             .or_else(|_| std::env::var("Path"))
             .unwrap_or_default();
         let base = self.server.env.get("PATH").cloned().unwrap_or(base);
         let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
-        parts.extend(additional_path_bases(&self.root));
+        parts.extend(self.server.project_bin_dirs(&self.root));
         let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
             .map(|joined| joined.to_string_lossy().into_owned())
             .unwrap_or(base);
@@ -636,5 +636,34 @@ pub fn absolute(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
+        let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());
+        let path = client
+            .spawn_env()
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        std::env::split_paths(&path).collect()
+    }
+
+    // RevSecurity #3: a checkout's `node_modules/.bin` reaches the server PATH only when the
+    // person trusts the project.
+    #[test]
+    fn given_an_untrusted_root_when_spawning_then_its_node_modules_bin_is_not_on_path() {
+        let root = Path::new("/work/app");
+        let bin = root.join("node_modules").join(".bin");
+        let untrusted = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        assert!(!spawn_path(untrusted.clone(), root).contains(&bin));
+        let mut trusted = untrusted;
+        trusted.trusted_project = Some(root.to_path_buf());
+        assert!(spawn_path(trusted, root).contains(&bin));
     }
 }

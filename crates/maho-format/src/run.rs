@@ -1,4 +1,5 @@
 //! Spec §5: binary lookup, running a formatter command, line counts, and sharing one run per path.
+use crate::detect::FormatterKind;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
@@ -99,11 +100,21 @@ impl Host {
     }
 
     /// Project-local tool directories from `cwd` upwards (the LSP installer's bases), then `PATH`.
-    pub fn resolve_binary(&self, cwd: &Path, program: &str) -> Option<PathBuf> {
-        let mut directories: Vec<PathBuf> = cwd
-            .ancestors()
-            .flat_map(maho_lsp::config::additional_path_bases)
-            .collect();
+    /// The project-local directories belong to the checkout, so they are searched only when the
+    /// person trusts the project; otherwise only `PATH` (or the fixed search path) is used.
+    pub fn resolve_binary(
+        &self,
+        cwd: &Path,
+        program: &str,
+        project_trusted: bool,
+    ) -> Option<PathBuf> {
+        let mut directories: Vec<PathBuf> = if project_trusted {
+            cwd.ancestors()
+                .flat_map(maho_lsp::config::additional_path_bases)
+                .collect()
+        } else {
+            Vec::new()
+        };
         match &self.search_path {
             Some(paths) => directories.extend(paths.iter().cloned()),
             None => {
@@ -152,17 +163,19 @@ impl Host {
         }
     }
 
-    /// Spec §5 steps 2-5: the CLI formatter `program args file` on `file`.
+    /// Spec §5 steps 2-5: the CLI formatter of `kind` (`program args file`) on `file`;
+    /// `project_trusted` as in [`Host::resolve_binary`].
     pub async fn format_with_cli(
         &self,
-        name: &str,
-        program: &str,
-        args: &[&str],
+        kind: FormatterKind,
         file: &Path,
         cwd: &Path,
         timeout: Duration,
+        project_trusted: bool,
     ) -> RunOutcome {
-        let Some(binary) = self.resolve_binary(cwd, program) else {
+        let (program, args) = kind.command();
+        let name = kind.name();
+        let Some(binary) = self.resolve_binary(cwd, program, project_trusted) else {
             return RunOutcome::Missing;
         };
         let Ok(before) = std::fs::read(file) else {

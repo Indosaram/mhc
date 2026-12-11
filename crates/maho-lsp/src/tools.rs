@@ -142,6 +142,11 @@ impl LspTools {
         Self { manager, config }
     }
 
+    /// The same server pool with another config (e.g. one resolved for the caller's project trust).
+    pub fn with_config(&self, config: ConfigPaths) -> Self {
+        Self::new(Arc::clone(&self.manager), config)
+    }
+
     fn resolve(&self, cwd: &Path, file_path: &str) -> PathBuf {
         let path = Path::new(file_path);
         if path.is_absolute() {
@@ -187,7 +192,7 @@ impl LspTools {
         loop {
             let client = self.manager.get_client(&root, &server).await?;
             let outcome = operation(Arc::clone(&client)).await;
-            self.manager.release_client(&root, &server.id);
+            self.manager.release_client(&root, &server);
             match outcome {
                 Err(error)
                     if allow_retry
@@ -195,11 +200,11 @@ impl LspTools {
                         && error.is_dead_connection() =>
                 {
                     self.manager
-                        .invalidate_client(&root, &server.id, Some(&client));
+                        .invalidate_client(&root, &server, Some(&client));
                     allow_retry = false;
                 }
                 Err(error @ LspError::RequestTimeout { .. })
-                    if self.manager.is_server_initializing(&root, &server.id) =>
+                    if self.manager.is_server_initializing(&root, &server) =>
                 {
                     return Err(LspError::Initializing(error.to_string()));
                 }
@@ -303,7 +308,7 @@ impl LspTools {
                 Err(error) => errors.push((file.clone(), error.to_string())),
             }
         }
-        self.manager.release_client(&root, &server.id);
+        self.manager.release_client(&root, &server);
         let mut lines = vec![
             format!("Directory: {}", directory.display()),
             format!("Extension: {extension}"),

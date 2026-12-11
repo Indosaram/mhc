@@ -59,6 +59,7 @@ impl Project {
             cwd: self.cwd().to_path_buf(),
             session_id: "s1".to_owned(),
             settings: Some(settings),
+            project_trusted: false,
         }
     }
 }
@@ -394,6 +395,7 @@ impl LspFormat for FakeLsp {
         &'a self,
         _cwd: &'a Path,
         _path: &'a Path,
+        _project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         let answer = self.0.clone();
         Box::pin(async move { answer })
@@ -548,4 +550,51 @@ fn at21_bun_detection_stops_at_git_and_home() {
     std::fs::create_dir_all(&inside).expect("mkdir");
     assert!(!is_bun_project(&inside, Some(&home)));
     assert!(is_bun_project(&inside, None));
+}
+
+/// Records the project trust each LSP formatting request carried.
+#[derive(Default)]
+struct TrustProbe(std::sync::Mutex<Vec<bool>>);
+
+impl LspFormat for TrustProbe {
+    fn format<'a>(
+        &'a self,
+        _cwd: &'a Path,
+        _path: &'a Path,
+        project_trusted: bool,
+    ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
+        self.0.lock().expect("trust").push(project_trusted);
+        Box::pin(async { LspAnswer::Unavailable })
+    }
+}
+
+/// A formatter installed only in the checkout's `node_modules/.bin` runs only for a trusted
+/// project, and the LSP path learns the project's trust.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_trusted_project_runs_it()
+ {
+    use std::os::unix::fs::PermissionsExt;
+    for trusted in [false, true] {
+        let project = Project::new();
+        let gofmt = project.cwd().join("node_modules/.bin/gofmt");
+        write(&gofmt, &format!("#!/bin/sh\n{ADD_TWO}\n"));
+        std::fs::set_permissions(&gofmt, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        project.file("go.mod", "module m\n");
+        project.file("m.go", "package m\n");
+        let host = project.host();
+        let probe = Arc::new(TrustProbe::default());
+        let engine = FormatEngine::new(Arc::clone(&host), probe.clone());
+        let mut request = project.request("write", json!({"path": "m.go"}), Settings::default());
+        request.project_trusted = trusted;
+        let report = engine.process(&request).await;
+        assert_eq!(*probe.0.lock().expect("trust"), vec![trusted]);
+        if trusted {
+            assert_eq!(host.formatter_runs(), 1);
+            assert!(single_block(&report).contains("+2/-0"), "{report:?}");
+        } else {
+            assert_eq!(host.formatter_runs(), 0, "{report:?}");
+            assert!(report.blocks.is_empty(), "{report:?}");
+        }
+    }
 }
