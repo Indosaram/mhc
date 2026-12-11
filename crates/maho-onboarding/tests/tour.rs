@@ -536,6 +536,50 @@ async fn history_waits_for_consent_and_then_goes_to_the_next_turn() {
     assert!(line.contains("add a retry flag"));
 }
 
+/// Replaces every `sk-` key with at least 20 alphanumerics after it, like a real redactor that
+/// recognises a token only when it is whole.
+fn redact_keys(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("sk-") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 3..];
+        let len = tail
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(tail.len());
+        if len >= 20 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&rest[at..at + 3 + len]);
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn a_secret_cut_by_the_clip_is_still_redacted() {
+    // given a first request whose key straddles the 1000-character clip boundary
+    let home = tempfile::tempdir().expect("tmp");
+    let key = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
+    let request = format!("{} {key} tail", "a".repeat(990));
+    claude_transcript(home.path(), "/work/alpha", "s-key", &request, "Done.");
+    let mut options = ScanOptions::new(
+        vec![(Source::ClaudeAgent, home.path().to_path_buf())],
+        Arc::new(redact_keys),
+    );
+    options.excluded.clear();
+    // when the transcript is digested
+    let report = scan("redact-fixture", &options);
+    let first = report.digests[0]
+        .first_request
+        .clone()
+        .expect("first request");
+    // then no part of the key survives
+    assert!(!first.contains("sk-ABCDE"), "{first}");
+}
+
 #[test]
 fn empty_homes_give_no_history_line() {
     let home = tempfile::tempdir().expect("tmp");

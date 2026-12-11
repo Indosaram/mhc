@@ -555,6 +555,8 @@ pub fn digest(transcript: &Transcript, options: &ScanOptions) -> Option<Digest> 
     if builder.messages == 0 {
         return None;
     }
+    // Redact the whole text before clipping: a secret cut at the clip boundary would no longer
+    // match the redaction patterns and could survive in part.
     let redact = |text: &str| (options.redact)(text);
     let session_id = builder
         .session_id
@@ -564,14 +566,14 @@ pub fn digest(transcript: &Transcript, options: &ScanOptions) -> Option<Digest> 
         source: transcript.source.as_str().to_owned(),
         session_id,
         cwd: builder.cwd.unwrap_or_default(),
-        title: builder.title.map(|t| redact(&clip(&t, 200))),
+        title: builder.title.map(|t| clip(&redact(&t), 200)),
         model: builder.model,
         started_at: builder.started_at,
         last_active_at: builder
             .last_active_at
             .or_else(|| Some(iso_time(transcript.modified))),
         message_count: builder.messages,
-        first_request: builder.first_request.map(|t| redact(&clip(&t, 1_000))),
+        first_request: builder.first_request.map(|t| clip(&redact(&t), 1_000)),
         tools: builder.tools,
         files_changed: builder
             .files
@@ -579,7 +581,7 @@ pub fn digest(transcript: &Transcript, options: &ScanOptions) -> Option<Digest> 
             .take(40)
             .map(|file| redact(&file))
             .collect(),
-        outcome: builder.outcome.map(|t| redact(&clip(&t, 1_000))),
+        outcome: builder.outcome.map(|t| clip(&redact(&t), 1_000)),
         truncated,
         path: transcript.path.clone(),
         modified: Some(transcript.modified),
