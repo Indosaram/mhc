@@ -122,6 +122,8 @@ pub mod release_scripts;
 pub mod rpc_entry;
 #[path = "rpc_fast_mode.rs"]
 pub mod rpc_fast_mode;
+#[path = "session_role_policy.rs"]
+pub mod session_role_policy;
 #[path = "session_runtime_worker.rs"]
 pub mod session_runtime_worker;
 #[path = "shared_host.rs"]
