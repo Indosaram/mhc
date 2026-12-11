@@ -50,6 +50,9 @@ pub type RecordListener = Arc<dyn Fn(&TaskRecord) + Send + Sync>;
 /// A plain "something may have changed" wake callback (activity sources, scheduler saves).
 pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
+/// A notice to the parent kept back while its session is held; it reports whether it was sent.
+pub type HeldNotice = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 pub struct TaskManagerOptions {
     pub state: StateDir,
     pub settings: TaskSettings,
@@ -185,6 +188,9 @@ pub struct TaskManager {
     hold: tokio::sync::watch::Sender<Option<u64>>,
     /// The delivery batcher of this manager, once a session sender is bound.
     batcher: Mutex<Option<Arc<SettledBatcher>>>,
+    /// Notices to the parent sent while it was held, in order (task-integration.md §6); they go
+    /// out when the hold ends. Locked across hold checks so none overtakes an earlier one.
+    held_notices: Mutex<Vec<HeldNotice>>,
     /// Agents whose settled tasks are not continued (`resumable: false`).
     single_run_agents: Mutex<Vec<String>>,
 }
@@ -259,6 +265,7 @@ impl TaskManager {
             listeners: Mutex::default(),
             hold: tokio::sync::watch::channel(None).0,
             batcher: Mutex::default(),
+            held_notices: Mutex::default(),
             single_run_agents: Mutex::default(),
         })
     }
@@ -401,6 +408,8 @@ impl TaskManager {
     /// Ends the hold when `sequence` is not older than it; returns whether it ended. Queued runs
     /// start and the results kept during the hold go out together.
     pub fn release(&self, sequence: u64) -> bool {
+        // Taken first, so a notice sent while this release runs waits behind the held ones.
+        let mut held_notices = lock(&self.held_notices);
         let released = self.hold.send_if_modified(|held| match *held {
             Some(current) if sequence >= current => {
                 *held = None;
@@ -409,9 +418,33 @@ impl TaskManager {
             _ => false,
         });
         if released {
+            for send in held_notices.drain(..) {
+                if let Err(error) = send() {
+                    maho_ext_api::diagnostic(&format!(
+                        "task: a notice kept during the hold was not delivered: {error}"
+                    ));
+                }
+            }
+            drop(held_notices);
             self.announce_active();
         }
         released
+    }
+
+    /// Runs `send` (a notice to the parent) now and returns its result, or, when the owning
+    /// session is held, keeps it until the hold ends and returns `Ok` (task-integration.md §6: no
+    /// progress the user did not ask for). Notices keep their order either way.
+    ///
+    /// # Errors
+    /// The error of a notice sent now.
+    pub fn send_unless_held(&self, send: HeldNotice) -> Result<(), String> {
+        let mut held_notices = lock(&self.held_notices);
+        if self.is_held() {
+            held_notices.push(send);
+            Ok(())
+        } else {
+            send()
+        }
     }
 
     /// Tells the listeners about each active record: a hold change moves them between running or

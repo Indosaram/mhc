@@ -211,24 +211,29 @@ impl TaskScope {
     }
 
     /// [`TaskScope::notifier`] with an explicit delivery mode (workflow notices stay follow-ups).
+    /// While the session is held the notice is accepted and sent when the hold ends
+    /// (task-integration.md §6): a notice triggers a turn the user did not ask for.
     pub fn notifier_as(&self, deliver_as: DeliverAs) -> Option<Notifier> {
         let sender = self.shared.sender.clone()?;
+        let manager = self.shared.manager(&self.info.session_id);
         Some(Arc::new(
             move |custom_type: &str, text: &str, details: Value| {
-                sender
-                    .send_message(
-                        CustomMessage {
-                            custom_type: custom_type.to_owned(),
-                            content: vec![ToolContent::text(text)],
-                            display: true,
-                            details: Some(details),
-                        },
-                        SendMessageOptions {
-                            trigger_turn: true,
-                            deliver_as: Some(deliver_as),
-                        },
-                    )
-                    .map_err(|error| error.to_string())
+                let message = CustomMessage {
+                    custom_type: custom_type.to_owned(),
+                    content: vec![ToolContent::text(text)],
+                    display: true,
+                    details: Some(details),
+                };
+                let options = SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(deliver_as),
+                };
+                let sender = Arc::clone(&sender);
+                manager.send_unless_held(Box::new(move || {
+                    sender
+                        .send_message(message, options)
+                        .map_err(|error| error.to_string())
+                }))
             },
         ))
     }
@@ -2490,6 +2495,31 @@ mod tests {
         assert_eq!(sent[0].1.deliver_as, Some(DeliverAs::Steer));
         assert!(sent[0].1.trigger_turn);
         assert_eq!(sent[1].1.deliver_as, Some(DeliverAs::FollowUp));
+    }
+
+    /// RevTask #5: a team notice sent while the session is held goes out only when the hold ends.
+    #[tokio::test]
+    async fn notices_wait_for_the_end_of_a_hold() {
+        // Given a held session.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let manager = scope.shared.manager(SESSION);
+        manager.hold(3);
+        // When a team member's update is sent.
+        let team = scope.notifier().expect("a sender");
+        team("team-update", "[team crew] Ana completed", json!({})).expect("accepted");
+        // Then nothing reaches the parent until the hold is released.
+        assert!(lock(&sink.sent).is_empty());
+        assert!(!manager.release(2));
+        assert!(lock(&sink.sent).is_empty());
+        assert!(manager.release(3));
+        let sent = lock(&sink.sent);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.custom_type, "team-update");
     }
 
     /// task-integration.md §8 test 1: a foreground run that outlasts the budget is promoted, and
