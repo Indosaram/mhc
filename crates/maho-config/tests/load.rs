@@ -1173,3 +1173,80 @@ fn doctor_lines_name_each_key_a_project_file_may_not_set() {
     assert!(lines.iter().any(|l| l.contains("computer.engine_path")));
     assert!(lines.iter().any(|l| l.contains("memory.sync.remote")));
 }
+
+#[test]
+fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{
+            "memory": {
+                "reflection": {"sandbox": "required", "merge": "integration"},
+                "write_notice": {"enabled": true},
+                "soul": {"edit_notice": true}
+            },
+            "task": {"isolation": {"enabled": true, "apply": false}},
+            "computer": {"audit_log": {"enabled": true}, "stop_hotkey": "ctrl+alt+shift+k"}
+        }"#,
+    );
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{
+            "memory": {
+                "reflection": {"sandbox": "off", "merge": "auto", "timeout_minutes": 5},
+                "write_notice": {"enabled": false},
+                "soul": {"edit_notice": false},
+                "agents": {"a": {"reflection": {"sandbox": "off"}}}
+            },
+            "task": {"isolation": {"enabled": false, "apply": true}, "max_depth": 2},
+            "computer": {
+                "enabled": true,
+                "allow_host_relay_only_stop": true,
+                "audit_log": {"enabled": false},
+                "stop_hotkey": "f1"
+            }
+        }"#,
+    );
+    let r = t.load("home/p");
+    // Every control keeps the user's setting.
+    assert_eq!(r.view["memory"]["reflection"]["sandbox"], json!("required"));
+    assert_eq!(
+        r.view["memory"]["reflection"]["merge"],
+        json!("integration")
+    );
+    assert_eq!(r.view["memory"]["write_notice"]["enabled"], json!(true));
+    assert_eq!(r.view["memory"]["soul"]["edit_notice"], json!(true));
+    assert!(r.view["memory"]["agents"].get("a").is_none());
+    assert_eq!(r.view["task"]["isolation"]["enabled"], json!(true));
+    assert_eq!(r.view["task"]["isolation"]["apply"], json!(false));
+    assert_eq!(r.view["computer"]["audit_log"]["enabled"], json!(true));
+    assert_eq!(r.view["computer"]["stop_hotkey"], json!("ctrl+alt+shift+k"));
+    assert!(
+        r.view["computer"]
+            .get("allow_host_relay_only_stop")
+            .is_none()
+    );
+    // What a project may set still applies.
+    assert_eq!(r.view["memory"]["reflection"]["timeout_minutes"], json!(5));
+    assert_eq!(r.view["task"]["max_depth"], json!(2));
+    assert_eq!(r.view["computer"]["enabled"], json!(true));
+    // One diagnostic names everything that was dropped.
+    assert_eq!(kinds(&r), vec![DiagnosticKind::UserOnlyKeys]);
+    let mut keys = user_only(&r)[0].issues.clone();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "computer.allow_host_relay_only_stop",
+            "computer.audit_log.enabled",
+            "computer.stop_hotkey",
+            "memory.agents.a.reflection.sandbox",
+            "memory.reflection.merge",
+            "memory.reflection.sandbox",
+            "memory.soul.edit_notice",
+            "memory.write_notice.enabled",
+            "task.isolation.apply",
+            "task.isolation.enabled",
+        ]
+    );
+}

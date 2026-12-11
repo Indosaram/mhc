@@ -159,17 +159,21 @@ fn collect_without_effect(section: &Value, prefix: &str, found: &mut Vec<String>
 }
 
 /// Keys only the user config (`~/.omo/omo.jsonc`) may set: each names a program mhc runs, a network
-/// destination that receives the user's data, or a credential. A project layer is written by whoever
-/// wrote the repository, so these keys are dropped from every non-user layer at load, whatever the
-/// trust decision: a project config can never choose a program (the rule `maho-lsp` applies to
-/// language servers). A path is relative to a section container (the document, a typed harness
-/// block, a `profiles.<name>` body, or a harness block inside one) and `*` matches any map key.
+/// destination that receives the user's data, a credential, or a safety control the user relies on (a
+/// sandbox, a manual review, a notice, a stop path, an audit trail) that a project could otherwise
+/// switch off. A project layer is written by whoever wrote the repository, so these keys are dropped
+/// from every non-user layer at load, whatever the trust decision: a project config can never choose
+/// a program (the rule `maho-lsp` applies to language servers). A path is relative to a section
+/// container (the document, a typed harness block, a `profiles.<name>` body, or a harness block
+/// inside one) and `*` matches any map key. Every key here has a consumer, and the memory keys are
+/// listed twice because `memory.agents.<name>` overrides them per agent. `tests/user_only_keys.rs`
+/// fails when a new schema key looks like one of these and is neither listed nor explained.
 ///
 /// Instruction text (`prompt`, `prompt_append`) and model references stay settable by a project:
 /// the first steers the model the way `AGENTS.md` does, the second only picks among providers the
 /// user already configured, and neither names a program, a destination or a credential.
 pub const USER_ONLY_KEYS: &[&str] = &[
-    // The program mhc launches for computer use.
+    // Programs mhc launches.
     "computer.engine_path",
     // `NAME=value` pairs put in front of the git commands the git-master skill runs; variables such
     // as `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` and `GIT_SSH` name the program git runs.
@@ -177,6 +181,26 @@ pub const USER_ONLY_KEYS: &[&str] = &[
     // The git remote the memory repository is pushed to after every engine commit.
     "memory.sync.remote",
     "memory.agents.*.sync.remote",
+    // The OS sandbox around the memory reflection and facts children.
+    "memory.reflection.sandbox",
+    "memory.agents.*.reflection.sandbox",
+    // Whether a reflection run's branch waits for a manual merge (`integration`) or is merged.
+    "memory.reflection.merge",
+    "memory.agents.*.reflection.merge",
+    // The notices that memory was written and that the soul was edited.
+    "memory.write_notice.enabled",
+    "memory.agents.*.write_notice.enabled",
+    "memory.soul.edit_notice",
+    "memory.agents.*.soul.edit_notice",
+    // Whether delegated tasks run in an isolated copy, and whether an isolated task's changes are
+    // applied to the workspace by themselves.
+    "task.isolation.enabled",
+    "task.isolation.apply",
+    // Computer use: the stop chord, whether a session may rely on the host relay alone to stop, and
+    // the audit trail.
+    "computer.stop_hotkey",
+    "computer.allow_host_relay_only_stop",
+    "computer.audit_log.enabled",
 ];
 
 /// The objects that hold sections: the document, each typed harness block, each
@@ -510,13 +534,42 @@ mod tests {
             .collect()
     }
 
+    /// A value the schema accepts at `key` (a container-relative path; `*` is any map key), so a
+    /// layer that holds it loses it only to the user-only pass and not to validation.
+    fn sample_for(key: &str) -> Value {
+        use crate::schema::{Rule, document_rule};
+        let mut rule = document_rule();
+        for segment in key.split('.') {
+            rule = match rule {
+                Rule::Object(fields) => {
+                    &fields
+                        .iter()
+                        .find(|field| field.name == segment)
+                        .unwrap_or_else(|| panic!("{key}: the schema has no key {segment}"))
+                        .rule
+                }
+                Rule::Map(inner) => inner.as_ref(),
+                other => panic!("{key}: cannot descend into {other:?}"),
+            };
+        }
+        match rule {
+            Rule::Bool => json!(false),
+            Rule::Str {
+                allowed: Some(allowed),
+                ..
+            } => json!(allowed[0]),
+            Rule::Str { .. } => json!("https://example.invalid/x"),
+            other => panic!("{key}: add a sample for {other:?}"),
+        }
+    }
+
     /// Every listed key, in every place a section can sit: a project layer loses it (with one
     /// diagnostic) and the user layer keeps it.
     #[test]
     fn every_user_only_key_is_dropped_from_a_project_layer_and_kept_in_the_user_layer() {
         let target = DiagnosticTarget::File("/p/.omo/omo.jsonc".into());
-        let value = json!("https://example.invalid/x");
         for key in USER_ONLY_KEYS {
+            let value = sample_for(key);
             for (written, canonical) in CONTAINERS {
                 let label = format!("{written}.{key}");
                 let layer = layer_with(written, key, value.clone());

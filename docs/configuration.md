@@ -34,24 +34,30 @@ ports over from `~/.omo/agent` (see [cli.md](cli.md)).
 ## Keys only the user config may set
 
 A project `omo.jsonc` is written by whoever wrote the repository, so mhc never lets one choose a
-program to run, a network destination that receives your data, or a credential. These keys are read
-only from `~/.omo/omo.jsonc`. In a project file (any `.omo/omo.jsonc` in the working directory or a
-parent, at its top level, in its harness blocks such as `[native]` and in its `profiles`) they are
-dropped when the file loads, whatever the project-trust decision. A startup notice and `mhc doctor`
-name each dropped key, and the setting stays as the user config, or the default, has it.
+program to run, a network destination that receives your data or a credential, and never lets one
+switch off a safety control you rely on. These keys are read only from `~/.omo/omo.jsonc`. In a
+project file (any `.omo/omo.jsonc` in the working directory or a parent, at its top level, in its
+harness blocks such as `[native]` and in its `profiles`) they are dropped when the file loads,
+whatever the project-trust decision. A startup notice and `mhc doctor` name each dropped key, and
+the setting stays as the user config, or the default, has it.
 
 | Key | What it chooses |
 | --- | --- |
 | `computer.engine_path` | The program mhc launches for computer use |
 | `git_master.git_env_prefix` | Environment variables put in front of the git commands the git-master skill runs; `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` or `GIT_SSH` name the program git runs |
 | `memory.sync.remote` | The git remote the memory repository is pushed to |
-| `memory.agents.<name>.sync.remote` | The same, for one memory agent |
+| `memory.reflection.sandbox` | The OS sandbox around the memory reflection and facts children |
+| `memory.reflection.merge` | Whether a reflection run's branch waits for a manual merge |
+| `memory.write_notice.enabled`, `memory.soul.edit_notice` | The notices that memory was written and that the soul was edited |
+| `task.isolation.enabled`, `task.isolation.apply` | Whether delegated tasks run in an isolated copy, and whether an isolated task's changes are applied to the workspace by themselves |
+| `computer.stop_hotkey`, `computer.allow_host_relay_only_stop`, `computer.audit_log.enabled` | The computer-use stop chord, whether a session may rely on the host relay alone to stop, and the audit trail |
 
-`omo.jsonc` has no credential key; credentials live in `~/.omo/agent/auth.json`. A project can still
-set everything else, including the instruction text of `agents.<name>.prompt`,
-`agents.<name>.prompt_append` and `categories.<name>.prompt_append`: that text steers the model the
-way `AGENTS.md` does and names no program, destination or credential. Model references (`model`,
-`models`) only pick among the providers you have already configured.
+Every `memory.*` key above is also user-only under `memory.agents.<name>`. `omo.jsonc` has no
+credential key; credentials live in `~/.omo/agent/auth.json`. A project can still set everything
+else, including the instruction text of `agents.<name>.prompt`, `agents.<name>.prompt_append` and
+`categories.<name>.prompt_append`: that text steers the model the way `AGENTS.md` does and names no
+program, destination, credential or safety control. Model references (`model`, `models`) only pick
+among the providers you have already configured.
 
 ## MCP servers declared by a skill
 

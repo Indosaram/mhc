@@ -236,22 +236,28 @@ provenance.
 ### 4.7 Keys only the user layer may set
 
 A project layer is written by whoever wrote the repository, so it may not choose a program mhc
-runs, a network destination that receives the user's data, or a credential. After §4.6, every
-layer that is not the user layer loses the keys below, wherever a section can sit: at the top
-level, in a typed harness block, in a `profiles.<name>` body and in a typed harness block inside
-one. The user layer keeps them. This is the rule the language-server config already follows: a
-project config can never choose a program.
+runs, a network destination that receives the user's data, or a credential, and it may not switch
+off a safety control the user relies on. After §4.6, every layer that is not the user layer loses
+the keys below, wherever a section can sit: at the top level, in a typed harness block, in a
+`profiles.<name>` body and in a typed harness block inside one. The user layer keeps them. This is
+the rule the language-server config already follows: a project config can never choose a program.
 
 | Key | Names |
 | --- | --- |
 | `computer.engine_path` | the program launched for computer use |
 | `git_master.git_env_prefix` | environment variables put in front of the git-master skill's git commands (`GIT_PAGER`, `GIT_EDITOR` and `GIT_SSH` name programs) |
-| `memory.sync.remote`, `memory.agents.<name>.sync.remote` | the git remote the memory repository is pushed to |
+| `memory.sync.remote` | the git remote the memory repository is pushed to |
+| `memory.reflection.sandbox` | the OS sandbox around the reflection and facts children |
+| `memory.reflection.merge` | whether a reflection run's branch waits for a manual merge |
+| `memory.write_notice.enabled`, `memory.soul.edit_notice` | the notices that memory was written and the soul edited |
+| `task.isolation.enabled`, `task.isolation.apply` | isolated delegated tasks and the manual apply of their changes |
+| `computer.stop_hotkey`, `computer.allow_host_relay_only_stop`, `computer.audit_log.enabled` | the computer-use stop chord, a stop path through the host relay alone, and the audit trail |
 
-The schema has no credential key; a key added later that names a program, a destination or a
-credential joins this list. Instruction text (`prompt`, `prompt_append`) and model references are
-not on it: they steer the model the way `AGENTS.md` does, or pick among providers the user
-configured.
+Each `memory.*` key is also listed under `memory.agents.<name>`. A key joins the list only when
+something reads it. The schema has no credential key; a key added later that names a program, a
+destination, a credential or a safety control joins this list. Instruction text (`prompt`,
+`prompt_append`) and model references are not on it: they steer the model the way `AGENTS.md` does,
+or pick among providers the user configured.
 
 Removing a key also removes the containers the removal emptied, as pruning does. One
 **user-only-keys** diagnostic per file lists the dotted paths removed (after §4.6, so a `[senpi]`
@@ -895,6 +901,9 @@ User-only keys
     user's.
 59. Given the keys inside a project's `[native]` block, its `profiles.<name>` body or a harness block
     inside that body, then they are dropped too, and the user file's values apply in the view.
+60. Given the schema, then every key whose name matches path, command, cmd, url, endpoint, remote,
+    token, secret, key, env, program, executable or sandbox is either on the list or named, with a
+    reason, in the test's allow-list; a new key of that kind fails until it is.
 
 ---
 
