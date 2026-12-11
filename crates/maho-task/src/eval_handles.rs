@@ -91,26 +91,50 @@ impl Revisions {
     }
 }
 
-struct ChannelUpdates(tokio::sync::mpsc::UnboundedReceiver<EvalHandleSnapshot>);
+/// The end of a watch, run once: by `close` or when its update stream is dropped, whichever comes
+/// first (a cell killed mid-`wait()` drops the stream without closing it).
+struct WatchEnd(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl WatchEnd {
+    fn run(&self) {
+        let end = lock(&self.0).take();
+        if let Some(end) = end {
+            end();
+        }
+    }
+}
+
+struct ChannelUpdates {
+    receiver: tokio::sync::mpsc::UnboundedReceiver<EvalHandleSnapshot>,
+    end: Arc<WatchEnd>,
+}
+
+impl Drop for ChannelUpdates {
+    fn drop(&mut self) {
+        self.end.run();
+    }
+}
 
 impl EvalHandleUpdateStream for ChannelUpdates {
     fn poll_next(
         mut self: Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<EvalHandleSnapshot>> {
-        self.0.poll_recv(context)
+        self.receiver.poll_recv(context)
     }
 }
 
 /// A watch over `references` driven by `changes`: each notification re-reads every watched ref
 /// through `snapshot` and yields those whose revision grew. `changes` must be subscribed before
 /// `initial` was read so no change between the two is missed. `snapshot` returning `None` skips
-/// the ref for that notification. `close` (or dropping the stream) ends the watcher.
+/// the ref for that notification. `close` or dropping the stream ends the watcher and runs
+/// `on_close` once (e.g. to remove the listener that feeds `changes`).
 pub fn watch_changes<E: Clone + Send + 'static>(
     references: &[EvalHandleRef],
     initial: Vec<EvalHandleSnapshot>,
     mut changes: tokio::sync::broadcast::Receiver<E>,
     snapshot: impl Fn(&EvalHandleRef) -> Option<EvalHandleSnapshot> + Send + 'static,
+    on_close: impl FnOnce() + Send + 'static,
 ) -> EvalHandleWatch {
     let mut unique: Vec<EvalHandleRef> = Vec::new();
     for reference in references {
@@ -147,10 +171,15 @@ pub fn watch_changes<E: Clone + Send + 'static>(
         }
     });
     let abort = task.abort_handle();
+    let end = Arc::new(WatchEnd(Mutex::new(Some(Box::new(move || {
+        abort.abort();
+        on_close();
+    })))));
+    let closer = Arc::clone(&end);
     EvalHandleWatch {
         initial,
-        updates: Box::pin(ChannelUpdates(receiver)),
-        close: Arc::new(move || abort.abort()),
+        updates: Box::pin(ChannelUpdates { receiver, end }),
+        close: Arc::new(move || closer.run()),
     }
 }
 
@@ -371,15 +400,13 @@ impl TaskEvalHandles {
         };
         let revisions = Arc::clone(&self.revisions);
         let listening = Arc::clone(&manager);
-        let mut watch = watch_changes(references, initial, changes, move |reference| {
-            Self::agent_snapshot(&revisions, &manager, reference, &owner).ok()
-        });
-        let stop = Arc::clone(&watch.close);
-        watch.close = Arc::new(move || {
-            stop();
-            listening.set_change_listener(&key, None);
-        });
-        Ok(watch)
+        Ok(watch_changes(
+            references,
+            initial,
+            changes,
+            move |reference| Self::agent_snapshot(&revisions, &manager, reference, &owner).ok(),
+            move || listening.set_change_listener(&key, None),
+        ))
     }
 
     fn agent_result(

@@ -39,6 +39,8 @@ mod detached_notification_queue;
 mod display_code;
 #[path = "eval_execution_event.rs"]
 mod eval_execution_event;
+#[path = "eval_handle_close.rs"]
+mod eval_handle_close;
 #[path = "eval_language_and_nested.rs"]
 mod eval_language_and_nested;
 #[path = "eval_model_context.rs"]
