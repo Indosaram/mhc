@@ -70,7 +70,7 @@ impl maho_ext_api::Extension for FlagOnInput {
 }
 
 /// Counts `agent_settled` events of `handle` from now on.
-fn settles(handle: &NativeSession) -> (tokio::sync::watch::Receiver<usize>, impl Sized) {
+fn settles(handle: &NativeSession) -> (tokio::sync::watch::Receiver<usize>, impl Sized + use<>) {
     let (sender, receiver) = tokio::sync::watch::channel(0usize);
     let subscription =
         handle
