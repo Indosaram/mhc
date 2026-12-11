@@ -401,6 +401,18 @@ fn extension_flags_section_lists_flags_with_value_hint_and_fallback_description(
     );
     assert!(extension_flags_text(&[]).is_empty());
 }
+#[test]
+fn a_flag_longer_than_the_column_keeps_a_gap_before_its_description() {
+    let text = extension_flags_text(&[serde_json::json!({
+        "name": "omo-senpi-init-deep-advisor-disabled",
+        "type": "boolean",
+        "description": "Do not offer init-deep"
+    })]);
+    assert_eq!(
+        text,
+        "\n  --omo-senpi-init-deep-advisor-disabled  Do not offer init-deep\n"
+    );
+}
 // senpi v2026.10.27-2 cli-spawned-by-args.test.ts (oh-my-openagent#10782).
 #[test]
 fn spawned_by_parses_one_json_object_without_consuming_the_prompt() {
