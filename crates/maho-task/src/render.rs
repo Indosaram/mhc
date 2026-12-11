@@ -146,7 +146,8 @@ fn status_style(status: &str) -> (&'static str, &'static str) {
         "completed" => ("✓", "success"),
         "failed" | "interrupted" => ("✗", "error"),
         "cancelled" => ("■", "warning"),
-        "running" | "queued" => ("●", "accent"),
+        "running" | "queued" | "pending" => ("●", "accent"),
+        "paused" => ("‖", "warning"),
         _ => ("•", "muted"),
     }
 }
@@ -429,7 +430,7 @@ pub fn tool_call_line(tool: &str, args: &Value) -> String {
         return line;
     }
     for key in [
-        "action", "id", "run_id", "pool_id", "name", "team", "member", "to",
+        "action", "op", "id", "run_id", "pool_id", "name", "team", "member", "to",
     ] {
         if let Some(value) = arg(args, key) {
             line.push(' ');
@@ -477,9 +478,148 @@ pub fn tool_result_rows(theme: &Theme, text: &str, expanded: bool, is_error: boo
     Rows { rows, body }
 }
 
+/// A status word coloured with its glyph (`✓ completed`).
+fn status_word(theme: &Theme, status: &str) -> String {
+    let (glyph, color) = status_style(status);
+    theme.fg(color, &format!("{glyph} {status}"))
+}
+
+/// `state count` pairs of a `{state: count}` map, in the map's order, zero counts left out.
+fn count_line(counts: &serde_json::Map<String, Value>) -> Option<String> {
+    let parts: Vec<String> = counts
+        .iter()
+        .filter_map(|(state, count)| {
+            count
+                .as_u64()
+                .filter(|count| *count > 0)
+                .map(|count| format!("{count} {state}"))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// `workflow` result: the run's status row and its node counts.
+fn workflow_result_rows(theme: &Theme, details: &Value) -> Option<Vec<String>> {
+    let snapshot = details
+        .get("snapshot")
+        .filter(|snapshot| snapshot.is_object());
+    let source = snapshot.unwrap_or(details);
+    let run = str_field(source, "run_id").or_else(|| str_field(details, "run_id"))?;
+    let status = str_field(source, "status")?;
+    let row = match str_field(source, "name") {
+        Some(name) => format!("workflow {name} ({run})  {}", status_word(theme, status)),
+        None => format!("workflow {run}  {}", status_word(theme, status)),
+    };
+    let mut rows = vec![row];
+    if let Some(counts) = source.get("counts").and_then(Value::as_object) {
+        let total = source.get("total").and_then(Value::as_u64).unwrap_or(0);
+        let done = counts.get("completed").and_then(Value::as_u64).unwrap_or(0);
+        let mut line = format!("{done}/{total} nodes done");
+        if let Some(by_state) = count_line(counts) {
+            line.push_str(&format!("  ({by_state})"));
+        }
+        rows.push(theme.fg("muted", &line));
+    }
+    Some(rows)
+}
+
+/// `workpool` result: the pool's status row and its item counts.
+fn workpool_result_rows(theme: &Theme, details: &Value) -> Option<Vec<String>> {
+    let pool = str_field(details, "pool_id")?;
+    let mut row = format!("workpool {pool}");
+    if let Some(status) = str_field(details, "status") {
+        row.push_str(&format!("  {}", status_word(theme, status)));
+    }
+    let mut rows = vec![row];
+    if let Some(pushed) = details.get("item_ids").and_then(Value::as_array) {
+        rows.push(theme.fg("muted", &format!("{} items pushed", pushed.len())));
+    } else if let Some(items) = details.get("items").and_then(Value::as_array) {
+        let mut counts = serde_json::Map::new();
+        for item in items {
+            let status = str_field(item, "status").unwrap_or("unknown");
+            let count = counts.get(status).and_then(Value::as_u64).unwrap_or(0);
+            counts.insert(status.to_owned(), Value::from(count + 1));
+        }
+        let mut line = format!("{} items", items.len());
+        if let Some(by_status) = count_line(&counts) {
+            line.push_str(&format!("  ({by_status})"));
+        }
+        rows.push(theme.fg("muted", &line));
+    }
+    Some(rows)
+}
+
+/// `team_*` result: the team row, then one row per line of the answer (one per member for the
+/// listing tools), collapsed to [`PREVIEW_LINES`] rows.
+fn team_result_rows(
+    theme: &Theme,
+    details: &Value,
+    text: &str,
+    expanded: bool,
+) -> Option<Vec<String>> {
+    let team = str_field(details, "team")?;
+    let mut row = format!("[team {team}]");
+    if let Some(status) = str_field(details, "status") {
+        row.push_str(&format!("  {}", status_word(theme, status)));
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let shown = if expanded {
+        lines.len()
+    } else {
+        lines.len().min(PREVIEW_LINES)
+    };
+    let mut rows = vec![theme.fg("accent", &row)];
+    rows.extend(
+        lines[..shown]
+            .iter()
+            .map(|line| theme.fg("toolOutput", line)),
+    );
+    if shown < lines.len() {
+        rows.push(theme.fg("dim", &format!("… {} more lines", lines.len() - shown)));
+    }
+    Some(rows)
+}
+
+/// The result rows of an addon tool (`workflow`, `workpool`, `team_*`; §7.2) from its details;
+/// `None` when the tool has no own rows or the details do not have the expected shape, which
+/// keeps the generic text rows.
+pub fn addon_result_rows(
+    tool: &str,
+    theme: &Theme,
+    details: &Value,
+    text: &str,
+    expanded: bool,
+) -> Option<Rows> {
+    let rows = match tool {
+        "workflow" => workflow_result_rows(theme, details)?,
+        "workpool" => workpool_result_rows(theme, details)?,
+        tool if tool.starts_with("team_") => {
+            return team_result_rows(theme, details, text, expanded).map(|rows| Rows {
+                rows,
+                body: Vec::new(),
+            });
+        }
+        _ => return None,
+    };
+    Some(Rows {
+        rows,
+        body: if expanded {
+            text.lines()
+                .map(|line| theme.fg("toolOutput", line))
+                .collect()
+        } else {
+            Vec::new()
+        },
+    })
+}
+
 /// Renderers of a delegation tool (`task`, the other task tools, and addon tools).
 pub fn tool_renderers(tool: &str) -> ToolRenderers<(), Value> {
     let call_tool = tool.to_owned();
+    let result_tool = tool.to_owned();
     ToolRenderers {
         render_call: Some(Arc::new(move |args, theme, _context| {
             let lines = if call_tool == "task" {
@@ -496,13 +636,24 @@ pub fn tool_renderers(tool: &str) -> ToolRenderers<(), Value> {
                 body: Vec::new(),
             })
         })),
-        render_result: Some(Arc::new(|result, options, theme, context| {
+        render_result: Some(Arc::new(move |result, options, theme, context| {
             let text = result_text(result);
             if options.is_partial {
                 return Box::new(Rows {
                     rows: text.lines().map(|line| theme.fg("muted", line)).collect(),
                     body: Vec::new(),
                 });
+            }
+            if !context.is_error
+                && let Some(rows) = addon_result_rows(
+                    &result_tool,
+                    theme,
+                    &result.details,
+                    &text,
+                    options.expanded,
+                )
+            {
+                return Box::new(rows);
             }
             Box::new(tool_result_rows(
                 theme,
@@ -694,6 +845,73 @@ mod tests {
         assert_eq!(rows.body.len(), PREVIEW_LINES + 1);
         let expanded = tool_result_rows(&Theme::default(), &text, true, false);
         assert_eq!(expanded.body.len(), 20);
+    }
+
+    /// §7.2 (RevTask A10): `workflow`, `workpool` and `team_*` results get their own rows.
+    #[test]
+    fn given_addon_tool_results_then_each_gets_its_own_rows() {
+        let theme = Theme::default();
+        let workflow = addon_result_rows(
+            "workflow",
+            &theme,
+            &json!({"kind": "started", "run_id": "wf_1", "snapshot": {
+                "run_id": "wf_1", "name": "release", "status": "running",
+                "counts": {"completed": 2, "running": 1}, "total": 4}}),
+            "Started workflow release",
+            false,
+        )
+        .expect("workflow rows");
+        assert!(
+            workflow.rows[0].contains("workflow release (wf_1)"),
+            "{:?}",
+            workflow.rows
+        );
+        assert!(workflow.rows[0].contains("running"));
+        assert!(
+            workflow.rows[1].contains("2/4 nodes done"),
+            "{:?}",
+            workflow.rows
+        );
+        assert!(workflow.body.is_empty());
+
+        let pool = addon_result_rows(
+            "workpool",
+            &theme,
+            &json!({"pool_id": "p1", "status": "open", "items": [
+                {"status": "completed"}, {"status": "completed"}, {"status": "queued"}]}),
+            "{}",
+            false,
+        )
+        .expect("workpool rows");
+        assert!(pool.rows[0].contains("workpool p1"), "{:?}", pool.rows);
+        assert!(pool.rows[1].contains("3 items") && pool.rows[1].contains("2 completed"));
+
+        let team = addon_result_rows(
+            "team_create",
+            &theme,
+            &json!({"team": "crew", "ids": ["a"]}),
+            "Team crew created with 2 members:\n- a → task crew-a (started)\n- b → pending",
+            false,
+        )
+        .expect("team rows");
+        assert!(team.rows[0].contains("[team crew]"), "{:?}", team.rows);
+        assert!(team.rows.iter().any(|row| row.contains("- b → pending")));
+
+        assert!(
+            addon_result_rows("workflow", &theme, &json!({"kind": "sent"}), "x", false).is_none()
+        );
+        assert!(addon_result_rows("task_list", &theme, &json!({}), "x", false).is_none());
+    }
+
+    #[test]
+    fn given_workpool_ops_then_the_call_names_the_op() {
+        assert_eq!(
+            tool_call_line(
+                "workpool",
+                &json!({"op": "push", "pool_id": "p1", "items": [{}, {}]})
+            ),
+            "workpool push p1  2 items"
+        );
     }
 
     #[test]
