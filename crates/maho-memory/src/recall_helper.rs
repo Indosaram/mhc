@@ -1064,16 +1064,38 @@ impl Advisor {
         });
         let (events, texts, mut surfaced, mut conversation) = ready?;
         let advisor = Arc::clone(self);
+        let projects = if settings.project_recall {
+            self.recent_projects(&request.session)
+        } else {
+            Vec::new()
+        };
         Some(Box::pin(async move {
             let _slot = slot;
-            let mut notes = unsuppressed_notes(&request.store, None);
-            surfaced.extend(ledger_surfaced(&request.store, &request.session, &notes));
-            if settings.project_recall {
-                for identity in advisor.recent_projects(&request.session) {
-                    let store = MemoryStore::new(&advisor.root, &identity);
-                    notes.extend(unsuppressed_notes(&store, Some(&identity)));
+            // Reading the notes runs git; keep it off the async worker.
+            let (store, session, root) = (
+                request.store.clone(),
+                request.session.clone(),
+                advisor.root.clone(),
+            );
+            let gathered = crate::engine::off_worker(move || {
+                let mut notes = unsuppressed_notes(&store, None);
+                let seen = ledger_surfaced(&store, &session, &notes);
+                for identity in projects {
+                    let project = MemoryStore::new(&root, &identity);
+                    notes.extend(unsuppressed_notes(&project, Some(&identity)));
                 }
-            }
+                (notes, seen)
+            })
+            .await;
+            let (notes, seen) = match gathered {
+                Ok(gathered) => gathered,
+                Err(cause) => {
+                    let report =
+                        advisor.finish_wake(&request, &settings, conversation, 0, Err(cause));
+                    return report;
+                }
+            };
+            surfaced.extend(seen);
             let mut texts = texts;
             texts.retain(|text| !text.trim().is_empty());
             let candidates = candidates(&notes, &texts, &surfaced);
@@ -1096,7 +1118,18 @@ impl Advisor {
             .await
             .unwrap_or_else(|_| Err("the helper did not finish within 120s".to_owned()));
             if let Ok(outcome) = &result {
-                record_surfaced(&request.store, &request.session, &notes, &outcome.nudges);
+                let (store, session, nudges) = (
+                    request.store.clone(),
+                    request.session.clone(),
+                    outcome.nudges.clone(),
+                );
+                let recorded = crate::engine::off_worker(move || {
+                    record_surfaced(&store, &session, &notes, &nudges);
+                })
+                .await;
+                if let Err(cause) = recorded {
+                    crate::engine::warn(&format!("memory advisor ledger: {cause}"));
+                }
             }
             advisor.finish_wake(&request, &settings, conversation, candidates.len(), result)
         }))

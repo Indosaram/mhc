@@ -1022,6 +1022,29 @@ impl MemoryStore {
     }
 }
 
+/// Run blocking file and git work on tokio's blocking pool, so an event handler or a wake future
+/// does not hold up an async worker thread for the length of a git call.
+pub async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("background task failed: {error}"))
+}
+
+/// Run blocking `work` from synchronous code that may sit on an async worker: on a multi-thread
+/// runtime the worker hands its other tasks off while `work` runs; elsewhere (no runtime, or a
+/// current-thread runtime that cannot do that) it runs inline.
+pub fn blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
 /// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
 pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
     let deadline = Instant::now() + wait;
@@ -1108,6 +1131,25 @@ mod tests {
         );
         assert_eq!(derive_identity(Path::new("/tmp"), &probe), "tmp-e9671acd");
         assert_eq!(derive_identity(Path::new("/"), &probe), "agent-8a5edab2");
+    }
+
+    #[tokio::test]
+    async fn blocking_work_runs_off_the_calling_worker() {
+        let caller = std::thread::current().id();
+        let worker = off_worker(|| std::thread::current().id())
+            .await
+            .expect("blocking pool");
+        assert_ne!(worker, caller);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_in_place_runs_on_a_multi_thread_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
+    #[test]
+    fn blocking_in_place_runs_inline_without_a_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
     }
 
     #[test]

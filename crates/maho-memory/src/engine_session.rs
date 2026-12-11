@@ -990,14 +990,16 @@ impl Engine {
                 format!("memory: off ({reason})")
             };
         }
-        let view = if cwd == self.cwd {
-            self.view.clone()
-        } else {
-            crate::engine::load_engine_view(cwd, &maho_config::process_env())
-        };
-        let (store, config) = self.doctor_store(cwd, &view);
-        crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
-            .summary_line()
+        crate::engine::blocking_in_place(|| {
+            let view = if cwd == self.cwd {
+                self.view.clone()
+            } else {
+                crate::engine::load_engine_view(cwd, &maho_config::process_env())
+            };
+            let (store, config) = self.doctor_store(cwd, &view);
+            crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
+                .summary_line()
+        })
     }
 
     /// The store and config `/doctor` summarises for `cwd` under `view`.
@@ -1252,12 +1254,26 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
 /// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
 /// commit call this afterwards so the footer follows the change.
 pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
-    let now = chrono::Utc::now().timestamp_millis();
-    match crate::footer_status::status_value(store, ctx.session_manager.session_id(), now) {
-        Ok(value) => ctx
-            .ui
-            .set_status(crate::footer_status::STATUS_KEY, value.as_deref()),
-        Err(error) => crate::engine::warn(&format!("memory status: {error}")),
+    // The value needs git calls, so it is computed on the blocking pool when a runtime is there;
+    // the ticket keeps a slow, older computation from replacing a newer value.
+    let ticket = crate::footer_status::ticket();
+    let ui = Arc::clone(&ctx.ui);
+    let store = store.clone();
+    let session = ctx.session_manager.session_id().to_owned();
+    let publish = move || {
+        let now = chrono::Utc::now().timestamp_millis();
+        match crate::footer_status::status_value(&store, &session, now) {
+            Ok(value) => {
+                crate::footer_status::apply_in_order(&session, ticket, || {
+                    ui.set_status(crate::footer_status::STATUS_KEY, value.as_deref());
+                });
+            }
+            Err(error) => crate::engine::warn(&format!("memory status: {error}")),
+        }
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => drop(handle.spawn_blocking(publish)),
+        Err(_) => publish(),
     }
 }
 
