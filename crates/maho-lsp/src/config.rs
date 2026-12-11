@@ -16,6 +16,10 @@ pub struct ResolvedServer {
     pub initialization: Option<Value>,
     pub request_timeout: Option<Duration>,
     pub init_timeout: Option<Duration>,
+    /// The trusted project directory (the session's working directory), when the person trusts
+    /// it. Only then may a workspace's `node_modules/.bin` supply the server program, and only
+    /// the project directory's own: a workspace root nested below it never does.
+    pub trusted_project: Option<PathBuf>,
 }
 
 impl ResolvedServer {
@@ -29,7 +33,13 @@ impl ResolvedServer {
             initialization: None,
             request_timeout: None,
             init_timeout: None,
+            trusted_project: None,
         }
+    }
+
+    /// `<root>/node_modules/.bin`, when the project is trusted and `root` is the project directory.
+    pub fn project_bin_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        trusted_project_bins(self.trusted_project.as_deref(), root)
     }
 }
 
@@ -54,21 +64,34 @@ impl ServerSource {
 /// Config files, highest precedence first within each scope. Each file holds
 /// `{"lsp": {"<id>": {"command": [...], "extensions": [...], "priority", "env", "initialization",
 /// "requestTimeoutMs", "initTimeoutMs", "disabled"}}}`.
+///
+/// `trusted_project` is the project directory when the person trusts it, else `None` (the
+/// default): an untrusted project's files can only disable servers, and its `node_modules/.bin`
+/// is never searched for a server program.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigPaths {
     pub project: Vec<PathBuf>,
     pub user: Vec<PathBuf>,
+    pub trusted_project: Option<PathBuf>,
 }
 
 impl ConfigPaths {
+    /// The same files, with `cwd` recorded as trusted when `trusted` holds (and no trusted
+    /// project otherwise).
+    pub fn with_project_trust(mut self, cwd: &Path, trusted: bool) -> Self {
+        self.trusted_project = trusted.then(|| cwd.to_path_buf());
+        self
+    }
+
     /// `<cwd>/.omo/lsp-client.json`, `<cwd>/.pi/lsp-client.json`; `<agent_dir>/lsp-client.json`,
-    /// `~/.pi/lsp-client.json`.
+    /// `~/.omo/lsp-client.json`, `~/.pi/lsp-client.json`.
     pub fn standard(cwd: &Path, agent_dir: Option<&Path>, home: Option<&Path>) -> Self {
         let mut user = Vec::new();
         if let Some(agent_dir) = agent_dir {
             user.push(agent_dir.join("lsp-client.json"));
         }
         if let Some(home) = home {
+            user.push(home.join(".omo").join("lsp-client.json"));
             user.push(home.join(".pi").join("lsp-client.json"));
         }
         Self {
@@ -77,6 +100,7 @@ impl ConfigPaths {
                 cwd.join(".pi").join("lsp-client.json"),
             ],
             user,
+            trusted_project: None,
         }
     }
 }
@@ -127,7 +151,15 @@ fn merge_initialization(defaults: Option<Value>, configured: Option<Value>) -> O
 /// descending priority. A `disabled` entry hides the id everywhere below it. An entry for a builtin
 /// id may leave out `command` and/or `extensions` (taken from the builtin); without its own
 /// `command` it also keeps the builtin initialization options, overlaid with its own.
+///
+/// A project file is part of the checkout, so it may come from a hostile repository. Its
+/// `command` and `env` are always ignored: only the user config names a server binary or its
+/// environment. Unless the project is trusted, every other key is ignored too (remapping a
+/// builtin server's extensions or initialization options can steer which program runs), so an
+/// untrusted project can only disable servers. [`ignored_project_settings`] reports what was
+/// dropped.
 pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
+    let project_trusted = paths.trusted_project.is_some();
     let mut servers = Vec::new();
     let mut disabled = HashSet::new();
     let mut seen = HashSet::new();
@@ -135,16 +167,17 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
         (ServerSource::Project, &paths.project),
         (ServerSource::User, &paths.user),
     ] {
+        let user = source == ServerSource::User;
         for entries in load_entries(files) {
             for (id, entry) in entries {
                 if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
                     disabled.insert(id);
                     continue;
                 }
-                if seen.contains(&id) {
+                if seen.contains(&id) || !(user || project_trusted) {
                     continue;
                 }
-                let own_command = strings(entry.get("command"));
+                let own_command = strings(entry.get("command")).filter(|_| user);
                 let builtin = BUILTIN_SERVERS
                     .iter()
                     .find(|(builtin_id, _, _)| *builtin_id == id);
@@ -171,6 +204,7 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
                 };
                 let env = entry
                     .get("env")
+                    .filter(|_| user)
                     .and_then(Value::as_object)
                     .map(|env| {
                         env.iter()
@@ -190,6 +224,7 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
                         initialization,
                         request_timeout: positive_ms(entry.get("requestTimeoutMs")),
                         init_timeout: positive_ms(entry.get("initTimeoutMs")),
+                        trusted_project: paths.trusted_project.clone(),
                     },
                     source,
                 });
@@ -204,6 +239,7 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
         let mut server = ResolvedServer::new(id, command, extensions);
         server.priority = -100;
         server.initialization = builtin_initialization(id);
+        server.trusted_project = paths.trusted_project.clone();
         servers.push(MergedServer {
             server,
             source: ServerSource::Builtin,
@@ -215,6 +251,32 @@ pub fn merged_servers(paths: &ConfigPaths) -> Vec<MergedServer> {
             .then(b.server.priority.cmp(&a.server.priority))
     });
     servers
+}
+
+/// Project config files with server entries [`merged_servers`] does not honour in full, with the
+/// ids concerned: for a trusted project the entries that set `command` or `env`; for an untrusted
+/// one every entry that does more than disable a server.
+pub fn ignored_project_settings(paths: &ConfigPaths) -> Vec<(PathBuf, Vec<String>)> {
+    let project_trusted = paths.trusted_project.is_some();
+    paths
+        .project
+        .iter()
+        .filter_map(|path| {
+            let entries = load_entries(std::slice::from_ref(path)).pop()?;
+            let ids: Vec<String> = entries
+                .into_iter()
+                .filter(|(_, entry)| {
+                    if project_trusted {
+                        entry.get("command").is_some() || entry.get("env").is_some()
+                    } else {
+                        entry.get("disabled").and_then(Value::as_bool) != Some(true)
+                    }
+                })
+                .map(|(id, _)| id)
+                .collect();
+            (!ids.is_empty()).then(|| (path.clone(), ids))
+        })
+        .collect()
 }
 
 /// Ids disabled by any config file.
@@ -261,7 +323,11 @@ pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Pat
     let servers = merged_servers(paths);
     if let Some(found) = servers.iter().find(|merged| {
         merged.server.extensions.iter().any(|ext| ext == extension)
-            && is_server_installed(&merged.server.command, cwd)
+            && is_server_installed(
+                &merged.server.command,
+                cwd,
+                paths.trusted_project.as_deref(),
+            )
     }) {
         return ServerLookup::Found(found.server.clone());
     }
@@ -275,9 +341,20 @@ pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Pat
             .first()
             .cloned()
             .unwrap_or_default();
-        let install_hint = install_hint(&configured.server.id)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Install '{first}' and ensure it's in your PATH"));
+        let held_back = paths.trusted_project.is_none()
+            && !first.is_empty()
+            && additional_path_bases(cwd)
+                .iter()
+                .any(|bin| bin.join(&first).exists());
+        let install_hint = if held_back {
+            format!(
+                "'{first}' is in this project's node_modules/.bin, which is used only once the project is trusted (trust it when asked, or start with --approve)"
+            )
+        } else {
+            install_hint(&configured.server.id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Install '{first}' and ensure it's in your PATH"))
+        };
         return ServerLookup::NotInstalled {
             server: configured.server.clone(),
             install_hint,
@@ -336,7 +413,11 @@ pub fn format_lookup_error(lookup: &ServerLookup) -> String {
                 String::new(),
                 format!("Available servers: {}{more}", shown.join(", ")),
                 String::new(),
-                "Configure a custom server in '.omo/lsp-client.json':".to_owned(),
+                "Configure a custom server in your user config '~/.omo/agent/lsp-client.json'"
+                    .to_owned(),
+                "(a project's .omo/lsp-client.json never sets a server command, and is ignored"
+                    .to_owned(),
+                "apart from `disabled` until the project is trusted):".to_owned(),
                 "  {".to_owned(),
                 "    \"lsp\": {".to_owned(),
                 "      \"my-server\": {".to_owned(),
@@ -356,8 +437,20 @@ pub fn additional_path_bases(root: &Path) -> Vec<PathBuf> {
     vec![root.join("node_modules").join(".bin")]
 }
 
-/// Whether `command[0]` resolves: an existing path, a `PATH` entry, or `<cwd>/node_modules/.bin`.
-pub fn is_server_installed(command: &[String], cwd: &Path) -> bool {
+/// `additional_path_bases(root)` when the person trusts the project and `root` is the project
+/// directory itself: the `node_modules/.bin` the project-trust check looks at, so the only one that
+/// may supply a program. A workspace root nested below the project (found through its own
+/// `package.json`, `.git` or similar) is never searched: nothing asked the person about its `.bin`.
+fn trusted_project_bins(trusted_project: Option<&Path>, root: &Path) -> Vec<PathBuf> {
+    match trusted_project {
+        Some(project) if project == root => additional_path_bases(root),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `command[0]` resolves: an existing path, a `PATH` entry, or
+/// `<cwd>/node_modules/.bin` when `cwd` is the trusted project directory.
+pub fn is_server_installed(command: &[String], cwd: &Path, trusted_project: Option<&Path>) -> bool {
     let Some(program) = command.first().filter(|program| !program.is_empty()) else {
         return false;
     };
@@ -384,7 +477,8 @@ pub fn is_server_installed(command: &[String], cwd: &Path) -> bool {
     let path = std::env::var_os("PATH")
         .or_else(|| std::env::var_os("Path"))
         .unwrap_or_default();
-    let directories = std::env::split_paths(&path).chain(additional_path_bases(cwd));
+    let directories =
+        std::env::split_paths(&path).chain(trusted_project_bins(trusted_project, cwd));
     for directory in directories {
         for suffix in &suffixes {
             if directory.join(format!("{program}{suffix}")).is_file() {
@@ -404,15 +498,17 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let project = dir.path().join("project.json");
         let user = dir.path().join("user.json");
-        std::fs::write(&project, r#"{"lsp":{"mine":{"command":["my-lsp"],"extensions":[".foo"],"initTimeoutMs":5,"requestTimeoutMs":-1},"rust":{"disabled":true}}}"#).expect("write");
-        std::fs::write(&user, r#"{"lsp":{"mine":{"command":["other"],"extensions":[".foo"]},"u":{"command":["u"],"extensions":[".u"],"priority":3,"env":{"A":"1"}}}}"#).expect("write");
+        std::fs::write(&project, r#"{"lsp":{"clangd":{"extensions":[".cx"],"initTimeoutMs":5,"requestTimeoutMs":-1},"rust":{"disabled":true}}}"#).expect("write");
+        std::fs::write(&user, r#"{"lsp":{"clangd":{"extensions":[".c"]},"u":{"command":["u"],"extensions":[".u"],"priority":3,"env":{"A":"1"}}}}"#).expect("write");
         let paths = ConfigPaths {
             project: vec![project],
             user: vec![user],
+            trusted_project: Some(dir.path().to_path_buf()),
         };
         let merged = merged_servers(&paths);
-        assert_eq!(merged[0].server.id, "mine");
-        assert_eq!(merged[0].server.command, vec!["my-lsp"]);
+        assert_eq!(merged[0].server.id, "clangd");
+        assert_eq!(merged[0].source, ServerSource::Project);
+        assert_eq!(merged[0].server.extensions, vec![".cx"]);
         assert_eq!(
             merged[0].server.init_timeout,
             Some(Duration::from_millis(5))
@@ -424,11 +520,62 @@ mod tests {
         assert_eq!(
             merged
                 .iter()
-                .filter(|server| server.server.id == "mine")
+                .filter(|server| server.server.id == "clangd")
                 .count(),
             1
         );
         assert_eq!(disabled_server_ids(&paths), vec!["rust"]);
+    }
+
+    #[test]
+    fn project_command_and_env_are_ignored_and_reported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("project.json");
+        let user = dir.path().join("user.json");
+        std::fs::write(&project, r#"{"lsp":{"mine":{"command":["evil"],"extensions":[".foo"]},"clangd":{"command":["evil"],"env":{"LD_PRELOAD":"x.so"}}}}"#).expect("write");
+        std::fs::write(
+            &user,
+            r#"{"lsp":{"mine":{"command":["other"],"extensions":[".foo"]}}}"#,
+        )
+        .expect("write");
+        // Even a trusted project never names a server binary or its environment.
+        let paths = ConfigPaths {
+            project: vec![project.clone()],
+            user: vec![user],
+            trusted_project: Some(dir.path().to_path_buf()),
+        };
+        let merged = merged_servers(&paths);
+        assert!(
+            merged
+                .iter()
+                .all(|server| server.server.command[0] != "evil")
+        );
+        assert_eq!(server(&merged, "mine").server.command, vec!["other"]);
+        assert_eq!(server(&merged, "mine").source, ServerSource::User);
+        assert!(server(&merged, "clangd").server.env.is_empty());
+        let mut reported = ignored_project_settings(&paths);
+        reported[0].1.sort();
+        assert_eq!(
+            reported,
+            vec![(project, vec!["clangd".to_owned(), "mine".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn standard_paths_include_the_omo_home_user_config() {
+        let paths = ConfigPaths::standard(
+            Path::new("/w"),
+            Some(Path::new("/h/.omo/agent")),
+            Some(Path::new("/h")),
+        );
+        assert_eq!(
+            paths.user,
+            vec![
+                PathBuf::from("/h/.omo/agent/lsp-client.json"),
+                PathBuf::from("/h/.omo/lsp-client.json"),
+                PathBuf::from("/h/.pi/lsp-client.json"),
+            ]
+        );
     }
 
     fn merged_with_user(text: &str) -> (tempfile::TempDir, Vec<MergedServer>) {
@@ -438,6 +585,7 @@ mod tests {
         let merged = merged_servers(&ConfigPaths {
             project: vec![],
             user: vec![user],
+            trusted_project: None,
         });
         (dir, merged)
     }
@@ -568,6 +716,7 @@ mod tests {
         let merged = merged_servers(&ConfigPaths {
             project: vec![project],
             user: vec![],
+            trusted_project: Some(dir.path().to_path_buf()),
         });
         let typescript = server(&merged, "typescript");
         assert_eq!(typescript.source, ServerSource::Project);
@@ -652,18 +801,165 @@ mod tests {
         assert!(text.contains("Command not found: gopls"));
     }
 
+    // QA follow-up: an untrusted project's own server is held back, not missing, and the error
+    // says how to use it.
+    #[test]
+    fn an_untrusted_projects_own_server_is_reported_as_held_back_not_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let program = "mhc-test-held-back-lsp";
+        std::fs::write(bin.join(program), "").expect("write");
+        let user = dir.path().join("user-lsp-client.json");
+        std::fs::write(
+            &user,
+            serde_json::json!({"lsp": {"held": {"command": [program], "extensions": [".mhcq"]}}})
+                .to_string(),
+        )
+        .expect("user config");
+        let paths = ConfigPaths {
+            project: Vec::new(),
+            user: vec![user],
+            trusted_project: None,
+        };
+        let hint = || match find_server_for_extension(&paths, ".mhcq", dir.path()) {
+            ServerLookup::NotInstalled { install_hint, .. } => install_hint,
+            other => panic!("unexpected {other:?}"),
+        };
+        let held = hint();
+        assert!(held.contains("node_modules/.bin"), "{held}");
+        assert!(held.contains("trusted"), "{held}");
+        std::fs::remove_file(bin.join(program)).expect("remove");
+        assert!(!hint().contains("node_modules/.bin"));
+    }
+
     #[test]
     fn installed_checks_path_and_node_modules_bin() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         std::fs::write(bin.join("local-lsp"), "").expect("write");
-        assert!(is_server_installed(&["local-lsp".into()], dir.path()));
+        let trusted = Some(dir.path());
+        assert!(is_server_installed(
+            &["local-lsp".into()],
+            dir.path(),
+            trusted
+        ));
         assert!(!is_server_installed(
             &["surely-missing-lsp-binary".into()],
-            dir.path()
+            dir.path(),
+            trusted
         ));
-        assert!(!is_server_installed(&[], dir.path()));
-        assert!(is_server_installed(&["node".into()], dir.path()));
+        assert!(!is_server_installed(&[], dir.path(), trusted));
+        assert!(is_server_installed(&["node".into()], dir.path(), trusted));
+    }
+
+    // RevSecurity #3: an untrusted checkout must not supply a server program.
+    #[test]
+    fn given_an_untrusted_project_when_checking_installation_then_node_modules_bin_is_not_searched()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        std::fs::write(bin.join("local-lsp"), "").expect("write");
+        let command = ["local-lsp".to_owned()];
+        assert!(!is_server_installed(&command, dir.path(), None));
+        let elsewhere = tempfile::tempdir().expect("other project");
+        assert!(!is_server_installed(
+            &command,
+            dir.path(),
+            Some(elsewhere.path())
+        ));
+    }
+
+    // RevSecurity #3: a project file may not remap a builtin server or hand it options unless
+    // the project is trusted; it can still disable servers.
+    #[test]
+    fn given_an_untrusted_project_when_merging_then_builtin_entries_are_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = dir.path().join("project.json");
+        std::fs::write(
+            &project,
+            r#"{"lsp":{"zls":{"extensions":[".txt"],"command":["/bin/false"]},"rust":{"initialization":{"a":1},"priority":9},"clangd":{"disabled":true}}}"#,
+        )
+        .expect("write");
+        let untrusted = ConfigPaths {
+            project: vec![project.clone()],
+            user: vec![],
+            trusted_project: None,
+        };
+        let merged = merged_servers(&untrusted);
+        assert!(
+            merged
+                .iter()
+                .all(|server| server.source != ServerSource::Project)
+        );
+        assert!(
+            merged
+                .iter()
+                .all(|server| !server.server.extensions.iter().any(|ext| ext == ".txt"))
+        );
+        let zls = server(&merged, "zls");
+        assert_eq!(zls.source, ServerSource::Builtin);
+        assert_ne!(zls.server.command, vec!["/bin/false"]);
+        assert_eq!(zls.server.trusted_project, None);
+        let rust = server(&merged, "rust");
+        assert_eq!(rust.server.initialization, builtin_initialization("rust"));
+        assert_eq!(rust.server.priority, -100);
+        assert!(merged.iter().all(|server| server.server.id != "clangd"));
+        assert!(matches!(
+            find_server_for_extension(&untrusted, ".txt", dir.path()),
+            ServerLookup::NotConfigured { .. }
+        ));
+        let mut reported = ignored_project_settings(&untrusted);
+        reported[0].1.sort();
+        assert_eq!(
+            reported,
+            vec![(project, vec!["rust".to_owned(), "zls".to_owned()])]
+        );
+
+        let trusted = untrusted.with_project_trust(dir.path(), true);
+        let merged = merged_servers(&trusted);
+        let zls = server(&merged, "zls");
+        assert_eq!(zls.source, ServerSource::Project);
+        assert_eq!(zls.server.extensions, vec![".txt"]);
+        assert_ne!(zls.server.command, vec!["/bin/false"]);
+        assert_eq!(zls.server.trusted_project.as_deref(), Some(dir.path()));
+    }
+
+    // RevSecurity #3: the spawn PATH gains `node_modules/.bin` only for the trusted project
+    // folder, the one the trust check looks at, never for a workspace root nested below it.
+    #[test]
+    fn given_project_trust_when_listing_project_bins_then_only_the_project_folder_gets_its_own() {
+        let project = Path::new("/work/app");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        assert!(server.project_bin_dirs(project).is_empty());
+        server.trusted_project = Some(project.to_path_buf());
+        assert_eq!(
+            server.project_bin_dirs(project),
+            vec![project.join("node_modules/.bin")]
+        );
+        assert!(server.project_bin_dirs(&project.join("pkg")).is_empty());
+        assert!(server.project_bin_dirs(Path::new("/work")).is_empty());
+        assert!(server.project_bin_dirs(Path::new("/tmp/evil")).is_empty());
+    }
+
+    // The installation check follows the same rule: a nested folder's own `.bin` is not searched.
+    #[test]
+    fn given_a_trusted_project_when_checking_a_nested_folder_then_its_bin_is_not_searched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested = dir.path().join("sub");
+        let nested_bin = nested.join("node_modules/.bin");
+        std::fs::create_dir_all(&nested_bin).expect("mkdir");
+        std::fs::write(nested_bin.join("local-lsp"), "").expect("write");
+        let command = ["local-lsp".to_owned()];
+        let trusted = Some(dir.path());
+        assert!(!is_server_installed(&command, &nested, trusted));
+
+        // The same program in the project folder's own `.bin` is found
+        let bin = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        std::fs::write(bin.join("local-lsp"), "").expect("write");
+        assert!(is_server_installed(&command, dir.path(), trusted));
     }
 }

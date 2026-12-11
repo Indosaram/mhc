@@ -10,6 +10,7 @@
 //!   shutdown, and serves extra-tool calls from workers.
 use crate::bridge::{self, CallRequest, CallResponse};
 use crate::engine::{AGGREGATE_MESSAGE_TYPE, PoolEngine};
+use crate::handles::PoolHandles;
 use crate::host::{
     BoxFuture, DeliveryDone, StartedWorker, ToolCatalog, ToolSpec, WorkerEntry, WorkerHost,
     WorkerIndex, WorkerStart,
@@ -18,8 +19,9 @@ use crate::model::{AgentSpec, PoolError, codes};
 use crate::store::PoolStore;
 use crate::tool::{self, Caller, TOOL_NAME, ToolOutcome};
 use maho_ext_api::{
-    AgentToolResult, CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, SendMessageOptions, ToolContent, ToolDefinition, ToolError, ToolResult,
+    AgentToolResult, CustomMessage, DeliverAs, EvalHandleKind, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionEvent, SendMessageOptions, SharedEvalHandleHost, ToolContent,
+    ToolDefinition, ToolError, ToolResult,
 };
 use maho_task::{AddonTool, TaskAddon, TaskManager, TaskScope, TaskStatus};
 use serde_json::{Value, json};
@@ -44,6 +46,8 @@ struct ParentRuntime {
 
 static RUNTIME: Mutex<Option<ParentRuntime>> = Mutex::new(None);
 static ENGINES: Mutex<Option<HashMap<PathBuf, PoolEngine>>> = Mutex::new(None);
+/// One workpool eval handle host per engine, so snapshot revisions persist across calls.
+static HANDLES: Mutex<Option<HashMap<PathBuf, Arc<PoolHandles>>>> = Mutex::new(None);
 
 fn runtime() -> Option<ParentRuntime> {
     lock(&RUNTIME).clone()
@@ -239,6 +243,7 @@ impl WorkerHost for TaskHost {
             .map_err(|message| PoolError::new(codes::ADMISSION_REFUSED, message))?;
         spawn.quiet = true;
         spawn.group = Some(request.pool_id.clone());
+        spawn.owner_kind = Some(maho_task::OwnerKind::Workpool);
         spawn.isolated = false;
         if !request.tools.is_empty() {
             // Worker tool allowlist keeps its defaults; the extra tools come through proxies.
@@ -427,6 +432,24 @@ impl TaskAddon for WorkpoolAddon {
             }),
         }]
     }
+
+    fn eval_handles(
+        &self,
+        kind: EvalHandleKind,
+        scope: &TaskScope,
+    ) -> Option<SharedEvalHandleHost> {
+        if kind != EvalHandleKind::Workpool {
+            return None;
+        }
+        let engine = self.engine(scope);
+        let root = scope.manager().state().root.clone();
+        let mut guard = lock(&HANDLES);
+        let handles = guard
+            .get_or_insert_with(HashMap::new)
+            .entry(root)
+            .or_insert_with(|| Arc::new(PoolHandles::new(engine)));
+        Some(Arc::clone(handles) as SharedEvalHandleHost)
+    }
 }
 
 /// Serves extra-tool calls from workers while this process owns granting pools.
@@ -546,6 +569,7 @@ impl Extension for WorkerExtension {
             Arc::new(move |_event, ctx| {
                 let session = ctx.session_manager.session_id().to_owned();
                 let cwd = ctx.cwd.clone();
+                let project_trusted = ctx.is_project_trusted();
                 let start = start.clone();
                 Box::pin(async move {
                     let mut started = false;
@@ -557,6 +581,8 @@ impl Extension for WorkerExtension {
                             maho_task::settings::current_depth(),
                         ) {
                             let scope = TaskScope::detached(tasks, cwd, &session, view);
+                            // Workers start agents of the project only once the host trusts it.
+                            scope.set_project_trusted(project_trusted);
                             let addon = start.addon();
                             // `engine` reattaches a newly created engine itself.
                             let known = lock(&ENGINES)

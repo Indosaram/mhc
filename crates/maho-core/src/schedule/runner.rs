@@ -25,7 +25,7 @@ pub trait Delivery: Sync {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        probes: &dyn ProcessProbes,
+        probes: &dyn crate::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>>;
     async fn deliver(
         &self,
@@ -55,7 +55,7 @@ pub struct RunDueResult {
 }
 pub struct RunDueOptions<'a, D: Delivery + ?Sized = dyn Delivery + 'a> {
     pub dir: &'a Path,
-    pub probes: &'a dyn ProcessProbes,
+    pub probes: &'a dyn crate::session_holder_records::SessionHolderProbes,
     pub delivery: &'a D,
     pub concurrency: usize,
     pub delivery_timeout_ms: u64,

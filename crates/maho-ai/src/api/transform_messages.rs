@@ -198,6 +198,10 @@ pub fn transform_messages_with_sources(
                     .iter()
                     .any(|block| block.type_name() == "toolCall");
                 let preserve_provider_state = preserve_thinking || has_tool_calls;
+                // Claude classifiers refuse (`reasoning_extraction`) a history whose
+                // assistant text holds another model's reasoning, so foreign
+                // thinking is dropped instead of being replayed as plain text.
+                let drops_foreign_thinking = !is_same_model && model.id.contains("claude");
 
                 let mut transformed_content: Vec<ContentBlock> =
                     Vec::with_capacity(assistant.content.len());
@@ -221,7 +225,7 @@ pub fn transform_messages_with_sources(
                                 transformed_content.push(block.clone());
                                 continue;
                             }
-                            if thinking.thinking.trim().is_empty() {
+                            if thinking.thinking.trim().is_empty() || drops_foreign_thinking {
                                 continue;
                             }
                             if is_same_model {
@@ -580,6 +584,28 @@ mod tests {
             panic!("assistant")
         };
         assert_eq!(assistant.content[0], ContentBlock::text("reasoning"));
+
+        let mut claude = model.clone();
+        claude.id = "claude-opus-5-5".into();
+        let to_claude = transform_messages(
+            &[assistant_message(
+                vec![
+                    ContentBlock::Thinking(ThinkingContent {
+                        thinking: "reasoning".into(),
+                        ..ThinkingContent::default()
+                    }),
+                    ContentBlock::text("answer"),
+                ],
+                StopReason::Stop,
+            )],
+            &claude,
+            None,
+            &TransformMessagesOptions::default(),
+        );
+        let Message::Assistant(assistant) = &to_claude[0] else {
+            panic!("assistant")
+        };
+        assert_eq!(assistant.content, vec![ContentBlock::text("answer")]);
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub struct RunDueResult {
 }
 pub struct RunDueOptions<'a, D: Delivery + ?Sized = dyn Delivery + 'a> {
     pub dir: &'a Path,
-    pub probes: &'a dyn ProcessProbes,
+    pub probes: &'a dyn maho_core::session_holder_records::SessionHolderProbes,
     pub delivery: &'a D,
     pub concurrency: usize,
     pub delivery_timeout_ms: u64,

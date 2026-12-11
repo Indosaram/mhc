@@ -270,6 +270,10 @@ pub fn detect_extension_conflicts(extensions: &[LoadedExtension]) -> Vec<Extensi
             }
         }
         for flag in &extension.flags {
+            // A hidden flag is unlisted by design; two extensions claiming it is not news.
+            if flag.hidden {
+                continue;
+            }
             let name = flag.name.as_str();
             match flag_owners.get(name) {
                 Some(existing) if *existing != path => {

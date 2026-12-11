@@ -5,6 +5,7 @@
 //! `None` means "could not be read", which every caller treats as "a holder may be there".
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 

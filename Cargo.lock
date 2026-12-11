@@ -3027,6 +3027,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-apply-patch"
+version = "0.0.0"
+dependencies = [
+ "icu_collator",
+ "maho-ai",
+ "maho-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maho-approval-gates"
 version = "0.0.0"
 dependencies = [
@@ -3046,10 +3059,12 @@ name = "maho-ast-grep"
 version = "0.0.0"
 dependencies = [
  "maho-ext-api",
+ "maho-support",
  "serde_json",
  "tempfile",
  "tokio",
  "winsafe",
+ "zip",
 ]
 
 [[package]]
@@ -3058,10 +3073,12 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "maho-ext-api",
+ "reqwest 0.12.28",
  "serde_json",
  "tempfile",
  "tokio",
  "tungstenite",
+ "url",
 ]
 
 [[package]]
@@ -3088,7 +3105,6 @@ dependencies = [
  "flate2",
  "futures",
  "icu_collator",
- "indexmap",
  "libproc",
  "maho-agent",
  "maho-agent-home",
@@ -3096,7 +3112,6 @@ dependencies = [
  "maho-approval-gates",
  "maho-ast-grep",
  "maho-browser",
- "maho-chord",
  "maho-codemode",
  "maho-config",
  "maho-context-files",
@@ -3116,6 +3131,7 @@ dependencies = [
  "maho-ext-compaction",
  "maho-ext-config-reload",
  "maho-ext-cursor-cli-oauth",
+ "maho-ext-eni",
  "maho-ext-ferryx-agent-state",
  "maho-ext-goal",
  "maho-ext-gpt-apply-patch",
@@ -3178,7 +3194,6 @@ dependencies = [
  "maho-onboarding",
  "maho-process-env",
  "maho-rpc",
- "maho-server",
  "maho-side-panel",
  "maho-skills",
  "maho-task",
@@ -3189,6 +3204,8 @@ dependencies = [
  "maho-tools",
  "maho-tui",
  "maho-ultrawork",
+ "maho-ulw-loop",
+ "maho-ulw-session",
  "maho-workflow",
  "maho-workpool",
  "maho-x-search",
@@ -3209,7 +3226,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "url",
  "uuid",
  "winsafe",
@@ -3253,9 +3269,13 @@ dependencies = [
 name = "maho-comment-checker"
 version = "0.0.0"
 dependencies = [
+ "flate2",
+ "maho-support",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3266,6 +3286,7 @@ dependencies = [
  "maho-core",
  "maho-ext-api",
  "maho-support",
+ "maho-tui",
  "nix 0.28.0",
  "percent-encoding",
  "regex",
@@ -3285,7 +3306,9 @@ dependencies = [
  "maho-ext-api",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3339,9 +3362,11 @@ dependencies = [
 name = "maho-doctor"
 version = "0.0.0"
 dependencies = [
+ "maho-ast-grep",
  "maho-config",
  "maho-core",
  "maho-model-select",
+ "maho-task",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3478,9 +3503,9 @@ dependencies = [
  "chrono",
  "maho-agent",
  "maho-ai",
+ "maho-apply-patch",
  "maho-core",
  "maho-ext-api",
- "maho-ext-gpt-apply-patch",
  "maho-ext-host",
  "maho-tui",
  "percent-encoding",
@@ -3590,6 +3615,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-ext-eni"
+version = "0.0.0"
+dependencies = [
+ "flate2",
+ "maho-core",
+ "maho-ext-api",
+ "maho-interactive",
+ "maho-tui",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maho-ext-ferryx-agent-state"
 version = "0.0.0"
 dependencies = [
@@ -3632,16 +3673,14 @@ dependencies = [
 name = "maho-ext-gpt-apply-patch"
 version = "0.0.0"
 dependencies = [
- "icu_collator",
  "maho-ai",
+ "maho-apply-patch",
  "maho-ext-api",
  "maho-ext-host",
  "maho-interactive",
  "maho-test-support",
  "maho-tools",
  "maho-tui",
- "regex",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3871,6 +3910,7 @@ dependencies = [
  "maho-ai",
  "maho-core",
  "maho-ext-api",
+ "maho-ext-hooks",
  "maho-ext-host",
  "maho-ext-permission-system",
  "maho-ext-tool-search",
@@ -4008,6 +4048,7 @@ version = "0.0.0"
 dependencies = [
  "maho-agent",
  "maho-ai",
+ "maho-apply-patch",
  "maho-core",
  "maho-ext-api",
  "maho-ext-gpt-apply-patch",
@@ -4046,11 +4087,13 @@ dependencies = [
 name = "maho-ext-pi-comment-checker"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "maho-comment-checker",
  "maho-ext-api",
  "maho-ext-host",
  "nix 0.28.0",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
 ]
@@ -4460,6 +4503,8 @@ dependencies = [
  "chrono",
  "maho-config",
  "maho-ext-api",
+ "maho-git",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -4610,8 +4655,12 @@ name = "maho-memory"
 version = "0.0.0"
 dependencies = [
  "chrono",
+ "maho-ai",
+ "maho-apply-patch",
  "maho-config",
  "maho-ext-api",
+ "maho-ext-host",
+ "maho-task",
  "nix 0.30.1",
  "rusqlite",
  "serde",
@@ -4620,8 +4669,10 @@ dependencies = [
  "sha1",
  "sha2",
  "tempfile",
+ "tokio",
  "unicode-general-category",
  "unicode-normalization",
+ "wait-timeout",
  "winsafe",
 ]
 
@@ -4631,9 +4682,11 @@ version = "0.0.0"
 dependencies = [
  "maho-ai",
  "maho-config",
+ "maho-core",
  "maho-ext-api",
  "maho-ext-recommended-models",
  "maho-support",
+ "maho-tui",
  "regex",
  "serde_json",
  "tempfile",
@@ -4644,10 +4697,16 @@ dependencies = [
 name = "maho-onboarding"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "maho-config",
+ "maho-ext-api",
  "maho-support",
+ "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4902,8 +4961,11 @@ dependencies = [
 name = "maho-side-panel"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "maho-config",
+ "maho-core",
  "maho-ext-api",
+ "maho-task",
  "maho-tui",
  "serde_json",
  "tempfile",
@@ -4914,30 +4976,49 @@ dependencies = [
 name = "maho-skills"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-core",
  "maho-ext-api",
+ "maho-ext-hooks",
+ "maho-ext-host",
+ "maho-model-select",
+ "maho-test-support",
+ "maho-tui",
+ "maho-ultrawork",
+ "maho-ulw-loop",
+ "regex",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
 name = "maho-support"
 version = "0.0.0"
 dependencies = [
+ "flate2",
+ "reqwest 0.12.28",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
+ "tokio",
+ "zip",
 ]
 
 [[package]]
 name = "maho-task"
 version = "0.0.0"
 dependencies = [
+ "maho-ai",
  "maho-config",
  "maho-ext-api",
  "maho-gateway",
  "maho-lsp",
  "maho-model-select",
+ "maho-skills",
+ "maho-tui",
  "nix 0.28.0",
  "serde",
  "serde_json",
@@ -5074,9 +5155,45 @@ dependencies = [
 name = "maho-ultrawork"
 version = "0.0.0"
 dependencies = [
+ "maho-agent",
+ "maho-ai",
  "maho-ext-api",
+ "maho-ext-host",
+ "maho-test-support",
  "regex",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "maho-ulw-loop"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "maho-ulw-session"
+version = "0.0.0"
+dependencies = [
+ "maho-agent",
+ "maho-ai",
+ "maho-ext-api",
+ "maho-ext-goal",
+ "maho-ext-host",
+ "maho-test-support",
+ "maho-ultrawork",
+ "maho-ulw-loop",
+ "regex",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

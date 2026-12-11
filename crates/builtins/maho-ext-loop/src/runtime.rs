@@ -133,6 +133,7 @@ impl LoopRuntime {
                     &ctx.cwd.to_string_lossy(),
                     home,
                     &crate::loopfile::NodeFs,
+                    ctx.is_project_trusted(),
                 )
                 .ok()
                 .flatten()

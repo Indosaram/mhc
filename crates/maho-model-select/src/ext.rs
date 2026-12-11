@@ -1,21 +1,22 @@
 //! The session-start model-profile extension (spec model-selection §6.7–6.8).
 
 use crate::probe::{
-    Account, AuthProbe, ProbeError, ProbeFailure, ProbeReason, probe_and_resolve_detailed,
-    rotation_allowed_by_models_json,
+    Account, AuthProbe, KeptCandidate, ProbeError, ProbeFailure, ProbeReason, declared_providers,
+    probe_and_resolve_detailed, rotation_allowed_by_models_json,
 };
 use crate::profile::{
     ModelProfile, ProfileResolution, RETIRED_PROFILE_ID, effective_profile, merge_profiles,
     resolve_default, resolve_profile,
 };
 use maho_ai::types::ModelThinkingLevel;
+use maho_core::session_log::{SessionLogger, SessionLoggerOptions};
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ExtensionFailure,
-    ExtensionMode, ModelRegistry, NotificationType, SessionReason,
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
+    ExtensionFailure, ExtensionMode, ModelRegistry, NotificationType, SessionReason,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Custom message type ids (neutral names).
@@ -150,14 +151,15 @@ pub fn registry_missing_notice(
     )
 }
 
-/// What one profile outcome produces (Delta D2): a session entry that is not model input, a log
-/// line, and at most one UI notification.
+/// What one profile outcome produces (Delta D2): a session entry that is not model input, a
+/// session-log record, and at most one UI notification.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutcomeReport {
     pub custom_type: &'static str,
     pub text: String,
     pub details: Value,
     pub notification: Option<NotificationType>,
+    pub log: LogRecord,
 }
 
 /// The notification level of an outcome (Delta D2).
@@ -189,11 +191,31 @@ pub fn report_for(
     from_default: bool,
 ) -> OutcomeReport {
     let (custom_type, text, details) = notice_for(result, profiles, failures, rpc);
+    let log = match result {
+        ProfileResolution::Resolved {
+            provider,
+            model_id,
+            skipped,
+            ..
+        } => LogRecord {
+            provider: Some(provider.clone()),
+            model: Some(model_id.clone()),
+            count: Some(skipped.len()),
+            ..LogRecord::new("applied")
+        },
+        ProfileResolution::Unavailable { .. } => LogRecord {
+            count: Some(failures.len()),
+            ..LogRecord::new("unavailable")
+        },
+        ProfileResolution::Empty { .. } => LogRecord::new("empty"),
+        ProfileResolution::Unknown { .. } => LogRecord::new("unknown"),
+    };
     OutcomeReport {
         custom_type,
         text,
         details,
         notification: outcome_notification(custom_type, false, from_default, !failures.is_empty()),
+        log,
     }
 }
 
@@ -210,6 +232,106 @@ pub fn registry_missing_report(
         text,
         details,
         notification: outcome_notification(custom_type, true, false, false),
+        log: LogRecord {
+            provider: Some(provider.to_owned()),
+            model: Some(model_id.to_owned()),
+            ..LogRecord::new("registry_missing")
+        },
+    }
+}
+
+/// Session-log event of the model-profile extension.
+pub const LOG_EVENT: &str = "model_profile";
+
+/// One content-free session-log record (event [`LOG_EVENT`]); only allow-listed keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogRecord {
+    /// `applied`, `unavailable`, `empty`, `unknown`, `registry_missing`, `retired`,
+    /// `skipped_candidate`, `kept_candidate`, `set_model_failed`, `set_thinking_failed` or
+    /// `entry_failed`.
+    pub action: &'static str,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub reason: Option<String>,
+    /// Skipped rungs (applied) or auth failures (unavailable).
+    pub count: Option<usize>,
+}
+
+impl LogRecord {
+    pub fn new(action: &'static str) -> Self {
+        Self {
+            action,
+            provider: None,
+            model: None,
+            reason: None,
+            count: None,
+        }
+    }
+
+    /// A candidate the request-auth probe skipped (reason = the probe reason).
+    pub fn skipped_candidate(failure: &ProbeFailure) -> Self {
+        Self {
+            provider: Some(failure.provider.clone()),
+            model: Some(failure.model.clone()),
+            reason: Some(failure.reason.as_str().to_owned()),
+            ..Self::new("skipped_candidate")
+        }
+    }
+
+    /// A candidate kept after a transient refresh failure (reason = the transport class).
+    pub fn kept_candidate(kept: &KeptCandidate) -> Self {
+        Self {
+            provider: Some(kept.provider.clone()),
+            model: Some(kept.model.clone()),
+            reason: Some(kept.transport.clone()),
+            ..Self::new("kept_candidate")
+        }
+    }
+
+    fn data(&self) -> Map<String, Value> {
+        let mut data = Map::new();
+        data.insert("action".into(), Value::from(self.action));
+        let fields = [
+            ("provider", &self.provider),
+            ("model", &self.model),
+            ("reason", &self.reason),
+        ];
+        for (key, value) in fields {
+            if let Some(value) = value {
+                data.insert(key.into(), Value::from(value.as_str()));
+            }
+        }
+        if let Some(count) = self.count {
+            data.insert("count".into(), Value::from(count));
+        }
+        data
+    }
+}
+
+/// Writes model-profile records to `<agent dir>/logs/session.log`; never to stderr or stdout.
+pub struct ProfileLog {
+    logger: SessionLogger,
+}
+
+impl ProfileLog {
+    pub fn new(agent_dir: &Path) -> Self {
+        Self {
+            logger: SessionLogger::create(
+                Some(&agent_dir.to_string_lossy()),
+                SessionLoggerOptions {
+                    mirror_to_stderr: Some(false),
+                    ..SessionLoggerOptions::default()
+                },
+            ),
+        }
+    }
+
+    pub fn record(&self, record: &LogRecord) {
+        let data = record.data();
+        match record.action {
+            "applied" | "retired" => self.logger.info(LOG_EVENT, Some(&data)),
+            _ => self.logger.warn(LOG_EVENT, Some(&data)),
+        }
     }
 }
 
@@ -222,16 +344,19 @@ pub trait OutcomeHost {
     /// Whether a UI notification channel exists (false for headless json/print runs).
     fn has_ui(&self) -> bool;
     fn notify(&self, text: &str, kind: NotificationType);
-    fn log(&self, line: &str);
+    fn log(&self, record: &LogRecord);
 }
 
-/// Delivers a report: entry + log line always (a failed append is logged), notification only
+/// Delivers a report: entry + log record always (a failed append is logged), notification only
 /// when the host has a UI.
 pub fn deliver_report(host: &dyn OutcomeHost, report: &OutcomeReport) {
-    if let Err(error) = host.append_entry(report.custom_type, report.details.clone()) {
-        host.log(&format!("cannot record the model profile outcome: {error}"));
+    if host
+        .append_entry(report.custom_type, report.details.clone())
+        .is_err()
+    {
+        host.log(&LogRecord::new("entry_failed"));
     }
-    host.log(&report.text);
+    host.log(&report.log);
     if let Some(kind) = report.notification
         && host.has_ui()
     {
@@ -292,11 +417,18 @@ pub fn notice_for(
                 text.push_str(&format!(" (skipped {})", skipped.join(", ")));
             }
             text.push_str(&tail);
+            let caution = profiles
+                .iter()
+                .find(|p| p.id == *profile)
+                .and_then(|p| p.caution.clone());
+            if let Some(caution) = &caution {
+                text.push_str(&format!(" **{caution}**"));
+            }
             (
                 APPLIED_TYPE,
                 text,
                 json!({"profile": profile, "model": format!("{provider}/{model_id}"), "reasoning": reasoning,
-                       "skipped": skipped, "authFailures": failures_json(failures)}),
+                       "skipped": skipped, "authFailures": failures_json(failures), "caution": caution}),
             )
         }
         ProfileResolution::Unavailable { profile, chain } => (
@@ -419,15 +551,11 @@ fn retired_logged() -> &'static Mutex<HashSet<String>> {
     LOGGED.get_or_init(Mutex::default)
 }
 
-fn log_line(message: &str) {
-    maho_support::log(message, None);
-    maho_ext_api::diagnostic(&format!("[model-profile] {message}"));
-}
-
-/// [`OutcomeHost`] over the extension API and context.
+/// [`OutcomeHost`] over the extension API and context; records go to the session log.
 struct ExtensionOutcomeHost<'a> {
     api: &'a ExtensionApi,
-    ctx: &'a maho_ext_api::ExtensionContext,
+    ctx: &'a ExtensionContext,
+    log: &'a ProfileLog,
 }
 
 impl OutcomeHost for ExtensionOutcomeHost<'_> {
@@ -444,9 +572,97 @@ impl OutcomeHost for ExtensionOutcomeHost<'_> {
     fn notify(&self, text: &str, kind: NotificationType) {
         self.ctx.ui.notify(text, kind);
     }
-    fn log(&self, line: &str) {
-        log_line(line);
+    fn log(&self, record: &LogRecord) {
+        self.log.record(record);
     }
+}
+
+/// Resolves and applies the profile configured in `view` (the merged configuration) for a
+/// session start that passed the gates (§6.7). Outcomes become session entries, UI notifications
+/// when the session has a UI, and records in `<agent dir>/logs/session.log`; nothing is written
+/// to stderr or stdout.
+pub async fn apply_session_profile(sender: &ExtensionApi, ctx: &ExtensionContext, view: &Value) {
+    let log = ProfileLog::new(&ctx.agent_dir);
+    let host = ExtensionOutcomeHost {
+        api: sender,
+        ctx,
+        log: &log,
+    };
+    let configured = view.get("model_profile").and_then(Value::as_str);
+    let model_profiles = view.get("model_profiles");
+    let profiles = merge_profiles(model_profiles);
+    let active = effective_profile(configured, model_profiles);
+    if configured.map(str::trim) == Some(RETIRED_PROFILE_ID)
+        && active.is_none()
+        && retired_logged()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(RETIRED_PROFILE_ID.to_owned())
+    {
+        log.record(&LogRecord::new("retired"));
+    }
+    let available: Vec<String> = ctx
+        .model_registry
+        .get_available()
+        .iter()
+        .map(|m| format!("{}/{}", m.provider, m.id))
+        .collect();
+    let declared = declared_providers(&ctx.agent_dir);
+    let probe = RegistryProbe {
+        registry: Arc::clone(&ctx.model_registry),
+        agent_dir: ctx.agent_dir.clone(),
+    };
+    let outcome = probe_and_resolve_detailed(&probe, |exclusions| match &active {
+        Some(name) => resolve_profile(&profiles, name, &available, exclusions, &declared),
+        None => resolve_default(&profiles, &available, exclusions, &declared),
+    })
+    .await;
+    for kept in &outcome.kept {
+        log.record(&LogRecord::kept_candidate(kept));
+    }
+    let (result, failures) = (outcome.result, outcome.failures);
+    for failure in &failures {
+        log.record(&LogRecord::skipped_candidate(failure));
+    }
+    let rpc = matches!(ctx.mode, ExtensionMode::Rpc);
+    if let ProfileResolution::Resolved {
+        profile,
+        provider,
+        model_id,
+        reasoning,
+        ..
+    } = &result
+    {
+        let Some(model) = ctx.model_registry.find(provider, model_id) else {
+            deliver_report(
+                &host,
+                &registry_missing_report(profile, provider, model_id, rpc),
+            );
+            return;
+        };
+        let failed = |action| LogRecord {
+            provider: Some(provider.clone()),
+            model: Some(model_id.clone()),
+            ..LogRecord::new(action)
+        };
+        match sender.set_session_model(model).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                log.record(&failed("set_model_failed"));
+                return;
+            }
+        }
+        if let Some(level) = thinking_level_for(reasoning.as_deref())
+            && sender.set_session_model_thinking_level(level).is_err()
+        {
+            log.record(&failed("set_thinking_failed"));
+        }
+    }
+    deliver_report(
+        &host,
+        &report_for(&result, &profiles, &failures, rpc, active.is_none()),
+    );
 }
 
 /// The session-start model-profile extension.
@@ -484,96 +700,7 @@ impl Extension for ModelProfileExtension {
                         return Ok(EventResult::None);
                     }
                     let loaded = maho_config::load_native(&ctx.cwd, &maho_config::process_env());
-                    let view = &loaded.view;
-                    let configured = view.get("model_profile").and_then(Value::as_str);
-                    let model_profiles = view.get("model_profiles");
-                    let profiles = merge_profiles(model_profiles);
-                    let active = effective_profile(configured, model_profiles);
-                    if configured.map(str::trim) == Some(RETIRED_PROFILE_ID)
-                        && active.is_none()
-                        && retired_logged()
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(RETIRED_PROFILE_ID.to_owned())
-                    {
-                        log_line(
-                            "the model profile \"recommended\" is retired; using the default lanes",
-                        );
-                    }
-                    let available: Vec<String> = ctx
-                        .model_registry
-                        .get_available()
-                        .iter()
-                        .map(|m| format!("{}/{}", m.provider, m.id))
-                        .collect();
-                    let probe = RegistryProbe {
-                        registry: Arc::clone(&ctx.model_registry),
-                        agent_dir: ctx.agent_dir.clone(),
-                    };
-                    let outcome = probe_and_resolve_detailed(&probe, |exclusions| match &active {
-                        Some(name) => resolve_profile(&profiles, name, &available, exclusions),
-                        None => resolve_default(&profiles, &available, exclusions),
-                    })
-                    .await;
-                    for kept in &outcome.kept {
-                        log_line(&kept.warning_line());
-                    }
-                    let (result, failures) = (outcome.result, outcome.failures);
-                    for failure in &failures {
-                        log_line(&format!(
-                            "skipped {}/{} ({}, {})",
-                            failure.provider,
-                            failure.model,
-                            failure.reason.as_str(),
-                            failure.fingerprint
-                        ));
-                    }
-                    let rpc = matches!(ctx.mode, ExtensionMode::Rpc);
-                    if let ProfileResolution::Resolved {
-                        profile,
-                        provider,
-                        model_id,
-                        reasoning,
-                        ..
-                    } = &result
-                    {
-                        let Some(model) = ctx.model_registry.find(provider, model_id) else {
-                            deliver_report(
-                                &ExtensionOutcomeHost {
-                                    api: &sender,
-                                    ctx: &ctx,
-                                },
-                                &registry_missing_report(profile, provider, model_id, rpc),
-                            );
-                            return Ok(EventResult::None);
-                        };
-                        match sender.set_session_model(model).await {
-                            Ok(true) => {}
-                            Ok(false) => return Ok(EventResult::None),
-                            Err(error) => {
-                                log_line(&format!(
-                                    "cannot set the session model: {}",
-                                    error.message
-                                ));
-                                return Ok(EventResult::None);
-                            }
-                        }
-                        if let Some(level) = thinking_level_for(reasoning.as_deref())
-                            && let Err(error) = sender.set_session_model_thinking_level(level)
-                        {
-                            log_line(&format!(
-                                "cannot set the session thinking level: {}",
-                                error.message
-                            ));
-                        }
-                    }
-                    deliver_report(
-                        &ExtensionOutcomeHost {
-                            api: &sender,
-                            ctx: &ctx,
-                        },
-                        &report_for(&result, &profiles, &failures, rpc, active.is_none()),
-                    );
+                    apply_session_profile(&sender, &ctx, &loaded.view).await;
                     Ok(EventResult::None)
                 })
             }),

@@ -1,11 +1,12 @@
 //! Spec §5 step 1: the optional language-server formatting path.
 use crate::run::{RunOutcome, line_delta};
 use maho_lsp::LspError;
+use maho_lsp::config::ConfigPaths;
 use maho_lsp::edit::apply_text_edits;
 use maho_lsp::tools::LspTools;
 use maho_lsp::types::TextEdit;
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What a language server answered to a formatting request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,12 +22,14 @@ pub enum LspAnswer {
 /// Name shown when the language server formatted the file.
 pub const LSP_FORMATTER_NAME: &str = "language server";
 
-/// Formats a file through a language server.
+/// Formats a file through a language server. `project_trusted` says whether the person trusts
+/// the project in `cwd` (its LSP settings and `node_modules/.bin` apply only then).
 pub trait LspFormat: Send + Sync {
     fn format<'a>(
         &'a self,
         cwd: &'a Path,
         path: &'a Path,
+        project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer>;
 }
 
@@ -45,9 +48,22 @@ impl LspAnswer {
     }
 }
 
-/// `textDocument/formatting` through the shared LSP pool.
+/// `textDocument/formatting` through the shared LSP pool, with the config files of the call's
+/// `cwd` resolved for that project's trust.
 pub struct LspPoolFormatter {
     pub tools: LspTools,
+    /// User config directory holding `lsp-client.json` (mhc's agent dir).
+    pub agent_dir: Option<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl LspPoolFormatter {
+    fn tools_for(&self, cwd: &Path, project_trusted: bool) -> LspTools {
+        self.tools.with_config(
+            ConfigPaths::standard(cwd, self.agent_dir.as_deref(), self.home.as_deref())
+                .with_project_trust(cwd, project_trusted),
+        )
+    }
 }
 
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -62,11 +78,13 @@ fn server_running(tools: &LspTools, cwd: &Path, path: &Path) -> bool {
         return false;
     };
     let root = maho_lsp::tools::find_workspace_root(path);
-    tools
-        .manager
-        .snapshot()
-        .iter()
-        .any(|row| row.root == root && row.server_id == server.id && row.alive && !row.initializing)
+    tools.manager.snapshot().iter().any(|row| {
+        row.root == root
+            && row.server_id == server.id
+            && row.trusted_project == server.trusted_project
+            && row.alive
+            && !row.initializing
+    })
 }
 
 async fn request_format(
@@ -96,12 +114,14 @@ impl LspFormat for LspPoolFormatter {
         &'a self,
         cwd: &'a Path,
         path: &'a Path,
+        project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         Box::pin(async move {
-            if !server_running(&self.tools, cwd, path) {
+            let tools = self.tools_for(cwd, project_trusted);
+            if !server_running(&tools, cwd, path) {
                 return LspAnswer::Unavailable;
             }
-            match request_format(&self.tools, cwd, path).await {
+            match request_format(&tools, cwd, path).await {
                 Err(LspError::ServerLookup(_) | LspError::InvalidPath(_)) => LspAnswer::Unavailable,
                 Err(LspError::Rpc { code, .. }) if code == METHOD_NOT_FOUND => {
                     LspAnswer::Unavailable
@@ -135,6 +155,7 @@ impl LspFormat for NoLsp {
         &'a self,
         _cwd: &'a Path,
         _path: &'a Path,
+        _project_trusted: bool,
     ) -> maho_lsp::hooks::HookFuture<'a, LspAnswer> {
         Box::pin(async { LspAnswer::Unavailable })
     }

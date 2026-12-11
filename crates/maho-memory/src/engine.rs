@@ -1,0 +1,1377 @@
+//! The memory engine's store: which identity a session uses, the git-backed Markdown repository for
+//! it, and the writer lock every change to that repository holds.
+//!
+//! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §1-§3. The layout comes from
+//! [`crate::identity_layout`], linked-worktree resolution from [`crate::git_layout`], the lock from
+//! [`crate::lock_acquire`], and the seed files from [`crate::seeds`]; this module joins them and owns
+//! the git command line.
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::Value;
+
+use crate::git_layout::{GitEntryKind, GitLayoutProbe, resolve_linked_worktree_source};
+use crate::git_status::StatusEntry;
+use crate::identity_layout::{MemoryIdentityPaths, build_identity_paths};
+use crate::lock_acquire::{AcquireError, Liveness, LocalHost, release, try_acquire};
+use crate::lock_record::{CreateLockRecordOptions, LockHost, LockRecord, create_lock_record};
+use crate::store::sha256_hex;
+
+/// Set by a lane for the children it starts; a process with it set runs no engine (§1).
+pub const LANE_ENV: &str = "MHC_MEMORY_LANE";
+/// The custom entry type that records a session's identity.
+pub const BINDING_ENTRY_TYPE: &str = "memory-binding";
+/// The binding type earlier builds wrote; read for compatibility, never written.
+pub const LEGACY_BINDING_ENTRY_TYPE: &str = "senpi-memory.session-binding";
+/// Subject of the commit that seeds a new store.
+pub const SEED_COMMIT_SUBJECT: &str = "chore(memory): seed a new memory store";
+/// Files larger than this are listed by name only and never read into a prompt.
+pub const MAX_PROJECTED_FILE_BYTES: u64 = 256 * 1024;
+
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITER_LOCK_WAIT: Duration = Duration::from_secs(5);
+const WRITER_LOCK_STEP: Duration = Duration::from_millis(25);
+const SAFE_ID_MAX: usize = 48;
+
+/// Whether this process may run the engine: not a lane child.
+pub fn lane_child(env: &BTreeMap<String, String>) -> bool {
+    env.get(LANE_ENV)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Whether a `git` executable runs here.
+pub fn git_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The filesystem-safe form of an identity (§2.2).
+pub fn safe_form(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending = false;
+    for ch in raw.to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '.' | '_' | '-') {
+            if pending {
+                out.push('-');
+            }
+            pending = false;
+            out.push(ch);
+        } else {
+            pending = true;
+        }
+    }
+    if pending {
+        out.push('-');
+    }
+    let trim = |text: &str| text.trim_matches(['-', '.']).to_owned();
+    let trimmed = trim(&out);
+    let cut = trim(&trimmed.chars().take(SAFE_ID_MAX).collect::<String>());
+    if cut.is_empty() || cut == "." || cut == ".." {
+        "agent".to_owned()
+    } else {
+        cut
+    }
+}
+
+/// Reads the real filesystem for linked-worktree resolution.
+pub struct FsLayoutProbe;
+
+impl GitLayoutProbe for FsLayoutProbe {
+    fn entry_kind(&self, path: &Path) -> Option<GitEntryKind> {
+        let metadata = std::fs::metadata(path).ok()?;
+        if metadata.is_dir() {
+            Some(GitEntryKind::Directory)
+        } else if metadata.is_file() {
+            Some(GitEntryKind::File)
+        } else {
+            None
+        }
+    }
+
+    fn read_text(&self, path: &Path) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        path.canonicalize().ok()
+    }
+}
+
+/// The identity derived from a working directory (§2.1 step 2) when `memory.auto_identity` is
+/// unset: the identity existing stores carry, so a linked worktree root keeps the hash of its main
+/// checkout path with a trailing separator.
+pub fn derive_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.legacy_hash_source.clone())
+}
+
+/// The identity for an explicit `memory.auto_identity: "git"`: a linked worktree resolves to the
+/// same identity as its main checkout reached directly.
+pub fn derive_git_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.hash_source.clone())
+}
+
+fn derive_with(
+    cwd: &Path,
+    probe: &dyn GitLayoutProbe,
+    hashed: fn(&crate::git_layout::LinkedWorktreeSource) -> PathBuf,
+) -> String {
+    let (hash_source, slug_source) = match resolve_linked_worktree_source(cwd, probe) {
+        Some(source) => (hashed(&source), source.slug_source),
+        None => {
+            let name = cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (cwd.to_path_buf(), name)
+        }
+    };
+    let hash: String = sha256_hex(&hash_source.to_string_lossy())
+        .chars()
+        .take(8)
+        .collect();
+    format!("{}-{hash}", safe_form(&slug_source))
+}
+
+/// The identity derived from the working directory itself, without following a linked worktree
+/// to its main checkout (`memory.auto_identity: "path"`).
+pub fn derive_path_identity(cwd: &Path) -> String {
+    let name = cwd
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let hash: String = sha256_hex(&cwd.to_string_lossy()).chars().take(8).collect();
+    format!("{}-{hash}", safe_form(&name))
+}
+
+/// The identity a session in `cwd` uses when it has no binding (§2.1).
+pub fn identity_for(view: &Value, cwd: &Path) -> String {
+    identity_with(view, cwd, &FsLayoutProbe)
+}
+
+/// [`identity_for`] with an explicit layout probe.
+///
+/// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
+/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` resolves a
+/// linked worktree to its main checkout's identity, and an unset key keeps the identity linked
+/// worktrees had before the key existed ([`derive_identity`]).
+pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    match view.pointer("/memory/agent").and_then(Value::as_str) {
+        Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
+        _ => match view
+            .pointer("/memory/auto_identity")
+            .and_then(Value::as_str)
+        {
+            Some("path") => derive_path_identity(cwd),
+            Some("git") => derive_git_identity(cwd, probe),
+            _ => derive_identity(cwd, probe),
+        },
+    }
+}
+
+/// The config view the engine reads: `view` without the schema default of
+/// `memory.auto_identity` unless one of the loaded `layers` sets the key explicitly, so an unset key
+/// keeps the identity existing users already have.
+pub fn engine_view<'a>(view: &Value, layers: impl IntoIterator<Item = &'a Value>) -> Value {
+    let explicit = layers
+        .into_iter()
+        .any(|layer| layer.pointer("/memory/auto_identity").is_some());
+    let mut view = view.clone();
+    if !explicit && let Some(memory) = view.get_mut("memory").and_then(Value::as_object_mut) {
+        memory.remove("auto_identity");
+    }
+    view
+}
+
+/// The engine's config view for `cwd`: the loaded view through [`engine_view`]. Every surface that
+/// derives an identity (the session, `mhc memory status`, the memory MCP server, the panel status)
+/// reads it this way, so they agree on which store a directory uses.
+pub fn load_engine_view(cwd: &Path, env: &maho_config::Env) -> Value {
+    let loaded = maho_config::load_native(cwd, env);
+    engine_view(&loaded.view, loaded.layers.iter().map(|layer| &layer.value))
+}
+
+/// The `memory` config with the identity's `memory.agents.<id>` overrides merged in (§2.3).
+#[derive(Clone, Debug, Default)]
+pub struct EngineConfig {
+    memory: Value,
+    categories: Value,
+}
+
+fn merge(base: &mut Value, overlay: &Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merge(existing, value);
+                    }
+                    _ => {
+                        base.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay.clone(),
+    }
+}
+
+impl EngineConfig {
+    pub fn for_identity(view: &Value, identity: &str) -> Self {
+        let mut memory = view.get("memory").cloned().unwrap_or(Value::Null);
+        if !memory.is_object() {
+            memory = Value::Object(serde_json::Map::new());
+        }
+        if let Some(overlay) = view
+            .pointer("/memory/agents")
+            .and_then(|agents| agents.get(identity))
+        {
+            merge(&mut memory, overlay);
+        }
+        Self {
+            memory,
+            categories: view.get("categories").cloned().unwrap_or(Value::Null),
+        }
+    }
+
+    fn get(&self, pointer: &str) -> Option<&Value> {
+        self.memory.pointer(pointer)
+    }
+
+    /// A boolean under `memory`; `pointer` is relative, like `/facts/enabled`.
+    pub fn flag(&self, pointer: &str, default: bool) -> bool {
+        self.get(pointer)
+            .and_then(Value::as_bool)
+            .unwrap_or(default)
+    }
+
+    pub fn number(&self, pointer: &str, default: u64) -> u64 {
+        self.get(pointer).and_then(Value::as_u64).unwrap_or(default)
+    }
+
+    pub fn text(&self, pointer: &str) -> Option<String> {
+        self.get(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// The model references of category `name`, primary first: the configured models, then the
+    /// candidates of a built-in category's delegation lane (the built-in `quick` runs on the fast
+    /// lane even when nothing is configured).
+    pub fn category_candidates(&self, name: &str) -> Vec<String> {
+        let view = serde_json::json!({ "categories": self.categories });
+        maho_task::models::category_models(Some(&view), name)
+    }
+
+    /// `categories.<name>.model`, or the first of `categories.<name>.models`.
+    pub fn category_model(&self, name: &str) -> Option<String> {
+        let category = self.categories.get(name)?;
+        let first = category
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|models| models.first())
+            .and_then(|entry| {
+                entry
+                    .as_str()
+                    .or_else(|| entry.get("model").and_then(Value::as_str))
+            });
+        first
+            .or_else(|| category.get("model").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned)
+    }
+}
+
+/// The identity a binding entry names, newest first, when it may still be used (§2.4).
+pub fn bound_identity<'a>(
+    entries: impl DoubleEndedIterator<Item = &'a Value>,
+    root: &Path,
+) -> Option<String> {
+    for entry in entries.rev() {
+        if entry.get("type").and_then(Value::as_str) != Some("custom") {
+            continue;
+        }
+        let kind = entry.get("customType").and_then(Value::as_str);
+        if kind != Some(BINDING_ENTRY_TYPE) && kind != Some(LEGACY_BINDING_ENTRY_TYPE) {
+            continue;
+        }
+        let identity = entry.pointer("/data/identity").and_then(Value::as_str)?;
+        let usable =
+            safe_form(identity) == identity && build_identity_paths(root, identity).repo.is_dir();
+        return usable.then(|| identity.to_owned());
+    }
+    None
+}
+
+/// The data of a new `memory-binding` entry.
+pub fn binding_data(store: &MemoryStore, now_ms: i64) -> Value {
+    serde_json::json!({
+        "identity": store.identity,
+        "repoPathHash": sha256_hex(&store.paths.repo.to_string_lossy()),
+        "boundAt": now_ms,
+    })
+}
+
+/// What one git command printed.
+#[derive(Debug)]
+pub struct GitOutput {
+    pub success: bool,
+    /// The exit code, when the process exited normally.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+impl GitOutput {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// The first line of stderr, for a failure report.
+    pub fn reason(&self) -> String {
+        self.stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("git failed")
+            .to_owned()
+    }
+}
+
+/// Run git in `dir` with no prompt, no pager and the user's hooks disabled, killed after `timeout`.
+pub fn run_git(
+    dir: &Path,
+    hooks: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    let mut command = Command::new("git");
+    command
+        .arg("--no-pager")
+        .arg("-c")
+        .arg(format!("core.hooksPath={}", hooks.display()))
+        .arg("-c")
+        .arg("core.quotePath=true")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("git {}: {error}", args.first().unwrap_or(&"")))?;
+    let input = stdin.map(<[u8]>::to_vec);
+    let mut child_stdin = child.stdin.take();
+    let writer = std::thread::spawn(move || {
+        if let (Some(pipe), Some(bytes)) = (child_stdin.as_mut(), input) {
+            let _ignored = pipe.write_all(&bytes);
+        }
+    });
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ignored = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ignored = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    });
+    let status = match wait_timeout::ChildExt::wait_timeout(&mut child, timeout) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let _ignored = child.kill();
+            let _ignored = child.wait();
+            return Err(format!(
+                "git {} timed out after {}s",
+                args.first().unwrap_or(&""),
+                timeout.as_secs()
+            ));
+        }
+        Err(error) => return Err(format!("git: {error}")),
+    };
+    let _ignored = writer.join();
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(GitOutput {
+        success: status.success(),
+        code: status.code(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
+/// Whether `path` names memory content (§4.1): the union of the content homes.
+pub fn is_content_path(path: &str) -> bool {
+    if path.contains(['\n', '\r']) {
+        return false;
+    }
+    if let Some(rest) = path.strip_prefix("skills/") {
+        return rest
+            .strip_suffix("/SKILL.md")
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'));
+    }
+    ["system/", "notes/", "people/", "project/", "reference/"]
+        .iter()
+        .any(|home| {
+            path.strip_prefix(home)
+                .is_some_and(|rest| rest.len() > 3 && rest.ends_with(".md"))
+        })
+}
+
+/// One committed content file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedFile {
+    pub path: String,
+    pub bytes: u64,
+    /// `None` when the file is over [`MAX_PROJECTED_FILE_BYTES`].
+    pub content: Option<String>,
+}
+
+/// The paths a write touched, and the git commit that recorded them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    pub sha: String,
+    pub paths: Vec<String>,
+}
+
+/// One identity's store: `repo/` plus its `runtime/` directories.
+#[derive(Clone, Debug)]
+pub struct MemoryStore {
+    pub identity: String,
+    pub paths: MemoryIdentityPaths,
+}
+
+impl MemoryStore {
+    pub fn new(root: &Path, identity: &str) -> Self {
+        Self {
+            identity: identity.to_owned(),
+            paths: build_identity_paths(root, identity),
+        }
+    }
+
+    pub(crate) fn hooks_dir(&self) -> PathBuf {
+        self.paths.runtime.join("no-hooks")
+    }
+
+    /// Run git in `dir` (the repo or one of its worktrees) with the engine's settings.
+    pub fn git_in(&self, dir: &Path, args: &[&str]) -> Result<GitOutput, String> {
+        run_git(dir, &self.hooks_dir(), args, None, GIT_TIMEOUT)
+    }
+
+    pub fn git(&self, args: &[&str]) -> Result<GitOutput, String> {
+        self.git_in(&self.paths.repo, args)
+    }
+
+    /// Run git and require success.
+    pub fn git_ok(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
+        let output = self.git_in(dir, args)?;
+        if output.success {
+            Ok(output.text())
+        } else {
+            Err(format!(
+                "git {}: {}",
+                args.first().unwrap_or(&""),
+                output.reason()
+            ))
+        }
+    }
+
+    /// Make the store usable; idempotent (§3.1). Returns whether it seeded a new store.
+    pub fn open(&self) -> Result<bool, String> {
+        self.prepare()?;
+        if self.head().is_some() {
+            return Ok(false);
+        }
+        let guard = self.writer_lock("memory-seed")?;
+        self.seed(&guard)
+    }
+
+    /// Create the store's directories and the repository with its local identity.
+    fn prepare(&self) -> Result<(), String> {
+        let directories = [
+            &self.paths.repo,
+            &self.paths.locks,
+            &self.paths.reflection,
+            &self.paths.reflection_sessions,
+            &self.paths.worktrees,
+            &self.paths.push_queue,
+            &self.paths.facts_queue,
+            &self.paths.recall_ledger,
+        ];
+        for directory in directories {
+            std::fs::create_dir_all(directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+        }
+        std::fs::create_dir_all(self.hooks_dir()).map_err(|error| error.to_string())?;
+        let inside = self
+            .git(&["rev-parse", "--is-inside-work-tree"])
+            .is_ok_and(|output| output.success && output.text().trim() == "true");
+        let top_is_repo = self
+            .git(&["rev-parse", "--show-toplevel"])
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| PathBuf::from(output.text().trim()).canonicalize().ok())
+            == self.paths.repo.canonicalize().ok();
+        if !inside || !top_is_repo {
+            self.git_ok(&self.paths.repo, &["init", "-q"])?;
+        }
+        let email = format!("{}@mhc.local", self.identity);
+        for (key, value) in [
+            ("user.name", "mhc memory"),
+            ("user.email", email.as_str()),
+            ("commit.gpgsign", "false"),
+        ] {
+            let present = self
+                .git(&["config", "--local", "--get", key])
+                .is_ok_and(|output| output.success);
+            if !present {
+                self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`MemoryStore::open`] for a caller that already holds the writer lock (`/memfs reset`
+    /// replaces the repository and seeds the new one in one critical section).
+    pub fn open_holding(&self, writer: &WriterGuard) -> Result<bool, String> {
+        self.prepare()?;
+        if self.head().is_some() {
+            return Ok(false);
+        }
+        self.seed(writer)
+    }
+
+    /// Write and commit the seed files; the writer lock is held by the caller.
+    fn seed(&self, _writer: &WriterGuard) -> Result<bool, String> {
+        let mut written = Vec::new();
+        for seed in crate::seeds::default_seed_files() {
+            let target = self.paths.repo.join(&seed.relative_path);
+            if target.exists() {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(&target, &seed.content).map_err(|error| error.to_string())?;
+            written.push(seed.relative_path);
+        }
+        Ok(self.commit_paths(&written, SEED_COMMIT_SUBJECT)?.is_some())
+    }
+
+    /// The commit `HEAD` names, or `None` before the first commit.
+    pub fn head(&self) -> Option<String> {
+        self.git(&["rev-parse", "--verify", "-q", "HEAD"])
+            .ok()
+            .filter(|output| output.success)
+            .map(|output| output.text().trim().to_owned())
+    }
+
+    /// Stage exactly `paths` and commit them; `None` when nothing changed (§3.4).
+    ///
+    /// The caller holds the writer lock.
+    pub fn commit_paths(&self, paths: &[String], message: &str) -> Result<Option<String>, String> {
+        self.commit_paths_in(&self.paths.repo, paths, message)
+    }
+
+    pub fn commit_paths_in(
+        &self,
+        dir: &Path,
+        paths: &[String],
+        message: &str,
+    ) -> Result<Option<String>, String> {
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        let mut add = vec!["add", "-A", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        self.git_ok(dir, &add)?;
+        let mut staged = vec!["diff", "--cached", "--quiet", "--"];
+        staged.extend(paths.iter().map(String::as_str));
+        if self.git_in(dir, &staged)?.success {
+            return Ok(None);
+        }
+        let mut commit = vec!["commit", "-q", "--no-verify", "-m", message, "--"];
+        commit.extend(paths.iter().map(String::as_str));
+        self.git_ok(dir, &commit)?;
+        Ok(Some(
+            self.git_ok(dir, &["rev-parse", "HEAD"])?.trim().to_owned(),
+        ))
+    }
+
+    /// Every committed content file at `HEAD`, read with `ls-tree` and `cat-file --batch` (§4.1).
+    pub fn committed_files(&self) -> Result<Vec<CommittedFile>, String> {
+        if self.head().is_none() {
+            return Ok(Vec::new());
+        }
+        let listing = self.git_ok(&self.paths.repo, &["ls-tree", "-r", "-z", "-l", "HEAD"])?;
+        let sizes: BTreeMap<String, u64> = crate::git_tree::parse_ls_tree_sized(&listing)
+            .into_iter()
+            .map(|entry| (entry.path, entry.bytes))
+            .collect();
+        let blobs: Vec<_> = crate::git_tree::parse_ls_tree_blobs(&listing)
+            .into_iter()
+            .filter(|blob| is_content_path(&blob.path))
+            .collect();
+        let wanted: Vec<&str> = blobs
+            .iter()
+            .filter(|blob| sizes.get(&blob.path).copied().unwrap_or(0) <= MAX_PROJECTED_FILE_BYTES)
+            .map(|blob| blob.oid.as_str())
+            .collect();
+        let mut input = wanted.join("\n");
+        input.push('\n');
+        let contents = if wanted.is_empty() {
+            BTreeMap::new()
+        } else {
+            let output = run_git(
+                &self.paths.repo,
+                &self.hooks_dir(),
+                &["cat-file", "--batch"],
+                Some(input.as_bytes()),
+                GIT_TIMEOUT,
+            )?;
+            if !output.success {
+                return Err(format!("git cat-file: {}", output.reason()));
+            }
+            crate::git_tree::parse_cat_file_batch(&output.stdout)
+                .map_err(|error| error.to_string())?
+        };
+        Ok(blobs
+            .into_iter()
+            .map(|blob| {
+                let bytes = sizes.get(&blob.path).copied().unwrap_or(0);
+                CommittedFile {
+                    content: (bytes <= MAX_PROJECTED_FILE_BYTES)
+                        .then(|| contents.get(&blob.oid).cloned())
+                        .flatten(),
+                    path: blob.path,
+                    bytes,
+                }
+            })
+            .collect())
+    }
+
+    /// The committed bytes of one path, when it exists at `HEAD`.
+    pub fn committed_text(&self, path: &str) -> Option<String> {
+        self.head()?;
+        self.git(&["show", &format!("HEAD:{path}")])
+            .ok()
+            .filter(|output| output.success)
+            .map(|output| output.text())
+    }
+
+    /// `git status` of the repository (or a worktree of it).
+    pub fn status_in(&self, dir: &Path, paths: &[String]) -> Result<Vec<StatusEntry>, String> {
+        let mut args = vec!["status", "--porcelain=v1", "--untracked-files=all"];
+        if !paths.is_empty() {
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+        }
+        let text = self.git_ok(dir, &args)?;
+        crate::git_status::parse(&text).map_err(|error| error.to_string())
+    }
+
+    /// Every content file in the working tree, with its text.
+    pub fn working_files(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        collect_markdown(&self.paths.repo, &self.paths.repo, &mut out);
+        out.sort();
+        out
+    }
+
+    /// Take the writer lock, waiting up to 5 s for a live holder (§3.3).
+    pub fn writer_lock(&self, purpose: &str) -> Result<WriterGuard, String> {
+        acquire_lock(
+            &crate::locks::memory_writer_lock_path(&self.paths.locks),
+            purpose,
+            WRITER_LOCK_WAIT,
+        )
+    }
+
+    fn push_state_path(&self) -> PathBuf {
+        self.paths.push_queue.join("state.json")
+    }
+
+    /// The last push failure (sync remote or memory-repository mirror), until a later push of the
+    /// same target succeeds.
+    pub fn push_failure(&self) -> Option<String> {
+        std::fs::read_to_string(self.push_state_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|state| state.get("reason")?.as_str().map(str::to_owned))
+            .or_else(|| crate::mirror::failure(self))
+    }
+
+    /// Push the current branch in the background after an engine commit (§3.5), and the
+    /// memory-repository mirror when one is configured. Returns the push threads, which a
+    /// short-lived process (the memory MCP server) joins before it exits; a session ignores them.
+    pub fn push_in_background(&self, config: &EngineConfig) -> Vec<std::thread::JoinHandle<()>> {
+        let mut pushes = Vec::new();
+        if crate::mirror::url(self).is_some() {
+            let store = self.clone();
+            pushes.push(std::thread::spawn(move || {
+                if let Err(error) = crate::mirror::push(&store) {
+                    warn(&format!("memory repository push: {error}"));
+                }
+            }));
+        }
+        if !config.flag("/sync/enabled", true) {
+            return pushes;
+        }
+        let remote = config.text("/sync/remote").or_else(|| {
+            self.git(&["remote", "get-url", "origin"])
+                .ok()
+                .filter(|output| output.success)
+                .map(|_| "origin".to_owned())
+        });
+        let Some(remote) = remote else {
+            return pushes;
+        };
+        let store = self.clone();
+        pushes.push(std::thread::spawn(move || store.push_now(&remote)));
+        pushes
+    }
+
+    fn push_now(&self, remote: &str) {
+        let outcome = run_git(
+            &self.paths.repo,
+            &self.hooks_dir(),
+            &["push", "-q", remote, "HEAD"],
+            None,
+            PUSH_TIMEOUT,
+        );
+        let failure = match outcome {
+            Ok(output) if output.success => None,
+            Ok(output) => Some(output.reason()),
+            Err(error) => Some(error),
+        };
+        let path = self.push_state_path();
+        match failure {
+            None => {
+                let _ignored = std::fs::remove_file(path);
+            }
+            Some(reason) => {
+                let _ignored =
+                    std::fs::write(path, serde_json::json!({ "reason": reason }).to_string());
+            }
+        }
+    }
+
+    /// Commits on the current branch the upstream does not have; 0 without an upstream.
+    pub fn ahead_count(&self) -> usize {
+        self.git(&["rev-list", "--count", "@{upstream}..HEAD"])
+            .ok()
+            .filter(|output| output.success)
+            .and_then(|output| output.text().trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// Append one receipt line to `runtime/receipts.jsonl`.
+    pub fn append_receipt(&self, receipt: &crate::receipts::Receipt) {
+        let path = crate::receipts::receipts_path(&self.paths.runtime);
+        let line = format!("{}\n", receipt.to_line());
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(line.as_bytes()));
+        if let Err(error) = written {
+            crate::engine::warn(&format!("memory receipt {}: {error}", path.display()));
+        }
+    }
+}
+
+fn collect_markdown(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if entry.file_name() != ".git" {
+                collect_markdown(root, &path, out);
+            }
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if !kind.is_file() || !is_content_path(&relative) {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            out.push((relative, text));
+        }
+    }
+}
+
+/// One user or assistant message of a session, text only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Turn {
+    pub id: String,
+    pub role: String,
+    pub text: String,
+}
+
+fn message_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The user and assistant text of session entries (full entry lines), in order.
+pub fn conversation_turns(entries: &[Value]) -> Vec<Turn> {
+    entries
+        .iter()
+        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|entry| {
+            let message = entry.get("message")?;
+            let role = message.get("role").and_then(Value::as_str)?;
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            let text = message_text(message.get("content").unwrap_or(&Value::Null));
+            (!text.trim().is_empty()).then(|| Turn {
+                id: entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                role: role.to_owned(),
+                text,
+            })
+        })
+        .collect()
+}
+
+/// The newest turns whose text fits `max_chars` together, oldest first.
+pub fn newest_within(turns: &[Turn], max_chars: usize) -> Vec<Turn> {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for turn in turns.iter().rev() {
+        let size = turn.text.chars().count() + turn.role.len() + 4;
+        if used + size > max_chars {
+            break;
+        }
+        used += size;
+        kept.push(turn.clone());
+    }
+    kept.reverse();
+    kept
+}
+
+/// Render turns as a plain transcript.
+pub fn render_turns(turns: &[Turn]) -> String {
+    turns
+        .iter()
+        .map(|turn| format!("[{}]\n{}\n", turn.role, turn.text.trim_end()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Read a session file (`*.jsonl`): its id and its entry lines.
+pub fn read_session_file(path: &Path) -> Option<(String, Vec<Value>)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let header = lines.next()?;
+    let id = header.get("id").and_then(Value::as_str)?.to_owned();
+    Some((id, lines.collect()))
+}
+
+/// The identity line `/memory status` and `mhc memory status` print first.
+pub fn status_line(root: &Path, view: &Value, cwd: &Path) -> String {
+    if lane_child(&std::env::vars().collect()) {
+        return "Memory engine: off in a memory lane child".to_owned();
+    }
+    if !git_available() {
+        return "Memory engine: off (git is not available)".to_owned();
+    }
+    let identity = identity_for(view, cwd);
+    let store = MemoryStore::new(root, &identity);
+    if !store.paths.repo.join(".git").exists() {
+        return format!(
+            "Memory engine: {identity} at {} (not created yet)",
+            store.paths.repo.display()
+        );
+    }
+    let head = store.head().map_or_else(
+        || "no commits".to_owned(),
+        |sha| sha.chars().take(8).collect(),
+    );
+    let dirty = store
+        .status_in(&store.paths.repo, &[])
+        .map_or(0, |e| e.len());
+    format!(
+        "Memory engine: {identity} at {} (HEAD {head}, {dirty} uncommitted)",
+        store.paths.repo.display()
+    )
+}
+
+/// A diagnostic line for failures that have no user-facing surface.
+pub fn warn(message: &str) {
+    maho_ext_api::diagnostic(message);
+}
+
+/// The current instant as `2026-11-11T10:00:00.000Z`.
+pub fn now_iso() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// Same host, and a live process whose start token matches the record.
+struct HostLiveness;
+
+impl Liveness for HostLiveness {
+    fn is_alive(&self, record: &LockRecord) -> bool {
+        use crate::stale_holder::{
+            ProcessLiveness, ReflectionLockProbe, SystemReflectionLockProbe,
+        };
+        match SystemReflectionLockProbe.pid_liveness(record.pid) {
+            ProcessLiveness::Dead => false,
+            ProcessLiveness::Unknown => true,
+            ProcessLiveness::Alive => {
+                record.process_start == "unavailable"
+                    || crate::host_identity::SystemLockHost
+                        .process_start(record.pid)
+                        .is_none_or(|start| start == record.process_start)
+            }
+        }
+    }
+}
+
+struct ThisHost;
+
+impl LocalHost for ThisHost {
+    fn hostname(&self) -> String {
+        crate::host_identity::hostname()
+    }
+}
+
+/// A held file lock, released on drop.
+pub struct WriterGuard {
+    path: PathBuf,
+    nonce: String,
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let _ignored = release(&self.path, &self.nonce);
+    }
+}
+
+/// Take the first free of `count` machine-wide slot locks `<dir>/slot-<k>.lock` without waiting;
+/// `None` when every slot has a live holder. Dead holders are reclaimed by [`try_acquire`].
+pub fn take_slot(dir: &Path, count: u64, purpose: &str) -> Option<WriterGuard> {
+    std::fs::create_dir_all(dir).ok()?;
+    (0..count.max(1)).find_map(|slot| {
+        acquire_lock(
+            &dir.join(format!("slot-{slot}.lock")),
+            purpose,
+            Duration::ZERO,
+        )
+        .ok()
+    })
+}
+
+impl MemoryStore {
+    /// The memory root this store lives under (`<root>/agents/<id>`).
+    pub fn memory_root(&self) -> PathBuf {
+        self.paths
+            .root
+            .parent()
+            .and_then(Path::parent)
+            .map_or_else(|| self.paths.root.clone(), Path::to_path_buf)
+    }
+}
+
+/// Run blocking file and git work on tokio's blocking pool, so an event handler or a wake future
+/// does not hold up an async worker thread for the length of a git call.
+pub async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| format!("background task failed: {error}"))
+}
+
+/// Run blocking `work` from synchronous code that may sit on an async worker: on a multi-thread
+/// runtime the worker hands its other tasks off while `work` runs; elsewhere (no runtime, or a
+/// current-thread runtime that cannot do that) it runs inline.
+pub fn blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
+    }
+}
+
+/// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
+pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let record = create_lock_record(
+            &crate::host_identity::SystemLockHost,
+            purpose,
+            CreateLockRecordOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        match try_acquire(path, &record, &HostLiveness, &ThisHost, SystemTime::now()) {
+            Ok(()) => {
+                return Ok(WriterGuard {
+                    path: path.to_path_buf(),
+                    nonce: record.nonce,
+                });
+            }
+            Err(AcquireError::Contention(contention)) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("memory is busy: {contention}"));
+                }
+                // A cross-process file lock has no wake-up signal; a short bounded retry is the
+                // only way to wait for another process to release it.
+                std::thread::sleep(WRITER_LOCK_STEP);
+            }
+            Err(AcquireError::Io(error)) => return Err(format!("memory lock: {error}")),
+        }
+    }
+}
+
+/// Write through a temp file and rename, so a reader sees the old file or the new one.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temp = path.with_extension(format!("tmp-{}", crate::random_ids::random_id()));
+    std::fs::write(&temp, bytes)
+        .and_then(|()| std::fs::rename(&temp, path))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Restore files to the bytes they had (or their absence).
+pub fn restore_snapshot(repo: &Path, snapshot: &BTreeMap<String, Option<Vec<u8>>>) {
+    for (path, bytes) in snapshot {
+        let target = repo.join(path);
+        let outcome = match bytes {
+            Some(bytes) => target
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&target, bytes)),
+            None => match std::fs::remove_file(&target) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(error) = outcome {
+            warn(&format!("memory restore {}: {error}", target.display()));
+        }
+    }
+}
+
+/// Snapshot the current bytes of `paths`.
+pub fn snapshot_files(repo: &Path, paths: &BTreeSet<String>) -> BTreeMap<String, Option<Vec<u8>>> {
+    paths
+        .iter()
+        .map(|path| (path.clone(), std::fs::read(repo.join(path)).ok()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identities_match_existing_stores() {
+        let probe = FsLayoutProbe;
+        assert_eq!(
+            derive_identity(Path::new("/home/projects/mhc"), &probe),
+            "mhc-e1e16759"
+        );
+        assert_eq!(
+            derive_identity(Path::new("/home/indo/piratetalk"), &probe),
+            "piratetalk-900010b4"
+        );
+        assert_eq!(derive_identity(Path::new("/tmp"), &probe), "tmp-e9671acd");
+        assert_eq!(derive_identity(Path::new("/"), &probe), "agent-8a5edab2");
+    }
+
+    #[tokio::test]
+    async fn blocking_work_runs_off_the_calling_worker() {
+        let caller = std::thread::current().id();
+        let worker = off_worker(|| std::thread::current().id())
+            .await
+            .expect("blocking pool");
+        assert_ne!(worker, caller);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_in_place_runs_on_a_multi_thread_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
+    #[test]
+    fn blocking_in_place_runs_inline_without_a_runtime() {
+        assert_eq!(blocking_in_place(|| 7), 7);
+    }
+
+    #[test]
+    fn a_configured_agent_name_is_made_safe() {
+        let view = serde_json::json!({"memory": {"agent": "My Agent"}});
+        assert_eq!(
+            identity_for(&view, Path::new("/home/projects/mhc")),
+            "my-agent"
+        );
+        let auto = serde_json::json!({"memory": {"agent": "auto"}});
+        assert_eq!(
+            identity_for(&auto, Path::new("/home/projects/mhc")),
+            "mhc-e1e16759"
+        );
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[test]
+    fn auto_identity_path_keeps_a_linked_worktree_apart_and_git_joins_it_to_main() {
+        let dir = tempfile::tempdir().expect("dir");
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(&main).expect("main");
+        git(&main, &["init", "-q"]);
+        git(
+            &main,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let feat = dir.path().join("feat");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                &feat.to_string_lossy(),
+            ],
+        );
+        let path_view = serde_json::json!({"memory": {"auto_identity": "path"}});
+        let git_view = serde_json::json!({"memory": {"auto_identity": "git"}});
+        let unset = serde_json::json!({"memory": {}});
+        let on_feat_path = identity_for(&path_view, &feat);
+        let on_feat_git = identity_for(&git_view, &feat);
+        assert_eq!(on_feat_path, derive_path_identity(&feat));
+        assert!(on_feat_path.starts_with("feat-"), "{on_feat_path}");
+        assert_eq!(on_feat_git, identity_for(&git_view, &main));
+        assert_ne!(on_feat_path, on_feat_git);
+        // An unset key keeps the identity existing stores were created under: the main checkout
+        // path with the trailing separator `Path::join("")` leaves.
+        let real_main = main.canonicalize().expect("main");
+        let legacy_hash: String = sha256_hex(&real_main.join("").to_string_lossy())
+            .chars()
+            .take(8)
+            .collect();
+        let main_name = main
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let on_feat_unset = identity_for(&unset, &feat);
+        assert_eq!(
+            on_feat_unset,
+            format!("{}-{legacy_hash}", safe_form(&main_name))
+        );
+        assert_ne!(on_feat_unset, on_feat_git);
+        assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
+    }
+
+    #[test]
+    fn the_schema_default_of_auto_identity_is_dropped_unless_a_layer_sets_it() {
+        let view = serde_json::json!({"memory": {"auto_identity": "path", "enabled": true}});
+        let silent = serde_json::json!({"memory": {"enabled": true}});
+        let stripped = engine_view(&view, [&silent]);
+        assert_eq!(stripped.pointer("/memory/auto_identity"), None);
+        assert_eq!(
+            stripped.pointer("/memory/enabled"),
+            Some(&Value::Bool(true))
+        );
+        let explicit = serde_json::json!({"memory": {"auto_identity": "path"}});
+        let kept = engine_view(&view, [&silent, &explicit]);
+        assert_eq!(
+            kept.pointer("/memory/auto_identity")
+                .and_then(Value::as_str),
+            Some("path")
+        );
+    }
+
+    #[test]
+    fn safe_form_collapses_trims_and_falls_back() {
+        assert_eq!(safe_form("  Hello, World!! "), "hello-world");
+        assert_eq!(safe_form("..."), "agent");
+        assert_eq!(safe_form(""), "agent");
+        assert_eq!(safe_form(&"a".repeat(60)).len(), SAFE_ID_MAX);
+        assert_eq!(safe_form("x.y_z-1"), "x.y_z-1");
+    }
+
+    #[test]
+    fn per_identity_overrides_merge_key_by_key() {
+        let view = serde_json::json!({"memory": {
+            "facts": {"enabled": true, "debounce_settles": 4},
+            "agents": {"me": {"facts": {"debounce_settles": 2}}}
+        }});
+        let config = EngineConfig::for_identity(&view, "me");
+        assert!(config.flag("/facts/enabled", false));
+        assert_eq!(config.number("/facts/debounce_settles", 0), 2);
+        let other = EngineConfig::for_identity(&view, "other");
+        assert_eq!(other.number("/facts/debounce_settles", 0), 4);
+    }
+
+    #[test]
+    fn content_paths_are_the_union_of_homes() {
+        for path in [
+            "system/persona.md",
+            "notes/x.md",
+            "project/a/b.md",
+            "people/p/card.md",
+            "reference/self/observations.md",
+            "skills/s/SKILL.md",
+        ] {
+            assert!(is_content_path(path), "{path}");
+        }
+        for path in [
+            "README.md",
+            "notes/x.txt",
+            "skills/SKILL.md",
+            "skills/a/b/SKILL.md",
+        ] {
+            assert!(!is_content_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_binding_for_an_existing_identity_is_used() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join("agents/old-1234abcd/repo")).expect("repo");
+        let entries = [
+            serde_json::json!({"type": "message", "id": "a"}),
+            serde_json::json!({"type": "custom", "customType": LEGACY_BINDING_ENTRY_TYPE,
+                "data": {"identity": "old-1234abcd"}}),
+        ];
+        assert_eq!(
+            bound_identity(entries.iter(), dir.path()).as_deref(),
+            Some("old-1234abcd")
+        );
+        let missing = [
+            serde_json::json!({"type": "custom", "customType": BINDING_ENTRY_TYPE,
+            "data": {"identity": "gone-00000000"}}),
+        ];
+        assert_eq!(bound_identity(missing.iter(), dir.path()), None);
+    }
+
+    #[test]
+    fn opening_seeds_once_with_one_commit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        assert!(store.open().expect("open"));
+        assert!(store.paths.repo.join("system/persona.md").is_file());
+        let count = store
+            .git_ok(&store.paths.repo, &["rev-list", "--count", "HEAD"])
+            .expect("count");
+        assert_eq!(count.trim(), "1");
+        let subject = store
+            .git_ok(&store.paths.repo, &["log", "-1", "--format=%s"])
+            .expect("log");
+        assert_eq!(subject.trim(), SEED_COMMIT_SUBJECT);
+        let committed = store
+            .git_ok(&store.paths.repo, &["ls-tree", "-r", "--name-only", "HEAD"])
+            .expect("tree");
+        assert_eq!(committed.lines().count(), 6);
+        assert!(!store.open().expect("reopen"));
+        let again = store
+            .git_ok(&store.paths.repo, &["rev-list", "--count", "HEAD"])
+            .expect("count");
+        assert_eq!(again.trim(), "1");
+    }
+
+    #[test]
+    fn a_commit_never_sweeps_in_unrelated_edits() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        std::fs::write(store.paths.repo.join("system/human.md"), "hand edit\n").expect("edit");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            store.paths.repo.join("notes/a.md"),
+            "---\ndescription: a\n---\nbody\n",
+        )
+        .expect("note");
+        let sha = store
+            .commit_paths(&["notes/a.md".to_owned()], "memory: update notes/a.md")
+            .expect("commit");
+        assert!(sha.is_some());
+        let dirty = store.status_in(&store.paths.repo, &[]).expect("status");
+        assert_eq!(
+            dirty.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            vec!["system/human.md"]
+        );
+        assert_eq!(
+            store
+                .commit_paths(&["notes/a.md".to_owned()], "nothing")
+                .expect("noop"),
+            None
+        );
+    }
+}

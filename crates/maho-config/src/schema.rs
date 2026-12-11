@@ -216,6 +216,7 @@ pub fn model_ref() -> Rule {
 fn model_profiles() -> Rule {
     map(obj(vec![
         f("display_name", s()),
+        f("caution", s()),
         f("family", e(&["daily", "geeky"])),
         f("tier", e(&["normal", "heavy"])),
         f("models", array(model_ref())),
@@ -694,8 +695,9 @@ fn sections(include_gateway: bool) -> Vec<Field> {
                     Rule::ByType(vec![Rule::Bool, s()]),
                     json!(false),
                 ),
-                d("include_co_authored_by", Rule::Bool, json!(false)),
+                d("include_co_authored_by", Rule::Bool, json!(true)),
                 d("git_env_prefix", s(), json!("GIT_MASTER=1")),
+                f("co_author", s()),
             ]),
         ),
         f("task", task()),
@@ -725,6 +727,14 @@ fn sections(include_gateway: bool) -> Vec<Field> {
                 f("disabled_builtins", array(s())),
             ]),
         ),
+        f(
+            "comment_checker",
+            obj(vec![d("enabled", Rule::Bool, json!(true))]),
+        ),
+        // Delegated model choice skips `provider/model` references matching these patterns
+        // (`*` = any run of characters; task-integration.md §16). Accepted wherever a section is;
+        // the view holds the union of every layer's list (spec §9).
+        f("exclude_models", array(s())),
     ];
     if include_gateway {
         out.push(f("gateway", map(Rule::Any)));

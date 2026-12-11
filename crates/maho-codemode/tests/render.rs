@@ -198,6 +198,48 @@ fn live_result_card_repaints_itself_each_second_until_terminal() {
     assert_eq!(invalidations.get(), 1);
 }
 
+/// senpi `renderEvalCall` stops the call-half ticker once a result exists; a ticking call half
+/// re-rendered every settled eval card on every spinner tick.
+#[test]
+fn call_card_with_a_result_arms_no_live_ticker() {
+    use std::{
+        cell::Cell,
+        rc::Rc,
+        time::{Duration, Instant},
+    };
+    let renderers = std::sync::Arc::new(eval_tool_renderers());
+    let invalidations = Rc::new(Cell::new(0));
+    let counter = invalidations.clone();
+    let context = maho_ext_api::ToolRenderContext {
+        args: json!({"language":"js","summary":"work","code":"1+1"}),
+        tool_call_id: "settled".into(),
+        invalidate: Rc::new(move || counter.set(counter.get() + 1)),
+        last_component: None,
+        state: (),
+        cwd: "/tmp".into(),
+        execution_started: true,
+        args_complete: true,
+        is_partial: false,
+        expanded: false,
+        show_images: false,
+        image_protocol: None,
+        is_error: false,
+        has_result: Some(true),
+        spinner_frame: None,
+    };
+    let mut session = maho_ext_api::ToolRendererSession { renderers, context };
+    let theme = maho_ext_api::Theme {
+        colors: [("toolTitle".to_owned(), "\x1b[1m".to_owned())].into(),
+        ..Default::default()
+    };
+    let lines = session.render_call(&theme, 80).expect("eval call renderer");
+    assert!(lines.is_empty());
+    assert!(!maho_tui::ui_intervals::run_due_ui_intervals(
+        Instant::now() + Duration::from_secs(5)
+    ));
+    assert_eq!(invalidations.get(), 0);
+}
+
 #[test]
 fn render_status_env_preserves_non_bmp_unicode() {
     let mut result = AgentToolResult::text("");

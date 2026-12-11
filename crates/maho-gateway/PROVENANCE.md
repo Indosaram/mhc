@@ -18,3 +18,8 @@
   modules; `assets/omo*`; `.omo/`; OmO/COMP sources) was opened. Store layout, header wording,
   tool and command names are new.
 - Tests were written from the spec; no upstream or OmO fixtures were reused.
+- The `thread_*` tools (`src/threads.rs`, `src/thread_schema.rs`, `src/control.rs`,
+  `src/relay.rs`) and the gateway rules injection (`src/rules.rs`) were added by method **C**
+  from `docs/cleanroom/specs/tool-integrations.md` §9-§10 and the owner answers in
+  `docs/cleanroom/specs/omo-regressions-decisions.md`. Tool, parameter, table and file names are
+  the interface facts the spec lists; texts and identifiers are new.

@@ -178,11 +178,7 @@ impl Timing {
 }
 
 fn format_cache_hit_rate(rate: f64) -> String {
-    if (99.95..100.0).contains(&rate) {
-        "<100%".into()
-    } else {
-        format!("{rate:.1}%")
-    }
+    maho_core::usage_totals::format_cache_hit_rate(rate, 1)
 }
 pub struct Tps;
 impl maho_ext_api::Extension for Tps {

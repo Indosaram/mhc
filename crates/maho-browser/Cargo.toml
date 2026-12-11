@@ -10,7 +10,10 @@ license = "MIT"
 maho-ext-api = { path = "../maho-ext-api" }
 serde_json.workspace = true
 base64.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+# MCP Streamable HTTP to app-hosted toolkits on 127.0.0.1 only; no TLS.
+reqwest = { workspace = true }
+url.workspace = true
 # ws:// only (local DevTools endpoints); no TLS.
 tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
 

@@ -47,10 +47,9 @@ STRIPPED="$(sed -E \
   -e 's/omo-onboarding(:[a-z]+)?//g' \
   -e 's#~/\.omo/[A-Za-z0-9_./-]*##g' \
   -e 's#~/\.omo##g' \
-  -e 's/omo setup( --dry-run| --yes)?//g' \
-  -e 's/command -v omo//g' \
+  -e 's/mhc import-omo//g' \
+  -e 's/Migration inventory \(from the same scan omo setup runs\):/Migration inventory:/g' \
   -e 's/omo\.onboarding\.apply//g' \
-  -e 's/name `omo`//g' \
   "$SKILL")"
 grep -Eiq 'senpi' <<<"$STRIPPED" && { err "'senpi' outside an allowed runtime identifier:"; grep -Ein 'senpi' <<<"$STRIPPED" >&2; }
 grep -Eiq '\bomo\b' <<<"$STRIPPED" && { err "'omo' used as a product name:"; grep -Ein '\bomo\b' <<<"$STRIPPED" >&2; }
@@ -59,7 +58,7 @@ grep -Eiq '\bomo\b' <<<"$STRIPPED" && { err "'omo' used as a product name:"; gre
 for id in onboarding_session_history onboarding_understand onboarding_memory_apply 'consent: true' \
           'omo-onboarding:bootstrap' 'omo-onboarding:context' 'omo-onboarding:history' 'Value summary:' \
           'Migration inventory' 'system/human.md' 'system/project.md' 'mhc --onboard' 'mhc --list-tips' \
-          'omo setup --dry-run' 'omo setup --yes' 'init-deep/SKILL.md' 'tool_search' \
+          'mhc import-omo' '--from <dir>' 'init-deep/SKILL.md' 'tool_search' \
           'scripts/savings-estimate.mjs' 'scripts/init-deep-gate.mjs' 'find-agent-sessions.py list --platform senpi'; do
   grep -qF -- "$id" "$SKILL" || err "SKILL.md does not mention required identifier: $id"
 done

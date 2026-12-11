@@ -1,4 +1,4 @@
-use maho_cli::experimental::process::*;
+use maho_cli::internal_process::*;
 #[test]
 fn explicit_legacy_directory_lane_wins_without_altering_unrelated_env() {
     let mut env = std::collections::BTreeMap::from([

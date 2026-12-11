@@ -3,6 +3,7 @@
 //! session dir on a non-reload start, restores the manifest while it owns the lease, and
 //! records + releases on shutdown.
 use maho_ext_api::*;
+use maho_ext_terminal::extension_state::FirstMonitorSync;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -211,6 +212,10 @@ impl ExtensionSessionActions for SessionActions {
     }
 }
 fn api(dir: &Path) -> ExtensionApi {
+    api_with_first_sync(dir).0
+}
+/// [`api`] plus the signal of the telemetry handler's first manifest sync, for [`start_settling`].
+fn api_with_first_sync(dir: &Path) -> (ExtensionApi, FirstMonitorSync) {
     let runtime = ExtensionRuntime::default();
     runtime.bind_session_actions(Arc::new(SessionActions));
     let mut api = ExtensionApi::new(
@@ -219,21 +224,48 @@ fn api(dir: &Path) -> ExtensionApi {
         EventBus::default(),
         runtime,
     );
-    maho_ext_terminal::extension::TerminalExtension.register(&mut api);
-    api
+    let first_sync =
+        maho_ext_terminal::extension::TerminalExtension.register_with_first_sync(&mut api);
+    (api, first_sync)
 }
-async fn start(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
-    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+fn session_start(reason: SessionReason) -> ExtensionEvent {
+    ExtensionEvent::SessionStart(SessionStartEvent {
         sizes_only: false,
         reason,
         initial_model_provenance: None,
         previous_session_file: None,
         attended: None,
-    });
+    })
+}
+async fn start(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
+    let mut event = session_start(reason);
     for handler in &api.registered.handlers[&EventKind::SessionStart] {
         handler(&mut event, ctx)
             .await
             .expect("session start handler");
+    }
+}
+/// [`start`] that lets the telemetry handler's task finish its first manifest sync before the next
+/// handler runs. That task syncs the manifest from the live monitors and drops every recorded
+/// watch that has none. Left to the runtime, its first run lands wherever the scheduler next
+/// yields, which can be after the lifecycle handler recorded a queued spec that has no live watch
+/// behind it. Awaiting the task's own completion signal right after the handler that spawned it
+/// runs that first sync while no lifecycle is installed, so it cannot drop the spec. The wait is
+/// bounded: a task that never gets there fails the test instead of hanging it.
+async fn start_settling(
+    api: &ExtensionApi,
+    first_sync: &FirstMonitorSync,
+    ctx: &ExtensionContext,
+    reason: SessionReason,
+) {
+    let mut event = session_start(reason);
+    for handler in &api.registered.handlers[&EventKind::SessionStart] {
+        handler(&mut event, ctx)
+            .await
+            .expect("session start handler");
+        tokio::time::timeout(std::time::Duration::from_secs(10), first_sync.settled())
+            .await
+            .expect("the telemetry task did not finish its first manifest sync within 10s");
     }
 }
 async fn shutdown(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
@@ -545,8 +577,8 @@ async fn queued_spec_is_recorded_after_session_start(
         .is_none(),
         "no writer is bound yet, so the spec is queued"
     );
-    let api = api(dir.path());
-    start(&api, &ctx, reason).await;
+    let (api, first_sync) = api_with_first_sync(dir.path());
+    start_settling(&api, &first_sync, &ctx, reason).await;
     assert!(
         maho_ext_terminal::tools::monitor_manifest_binding::is_terminal_manifest_writer_bound(id)
     );

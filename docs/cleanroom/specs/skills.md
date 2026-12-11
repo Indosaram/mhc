@@ -6,8 +6,11 @@ is already ported into `maho-core` (`skills.rs`, `skill_discovery.rs`, `resource
 `packages/coding-agent/src/internal-urls/skill-protocol.ts`,
 `internal-urls/filesystem-resource.ts` (`validateRelativePath`),
 `prompts/skills/user-invocation.md`, and the public Agent Skills format (`SKILL.md` with YAML
-front matter `name`, `description`). No SUL source was used; the OmO skill-pointer/skill-command
-components are not described here and were not read.
+front matter `name`, `description`). No SUL source was used: no file under `crates/omo/**` was
+opened for this spec. D5 reconstructs the user-visible gap (`/ulw-execute` refused while
+`/skill:ulw-execute` works) from this repository's own refusal and expansion code, and the census
+row `components/maho-omo-skill-commands` marks that the MIT rewrite stands in for the deleted
+component without porting it.
 
 ## 1. What already exists (reused, not re-implemented)
 
@@ -171,3 +174,71 @@ same resolved root (onboarding has no such step in the MIT spec; nothing to do t
 Leak self-check:
 - No fenced SUL code. - No paraphrase of SUL comments. - No constant tables. - Neutral names
   (`MAHO_SKILLS_ROOT`; the legacy env name is an interface fact). - No OmO-original features.
+
+### D5. Bare `/name` as an alias for `/skill:name`
+
+Why: senpi's prompt path resolves skills only through the `/skill:<name>` form
+(`maho_core::skill_invocation::match_leading_invocation`), and `_rejectUnknownCommand`
+(`crates/maho-core/src/unknown_command.rs`) refuses any other command-shaped first token. The
+bundled skill names therefore exist only behind the `skill:` prefix, and typing the name the
+skill's own description advertises (`Use when the user says ulw-execute ...`) is refused with
+`Unknown command /ulw-execute.` A skill's advertised name must work as typed.
+
+Rule. When an input's first non-whitespace token is `/name` and `name` is a loaded skill, the
+input handler rewrites that one token to `/skill:name` and leaves every other byte alone. Text
+that already starts with `/skill:` is not touched.
+
+1. Token form: `/` followed by a name of `a-z0-9-` (`[a-z0-9][a-z0-9-]*`), ending at whitespace
+   or end of input. A name takes no other characters, so `/foo=bar`, `/a/b` and `/a.b` are not
+   tokens. A digit may start the name (a loaded skill name is still validated by the loader).
+   Leading whitespace before the `/` is skipped: the session's own refusal trims the text before
+   it matches (`command_shaped_name`), so `  /ulw-execute` is refused today and must be rewritten.
+2. Arguments after the token are preserved byte for byte, including their whitespace, so
+   `/ulw-execute plan-name --worktree /abs` becomes `/skill:ulw-execute` plus the same tail. Only
+   the skipped leading whitespace is dropped from the rewritten text (the session's token scanner
+   skips it anyway), so `  /ulw-execute p` becomes `/skill:ulw-execute p`.
+3. It does not apply when:
+   - the input source is an extension (an extension prompting the session owns its own text);
+   - the text has no `/` after its leading whitespace, or the first token is not a name (ordinary
+     prose, a path);
+   - the token is already `/skill:<name>` or any other `:`-bearing command (`/hooks:reload`);
+   - `name` is not a loaded skill;
+   - `name` is a registered prompt template or extension command. Those are dispatched before the
+     input handler runs, so the rewrite could never take effect, and an explicit command wins over
+     an identically named skill (the same precedence `/skill` uses for its listing: the command
+     keeps its name; the skill keeps working as `/skill:name`).
+4. A name that is a loaded skill but refused by the loader-shared rules behaves exactly as
+   `/skill:name` does, because the rewrite only changes the token and the existing expansion
+   decides everything else: a disabled skill still expands (spec §3), and a duplicate or
+   over-limit invocation keeps its existing diagnostic.
+5. Skills are read from `ctx.get_system_prompt_options().skills`, the list `expand_input` reads,
+   and command names from the session's command catalog through
+   `ctx.runtime().session_actions()?.get_commands()`, filtered to drop the `skill:` entries (a skill
+   must not shadow itself). When either is unavailable the handler leaves the input unchanged.
+6. No notification is emitted on a rewrite: the tool call that follows is the evidence.
+
+| census row | delta § | APPLIES/N-A | reason |
+| --- | --- | --- | --- |
+| components/maho-omo-skill-commands | D5 | APPLIES | the component's user-visible job (a bundled skill's advertised name resolves as a command) survives the SUL removal as this rewrite |
+
+### D6. Tests
+
+1. `/ulw-execute plan --worktree /abs` → `/skill:ulw-execute plan --worktree /abs`; the tail is
+   byte-identical.
+2. `/ulw-execute` alone → `/skill:ulw-execute`; trailing newline preserved.
+3. Leading whitespace `  /x p` → `/skill:x p` (the refusal trims first, so this text is refused
+   today); trailing newline and interior argument whitespace are preserved byte for byte.
+4. `/skill:ulw-execute p` → unchanged (idempotent); `/hooks:reload` → unchanged.
+5. Unknown name `/nope p` → unchanged, so the existing refusal still reports it.
+6. Prose (`ulw-execute plan`, `see /ulw-execute`) → unchanged.
+7. Shadowed name (a prompt template or extension command with the skill's name) → unchanged.
+8. Digit-leading skill name (`/s3-check`) → rewritten.
+9. Input source `Extension` → unchanged.
+10. A disabled skill with a known name → rewritten (matching `/skill:<name>`), and expansion
+    reports it exactly as the explicit form does.
+
+Leak self-check:
+- No SUL code or comment was read for this delta; the rule is derived from this crate's own
+  `/skill:` grammar (`crates/maho-core/src/skill_invocation.rs`) and the refusal it must avoid
+  (`crates/maho-core/src/unknown_command.rs`). - Names are the crate's own
+  (`bare_skill_command`, `BareCommandOutcome`). - No constant tables from another project.

@@ -161,6 +161,11 @@ fn root_tool_call_id(tool_call_id: &str) -> &str {
 /// Sample eval-cell call for an eval-only tool, using the argument name that tool actually takes.
 const EVAL_ONLY_TOOL_NAMES: [&str; 2] = ["workflow", "monitor"];
 
+/// How long `execute_tool` lets a tool run on after its abort signal fires, so the tool's own
+/// cancellation runs (the `task` tool cancels the runs it started there) before its future is
+/// dropped. A tool that never observes the signal is dropped when the grace ends.
+const TOOL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Live per-session MCP wire-status channel on the extension bus (native payload, no JSON).
 pub const MCP_WIRE_STATUS_CHANGED_EVENT: &str = "senpi.rpc.mcp_wire_status.changed";
 
@@ -575,6 +580,10 @@ pub struct CompactionExecutionError {
 
 /// senpi `OVERFLOW_RECOVERY_RUNGS`: compact-and-retry attempts per overflow episode; the second keeps no recent tail.
 const OVERFLOW_RECOVERY_RUNGS: u8 = 2;
+/// Terminal message when a pre-output refusal persists after the compact-and-retry rungs and no
+/// refusal fallback is configured.
+pub const REFUSAL_RECOVERY_FAILED_MESSAGE: &str = "The provider's safety classifier still refused after compacting the conversation. Start a new session or rephrase the request.";
+
 /// senpi `OVERFLOW_RECOVERY_EXHAUSTED_MESSAGE`: terminal message after both compact-and-retry rungs still overflow.
 pub const OVERFLOW_RECOVERY_FAILED_MESSAGE: &str = "Context overflow recovery failed after two compact-and-retry attempts. Try reducing context or switching to a larger-context model.";
 
@@ -872,9 +881,15 @@ struct AgentSessionState {
     pending_next_turn_messages: Vec<AgentMessage>,
     pending_custom_messages: Vec<maho_agent::harness::messages::CustomMessage>,
     extension_event_signal: Option<maho_ext_api::AbortSignal>,
+    /// The context signal of each extension command still running, by invocation. A user abort
+    /// fires them; a command runs before any turn exists, so no turn signal reaches it.
+    extension_command_signals: BTreeMap<String, maho_ext_api::AbortSignal>,
     compaction_extension_signal: Option<maho_ext_api::AbortSignal>,
     branch_summary_abort_controller: Option<maho_ai::utils::abort::AbortController>,
     session_title_abort_controller: Option<maho_ai::utils::abort::AbortController>,
+    /// The prompt whose `agent_end` owes the session a title. Set before the run starts and taken by
+    /// the settle, so the title lands in that run's stream (after `agent_end`, before the settle).
+    session_title_pending: Option<String>,
     active_compaction_log_attempt: Option<CompactionLogAttempt>,
     superseded_compaction_log_attempt_ids: BTreeSet<String>,
     resume_compaction_requirement: Option<(serde_json::Value, String)>,
@@ -1941,6 +1956,21 @@ struct PromptStartGuard<'a>(&'a AgentSession);
 struct MessagePersistenceGuard<'a> {
     session: &'a AgentSession,
     id: uuid::Uuid,
+}
+
+/// Unregisters a running extension command's abort signal when the command ends or is dropped.
+struct ExtensionCommandSignalGuard<'a> {
+    session: &'a AgentSession,
+    key: String,
+}
+
+impl Drop for ExtensionCommandSignalGuard<'_> {
+    fn drop(&mut self) {
+        self.session
+            .state()
+            .extension_command_signals
+            .remove(&self.key);
+    }
 }
 
 impl Drop for MessagePersistenceGuard<'_> {
@@ -4928,9 +4958,11 @@ impl AgentSession {
             pending_next_turn_messages: Vec::new(),
             pending_custom_messages: Vec::new(),
             extension_event_signal: None,
+            extension_command_signals: BTreeMap::new(),
             compaction_extension_signal: None,
             branch_summary_abort_controller: None,
             session_title_abort_controller: None,
+            session_title_pending: None,
             active_compaction_log_attempt: None,
             superseded_compaction_log_attempt_ids: BTreeSet::new(),
             resume_compaction_requirement: None,
@@ -5756,7 +5788,11 @@ impl AgentSession {
             self.emit_carried(AgentSessionEvent::Agent(event), recovery);
             return;
         }
+        // senpi `_settleSessionTitle`: `agent_end` only, before the continuation decision, so input
+        // sent while the title is pending still continues this run. Awaiting it here is what puts the
+        // title's `session_info_changed` after `agent_end` and before `agent_settled`.
         if end_boundary.is_some() {
+            self.settle_session_title().await;
             self.emit_late_user_abort().await;
         }
         if let AgentEvent::MessageEnd { message } = &event {
@@ -8259,6 +8295,19 @@ impl AgentSession {
         self.agent
             .set_abort_server_side_fallback(Some(self.abort_server_side_fallback_enabled()));
         self.state().required_compaction_admission_error = None;
+        // senpi `prompt()`: `_pendingSessionTitlePrompt = titlePrompt` is recorded before the run starts
+        // and taken by that run's own `agent_end`, so the title is part of the run's stream instead of
+        // racing the settle (senpi#5382).
+        let title_prompt = match options.session_title_prompt {
+            Some(SessionTitlePrompt::Disabled) => None,
+            Some(SessionTitlePrompt::Text(prompt)) => Some(prompt),
+            None => Some(text.clone()),
+        };
+        self.state().session_title_pending = if self.state().auto_title_sessions {
+            title_prompt
+        } else {
+            None
+        };
         // Every large callee future in this function is built on the heap (`heap_future`): built
         // inline, each one takes its own slot in this frame in unoptimized builds, and the frames of
         // the prompt -> agent run -> retry recovery chain then overflow a 2 MiB thread stack.
@@ -8269,6 +8318,8 @@ impl AgentSession {
         .await;
         if let Err(error) = heap_future(|| self.finish_provider_turn()).await {
             // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
+            // It also owes no title: senpi clears the pending prompt in its `catch` (senpi#5382).
+            self.state().session_title_pending = None;
             if let Some(spec) = &options.tool_barrier
                 && self.agent.signal().is_none()
             {
@@ -8282,19 +8333,6 @@ impl AgentSession {
         let transcript_failure = lock(&self.transcript_write_failures).take_report();
         self.flush_pending_bash_messages();
         let required_compaction_error = self.state().required_compaction_admission_error.take();
-        let title_prompt = match options.session_title_prompt {
-            Some(SessionTitlePrompt::Disabled) => None,
-            Some(SessionTitlePrompt::Text(prompt)) => Some(prompt),
-            None => Some(text),
-        };
-        if self.state().auto_title_sessions
-            && let Some(text) = title_prompt
-        {
-            let session = self.clone();
-            tokio::spawn(async move {
-                session.generate_session_title_if_needed(&text).await;
-            });
-        }
         drop(_work);
         drop(_admission);
         heap_future(|| self.emit_agent_settled()).await;
@@ -8859,7 +8897,22 @@ impl AgentSession {
         if let Some(signal) = self.state().extension_event_signal.as_ref() {
             signal.abort();
         }
+        let command_signals: Vec<_> = self
+            .state()
+            .extension_command_signals
+            .values()
+            .cloned()
+            .collect();
+        for signal in command_signals {
+            signal.abort();
+        }
         self.abort_compaction();
+        // senpi `_abortWithProvenance`: a pending title and one in flight both die with a user abort,
+        // so a run the user cancelled is never titled (senpi#5382).
+        self.state().session_title_pending = None;
+        if let Some(controller) = self.state().session_title_abort_controller.take() {
+            controller.abort(None);
+        }
         // senpi _abortActiveAgentAndRetry("user").
         self.abort_retry();
         self.abort_branch_summary();
@@ -10217,7 +10270,9 @@ impl AgentSession {
 
     /// The overflow predicate of senpi `_checkCompaction`: a confirmed context overflow from the same
     /// source (or while the current context is also at the limit), a recoverable `length` stop from the
-    /// same model, or a Cursor zero-token payload `resource_exhausted`.
+    /// same model, or a Cursor zero-token payload `resource_exhausted`. A refusal before any output
+    /// from the same model also compacts: the classifier scores the whole context, and resending it
+    /// unchanged gets the same verdict, while a summarized context usually passes.
     fn is_overflow_for_compaction(
         &self,
         message: &maho_ai::types::AssistantMessage,
@@ -10231,6 +10286,7 @@ impl AgentSession {
             && (same_model || current_context_needs_compaction))
             || recoverable_length
             || Self::is_cursor_payload_overflow(message)
+            || (same_model && maho_ai::utils::stop_details::is_pre_output_refusal(message))
     }
 
     /// senpi `_truncateAgentMessagesToLastUserTurn`.
@@ -10763,6 +10819,13 @@ impl AgentSession {
                     .and_then(|usage| usage.tokens)
                     .is_some_and(|tokens| tokens > model.context_window.saturating_sub(reserve))
             };
+            // A pre-output refusal the compaction rungs could not clear leaves the episode to a
+            // configured refusal fallback (the retry path below): another model scores the context
+            // afresh, and `will_retry` already announced that attempt.
+            let refusal_left_to_fallback =
+                maho_ai::utils::stop_details::is_pre_output_refusal(&message)
+                    && self.state().overflow_recovery_rungs >= OVERFLOW_RECOVERY_RUNGS
+                    && self.can_try_fallback().await;
             if (self.auto_compaction_enabled()
                 || crate::compaction::is_turn_stuck_on_context_overflow(
                     &message,
@@ -10770,6 +10833,7 @@ impl AgentSession {
                 ))
                 && !self.is_compaction_delegated()
                 && !self.state().user_aborted
+                && !refusal_left_to_fallback
                 && self.is_overflow_for_compaction(
                     &message,
                     same_overflow_source,
@@ -10787,7 +10851,14 @@ impl AgentSession {
                         will_retry: false,
                         accepted: None,
                         rejection_cause: None,
-                        error_message: Some(OVERFLOW_RECOVERY_FAILED_MESSAGE.to_owned()),
+                        error_message: Some(
+                            if maho_ai::utils::stop_details::is_pre_output_refusal(&message) {
+                                REFUSAL_RECOVERY_FAILED_MESSAGE
+                            } else {
+                                OVERFLOW_RECOVERY_FAILED_MESSAGE
+                            }
+                            .to_owned(),
+                        ),
                     });
                     return Ok(());
                 }
@@ -10828,8 +10899,13 @@ impl AgentSession {
                 if !will_retry {
                     return Ok(());
                 }
+                // Every failed attempt of this episode left the retry context once, but a rebuild
+                // after compaction can bring the earlier ones back: a second rung that keeps from
+                // the first failed attempt (its turn prefix summarized) would otherwise continue
+                // from an assistant tail.
                 let mut messages = self.messages();
-                if messages
+                let retained = messages.len();
+                while messages
                     .last()
                     .and_then(AgentMessage::as_assistant)
                     .is_some_and(|tail| {
@@ -10837,6 +10913,8 @@ impl AgentSession {
                     })
                 {
                     messages.pop();
+                }
+                if messages.len() != retained {
                     self.agent.set_messages(messages);
                     self.state().message_revision += 1;
                 }
@@ -13907,6 +13985,18 @@ impl AgentSession {
         self.state().prompt_templates.clone()
     }
 
+    /// senpi `_settleSessionTitle`: take the prompt this run owed a title and generate it now. The
+    /// auto-title belongs to the `agent_end` of the run that asked for it — its
+    /// `session_info_changed` must land after `agent_end` and before the settle. Started at
+    /// network-reply time instead, it raced the inputs a host sends once the session is idle
+    /// (senpi#5382). An abort drops the pending prompt before this runs.
+    async fn settle_session_title(&self) {
+        let Some(first_prompt) = self.state().session_title_pending.take() else {
+            return;
+        };
+        self.generate_session_title_if_needed(&first_prompt).await;
+    }
+
     pub async fn generate_session_title_if_needed(&self, prompt: &str) {
         if self.session_name().is_some()
             || crate::session_title_generator::should_skip_session_title(prompt)
@@ -13925,68 +14015,48 @@ impl AgentSession {
         let session_id = self.session_id();
         let generation = async {
             let model = self.model();
+            // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
+            // wrapper — the title request carries no compatibility `extraBody`.
             let auth = self.get_summarization_request_auth(&model).await?;
-            let context = crate::session_title_generator::build_title_context(prompt);
-            let options = maho_ai::types::StreamOptions {
-                request: maho_ai::types::ProviderRequestOptions {
+            // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
+            // Going through it keeps the runtime's consent gate, request transforms, and retry
+            // settings instead of calling a provider directly.
+            let agent_stream_fn = self.agent.stream_function();
+            let stream_fn: crate::session_title_generator::TitleStreamFn = Arc::new(
+                move |model: &Model,
+                      context: &maho_ai::types::Context,
+                      options: maho_ai::types::SimpleStreamOptions| {
+                    agent_stream_fn(
+                        model,
+                        context,
+                        Some(maho_agent::types::AgentStreamOptions {
+                            simple: options,
+                            ..Default::default()
+                        }),
+                    )
+                },
+            );
+            let options = crate::session_title_generator::GenerateSessionTitleOptions {
+                first_prompt: prompt.to_owned(),
+                model: auth.model.clone(),
+                auth: crate::session_title_generator::SessionTitleAuth {
                     api_key: auth.api_key,
-                    signal: Some(signal.clone()),
                     headers: auth.headers.map(|headers| {
                         headers
                             .into_iter()
                             .map(|(key, value)| (key, Some(value)))
                             .collect()
                     }),
-                    stream_kind: Some(maho_ai::types::StreamKind::Auxiliary),
+                    extra_body: None,
                     env: auth.env,
-                    timeout_ms: self.agent.timeout_ms(),
-                    max_retry_delay_ms: self.agent.max_retry_delay_ms(),
-                    ..Default::default()
                 },
-                transport: self.agent.transport(),
-                max_tokens: Some(64),
-                session_id: Some(session_id.clone()),
-                cache_retention: Some(
-                    if auth.model.cache_retention == Some(maho_ai::types::CacheRetention::None) {
-                        maho_ai::types::CacheRetention::None
-                    } else {
-                        maho_ai::types::CacheRetention::Short
-                    },
-                ),
-                ..Default::default()
+                session_id: session_id.clone(),
+                base_options: Some(self.session_title_base_options()),
+                retry: Some(self.session_title_retry_policy()),
+                signal: Some(signal.clone()),
+                stream_fn,
             };
-            // `sessionTitleRetryPolicy(settingsManager.getRetrySettings())`.
-            let retry = self.with_settings_manager(|manager| manager.get_retry_settings());
-            let policy = maho_ai::utils::retry::RetryPolicy {
-                enabled: retry.enabled,
-                max_retries: retry.max_retries.min(1),
-                base_delay_ms: retry.base_delay_ms.min(2_000),
-                max_agent_delay_ms: None,
-                random: Some(self.retry_random.clone()),
-            };
-            let response = maho_ai::utils::retry::retry_transient_call(
-                || async {
-                    let response = self
-                        .model_runtime()
-                        .complete(&auth.model, &context, Some(options.clone()))
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    if let Some(error) =
-                        crate::session_title_generator::title_error_message(&response)
-                    {
-                        return Err(error);
-                    }
-                    Ok(response)
-                },
-                |error: &String| maho_ai::utils::retry::is_retryable_error_message(error),
-                Some(&policy),
-                Some(&signal),
-                None,
-            )
-            .await?;
-            Ok::<_, String>(crate::session_title_generator::parse_session_title(
-                &response,
-            ))
+            crate::session_title_generator::generate_session_title(&options).await
         }
         .await;
         if signal.aborted() {
@@ -14023,6 +14093,28 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    /// senpi `_buildSessionTitleBaseOptions`: the agent settings a title request inherits.
+    fn session_title_base_options(&self) -> maho_ai::types::SimpleStreamOptions {
+        let mut options = maho_ai::types::SimpleStreamOptions::default();
+        options.stream.request.on_payload = self.agent.on_payload();
+        options.stream.request.on_response = self.agent.on_response();
+        options.stream.transport = self.agent.transport();
+        options.thinking_budgets = self.agent.thinking_budgets();
+        options.stream.request.timeout_ms = self.agent.timeout_ms();
+        options.stream.request.max_retry_delay_ms = self.agent.max_retry_delay_ms();
+        options
+    }
+
+    /// `sessionTitleRetryPolicy(settingsManager.getRetrySettings())`: the user's retry budget,
+    /// narrowed for a cosmetic background job.
+    fn session_title_retry_policy(&self) -> maho_ai::utils::retry::RetryPolicy {
+        let retry = self.with_settings_manager(|manager| manager.get_retry_settings());
+        let mut policy = crate::session_title_generator::session_title_retry_policy(retry);
+        // Keep the session's jitter source so title retries spread out like every other retry.
+        policy.random = Some(self.retry_random.clone());
+        policy
     }
 
     pub async fn native_tool_renderers_snapshot<TState: 'static, TArgs: 'static>(
@@ -14851,11 +14943,20 @@ impl AgentSession {
             },"origin":match info.origin { maho_ext_api::SourceOrigin::Package => "package", maho_ext_api::SourceOrigin::TopLevel => "top-level" },
                 "baseDir":info.base_dir}
         }) });
-        let context = runner
+        let mut context = runner
             .create_command_context(Arc::new(SessionExtensionActions(Arc::downgrade(
                 &self.inner,
             ))))
             .map_err(|error| error.to_string())?;
+        // The command gets its own signal that a user abort fires while it runs; the turn signal
+        // `create_command_context` copied is absent or stale here, since no turn is running.
+        let command_signal = maho_ext_api::AbortSignal::default();
+        let key = uuid::Uuid::new_v4().to_string();
+        self.state()
+            .extension_command_signals
+            .insert(key.clone(), command_signal.clone());
+        let _command_signal = ExtensionCommandSignalGuard { session: self, key };
+        context.context.signal = Some(command_signal);
         if let Err(error) = runner.invoke_command(name, args, &context).await {
             let error = ExtensionError {
                 extension_path: format!("command:{name}"),
@@ -17106,7 +17207,7 @@ impl AgentSession {
                 message: "Tool execution cancelled".into(), active_tools });
         }
         let execution_signal = options.signal.clone();
-        let execution = (tool.execute)(
+        let mut execution = (tool.execute)(
             prepared.id.clone(),
             input.clone(),
             options.signal,
@@ -17115,9 +17216,12 @@ impl AgentSession {
         let mut result = if let Some(signal) = execution_signal {
             tokio::select! {
                 biased;
-                () = signal.cancelled() => return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
-                    message: "Tool execution cancelled".into(), active_tools }),
-                result = execution => result,
+                () = signal.cancelled() => {
+                    let _ = tokio::time::timeout(TOOL_CANCEL_GRACE, &mut execution).await;
+                    return Err(ExecuteToolError { code: "blocked".into(), tool_name: tool_name.into(),
+                        message: "Tool execution cancelled".into(), active_tools });
+                }
+                result = &mut execution => result,
             }
         } else { execution.await };
         let mut guard = self.extension_runner.lock().await.clone();
@@ -21065,6 +21169,8 @@ impl AgentSession {
         }
         lock(&self.settled_delivery).cancel();
         self.fail_all_queued_custom_receipts("session disposed before custom message delivery");
+        // senpi `dispose`: nothing may title a session that no longer exists.
+        self.state().session_title_pending = None;
         if let Some(controller) = self.state().session_title_abort_controller.take() {
             controller.abort(None);
         }

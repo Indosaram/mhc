@@ -1,16 +1,26 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup)."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup) and, behind the download feature, bounded program downloads and archive extraction."
 version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
 
+[features]
+# Bounded HTTPS downloads, digest checks and archive extraction for on-demand program installs.
+download = ["dep:reqwest", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2"]
+
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
+reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
+sha2 = { workspace = true, optional = true }
+zip = { version = "=9.2.2", default-features = false, features = ["deflate"], optional = true }
+tar = { version = "=0.4.46", optional = true }
+flate2 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
 
 [lints]
 workspace = true

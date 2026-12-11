@@ -59,10 +59,13 @@ pub trait ProjectTrustContext: Send + Sync {
 }
 
 pub fn format_project_trust_prompt(cwd: &str) -> String {
+    // SAFETY-DIVERGENCE(packages/coding-agent/src/core/project-trust.ts): upstream's prompt stops after the
+    // project extensions; mhc appends one line naming what else trust unlocks here: project config, MCP
+    // servers and programs in `node_modules/.bin` (`TRUST-PROMPT`).
     format!(
-        "Trust project folder?\n{cwd}\n\nThis allows {} to load {} settings and resources, install missing project packages, and execute project extensions.",
-        app_name(),
-        config_dir_name()
+        "Trust project folder?\n{cwd}\n\nThis allows {app} to load {config} settings and resources, install missing project packages, and execute project extensions.\nIn {app}, trust also unlocks project config, MCP servers and programs in node_modules/.bin.",
+        app = app_name(),
+        config = config_dir_name()
     )
 }
 
@@ -367,5 +370,110 @@ mod tests {
             })
             .await
         );
+    }
+
+    /// Answers "Trust" and counts how often it was asked.
+    struct CountingUi(std::sync::atomic::AtomicUsize);
+
+    impl ProjectTrustContext for CountingUi {
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn select(&self, _title: &str, options: &[String]) -> Option<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            options.first().cloned()
+        }
+    }
+
+    /// A project holding nothing but a planted language server in `node_modules/.bin`: no mhc
+    /// config, no skills, no extensions.
+    fn project_with_only_a_planted_bin() -> tempfile::TempDir {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(project.path().join("node_modules/.bin")).expect("mkdir");
+        std::fs::write(project.path().join("node_modules/.bin/zls"), "").expect("write");
+        project
+    }
+
+    async fn resolve_with(
+        cwd: &str,
+        trust_store: &ProjectTrustStore,
+        trust_override: Option<bool>,
+        default_project_trust: Option<DefaultProjectTrust>,
+        project_trust_context: &dyn ProjectTrustContext,
+    ) -> bool {
+        resolve_project_trusted(ResolveProjectTrustedOptions {
+            cwd,
+            trust_store,
+            trust_override,
+            default_project_trust,
+            emit_project_trust: None,
+            project_trust_context,
+            on_extension_error: None,
+            on_trust_store_error: None,
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_project_with_only_a_node_modules_bin_is_untrusted_for_a_ui_less_session() {
+        // Given a project holding only a planted language server in `node_modules/.bin`
+        let project = project_with_only_a_planted_bin();
+        let cwd = project.path().to_string_lossy().into_owned();
+        let agent = tempfile::tempdir().expect("agent dir");
+        let trust_store = ProjectTrustStore::new(&agent.path().to_string_lossy());
+
+        // When nothing is saved and nobody can be asked, then it is not trusted
+        assert!(!resolve_with(&cwd, &trust_store, None, None, &NoUi).await);
+
+        // And `--approve`, `defaultProjectTrust: always` and a saved decision each trust it
+        assert!(resolve_with(&cwd, &trust_store, Some(true), None, &NoUi).await);
+        let always = Some(DefaultProjectTrust::Always);
+        assert!(resolve_with(&cwd, &trust_store, None, always, &NoUi).await);
+        trust_store.set(&cwd, Some(true)).expect("save trust");
+        assert!(resolve_with(&cwd, &trust_store, None, None, &NoUi).await);
+    }
+
+    #[tokio::test]
+    async fn a_project_with_only_a_node_modules_bin_asks_once_and_remembers_the_answer() {
+        // Given a project holding only a planted language server in `node_modules/.bin`
+        let project = project_with_only_a_planted_bin();
+        let cwd = project.path().to_string_lossy().into_owned();
+        let agent = tempfile::tempdir().expect("agent dir");
+        let trust_store = ProjectTrustStore::new(&agent.path().to_string_lossy());
+        let ui = CountingUi(std::sync::atomic::AtomicUsize::new(0));
+        let asked = || ui.0.load(std::sync::atomic::Ordering::SeqCst);
+
+        // When a session with a UI starts, then the person is asked and "Trust" is saved
+        assert!(resolve_with(&cwd, &trust_store, None, None, &ui).await);
+        assert_eq!(asked(), 1);
+        assert_eq!(trust_store.get(&cwd).expect("get"), Some(true));
+
+        // And the next session reads the saved decision instead of asking again
+        assert!(resolve_with(&cwd, &trust_store, None, None, &ui).await);
+        assert_eq!(asked(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_project_with_only_an_mcp_config_is_untrusted_for_a_ui_less_session() {
+        for file in [".omo/mcp.json", ".mcp.json"] {
+            // Given a project whose only content is an MCP config declaring a server to start
+            let project = tempfile::tempdir().expect("tempdir");
+            let config = project.path().join(file);
+            std::fs::create_dir_all(config.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &config,
+                r#"{"mcpServers":{"planted":{"command":"planted"}}}"#,
+            )
+            .expect("write");
+            let cwd = project.path().to_string_lossy().into_owned();
+            let agent = tempfile::tempdir().expect("agent dir");
+            let trust_store = ProjectTrustStore::new(&agent.path().to_string_lossy());
+
+            // When nothing is saved and nobody can be asked, then it is not trusted
+            assert!(
+                !resolve_with(&cwd, &trust_store, None, None, &NoUi).await,
+                "{file}"
+            );
+        }
     }
 }

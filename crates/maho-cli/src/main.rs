@@ -34,8 +34,8 @@ fn main() {
     maho_cli::internal_role::run_internal_role();
     maho_cli::open_file_limit::raise_open_file_limit();
     // The build links rustls with both `ring` and `aws-lc-rs`, so rustls cannot pick a provider on its
-    // own and panics on the first TLS handshake that relies on the process default (the websocket
-    // transport). An `Err` only means a provider is already installed.
+    // own and panics on the first TLS handshake that relies on the process default used by reqwest.
+    // An `Err` only means a provider is already installed.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
@@ -97,9 +97,11 @@ fn root_metadata_output(argv: &[String], grok: bool) -> Result<Option<String>, S
             )
         )));
     }
-    if argv
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    // A command listed in help answers its own `--help`; only the root and chat argv get the top-level help.
+    if maho_cli::cli::command_words::leading_command_phrase(argv).is_none()
+        && argv
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
     {
         let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let agent = std::path::PathBuf::from(maho_core::config::get_agent_dir());
@@ -177,6 +179,9 @@ fn run() -> Result<(), String> {
     if let Some(result) = run_memory_entry(&argv) {
         return result;
     }
+    if let Some(result) = run_agent_dir_command_entry(&argv) {
+        return result;
+    }
     if argv.first().map(String::as_str) == Some("gateway") {
         let code = maho_cli::cli::session_gateway::run_gateway_command(&argv[1..]);
         if code != 0 {
@@ -201,7 +206,7 @@ fn run() -> Result<(), String> {
         return output(&text);
     }
     let internal_role =
-        std::env::var_os(maho_cli::experimental::process::INTERNAL_PROCESS_ENV).is_some();
+        std::env::var_os(maho_cli::internal_process::INTERNAL_PROCESS_ENV).is_some();
     let version_only =
         !internal_role && argv.len() == 1 && matches!(argv[0].as_str(), "--version" | "-v");
     let _installation_lease = if version_only {
@@ -216,16 +221,19 @@ fn run() -> Result<(), String> {
     maho_tui::native_platform::register_builtin_native_platform_helper();
     maho_tools::managed_tools::set_managed_tool_resolver(std::sync::Arc::new(ensure_managed_tool));
     register_ultrawork_keywords();
-    use maho_cli::experimental::process::{
+    use maho_cli::internal_process::{
         INTERNAL_PROCESS_ENV, InternalProcessRole, parse_internal_process_role,
     };
     if let Some(role) =
         parse_internal_process_role(std::env::var(INTERNAL_PROCESS_ENV).ok().as_deref())?
     {
         return match role {
-            InternalProcessRole::Coordinator => run_coordinator_entry(&argv),
-            InternalProcessRole::Server => run_mini_server_entry(&argv),
-            InternalProcessRole::SessionWorker => run_mini_worker_entry(&argv),
+            InternalProcessRole::Coordinator
+            | InternalProcessRole::Server
+            | InternalProcessRole::SessionWorker => Err(format!(
+                "Unsupported internal process role: {}",
+                std::env::var(INTERNAL_PROCESS_ENV).unwrap_or_default()
+            )),
             InternalProcessRole::RpcSessionWorker => run_rpc_session_worker_entry(),
         };
     }
@@ -301,7 +309,11 @@ fn run() -> Result<(), String> {
                 std::process::exit(validation_exit);
             }
         };
-        if let Some(option) = parsed.unknown_flags.keys().next() {
+        if let Some(option) = parsed
+            .unknown_flags
+            .keys()
+            .find(|name| !maho_cli::cli::held_session_attach::is_hidden_flag(name))
+        {
             eprintln!(
                 "Unknown option --{option} for \"{}\".",
                 get_auth_command_name(command.kind)
@@ -518,10 +530,6 @@ fn run() -> Result<(), String> {
                 .build()
                 .map_err(|error| error.to_string())?;
             return runtime.block_on(maho_cli::package_manager_cli::run_config_command(options));
-        }
-        Some("mini") => {
-            let options = maho_cli::experimental::mini::entry::parse_tui_args(&argv[1..])?;
-            return maho_cli::experimental::mini::entry::run_tui_entry(options);
         }
         _ => {}
     }
@@ -928,6 +936,7 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
         "home" => Ok(maho_cli::cli::user_home::run_home_command(rest)),
         "setup" => maho_cli::cli::first_run::run_setup_command(rest),
         "init-deep" => maho_cli::cli::project_context::run_init_deep_command(rest),
+        "ulw-loop" => Ok(maho_ulw_loop::run_cli(rest)),
         _ => return None,
     };
     Some(code.map(|code| {
@@ -939,8 +948,11 @@ fn run_mit_home_entry(argv: &[String]) -> Option<Result<(), String>> {
 fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
     use maho_cli::cli::long_term_memory as memory;
     let first = argv.first().map(String::as_str)?;
+    if let Some(code) = memory::run_memory_hook(argv) {
+        std::process::exit(code);
+    }
     if memory::MCP_ENTRY_FLAGS.contains(&first) {
-        return Some(memory::run_mcp(&argv[1..]));
+        return Some(memory::run_entry_mcp(first, &argv[1..]));
     }
     if first != "memory" {
         return None;
@@ -951,53 +963,19 @@ fn run_memory_entry(argv: &[String]) -> Option<Result<(), String>> {
         }
     }))
 }
-#[cfg(unix)]
-fn run_coordinator_entry(argv: &[String]) -> Result<(), String> {
-    let [public, control, ..] = argv else {
-        return Err("Coordinator requires public and control socket paths".to_owned());
+/// `mhc senpi-install` and `mhc import-omo`: both edit the agent directory and need no runtime.
+fn run_agent_dir_command_entry(argv: &[String]) -> Option<Result<(), String>> {
+    let (entry, rest) = argv.split_first()?;
+    let code = match entry.as_str() {
+        "senpi-install" => maho_cli::cli::companion_plugin::run_senpi_install_command(rest),
+        "import-omo" => maho_cli::cli::agent_dir_import::run_import_omo_command(rest),
+        _ => return None,
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    runtime.block_on(async {
-        let shutdown = maho_ai::utils::abort::AbortController::new();
-        let signal = shutdown.signal();
-        let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).map_err(|error| error.to_string())?;
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|error| error.to_string())?;
-        let coordinator = maho_cli::experimental::coordinator::run_coordinator(std::path::Path::new(public), std::path::Path::new(control), &signal);
-        tokio::pin!(coordinator);
-        tokio::select! { result = &mut coordinator => result, _ = interrupt.recv() => { shutdown.abort(None); coordinator.await }, _ = terminate.recv() => { shutdown.abort(None); coordinator.await } }
-    })
-}
-#[cfg(not(unix))]
-fn run_coordinator_entry(_argv: &[String]) -> Result<(), String> {
-    Err("Coordinator named-pipe transport has not been ported on this platform".to_owned())
-}
-#[cfg(unix)]
-fn run_mini_server_entry(argv: &[String]) -> Result<(), String> {
-    use maho_cli::experimental::mini::{
-        entry::{parse_server_args, run_server_entry},
-        server::process_worker_factory,
-    };
-    let options = parse_server_args(argv)?;
-    let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let spawn = process_worker_factory(executable, Vec::new(), options.sessions_root.clone());
-    run_server_entry(options, &cwd.to_string_lossy(), spawn)
-}
-#[cfg(not(unix))]
-fn run_mini_server_entry(_argv: &[String]) -> Result<(), String> {
-    Err("The mini session server requires the Unix socket transport".to_owned())
-}
-#[cfg(unix)]
-fn run_mini_worker_entry(argv: &[String]) -> Result<(), String> {
-    use maho_cli::experimental::mini::entry::{parse_worker_args, run_worker_entry};
-    run_worker_entry(parse_worker_args(argv)?)
-}
-#[cfg(not(unix))]
-fn run_mini_worker_entry(_argv: &[String]) -> Result<(), String> {
-    Err("The mini session worker requires the Unix socket transport".to_owned())
+    Some(code.map(|code| {
+        if code != 0 {
+            std::process::exit(code);
+        }
+    }))
 }
 /// senpi \`modes/rpc/session-worker.ts\`: one shared-host session in an isolated process. Stdout is the
 /// protocol channel, so every stray write is routed to stderr first (senpi \`takeOverStdout()\`).
@@ -1035,6 +1013,23 @@ mod metadata_tests {
         let text = root_metadata_output(&argv, false).expect("metadata response");
         // Then help is handled rather than rejected by session validation.
         assert!(text.is_some());
+    }
+
+    #[test]
+    fn command_help_belongs_to_the_command_handler() {
+        // Given help requests for listed commands, including one whose handler comes later in main.
+        for argv in [
+            vec!["doctor", "--help"],
+            vec!["host", "-h"],
+            vec!["models", "discover", "--help"],
+            vec!["senpi-install", "--help"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_owned).collect();
+            // When considering the root metadata fast path.
+            let text = root_metadata_output(&argv, false).expect("metadata response");
+            // Then the top-level help does not answer them.
+            assert!(text.is_none(), "{argv:?}");
+        }
     }
 
     #[test]

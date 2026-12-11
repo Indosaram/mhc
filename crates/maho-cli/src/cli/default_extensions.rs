@@ -108,9 +108,12 @@ fn factory<E: Extension + 'static>(name: &str, extension: E) -> NativeExtensionF
 /// panes (`maho-team`); skill support (`maho-skills`: bundled root, `disabled_skills`, the `skill`
 /// tool, `/skill`), the builtin MCP servers (`maho-mcp-builtins`) and the session gateway
 /// (`maho-gateway`: `session_list`/`session_send`, inbox delivery) and project context files
-/// (`maho-context-files`: `/init-deep`, session-start suggestion).
+/// (`maho-context-files`: `/init-deep`, session-start suggestion), the post-edit comment checker
+/// (`maho-ext-pi-comment-checker` builtin) and the in-session onboarding tour (`maho-onboarding`:
+/// `--onboard`, the `onboarding_*` tools, `omo.onboarding.*` RPCs).
 pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
     vec![
+        factory("legacy-switches", super::legacy_switches::LegacySwitches),
         factory("config-notices", maho_config::ext::ConfigNotices::default()),
         factory(
             "config-hot-reload",
@@ -138,10 +141,19 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             },
         ),
         factory("memory", super::long_term_memory::extension()),
+        factory("brand-badge", super::brand_badge::BrandBadge::default()),
         factory("browser", super::browser_automation::extension()),
         factory("telemetry", super::usage_stats::extension()),
         factory("git", super::git_tools::extension()),
         factory("skills", super::skill_library::extension()),
+        factory(
+            "claude-compat",
+            maho_skills::ClaudeCompatExtension::from_env(),
+        ),
+        factory(
+            "skill-pointers",
+            maho_skills::SkillPointerExtension::from_env(),
+        ),
         mit_keyword_factory(maho_config::process_env()),
         factory("mcp-builtins", super::builtin_mcp::extension()),
         factory("git-bash", maho_git_bash::GitBashMcpExtension),
@@ -149,7 +161,21 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
         factory("gateway", super::session_gateway::extension()),
         factory("context-files", super::project_context::extension()),
         factory("approval-gates", maho_approval_gates::ApprovalGates),
-        factory("side-panel", maho_side_panel::SidePanelExtension::default()),
+        factory(
+            "side-panel",
+            maho_side_panel::SidePanelExtension {
+                memory: Some(std::sync::Arc::new(|cwd: &std::path::Path| {
+                    maho_memory::panel_status::panel_status(cwd).map(|status| {
+                        maho_side_panel::MemoryInfo {
+                            identity: status.identity,
+                            rows: status.rows,
+                        }
+                    })
+                })),
+                usage: Some(maho_side_panel::subscription_usage_reader()),
+                ..maho_side_panel::SidePanelExtension::default()
+            },
+        ),
         factory(
             "feedback",
             maho_feedback::FeedbackExtension::with_product_version(
@@ -160,14 +186,51 @@ pub fn mit_config_factories() -> Vec<NativeExtensionFactory> {
             "x-search",
             maho_x_search::XSearchExtension::new(maho_core::config::get_agent_dir()),
         ),
+        factory("eni", maho_ext_eni::EniExtension::new()),
+        factory("comment-checker", builtin_comment_checker()),
+        factory("onboarding", super::onboarding_tour::extension()),
+        factory(
+            "app-toolkits",
+            maho_browser::app_toolkits::AppToolkitsExtension::default(),
+        ),
+        factory("ulw-loop", maho_ulw_session::UlwLoopExtension::default()),
+        factory(
+            "ulw-execute-continuation",
+            maho_ulw_session::PlanContinuationExtension::default(),
+        ),
+        factory(
+            "claim-receipt",
+            maho_ultrawork::receipts::ReceiptCheckExtension::default(),
+        ),
+        factory("fallback-architect", super::fallback_architect::extension()),
     ]
 }
 
+/// The default post-edit comment checker. It stands down when the user-installed
+/// `pi-comment-checker` port is active and honours `comment_checker.enabled` per working directory.
+fn builtin_comment_checker() -> maho_ext_pi_comment_checker::BuiltinCommentChecker {
+    let agent_dir = std::path::PathBuf::from(maho_core::config::get_agent_dir());
+    let user_port_installed = super::extension_registry::installed_user_extension_ids(&agent_dir)
+        .contains("pi-comment-checker");
+    let env = maho_config::process_env();
+    maho_ext_pi_comment_checker::BuiltinCommentChecker::from_env(
+        user_port_installed,
+        Arc::new(move |cwd: &std::path::Path| {
+            maho_ext_pi_comment_checker::builtin::enabled_in(
+                &maho_config::load_native(cwd, &env).view,
+            )
+        }),
+    )
+}
+
+/// Whether the process is a delegated child that must not arm the keyword engine from its own
+/// prompt (task-integration.md §11); the rule is shared with the skill pointers.
+fn delegated_child(env: &maho_config::Env) -> bool {
+    maho_ultrawork::switches::delegated_child(|name| env.get(name).cloned())
+}
+
 fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
-    let legacy_child = env.contains_key("SENPI_TASK_MEMBER")
-        || env
-            .get("OMO_SENPI_TASK_RPC_CHILD")
-            .is_some_and(|value| value == "1");
+    let delegated = delegated_child(&env);
     factory(
         "ultrawork",
         maho_ultrawork::UltraworkExtension::default().with_keyword_policy(
@@ -175,7 +238,7 @@ fn mit_keyword_factory(env: maho_config::Env) -> NativeExtensionFactory {
                 let options = maho_config::LoadOptions::new(cwd).with_env(env.clone());
                 maho_ultrawork::keyword_activation_allowed(&maho_config::load(&options).view)
             },
-            legacy_child,
+            delegated,
         ),
     )
 }
@@ -197,6 +260,10 @@ pub fn async_factories(factories: Vec<NativeExtensionFactory>) -> Vec<NativeAsyn
         .collect()
 }
 
+/// Builtin ids the settings selection filters besides senpi's builtins: the bundled `codemode`
+/// and the delegation factories (`task` with its addons, the worker-side `workpool`).
+const SELECTABLE_MIT_IDS: &[&str] = &["codemode", "task", "workpool"];
+
 /// senpi `getActiveBuiltinExtensionIds` (`resource-loader.ts`): the settings allowlist
 /// (`enabledBuiltinExtensions`) and denylist (`disabledBuiltinExtensions`) over the pinned builtin
 /// ids and the bundled `codemode` extension.
@@ -213,9 +280,12 @@ impl BuiltinExtensionSelection {
         }
     }
 
-    /// Whether `id` loads; ids outside senpi's builtin and bundled sets are never filtered.
+    /// Whether `id` loads; ids outside senpi's builtin and bundled sets are never filtered, except
+    /// the delegation factories `task` and `workpool` (task-integration.md §15).
     pub fn is_active(&self, id: &str) -> bool {
-        if !super::extension_registry::BUILTIN_EXTENSION_IDS.contains(&id) && id != "codemode" {
+        if !super::extension_registry::BUILTIN_EXTENSION_IDS.contains(&id)
+            && !SELECTABLE_MIT_IDS.contains(&id)
+        {
             return true;
         }
         self.enabled
@@ -993,6 +1063,97 @@ mod mit_tests {
         }
     }
 
+    /// task-integration.md §11.2 tests 1-4.
+    #[test]
+    fn delegated_children_are_recognised_from_the_environment() {
+        let env = |pairs: &[(&str, &str)]| -> maho_config::Env {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(super::delegated_child(&env(&[("MHC_TASK_DEPTH", "1")])));
+        assert!(super::delegated_child(&env(&[("MHC_TASK_ID", "Fix")])));
+        assert!(!super::delegated_child(&env(&[])));
+        assert!(!super::delegated_child(&env(&[("MHC_TASK_DEPTH", "0")])));
+        assert!(!super::delegated_child(&env(&[("MHC_TASK_ID", " ")])));
+        assert!(super::delegated_child(&env(&[("SENPI_TASK_MEMBER", "")])));
+        // The shared rule reads the variables the task runner actually sets.
+        assert_eq!(
+            maho_ultrawork::switches::TASK_ID_ENV,
+            maho_task::settings::TASK_ID_ENV
+        );
+        assert_eq!(
+            maho_ultrawork::switches::TASK_DEPTH_ENV,
+            maho_task::settings::DEPTH_ENV
+        );
+    }
+
+    /// task-integration.md §11.2 test 1 through a native prompt: a task child passes the keyword
+    /// through without a directive.
+    #[tokio::test]
+    async fn delegated_child_prompt_gets_no_keyword_directive() {
+        use maho_test_support::faux::{FauxResponse, FauxScript};
+        use maho_test_support::faux_session::FauxSession;
+
+        let home = tempfile::tempdir().expect("isolated config home");
+        let dir = home.path().join(".omo");
+        std::fs::create_dir(&dir).expect("create config directory");
+        std::fs::write(
+            dir.join("omo.jsonc"),
+            r#"{"[native]":{"keyword_detector":{"enabled_expansions":["ultrawork"]}}}"#,
+        )
+        .expect("write native keyword policy");
+        let env: maho_config::Env = [
+            ("HOME".into(), home.path().to_string_lossy().into_owned()),
+            ("MHC_TASK_DEPTH".into(), "1".into()),
+        ]
+        .into();
+        let result = FauxSession::new(FauxScript {
+            name: "delegated-keyword".into(),
+            prompt: "ulw review the session export".into(),
+            responses: vec![FauxResponse {
+                content: "Done.".into(),
+                stop_reason: "stop".into(),
+            }],
+        })
+        .with_native_extension(super::mit_keyword_factory(env))
+        .run_native()
+        .await
+        .expect("run the native keyword prompt");
+        let messages = result["messages"].as_array().expect("session messages");
+        assert!(
+            !messages
+                .iter()
+                .any(|message| message["customType"] == maho_ultrawork::DIRECTIVE_MESSAGE_TYPE)
+        );
+    }
+
+    /// task-integration.md §15.2 tests 1 and 2: the delegation factories follow the settings
+    /// selection; other MIT ids stay unfiltered.
+    #[test]
+    fn delegation_factories_are_selectable() {
+        let disabled = super::BuiltinExtensionSelection {
+            enabled: None,
+            disabled: vec!["task".into()],
+        };
+        assert!(!disabled.is_active("task"));
+        assert!(disabled.is_active("workpool"));
+        assert!(disabled.is_active("memory"));
+        let enabled = super::BuiltinExtensionSelection {
+            enabled: Some(vec!["task".into()]),
+            disabled: Vec::new(),
+        };
+        assert!(enabled.is_active("task"));
+        assert!(!enabled.is_active("workpool"));
+        assert!(enabled.is_active("memory"));
+        let default = super::BuiltinExtensionSelection {
+            enabled: None,
+            disabled: Vec::new(),
+        };
+        assert!(default.is_active("task") && default.is_active("workpool"));
+    }
+
     #[test]
     fn mit_profile_mounts_the_mit_extensions_in_order() {
         let paths: Vec<String> = super::mit_config_factories()
@@ -1002,6 +1163,7 @@ mod mit_tests {
         assert_eq!(
             paths,
             [
+                "<builtin:legacy-switches>",
                 "<builtin:config-notices>",
                 "<builtin:config-hot-reload>",
                 "<builtin:model-profile>",
@@ -1010,10 +1172,13 @@ mod mit_tests {
                 "<builtin:task>",
                 "<builtin:workpool>",
                 "<builtin:memory>",
+                "<builtin:brand-badge>",
                 "<builtin:browser>",
                 "<builtin:telemetry>",
                 "<builtin:git>",
                 "<builtin:skills>",
+                "<builtin:claude-compat>",
+                "<builtin:skill-pointers>",
                 "<builtin:ultrawork>",
                 "<builtin:mcp-builtins>",
                 "<builtin:git-bash>",
@@ -1023,7 +1188,15 @@ mod mit_tests {
                 "<builtin:approval-gates>",
                 "<builtin:side-panel>",
                 "<builtin:feedback>",
-                "<builtin:x-search>"
+                "<builtin:x-search>",
+                "<builtin:eni>",
+                "<builtin:comment-checker>",
+                "<builtin:onboarding>",
+                "<builtin:app-toolkits>",
+                "<builtin:ulw-loop>",
+                "<builtin:ulw-execute-continuation>",
+                "<builtin:claim-receipt>",
+                "<builtin:fallback-architect>"
             ]
         );
     }

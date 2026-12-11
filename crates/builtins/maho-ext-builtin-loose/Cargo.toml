@@ -15,7 +15,7 @@ maho-tui = { path = "../../maho-tui" }
 maho-agent = { path = "../../maho-agent" }
 maho-ai = { path = "../../maho-ai" }
 maho-core = { path = "../../maho-core" }
-maho-ext-gpt-apply-patch = { path = "../maho-ext-gpt-apply-patch" }
+maho-apply-patch = { path = "../../maho-apply-patch" }
 anyhow = "=1.0.104"
 async-trait = "=0.1.92"
 regex = "=1.12.3"

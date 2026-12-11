@@ -1,6 +1,6 @@
 [package]
 name = "maho-onboarding"
-description = "First-run setup for mhc's MIT profile: versioned setup steps and their selection gates (ported from oh-my-pi's MIT setup wizard), an interactive line-prompt flow and a non-interactive mhc setup path choosing a provider key and a default model, applied through a host (auth.json, settings.json) and the maho-config writer (omo.jsonc). Clean-room spec docs/cleanroom/specs/onboarding.md."
+description = "First-run setup for mhc's MIT profile: versioned setup steps and their selection gates (ported from oh-my-pi's MIT setup wizard), an interactive line-prompt flow and a non-interactive mhc setup path choosing a provider key and a default model, applied through a host (auth.json, settings.json) and the maho-config writer (omo.jsonc); plus the in-session onboarding tour (--onboard, the onboarding tools, the omo.onboarding.* RPCs). Clean-room specs docs/cleanroom/specs/onboarding.md and profile-config-onboarding.md."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -8,11 +8,18 @@ license = "MIT"
 
 [dependencies]
 maho-config = { path = "../maho-config" }
+maho-ext-api = { path = "../maho-ext-api" }
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
+jiff.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 maho-support = { path = "../maho-support" }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

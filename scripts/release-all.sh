@@ -58,9 +58,21 @@ fi
 
 win_host="${MHC_WIN_HOST:-}"
 mac_host="${MHC_MAC_HOST:-}"
+mac_sign_host="${MHC_MAC_SIGN_HOST:-}"
+mac_sign_env="${MHC_MAC_SIGN_ENV:-}"
+allow_unsigned_macos="${MHC_ALLOW_UNSIGNED_MACOS:-0}"
 win_protoc="${MHC_WIN_PROTOC:-}"
 win_base=""
 mac_base=""
+win_scratch=""
+mac_sign_dir=""
+cleanup_scratch() {
+  [ -n "$win_scratch" ] && rm -rf "$win_scratch"
+  if [ -n "$mac_sign_dir" ] && [ -n "$mac_sign_host" ]; then
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_sign_host" "rm -rf $(sh_quote "$mac_sign_dir")" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_scratch EXIT
 # The per-target scripts read this from the environment, so a bare assignment inside the
 # sourced file would otherwise never reach them.
 [ -n "$win_host" ] || die "set MHC_WIN_HOST (environment, or a file named by MHC_RELEASE_ENV): host names stay out of this repository"
@@ -100,7 +112,59 @@ run_name="rel-${out_run##*/}"
 linux_src="$out_run/linux-src"
 unix_dir="$out_run/unix"
 win_dir="$out_run/windows"
+mac_archive="$unix_dir/mhc-macos-aarch64.tar.gz"
+mac_signed_marker="$out_run/.macos-signed.sha256"
 mkdir -p "$unix_dir" "$win_dir"
+
+mac_archive_is_signed() {
+  [ -f "$mac_archive" ] && [ -f "$mac_signed_marker" ] || return 1
+  local want got
+  want=$(tr -d '\r\n' < "$mac_signed_marker" 2>/dev/null || true)
+  got=$(sha256sum "$mac_archive" | awk '{print $1}')
+  [ -n "$want" ] && [ "$want" = "$got" ]
+}
+
+mac_sign_env_cmd() {
+  local cmd=""
+  if [ -n "$mac_sign_env" ]; then
+    cmd="[ -f $(sh_quote "$mac_sign_env") ] || { echo $(sh_quote "release-all: MHC_MAC_SIGN_ENV not found on $mac_sign_host: $mac_sign_env") >&2; exit 1; }; set -a; . $(sh_quote "$mac_sign_env"); set +a; "
+  fi
+  local var val
+  for var in \
+    MHC_MAC_SIGN_IDENTITY \
+    MHC_MAC_SIGN_TEAM_ID \
+    MHC_MAC_NOTARY_PROFILE \
+    MHC_MAC_NOTARY_KEY \
+    MHC_MAC_NOTARY_KEY_ID \
+    MHC_MAC_NOTARY_ISSUER \
+    MHC_MAC_KEYCHAIN \
+    MHC_MAC_KEYCHAIN_PASSWORD_FILE; do
+    val="${!var:-}"
+    if [ -n "$val" ]; then
+      cmd="${cmd}export ${var}=$(sh_quote "$val"); "
+    fi
+  done
+  printf '%s' "$cmd"
+}
+
+stage_mac_signer() {
+  local mac_sign_base="${MHC_MAC_SIGN_BASE:-}"
+  if [ -z "$mac_sign_base" ]; then
+    local mac_sign_home
+    mac_sign_home=$(ssh -o BatchMode=yes "$mac_sign_host" 'printf %s "$HOME"' | tr -d '\r') \
+      || die "could not resolve home on $mac_sign_host"
+    mac_sign_base="$mac_sign_home/build"
+  fi
+  mac_sign_base=$(printf '%s' "$mac_sign_base" | sed 's#/*$##')
+  mac_sign_dir="$mac_sign_base/$run_name-sign"
+  git archive "$release_commit" \
+    scripts/release-macos-sign.sh \
+    scripts/package-archive.sh \
+    tools/package-native.mjs \
+    | ssh -o BatchMode=yes "$mac_sign_host" \
+        "dir=$(sh_quote "$mac_sign_dir") && rm -rf \"\$dir\" && mkdir -p \"\$dir\" && tar -xf - -C \"\$dir\"" \
+    || die "could not stage macOS signing scripts on $mac_sign_host"
+}
 
 # The commit tag "$tag" points at on origin, or empty when the tag does not exist yet.
 # `git ls-remote` is used instead of `gh` so a missing login cannot be mistaken for a
@@ -150,6 +214,26 @@ printf '%s' "$omowright_commit" | grep -Eq '^[0-9a-f]{40}$' \
   || die "assets/omo-latest/manifest.json at $version_commit has no browserRuntime.dependency.commit"
 echo "    omowright $omowright_commit"
 
+need_mac_sign=1
+if [ "$allow_unsigned_macos" = "1" ]; then
+  [ "$mode" = "--build-only" ] \
+    || die "MHC_ALLOW_UNSIGNED_MACOS=1 is only allowed with --build-only; published releases must be signed and notarized"
+  need_mac_sign=0
+  echo "    warning: skipping macOS Developer ID signing and notarization (MHC_ALLOW_UNSIGNED_MACOS=1)"
+elif mac_archive_is_signed; then
+  need_mac_sign=0
+  echo "    macos-aarch64 already signed and notarized in $out_run (sha256 verified)"
+else
+  [ -n "$mac_sign_host" ] \
+    || die "set MHC_MAC_SIGN_HOST (environment, or a file named by MHC_RELEASE_ENV): macOS releases must be signed and notarized"
+  ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_sign_host" true 2>/dev/null \
+    || die "macOS signing host $mac_sign_host is unreachable over ssh"
+  stage_mac_signer
+  ssh -o BatchMode=yes "$mac_sign_host" \
+    "$(mac_sign_env_cmd)bash $(sh_quote "$mac_sign_dir/scripts/release-macos-sign.sh") --preflight" \
+    || die "macOS signing preflight failed on $mac_sign_host"
+fi
+
 if [ -n "$reuse_run" ]; then
   for asset in "$unix_dir"/*.tar.gz "$unix_dir"/*.sha256 "$win_dir"/*.zip "$win_dir"/*.sha256; do
     [ -e "$asset" ] || die "reuse run is missing $asset"
@@ -181,7 +265,6 @@ win_ps() { # win_ps <script-file> -> runs it on the Windows host, returns its st
     "powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
 }
 win_scratch="$(mktemp -d)"
-trap 'rm -rf "$win_scratch"' EXIT
 
 win_base="${MHC_WIN_BASE:-}"
 if [ -z "$win_base" ]; then
@@ -288,6 +371,28 @@ else
 fi
 
 fi # end of build stages
+
+if [ "$need_mac_sign" -eq 1 ]; then
+  step "macos-aarch64 sign & notarize ($mac_sign_host)"
+  [ -f "$mac_archive" ] || die "missing build asset: $mac_archive"
+  remote_archive="$mac_sign_dir/mhc-macos-aarch64.tar.gz"
+  scp -o BatchMode=yes "$mac_archive" "$mac_sign_host:$remote_archive" \
+    || die "could not upload macos archive to $mac_sign_host"
+  ssh -o BatchMode=yes "$mac_sign_host" \
+    "$(mac_sign_env_cmd)bash $(sh_quote "$mac_sign_dir/scripts/release-macos-sign.sh") $(sh_quote "$remote_archive")" \
+    || die "macos signing/notarization failed on $mac_sign_host"
+  scp -o BatchMode=yes "$mac_sign_host:$remote_archive" "$mac_archive.signed" \
+    || die "could not download signed macos archive from $mac_sign_host"
+  scp -o BatchMode=yes "$mac_sign_host:$remote_archive.sha256" "$mac_archive.signed.sha256" \
+    || die "could not download signed macos checksum from $mac_sign_host"
+  expected_mac_sha=$(awk '{print $1}' "$mac_archive.signed.sha256")
+  actual_mac_sha=$(sha256sum "$mac_archive.signed" | awk '{print $1}')
+  [ -n "$expected_mac_sha" ] && [ "$expected_mac_sha" = "$actual_mac_sha" ] \
+    || die "signed macos archive checksum mismatch after download"
+  mv -f "$mac_archive.signed" "$mac_archive"
+  rm -f "$mac_archive.signed.sha256" "$mac_archive.minisig"
+  printf '%s\n' "$actual_mac_sha" > "$mac_signed_marker"
+fi
 
 step "checksums"
 for reuse_asset in "$unix_dir"/*.tar.gz "$win_dir"/*.zip; do

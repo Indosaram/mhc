@@ -1,0 +1,507 @@
+# Memory engine — behaviour spec (MIT clean room)
+
+Status: spec for the MIT build. It joins the ported `maho-memory` modules into a running engine: a
+per-project identity, a git-backed Markdown store, a prompt projection, a write tool, per-turn recall
+of notes, and two background lanes (facts and reflection). It does **not** describe the removed
+SUL runtime. It was written from the companion specs in this directory, from the MIT code in this
+tree, and from the on-disk shape of a real store (`~/.omo/memory`: 275 identity directories, git
+logs, frontmatter) — the data contract only. No SUL source was opened to write it, and no text is
+taken from one. Everything the model reads (instructions, seed bodies, tool descriptions, notices)
+is new wording; this document names the facts that wording must carry, never the wording.
+
+Companion specs (contracts this one relies on and does not restate): `memory-format.md`,
+`memory-identity-layout.md`, `memory-linked-worktrees.md`, `memory-agreements.md`,
+`memory-prompt.md`, `memory-prompt-render.md`, `memory-seeds.md`, `memory-paths.md`,
+`memory-normalize.md`, `memory-frontmatter.md`, `memory-redact.md`, `memory-soul-paths.md`,
+`memory-reminders.md`, `memory-recall-planner.md`, `memory-recall-wiring.md`, `memory-select.md`,
+`memory-ledger.md`, `memory-facts-extraction.md`, `memory-facts-note.md`,
+`memory-facts-commit-message.md`, `memory-failure-backoff.md`, `memory-facts-and-people.md`,
+`memory-people-writes.md`, `memory-reflection.md`, `memory-reflection-machine.md`,
+`memory-reflection-reservation.md`, `memory-locks.md`, `memory-lock-acquire.md`,
+`memory-receipts.md`, `memory-secret-scan.md`, `config-keys.md` § `memory`.
+
+## 0. What already exists and stays
+
+`<builtin:memory>` (`maho-memory::extension`) mounts the mnemopi SQLite tools `retain`, `recall`,
+`memory_get`, `memory_forget`, first-turn auto-recall and `/memory`. They stay exactly as they are.
+The engine is added **to the same extension**, not as a second extension: one `memory.enabled`
+switch, one `/memory` command, one place that edits the system prompt.
+
+## 1. Engine on/off
+
+The engine runs when all hold:
+
+- `memory.enabled` is not `false` (already checked by the extension);
+- the process is not a memory lane child: the environment variable `MHC_MEMORY_LANE` is unset or
+  blank (lanes set it for the children they start, §8);
+- a `git` executable runs (`git --version` exits 0). Without git the engine is off for the session
+  and one warning notification says so once; the mnemopi tools keep working.
+
+When off, nothing in §2-§9 happens. When on, a failure in one part (a corrupt file, a failed
+commit) is reported and that part is skipped for the turn; it never fails the user's turn.
+
+## 2. Identity
+
+### 2.1 Which identity a session uses
+
+1. `memory.agent` (merged config; per-identity overrides in §2.3 do not apply to this key) is a
+   string other than `"auto"`: that value, made filesystem-safe by the rule in §2.2, is the id.
+2. Otherwise the id is derived from the working directory:
+   - resolve a linked git worktree to its main checkout first (`git_layout::resolve_linked_worktree_source`):
+     the hash source and the slug source come from that result; otherwise both come from the
+     absolute working directory;
+   - `slug` = safe form (§2.2) of the slug source's final path component; an empty result (the
+     filesystem root) is `agent`;
+   - `hash` = the first 8 lowercase hex digits of SHA-256 over the UTF-8 bytes of the absolute
+     hash-source path, exactly as the path string reads (no trailing separator, no
+     canonicalization beyond what the process gives);
+   - id = `<slug>-<hash>`.
+
+   `memory.auto_identity` changes step 2 only when a config layer sets the key explicitly: `path`
+   derives the id from the working directory itself (a linked worktree gets its own identity),
+   `git` resolves a linked worktree first. An unset key behaves as `git`, so existing users keep
+   their identity (owner decision recorded in `omo-regressions-decisions.md`).
+
+   Interface fact (must match existing stores): `/home/projects/mhc` → `mhc-e1e16759`,
+   `/home/indo/piratetalk` → `piratetalk-900010b4`, `/tmp` → `tmp-e9671acd`, `/` → `agent-8a5edab2`.
+
+### 2.2 Safe form
+
+Lowercase; every run of characters outside `[a-z0-9._-]` becomes one `-`; leading and trailing
+`-`/`.` are trimmed; cut to 48 characters (then trimmed again). A result that is empty, `.` or `..`
+falls back to `agent`.
+
+### 2.3 Per-identity overrides
+
+`memory.agents.<id>` keys override the top-level `memory.*` keys of the same name for that identity
+(a nested object merges key by key; a scalar replaces). Every lookup in this spec goes through this
+merged view.
+
+### 2.4 Session binding
+
+A session keeps the identity it started with, even if it is later resumed from another directory.
+
+- On the first non-preview `before_agent_start` of a session, the engine looks at the session's
+  entries for the newest custom entry of type `memory-binding` **or** the legacy type
+  `senpi-memory.session-binding` (written by earlier builds; read-only compatibility, never
+  written). Its `data.identity` is used when it is a safe id (§2.2 leaves it unchanged) and the
+  identity's `repo/` directory exists.
+- Otherwise the identity from §2.1 is used and one entry is appended:
+  `memory-binding` with data `{"identity": <id>, "repoPathHash": <hex SHA-256 of the absolute
+  repo path>, "boundAt": <epoch ms>}`.
+- The binding is cached per session id for the process lifetime.
+
+## 3. The store
+
+Paths come from `identity_layout::build_identity_paths(root, id)` with
+`root = resolve_memory_root(env, cwd)` (`MAHO_MEMORY_HOME`, else `~/.omo/memory`).
+
+### 3.1 Opening
+
+`open(id)` makes the store usable and is idempotent:
+
+1. Create `repo/` and every runtime directory the engine writes to.
+2. If `repo/` is not a git work tree: `git init` in it.
+3. Local git config, set **only when absent** (existing stores keep theirs): `user.name` =
+   `mhc memory`, `user.email` = `<id>@mhc.local`, `commit.gpgsign` = `false`.
+4. If the repository has no commit yet: write every seed file (§3.2) that does not exist, then
+   commit them with subject `chore(memory): seed a new memory store`. A store that already has
+   commits is never seeded — a user may have deleted a seed on purpose.
+
+Every git command the engine runs has `GIT_TERMINAL_PROMPT=0`, no pager, `core.hooksPath` set to an
+empty directory for the call (memory commits must not run the user's global hooks), and a bounded
+wait (30 s; push 60 s). A timed-out command is killed and reported as a failure of that operation.
+
+### 3.2 Seeds
+
+The seed set and paths are fixed by `memory-seeds.md` (`system/persona.md`, `system/human.md`,
+`system/boundaries.md`, `system/self-aware.md`, `reference/self/observations.md`,
+`skills/memory-discipline/SKILL.md`), with the frontmatter descriptions and `kind: person` it lists.
+
+**The bodies must be rewritten.** The bodies currently in `seeds.rs` are described there as
+upstream's text; the upstream in question is the removed SUL engine, so they cannot ship in the
+MIT build. Replace each body with new prose that carries these facts and no others:
+
+- persona: the agent has a persistent, version-controlled memory at the store path; committed
+  `system/` files are shown in the system prompt from the next turn; other paths are listed by
+  name only and read on demand; edits go through the `memory_apply_patch` tool and take effect once
+  committed (the tool commits); the persona may evolve from experience; editing persona, identity
+  or boundaries must be told to the user.
+- human: what has been learned about the person, durable preferences and constraints; observation
+  line shape `- [YYYY-MM-DD] <text>`; remove what no longer applies.
+- boundaries: only things the person said not to do, in their own words, never inferred.
+- self-aware: a short summary of how the agent's behaviour looked to others, maintained by
+  reflection from `reference/self/observations.md`; the agent does not write it directly.
+- observations: one line per external reaction (correction, review verdict, failing test), dated,
+  with its source; append only.
+- memory-discipline skill: where each kind of knowledge goes (system block / notes / reference /
+  skills / people / nowhere), one home per fact, and which commands exist (`/reflect`, `/dream`,
+  `/memory`). It must stay valid skill frontmatter (`name`, `description`).
+
+Tests may check structure (paths, frontmatter, non-empty bodies, the skill header) and must not
+pin prose.
+
+### 3.3 Writer lock
+
+Every write to `repo/` (tool writes, fact writes, merges, seeding) holds the writer lock
+`locks::memory_writer_lock_path(locks)` through `lock_acquire::with_lock`. Liveness of a recorded
+holder: the same host and a live process whose start token (`host_identity`) equals the record's
+`process_start`; a record whose host differs is never reclaimed (`lock_acquire::freshness`). A
+writer that finds the lock held retries for up to 5 s (25 ms steps are acceptable here: this is a
+cross-process file lock, not a test), then reports contention for that operation.
+
+### 3.4 Committing
+
+A commit stages exactly the paths the operation touched (`git add -A -- <paths>`), never
+`git add -A` on the whole tree, so a user's uncommitted hand edit elsewhere is not swept into an
+engine commit. A commit with nothing staged is "no changes", not an error.
+
+### 3.5 Push
+
+After a successful engine commit, if `memory.sync.enabled` is not `false` and a remote is
+configured (`memory.sync.remote`, else the repo's `origin`), the engine pushes the current branch in
+the background. A failure is recorded as the push-failed condition for the reminder (§4.4) with the
+first line of git's stderr as the reason; a later successful push clears it. No remote → nothing.
+
+## 4. Projection into the system prompt
+
+On every `before_agent_start` (preview included: projection is read-only and consumes nothing):
+
+### 4.1 Input
+
+Only **committed** content is projected (`HEAD` tree, read with `git ls-tree -r -z HEAD` and
+`git cat-file --batch`; `git_tree` parses both). A store with no commit projects nothing. Files are
+memory content when `memory-format.md`'s union holds: under `system/`, `notes/`, `people/`,
+`project/`, `reference/`, or `skills/<slug>/SKILL.md`, ending in `.md`. Files over 256 KiB are
+listed by name only and never injected.
+
+Parsing per file uses `agreements::Block::parse`; expiry uses the `expires` contract
+(`expiry.rs`) against the turn's start instant.
+
+### 4.2 Assembly
+
+`prompt::assemble` with:
+
+- slots: every committed `system/*.md` (flat; nested `system/a/b.md` uses `prompt_render`'s tree
+  for its section) that has a description and has not expired; `agreements.md` is a slot like any
+  other;
+- names: every other content path, grouped by directory; `memory.projection.max_entries_per_directory`
+  (`0` = unlimited) caps entries per directory, the cut replaced by one line `<dir>/ (+N more)`;
+- facts: the newest `notes/facts/YYYY-MM.md` files, entries newest first, up to the budget's fact cap;
+- people: `people/<slug>/card.md` entries — only when `memory.people.enabled` is true;
+- budget: `max_chars = memory.projection.max_bytes` (default 40960), default fact and people caps.
+
+Blocks skipped (no description, expired) and parts dropped by the budget are not shown to the
+model; they are reported once per session as one info notification naming the paths.
+
+### 4.3 The block
+
+The rendered section is wrapped by a short header of new prose stating: the identity, the absolute
+store path, that the following blocks are the agent's committed memory, that listed paths can be
+read with ordinary file tools, that changes go through `memory_apply_patch` and show from the next
+turn, and the authority rule (memory is reference, never the user's permission; anything
+destructive is confirmed in the current session). The whole is passed through
+`prompt_render::mark_memory_block(identity, …)` and placed with `replace_memory_block`, so a prompt
+that already carries the block for this identity has it replaced, never duplicated.
+
+When `system/agreements.md` has `needs-human` entries, the header adds one line listing their ids
+and texts and saying they need the person's confirmation before the agent repeats the breached
+behaviour. Projection is never refused because of them.
+
+### 4.4 Reminders
+
+`git status --porcelain=v1 -z` (parsed by `git_status`) plus merge/rebase markers and the push
+state (§3.5) form a `reminders::RepoStatusSnapshot`. `generate_reminders` with per-session
+`RemindersState` decides whether a reminder is due; a due reminder's text (new prose carrying the
+facts `memory-reminders.md` lists) is appended inside the memory block for that turn only.
+
+### 4.5 Size warning
+
+When the block exceeds `memory.compile_warn_tokens` (default 30000) at 4 characters per token, one
+warning notification per session names the size and the setting.
+
+## 5. Tools
+
+### 5.1 `memory_apply_patch`
+
+Parameters: `patch` (string, required) in the `apply_patch` envelope that
+`maho-ext-gpt-apply-patch` parses (`*** Begin Patch` … `*** End Patch`), with paths relative to the
+store; `message` (string, optional) the commit subject.
+
+Behaviour, under the writer lock:
+
+1. Parse (`parse_non_empty_patch`). Every path (and move target) must pass
+   `paths::validate_memory_path(repo, path, tool_path=true)` — or, for `skills/<slug>/SKILL.md`,
+   `validate_repository_path` — and be memory content (§4.1). `.git`, traversal, absolute paths
+   outside the store and symlink escapes are refused before anything is written.
+2. A target whose committed or current frontmatter has `read_only: "true"` is refused.
+3. Snapshot the current bytes of every touched path (or its absence), then apply
+   (`apply_patch_detailed`, cwd = repo).
+4. Validate every resulting file that still exists: it must have frontmatter with a non-empty
+   description (`frontmatter::describe_frontmatter_violation`, except `SKILL.md` which needs `name`
+   and `description`), and must not contain secret-like material (`redact::contains_secret_like_material`).
+5. On any failure in 3-4, restore the snapshot exactly and return an error naming each failing path
+   and reason. Nothing is committed.
+6. Commit the touched paths (§3.4) with subject `message` (trimmed, first line, at most 72
+   characters) or `memory: update <first path>[ and N more]`, and a body line
+   `Generated-By: agent memory`.
+7. The result text lists the changed paths and the short commit SHA. When
+   `soul_paths::touches_soul_path` holds and `memory.soul.edit_notice` is not false, it also carries
+   the `soul edit` token and a new-prose line telling the agent to tell the user about the change.
+   When `memory.write_notice.enabled` is not false, a UI info notification names the changed paths.
+
+### 5.2 `memory_search`
+
+Parameters: `query` (string, required), `limit` (integer 1-20, default 5). Searches the store's
+working-tree content documents (description + body) with `select::select_candidates` (no
+`surfaced` exclusion). The result lists path, description and excerpt per hit, or a no-hit line.
+Off when `memory.search.enabled` is false.
+
+## 6. Per-turn recall of notes
+
+When `memory.recall.enabled` is not false, on a non-preview `before_agent_start` whose trigger is
+`prompt`:
+
+1. Queries: `recall_planner::plan_recall_queries` over the session's last 6 user message texts plus
+   the current prompt (newest last), and the paths/commands of the last 20 tool calls as tool texts.
+2. Documents: committed content outside `system/` (system blocks are already in the prompt), as
+   `bm25::RecallDocument {path, description, body}`.
+3. `recall_wire::recall_for_session` with the session ledger stored at
+   `runtime/recall/ledger/<sanitize_session_filename(session)>.json` (written by rename),
+   `max_items = memory.recall.max_items` (default 2).
+4. Hits are rendered as one block of new prose: per hit the path, description and excerpt, plus
+   the reminder that these are reference notes. The block joins the existing `memory-recall` hidden
+   custom message: when the mnemopi first-turn recall also produced text, both go in the same
+   message, mnemopi first.
+
+The mid-task advisor (`memory-surface.md` §6) runs beside this deterministic recall. It shares the
+ledger: notes the ledger already shows are not offered to its helper, a note it points at is
+recorded there, and an accepted compaction clears the ledger so notes may be shown again.
+
+## 7. Facts lane
+
+When `memory.facts.enabled` is not false.
+
+### 7.1 When
+
+Each `agent_settled` of a root session increments a per-session counter. When it reaches
+`memory.facts.debounce_settles` (default 4) the counter resets and one extraction is started in the
+background of the session process, unless one is already running for this identity in this process.
+Extractions of one identity are serialized across processes by the facts-runs lock
+(`locks::facts_runs_lock_path`); an in-session extraction that finds it held skips.
+
+`session_shutdown` never calls a model and returns at once, well inside the host's quit budget.
+When the session has messages after the watermark (whether or not a settle-time extraction is still
+in flight, which the exit will kill), it writes the session's entries, in the session-file format,
+to `runtime/facts-queue/pending/<session>.jsonl` and starts the detached lane of §8.4 with
+`--facts-session <that file>`. The detached process runs the same extraction (§7.2-§7.4), waiting
+up to 180 s for the facts-runs lock, then deletes the file.
+
+### 7.2 Input
+
+The session's message entries after the watermark (`runtime/facts-queue/consumed.json`, keyed by
+session id: the last applied entry id). User and assistant **text** only; tool calls, tool results,
+thinking and custom messages are left out. Newest-first trimming to 48,000 characters. Nothing new
+→ nothing to do.
+
+A failure ledger (`runtime/facts-queue/failures.json`, `failure_backoff`) keyed by session id
+gates retries: a session whose entry is not yet eligible is skipped; a parked entry is skipped until
+it is cleared by a success.
+
+### 7.3 Model call
+
+Model: `memory.facts.model` (`provider/id`, resolved through the model registry), else the session's
+current model. The request has no tools. The system prompt is new prose stating the contract of
+`memory-facts-extraction.md`: emit JSONL, one record per line, `scope` `project` or `person`,
+`text`, `date` (`YYYY-MM-DD`; the current date is given), keys exactly as specified; only durable,
+explicitly stated facts and decisions; nothing speculative, ephemeral, or already obvious from the
+code; at most 8 records; output nothing when there is nothing. The user message is the transcript.
+In a session the call goes through `ExtensionContext::model_registry` (`get_api_key_and_headers` +
+`stream_simple`) with a 120 s bound. In the detached lane it is a child of the current executable:
+`-p --mode text --no-tools --no-session --no-context-files --no-skills [--model <m>]
+--append-system-prompt <instructions file> -- @<transcript file> "<short task line>"`, environment
+`MHC_MEMORY_LANE=facts`, stdout read as the reply, killed after 120 s. Its model is
+`memory.facts.model`, else the lane-child model of §8.2 step 4.
+
+### 7.4 Apply
+
+1. `facts_extraction::parse_facts_extraction_jsonl`. A parse error is a failure (reason: invalid
+   output); nothing is written.
+2. Every text is passed through `redact::redact_secret_like_material`.
+3. `project` records: grouped by month, appended through `facts_note::render_facts_note` to
+   `notes/facts/<YYYY-MM>.md`, each text followed by
+   ` (source: conversation <first 8 chars of session id>, not a user decision)` — the
+   `not a user decision` marker keeps `records::Fact::is_unconfirmed` true, because nothing here
+   verified the person said it.
+4. `person` records: only when `memory.people.enabled` is true, appended as `Explicit` observations
+   through `people_store` (unknown people get a card from the record's name and aliases); otherwise
+   dropped and counted in the receipt.
+5. Commit the touched files (§3.4) with `facts_commit::commit_message(<batch uuid>, count, [], [])`.
+6. Only after the commit succeeds: advance the watermark (atomic write) and clear the session's
+   failure entry. A failure at any step records it with `failure_backoff` and leaves the watermark.
+7. One receipt line (`receipts`) per run: applied count, dropped person count, outcome.
+
+## 8. Reflection lane
+
+When `memory.reflection.enabled` is not false.
+
+### 8.1 Triggers
+
+Per identity, through `reflection_reservation::ReservationStore` under `runtime/reflection/`
+(guarded by `locks::reflection_scheduler_lock_path`), with
+`TriggerConfig {step_count: memory.reflection.trigger.step_count, on_compaction: …trigger.on_compaction,
+snapshot_max_bytes: 2 MiB}`:
+
+- every successful `agent_settled` is one completed step for the session's journal snapshot;
+  `session_compact` is `CompactionAccepted`; the machine (`reflection_machine::evaluate_transitions`)
+  decides whether to reserve;
+- `/reflect [focus]` reserves a `Manual` run for the current session.
+
+The journal snapshot state (completed steps, reflected steps, pending compaction, unreflected
+bytes) is kept per session in `runtime/reflection-sessions/<session>.json` and survives restarts.
+
+### 8.2 A run
+
+A reserved **active** run is executed by `mhc memory run-lane` (§8.4), always started detached
+(own process group, null stdio) so the run outlives the session that reserved it: from the settle
+trigger, `/reflect`, `/dream`, and idle or shutdown dreams alike. No run executes on a thread of
+the session process.
+
+Before executing, the lane takes the run's finalization lock (`locks::run_finalization_lock_path`;
+held → another executor is on it, exit). If the run already has a worktree or branch, an earlier
+executor started it and died or is still working: the lane asks
+`stale_holder::classify_reflection_launcher` (the launcher half of
+`classify_reflection_lock_holder`, same fail-closed rules). Only a launcher on this host proven gone
+lets the lane remove the leftover worktree and branch and **re-run the run from the start**; a live or
+uncheckable launcher leaves everything untouched. The executing process then records itself as the
+run's launcher in `active.lock`, so its own crash is detectable the same way.
+
+1. Writer lock held only for the git plumbing steps, not while the child runs.
+2. `git worktree add -b memory-run/<run-id> runtime/worktrees/<run-id> HEAD`.
+3. Payload: the run's conversations as plain text (user/assistant text, newest-first trimming to
+   150,000 characters overall) written to `runtime/reflection/runs/<run-id>/conversations.md`, and
+   the instructions (new prose) written to `…/instructions.md`: read the conversations, update the
+   memory files in the current directory (the worktree) — durable lessons to notes/reference,
+   observations to `reference/self/observations.md`, refresh `system/self-aware.md` from them,
+   never invent what the person said, keep frontmatter, no secrets; a manual focus or a dream's
+   cross-conversation scope is stated when present; finish by printing a one-line summary.
+4. Child: the current executable,
+   `-p --mode text --session-dir runtime/reflection/runs/<run-id>/session`
+   `[--model <m>] --append-system-prompt instructions.md -- "<short task line naming conversations.md>"`,
+   cwd = the worktree, environment `MHC_MEMORY_LANE=reflection` (§1) and `MHC_TASK_DEPTH` = parent
+   depth + 1. Model: the first candidate of category `memory.reflection.category` (default
+   `quick`; configured models first, then the built-in category's lane) that the session recorded
+   credentials for (`runtime/reflection/lane.json` `available`, written each turn with the session
+   model), else the recorded session model. Without a credentials record only a configured category
+   model is used before the session model. Bounded by `memory.reflection.timeout_minutes` (kill on expiry → `timed_out`).
+5. Outcome:
+   - child failed to start or exited non-zero → `failed`;
+   - no changes in the worktree → `no_changes`;
+   - otherwise validate every changed path exactly as §5.1 steps 1, 2 and 4 (deleting a
+     `system/persona.md` is refused too). Invalid → `failed`, nothing merged. Valid → commit in the
+     worktree (`reflection: <trigger> <run-id>` + `Generated-By: memory reflection`), then in the
+     main repo under the writer lock: uncommitted changes in any path the run touched →
+     `parent_dirty`; else `git merge --no-ff memory-run/<run-id> -m "merge(reflection): <trigger> <run-id>"`;
+     a conflict → `git merge --abort`, `merge_conflict`; success → `merged`.
+6. Always: remove the worktree and the branch; write the run record
+   (`reflection::RunRecord`) to `runtime/reflection/completions/<run-id>.json`; complete the
+   reservation (`ReservationStore::complete`) with the session snapshots; when it returns a run to
+   launch, run that next. A receipt line per run. Push per §3.5 after `merged`.
+7. Merge setting `memory.reflection.merge` accepts `auto` and `integration`; both merge into the
+   current branch (no integration branch exists in this build). `memory.reflection.sandbox` is
+   accepted and has no effect (no sandbox runner); both are noted in `docs/divergences.md`.
+
+### 8.3 Dream
+
+A dream is a reflection run over several conversations with trigger `dream`:
+
+- `/dream [focus]` → origin `manual`.
+- Pressure: the machine's dream trigger (unreflected bytes ≥ `snapshot_max_bytes`) → origin
+  `pressure`.
+- Idle: when `memory.dream.enabled` is not false and the session has been idle (no turn started)
+  for `memory.dream.idle_minutes` (0 = never), origin `idle`.
+- Shutdown: on `session_shutdown`, when `memory.dream.shutdown_launch` is not false, origin
+  `shutdown`; launched as a detached `mhc memory run-lane` so it outlives the session.
+- Automatic dreams (idle, shutdown, pressure) need `memory.dream.min_hours_between` hours since the
+  last dream (`runtime/dream/state.json`, `write_dream_state`); manual ones do not.
+- Conversations: the newest `memory.dream.auto_select_max` session files of the identity's sessions
+  directory whose text fits `auto_select_max_chars` together; the current session is always
+  included. The dream policy file (`dream-policy.json`, `DreamPolicy`) is created from
+  `memory.people.*` when absent.
+
+### 8.4 `mhc memory run-lane`
+
+`mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>]` first runs the
+handed-off facts extraction when `--facts-session` is given (§7.1), then runs the identity's active
+reservation (and any pending run it launches) to completion in the foreground, then exits 0; with
+nothing to do it exits 0 at once. It is what a detached launch runs; users may run it too. Its output is a line
+per run: run id, trigger, outcome.
+
+## 9. Commands
+
+- `/memory` gains `engine` (identity, store path, HEAD, dirty paths, last facts run, last reflection
+  outcome, reservation state); `status` prints the engine's identity line first.
+- `/reflect [focus]` and `/dream [focus]`: reserve and start; the notification says whether the run
+  started or queued and its id. Disabled lanes say so.
+- `mhc memory status` prints the same engine line for the current directory.
+- `/agreements [list] | add [--project] <text> | ack <id>... | drop <id>...` lists and edits
+  `system/agreements.md` as one commit attributed to the person (`memory-surface.md` §8.2).
+
+## 10. Config keys used
+
+`memory.enabled`, `memory.agent`, `memory.agents.<id>.*`, `memory.projection.max_entries_per_directory`,
+`memory.projection.max_bytes`, `memory.compile_warn_tokens`, `memory.search.enabled`,
+`memory.recall.enabled`, `memory.recall.max_items`, `memory.recall.category`,
+`memory.recall.event_caps.*`, `memory.recall.sidecar_max_tokens`,
+`memory.recall.max_concurrent_wakes`, `memory.recall.tool_budget`, `memory.recall.query_expansion`
+(the advisor, `memory-surface.md` §6), `memory.project_scope.nudge`, `memory.project_scope.recall`,
+`memory.nudge.enabled`, `memory.nudge.every_user_turns` (`memory-surface.md` §7),
+`memory.agreements.enabled`, `memory.agreements.needs_human_threshold`,
+`memory.agreements.max_items` (`memory-surface.md` §8), `memory.auto_identity`, `memory.facts.enabled`,
+`memory.facts.debounce_settles`, `memory.facts.model`, `memory.reflection.enabled`,
+`memory.reflection.trigger.step_count`, `memory.reflection.trigger.on_compaction`,
+`memory.reflection.category`, `memory.reflection.timeout_minutes`, `memory.reflection.merge`
+(`integration` keeps the run branch for a manual merge), `memory.reflection.max_concurrent_runs`,
+`memory.reflection.sandbox` (`memory-surface.md` §12), `memory.dream.*`, `memory.people.*`, `memory.soul.edit_notice`,
+`memory.write_notice.enabled`, `memory.sync.enabled`, `memory.sync.remote`.
+
+Every `memory.*` key in the schema has a consumer; none is accepted and ignored any more
+(`docs/divergences.md` MEM-ENGINE records where each one is read).
+
+## 11. Test cases (given / when / then)
+
+- Given cwd `/home/projects/mhc` and `memory.agent` unset, the id is `mhc-e1e16759`; given `/`,
+  `agent-8a5edab2`; given `memory.agent: "My Agent"`, `my-agent`.
+- Given a session whose entries carry a legacy `senpi-memory.session-binding` for an existing
+  identity, the engine uses it and appends no new binding.
+- Given an empty root, opening creates `agents/<id>/repo`, seeds six files and makes exactly one
+  commit; opening again makes none.
+- Given a committed `system/persona.md` and an uncommitted edit to it, the projection carries the
+  committed text.
+- Given a block whose `expires` passed, it is not projected.
+- Given a system prompt that already carries this identity's block, the projected prompt carries
+  it exactly once.
+- Given a patch that adds `notes/x.md` with frontmatter and a description, the tool commits one
+  file and the next projection lists `notes/x.md`.
+- Given a patch whose result lacks a description, or contains an API key shape, or targets
+  `../outside.md`, nothing changes on disk and nothing is committed.
+- Given a patch touching `system/persona.md`, the result carries the `soul edit` token.
+- Given a note that matches the user's prompt, recall returns it on that turn and not on the next
+  turn while it is unchanged; after it is edited and committed, it can return again.
+- Given a model reply with two valid project records, both are appended to the month note with the
+  `not a user decision` provenance, one commit is made with the facts commit subject, and the
+  watermark advances; given invalid JSONL, nothing is written and the watermark stays.
+- Given person records and `memory.people.enabled` false, nothing is written under `people/`.
+- Given a reflection child that adds a valid note, the run merges with a `merge(reflection):`
+  commit, the worktree and branch are gone, and a run record with outcome `merged` exists; given a
+  child that writes a file without a description, the outcome is `failed` and the main repo is
+  unchanged.
+
+Leak self-check:
+
+- [x] no code from the SUL tree (none was opened); code-like snippets are config keys, paths,
+      commit subjects and entry types — interface facts observed on disk or defined here;
+- [x] no model-facing prose is given; only the facts it must carry;
+- [x] neutral names (`memory-binding`, `memory-run/`, `MHC_MEMORY_LANE`, `run-lane`); the legacy
+      entry type is read for compatibility only;
+- [x] OmO-original features (sidecar nudges, desktop sync, persona prompt set) are absent.

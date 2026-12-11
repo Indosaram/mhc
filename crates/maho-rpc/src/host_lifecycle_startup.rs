@@ -5,24 +5,36 @@
 //! inside the attempt's budget instead of ending the generation on the first 10 s / 5 s miss.
 
 use crate::host_daemon_state::write_state_file;
+#[cfg(unix)]
 use crate::host_endpoint_owner::{
     AdoptEndpointOptions, adopt_endpoint, claim_endpoint, endpoint_owner_token,
 };
+#[cfg(unix)]
 use crate::host_lifecycle_launch::SupervisorLaunch;
 use crate::host_startup_beacon::{
     relay_host_startup_events, report_startup_milestone, startup_hand_off,
 };
+#[cfg(unix)]
+use crate::host_startup_wire::StartupBindingKind;
+#[cfg(any(unix, test))]
+use crate::host_startup_wire::startup_grant_line;
 use crate::host_startup_wire::{
     ADOPTION_GRANT_FILE, MAX_STARTUP_EVENT_BYTES, STARTUP_ATTEMPT_FILE, STARTUP_EVENT_FD,
-    StartupBindingKind, StartupMilestone, startup_grant_line,
+    StartupMilestone,
 };
+#[cfg(unix)]
 use crate::host_supervisor_log::supervisor_log;
+#[cfg(unix)]
 use crate::socket_ownership::{SocketFileIdentity, stat_socket_identity, unlink_owned_socket};
+#[cfg(unix)]
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -199,8 +211,10 @@ where
     Ok(listener)
 }
 
+#[cfg(unix)]
 type GrantCheck = Box<dyn FnOnce() -> BoxFuture<'static, bool> + Send>;
 
+#[cfg(unix)]
 async fn await_publication_grant(generation_dir: &Path) -> io::Result<Option<GrantCheck>> {
     let Some(hand_off) = startup_hand_off() else {
         return Ok(None);
@@ -237,14 +251,6 @@ fn open_grant_stream() -> io::Result<tokio::fs::File> {
     let path = PathBuf::from(format!("/dev/fd/{STARTUP_EVENT_FD}"));
     let file = std::fs::OpenOptions::new().read(true).open(path)?;
     Ok(tokio::fs::File::from_std(file))
-}
-
-#[cfg(not(unix))]
-fn open_grant_stream() -> io::Result<tokio::io::Empty> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "startup pipe grant is only supported on unix",
-    ))
 }
 
 pub async fn read_grant_line<R: AsyncRead + Unpin>(

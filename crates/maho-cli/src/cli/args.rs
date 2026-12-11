@@ -89,6 +89,38 @@ pub struct Args {
     pub unknown_flags: BTreeMap<String, FlagValue>,
     pub diagnostics: Vec<Diagnostic>,
 }
+/// On/off flags of the compiled-in extensions. The parser runs before any extension loads, so
+/// without this list it cannot tell `--ulw-loop-disabled hello` (a switch, then the prompt) from
+/// `--pi-rules-mode static` (a flag with a value) and would take the prompt as the value.
+const BUILTIN_BOOLEAN_FLAGS: &[&str] = &[
+    maho_task::TASK_FLAG,
+    maho_task::usage_hint::USAGE_HINT_FLAG,
+    maho_ultrawork::DISABLE_FLAG,
+    maho_ultrawork::receipts::DISABLE_FLAG,
+    maho_ultrawork::receipts::NUDGE_FLAG,
+    maho_ultrawork::receipts::LEGACY_NUDGE_FLAG,
+    maho_ulw_session::session::DISABLE_FLAG,
+    maho_ulw_session::plan_continuation::DISABLE_FLAG,
+    maho_skills::pointers::DISABLE_FLAG,
+    maho_onboarding::tour::text::ONBOARD_FLAG,
+    maho_side_panel::FLAG_NAME,
+    maho_side_panel::FLAG_ALIAS,
+    maho_ext_eni::ENI_FLAG,
+    "no-ask-user",
+    "no-model-fallback",
+    "no-nested-agents",
+    "no-recommended-models",
+    "pi-rules-disabled",
+    "ttsr-disabled",
+];
+
+/// Whether `name` (or the switch it negates, for `no-<name>`) is a known extension on/off flag.
+pub fn is_known_boolean_flag(name: &str) -> bool {
+    let known = |name: &str| {
+        BUILTIN_BOOLEAN_FLAGS.contains(&name) || super::legacy_switches::is_legacy_flag(name)
+    };
+    known(name) || name.strip_prefix("no-").is_some_and(known)
+}
 pub fn normalize_session_name(value: &str) -> Option<&str> {
     let name = value.trim();
     (!name.is_empty()).then_some(name)
@@ -467,6 +499,10 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
                     result
                         .unknown_flags
                         .insert(name.to_owned(), FlagValue::String(value.to_owned()));
+                } else if is_known_boolean_flag(name) {
+                    result
+                        .unknown_flags
+                        .insert(name.to_owned(), FlagValue::Boolean(true));
                 } else if let Some(value) =
                     next.filter(|v| !v.starts_with('-') && !v.starts_with('@'))
                 {
@@ -528,7 +564,10 @@ pub fn extension_flags_text(flags: &[serde_json::Value]) -> String {
                 },
                 str::to_owned,
             );
-            format!("{:<30}{description}", format!("  --{name}{value}"))
+            // At least two spaces between flag and description, even for a flag longer than
+            // the column.
+            let flag = format!("  --{name}{value}");
+            format!("{flag:<28}  {description}")
         })
         .collect::<Vec<_>>()
         .join("\n");

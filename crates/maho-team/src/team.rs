@@ -375,6 +375,7 @@ impl Team {
                 request.name = Some(format!("{name}-{}", member.name));
                 request.group = Some(name.to_owned());
                 request.quiet = true;
+                request.owner_kind = Some(maho_task::OwnerKind::Team);
                 request.background = true;
                 if request.context.is_none() {
                     request.context.clone_from(&context);
@@ -1271,6 +1272,8 @@ mod tests {
                 quiet: false,
                 owner_session: None,
                 root_session: None,
+                owner_kind: None,
+                options: Default::default(),
             },
         }
     }

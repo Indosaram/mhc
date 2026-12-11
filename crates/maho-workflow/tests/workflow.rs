@@ -1177,3 +1177,164 @@ async fn delta_d1_parent_model_survives_retry_and_recovery() {
     };
     assert_eq!(y.parent_model.as_deref(), Some("p/main"));
 }
+
+/// task-integration.md §6 tests 4 and 5 (RevTask #7): a session hold stops dispatch without
+/// killing running nodes and is recorded apart from a user pause; the release continues the held
+/// run; a run the user paused before the hold stays paused.
+#[tokio::test]
+async fn session_hold_pauses_and_release_resumes_only_held_runs() {
+    let mut h = harness();
+    let held = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("held", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    let a = h.next_start().await;
+    assert_eq!(a.node, "a");
+    let mine = h
+        .scheduler
+        .start(&h.caller, def("mine", vec![node("x", &[])]))
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    assert_eq!(h.next_start().await.node, "x");
+    h.scheduler
+        .user_pause(&h.caller, Some(mine.as_str()))
+        .expect("explicit pause");
+
+    // Given a held session.
+    assert_eq!(
+        h.scheduler.hold_pause(&h.caller),
+        std::slice::from_ref(&held)
+    );
+    let run_of = |h: &Harness, id: &str| {
+        h.scheduler
+            .list(&h.caller.session_id)
+            .into_iter()
+            .find(|run| run.run_id == id)
+            .expect("run")
+    };
+    // Then the run is paused by the hold, not by the user, and node a keeps running.
+    let paused = run_of(&h, &held);
+    assert_eq!(paused.status, RunStatus::Paused);
+    assert!(paused.held && !paused.user_paused);
+    assert_eq!(h.state(&held, "a"), NodeState::Running);
+    assert!(!lock(&h.exec.cancelled).contains(&a.task));
+
+    // When node a finishes during the hold, then node b is not dispatched.
+    h.exec.complete(&a.task);
+    assert_eq!(h.node_settled("a").await, NodeState::Completed);
+    h.no_pending_start();
+
+    // When the hold ends, then the run continues with node b.
+    assert_eq!(
+        h.scheduler.hold_release(&h.caller),
+        std::slice::from_ref(&held)
+    );
+    assert_eq!(h.next_start().await.node, "b");
+    let resumed = run_of(&h, &held);
+    assert_eq!(resumed.status, RunStatus::Running);
+    assert!(!resumed.held);
+    assert_eq!(run_of(&h, &mine).status, RunStatus::Paused);
+    assert_eq!(h.state(&mine, "x"), NodeState::Paused);
+    h.no_pending_start();
+}
+
+/// RevTask #7: a run held when its owner process ended is not mistaken for a user pause; the next
+/// owner continues it.
+#[tokio::test]
+async fn held_run_continues_after_its_owner_ends() {
+    // Given a run held while its first node runs, and its owner gone.
+    let mut h = harness();
+    let run = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("lapse", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start")
+        .run
+        .run_id
+        .clone();
+    let a = h.next_start().await;
+    h.scheduler.hold_pause(&h.caller);
+    h.scheduler.shutdown();
+    h.exec.complete(&a.task);
+    // When another process recovers it.
+    let successor = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    assert!(successor.recover(&h.caller.session_id).contains(&run));
+    // Then it continues without a user resume.
+    assert_eq!(h.next_start().await.node, "b");
+}
+
+/// task-integration.md §17.5 test 4: an unknown status filter is refused.
+#[tokio::test]
+async fn rpc_dag_list_rejects_unknown_statuses() {
+    let h = harness();
+    let answer =
+        maho_workflow::rpc::list(&h.scheduler, "parent-1", &json!({"statuses": ["bogus"]}));
+    assert_eq!(answer["ok"], json!(false));
+    assert_eq!(answer["error"]["code"], "invalid_arguments");
+    let empty = maho_workflow::rpc::list(&h.scheduler, "parent-1", &json!({}));
+    assert_eq!(empty["ok"], json!(true));
+    assert_eq!(empty["value"]["runs"], json!([]));
+    assert_eq!(empty["value"]["limit"], 100);
+}
+
+/// task-integration.md §17.5 test 5: another session's run is not served.
+#[tokio::test]
+async fn rpc_dag_snapshot_of_another_session_is_not_owned() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("owned", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let _a = h.next_start().await;
+    let foreign =
+        maho_workflow::rpc::snapshot(&h.scheduler, "someone-else", &json!({"runId": run}));
+    assert_eq!(foreign["error"]["code"], "run_not_owned");
+    let own = maho_workflow::rpc::snapshot(&h.scheduler, "parent-1", &json!({"runId": run}));
+    assert_eq!(own["ok"], json!(true));
+    assert_eq!(own["value"]["runId"], json!(run));
+    let missing = maho_workflow::rpc::snapshot(&h.scheduler, "parent-1", &json!({"runId": "nope"}));
+    assert_eq!(missing["error"]["code"], "run_not_found");
+}
+
+/// task-integration.md §17.5 test 6: after subscribing, a node settling produces at least one
+/// `omo.dag.event` past the subscription's high-water mark.
+#[tokio::test]
+async fn rpc_dag_subscribe_forwards_journal_appends() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("sub", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    let (tx, mut rx) = mpsc::unbounded_channel::<(String, Value)>();
+    let emit: maho_workflow::rpc::Emitter = Arc::new(move |name: &str, payload: &Value| {
+        let _ = tx.send((name.to_owned(), payload.clone()));
+    });
+    let answer =
+        maho_workflow::rpc::subscribe(&h.scheduler, "parent-1", &json!({"runId": run}), emit);
+    assert_eq!(answer["ok"], json!(true));
+    assert_eq!(answer["value"]["eventName"], maho_workflow::rpc::DAG_EVENT);
+    let high = answer["value"]["highWaterSeq"]
+        .as_u64()
+        .expect("high-water mark");
+    h.exec.complete(&a.task);
+    let (name, event) = tokio::time::timeout(LIMIT, rx.recv())
+        .await
+        .expect("an event within the limit")
+        .expect("emitter open");
+    assert_eq!(name, maho_workflow::rpc::DAG_EVENT);
+    assert_eq!(event["runId"], json!(run));
+    assert!(event["seq"].as_u64().expect("seq") > high, "{event}");
+}

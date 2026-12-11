@@ -1563,6 +1563,11 @@ fn parse_chunk_usage(raw_usage: &Value, model: &Model) -> Usage {
     let cache_write_tokens = details
         .and_then(|details| details.get("cache_write_tokens"))
         .and_then(Value::as_u64)
+        .or_else(|| {
+            details
+                .and_then(|details| details.get("cache_creation_tokens"))
+                .and_then(Value::as_u64)
+        })
         .unwrap_or(0);
 
     let input = prompt_tokens
@@ -1605,7 +1610,7 @@ fn map_stop_reason(reason: Option<&str>) -> (StopReason, Option<String>) {
         "function_call" | "tool_calls" => (StopReason::ToolUse, None),
         "content_filter" => (
             StopReason::Error,
-            Some("Provider finish_reason: content_filter".to_owned()),
+            Some(crate::utils::stop_details::CONTENT_FILTER_STOP_MESSAGE.to_owned()),
         ),
         "network_error" => (
             StopReason::Error,
@@ -3230,6 +3235,42 @@ mod audit_compat_tests {
             headers: BTreeMap::new(),
             stream: Box::pin(futures::stream::iter(events.into_iter().map(Ok))),
         }
+    }
+
+    #[test]
+    fn cache_creation_tokens_are_read_as_cache_writes_when_the_write_field_is_absent() {
+        let model = crate::models_generated::get_builtin_provider_models("openai").expect("models")
+            [0]
+        .clone();
+        let usage = parse_chunk_usage(
+            &json!({
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "prompt_tokens_details": { "cached_tokens": 300, "cache_creation_tokens": 200 }
+            }),
+            &model,
+        );
+        assert_eq!(usage.cache_write, 200);
+        assert_eq!(usage.cache_read, 300);
+        assert_eq!(usage.input, 500);
+        assert_eq!(usage.total_tokens, 1020);
+    }
+
+    #[test]
+    fn cache_write_tokens_win_over_cache_creation_tokens_when_both_are_reported() {
+        let model = crate::models_generated::get_builtin_provider_models("openai").expect("models")
+            [0]
+        .clone();
+        let usage = parse_chunk_usage(
+            &json!({
+                "prompt_tokens": 1000,
+                "completion_tokens": 20,
+                "prompt_tokens_details": { "cached_tokens": 300, "cache_write_tokens": 100, "cache_creation_tokens": 200 }
+            }),
+            &model,
+        );
+        assert_eq!(usage.cache_write, 100);
+        assert_eq!(usage.input, 600);
     }
 
     #[tokio::test]

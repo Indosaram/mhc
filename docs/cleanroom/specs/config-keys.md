@@ -17,11 +17,21 @@ whole string must match.
 - Top level: every section below, plus `$schema`, the harness blocks `[native]`, `[senpi]`
   (legacy spelling of `[native]`), `[codex]`, `[opencode]`, and `profiles`, `_migrations`,
   `legacy_migrations`. Unknown keys are removed with a diagnostic (config.md §4.4).
+- `exclude_models` : array of string (a section key: accepted at the top level, in the typed harness
+  blocks and in the profile bodies; `provider/model` patterns where `*` matches any run of
+  characters, case-sensitive; delegated model choice never picks a match, task-integration.md §16;
+  the view holds the union of every layer's list, config.md §9)
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
-  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp` (same shapes as top level,
-  all optional, no defaults inside the block).
+  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker`,
+  `exclude_models` (same shapes as top level, all optional, no defaults inside the block).
 - `[opencode]`: object with arbitrary content (never interpreted by mhc).
+- User-only keys: `computer.engine_path`, `git_master.git_env_prefix`, `memory.sync.remote`,
+  `memory.reflection.sandbox`, `memory.reflection.merge`, `memory.write_notice.enabled`,
+  `memory.soul.edit_notice` (each also under `memory.agents.<name>`), `task.isolation.enabled`,
+  `task.isolation.apply`, `task.isolation.backend`, `computer.stop_hotkey`,
+  `computer.allow_host_relay_only_stop` and `computer.audit_log.enabled` are accepted in the user
+  layer only; every other layer loses them (config.md §4.7).
 - `profiles.<name>`: may contain the same keys as a typed harness block **except `gateway`**, plus
   the four harness blocks.
 - Inside layers (single files) every field is optional and no defaults apply; required markers
@@ -46,6 +56,7 @@ Owner: Phase 1 (model-selection.md §6)
 
 - `model_profiles` : map<string,object>
 - `model_profiles.<name>.display_name` : string
+- `model_profiles.<name>.caution` : string
 - `model_profiles.<name>.family` : one of daily|geeky
 - `model_profiles.<name>.tier` : one of normal|heavy
 - `model_profiles.<name>.models` : array<string or object>
@@ -230,21 +241,21 @@ Owner: Phase 2 task (Phase 1 materialises defaults, config.md §6.4)
 - `task.isolation.apply` : boolean default=true
 - `task.isolation.merge` : one of patch|branch default="patch"
 - `task.isolation.commits` : one of generic|ai default="generic"
-- `task.default_execution_mode` : one of auto|in-process|process default="auto"
-- `task.process_runner` : one of host|child-process default="host"
-- `task.host_engine_policy` : one of upgrade|fallback default="upgrade"
-- `task.host_idle_exit_ms` : integer (exclusiveMinimum=0)
-- `task.host_shard_prewarm` : one of off|first-turn|session-start default="first-turn"
+- `task.default_execution_mode` : one of auto|in-process|process default="auto" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.process_runner` : one of host|child-process default="host" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_engine_policy` : one of upgrade|fallback default="upgrade" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_idle_exit_ms` : integer (exclusiveMinimum=0) (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
+- `task.host_shard_prewarm` : one of off|first-turn|session-start default="first-turn" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.default_concurrency` : integer (minimum=0) default=5
 - `task.global_concurrency` : integer (minimum=0) default=8
 - `task.provider_concurrency` : map<string,integer (minimum=0)>
 - `task.model_concurrency` : map<string,integer (minimum=0)>
 - `task.max_depth` : integer (minimum=0) default=1
-- `task.residency_max_children` : integer (minimum=0) or const "unlimited" default="unlimited"
+- `task.residency_max_children` : integer (minimum=0) or const "unlimited" default="unlimited" (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.ttl_ms` : integer (exclusiveMinimum=0) default=86400000
-- `task.resident_idle_timeout_ms` : integer (minimum=1, maximum=9007199254740991.0) default=900000
+- `task.resident_idle_timeout_ms` : integer (minimum=1, maximum=9007199254740991.0) default=900000 (deprecated: no effect in this build, a startup notice names it; task-integration.md §16)
 - `task.state_dir` : string
-- `task.reattach_on_reconcile` : boolean
+- `task.reattach_on_reconcile` : boolean (alias of `task.resume_children`; an explicit `resume_children` wins)
 - `task.resume_children` : boolean default=true
 - `task.warnings` : object default={"unavailable_categories": true}
 - `task.warnings.unavailable_categories` : boolean default=true
@@ -472,8 +483,9 @@ Owner: Phase 3 git attribution
 
 - `git_master` : object
 - `git_master.commit_footer` : boolean or string default=false
-- `git_master.include_co_authored_by` : boolean default=false
+- `git_master.include_co_authored_by` : boolean default=true (owner decision 2026-12-10: old runtime default)
 - `git_master.git_env_prefix` : string default="GIT_MASTER=1"
+- `git_master.co_author` : string (trailer identity `Name <email>`; default `mhc <noreply@mhc.invalid>`)
 
 ## `gateway`
 
@@ -523,6 +535,13 @@ Owner: Phase 3 (desktop/TUI side panel)
 - `side_panel.sections.tools` : boolean default=true
 - `side_panel.sections.files` : boolean default=true
 - `side_panel.sections.memory` : boolean default=true
+
+## `comment_checker`
+
+Owner: post-edit comment checker (`maho-ext-pi-comment-checker` builtin, spec `tool-integrations.md` §1)
+
+- `comment_checker` : object
+- `comment_checker.enabled` : boolean default=true
 
 ## Leak self-check
 

@@ -274,10 +274,17 @@ pub async fn run_host_command(args: &[String]) -> Result<i32, String> {
     if args.first().map(String::as_str) == Some("session") {
         return super::host_session_command::run_host_session_command(&args[1..]).await;
     }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let usage = USAGE
+            .replacen("usage:", "Usage:", 1)
+            .replace("{app}", &maho_core::config::app_command());
+        writeln!(std::io::stdout().lock(), "{usage}").map_err(|error| error.to_string())?;
+        return Ok(0);
+    }
     let parsed = match parse_host_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
-            let usage = USAGE.replace("{app}", &maho_core::config::app_name());
+            let usage = USAGE.replace("{app}", &maho_core::config::app_command());
             writeln!(std::io::stderr().lock(), "{message}\n{usage}")
                 .map_err(|error| error.to_string())?;
             return Ok(maho_rpc::host_runner::HOST_EXIT_USAGE);

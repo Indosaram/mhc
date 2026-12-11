@@ -1,0 +1,23 @@
+[package]
+name = "maho-ext-eni"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+
+[dependencies]
+maho-core = { path = "../../maho-core" }
+maho-ext-api = { path = "../../maho-ext-api" }
+maho-interactive = { path = "../../maho-interactive" }
+maho-tui = { path = "../../maho-tui" }
+flate2.workspace = true
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "process", "rt", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

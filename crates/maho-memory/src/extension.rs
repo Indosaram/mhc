@@ -1,5 +1,8 @@
 //! Memory on the maho extension API: the `retain`, `recall`, `memory_get` and `memory_forget`
-//! tools, the memory system-prompt section, first-turn auto-recall, and the `/memory` command.
+//! tools, the memory system-prompt section, first-turn auto-recall, and the `/memory` command; and,
+//! through [`crate::engine_session::Engine`], the git-backed memory engine of
+//! `docs/cleanroom/specs/memory-engine.md` (projection, `memory_apply_patch`, `memory_search`,
+//! per-turn note recall, the facts and reflection lanes, `/reflect`, `/dream`, `/memory engine`).
 //!
 //! Port of oh-my-pi `packages/coding-agent/src/tools/memory-retain.ts`, `tools/memory-recall.ts`,
 //! `prompts/tools/{retain,recall}.md`, `prompts/system/mnemopi-instructions.md` and the recall
@@ -8,12 +11,23 @@
 //! system-prompt section, it is not persisted for resume, and there is no automatic retain of
 //! finished turns (no extraction model) and no `reflect` tool.
 use crate::banks::{BankScope, Banks, DEFAULT_BANK, Scoping, bank_scope};
+use crate::commands::{self, CommandHost, Reply};
+use crate::engine_session::{Engine, publish_status};
+use crate::engine_tools;
+use crate::kibitzer::DeliveryVia;
 use crate::legacy::{ImportOptions, import};
+use crate::memory_command::MemoryCommand;
 use crate::recall::{RecallOptions, RecallResult};
+use crate::recall_helper::{Advisor, Delivery, Settings as AdvisorSettings};
 use crate::store::{RememberOptions, Store};
+use crate::write_guard::{self, SessionRole};
 use maho_ext_api::{
-    BeforeAgentStartEventResult, CustomMessage, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionEvent, NotificationType, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    BeforeAgentStartEventResult, CustomMessage, DeliverAs, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure, ExtensionRpcRequestHandler,
+    ExtensionUiDialogOptions, InputDisposition, InputSource, NotificationType,
+    ResourceDiscoverEntry, ResourcesDiscoverResult, SendMessageOptions, SendUserMessageOptions,
+    SourceScope, ToolCall, ToolCallEventResult, ToolContent, ToolDefinition, ToolError, ToolResult,
+    UiFuture, UserMessageContent,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -43,6 +57,8 @@ pub struct MemoryExtension {
     pub scoping: Scoping,
     /// Memories recalled into the first turn (0 disables auto-recall).
     pub auto_recall_limit: usize,
+    /// The sessions directory `/search` and `/people --ask` read transcripts from.
+    pub sessions_dir: Option<PathBuf>,
 }
 
 impl MemoryExtension {
@@ -52,6 +68,7 @@ impl MemoryExtension {
             legacy_root: legacy_root.into(),
             scoping: Scoping::PerProjectTagged,
             auto_recall_limit: 5,
+            sessions_dir: None,
         }
     }
 }
@@ -625,67 +642,1156 @@ pub fn run_command(
             Err(error) => error,
         },
         Some(other) => format!(
-            "Unknown /memory subcommand '{other}'. Use: status, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people]"
+            "Unknown /memory subcommand '{other}'. Use: view, status, engine, search <query>, forget <id>, update <id>, prune, import-legacy [--dry-run] [--include-people], doctor [--json] [--fix [--dry-run]], unlock <path>"
         ),
     }
 }
 
 impl Extension for MemoryExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        let view = maho_config::load_native(&api.cwd, &maho_config::process_env()).view;
-        if !memory_enabled(&view) {
+        let view = crate::engine::load_engine_view(&api.cwd, &maho_config::process_env());
+        self.register_with_view(api, &view);
+    }
+}
+
+/// The session an owner request is routed to, as seen at `session_start`.
+#[derive(Clone, Debug)]
+struct OwnerSession {
+    session: String,
+    bound: Option<String>,
+}
+
+/// A command's refusal in a recall-only session: an error notification and a failed command.
+fn refuse_command<'a>(
+    ctx: &'a maho_ext_api::ExtensionContext,
+    reason: String,
+) -> maho_ext_api::ExtensionFuture<'a, ()> {
+    Box::pin(async move {
+        ctx.ui.notify(&reason, NotificationType::Error);
+        Err(ExtensionFailure::new(reason))
+    })
+}
+
+impl MemoryExtension {
+    /// [`Extension::register`] against an already loaded config view.
+    pub fn register_with_view(&self, api: &mut ExtensionApi, view: &Value) {
+        if !memory_enabled(view) {
             return;
         }
+        let role = SessionRole::from_profile(&api.profile);
+        crate::cards::register_renderers(api);
         let memory = Arc::new(MemoryContext::new(&self.data_dir, self.scoping, &api.cwd));
-        for definition in tool_definitions(&memory) {
+        let engine = Arc::new(Engine::new(&api.cwd, view).with_role(Arc::clone(&role)));
+        let sender = Arc::new(ExtensionApi::new(
+            api.registered.clone(),
+            api.profile.clone(),
+            api.events.clone(),
+            api.runtime.clone(),
+        ));
+        engine.attach_sender(Arc::clone(&sender));
+        let mut definitions = tool_definitions(&memory);
+        if engine.is_on() {
+            definitions.extend(engine_tool_definitions(&engine, view));
+        }
+        definitions.retain(|definition| write_guard::keeps_tool(&role, &definition.name));
+        for definition in definitions {
             if let Err(error) = api.try_register_tool(definition) {
                 maho_ext_api::diagnostic(&format!("memory: {error}"));
             }
         }
+        let guarded_roots = Arc::new(vec![
+            engine.memory_root().to_path_buf(),
+            self.data_dir.clone(),
+        ]);
+        if role.memory_denied() {
+            api.register_filesystem_policy(write_guard::filesystem_policy(
+                Arc::clone(&role),
+                guarded_roots.as_ref().clone(),
+            ));
+        }
+        let guard_role = Arc::clone(&role);
+        api.on(
+            EventKind::ToolCall,
+            Arc::new(move |event, _ctx| {
+                let role = Arc::clone(&guard_role);
+                let roots = Arc::clone(&guarded_roots);
+                Box::pin(async move {
+                    let ExtensionEvent::ToolCall(call) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    Ok(
+                        match write_guard::tool_call_refusal(
+                            &role,
+                            &call.tool_name,
+                            &call.input,
+                            &roots,
+                        ) {
+                            Some(reason) => EventResult::ToolCall(ToolCallEventResult {
+                                block: Some(true),
+                                reason: Some(reason),
+                                terminate: None,
+                            }),
+                            None => EventResult::None,
+                        },
+                    )
+                })
+            }),
+        );
+        let owner_session: Arc<Mutex<Option<OwnerSession>>> = Arc::default();
+        let start_engine = Arc::clone(&engine);
+        let start_sender = Arc::clone(&sender);
+        let start_owner = Arc::clone(&owner_session);
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_, ctx| {
+                let engine = Arc::clone(&start_engine);
+                let sender = Arc::clone(&start_sender);
+                let owner = Arc::clone(&start_owner);
+                Box::pin(async move {
+                    let bound = match engine.on_session_start(ctx, &sender) {
+                        Ok(bound) => bound,
+                        Err(error) => {
+                            ctx.ui
+                                .notify(&format!("Memory: {error}"), NotificationType::Warning);
+                            None
+                        }
+                    };
+                    *owner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(OwnerSession {
+                        session: ctx.session_manager.session_id().to_owned(),
+                        bound,
+                    });
+                    Ok(EventResult::None)
+                })
+            }),
+        );
         let recalled: Arc<Mutex<HashSet<String>>> = Arc::default();
         let limit = self.auto_recall_limit;
         let prompt_memory = Arc::clone(&memory);
-        api.on(EventKind::BeforeAgentStart, Arc::new(move |event, ctx| {
-            let memory = Arc::clone(&prompt_memory);
-            let recalled = Arc::clone(&recalled);
-            Box::pin(async move {
-                let ExtensionEvent::BeforeAgentStart(event) = event else { return Ok(EventResult::None) };
-                let system_prompt = Some(format!("{}{INSTRUCTIONS}", event.system_prompt));
-                let mut message = None;
-                let query = clip_query(&event.prompt);
-                let session = ctx.session_manager.session_id().to_owned();
-                let first = !event.preview
-                    && event.trigger == "prompt"
-                    && limit > 0
-                    && !query.is_empty()
-                    && recalled.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(session);
-                if first && let Ok(results) = memory.recall(&query, limit) && !results.is_empty() {
-                    message = Some(CustomMessage {
+        let prompt_engine = Arc::clone(&engine);
+        let prompt_sender = Arc::clone(&sender);
+        api.on(
+            EventKind::BeforeAgentStart,
+            Arc::new(move |event, ctx| {
+                let memory = Arc::clone(&prompt_memory);
+                let engine = Arc::clone(&prompt_engine);
+                let sender = Arc::clone(&prompt_sender);
+                let recalled = Arc::clone(&recalled);
+                Box::pin(async move {
+                    let ExtensionEvent::BeforeAgentStart(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    let engine_turn = engine.before_agent_start(
+                        ctx,
+                        &sender,
+                        &event.prompt,
+                        &event.trigger,
+                        event.preview,
+                        &event.system_prompt,
+                    );
+                    let base = engine_turn
+                        .system_prompt
+                        .unwrap_or_else(|| event.system_prompt.clone());
+                    let system_prompt = Some(format!("{base}{INSTRUCTIONS}"));
+                    let query = clip_query(&event.prompt);
+                    let session = ctx.session_manager.session_id().to_owned();
+                    let first = !event.preview
+                        && event.trigger == "prompt"
+                        && limit > 0
+                        && !query.is_empty()
+                        && recalled
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(session.clone());
+                    let mut blocks = Vec::new();
+                    let mut details = json!({});
+                    if first
+                        && let Ok(results) = memory.recall(&query, limit)
+                        && !results.is_empty()
+                    {
+                        blocks.push(recall_block(&results));
+                        details["ids"] =
+                            json!(results.iter().map(|r| r.id.clone()).collect::<Vec<_>>());
+                    }
+                    if let Some(notes) = engine_turn.recall {
+                        blocks.push(notes);
+                        details["notes"] = json!(true);
+                    }
+                    if !event.preview && engine.is_on() {
+                        engine.advisor().on_turn_start(&session);
+                    }
+                    if !event.preview && event.trigger == "prompt" {
+                        let advisor = engine.advisor();
+                        if let Some((_, config)) = engine.bound_store(&session) {
+                            advisor.on_prompt(
+                                &session,
+                                &event.prompt,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                        }
+                        if let Some(delivery) = advisor.drain_for_prompt(&session) {
+                            blocks.push(crate::recall_helper::recall_text(&delivery.nudges));
+                            details["nudges"] = json!(delivery.nudges.len());
+                            append_entry(&sender, crate::cards::KIBITZER_NUDGED, delivery.entry());
+                        }
+                    }
+                    let message = (!blocks.is_empty()).then(|| CustomMessage {
                         custom_type: RECALL_MESSAGE_TYPE.into(),
-                        content: vec![ToolContent::text(recall_block(&results))],
+                        content: vec![ToolContent::text(blocks.join("\n\n"))],
                         display: false,
-                        details: Some(json!({"ids": results.iter().map(|r| r.id.clone()).collect::<Vec<_>>()})),
+                        details: Some(details),
                     });
-                }
-                Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult { system_prompt_parts: None, message, system_prompt }))
-            })
-        }));
-        let command_memory = Arc::clone(&memory);
-        let legacy_root = self.legacy_root.clone();
-        let people = people_enabled(&view);
+                    Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
+                        system_prompt_parts: None,
+                        message,
+                        system_prompt,
+                    }))
+                })
+            }),
+        );
+        if engine.is_on() {
+            let settle_engine = Arc::clone(&engine);
+            let settle_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::AgentSettled,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&settle_engine);
+                    let sender = Arc::clone(&settle_sender);
+                    Box::pin(async move {
+                        engine.on_settled(ctx, &sender);
+                        let advisor = engine.advisor();
+                        if let Some(delivery) = advisor.on_settled(ctx.session_manager.session_id())
+                        {
+                            send_delivery(&advisor, &sender, &delivery);
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let skills_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::ResourcesDiscover,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&skills_engine);
+                    Box::pin(async move {
+                        Ok(match engine.skills_dir(ctx) {
+                            Some(skills) => {
+                                EventResult::ResourcesDiscover(ResourcesDiscoverResult {
+                                    skill_paths: vec![ResourceDiscoverEntry {
+                                        path: skills.to_string_lossy().into_owned(),
+                                        scope: Some(SourceScope::User),
+                                    }],
+                                    ..Default::default()
+                                })
+                            }
+                            None => EventResult::None,
+                        })
+                    })
+                }),
+            );
+            let compact_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::SessionCompact,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&compact_engine);
+                    Box::pin(async move {
+                        engine.on_compact(ctx, event);
+                        if let ExtensionEvent::SessionCompact(
+                            maho_ext_api::SessionCompactEvent::Accepted { .. },
+                        ) = event
+                        {
+                            let session = ctx.session_manager.session_id();
+                            let bound = engine.bound_store(session);
+                            engine
+                                .advisor()
+                                .on_compact(session, bound.as_ref().map(|(store, _)| store));
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let shutdown_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::SessionShutdown,
+                Arc::new(move |_, ctx| {
+                    let engine = Arc::clone(&shutdown_engine);
+                    Box::pin(async move {
+                        engine
+                            .advisor()
+                            .on_shutdown(ctx.session_manager.session_id());
+                        engine.on_shutdown(ctx);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let input_engine = Arc::clone(&engine);
+            api.on(
+                EventKind::Input,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&input_engine);
+                    Box::pin(async move {
+                        if let ExtensionEvent::Input(input) = event {
+                            engine.on_input(
+                                ctx,
+                                &input.input_id,
+                                input.source != InputSource::Extension,
+                            );
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let disposition_engine = Arc::clone(&engine);
+            let disposition_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::InputDisposition,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&disposition_engine);
+                    let sender = Arc::clone(&disposition_sender);
+                    Box::pin(async move {
+                        if let ExtensionEvent::InputDisposition {
+                            input_id,
+                            disposition,
+                        } = event
+                        {
+                            let accepted = matches!(
+                                disposition,
+                                InputDisposition::Started | InputDisposition::Queued
+                            );
+                            engine.on_disposition(ctx, &sender, input_id, accepted);
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let call_engine = Arc::clone(&engine);
+            let call_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::ToolCall,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&call_engine);
+                    let sender = Arc::clone(&call_sender);
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::ToolCall(call) = event
+                            && let Some((store, config)) = engine.bound_store(session)
+                        {
+                            let advisor = engine.advisor();
+                            let touched = advisor.on_tool_call(
+                                session,
+                                &call.tool_call_id,
+                                &call.tool_name,
+                                &call.input,
+                                &store.identity,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                            if let Some(touched) = touched {
+                                let notice = advisor.project_notice(&touched);
+                                let steer = SendMessageOptions {
+                                    trigger_turn: false,
+                                    deliver_as: Some(DeliverAs::Steer),
+                                };
+                                if let Err(error) = sender.send_message(notice, steer) {
+                                    maho_ext_api::diagnostic(&format!(
+                                        "memory project notice: {}",
+                                        error.message
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let turn_engine = Arc::clone(&engine);
+            let turn_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::TurnEnd,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&turn_engine);
+                    let sender = Arc::clone(&turn_sender);
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::TurnEnd { message, .. } = event
+                            && let Some(assistant) = message.as_assistant()
+                            && let Some((_, config)) = engine.bound_store(session)
+                        {
+                            let text: String = assistant
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    maho_ext_api::ContentBlock::Text(text) => {
+                                        Some(text.text.as_str())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            engine.advisor().on_assistant(
+                                session,
+                                &text,
+                                &AdvisorSettings::from_config(&config),
+                            );
+                        }
+                        start_wake(&engine, &sender, ctx);
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            let result_engine = Arc::clone(&engine);
+            let result_sender = Arc::clone(&sender);
+            api.on(
+                EventKind::ToolResult,
+                Arc::new(move |event, ctx| {
+                    let engine = Arc::clone(&result_engine);
+                    let sender = Arc::clone(&result_sender);
+                    Box::pin(async move {
+                        let session = ctx.session_manager.session_id();
+                        if let ExtensionEvent::ToolResult(result) = event
+                            && let Some((_, config)) = engine.bound_store(session)
+                        {
+                            let output: String = result
+                                .content
+                                .iter()
+                                .filter_map(|block| match block {
+                                    ToolContent::Text { text, .. } => Some(text.as_str()),
+                                    ToolContent::Image { .. } => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let gate = crate::kibitzer::ToolResultGate {
+                                has_pending_messages: ctx.has_pending_messages().unwrap_or(true),
+                                is_idle: ctx.is_idle(),
+                            };
+                            let advisor = engine.advisor();
+                            if let Some(delivery) = advisor.on_tool_result(
+                                session,
+                                &result.tool_call_id,
+                                &result.tool_name,
+                                &output,
+                                gate,
+                                &AdvisorSettings::from_config(&config),
+                            ) {
+                                send_delivery(&advisor, &sender, &delivery);
+                            }
+                            start_wake(&engine, &sender, ctx);
+                        }
+                        if let ExtensionEvent::ToolResult(result) = event
+                            && result.tool_name == engine_tools::APPLY_PATCH_TOOL
+                            && !result.is_error
+                            && let Some(details) = &result.details
+                        {
+                            engine.after_patch(ctx, &sender, details);
+                            if details.get("notify").and_then(Value::as_bool) == Some(true)
+                                && let Some(paths) = details.get("paths").and_then(Value::as_array)
+                            {
+                                let paths: Vec<&str> =
+                                    paths.iter().filter_map(Value::as_str).collect();
+                                ctx.ui.notify(
+                                    &format!("Memory updated: {}", paths.join(", ")),
+                                    NotificationType::Info,
+                                );
+                            }
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+            for (name, dream, description, hint) in [
+                (
+                    "reflect",
+                    false,
+                    "Reflect on this conversation and update persistent memory",
+                    crate::run_scope::REFLECT_HINT,
+                ),
+                (
+                    "dream",
+                    true,
+                    "Reflect across recent conversations and update persistent memory",
+                    crate::run_scope::DREAM_HINT,
+                ),
+            ] {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                let role = Arc::clone(&role);
+                api.register_command(
+                    name,
+                    Some(description.to_owned()),
+                    Some(hint.to_owned()),
+                    Arc::new(move |raw, ctx| {
+                        if let Some(reason) = write_guard::memory_command_refusal(&role, name, raw)
+                        {
+                            return refuse_command(ctx, reason);
+                        }
+                        let outcome = engine.request(ctx, &sender, dream, raw);
+                        Box::pin(async move {
+                            match outcome {
+                                Ok(text) => ctx.ui.notify(&text, NotificationType::Info),
+                                Err(text) => ctx.ui.notify(&text, NotificationType::Error),
+                            }
+                            Ok(())
+                        })
+                    }),
+                );
+            }
+        }
+        register_memory_commands(api, &engine, &sender, self.sessions_dir.clone());
+        register_doctor_summary(&engine);
+        let command = Arc::new(MemoryCommand {
+            memory: Arc::clone(&memory),
+            engine: Arc::clone(&engine),
+            sender: Arc::clone(&sender),
+            role: Arc::clone(&role),
+            legacy_root: self.legacy_root.clone(),
+            people: people_enabled(view),
+        });
+        if engine.is_on() {
+            let agreements_engine = Arc::clone(&engine);
+            let agreements_role = Arc::clone(&role);
+            api.register_command(
+                "agreements",
+                Some(
+                    "Standing agreements: list them, add one, acknowledge or drop flagged ones"
+                        .to_owned(),
+                ),
+                Some(crate::agreements_command::ARGUMENT_HINT.to_owned()),
+                Arc::new(move |raw, ctx| {
+                    let session = ctx.session_manager.session_id().to_owned();
+                    let (text, level) = match agreements_engine.store_for(&session) {
+                        Some((store, config)) => {
+                            let reply = crate::agreements_command::run(
+                                &store,
+                                &config,
+                                &agreements_role,
+                                Some(&session),
+                                raw,
+                                &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                            );
+                            publish_status(ctx, &store);
+                            reply
+                        }
+                        None => (
+                            "Memory: the memory engine is off for this session.".to_owned(),
+                            NotificationType::Warning,
+                        ),
+                    };
+                    Box::pin(async move {
+                        ctx.ui.notify(&text, level);
+                        Ok(())
+                    })
+                }),
+            );
+        }
         api.register_command(
             "memory",
-            Some("Long-term memory: status, search <query>, import-legacy".to_owned()),
-            Some("[status|search <query>|import-legacy [--dry-run] [--include-people]]".to_owned()),
+            Some(crate::memory_command::DESCRIPTION.to_owned()),
+            Some(crate::memory_command::HINT.to_owned()),
             Arc::new(move |raw, ctx| {
-                let text = run_command(&command_memory, &legacy_root, people, raw);
+                if let Some(reason) =
+                    write_guard::memory_command_refusal(&command.role, "memory", raw)
+                {
+                    return refuse_command(ctx, reason);
+                }
+                let command = Arc::clone(&command);
                 Box::pin(async move {
-                    ctx.ui.notify(&text, NotificationType::Info);
+                    let (text, level) = command.run(raw, ctx).await;
+                    ctx.ui.notify(&text, level);
+                    Ok(())
+                })
+            }),
+        );
+        if engine.is_on() {
+            for name in crate::owner_requests::REQUEST_NAMES {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                let role = Arc::clone(&role);
+                let owner = Arc::clone(&owner_session);
+                let handler: ExtensionRpcRequestHandler = Arc::new(move |data| {
+                    let engine = Arc::clone(&engine);
+                    let sender = Arc::clone(&sender);
+                    let role = Arc::clone(&role);
+                    let owner = Arc::clone(&owner);
+                    Box::pin(async move {
+                        let current = owner
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let Some(current) = current else {
+                            return Err(crate::owner_requests::unavailable(
+                                "the session has not started yet",
+                            )
+                            .into_failure());
+                        };
+                        let store = engine
+                            .owner_store(&current.session, current.bound, &sender)
+                            .map_err(|error| {
+                                crate::owner_requests::unavailable(&error).into_failure()
+                            })?;
+                        crate::owner_requests::handle(
+                            name,
+                            &store,
+                            &current.session,
+                            role.memory_denied(),
+                            data,
+                        )
+                        .map_err(crate::owner_requests::OwnerError::into_failure)
+                    })
+                });
+                if let Err(error) = api.rpc_handle(name, handler) {
+                    maho_ext_api::diagnostic(&format!("memory: {}", error.message));
+                }
+            }
+        }
+    }
+}
+
+/// The session behind a memory slash command.
+struct ContextHost<'a> {
+    ctx: &'a ExtensionContext,
+    sender: &'a ExtensionApi,
+    engine: &'a Engine,
+}
+
+impl CommandHost for ContextHost<'_> {
+    fn has_ui(&self) -> bool {
+        self.ctx.has_ui
+    }
+
+    fn confirm<'b>(&'b self, title: &'b str, message: &'b str) -> UiFuture<'b, bool> {
+        self.ctx
+            .ui
+            .confirm(title, message, ExtensionUiDialogOptions::default())
+    }
+
+    fn select<'b>(&'b self, title: &'b str, options: &'b [String]) -> UiFuture<'b, Option<String>> {
+        self.ctx
+            .ui
+            .select(title, options, ExtensionUiDialogOptions::default())
+    }
+
+    fn wait_for_idle(&self) -> UiFuture<'_, ()> {
+        Box::pin(self.ctx.wait_for_idle())
+    }
+
+    fn send_user_message(&self, text: String) -> Result<(), String> {
+        self.sender
+            .send_user_message(
+                UserMessageContent::Text(text),
+                SendUserMessageOptions::default(),
+            )
+            .map_err(|error| error.message)
+    }
+
+    fn write_denied(&self) -> bool {
+        self.engine.memory_denied()
+    }
+}
+
+fn show(ctx: &ExtensionContext, reply: &Reply) {
+    ctx.ui.notify(&reply.text, reply.level.notification());
+}
+
+/// The slash commands of memory-surface §3 (all but `/memory`, `/reflect`, `/dream`).
+fn register_memory_commands(
+    api: &mut ExtensionApi,
+    engine: &Arc<Engine>,
+    sender: &Arc<ExtensionApi>,
+    sessions_dir: Option<PathBuf>,
+) {
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "remember",
+            Some("Ask the agent to save something to persistent memory".to_owned()),
+            Some("<text>".to_owned()),
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = match engine.command_scope(ctx, &sender, true) {
+                        Ok(scope) => {
+                            let host = ContextHost {
+                                ctx,
+                                sender: &sender,
+                                engine: &engine,
+                            };
+                            commands::store::remember(&scope, &host, raw).await
+                        }
+                        Err(error) => Reply::error(error),
+                    };
+                    show(ctx, &reply);
                     Ok(())
                 })
             }),
         );
     }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "init",
+            Some("Fill in a new memory store's persona and person files".to_owned()),
+            None,
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = if !raw.trim().is_empty() {
+                        Reply::usage("/init", "/init takes no arguments.")
+                    } else {
+                        match engine.command_scope(ctx, &sender, true) {
+                            Ok(scope) => {
+                                let host = ContextHost {
+                                    ctx,
+                                    sender: &sender,
+                                    engine: &engine,
+                                };
+                                commands::store::init(&scope, &host).await
+                            }
+                            Err(error) => Reply::error(error),
+                        }
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "recompile",
+            Some("Re-read committed memory on the next turn and repeat its notices".to_owned()),
+            None,
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = if !raw.trim().is_empty() {
+                        Reply::usage("/recompile", "/recompile takes no arguments.")
+                    } else {
+                        match engine.command_scope(ctx, &sender, true) {
+                            Ok(scope) => {
+                                engine.reset_projection_notices(&scope.session);
+                                commands::store::recompile(&scope)
+                            }
+                            Err(error) => Reply::error(error),
+                        }
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "memfs",
+            Some("Inspect, back up, restore and repair the memory repository".to_owned()),
+            Some(commands::store::MEMFS_HINT.to_owned()),
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = match engine.command_scope(ctx, &sender, false) {
+                        Ok(scope) => {
+                            let host = ContextHost {
+                                ctx,
+                                sender: &sender,
+                                engine: &engine,
+                            };
+                            let reply = commands::store::memfs(&scope, &host, raw).await;
+                            publish_status(ctx, &scope.store);
+                            reply
+                        }
+                        Err(error) => Reply::error(error),
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "memory-repository",
+            Some("Mirror the memory repository to a remote git repository".to_owned()),
+            Some(commands::store::REPOSITORY_HINT.to_owned()),
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = match engine.command_scope(ctx, &sender, true) {
+                        Ok(scope) => {
+                            let host = ContextHost {
+                                ctx,
+                                sender: &sender,
+                                engine: &engine,
+                            };
+                            let reply = commands::store::memory_repository(&scope, &host, raw);
+                            publish_status(ctx, &scope.store);
+                            reply
+                        }
+                        Err(error) => Reply::error(error),
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        api.register_command(
+            "sleeptime",
+            Some("Show the reflection, dream and facts scheduling settings".to_owned()),
+            None,
+            Arc::new(move |raw, ctx| {
+                let reply = if raw.trim().is_empty() {
+                    commands::sleeptime::sleeptime(engine.view(), &engine.session_identity(ctx))
+                } else {
+                    Reply::usage("/sleeptime", "/sleeptime takes no arguments.")
+                };
+                Box::pin(async move {
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let sessions_dir = sessions_dir.clone();
+        api.register_command(
+            "search",
+            Some("Search past session transcripts".to_owned()),
+            Some("<query> [--include-hidden]".to_owned()),
+            Arc::new(move |raw, ctx| {
+                let reply = commands::search::search(sessions_dir.as_deref(), raw);
+                Box::pin(async move {
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        let sessions_dir = sessions_dir.clone();
+        api.register_command(
+            "people",
+            Some("Show what memory records about people".to_owned()),
+            Some("[<name>] [--all] [--ask \"<question>\"]".to_owned()),
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                let sessions_dir = sessions_dir.clone();
+                Box::pin(async move {
+                    let reply = match engine.command_scope(ctx, &sender, true) {
+                        Ok(scope) => {
+                            let model = engine.text_model(ctx, &scope.config);
+                            commands::people::people(
+                                &scope,
+                                raw,
+                                sessions_dir.as_deref(),
+                                model
+                                    .as_ref()
+                                    .map(|model| model as &dyn crate::facts_lane::TextModel),
+                            )
+                            .await
+                        }
+                        Err(error) => Reply::error(error),
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "facts",
+            Some("Show the facts lane, or clear its failures".to_owned()),
+            Some("[retry [--conversation <id>]]".to_owned()),
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = match engine.command_scope(ctx, &sender, true) {
+                        Ok(scope) => commands::facts::facts(
+                            &scope,
+                            &ContextHost {
+                                ctx,
+                                sender: &sender,
+                                engine: &engine,
+                            },
+                            raw,
+                            &|| engine.start_facts_now(ctx),
+                        ),
+                        Err(error) => Reply::error(error),
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+    {
+        let engine = Arc::clone(engine);
+        let sender = Arc::clone(sender);
+        api.register_command(
+            "palace",
+            Some("Write an HTML view of memory and open it".to_owned()),
+            None,
+            Arc::new(move |raw, ctx| {
+                let engine = Arc::clone(&engine);
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let reply = if !raw.trim().is_empty() {
+                        Reply::usage("/palace", "/palace takes no arguments.")
+                    } else {
+                        match engine.command_scope(ctx, &sender, true) {
+                            Ok(scope) => commands::palace::palace(
+                                &scope,
+                                ctx.has_ui,
+                                &std::env::vars().collect(),
+                                &commands::palace::system_opener,
+                            ),
+                            Err(error) => Reply::error(error),
+                        }
+                    };
+                    show(ctx, &reply);
+                    Ok(())
+                })
+            }),
+        );
+    }
+}
+
+fn append_entry(sender: &ExtensionApi, kind: &str, data: Value) {
+    if let Err(error) = sender.append_entry(kind, Some(data)) {
+        maho_ext_api::diagnostic(&format!("memory {kind}: {}", error.message));
+    }
+}
+
+/// Send an advisor delivery: a steer between tool calls, or a turn-starting wake message.
+fn send_delivery(advisor: &Advisor, sender: &ExtensionApi, delivery: &Delivery) {
+    let options = match delivery.via {
+        DeliveryVia::Steer => SendMessageOptions {
+            trigger_turn: false,
+            deliver_as: Some(DeliverAs::Steer),
+        },
+        DeliveryVia::Wake | DeliveryVia::Prompt => SendMessageOptions {
+            trigger_turn: true,
+            deliver_as: None,
+        },
+    };
+    let sent = sender.send_message(delivery.message(), options);
+    advisor.delivered(delivery, sent.is_ok());
+    match sent {
+        Ok(()) => append_entry(sender, crate::cards::KIBITZER_NUDGED, delivery.entry()),
+        Err(error) => maho_ext_api::diagnostic(&format!("memory advisor: {}", error.message)),
+    }
+}
+
+/// The engines of this process's sessions for the built-in `/doctor` line. The registry of
+/// `/doctor` sources is process-wide, so it must neither keep a closed session's engine alive nor
+/// stop working when the engine that registered last goes away.
+static DOCTOR_ENGINES: Mutex<Vec<std::sync::Weak<Engine>>> = Mutex::new(Vec::new());
+
+fn register_doctor_summary(engine: &Arc<Engine>) {
+    {
+        let mut engines = DOCTOR_ENGINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engines.retain(|weak| weak.strong_count() > 0);
+        engines.push(Arc::downgrade(engine));
+    }
+    maho_config::doctor_extras::register_extra_lines("memory", Arc::new(doctor_lines));
+}
+
+/// The `/doctor` memory line for `session` running in `cwd`.
+fn doctor_lines(cwd: &Path, session: &str) -> Vec<String> {
+    let engine = live_engine(
+        &DOCTOR_ENGINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        session,
+    );
+    engine
+        .map(|engine| engine.doctor_summary(cwd, session))
+        .into_iter()
+        .collect()
+}
+
+/// The engine that bound `session`, else the newest engine of `engines` that is still alive.
+fn live_engine(engines: &[std::sync::Weak<Engine>], session: &str) -> Option<Arc<Engine>> {
+    let live: Vec<Arc<Engine>> = engines
+        .iter()
+        .rev()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let binding = live.iter().position(|engine| engine.binds(session));
+    binding
+        .or_else(|| (!live.is_empty()).then_some(0))
+        .map(|index| Arc::clone(&live[index]))
+}
+
+/// Start the advisor's helper for this session when it may wake (`memory-surface.md` §6.3).
+fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionContext) {
+    let session = ctx.session_manager.session_id().to_owned();
+    let Some((store, config)) = engine.bound_store(&session) else {
+        return;
+    };
+    let settings = AdvisorSettings::from_config(&config);
+    if !settings.enabled || ctx.session_manager.is_child_session() {
+        return;
+    }
+    let advisor = engine.advisor();
+    if !advisor.wake_due(&session) {
+        return;
+    }
+    let model = match crate::recall_helper::resolve_model(
+        &ctx.model_registry,
+        ctx.model.as_ref(),
+        &config,
+        &settings,
+        &ctx.cwd,
+    ) {
+        Ok(model) => model,
+        Err(cause) => {
+            if let Some(data) = advisor.unavailable(&session, &settings.category, &cause) {
+                append_entry(sender, crate::cards::KIBITZER_UNAVAILABLE, data);
+            }
+            return;
+        }
+    };
+    let request = crate::recall_helper::WakeRequest {
+        session: session.clone(),
+        store,
+        config,
+        model,
+        entries: crate::engine_session::entries_of(ctx),
+    };
+    let Some(wake) = advisor.begin_wake(request, false) else {
+        return;
+    };
+    let task_advisor = Arc::clone(&advisor);
+    let task_sender = Arc::clone(sender);
+    let task = tokio::spawn(async move {
+        let report = wake.await;
+        if let Some(gate) = report.gate {
+            append_entry(&task_sender, crate::cards::KIBITZER_GATE, gate);
+        }
+        if let Some(delivery) = report.delivery {
+            send_delivery(&task_advisor, &task_sender, &delivery);
+        }
+    });
+    advisor.track(&session, task.abort_handle());
+}
+
+fn session_of(call: &ToolCall<'_>) -> String {
+    call.context
+        .map(|context| context.session_manager().session_id().to_owned())
+        .unwrap_or_default()
+}
+
+/// `memory_apply_patch` and `memory_search`, bound to the engine.
+pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDefinition> {
+    let mut definitions = Vec::new();
+    let patch_engine = Arc::clone(engine);
+    let mut patch = ToolDefinition::new(
+        engine_tools::APPLY_PATCH_TOOL,
+        engine_tools::APPLY_PATCH_DESCRIPTION,
+        json!({"type": "object", "properties": {
+            "patch": {"type": "string", "description": "apply_patch envelope with paths relative to the memory repository"},
+            "message": {"type": "string", "description": "optional commit subject"}
+        }, "required": ["patch"]}),
+        Arc::new(move |call: ToolCall<'_>| {
+            let engine = Arc::clone(&patch_engine);
+            let session = session_of(&call);
+            let params = call.params.clone();
+            Box::pin(async move {
+                let patch = required_str(&params, "patch")
+                    .map_err(ToolError::Message)?
+                    .to_owned();
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let (store, config) = engine.store_for(&session).ok_or_else(|| {
+                    ToolError::Message("Persistent memory is not available.".into())
+                })?;
+                let (turn, trailers) = engine.save_trailers(&session);
+                // The push threads run on; this session outlives them.
+                let (outcome, _pushes) = engine_tools::apply_patch_and_push(
+                    &store,
+                    &config,
+                    &patch,
+                    message.as_deref(),
+                    &trailers,
+                )
+                .await
+                .map_err(ToolError::Message)?;
+                engine.saved(&session, turn);
+                let (write_notice, soul_notice) = engine_tools::notices(&config);
+                Ok(text_result(
+                    outcome.render(soul_notice),
+                    json!({"paths": outcome.paths, "sha": outcome.sha, "soulEdit": outcome.soul_edit, "notify": write_notice}),
+                ))
+            })
+        }),
+    );
+    "Memory Apply Patch".clone_into(&mut patch.label);
+    definitions.push(patch);
+    let search_on = view
+        .pointer("/memory/search/enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if search_on {
+        let search_engine = Arc::clone(engine);
+        let mut search = ToolDefinition::new(
+            engine_tools::SEARCH_TOOL,
+            engine_tools::SEARCH_DESCRIPTION,
+            json!({"type": "object", "properties": {
+                "query": {"type": "string", "description": "what to look for"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20, "description": "most hits to list (default 5)"}
+            }, "required": ["query"]}),
+            Arc::new(move |call: ToolCall<'_>| {
+                let engine = Arc::clone(&search_engine);
+                let session = session_of(&call);
+                let params = call.params.clone();
+                Box::pin(async move {
+                    let query = required_str(&params, "query")
+                        .map_err(ToolError::Message)?
+                        .to_owned();
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .map_or(5, |limit| usize::try_from(limit).unwrap_or(5));
+                    let (store, _) = engine.store_for(&session).ok_or_else(|| {
+                        ToolError::Message("Persistent memory is not available.".into())
+                    })?;
+                    Ok(text_result(
+                        engine_tools::search(&store, &query, limit),
+                        json!({}),
+                    ))
+                })
+            }),
+        );
+        "Memory Search".clone_into(&mut search.label);
+        definitions.push(search);
+    }
+    definitions
 }
 
 #[cfg(test)]
@@ -875,6 +1981,87 @@ mod tests {
         );
     }
 
+    fn mounted(dir: &Path, context: &[(&str, &str)]) -> ExtensionApi {
+        let runtime = maho_ext_api::ExtensionRuntime::default();
+        ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<memory-test>",
+                dir.join("project"),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile {
+                session_context: context
+                    .iter()
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+            maho_ext_api::EventBus::default(),
+            runtime.registration_scope(),
+        )
+    }
+
+    fn tool_names(api: &ExtensionApi) -> Vec<String> {
+        api.registered
+            .tools
+            .iter()
+            .map(|tool| tool.definition.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn m1_a_recall_only_session_registers_no_memory_writer() {
+        // Given a recall-only mount and an unrestricted one
+        let dir = tempfile::tempdir().expect("dir");
+        let extension = MemoryExtension::new(dir.path().join("data"), dir.path().join("legacy"));
+        let mut denied = mounted(dir.path(), &[("memory_write", "deny")]);
+        let mut open = mounted(dir.path(), &[]);
+        // When both register
+        extension.register_with_view(&mut denied, &json!({}));
+        extension.register_with_view(&mut open, &json!({}));
+        // Then the recall-only mount has no writer, keeps the readers and guards the memory store
+        let names = tool_names(&denied);
+        for writer in ["retain", "memory_forget", "memory_apply_patch"] {
+            assert!(!names.iter().any(|name| name == writer), "{writer}");
+        }
+        for reader in ["recall", "memory_get"] {
+            assert!(names.iter().any(|name| name == reader), "{reader}");
+        }
+        assert_eq!(denied.registered.filesystem_policies.len(), 1);
+        assert!(
+            denied
+                .registered
+                .handlers
+                .contains_key(&EventKind::ToolCall)
+        );
+        // And the unrestricted mount keeps its writers and registers no filesystem policy
+        assert!(tool_names(&open).iter().any(|name| name == "retain"));
+        assert!(open.registered.filesystem_policies.is_empty());
+    }
+
+    #[test]
+    fn owner_requests_are_served_only_while_memory_and_its_engine_are_on() {
+        // Given an enabled mount and a disabled one
+        let dir = tempfile::tempdir().expect("dir");
+        let extension = MemoryExtension::new(dir.path().join("data"), dir.path().join("legacy"));
+        let mut enabled = mounted(dir.path(), &[]);
+        let mut disabled = mounted(dir.path(), &[]);
+        // When both register
+        extension.register_with_view(&mut enabled, &json!({}));
+        extension.register_with_view(&mut disabled, &json!({"memory": {"enabled": false}}));
+        // Then the disabled mount leaves every owner request to the host's memory_unavailable
+        // answer, and the enabled one serves all three when its engine runs
+        assert!(disabled.registered.rpc_handlers.is_empty());
+        let engine_on = Engine::new(&dir.path().join("project"), &json!({})).is_on();
+        for name in crate::owner_requests::REQUEST_NAMES {
+            assert_eq!(
+                enabled.registered.rpc_handlers.contains_key(name),
+                engine_on,
+                "{name}"
+            );
+        }
+    }
+
     #[test]
     fn config_switches() {
         assert!(memory_enabled(&json!({})));
@@ -883,5 +2070,22 @@ mod tests {
         assert!(people_enabled(
             &json!({"memory": {"people": {"enabled": true}}})
         ));
+    }
+
+    /// Given the engines of two sessions, when the newer session closes, then the `/doctor` line
+    /// comes from the engine still alive and the closed one is not kept alive by the registry.
+    #[test]
+    fn the_doctor_line_holds_engines_weakly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let older = Arc::new(Engine::new(&dir.path().join("a"), &json!({})));
+        let newer = Arc::new(Engine::new(&dir.path().join("b"), &json!({})));
+        let engines = vec![Arc::downgrade(&older), Arc::downgrade(&newer)];
+        assert!(live_engine(&engines, "s1").is_some_and(|engine| Arc::ptr_eq(&engine, &newer)));
+        let closed = Arc::downgrade(&newer);
+        drop(newer);
+        assert!(closed.upgrade().is_none());
+        assert!(live_engine(&engines, "s1").is_some_and(|engine| Arc::ptr_eq(&engine, &older)));
+        drop(older);
+        assert!(live_engine(&engines, "s1").is_none());
     }
 }

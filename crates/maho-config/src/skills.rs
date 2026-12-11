@@ -1,5 +1,5 @@
 //! The disabled-skills union across layers (spec §9) and the same union for
-//! `mcp.disabled_builtins` (mcp.md §3).
+//! `mcp.disabled_builtins` (mcp.md §3) and for `exclude_models` (spec §9).
 
 use crate::load::{Harness, Layer};
 use serde_json::Value;
@@ -62,6 +62,19 @@ pub fn collect_disabled_mcp_builtins(
             .get("mcp")
             .and_then(|mcp| mcp.get("disabled_builtins"))
             .and_then(Value::as_array)
+    })
+}
+
+/// Every `exclude_models` pattern named by any layer, with the same union rule as
+/// [`collect_disabled_skills`]: a later layer cannot make delegation pick a model an earlier layer
+/// excludes. `load` puts the result in the view, which is where consumers read the list.
+pub(crate) fn collect_exclude_models(
+    layers: &[Layer],
+    harness: &Harness,
+    profile: Option<&str>,
+) -> Vec<String> {
+    collect_union(layers, harness, profile, |scope| {
+        scope.get("exclude_models").and_then(Value::as_array)
     })
 }
 

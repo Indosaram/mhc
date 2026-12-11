@@ -8,9 +8,9 @@ pub use crate::constants::{
 };
 pub use crate::errors::ApplyPatchError;
 pub use crate::extension::{
-    ApplyPatchExtension, get_apply_patch_wire_mode, has_apply_patch_failures, is_openai_gpt_model,
-    register_apply_patch_extension, replace_edit_tools_with_apply_patch, sync_tool_names,
-    without_apply_patch,
+    ApplyPatchExtension, ApplyPatchExtensionApi, get_apply_patch_wire_mode,
+    has_apply_patch_failures, is_openai_gpt_model, register_apply_patch_extension,
+    replace_edit_tools_with_apply_patch, sync_tool_names, without_apply_patch,
 };
 pub use crate::parser::parse_patch;
 pub use crate::preview::PatchFileSnapshot;
@@ -29,6 +29,6 @@ pub use crate::tool::{
 };
 pub use crate::types::*;
 pub use crate::types::{
-    ApplyPatchExtensionApi, ApplyPatchTheme, ApplyPatchThemeBg, ApplyPatchThemeColor,
-    ApplyPatchToolVariant, ApplyPatchToolsetState, FreeformToolFormat,
+    ApplyPatchTheme, ApplyPatchThemeBg, ApplyPatchThemeColor, ApplyPatchToolVariant,
+    ApplyPatchToolsetState, FreeformToolFormat,
 };

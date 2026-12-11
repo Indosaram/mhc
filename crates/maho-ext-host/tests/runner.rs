@@ -2522,6 +2522,7 @@ fn flags_first_definition_wins_across_extensions() {
                 default: Some(true),
             },
             extension_path: ext.identity.path.clone(),
+            hidden: false,
         });
     }
     assert_eq!(

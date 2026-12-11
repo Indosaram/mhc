@@ -29,18 +29,27 @@ message; every other positional argument is a message.
 | `mhc gateway list [--json]` / `mhc gateway send <session> <message…> [--steer] [--from <user>]` | List the live sessions that accept gateway messages, or deliver a message into one (session id, name or unique id prefix). |
 | `mhc schedule <command>` | Schedule and manage background task executions. |
 | `mhc models discover` | Discover and test available model provider endpoints. |
-| `mhc senpi-install` | Install or uninstall the Senpi companion plugin for editor integration. |
-| `mhc host <ensure\|status\|stop\|handoff>` | Get, inspect or end the shared RPC host daemon; one JSON line per call. |
-| `mhc mini [-c]` | Experimental minimal TUI client. |
+| `mhc senpi-install <install\|uninstall>` | Register (or unregister) the OmO JavaScript Senpi companion plugin in the `packages` list of the shared `settings.json`, backing it up first; prints one JSON line. The plugin is part of the OmO JavaScript distribution and is not shipped with mhc: point `OMO_SENPI_PLUGIN_PATH` at it (default `./packages/omo-senpi/plugin`). |
+| `mhc import-omo [--from <dir>] [--force]` | Copy `settings.json`, `models.json`, `keybindings.json`, `auth.json`, `sessions/` and linked user extension ports from an OmO/senpi agent directory into mhc's agent directory (new files are `0600`). mhc already reads `~/.omo/agent`, so without `--from` this is a no-op unless `MAHO_CODING_AGENT_DIR` points elsewhere. Existing entries are refused unless `--force`. |
+| `mhc memory <command>` | Long-term memory: `status`, `search`, `remember`, `forget`, `update`, `search-sessions`, `prune`, `import-legacy`, `run-lane`, `mcp`. `mhc memory help` prints the full usage. |
+| `mhc host <ensure\|status\|stop\|handoff\|shard-path\|gc>` | Get, inspect or end the shared RPC host daemon; `shard-path` derives a shard path without host contact, `gc` collects dead endpoint records. One JSON line per call. |
+| `mhc host session <open\|close\|unload\|model\|prompt\|steer\|abort\|read\|state\|list\|wait>` | Drive a session on that host from a short-lived client: open (optionally named, modelled and prompted), unload, close, prompt/steer/abort, read transcripts, change model, list sessions, or wait for idle/done. References accept a host session id, durable session id, path or name. |
 
-`install`, `remove`, `update`, `list`, `config`, `auth` and `doctor` accept `--help`;
-`host` prints its usage on an unknown argument.
+Every subcommand above accepts `--help` (or `-h`) and prints its own usage.
 
 `app-server` has been removed. Use `mhc --mode rpc` for process integration over stdin/stdout.
 This is not a drop-in replacement for the Codex app-server protocol; clients must use the mhc RPC protocol.
 
-Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project extensions, hooks)
-for one run, `--no-approve` / `-na` ignores them. `/trust` in the TUI saves the decision.
+Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project extensions, hooks,
+language servers and formatters in `node_modules/.bin`) for one run, `--no-approve` / `-na`
+ignores them. `/trust` in the TUI saves the decision.
+
+The TUI asks for a trust decision when the project holds settings, MCP or LSP config, a `loop.md`,
+extensions, skills, prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md` in `.omo/` (or the legacy
+`.pi/`), an MCP file (`.mcp.json`, `.claude/.mcp.json`), Claude Code commands or skills
+(`.claude/commands`, `.claude/skills`), `.agents/skills`, agent definitions (`.omo/agents`), or a
+`node_modules/.bin` directory in the project folder or a parent. Other runs treat such a project as
+untrusted until a decision is saved, `--approve` is passed or `defaultProjectTrust` allows it.
 
 ## Main options
 
@@ -54,8 +63,11 @@ for one run, `--no-approve` / `-na` ignores them. `/trust` in the TUI saves the 
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
 | RPC host | `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
 | Misc | `--verbose`, `--list-tips`, `--version` / `-v`, `--help` / `-h` |
+| Delegation | `--no-omo-task` (no `task`, `workflow`, `workpool` or `team_*` tools for the session), `--no-omo-task-usage-hint` (skip the hidden once-per-session guidance for those tools) |
 
-Extensions can register more flags; they are listed at the end of `mhc --help`.
+Extensions can register more flags; they are listed at the end of `mhc --help`. The delegation
+tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
+`"workpool"` for the worker side).
 
 ## Interactive slash commands
 
@@ -67,3 +79,8 @@ Built in (`crates/maho-core/src/slash_commands.rs`): `/settings`, `/model`, `/th
 `/hotkeys` shows the keybindings, which can be overridden in `keybindings.json` in the agent
 directory. `/doctor` renders the same read-only configuration and model-profile report as
 `mhc doctor` in the transcript, without leaving the session.
+
+The delegation extension adds `/tasks [--all]`: without an argument it lists the delegated tasks
+of this session, one detailed row each (status, marked `held` while the session is stopped,
+agent, model or category, spend, turns, tool calls and elapsed time); `--all` lists the tasks of
+every session under this agent directory, grouped by session, without changing any of them.

@@ -42,10 +42,7 @@ pub fn collect_files(branch: &[Value]) -> Vec<FileEntry> {
                         else {
                             continue;
                         };
-                        (
-                            maho_ext_gpt_apply_patch::text::extract_patched_paths(input),
-                            "edit",
-                        )
+                        (maho_apply_patch::text::extract_patched_paths(input), "edit")
                     }
                     _ => continue,
                 };

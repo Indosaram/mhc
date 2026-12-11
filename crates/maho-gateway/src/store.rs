@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable naming the store root.
 pub const DIR_ENV: &str = "MAHO_GATEWAY_DIR";
@@ -18,8 +19,15 @@ pub fn default_root(agent_dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> P
     }
 }
 
+/// The turn a session is in (`id` changes at every agent start).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnState {
+    pub id: String,
+    pub running: bool,
+}
+
 /// A live session that accepts deliveries.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub version: u32,
     pub session_id: String,
@@ -27,6 +35,18 @@ pub struct Endpoint {
     pub cwd: String,
     pub pid: u32,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Absolute path of the session JSONL file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnState>,
+    /// `provider/id` of the current model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 /// Who sent a delivery.
@@ -42,6 +62,8 @@ pub enum Sender {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
+    /// An external chat connector answering a question of a bound session.
+    Connector { platform: String },
 }
 
 impl Sender {
@@ -59,6 +81,7 @@ impl Sender {
                 format!("{user} (command line)")
             }
             Self::CommandLine { .. } => "command line".to_owned(),
+            Self::Connector { platform } => format!("{platform} connector"),
         }
     }
 }
@@ -100,6 +123,11 @@ pub struct Delivery {
     pub deliver_as: Mode,
     pub hop: u32,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// An undelivered earlier delivery from the same sender with the same key is replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collapse_key: Option<String>,
 }
 
 impl Delivery {
@@ -113,6 +141,8 @@ impl Delivery {
             deliver_as,
             hop: hop.max(1),
             created_at: now(),
+            summary: None,
+            collapse_key: None,
         }
     }
 }
@@ -122,7 +152,7 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 200
         && id
@@ -131,7 +161,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Writes `bytes` to `path` through a temp file in the same directory and a rename.
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::other("path has no parent"))?;
@@ -153,7 +183,24 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn json_files(dir: &Path) -> Vec<PathBuf> {
+/// Opens (creating it) `path` and takes the OS exclusive lock on it, which other processes
+/// sharing the store also honour; the lock is released when the returned file is dropped or the
+/// process dies.
+pub(crate) fn open_locked(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+pub(crate) fn json_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -208,6 +255,15 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
+/// Serializes every read-modify-write of endpoint records in this process: the inbox poller
+/// thread and the session's event handlers update the same record, and an unserialized update
+/// can overwrite a newer field with a stale copy.
+static ENDPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+fn endpoint_lock() -> MutexGuard<'static, ()> {
+    ENDPOINT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The gateway store rooted at a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Store {
@@ -250,13 +306,122 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700));
         }
+        let _guard = endpoint_lock();
         let bytes = serde_json::to_vec_pretty(endpoint).map_err(std::io::Error::other)?;
+        write_atomic(&self.known_path(&endpoint.session_id), &bytes)?;
         write_atomic(&self.endpoint_path(&endpoint.session_id), &bytes)
+    }
+
+    fn known_path(&self, session_id: &str) -> PathBuf {
+        self.root.join("known").join(format!("{session_id}.json"))
+    }
+
+    /// Applies `change` to the live record of `session_id` and to its `known/` copy while that
+    /// copy exists: once a close has forgotten the session, a late update cannot bring it back.
+    ///
+    /// # Errors
+    /// No live record, or a filesystem error.
+    pub fn update_endpoint(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Endpoint),
+    ) -> std::io::Result<Endpoint> {
+        if !valid_id(session_id) {
+            return Err(std::io::Error::other("invalid session id"));
+        }
+        let _guard = endpoint_lock();
+        let mut endpoint: Endpoint =
+            serde_json::from_slice(&fs::read(self.endpoint_path(session_id))?)
+                .map_err(std::io::Error::other)?;
+        change(&mut endpoint);
+        let bytes = serde_json::to_vec_pretty(&endpoint).map_err(std::io::Error::other)?;
+        let known = self.known_path(session_id);
+        if known.is_file() {
+            write_atomic(&known, &bytes)?;
+        }
+        write_atomic(&self.endpoint_path(session_id), &bytes)?;
+        Ok(endpoint)
+    }
+
+    /// Applies `change` to the `known/` record of a session that is no longer live.
+    ///
+    /// # Errors
+    /// No known record, or a filesystem error.
+    pub fn update_known(
+        &self,
+        session_id: &str,
+        change: impl FnOnce(&mut Endpoint),
+    ) -> std::io::Result<Endpoint> {
+        if !valid_id(session_id) {
+            return Err(std::io::Error::other("invalid session id"));
+        }
+        let _guard = endpoint_lock();
+        let path = self.known_path(session_id);
+        let mut endpoint: Endpoint =
+            serde_json::from_slice(&fs::read(&path)?).map_err(std::io::Error::other)?;
+        change(&mut endpoint);
+        let bytes = serde_json::to_vec_pretty(&endpoint).map_err(std::io::Error::other)?;
+        write_atomic(&path, &bytes)?;
+        Ok(endpoint)
+    }
+
+    /// Every `known/` record (sessions seen by this store, live or exited).
+    pub fn known(&self) -> Vec<Endpoint> {
+        json_files(&self.root.join("known"))
+            .into_iter()
+            .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+            .collect()
+    }
+
+    /// Removes the `known/` record of `session_id`.
+    pub fn forget(&self, session_id: &str) {
+        if valid_id(session_id) {
+            let _guard = endpoint_lock();
+            let _ = fs::remove_file(self.known_path(session_id));
+        }
+    }
+
+    fn archived_path(&self, session_id: &str) -> PathBuf {
+        self.root.join("archived").join(session_id)
+    }
+
+    /// Whether `session_id` carries the archive marker.
+    pub fn is_archived(&self, session_id: &str) -> bool {
+        valid_id(session_id) && self.archived_path(session_id).is_file()
+    }
+
+    /// Sets or clears the archive marker of `session_id`.
+    ///
+    /// # Errors
+    /// Invalid id or a filesystem error.
+    pub fn set_archived(&self, session_id: &str, archived: bool) -> std::io::Result<()> {
+        if !valid_id(session_id) {
+            return Err(std::io::Error::other("invalid session id"));
+        }
+        let path = self.archived_path(session_id);
+        if archived {
+            write_atomic(&path, now().as_bytes())
+        } else {
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    /// Deletes the pending deliveries of `session_id`; returns their ids.
+    pub fn drop_pending(&self, session_id: &str) -> Vec<String> {
+        self.pending(session_id)
+            .into_iter()
+            .filter(|(path, _)| fs::remove_file(path).is_ok())
+            .map(|(_, delivery)| delivery.delivery_id)
+            .collect()
     }
 
     /// Removes the endpoint record of `session_id` (its inbox stays for pending deliveries).
     pub fn unregister(&self, session_id: &str) {
         if valid_id(session_id) {
+            let _guard = endpoint_lock();
             let _ = fs::remove_file(self.endpoint_path(session_id));
         }
     }

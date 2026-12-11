@@ -7,13 +7,25 @@
 //! already honoured by `maho-core` — delivered as a steer or a follow-up, with a header naming the
 //! sender so the model does not take it for the user.
 //!
+//! An external gateway program can also keep per-session rules in `gateway.sqlite`; with
+//! `gateway.scopes` configured they are injected into the system prompt ([`rules`]).
+//!
+//! The `thread_*` tools ([`threads`], [`relay`]) list, read, message and steer the sessions on
+//! this machine, start or reopen sessions and relay a session's reports to an external chat
+//! connector; requests that the target must apply travel as control records ([`control`]).
+//!
 //! See `PROVENANCE.md` for the MIT sources.
 
 pub mod cli;
+pub mod control;
 mod extension;
 pub mod message;
+pub mod relay;
+pub mod rules;
 pub mod settings;
 pub mod store;
+pub mod thread_schema;
+pub mod threads;
 pub mod tools;
 
 pub use extension::{GatewayExtension, receives_in};

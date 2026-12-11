@@ -15,8 +15,9 @@ fn resolved_template(variable: &str) {
         agent_dir: root.path(),
         env: &env,
         project_trusted: true,
-        home_dir: None,
-        claude_config_dir: None,
+        // Hermetic: Claude configs now import by default, so never read the real home.
+        home_dir: Some(root.path()),
+        claude_config_dir: Some(root.path()),
     })
     .expect("resolve config");
     let config = config.servers["fx"]

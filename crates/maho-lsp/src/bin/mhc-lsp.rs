@@ -1,14 +1,59 @@
-//! `mhc-lsp`: the shared language-server mux daemon used by mhc.
+//! `mhc-lsp`: the shared language-server mux daemon used by mhc, and the LSP tools over MCP.
 //!
-//! `mhc-lsp serve [--socket PATH]` listens until idle; `mhc-lsp ping [--socket PATH]` exits 0
-//! when a daemon answers; `mhc-lsp socket` prints the default socket path.
+//! `mhc-lsp mcp` serves the six LSP tools as a stdio MCP server; `mhc-lsp serve [--socket PATH]`
+//! listens until idle; `mhc-lsp ping [--socket PATH]` exits 0 when a daemon answers;
+//! `mhc-lsp socket` prints the default socket path. Installed as `lsp-daemon`, no argument means
+//! `mcp` and `daemon` means `serve`.
+
+use std::process::ExitCode;
+
+const USAGE: &str =
+    "usage: mhc-lsp mcp | serve [--socket PATH] | ping [--socket PATH] | socket | --version";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let mut argv = std::env::args();
+    let program = argv.next().unwrap_or_default();
+    let args = maho_lsp::mcp::alias_args(&maho_lsp::mcp::program_stem(&program), argv.collect());
+    match args.first().map(String::as_str) {
+        Some("mcp") => run_mcp().await,
+        Some("--version" | "-V") => {
+            println!("mhc-lsp {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("serve" | "ping" | "socket") => daemon_command(&args).await,
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+async fn run_mcp() -> ExitCode {
+    let server = match maho_lsp::mcp::McpServer::from_env() {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("mhc-lsp: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    match maho_lsp::mcp::serve(&server, stdin, tokio::io::stdout()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mhc-lsp: transport error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
 #[cfg(unix)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
+async fn daemon_command(args: &[String]) -> ExitCode {
     use maho_lsp::daemon;
-    use std::process::ExitCode;
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => {
             let socket = daemon::socket_from_args(&args[1..]);
@@ -33,27 +78,17 @@ async fn main() -> std::process::ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Some("socket") => {
+        _ => {
             println!("{}", daemon::default_socket_path().display());
             ExitCode::SUCCESS
-        }
-        Some("--version" | "-V") => {
-            println!("mhc-lsp {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        _ => {
-            eprintln!(
-                "usage: mhc-lsp serve [--socket PATH] | ping [--socket PATH] | socket | --version"
-            );
-            ExitCode::from(2)
         }
     }
 }
 
 #[cfg(not(unix))]
-fn main() -> std::process::ExitCode {
+async fn daemon_command(_args: &[String]) -> ExitCode {
     eprintln!(
         "mhc-lsp: the daemon is only available on unix; mhc spawns language servers directly here"
     );
-    std::process::ExitCode::FAILURE
+    ExitCode::FAILURE
 }

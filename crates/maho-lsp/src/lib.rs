@@ -7,6 +7,7 @@
 //!   timeouts, idle reaping and dead-connection retry.
 //! - [`config`] / [`servers`]: builtin server table merged with `lsp-client.json` overrides.
 //! - [`tools`]: the six LSP tool operations rendered as text + JSON details.
+//! - [`mcp`]: the same six tools as a stdio MCP server (`mhc-lsp mcp`, the `lsp-daemon` alias).
 //! - [`hooks`]: formatter and post-mutation hook interfaces; [`post_edit`] is the LSP one.
 //! - [`daemon`] (unix): the `mhc-lsp` mux daemon that keeps language servers alive across
 //!   mhc processes, and the client side that links to it.
@@ -24,6 +25,7 @@ pub mod extension;
 pub mod format;
 pub mod hooks;
 pub mod manager;
+pub mod mcp;
 pub mod post_edit;
 pub mod rpc;
 pub mod servers;

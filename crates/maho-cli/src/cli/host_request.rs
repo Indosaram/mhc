@@ -1,5 +1,6 @@
 //! Port of senpi `cli/host-command.ts` (`runHostCommand` -> `runHostRequest`): builds the
-//! `maho_rpc::host_runner::HostRequest` for `mhc host ensure|status|stop|handoff` and performs it.
+//! `maho_rpc::host_runner::HostRequest` for `mhc host ensure|status|stop|handoff|shard-path|gc` and performs it.
+//! `session` is routed to `host_session_command` before this module is reached.
 //!
 //! The machine-first contract is the pinned one: exactly one JSON line on stdout, an exit code that
 //! classifies the outcome (`0` ok, `1` failed, `2` usage/launch-spec, `3` refused, `4` fallback),

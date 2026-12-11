@@ -32,7 +32,11 @@ fn register_with_profile(engine: Engine, profile: ExtensionSessionProfile) -> Ex
         EventBus::default(),
         ExtensionRuntime::default(),
     );
-    UltraworkExtension::new(engine).register(&mut api);
+    // An explicit "not a delegated child": without a keyword policy the extension reads this
+    // process's environment, and a test run inside a maho-task child has `MHC_TASK_ID` set.
+    UltraworkExtension::new(engine)
+        .with_keyword_policy(|_| true, false)
+        .register(&mut api);
     api
 }
 

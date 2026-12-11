@@ -634,7 +634,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 extension
                     .flags
                     .iter()
-                    .map(super::help_extension_flags::help_flag_value)
+                    .filter_map(super::help_extension_flags::help_flag_value)
             })
             .collect::<Vec<_>>(),
         &extensions
@@ -1515,7 +1515,39 @@ async fn admit_or_exit(
         stop: None,
     };
     match super::session_opening::admit_startup_session(Some(session_file), &mut io).await {
-        super::session_opening::StartupAdmission::Open => {}
+        super::session_opening::StartupAdmission::Open => {
+            // #5756/#6059: `admit_startup_session` already refused or cancelled a held session above;
+            // reaching `Open` with holders present is only possible in the narrow window after that
+            // admission, before the TUI takes the terminal. Still wired so that window is covered.
+            super::session_opening::prepare_session_opening(
+                mode,
+                || async move {
+                    let native = super::session_opening::native_holder_probes()?;
+                    let probes =
+                        maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+                    match maho_core::foreign_session_holders::check_session_holders(
+                        session_file,
+                        &probes,
+                    )
+                    .await
+                    {
+                        maho_core::foreign_session_holders::CheckSessionHoldersOutcome::Holders(
+                            holders,
+                        ) if !holders.is_empty() => {
+                            Some(maho_core::foreign_session_holders::held_session_refusal(
+                                session_file,
+                                &maho_core::foreign_session_holders::session_holders_from_holders(
+                                    &holders,
+                                ),
+                            ))
+                        }
+                        _ => None,
+                    }
+                },
+                &mut err,
+            )
+            .await;
+        }
         super::session_opening::StartupAdmission::Cancelled => {
             indicator.stop();
             std::process::exit(0);

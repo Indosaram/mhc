@@ -2,8 +2,8 @@
 
 use maho_ext_api::NotificationType;
 use maho_model_select::ext::{
-    APPLIED_TYPE, OutcomeHost, UNAVAILABLE_TYPE, deliver_report, registry_missing_report,
-    report_for,
+    APPLIED_TYPE, LogRecord, OutcomeHost, UNAVAILABLE_TYPE, deliver_report,
+    registry_missing_report, report_for,
 };
 use maho_model_select::probe::{
     Account, AuthProbe, ProbeError, ProbeFailure, ProbeReason, RefreshFailure,
@@ -49,15 +49,21 @@ fn flag_off_removes_the_gated_rung_everywhere() {
     // The shipped flag is off, so the default builder matches.
     assert_eq!(builtin_profiles(), built.profiles);
 
-    // Starts with the same-family rung at xhigh on the Anthropic providers.
+    // Starts with the first restored rung (claude-fable-5-2 at high) on the Claude providers.
     let first = &heavy(&built.profiles).rungs[0];
-    assert!(first.model.starts_with("claude-fable-"));
-    assert_eq!(first.reasoning.as_deref(), Some("xhigh"));
+    assert_eq!(first.model, "claude-fable-5-2");
+    assert_eq!(first.reasoning.as_deref(), Some("high"));
     assert_eq!(first.providers[0], "anthropic-subscription");
 
     let profiles = merge_profiles(None);
     let available = list(&["anthropic-subscription/claude-fable-5-5"]);
-    let r = resolve_profile(&profiles, "daily-heavy", &available, &Exclusions::default());
+    let r = resolve_profile(
+        &profiles,
+        "daily-heavy",
+        &available,
+        &Exclusions::default(),
+        &[],
+    );
     match &r {
         ProfileResolution::Resolved {
             model_id, skipped, ..
@@ -71,7 +77,7 @@ fn flag_off_removes_the_gated_rung_everywhere() {
         other => panic!("{other:?}"),
     }
     if let ProfileResolution::Resolved { model_id, .. } =
-        resolve_default(&profiles, &available, &Exclusions::default())
+        resolve_default(&profiles, &available, &Exclusions::default(), &[])
     {
         assert!(!is_launch_gated(&model_id));
     }
@@ -145,6 +151,7 @@ fn user_profiles_naming_the_gated_id_are_not_filtered() {
         "mine",
         &list(&["anthropic/claude-fable-5-5"]),
         &Exclusions::default(),
+        &[],
     );
     assert!(
         matches!(r, ProfileResolution::Resolved { ref model_id, .. } if model_id == "claude-fable-5-5")
@@ -182,8 +189,11 @@ impl OutcomeHost for RecordingHost {
             .expect("lock")
             .push((text.to_owned(), kind));
     }
-    fn log(&self, line: &str) {
-        self.logs.lock().expect("lock").push(line.to_owned());
+    fn log(&self, record: &LogRecord) {
+        self.logs
+            .lock()
+            .expect("lock")
+            .push(record.action.to_owned());
     }
 }
 
@@ -246,7 +256,7 @@ fn unavailable_default_without_auth_failures_is_info() {
         ..RecordingHost::default()
     };
     let profiles = merge_profiles(None);
-    let r = resolve_default(&profiles, &[], &Exclusions::default());
+    let r = resolve_default(&profiles, &[], &Exclusions::default(), &[]);
     deliver_report(&host, &report_for(&r, &profiles, &[], false, true));
     let notes = host.notifications.lock().expect("lock");
     assert_eq!(notes.len(), 1);
@@ -258,7 +268,7 @@ fn unavailable_default_without_auth_failures_is_info() {
     assert_eq!(configured.notification, Some(NotificationType::Warning));
     let failed = report_for(&r, &profiles, &[auth_failure()], false, true);
     assert_eq!(failed.notification, Some(NotificationType::Warning));
-    let unknown = resolve_profile(&profiles, "nope", &[], &Exclusions::default());
+    let unknown = resolve_profile(&profiles, "nope", &[], &Exclusions::default(), &[]);
     assert_eq!(
         report_for(&unknown, &profiles, &[], false, false).notification,
         Some(NotificationType::Warning)
@@ -315,7 +325,7 @@ fn registry_missing_is_one_warning() {
 #[test]
 fn unavailable_next_step_depends_on_the_run_mode() {
     let profiles = merge_profiles(None);
-    let r = resolve_default(&profiles, &[], &Exclusions::default());
+    let r = resolve_default(&profiles, &[], &Exclusions::default(), &[]);
     let rpc = report_for(&r, &profiles, &[], true, true).text;
     assert!(rpc.contains("provider settings"), "{rpc}");
     assert!(rpc.contains("anthropic-subscription"), "{rpc}");
@@ -414,7 +424,7 @@ async fn transient_refresh_keeps_the_provider() {
     let profiles = lane();
     let available = list(&["a/m1", "b/m2"]);
     let outcome = probe_and_resolve_detailed(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert!(
@@ -447,7 +457,7 @@ async fn transient_refresh_with_failing_headers_excludes_only_the_model() {
     let profiles = merge_profiles(Some(&json!({"lane": {"models": ["a/m1", "a/m3"]}})));
     let available = list(&["a/m1", "a/m3"]);
     let outcome = probe_and_resolve_detailed(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert_eq!(outcome.failures.len(), 1);
@@ -467,7 +477,7 @@ async fn transient_refresh_in_the_model_check_keeps_without_a_scope_result() {
     let profiles = lane();
     let available = list(&["a/m1", "b/m2"]);
     let outcome = probe_and_resolve_detailed(&probe, |ex| {
-        resolve_profile(&profiles, "lane", &available, ex)
+        resolve_profile(&profiles, "lane", &available, ex, &[])
     })
     .await;
     assert!(outcome.failures.is_empty());
@@ -494,7 +504,7 @@ async fn refused_refresh_still_excludes_the_provider() {
         let profiles = lane();
         let available = list(&["a/m1", "b/m2"]);
         let outcome = probe_and_resolve_detailed(&probe, |ex| {
-            resolve_profile(&profiles, "lane", &available, ex)
+            resolve_profile(&profiles, "lane", &available, ex, &[])
         })
         .await;
         assert!(

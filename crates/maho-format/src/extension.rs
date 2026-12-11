@@ -46,11 +46,14 @@ impl FormatExtension {
 impl Extension for FormatExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let lsp: Arc<dyn LspFormat> = if self.use_lsp {
+            // Each call resolves the config for its own cwd and project trust.
             let config =
                 ConfigPaths::standard(&api.cwd, self.agent_dir.as_deref(), self.home.as_deref());
             let manager = maho_lsp::extension::shared_manager(&LspManagerOptions::default());
             Arc::new(LspPoolFormatter {
                 tools: LspTools::new(manager, config),
+                agent_dir: self.agent_dir.clone(),
+                home: self.home.clone(),
             })
         } else {
             Arc::new(NoLsp)
@@ -76,6 +79,7 @@ impl Extension for FormatExtension {
                         cwd: ctx.cwd.clone(),
                         session_id: ctx.session_manager.session_id().to_owned(),
                         settings,
+                        project_trusted: ctx.is_project_trusted(),
                     };
                     let report = engine.process(&request).await;
                     for warning in &report.warnings {

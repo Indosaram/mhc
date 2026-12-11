@@ -24,6 +24,11 @@ impl MouseTracking {
     pub const BUTTON_MOTION: &'static str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
     pub const ALL_MOTION: &'static str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
     pub const INLINE: &'static str = "\x1b[?1006h\x1b[?1000h";
+    /// [`MouseTracking::INLINE`] plus button-motion reporting. senpi's main screen arms
+    /// press/release only, so a plain drag there is consumed as mouse events and text selection
+    /// needs the terminal's bypass modifier; mhc arms motion too in order to notice the drag and
+    /// hand the mouse back to the terminal (`UX-9` in `docs/divergences.md`).
+    pub const INLINE_BUTTON_MOTION: &'static str = "\x1b[?1006h\x1b[?1000h\x1b[?1002h";
     pub const DISABLE: &'static str = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l";
 }
 

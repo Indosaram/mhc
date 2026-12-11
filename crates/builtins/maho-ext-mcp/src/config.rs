@@ -637,17 +637,34 @@ pub fn load_mcp_config(
 ) -> Result<ResolvedMcpConfig, McpConfigValidationError> {
     let global_path = options.agent_dir.join("mcp.json");
     let project_path = options.cwd.join(".omo/mcp.json");
+    // The user's Claude locations come from the injected directories, else from `options.env` (the
+    // process environment when the product loads), so a load depends on its inputs only. Without a
+    // home there are no user-level Claude files to read.
+    let env_dir = |key: &str| {
+        options
+            .env
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    };
     let home_dir = options
         .home_dir
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-        .unwrap_or_default();
+        .or_else(|| env_dir("HOME").or_else(|| env_dir("USERPROFILE")));
+    // Without injected locations the Claude directory honours CLAUDE_CONFIG_DIR, as Claude Code does.
     let claude_config_dir = options
         .claude_config_dir
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| home_dir.join(".claude"));
-    let claude_user_path = home_dir.join(".claude.json");
-    let claude_config_path = claude_config_dir.join(".mcp.json");
+        .or_else(|| {
+            if options.home_dir.is_none() {
+                env_dir("CLAUDE_CONFIG_DIR")
+            } else {
+                None
+            }
+        })
+        .or_else(|| home_dir.as_ref().map(|home| home.join(".claude")));
+    let claude_user_path = home_dir.as_ref().map(|home| home.join(".claude.json"));
+    let claude_config_path = claude_config_dir.as_ref().map(|dir| dir.join(".mcp.json"));
     let claude_project_path = options.cwd.join(".mcp.json");
     let claude_local_path = options.cwd.join(".claude/.mcp.json");
     let mut diagnostics = Vec::new();
@@ -666,25 +683,56 @@ pub fn load_mcp_config(
         global.as_ref().and_then(|c| c.settings.as_ref()),
         project.as_ref().and_then(|c| c.settings.as_ref()),
     )?;
+    // An absent `importConfigs` imports the Claude configs; an explicit list is taken as written,
+    // so `[]` turns the import (and plugin servers) off.
     let import = preliminary
         .import_configs
         .as_ref()
-        .is_some_and(|i| i.iter().any(|v| v == "claude"));
+        .is_none_or(|i| i.iter().any(|v| v == "claude"));
     let mut claude_configs = Vec::new();
+    let mut plugin_servers = Vec::new();
     if import {
-        for (path, trusted) in [
-            (&claude_user_path, true),
-            (&claude_config_path, true),
-            (&claude_project_path, options.project_trusted),
-            (&claude_local_path, options.project_trusted),
-        ] {
-            let raw = read_config(path, trusted, &mut diagnostics)?;
-            let config = if trusted {
-                trusted_config(raw.clone(), options.env, path)?
-            } else {
-                None
+        if let Some(claude_dir) = &claude_config_dir {
+            let locations = maho_ext_hooks::claude_plugins::ClaudeLocations {
+                claude_dir: claude_dir.clone(),
+                home: home_dir.clone().unwrap_or_default(),
             };
-            claude_configs.push((config, raw, path.clone(), trusted));
+            plugin_servers = plugin_mcp_servers(&locations, &options, &mut diagnostics);
+        }
+        // (file, trusted, whether it is Claude Code's whole user state file)
+        let candidates = [
+            (claude_user_path.as_ref(), true, true),
+            (claude_config_path.as_ref(), true, false),
+            (Some(&claude_project_path), options.project_trusted, false),
+            (Some(&claude_local_path), options.project_trusted, false),
+        ];
+        for (path, trusted, state_file) in candidates {
+            let Some(path) = path else { continue };
+            // Claude Code writes these files, not mhc: one mhc cannot use is a diagnostic naming
+            // it, never a failed load that drops mhc's own servers too (as for a plugin's file).
+            let loaded = read_config(path, trusted, &mut diagnostics).and_then(|raw| {
+                let raw = if state_file {
+                    raw.map(claude_state_mcp_config)
+                } else {
+                    raw
+                };
+                let config = if trusted {
+                    claude_file_config(raw.clone(), options.env, path, &mut diagnostics)?
+                } else {
+                    None
+                };
+                Ok((config, raw))
+            });
+            match loaded {
+                Ok((config, raw)) => claude_configs.push((config, raw, path.clone(), trusted)),
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "Skipped the MCP servers of Claude Code config {}: {}",
+                        path.display(),
+                        error.0
+                    ));
+                }
+            }
         }
     }
     let claude_settings = claude_configs
@@ -717,6 +765,9 @@ pub fn load_mcp_config(
                 Some(options.agent_dir),
             )?,
         );
+    }
+    for server in plugin_servers {
+        result.servers.insert(server.name.clone(), server);
     }
     for (config, raw, path, trusted) in claude_configs {
         if trusted {
@@ -806,6 +857,125 @@ pub fn load_mcp_config(
     }
     Ok(result)
 }
+/// The MCP part of `~/.claude.json`. Claude Code keeps its whole user state in that file, so its other
+/// keys (startup counters, per-project state, ...) are not MCP configuration and must not be validated
+/// as such; only `mcpServers` is read.
+fn claude_state_mcp_config(raw: Value) -> Value {
+    match raw {
+        Value::Object(mut state) => {
+            let mut config = serde_json::Map::new();
+            if let Some(servers) = state.remove("mcpServers") {
+                config.insert("mcpServers".to_owned(), servers);
+            }
+            Value::Object(config)
+        }
+        other => other,
+    }
+}
+/// `trusted_config` for a file Claude Code writes: a server mhc's schema rejects is dropped
+/// with one diagnostic naming the file, so the file's other servers still load.
+fn claude_file_config(
+    mut raw: Option<Value>,
+    env: &BTreeMap<String, String>,
+    path: &Path,
+    diagnostics: &mut Vec<String>,
+) -> Result<Option<RawConfig>, McpConfigValidationError> {
+    let servers = raw
+        .as_mut()
+        .and_then(|file| file.get_mut("mcpServers"))
+        .and_then(Value::as_object_mut);
+    if let Some(servers) = servers {
+        servers.retain(|name, server| {
+            let alone = serde_json::json!({ "mcpServers": { name.clone(): server.clone() } });
+            match trusted_config(Some(alone), env, path) {
+                Ok(_) => true,
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "Skipped MCP server '{name}' of Claude Code config {}: {}",
+                        path.display(),
+                        error.0
+                    ));
+                    false
+                }
+            }
+        });
+    }
+    trusted_config(raw, env, path)
+}
+/// MCP servers of the installed Claude Code plugins (`<install dir>/.mcp.json`), named
+/// `<plugin>:<server>`. Plugins are installed by the user, so their files load as trusted; a file
+/// that cannot be used is one diagnostic and the other plugins still load.
+fn plugin_mcp_servers(
+    locations: &maho_ext_hooks::claude_plugins::ClaudeLocations,
+    options: &LoadMcpConfigOptions<'_>,
+    diagnostics: &mut Vec<String>,
+) -> Vec<ResolvedMcpServer> {
+    let mut servers = Vec::new();
+    for plugin in maho_ext_hooks::claude_plugins::discover_plugins(locations, options.cwd).plugins {
+        let path = plugin.install_path.join(".mcp.json");
+        if !path.is_file() {
+            continue;
+        }
+        let skip = |diagnostics: &mut Vec<String>, reason: &str| {
+            diagnostics.push(format!(
+                "Skipped the MCP servers of Claude Code plugin {} ({}): {reason}",
+                plugin.name,
+                path.display()
+            ));
+        };
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()));
+        let raw = match raw {
+            Ok(raw) => raw,
+            Err(reason) => {
+                skip(diagnostics, &reason);
+                continue;
+            }
+        };
+        let Some(declared) = raw.get("mcpServers").and_then(Value::as_object) else {
+            skip(diagnostics, "no mcpServers object");
+            continue;
+        };
+        let mut enabled = serde_json::Map::new();
+        for (name, server) in declared {
+            let mut server = server.clone();
+            // `disabled` is Claude Code's switch; the mhc schema has no such key.
+            let disabled = server
+                .as_object_mut()
+                .and_then(|object| object.remove("disabled"))
+                .and_then(|value| value.as_bool());
+            if disabled != Some(true) {
+                enabled.insert(format!("{}:{name}", plugin.name), server);
+            }
+        }
+        let mut config = serde_json::json!({ "mcpServers": enabled });
+        maho_ext_hooks::claude_plugins::substitute_plugin_root(
+            &mut config,
+            &plugin.install_path.to_string_lossy(),
+        );
+        let resolved = match trusted_config(Some(config), options.env, &path) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                skip(diagnostics, &error.0);
+                continue;
+            }
+        };
+        for (name, declaration) in resolved.and_then(|c| c.mcp_servers).unwrap_or_default() {
+            match resolved_server(
+                name,
+                McpServerSource::Claude,
+                path.clone(),
+                normalize_server(declaration),
+                Some(options.agent_dir),
+            ) {
+                Ok(server) => servers.push(server),
+                Err(error) => skip(diagnostics, &error.0),
+            }
+        }
+    }
+    servers
+}
 fn merge_settings(
     first: Option<&McpSettings>,
     second: Option<&McpSettings>,
@@ -883,6 +1053,47 @@ pub fn resolve_skill_mcp_server(
         agent_dir,
     )
 }
+/// The path the builtin MCP extension (`maho-mcp-builtins`, mounted as `<builtin:mcp-builtins>`)
+/// declares its remote read-only servers from.
+pub const BUILTIN_MCP_EXTENSION_PATH: &str = "<builtin:mcp-builtins>";
+
+/// Whether a session context asks for a restricted role: `memory_write` or `effect_tools` set to
+/// `deny` (the `open_session.context` keys of the session role policy).
+pub fn role_restricted(context: &BTreeMap<String, String>) -> bool {
+    ["memory_write", "effect_tools"]
+        .into_iter()
+        .any(|key| context.get(key).is_some_and(|value| value == "deny"))
+}
+
+/// A server the builtin MCP extension declared and nothing else replaced: its owner is known by
+/// where it was registered, not by its name.
+pub fn is_builtin_extension_server(server: &ResolvedMcpServer) -> bool {
+    server.source == McpServerSource::Extension
+        && server.source_path == Path::new(BUILTIN_MCP_EXTENSION_PATH)
+}
+
+/// Keeps only the builtin MCP extension's servers, for a session with a restricted role. Such a
+/// session may call only the read-only builtin tools, and the memory guard checks those by exposed
+/// name; dropping every other server (user, project, Claude, plugin, skill, or one that took a
+/// builtin's name) means no other server can answer to such a name, and none is spawned.
+pub fn retain_role_restricted_servers(config: &mut ResolvedMcpConfig) {
+    let dropped: Vec<String> = config
+        .servers
+        .iter()
+        .filter(|(_, server)| !is_builtin_extension_server(server))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in dropped {
+        if let Some(server) = config.servers.remove(&name) {
+            config.diagnostics.push(format!(
+                "MCP server '{name}' ({} config at {}) is not loaded: this session's role allows \
+                 only the builtin read-only servers.",
+                server.source,
+                server.source_path.display()
+            ));
+        }
+    }
+}
 pub fn visit_spawnable_mcp_servers(
     config: &ResolvedMcpConfig,
     mut visit: impl FnMut(&str, &ResolvedMcpServer),
@@ -937,4 +1148,75 @@ pub fn merge_extension_mcp_servers_in(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod role_restriction_tests {
+    use super::*;
+
+    fn server(name: &str, source: McpServerSource, path: &str) -> (String, ResolvedMcpServer) {
+        (
+            name.to_owned(),
+            ResolvedMcpServer {
+                name: name.to_owned(),
+                source,
+                source_path: path.into(),
+                state: McpServerState::Enabled,
+                transport: None,
+                config_hash: None,
+                config: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_restricted_session_keeps_only_the_builtin_extension_servers() {
+        // Given the builtin context7 server, a user server that took the grep_app name, a user
+        // server whose name makes its gateway `mcp_grep`, and another extension's server
+        let mut config = ResolvedMcpConfig {
+            settings: McpSettings::default(),
+            servers: [
+                server(
+                    "context7",
+                    McpServerSource::Extension,
+                    BUILTIN_MCP_EXTENSION_PATH,
+                ),
+                server(
+                    "grep_app",
+                    McpServerSource::Global,
+                    "/home/u/.omo/agent/mcp.json",
+                ),
+                server("grep", McpServerSource::Project, "/work/.omo/mcp.json"),
+                server("docs", McpServerSource::Extension, "<builtin:other>"),
+            ]
+            .into_iter()
+            .collect(),
+            diagnostics: Vec::new(),
+        };
+        // When the restricted role is applied
+        retain_role_restricted_servers(&mut config);
+        // Then only the builtin declaration is left, and each dropped server is reported
+        assert_eq!(config.servers.keys().collect::<Vec<_>>(), vec!["context7"]);
+        assert_eq!(config.diagnostics.len(), 3, "{:?}", config.diagnostics);
+        assert!(
+            config
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("'grep_app'"))
+        );
+    }
+
+    #[test]
+    fn only_a_deny_value_restricts_the_role() {
+        let context = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(role_restricted(&context(&[("memory_write", "deny")])));
+        assert!(role_restricted(&context(&[("effect_tools", "deny")])));
+        assert!(!role_restricted(&context(&[("memory_write", "allow")])));
+        assert!(!role_restricted(&context(&[("tools_exclude", "bash")])));
+    }
 }

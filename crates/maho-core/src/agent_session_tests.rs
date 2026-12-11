@@ -4720,6 +4720,66 @@ async fn event_context_signal_observes_cancellation_only_during_invocation() {
 }
 
 #[tokio::test]
+async fn user_abort_fires_the_signal_of_a_running_extension_command() {
+    // Given an extension command that runs until its context signal aborts, with no turn running
+    let session = test_session();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::new(AtomicBool::new(false));
+    let (handler_entered, handler_observed) = (entered.clone(), observed.clone());
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "command-abort".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            let entered = handler_entered.clone();
+            let observed = handler_observed.clone();
+            api.register_command(
+                "wait",
+                None,
+                None,
+                Arc::new(move |_, ctx| {
+                    let entered = entered.clone();
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        let signal = ctx.signal.clone().expect("a command gets a live signal");
+                        assert!(!signal.is_aborted(), "the signal starts live");
+                        entered.notify_one();
+                        signal.cancelled().await;
+                        observed.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        replacement_test_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    // When the command is running and the user aborts the session
+    let command = session.try_execute_extension_command("/wait");
+    let abort = async {
+        entered.notified().await;
+        session.abort().await;
+    };
+    let (ran, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(command, abort)
+    })
+    .await
+    .expect("the abort ends the running command");
+
+    // Then the command saw its signal abort and the session forgot the finished command
+    assert_eq!(ran, Ok(true));
+    assert!(observed.load(Ordering::SeqCst));
+    assert!(session.state().extension_command_signals.is_empty());
+}
+
+#[tokio::test]
 async fn compaction_preparation_details_are_scoped_to_the_hook() {
     use maho_ext_api::ExtensionContextActions;
     let session = test_session();
@@ -10881,6 +10941,8 @@ async fn disposal_cancels_title_and_prevents_late_background_launch() {
             },
         )
         .expect("auth");
+    // The title runs through `agent.streamFunction` now, so the stub has to reach the runtime.
+    route_agent_stream_to_model_runtime(&session);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(
             session.generate_session_title_if_needed("Implement a native session"),
@@ -10960,6 +11022,7 @@ async fn title_generation_retries_one_transient_error() {
             },
         )
         .expect("auth");
+    route_agent_stream_to_model_runtime(&session);
     session.with_settings_manager_mut(|manager| {
         manager.apply_overrides(&Map::from_iter([(
             "retry".to_owned(),
@@ -11863,6 +11926,193 @@ async fn runtime_shutdown_carries_replacement_target_and_live_signal() {
 }
 
 #[tokio::test]
+async fn a_truncated_title_surfaces_once_and_leaves_the_session_unnamed() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message(
+            "<title>half a tit",
+            maho_ai::providers::faux::FauxAssistantMessageOptions {
+                stop_reason: Some(StopReason::Length),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    route_agent_stream_to_model_runtime(&session);
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let observed = errors.clone();
+    session.state().extension_error_listener =
+        Some(Arc::new(move |error| lock(&observed).push(error.clone())));
+    session
+        .generate_session_title_if_needed("Inspect the workspace")
+        .await;
+    let errors = lock(&errors);
+    // Truncation used to parse as "no title", so it vanished silently. It is a failure now.
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].extension_path, "<runtime>");
+    assert_eq!(errors[0].event, "session_title_generation");
+    assert!(
+        errors[0].error.contains("token limit"),
+        "unexpected error: {}",
+        errors[0].error
+    );
+    assert!(session.session_name().is_none());
+    assert!(session.state().session_title_abort_controller.is_none());
+    // `Length` is not retryable, so the single response is consumed once.
+    assert_eq!(provider.get_call_log().len(), 1);
+}
+
+#[tokio::test]
+async fn title_generation_holds_the_prompt_until_it_settles() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    // One response for the turn. The title reply comes from the gated stream function below.
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session.state().auto_title_sessions = true;
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let streams = provider.provider.clone();
+    let gate = streams.clone();
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            let is_title = context.system_prompt.as_deref()
+                == Some(crate::session_title_generator::TITLE_SYSTEM_PROMPT);
+            if !is_title {
+                return gate.stream_simple(model, context, options.map(|options| options.simple));
+            }
+            // The title request must be the one this gate holds: no faux response backs it.
+            let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+            let output = stream.clone();
+            let started_tx = started_tx.clone();
+            let mut released = release_rx.clone();
+            tokio::spawn(async move {
+                if let Some(started) = lock(&started_tx).take() {
+                    started.send(()).expect("observer");
+                }
+                released
+                    .wait_for(|released| *released)
+                    .await
+                    .expect("release");
+                // `result()` pends forever on a stream that ends without one, so the terminal event
+                // is what settles the title request.
+                output.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message: maho_ai::providers::faux::faux_assistant_message(
+                        "<title>Settled Title</title>",
+                        Default::default(),
+                    ),
+                });
+                output.end(None);
+            });
+            stream
+        }));
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let observed = events.clone();
+    let _subscription =
+        session.subscribe(Arc::new(move |event| lock(&observed).push(event.clone())));
+
+    let mut handle = tokio::spawn({
+        let session = session.clone();
+        async move {
+            session
+                .prompt("Port the session title generator", PromptOptions::default())
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), started_rx)
+        .await
+        .expect("title request entered the gate")
+        .expect("title request started");
+    // The decisive assertion: the prompt owns the title, so it cannot settle while that request is
+    // still in flight. Before the fix the title was a detached task and this returned at once.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle)
+            .await
+            .is_err(),
+        "prompt must not settle while the title request is in flight"
+    );
+    release_tx.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("prompt settles once the title does")
+        .expect("prompt task")
+        .expect("prompt result");
+
+    assert_eq!(session.session_name().as_deref(), Some("Settled Title"));
+    let events = lock(&events);
+    let sequence: Vec<String> = events
+        .iter()
+        .map(|event| {
+            format!("{event:?}")
+                .split(['(', '{', ' '])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    let index_of =
+        |predicate: &dyn Fn(&AgentSessionEvent) -> bool| events.iter().position(predicate);
+    let agent_end = index_of(&|event| matches!(event, AgentSessionEvent::AgentEnd { .. }))
+        .expect("agent_end emitted");
+    let named = index_of(&|event| {
+        matches!(event, AgentSessionEvent::SessionInfoChanged { name: Some(name), .. }
+            if name == "Settled Title")
+    })
+    .expect("the title lands in the run's own stream");
+    let settled = index_of(&|event| matches!(event, AgentSessionEvent::AgentSettled))
+        .expect("agent_settled emitted");
+    assert!(
+        agent_end < named && named < settled,
+        "expected agent_end ({agent_end}) < session_info_changed ({named}) < agent_settled ({settled}); saw {sequence:?}"
+    );
+}
+
+#[tokio::test]
 async fn title_failure_is_reported_as_runtime_extension_error() {
     let session = test_session_with_stream_function(false);
     session.agent.set_model(test_model());
@@ -11874,6 +12124,8 @@ async fn title_failure_is_reported_as_runtime_extension_error() {
     let observed = events.clone();
     let _subscription =
         session.subscribe(Arc::new(move |event| lock(&observed).push(event.clone())));
+    // The title runs through `agent.streamFunction` now, so the stub has to reach the runtime.
+    route_agent_stream_to_model_runtime(&session);
     session
         .generate_session_title_if_needed("Inspect the workspace")
         .await;
@@ -13550,6 +13802,226 @@ async fn repeated_recoverable_length_stops_after_two_compact_and_retries() {
     assert_eq!(ends[0], None);
     assert_eq!(ends[1], None);
     assert_eq!(ends[2].as_deref(), Some(OVERFLOW_RECOVERY_FAILED_MESSAGE));
+}
+
+/// A Claude classifier refusal with no text or tool call, mapped as `anthropic_messages` maps a
+/// `refusal` stop: the verdict on the whole context.
+fn pre_output_refusal() -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("The model refused to complete the request".to_owned()),
+            stop_details: Some(maho_ai::types::AssistantStopDetails::Refusal { explanation: None }),
+            ..Default::default()
+        },
+    )
+}
+
+/// A faux session on `faux/faux-1` (with `faux/faux-2` as its refusal fallback when `fallback`)
+/// whose overflow compactions summarize through an inline extension, so every faux response
+/// answers a turn and none is spent on a summary.
+async fn refusal_recovery_session(
+    responses: Vec<maho_ai::types::AssistantMessage>,
+    fallback: bool,
+) -> AgentSession {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider, faux_streams,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        models: Some(
+            ["faux-1", "faux-2"]
+                .map(|id| FauxModelDefinition {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(responses.into_iter().map(Into::into).collect());
+    let streams = faux_streams(provider.core.clone());
+    let session = test_session_with_stream_function(false);
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .credentials
+        .set("faux", Some(json!({"type":"api_key","key":"faux-test"})))
+        .expect("stored auth");
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    let retry = if fallback {
+        json!({"enabled":true,"maxRetries":1,"baseDelayMs":0,"modelFallback":true,
+            "fallbackChains":{"faux/faux-1":["faux/faux-2"]}})
+    } else {
+        json!({"enabled":true,"maxRetries":1,"baseDelayMs":0,"modelFallback":false})
+    };
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("retry".to_owned(), retry),
+            (
+                "compaction".to_owned(),
+                json!({"keepRecentTokens":1,"reserveTokens":0}),
+            ),
+        ]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(json!({"role":"user","content":"previous task","timestamp":0}))
+    });
+    session.rebuild_session_context().expect("context");
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:refusal-recovery>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionBeforeCompact,
+        vec![Arc::new(|event, _| {
+            let maho_ext_api::ExtensionEvent::SessionBeforeCompact(event) = event else {
+                panic!("preparation");
+            };
+            let result = maho_ext_api::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: event.preparation.first_kept_entry_id.clone(),
+                tokens_before: event.preparation.tokens_before,
+                details: None,
+            };
+            Box::pin(async move {
+                Ok(maho_ext_api::EventResult::SessionBefore(
+                    maho_ext_api::SessionBeforeEventResult {
+                        compaction: Some(result),
+                        ..Default::default()
+                    },
+                ))
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    session
+}
+
+/// The overflow `CompactionEnd` error of each compact-and-retry and the `AutoRetryStart` count.
+type RefusalRecoveryLog = Arc<Mutex<(Vec<Option<String>>, usize, usize)>>;
+
+fn record_refusal_recovery(
+    session: &AgentSession,
+) -> (RefusalRecoveryLog, AgentSessionSubscription) {
+    let log: RefusalRecoveryLog = Arc::default();
+    let captured = log.clone();
+    let subscription = session.subscribe(Arc::new(move |event| match event {
+        AgentSessionEvent::CompactionEnd {
+            reason: maho_ext_api::CompactionReason::Overflow,
+            error_message,
+            ..
+        } => lock(&captured).0.push(error_message.clone()),
+        AgentSessionEvent::AutoRetryStart { .. } => lock(&captured).1 += 1,
+        AgentSessionEvent::RetryFallbackApplied { .. } => lock(&captured).2 += 1,
+        _ => {}
+    }));
+    (log, subscription)
+}
+
+/// The classifier scores the whole context, so a pre-output refusal compacts and reruns the turn
+/// like an overflow instead of resending the same context through the retry loop.
+#[tokio::test]
+async fn a_pre_output_refusal_compacts_and_reruns_the_turn() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            maho_ai::providers::faux::faux_assistant_message("answered", Default::default()),
+        ],
+        false,
+    )
+    .await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(*lock(&log), (vec![None], 0, 0));
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("answered")
+    );
+}
+
+/// Refusal recovery spends the overflow rungs: two compact-and-retries, then the refusal message,
+/// with no same-context resend through the retry loop in between.
+#[tokio::test]
+async fn a_persistent_pre_output_refusal_stops_after_the_overflow_rungs() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            pre_output_refusal(),
+            pre_output_refusal(),
+        ],
+        false,
+    )
+    .await;
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(
+        *lock(&log),
+        (
+            vec![None, None, Some(REFUSAL_RECOVERY_FAILED_MESSAGE.to_owned())],
+            0,
+            0
+        )
+    );
+}
+
+/// Spent rungs hand a still-refused turn to a configured refusal fallback, the retry `will_retry`
+/// announced, instead of ending the episode with the refusal message.
+#[tokio::test]
+async fn a_refusal_the_rungs_cannot_clear_walks_the_configured_fallback() {
+    let session = refusal_recovery_session(
+        vec![
+            pre_output_refusal(),
+            pre_output_refusal(),
+            pre_output_refusal(),
+            maho_ai::providers::faux::faux_assistant_message("rescued", Default::default()),
+        ],
+        true,
+    )
+    .await;
+    assert!(session.will_retry(Some(&pre_output_refusal())).await);
+    let (log, _subscription) = record_refusal_recovery(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt(&"x".repeat(5000), Default::default()),
+    )
+    .await
+    .expect("bounded recovery")
+    .expect("prompt");
+    assert_eq!(*lock(&log), (vec![None, None], 1, 1));
+    assert_eq!(
+        session.get_last_assistant_text().as_deref(),
+        Some("rescued")
+    );
 }
 
 #[tokio::test]

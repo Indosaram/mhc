@@ -109,8 +109,8 @@
       "path": "kernels/js/worker-runtime.js",
       "status": "patched",
       "upstreamCommit": "99a26322f4a81d5ed95f0fd9f292938a6afbd8ff",
-      "change": "retain wait/handle globals (handles.js), 1-arg wrapUserCode, bindKernelBun and local packages.install prelude compatibility",
-      "sha256": "b90d631765cdec530cf2f5ba22ff997f326561a1922db72ad5471dc9e0a09ce9"
+      "change": "retain wait/handle globals (handles.js), 1-arg wrapUserCode, bindKernelBun, local packages.install prelude compatibility and the ProcessExitInCell process.exit guard",
+      "sha256": "5ac4dc9afaa0581f5e553da1f1c184a418934229d1d9b4dec2abf7c5b10baf8e"
     },
     {
       "path": "kernels/js/worker-shadow-guard.js",

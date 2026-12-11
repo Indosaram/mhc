@@ -39,6 +39,7 @@ pub fn extract_zip_archive(
     std::fs::create_dir_all(destination)?;
     let destination = destination.canonicalize()?;
     static NEXT_STAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -114,6 +115,7 @@ fn extract_entries(
         let directory = entry_mode & 0o170000 == 0o040000
             || name.ends_with('/')
             || (made_by_dos && external_attributes == 16);
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let mode = if entry_mode == 0 {
             if directory { 0o755 } else { 0o644 }
         } else {

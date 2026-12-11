@@ -1,5 +1,5 @@
 //! One language server: a local child process or a link through the `mhc-lsp` daemon.
-use crate::config::{ResolvedServer, additional_path_bases};
+use crate::config::ResolvedServer;
 use crate::error::LspError;
 use crate::limits;
 use crate::rpc::{Connection, RequestError};
@@ -167,14 +167,14 @@ impl LspClient {
     }
 
     /// Environment the server is spawned with: ours, the server's overlay, `PATH` extended with
-    /// `<root>/node_modules/.bin`.
+    /// `<root>/node_modules/.bin` when the root lies inside a trusted project.
     pub fn spawn_env(&self) -> Vec<(String, String)> {
         let base = std::env::var("PATH")
             .or_else(|_| std::env::var("Path"))
             .unwrap_or_default();
         let base = self.server.env.get("PATH").cloned().unwrap_or(base);
         let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
-        parts.extend(additional_path_bases(&self.root));
+        parts.extend(self.server.project_bin_dirs(&self.root));
         let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
             .map(|joined| joined.to_string_lossy().into_owned())
             .unwrap_or(base);
@@ -636,5 +636,103 @@ pub fn absolute(path: &Path) -> PathBuf {
         std::env::current_dir()
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
+        let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());
+        let path = client
+            .spawn_env()
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        std::env::split_paths(&path).collect()
+    }
+
+    // RevSecurity #3: a checkout's `node_modules/.bin` reaches the server PATH only when the
+    // person trusts the project.
+    #[test]
+    fn given_an_untrusted_root_when_spawning_then_its_node_modules_bin_is_not_on_path() {
+        let root = Path::new("/work/app");
+        let bin = root.join("node_modules").join(".bin");
+        let untrusted = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        assert!(!spawn_path(untrusted.clone(), root).contains(&bin));
+        let mut trusted = untrusted;
+        trusted.trusted_project = Some(root.to_path_buf());
+        assert!(spawn_path(trusted, root).contains(&bin));
+    }
+
+    // The workspace root of a file under a nested `package.json` is that folder, not the project's:
+    // its own `node_modules/.bin` never joins the PATH, the project folder's does.
+    #[test]
+    fn given_a_trusted_project_when_the_root_is_a_nested_workspace_then_its_bin_is_not_on_path() {
+        let project = Path::new("/work/app");
+        let nested = project.join("sub");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        server.trusted_project = Some(project.to_path_buf());
+        let nested_bin = nested.join("node_modules").join(".bin");
+        assert!(!spawn_path(server.clone(), &nested).contains(&nested_bin));
+        let bin = project.join("node_modules").join(".bin");
+        assert!(spawn_path(server, project).contains(&bin));
+    }
+
+    /// Writes an executable that exits at once into `bin_dir`: a server start that finds it
+    /// spawns, one that does not fails to spawn.
+    #[cfg(unix)]
+    fn plant_server(bin_dir: &Path, program: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir).expect("mkdir");
+        let path = bin_dir.join(program);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    // The planted server of the repro, one workspace down: `sub/package.json` makes `sub` the root
+    // of the file below it, and only the project folder's own `node_modules/.bin` may supply one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn given_a_trusted_project_when_a_nested_server_is_planted_then_it_is_not_spawned() {
+        let project = tempfile::tempdir().expect("project");
+        let nested = project.path().join("sub");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(nested.join("package.json"), "{}").expect("manifest");
+        std::fs::write(nested.join("a.zig"), "").expect("source");
+        let server = |program: &str| {
+            let mut server = ResolvedServer::new("zls", &[program], &[".zig"]);
+            server.trusted_project = Some(project.path().to_path_buf());
+            server
+        };
+
+        // Given the nested workspace holds the only copy of the program
+        let root = crate::tools::find_workspace_root(&nested.join("a.zig"));
+        assert_eq!(root, nested);
+        plant_server(&nested.join("node_modules/.bin"), "planted-nested-lsp");
+
+        // When a server starts for the file below it, then the program is not found
+        let client = LspClient::new(
+            root,
+            server("planted-nested-lsp"),
+            ClientTimings::immediate(),
+        );
+        let started = client.start().await;
+        assert!(matches!(started, Err(LspError::Spawn(_))), "{started:?}");
+
+        // But a program in the project folder's own `node_modules/.bin` is
+        plant_server(
+            &project.path().join("node_modules/.bin"),
+            "planted-project-lsp",
+        );
+        let client = LspClient::new(
+            project.path().to_path_buf(),
+            server("planted-project-lsp"),
+            ClientTimings::immediate(),
+        );
+        let started = client.start().await;
+        assert!(!matches!(started, Err(LspError::Spawn(_))), "{started:?}");
     }
 }

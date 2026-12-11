@@ -120,12 +120,41 @@ pub fn same_boot(boot_at_ms: f64, other_boot_at_ms: Option<f64>) -> bool {
     (boot_at_ms - other).abs() <= BOOT_INSTANT_TOLERANCE_MS
 }
 
+/// The start instant the OS reports for `pid`, in epoch milliseconds, the frame
+/// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the platform cannot say or
+/// the process is gone. Linux reads `/proc/<pid>/stat`; macOS asks libproc for the process's
+/// `proc_bsdinfo` start through maho-rpc's reader, in process and with no `ps` child per spawn.
+/// The lease reader `manifest_lease::read_process_start_ms` stays Linux-only on purpose: off
+/// Linux its `None` is what `classify_lease` trusts as the holder.
+pub fn read_os_started_at_ms(pid: u32) -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin_started_at_ms(&maho_rpc::host_reservations::read_process_start_time(pid)?)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::manifest_lease::read_process_start_ms(f64::from(pid))
+    }
+}
+
+/// libproc's start as maho-rpc's `read_process_start_time` formats it, `<sec>.<usec>`
+/// (`pbi_start_tvsec`, `pbi_start_tvusec`), in epoch milliseconds. `ps` prints the same instant,
+/// floored to the second, as `lstart`, which `orphan_reaper::parse_darwin_evidence` reads in UTC.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn darwin_started_at_ms(start: &str) -> Option<f64> {
+    maho_tool_child::group_ownership::process_start_time_ms(start)
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChildProcessIdentity {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_group_id: Option<u32>,
+    /// The child's start instant, in the form `orphan_reaper::confirm_owner` compares with the OS's
+    /// own reading of the pid (`OWNER_START_TOLERANCE_MS`). `TerminalRuntimeSession::identity`
+    /// takes it from the OS where the platform reports one, not from a wall clock read after the
+    /// spawn.
     pub started_at_ms: f64,
     pub boot_at_ms: f64,
     pub argv: Vec<String>,
@@ -172,5 +201,24 @@ mod tests {
             Some(boot + BOOT_INSTANT_TOLERANCE_MS + 1.0)
         ));
         assert!(!same_boot(boot, None));
+    }
+
+    #[test]
+    fn reads_a_libproc_start_pair_as_epoch_milliseconds() {
+        // maho-rpc formats `pbi_start_tvsec` and `pbi_start_tvusec` as `<sec>.<usec>`, the
+        // microseconds zero padded to six digits.
+        assert_eq!(
+            darwin_started_at_ms("1700000100.700000"),
+            Some(1_700_000_100_700.0)
+        );
+        assert_eq!(
+            darwin_started_at_ms("1700000100.000250"),
+            Some(1_700_000_100_000.25)
+        );
+        assert_eq!(
+            darwin_started_at_ms("1700000100.000000"),
+            Some(1_700_000_100_000.0)
+        );
+        assert_eq!(darwin_started_at_ms("not a start"), None);
     }
 }

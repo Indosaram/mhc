@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/maho-apply-patch",
     "crates/maho-approval-gates",
     "crates/maho-ast-grep",
     "crates/maho-feedback",
@@ -50,6 +51,7 @@ members = [
     "crates/maho-agent-home",
     "crates/maho-onboarding",
     "crates/maho-context-files",
+    "crates/maho-ulw-loop",
     "crates/builtins/maho-ext-account",
     "crates/builtins/maho-ext-anthropic-bash",
     "crates/builtins/maho-ext-anthropic-subscription",
@@ -61,6 +63,7 @@ members = [
     "crates/builtins/maho-ext-handoff-hint",
     "crates/builtins/maho-ext-compaction",
     "crates/builtins/maho-ext-config-reload",
+    "crates/builtins/maho-ext-eni",
     "crates/builtins/maho-ext-cursor-cli-oauth",
     "crates/builtins/maho-ext-goal",
     "crates/builtins/maho-ext-gpt-apply-patch",
@@ -125,6 +128,7 @@ members = [
     # once its crate source and the config owner's resolve_omo_git_master_settings land.
     "crates/vendor/maho-grep",
     "crates/vendor/maho-pty",
+    "crates/maho-ulw-session",
 ]
 # Patched crates.io dependencies; not workspace members, so they keep their upstream lints.
 exclude = ["crates/vendor/portable-pty"]

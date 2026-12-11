@@ -125,6 +125,9 @@ pub struct WorkflowScheduler {
     pending_events: Mutex<Vec<RunEvent>>,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     stopped: AtomicBool,
+    /// Told after every saved run record (status reporting re-reads the runs).
+    save_listeners: Mutex<Vec<(u64, maho_task::ChangeListener)>>,
+    next_save_listener: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for WorkflowScheduler {
@@ -157,7 +160,21 @@ impl WorkflowScheduler {
             pending_events: Mutex::default(),
             tasks: Mutex::default(),
             stopped: AtomicBool::new(false),
+            save_listeners: Mutex::default(),
+            next_save_listener: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Adds a listener called after every saved run record (it only schedules work, see
+    /// [`maho_task::ChangeListener`]); returns its id for [`Self::remove_save_listener`].
+    pub fn add_save_listener(&self, listener: maho_task::ChangeListener) -> u64 {
+        let id = self.next_save_listener.fetch_add(1, Ordering::Relaxed);
+        lock(&self.save_listeners).push((id, listener));
+        id
+    }
+
+    pub fn remove_save_listener(&self, id: u64) {
+        lock(&self.save_listeners).retain(|(listener, _)| *listener != id);
     }
 
     pub fn store(&self) -> &WorkflowStore {
@@ -220,6 +237,13 @@ impl WorkflowScheduler {
         }
         for event in events {
             let _ = self.events.send(event);
+        }
+        let listeners: Vec<maho_task::ChangeListener> = lock(&self.save_listeners)
+            .iter()
+            .map(|(_, listener)| Arc::clone(listener))
+            .collect();
+        for listener in listeners {
+            listener();
         }
     }
 
@@ -404,6 +428,7 @@ impl WorkflowScheduler {
             error: None,
             amendments: 0,
             user_paused: false,
+            held: false,
             guidance: Vec::new(),
             diagnostics: diagnostics.clone(),
             warnings: warnings.clone(),
@@ -885,6 +910,13 @@ impl WorkflowScheduler {
         {
             let mut run = lock(&live.run);
             let run_id = run.run_id.clone();
+            // A session hold belongs to the process that ended; this one starts unheld.
+            if run.held {
+                run.held = false;
+                if run.status == RunStatus::Paused && !run.user_paused {
+                    run.status = RunStatus::Running;
+                }
+            }
             let paused = run.user_paused;
             self.journal(
                 &run_id,

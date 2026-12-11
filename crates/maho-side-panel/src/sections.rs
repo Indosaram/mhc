@@ -137,7 +137,10 @@ fn session_section(view: &PanelView, p: Painter<'_>) -> Vec<String> {
             compact_count(facts.output_tokens)
         );
         if let Some(rate) = facts.cache_hit_rate {
-            line.push_str(&format!(" · cache {:.0}%", rate * 100.0));
+            line.push_str(&format!(
+                " · cache {}",
+                maho_core::usage_totals::format_cache_hit_rate(rate * 100.0, 0)
+            ));
         }
         rows.push(text(p, Style::Dim, &line));
     }

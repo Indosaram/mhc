@@ -7,8 +7,6 @@ import { join, resolve } from "node:path";
 
 const SCHEMA = "hg-v-eval/v1";
 const EXPECTED_SHA = "b0088a1a4449e3b10d5747d60ecd64c77ea0fbede9538266f98243931e06c50a";
-const REPO = "/home/projects/mhc-ws/hg-integration";
-const HARNESS = join(REPO, ".omo/evidence/session2-residual/harness-v2");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
 function usage(message) {

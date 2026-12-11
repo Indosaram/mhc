@@ -3,10 +3,6 @@
 use crate::brand::env_value;
 use crate::config::current_env;
 
-pub mod server;
-pub mod session_worker;
-pub mod session_worker_ownership;
-
 /// PREFER_STRICT_TOOL_SAMPLING, returned only when experimental features are enabled.
 pub fn get_experimental_tool_sampling() -> Option<serde_json::Value> {
     tool_sampling_for(are_experimental_features_enabled())

@@ -105,7 +105,7 @@ impl TargetResolver {
             Self::Raw => vec![raw.to_owned()],
             Self::Tool => vec![to_cwd(raw, cwd)],
             Self::Patch => vec![
-                maho_ext_gpt_apply_patch::workspace::resolve_patch_path(cwd, Path::new(raw))
+                maho_apply_patch::workspace::resolve_patch_path(cwd, Path::new(raw))
                     .to_string_lossy()
                     .into_owned(),
             ],
@@ -451,7 +451,7 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
                     )
                 } else if permission == "edit" {
                     (
-                        maho_ext_gpt_apply_patch::text::extract_patched_paths(
+                        maho_apply_patch::text::extract_patched_paths(
                             string(input, &["input", "patchText"]).unwrap_or_default(),
                         ),
                         TargetResolver::Patch,

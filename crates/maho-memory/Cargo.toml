@@ -1,14 +1,22 @@
 [package]
 name = "maho-memory"
-description = "Long-term agent memory on SQLite (port of the MIT mnemopi engine): store, lexical recall, retain/recall tools with first-turn auto-recall, a stdio MCP server, and an importer for the legacy Markdown memory store."
+description = "Long-term agent memory: a SQLite store with lexical recall (port of the MIT mnemopi engine), retain/recall tools, a stdio MCP server and a legacy importer, plus a git-backed Markdown memory engine (prompt projection, memory_apply_patch, note recall, facts and reflection lanes)."
 version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
+autotests = false
 
 [dependencies]
 maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
+maho-ext-host = { path = "../maho-ext-host" }
+maho-apply-patch = { path = "../maho-apply-patch" }
+maho-ai = { path = "../maho-ai" }
+# The built-in category table and lanes the advisor resolves `memory.recall.category` through.
+maho-task = { path = "../maho-task" }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+wait-timeout = "=0.2.1"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -19,10 +27,11 @@ chrono = { workspace = true, features = ["clock", "std"] }
 unicode-normalization.workspace = true
 unicode-general-category.workspace = true
 
-# Process liveness for stale-lock recovery: `kill(pid, 0)` on unix and `OpenProcess` on Windows.
-# Both are safe wrappers, so this crate keeps the workspace's `unsafe_code = "forbid"`.
+# Process liveness for stale-lock recovery: `kill(pid, 0)` on unix and `OpenProcess` on Windows, and
+# the free-space check of `/memory doctor` (`statvfs`, unix only). All are safe wrappers, so this crate
+# keeps the workspace's `unsafe_code = "forbid"`.
 [target.'cfg(unix)'.dependencies]
-nix = { version = "=0.30.1", features = ["signal", "process"] }
+nix = { version = "=0.30.1", features = ["signal", "process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
@@ -32,3 +41,7 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"

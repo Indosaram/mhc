@@ -201,7 +201,11 @@ pub async fn run_schedule_command(args: &[String]) -> std::result::Result<i32, S
                 else { writeln!(std::io::stdout().lock(), "Cancelled {id}.")?; }
                 Ok(0)
             },
-            Command::Run(options) => run_passes(&dir, options, &NativeProbes::new().await?).await,
+            Command::Run(options) => {
+                let native = NativeProbes::new().await?;
+                let probes = maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+                run_passes(&dir, options, &probes).await
+            }
             Command::Help => Ok(0),
         }
     }.await;

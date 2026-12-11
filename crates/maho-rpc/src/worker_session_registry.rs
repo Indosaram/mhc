@@ -171,6 +171,16 @@ impl WorkerSessionRegistry {
     pub fn size(&self) -> usize {
         lock(&self.state).entries.len()
     }
+    /// The live worker processes of this host (senpi `holderPids`). Upstream workers are threads of the
+    /// host process; here each is a child process that holds its session's lease, so a held-session
+    /// check must count these pids as this host's own family.
+    pub fn holder_pids(&self) -> Vec<u32> {
+        lock(&self.state)
+            .entries
+            .values()
+            .filter_map(|entry| entry.worker.pid())
+            .collect()
+    }
     /// senpi `onSizeChange`: told the entry count after every open admits and every worker exit removes one.
     pub fn set_on_size_change(&self, hook: crate::session_registry::SizeChangeHook) {
         lock(&self.state).on_size_change = Some(hook);

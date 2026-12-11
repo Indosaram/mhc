@@ -17,8 +17,7 @@ pub const SUBAGENT_TIPS: &[TipDefinition] = &[
         bindings: &[],
         requires_command: Some("tasks"),
         render: |_k| {
-            "Trigger \"$start-work <plan-name>\" to execute a plan end-to-end in a fresh session."
-                .to_string()
+            "Trigger \"/ulw-execute <plan-name>\" to run a written plan to completion.".to_string()
         },
     },
     TipDefinition {

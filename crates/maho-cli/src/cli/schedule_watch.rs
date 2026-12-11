@@ -71,6 +71,7 @@ impl ProcessProbes for NativeProbes {
         read_process_start_ms(pid).await
     }
 }
+impl maho_core::session_holder_records::SessionHolderProbes for NativeProbes {}
 fn is_alive(pid: u32, group: bool) -> Result<bool> {
     #[cfg(unix)]
     {
@@ -281,7 +282,7 @@ async fn guarded_pass<D: super::schedule_delivery::Delivery + ?Sized>(
 pub async fn run_passes(
     dir: &Path,
     options: RunOptions,
-    probes: &dyn ProcessProbes,
+    probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
 ) -> Result<i32> {
     let delivery = ProcessDelivery {
         exec: options.exec.clone(),

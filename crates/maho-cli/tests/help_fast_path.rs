@@ -1,4 +1,4 @@
-use maho_cli::cli::{args::Args, help_fast_path::*};
+use maho_cli::cli::{args::Args, command_words::COMMAND_WORDS, help_fast_path::*};
 #[test]
 fn plain_help_excludes_print_and_modes() {
     let mut args = Args {
@@ -36,85 +36,176 @@ fn no_extension_help_needs_no_cache_and_trust_override_wins() {
     );
 }
 
-const ALL_SUBCOMMANDS: &[&str] = &[
-    "install",
-    "remove",
-    "uninstall",
-    "update",
-    "list",
-    "config",
-    "host",
-    "auth",
-    "doctor",
-    "ulw-loop",
-    "schedule",
-    "models discover",
-    "senpi-install",
-    "mini",
-];
+/// The command phrases of the `Commands:` block of `help.txt` (docs/cleanroom/specs/cli-surface.md
+/// section 1): each `  mhc ` line yields the bare words before the first `<`, `[` or `-` token or
+/// the description gap; ` | ` separates alternative phrases. The `mhc <command> --help` line and
+/// wrapped description lines yield nothing.
+pub fn parse_help_command_phrases(help_text: &str) -> Vec<String> {
+    commands_block(help_text)
+        .into_iter()
+        .flat_map(command_line_phrases)
+        .collect()
+}
 
-fn scan_dispatch_subcommand_match_arms(main_src: &str) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    for line in main_src.lines() {
-        for marker in ["Some(\"", "arg == \""] {
-            let mut rest = line;
-            while let Some(idx) = rest.find(marker) {
-                let after = &rest[idx + marker.len()..];
-                let Some(end_idx) = after.find('"') else {
-                    break;
-                };
-                let name = &after[..end_idx];
-                if !name.is_empty() && !name.starts_with("--") && !names.iter().any(|n| n == name) {
-                    names.push(name.to_owned());
-                }
-                rest = &after[end_idx + 1..];
+fn commands_block(help_text: &str) -> Vec<&str> {
+    help_text
+        .lines()
+        .skip_while(|line| line.trim_end() != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.trim().is_empty())
+        .collect()
+}
+
+fn command_line_phrases(line: &str) -> Vec<String> {
+    let Some(rest) = line.strip_prefix("  mhc ") else {
+        return Vec::new();
+    };
+    if rest.starts_with("<command> --help") {
+        return Vec::new();
+    }
+    let usage = rest.split("  ").next().unwrap_or_default();
+    let mut phrases = Vec::new();
+    let mut words: Vec<&str> = Vec::new();
+    for token in usage.split(' ') {
+        if token == "|" {
+            if !words.is_empty() {
+                phrases.push(words.join(" "));
+                words.clear();
             }
+            continue;
         }
+        let bare = !token.is_empty()
+            && token
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !token.starts_with('-');
+        if !bare {
+            break;
+        }
+        words.push(token);
     }
-    names
+    if !words.is_empty() {
+        phrases.push(words.join(" "));
+    }
+    phrases
 }
 
-fn assert_subcommands_in_help(help_text: &str, names: &[&str]) -> Result<(), String> {
-    for name in names {
-        if !help_text.contains(name) {
-            return Err(format!("help.txt is missing subcommand: {name}"));
+fn compare_with_command_table(help_text: &str) -> Result<(), String> {
+    let listed = parse_help_command_phrases(help_text);
+    let mut problems = Vec::new();
+    for word in COMMAND_WORDS {
+        if !listed.iter().any(|phrase| phrase == word) {
+            problems.push(format!("help.txt does not list the command `{word}`"));
         }
     }
-    Ok(())
+    for phrase in &listed {
+        if !COMMAND_WORDS.contains(&phrase.as_str()) {
+            problems.push(format!(
+                "help.txt lists `{phrase}` but command_words.rs has no entry for it"
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
 }
 
 #[test]
-fn help_text_covers_all_dispatch_match_arms() {
-    let main_src = include_str!("../src/main.rs");
+fn help_commands_equal_the_command_table() {
+    // Given the shipped help text.
     let help_text = include_str!("../src/cli/help.txt");
-
-    let scanned_arms = scan_dispatch_subcommand_match_arms(main_src);
-    assert!(
-        !scanned_arms.is_empty(),
-        "Expected to find Some(\"<name>\") or arg == \"<name>\" patterns in main.rs dispatch"
-    );
-
-    let arm_refs: Vec<&str> = scanned_arms.iter().map(String::as_str).collect();
-    if let Err(missing) = assert_subcommands_in_help(help_text, &arm_refs) {
-        panic!("{missing}");
-    }
-
-    if let Err(missing) = assert_subcommands_in_help(help_text, ALL_SUBCOMMANDS) {
-        panic!("{missing}");
-    }
-}
-
-#[test]
-fn help_test_fails_naming_missing_entry() {
-    let help_text = include_str!("../src/cli/help.txt");
-
-    for subcommand in ALL_SUBCOMMANDS {
-        let scratch_help = help_text.replace(subcommand, "");
-        let err = assert_subcommands_in_help(&scratch_help, ALL_SUBCOMMANDS)
-            .expect_err(&format!("expected failure when missing {subcommand}"));
+    // When its Commands block is parsed.
+    let listed = parse_help_command_phrases(help_text);
+    // Then it yields the multi-word and alternative phrases, and equals the command table exactly.
+    assert!(listed.iter().any(|phrase| phrase == "models discover"));
+    for alternative in ["home", "setup", "init-deep", "memory", "import-omo"] {
         assert!(
-            err.contains(subcommand),
-            "Expected error to name missing subcommand '{subcommand}', got '{err}'"
+            listed.iter().any(|phrase| phrase == alternative),
+            "{listed:?}"
+        );
+    }
+    if let Err(problems) = compare_with_command_table(help_text) {
+        panic!("{problems}");
+    }
+}
+
+/// The command words that `main.rs` dispatches on: every match arm of the form `"word" =>` or
+/// `Some("word") =>`.
+fn dispatched_command_words(main_rs: &str) -> Vec<String> {
+    main_rs
+        .lines()
+        .filter_map(|line| {
+            let arm = line.trim_start();
+            let arm = arm.strip_prefix("Some(").unwrap_or(arm);
+            let rest = arm.strip_prefix('"')?;
+            let (word, tail) = rest.split_once('"')?;
+            let tail = tail.trim_start();
+            let tail = tail.strip_prefix(')').unwrap_or(tail).trim_start();
+            let is_word = !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            (is_word && tail.starts_with("=>")).then(|| word.to_owned())
+        })
+        .collect()
+}
+
+// RevWiring L3: a command dispatched in `main.rs` must also be in the command table, which
+// `help_commands_equal_the_command_table` ties to `help.txt`.
+#[test]
+fn every_dispatched_command_is_in_the_command_table() {
+    let main_rs = include_str!("../src/main.rs");
+    let dispatched = dispatched_command_words(main_rs);
+    for expected in [
+        "doctor",
+        "host",
+        "config",
+        "home",
+        "init-deep",
+        "import-omo",
+    ] {
+        assert!(
+            dispatched.iter().any(|word| word == expected),
+            "the dispatch scan missed `{expected}`: {dispatched:?}"
+        );
+    }
+    let first_words: Vec<&str> = COMMAND_WORDS
+        .iter()
+        .filter_map(|phrase| phrase.split(' ').next())
+        .collect();
+    let missing: Vec<&String> = dispatched
+        .iter()
+        .filter(|word| !first_words.contains(&word.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "main.rs dispatches {missing:?} but command_words.rs does not list them"
+    );
+}
+
+#[test]
+fn a_removed_help_line_is_named_in_the_failure() {
+    let help_text = include_str!("../src/cli/help.txt");
+    for phrase in COMMAND_WORDS {
+        // Given a copy of help.txt without the line listing this phrase.
+        let scratch: String = help_text
+            .lines()
+            .filter(|line| {
+                !command_line_phrases(line)
+                    .iter()
+                    .any(|listed| listed == phrase)
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        // When it is compared with the command table.
+        let error = compare_with_command_table(&scratch)
+            .expect_err(&format!("removing `{phrase}` must be detected"));
+        // Then the failure names the missing phrase.
+        assert!(
+            error.contains(&format!("`{phrase}`")),
+            "expected the failure to name `{phrase}`, got: {error}"
         );
     }
 }

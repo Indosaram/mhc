@@ -130,20 +130,26 @@ pub fn resolve_loop_file_at(
     }
     Ok(None)
 }
+/// The `loop.md` of the project's config folder, then the user's. A project's own file is sent as a
+/// user message on every tick, so it is read only when `project_trusted`.
 pub fn resolve_loop_file(
     cwd: &str,
     home_dir: &str,
     fs: &dyn LoopFileFs,
+    project_trusted: bool,
 ) -> Result<Option<LoopFileResult>, LoopFileError> {
-    resolve_loop_file_at(
-        &[
+    let user =
+        Path::new(&maho_core::config::resolve_agent_dir(cwd, home_dir, None)).join("loop.md");
+    let mut candidates = Vec::new();
+    if project_trusted {
+        candidates.push(
             Path::new(cwd)
                 .join(maho_core::config::config_dir_name())
                 .join("loop.md"),
-            Path::new(&maho_core::config::resolve_agent_dir(cwd, home_dir, None)).join("loop.md"),
-        ],
-        fs,
-    )
+        );
+    }
+    candidates.push(user);
+    resolve_loop_file_at(&candidates, fs)
 }
 #[cfg(test)]
 mod tests {
@@ -283,5 +289,28 @@ mod tests {
             .unwrap();
         assert_eq!(result.content, "tasks");
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn a_projects_loop_file_is_read_only_for_a_trusted_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work").to_string_lossy().into_owned();
+        let home = dir.path().join("home").to_string_lossy().into_owned();
+        let project = Path::new(&cwd)
+            .join(maho_core::config::config_dir_name())
+            .join("loop.md");
+        let user =
+            Path::new(&maho_core::config::resolve_agent_dir(&cwd, &home, None)).join("loop.md");
+        for (path, body) in [(&project, "PROJECT"), (&user, "USER")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        let untrusted = resolve_loop_file(&cwd, &home, &NodeFs, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((untrusted.path, untrusted.content), (user, "USER".into()));
+        let trusted = resolve_loop_file(&cwd, &home, &NodeFs, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((trusted.path, trusted.content), (project, "PROJECT".into()));
     }
 }

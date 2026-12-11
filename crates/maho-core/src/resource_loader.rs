@@ -1050,6 +1050,53 @@ mod tests {
         assert_eq!(loaded.prompt_diagnostics.len(), 1);
     }
 
+    // The legacy `.pi` folder belongs to the checkout like the config folder: its skills, prompts
+    // and hooks load only for a trusted project.
+    #[tokio::test]
+    async fn legacy_pi_skills_prompts_and_hooks_load_only_for_a_trusted_project() {
+        for trusted in [false, true] {
+            let dir = crate::test_support::isolated_tempdir();
+            let cwd = dir.path().join("project");
+            let agent = dir.path().join("agent");
+            let legacy = cwd.join(".pi");
+            skill(&legacy.join("skills"), "legacy-skill");
+            write(
+                &legacy.join("prompts").join("legacy-prompt.md"),
+                "legacy prompt",
+            );
+            write(&legacy.join("hooks").join("legacy.json"), "{}");
+            let settings =
+                SettingsManager::from_storage(Box::<InMemorySettingsStorage>::default(), trusted);
+            let loaded = load_resources(
+                &cwd.to_string_lossy(),
+                &agent.to_string_lossy(),
+                settings,
+                &ResourceLoaderInputs::default(),
+            )
+            .await
+            .expect("load resources");
+            let skill_loaded = loaded
+                .skills
+                .skills
+                .iter()
+                .any(|skill| skill.name == "legacy-skill");
+            let prompt_loaded = loaded
+                .prompts
+                .iter()
+                .any(|prompt| prompt.name == "legacy-prompt");
+            let hook_loaded = loaded.hook_resources.iter().any(|resource| {
+                Path::new(&resource.path)
+                    .components()
+                    .any(|part| part.as_os_str() == ".pi")
+            });
+            assert_eq!(
+                (skill_loaded, prompt_loaded, hook_loaded),
+                (trusted, trusted, trusted),
+                "skill, prompt, hook (trusted: {trusted})"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn explicit_refresh_rediscovers_package_resources() {
         let dir = crate::test_support::isolated_tempdir();

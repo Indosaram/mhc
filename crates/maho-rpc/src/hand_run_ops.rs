@@ -257,7 +257,7 @@ async fn spawn_bounded(
     cwd: &Path,
     env: &HashMap<String, String>,
     args: &RunArgs,
-    lock_file: Option<&std::fs::File>,
+    #[cfg_attr(not(unix), allow(unused_variables))] lock_file: Option<&std::fs::File>,
     signal: AbortSignal,
 ) -> Result<RunOutcome, DeviceFileError> {
     if signal.aborted() {

@@ -76,12 +76,54 @@ it replaces them as a whole, because there are no keys to merge.
 5. Given a user entry `{"typescript": {"command": ["my-ts-ls", "--stdio"], "extensions":
    [".ts"]}}`, then the server has no initialization options. With an added
    `"initialization": {"a": 1}`, its options are exactly `{"a": 1}`.
-6. Given a project entry `{"typescript": {"extensions": [".ts"]}}`, then the server has
-   source project, the built-in command, extensions `[".ts"]` and the built-in options.
+6. Given a project entry `{"typescript": {"extensions": [".ts"]}}` in a project the person
+   trusts, then the server has source project, the built-in command, extensions `[".ts"]` and
+   the built-in options. In an untrusted project the same entry is ignored and the server is the
+   built-in one (see D5).
 7. Given an entry for an unknown id `{"foo": {"initialization": {"a": 1}}}` without `command`,
    then no server `foo` is produced.
 8. Given a fake server started for the merged `typescript` entry of test 1, when the client
    sends `initialize`, then the request's `initializationOptions` equals the object of test 1.
+
+### D5. Project config and project trust (2026-12-11 review fix)
+
+A project `lsp-client.json` (`<cwd>/.omo/`, `<cwd>/.pi/`) is part of the checkout, so it is
+honoured according to whether the person trusts the project (the session's project-trust
+decision, read at each tool call, `/lsp` and post-edit run):
+
+- `command` and `env` of a project entry are always ignored, trusted or not; only the user
+  config names a server program or its environment.
+- In an untrusted project every other key of a project entry is ignored too (`extensions`,
+  `initialization`, `priority`, timeouts), so a project can neither remap a built-in server to
+  other file types nor hand it options. Only `"disabled": true` still applies.
+- `<root>/node_modules/.bin` is searched for a server program (installation check and the
+  server's PATH) only when the project is trusted and the workspace root is the project folder
+  itself (the session's working directory). A workspace root nested below it, found through its
+  own `package.json`, `.git` or another marker, never gets its `node_modules/.bin` searched: it
+  is not one of the directories the trust check looks at (next bullet).
+- A project that holds a `node_modules/.bin` directory (in the project folder or a parent, but
+  not the home directory's own) counts as holding resources that need a trust decision
+  (`has_trust_requiring_project_resources`). A checkout with only a planted
+  `node_modules/.bin/zls` and no mhc config is therefore asked about once instead of being
+  trusted by default, and a print, JSON or RPC run stays untrusted until the decision is saved,
+  `--approve` is given or `defaultProjectTrust` allows it. The trust check looks at the project
+  folder and its parents; the search above is limited to the project folder's own.
+- A host that gives no trust decision (for example `mhc-lsp mcp`) counts as untrusted.
+- A running server is reused only by callers that resolved it for the same trusted project
+  (or for none); the shared pool keys on root, server id and trusted project.
+- At session start the extension reports each ignored project entry once, naming the file,
+  the ids and which rule applied.
+
+Tests: an untrusted project entry remapping `zls` to `.txt` (with its own `command`) leaves
+the built-in `zls` unchanged and no server for `.txt`; the same file in a trusted project
+yields a project-source `zls` with extensions `[".txt"]` and the built-in command; an
+executable in `node_modules/.bin` is neither "installed" nor on the server PATH for an
+untrusted project; a server started for a trusted project is not returned to an untrusted
+caller for the same root and id; a project holding only a `node_modules/.bin` directory needs
+trust (the home directory's own does not), is asked about once and stays untrusted without a UI;
+for a file in a nested workspace (`sub/package.json`) of a trusted project, a program planted in
+`sub/node_modules/.bin` is neither "installed" nor on the server PATH, so the server does not
+spawn, while one in the project folder's own `node_modules/.bin` is found.
 
 ### D4. Mapping
 

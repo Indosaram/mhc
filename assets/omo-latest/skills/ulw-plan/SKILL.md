@@ -95,7 +95,7 @@ Spawn every independent child for the current wave first (one `task` call with a
 
 For work likely to run long, require the child to send `WORKING: <task> - <current phase>` before long passes and `BLOCKED: <reason>` only when progress stops. Fall back only when the child is completed without the deliverable, ack-only after a `task_send` follow-up, explicitly `BLOCKED:`, or no longer running.
 
-Roles (`subagent_type`): `explore` (internal patterns/conventions/tests), `librarian` (external docs/contracts), `plan-consultant` (Metis: gap analysis), `plan-reviewer` (Momus: high-accuracy plan review). mhc admits `plan-consultant` and `plan-reviewer` only after the user requested ulw-plan in this session and a `.omo/plans/` plan file has been written, and `plan-reviewer` is one-shot (no `task_send` follow-ups: spawn a fresh one per round). Full spawn/wait/fallback discipline is in `references/full-workflow.md`.
+Roles (`subagent_type`): `explore` (internal patterns/conventions/tests), `librarian` (external docs/contracts), `plan-consultant` (Metis: gap analysis), `plan-reviewer` (Momus: high-accuracy plan review). mhc admits a `plan-reviewer` spawn only when its task text names exactly one existing plan file under `.omo/plans/` (a `.md` path relative to the task's cwd; `plan-consultant` has no admission rule), and `plan-reviewer` is one-shot (no `task_send` follow-ups: spawn a fresh one per round). Full spawn/wait/fallback discipline is in `references/full-workflow.md`.
 
 ## Stop rules
 

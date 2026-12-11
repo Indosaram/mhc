@@ -6,6 +6,7 @@ use crate::env::{Env, account_home, home_dir_with};
 use crate::fs::{ConfigFs, RealFs};
 use crate::load::{LoadResult, load_native};
 use crate::paths::project_paths_farthest_first;
+use maho_core::session_log::{SessionLogger, SessionLoggerOptions};
 use maho_ext_api::{
     BusSubscription, ConfigWatchTargetKind, ConfigWatchTargetSpec, ConfigWatchValidation, EventBus,
     EventKind, EventResult, Extension, ExtensionApi, RegisteredConfigWatch,
@@ -270,13 +271,48 @@ impl RepublishBudget {
     }
 }
 
-fn log_line(message: &str) {
-    maho_support::log(message, None);
-    maho_ext_api::diagnostic(&format!("[config-hot-reload] {message}"));
+/// Session-log event of the hot-reload extension.
+pub const LOG_EVENT: &str = "config_hot_reload";
+
+/// Writes content-free hot-reload records (an `action` and an optional path `count`) to
+/// `<agent dir>/logs/session.log`; never to stderr or stdout. Paths and error texts are not
+/// logged; the reload host shows them to a UI user.
+#[derive(Clone)]
+pub struct ReloadLog {
+    logger: SessionLogger,
+}
+
+impl ReloadLog {
+    pub fn new(agent_dir: &Path) -> Self {
+        Self {
+            logger: SessionLogger::create(
+                Some(&agent_dir.to_string_lossy()),
+                SessionLoggerOptions {
+                    mirror_to_stderr: Some(false),
+                    ..SessionLoggerOptions::default()
+                },
+            ),
+        }
+    }
+
+    /// `action` is one of `rejected`, `reloaded`, `gave_up`, `stood_down`, `unwatched`.
+    pub fn record(&self, action: &str, count: Option<usize>) {
+        let mut data = serde_json::Map::new();
+        data.insert("action".into(), serde_json::Value::from(action));
+        if let Some(count) = count {
+            data.insert("count".into(), serde_json::Value::from(count));
+        }
+        if action == "reloaded" {
+            self.logger.info(LOG_EVENT, Some(&data));
+        } else {
+            self.logger.warn(LOG_EVENT, Some(&data));
+        }
+    }
 }
 
 struct Shared {
     owner: String,
+    log: ReloadLog,
     events: EventBus,
     registration: Mutex<RegisteredConfigWatch>,
     budget: Mutex<RepublishBudget>,
@@ -336,6 +372,8 @@ impl Shared {
 #[derive(Clone, Default)]
 pub struct ConfigHotReload {
     pub env: Option<Env>,
+    /// Agent directory (protected watch paths and the session log); `None` = the process one.
+    pub agent_dir: Option<PathBuf>,
 }
 
 fn paths_of(payload: &serde_json::Value) -> Vec<String> {
@@ -353,19 +391,7 @@ fn on_rejected(shared: &Arc<Shared>, payload: &serde_json::Value) {
     if payload["registrationId"].as_str() != Some(REGISTRATION_ID) || !shared.active() {
         return;
     }
-    let errors: Vec<String> = payload["errors"]
-        .as_array()
-        .map(|e| {
-            e.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    log_line(&format!(
-        "configuration change rejected ({}): {}",
-        paths_of(payload).join(", "),
-        errors.join("; ")
-    ));
+    shared.log.record("rejected", Some(paths_of(payload).len()));
     let targets = (shared.compute)().targets;
     let allowed = shared
         .budget
@@ -373,7 +399,7 @@ fn on_rejected(shared: &Arc<Shared>, payload: &serde_json::Value) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .allow(&targets);
     if !allowed {
-        log_line("giving up re-registering the .omo configuration watch after repeated rejections");
+        shared.log.record("gave_up", None);
         return;
     }
     shared
@@ -389,7 +415,11 @@ impl Extension for ConfigHotReload {
         let env = self.env.clone().unwrap_or_else(crate::env::process_env);
         let cwd = api.cwd.clone();
         let home = home_dir_with(&env, &cwd);
-        let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
+        let agent_dir = self
+            .agent_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(maho_core::config::get_agent_dir()));
+        let log = ReloadLog::new(&agent_dir);
         let account = account_home();
         let compute: Arc<dyn Fn() -> WatchPlan + Send + Sync> = {
             let (cwd, home) = (cwd.clone(), home.clone());
@@ -406,9 +436,7 @@ impl Extension for ConfigHotReload {
         };
         let plan = compute();
         if !plan.user_watched {
-            log_line(
-                "the user configuration directory cannot be watched; creating ~/.omo/omo.jsonc later requires a reload",
-            );
+            log.record("unwatched", None);
         }
         let validator = {
             let (cwd, env) = (cwd.clone(), env.clone());
@@ -432,6 +460,7 @@ impl Extension for ConfigHotReload {
         };
         let shared = Arc::new(Shared {
             owner: api.registered.identity.path.clone(),
+            log,
             events: api.events.clone(),
             registration: Mutex::new(registration.clone()),
             budget: Mutex::new(RepublishBudget::default()),
@@ -464,13 +493,10 @@ impl Extension for ConfigHotReload {
         subscriptions.push(api.events.on(
             CONFIG_WATCH_RELOADED,
             Arc::new(move |payload| {
-                if weak.upgrade().is_some()
+                if let Some(shared) = weak.upgrade()
                     && payload["registrationId"].as_str() == Some(REGISTRATION_ID)
                 {
-                    log_line(&format!(
-                        "configuration reloaded: {}",
-                        paths_of(payload).join(", ")
-                    ));
+                    shared.log.record("reloaded", Some(paths_of(payload).len()));
                 }
             }),
         ));
@@ -479,9 +505,7 @@ impl Extension for ConfigHotReload {
             move |owner, registration| {
                 let Some(shared) = weak.upgrade() else { return };
                 if registration.id == REGISTRATION_ID && owner != shared.owner && shared.active() {
-                    log_line(
-                        "another extension registered the .omo configuration watch; standing down",
-                    );
+                    shared.log.record("stood_down", None);
                     shared.stood_down.store(true, Ordering::SeqCst);
                     shared.stop();
                 }

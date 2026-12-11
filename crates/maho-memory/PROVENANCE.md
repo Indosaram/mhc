@@ -59,6 +59,46 @@
   records why, rather than recreating a module with no caller.
 - Tests were written for this crate; no SUL or upstream fixtures were reused.
 
+## Memory engine (method C)
+
+- Unit: the git-backed memory engine. Method: **C** (clean-room) from
+  `docs/cleanroom/specs/memory-engine.md` and the companion `memory-*` specs it names, plus this
+  MIT tree. No SUL source (`crates/omo/**`, the removed `maho-cli` memory runtime modules, their
+  git history) and no OmO checkout or binary was opened while writing it.
+- Implemented in `src/engine.rs` (identity, session binding, store, git runner, writer lock,
+  commit, push), `src/engine_prompt.rs` (projection, reminders), `src/engine_tools.rs`
+  (`memory_apply_patch` on top of the MIT `maho-apply-patch` parser/applier,
+  `memory_search`), `src/engine_recall.rs` (per-turn note recall), `src/facts_lane.rs`,
+  `src/reflection_lane.rs`, `src/engine_session.rs` (event wiring, `/reflect`, `/dream`,
+  `/memory engine`, `run-lane`), and the engine half of `src/extension.rs`. It wires the
+  clean-room modules listed above instead of re-implementing them.
+- Every model-facing text (prompt header, tool descriptions, extraction and reflection
+  instructions, recall block) is this crate's own wording; the spec lists only the facts it carries.
+- Seeds: the six seed bodies in `src/seeds.rs` were rewritten in new prose from the fact list of
+  `memory-engine.md` §3.2. The earlier bodies, which came from a non-MIT source, were removed and
+  nothing of them was kept; paths, frontmatter descriptions, `kind: person` and the skill header
+  shape are unchanged.
+- Tests were written for this crate (temporary directories, the real `git` binary, a fake model
+  and a fake reflection child); no SUL or upstream fixtures were reused.
+
+## Memory surface (method C)
+
+- Units: C1-C8, C11, C13-C15 and B11 of `docs/cleanroom/specs/memory-surface.md`, with the owner
+  answers in `docs/cleanroom/specs/omo-regressions-decisions.md`. Method: **C** (clean-room) from the
+  spec and this MIT tree; no SUL source was opened.
+- Implemented in `src/footer_status.rs` (§1), `src/commands/` and `src/mirror.rs` (§3),
+  `src/memory_command.rs`, `src/memory_view.rs` and `src/memory_doctor.rs` (§3.3, §5, the one doctor
+  behind `/memory doctor` and the built-in `/doctor` line), `src/run_scope.rs` (§4),
+  `src/recall_helper.rs` and `src/project_scope.rs` (§6), `src/save_reminder.rs` (§7),
+  `src/agreements.rs` and `src/agreements_command.rs` (§8), `src/legacy_mcp.rs` (§9), the skills
+  discovery of `src/extension.rs` (§10), `src/cards.rs` (§11), `src/sandbox.rs`, the identity and slot
+  helpers of `src/engine.rs` and the run scoping of `src/reflection_lane.rs` (§12), and
+  `src/git_hooks.rs` (§13); the native badge (§2) is `maho-cli/src/cli/brand_badge.rs`. Every write path
+  asks `src/write_guard.rs` (§0.4).
+- Every notice, card and model-facing text is this crate's own wording carrying the facts the spec
+  names; entry types and their data keys, config keys, command words, MCP names, git config keys and
+  file names are interface facts kept verbatim. Tests are new given/when/then cases.
+
 ## memory-format-5152 (method C)
 
 - Unit: `memory-format-5152`. Method: **C** (clean-room) from the `## Delta (omo v5.1.52,
@@ -68,3 +108,15 @@
   and `src/recall.rs` (`RecallOptions::valid_at`, the instant `valid_until` is checked against;
   defaults to the current clock). Only the spec and this MIT tree were used; no SUL or upstream
   source was opened. Each given/when/then case of the delta has a test in `src/legacy.rs`.
+
+## Session role policy and owner-memory requests (method C)
+
+- Units: C10 (memory side) and C9. Method: **C** (clean-room) from
+  `docs/cleanroom/specs/session-policy.md` §4-§5 and §9-§12 with the owner answers in
+  `docs/cleanroom/specs/omo-regressions-decisions.md`.
+- Implemented in `src/write_guard.rs` (role from `session_context`, withheld writer tools, filesystem
+  guard over the memory root and the mnemopi data directory, tool-call guard, memory command
+  refusals) and `src/owner_requests.rs` (the `memory_receipts`/`memory_forget`/`memory_correct`
+  requests, `owner-receipts.jsonl` and `suppressions.jsonl`), wired from `src/extension.rs` and
+  `src/engine_session.rs`; the facts lane, the reflection merge and note recall honour the
+  suppressions. Only the specs and this MIT tree were used; tests are new given/when/then cases.

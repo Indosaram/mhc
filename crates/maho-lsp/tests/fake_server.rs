@@ -4,7 +4,7 @@ use maho_lsp::config::ConfigPaths;
 use maho_lsp::hooks::{HookChain, Mutation};
 use maho_lsp::post_edit::LspDiagnosticsHook;
 use maho_lsp::tools::LspTools;
-use maho_lsp::{LspError, LspManager, LspManagerOptions};
+use maho_lsp::{LspError, LspManager, LspManagerOptions, ResolvedServer};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,9 +35,11 @@ fn workspace(python: &Path) -> (tempfile::TempDir, LspTools) {
     };
     let tools = LspTools::new(
         LspManager::new(options),
+        // A project file cannot name a server command, so the fake server is a user-level entry.
         ConfigPaths {
-            project: vec![config],
-            user: vec![],
+            project: vec![],
+            user: vec![config],
+            trusted_project: None,
         },
     );
     (dir, tools)
@@ -204,6 +206,43 @@ async fn dead_server_is_retried_once_then_reported() {
         .expect("fresh server");
     assert_eq!(output.text, "No diagnostics found");
     tools.manager.stop_all().await;
+}
+
+/// A server started for a trusted project (its PATH and project settings) is not handed to a
+/// caller that resolved the same server for an untrusted project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn given_a_server_started_for_a_trusted_project_when_an_untrusted_caller_asks_then_it_gets_its_own()
+ {
+    let Some(python) = python() else { return };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    let manager = LspManager::new(LspManagerOptions {
+        timings: ClientTimings::immediate(),
+        ..LspManagerOptions::default()
+    });
+    let python = python.display().to_string();
+    let fixture = fixture();
+    let mut trusted = ResolvedServer::new("fake", &[python.as_str(), fixture.as_str()], &[".zig"]);
+    trusted.trusted_project = Some(root.to_path_buf());
+    let mut untrusted = trusted.clone();
+    untrusted.trusted_project = None;
+
+    let first = manager.get_client(root, &trusted).await.expect("trusted");
+    manager.release_client(root, &trusted);
+    let other = manager
+        .get_client(root, &untrusted)
+        .await
+        .expect("untrusted");
+    manager.release_client(root, &untrusted);
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_eq!(manager.client_count(), 2);
+    let again = manager
+        .get_client(root, &trusted)
+        .await
+        .expect("trusted again");
+    manager.release_client(root, &trusted);
+    assert!(Arc::ptr_eq(&first, &again));
+    manager.stop_all().await;
 }
 
 #[cfg(unix)]

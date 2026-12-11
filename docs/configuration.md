@@ -14,12 +14,13 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 | `~/.omo/agent/auth.json` | Stored API keys and OAuth credentials (`/login`, `/logout`). |
 | `~/.omo/agent/keybindings.json` | Keybinding overrides (`/hotkeys` lists the current bindings). |
 | `~/.omo/agent/trust.json` | Saved project-trust decisions (`/trust`). |
-| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json` and `<project>/.mcp.json`. |
+| `~/.omo/agent/mcp.json` | MCP servers; also read from `<project>/.omo/mcp.json`, `<project>/.mcp.json` and `<project>/.claude/.mcp.json` (the project files only when the project is trusted). |
 | `~/.omo/agent/sessions/` | Session transcripts, one directory per project. Override with `--session-dir` or `MAHO_CODING_AGENT_SESSION_DIR`. |
 | `~/.omo/agent/skills/`, `prompts/`, `themes/`, `extensions/` | User skills, prompt templates, themes and extension markers. |
 | `~/.omo/omo.jsonc` (or `omo.json`) | OmO harness config: `agents`, `categories`, `task`, `memory`, `team_mode`, ... The JSON Schema ships as `omo.schema.json` beside the binary. |
 | `<project>/.omo/settings.json` | Project settings overrides (used only when the project is trusted). |
-| `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. |
+| `<project>/.omo/` and the legacy `<project>/.pi/` | Project `skills/`, `prompts/`, `themes/`, `extensions/` and `hooks/` (loaded only when the project is trusted). |
+| `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. Keys that name a program, a network destination or a credential are ignored in it (see below). |
 | `<project>/AGENTS.md`, `CLAUDE.md` | Project instructions (disable with `--no-context-files`). |
 
 `mhc doctor` reports which omo config files were loaded, the active config profile, configuration
@@ -27,6 +28,49 @@ problems and the model the session-start model profile resolves to. In a session
 renders the same report without leaving the TUI.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
+`mhc import-omo` copies settings, models, keybindings, auth, sessions and linked user extension
+ports over from `~/.omo/agent` (see [cli.md](cli.md)).
+
+## Keys only the user config may set
+
+A project `omo.jsonc` is written by whoever wrote the repository, so mhc never lets one choose a
+program to run, a network destination that receives your data or a credential, and never lets one
+switch off a safety control you rely on. These keys are read only from `~/.omo/omo.jsonc`. In a
+project file (any `.omo/omo.jsonc` in the working directory or a parent, at its top level, in its
+harness blocks such as `[native]` and in its `profiles`) they are dropped when the file loads,
+whatever the project-trust decision. A startup notice and `mhc doctor` name each dropped key, and
+the setting stays as the user config, or the default, has it.
+
+| Key | What it chooses |
+| --- | --- |
+| `computer.engine_path` | The program mhc launches for computer use |
+| `git_master.git_env_prefix` | Environment variables put in front of the git commands the git-master skill runs; `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` or `GIT_SSH` name the program git runs |
+| `memory.sync.remote` | The git remote the memory repository is pushed to |
+| `memory.reflection.sandbox` | The OS sandbox around the memory reflection and facts children |
+| `memory.reflection.merge` | Whether a reflection run's branch waits for a manual merge |
+| `memory.write_notice.enabled`, `memory.soul.edit_notice` | The notices that memory was written and that the soul was edited |
+| `task.isolation.enabled`, `task.isolation.apply`, `task.isolation.backend` | Whether delegated tasks run in an isolated copy, whether an isolated task's changes are applied to the workspace by themselves, and which backend makes the copy (the `btrfs`, `zfs` and `overlayfs` backends run the programs `btrfs`, `zfs` and `fuse-overlayfs`) |
+| `computer.stop_hotkey`, `computer.allow_host_relay_only_stop`, `computer.audit_log.enabled` | The computer-use stop chord, whether a session may rely on the host relay alone to stop, and the audit trail |
+
+Every `memory.*` key above is also user-only under `memory.agents.<name>`. `omo.jsonc` has no
+credential key; credentials live in `~/.omo/agent/auth.json`. A project can still set everything
+else, including the instruction text of `agents.<name>.prompt`, `agents.<name>.prompt_append` and
+`categories.<name>.prompt_append`: that text steers the model the way `AGENTS.md` does and names no
+program, destination, credential or safety control. Model references (`model`, `models`) only pick
+among the providers you have already configured.
+
+A project's `.omo/codemode.json` follows the same rule for `environments` (where the eval kernel's
+managed packages live, which installer provisions them and whether it does so by itself) and
+`isolation` (how the kernel is isolated). Those come only from `~/.omo/agent/codemode.json`, also in
+a project whose own `codemode.json` replaces the rest of your settings, and a notice at session
+start names what was dropped.
+
+## Lists that add up across layers
+
+A value a project `omo.jsonc` sets replaces the same value from your user file, except for a few
+lists that add up: `disabled_skills`, `mcp.disabled_builtins` and `exclude_models` (the
+`provider/model` patterns delegated tasks never pick) hold the entries of every layer. A project
+can add to them and can never remove what your `~/.omo/omo.jsonc` lists.
 
 ## MCP servers declared by a skill
 
@@ -62,9 +106,31 @@ In either native build profile, add this to your user or project `omo.jsonc` to 
 
 The settings may also appear under `"[native]"` and in a named profile. Later config layers
 replace each list they specify, not the entire `keyword_detector` object. The launch flag
-`--ultrawork-disabled` can still disable activation regardless of the lists; the OmO build
-also has `--omo-senpi-ultrawork-disabled`. These settings do not block ordinary prompt
-delivery or explicit skill invocation.
+`--ultrawork-disabled` can still disable activation regardless of the lists;
+`--omo-senpi-ultrawork-disabled` is accepted as an alias of it. These settings do not block
+ordinary prompt delivery or explicit skill invocation.
+
+### Legacy OmO switches
+
+mhc accepts the OmO build's kill switches so existing scripts keep working. They are hidden from
+`mhc --help`. `--maho-omo-disabled`, or `OMO_SENPI_DISABLED=1` (exactly `1`), turns off the
+OmO-derived workflow layer: the ultrawork engine, ulw-loop and ulw-execute continuation, claim
+receipts and skill pointers. Core tools (task, memory, LSP, skills, MCP) stay on.
+
+| Legacy flag | Turns off | Current flag |
+| --- | --- | --- |
+| `--omo-senpi-ultrawork-disabled` | the ultrawork keyword engine | `--ultrawork-disabled` |
+| `--omo-senpi-ulw-loop-disabled` | automatic continuation of an open `mhc ulw-loop` run, its steer reminder and footer label | `--ulw-loop-disabled` |
+| `--omo-senpi-ulw-execute-continuation-disabled`, `--omo-senpi-start-work-continuation-disabled` | automatic continuation of an open ulw-execute plan (`.omo/boulder.json`) | `--ulw-execute-continuation-disabled` |
+| `--omo-senpi-claim-receipt-disabled` | the claim-receipt check | `--claim-receipt-disabled` |
+| `--omo-senpi-skill-pointers-disabled` | the `ulw plan` / `ulw loop` / `ulw research` skill hints | `--skill-pointers-disabled` |
+| `--omo-senpi-init-deep-advisor-disabled` | the session-start offer to run `/init-deep` | - |
+| `--omo-senpi-onboarding-disabled` | the onboarding tour | - |
+| `--omo-senpi-fallback-architect-disabled` | the hint that points at the `architect` category after a refusal fallback | - |
+| any other `--omo-senpi-<name>-disabled` | nothing; a notice says the flag has no effect | - |
+
+`--omo-senpi-claim-receipt-nudge` (alias of `--claim-receipt-nudge`) shows a notice when an answer
+claims results that no check in the session backs; without it, the verdicts are only recorded.
 
 ## Session retention
 
@@ -89,6 +155,83 @@ The following settings can be configured in `~/.omo/agent/settings.json` (or `.o
 | `providerRiskConsent` | object | `{}` | Map of provider IDs (or `<provider>:rotation`) to ISO timestamp strings recording user risk consent for first-party-impersonating providers or multi-account rotation. Recorded via `/login <provider>` interactively or `mhc auth consent <provider>`. |
 | `sessionRetentionDays` | integer | unset | Days to retain idle session transcripts before automatic pruning at startup (1 to 36500). Unset means keep forever. |
 | `enableInstallTelemetry` | boolean | `false` | Opt-in flag to enable install telemetry. When false (default), no install telemetry is sent. |
+| `autoUpdate` | boolean | `true` | When an interactive session finds a newer release at startup (checked at most once a day), it installs it in the background. Only signed releases are installed, and only into an install made by the release installer; new sessions use the new version and running sessions keep theirs. Set to `false` to only show the "Update Available" notice and update with `mhc update`. `--offline`, `PI_OFFLINE` and `PI_SKIP_VERSION_CHECK` skip the check entirely. |
+
+## Memory engine
+
+With `memory.enabled` on (the default) and `git` on `PATH`, `<builtin:memory>` runs a git-backed
+memory engine next to the `retain`/`recall` tools:
+
+- **Store.** Each project gets an identity: `memory.agent` when it is set to something other than
+  `auto`, else `<directory name>-<8 hex of SHA-256 of the absolute path>` (a linked git worktree
+  uses its main checkout; an explicit `memory.auto_identity: "path"` gives the worktree its own
+  identity instead). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
+  `~/.omo/memory`), a git repository seeded with a persona, a human card, boundaries, a
+  self-aware summary, a self-observations log and a `memory-discipline` skill. A session keeps the
+  identity it started with (a `memory-binding` session entry). `memory.agents.<identity>.*`
+  overrides the other `memory.*` keys for one identity.
+- **Prompt.** Every turn, the committed `system/*.md` files are placed in the system prompt and
+  every other memory file is listed by path (`memory.projection.max_bytes`,
+  `memory.projection.max_entries_per_directory`, `memory.compile_warn_tokens`).
+- **Tools.** `memory_apply_patch` edits the store with an apply_patch envelope and commits the
+  change; `memory_search` (`memory.search.enabled`) searches it.
+- **Recall.** On each prompt, up to `memory.recall.max_items` matching notes join the hidden
+  recall message, each shown once per session until it changes (`memory.recall.enabled`). While the
+  agent works, a helper model (the model of `categories.<memory.recall.category>`, else the session
+  model) may point it at one stored note with an `Aha moment!` hint; `memory.recall.tool_budget`,
+  `.max_concurrent_wakes`, `.sidecar_max_tokens`, `.event_caps.*` and `.query_expansion` bound it,
+  and `memory.project_scope.nudge`/`.recall` add the notes of another project's store the agent
+  touches. `memory.nudge.every_user_turns` turns without a save add a reminder to use
+  `memory_apply_patch` (`memory.nudge.enabled`).
+- **Facts.** Every `memory.facts.debounce_settles` settled turns, and at shutdown, a model
+  (`memory.facts.model`, else the session model) extracts durable facts into
+  `notes/facts/<YYYY-MM>.md` (`memory.facts.enabled`; person facts only with
+  `memory.people.enabled`). At exit the remaining conversation is handed to a detached
+  `mhc memory run-lane --facts-session`, so quitting never waits on a model.
+- **Agreements.** The same extraction records standing agreements in `system/agreements.md`
+  (`memory.agreements.enabled`): a rule the agent keeps breaking is flagged `needs-human` at
+  `memory.agreements.needs_human_threshold` breaks and announced with a card; `/agreements` lists
+  them and adds, acknowledges (`ack <id>`) or drops them (`memory.agreements.max_items`).
+- **Reflection.** After `memory.reflection.trigger.step_count` steps, after a compaction, or on
+  `/reflect [--recent N | --conversation <ids>] [focus]`, a child `mhc` (model of `categories.<memory.reflection.category>`, else the
+  session model) revises memory in a git worktree from a detached `mhc memory run-lane`, so the run outlives the
+  session; a valid result is merged, and a run whose launcher died is cleaned up and re-run. `/dream
+  [--auto | --recent N | --conversation <ids> | --from transcript:<path>] [--to <doc>] [focus]`
+  does the same across recent conversations; idle and shutdown dreams follow `memory.dream.*`.
+  `mhc memory run-lane --identity <id>` runs a reserved run in the foreground.
+  `memory.reflection.merge: "integration"` keeps each run on a `memory-run/<id>` branch for a manual
+  `git merge`, `memory.reflection.max_concurrent_runs` caps the runs of all identities at once, and
+  `memory.reflection.sandbox` (`auto`, `required`, `off`) runs the child under `bwrap` or
+  `sandbox-exec` where one exists.
+- **Sync.** After an engine commit the branch is pushed to `memory.sync.remote` (else `origin`)
+  when one exists and `memory.sync.enabled` is on.
+- **Recall-only sessions.** A session opened with `context.memory_write = "deny"` keeps
+  `recall`, `memory_get` and `memory_search` but not `retain`, `memory_forget` or
+  `memory_apply_patch`; `write`/`edit` are refused under the memory root and the mnemopi data
+  directory, `/memory` keeps only `view`, `status`, `stats`, `engine`, `search` and `doctor` (its
+  `--fix` is skipped), `/reflect`, `/dream`, `/remember`, `/init`, `/agreements` changes and the writing
+  forms of `/memfs`, `/memory-repository` and `/facts` are refused, and no facts or reflection run
+  reads the session.
+- **Owner requests.** A supervisor teaches, forgets and corrects memory with the
+  `memory_receipts`, `memory_forget` and `memory_correct` extension requests. Taught items are
+  committed under `system/owner/`; receipts and suppressed lines are kept in
+  `runtime/owner-receipts.jsonl` and `runtime/suppressions.jsonl`, and the facts and reflection
+  runs never write a suppressed line back. A forget is not erasure: git history, those runtime
+  files and existing session transcripts still contain the text.
+
+`/memory` shows what the store has committed (system blocks, other memory paths, skills) and what is
+still uncommitted; `/memory engine` and `mhc memory status` show the identity, store and state;
+`/memory doctor [--json] [--fix [--dry-run]]` checks the store (the built-in `/doctor` adds a one-line
+summary) and `/memory unlock <path>` removes a stale git lock file after a confirmation. The other
+memory commands are `/remember <text>`, `/init`, `/recompile`,
+`/memfs <status|init|sync|repair|reset|backup|restore|diff|tokens>` (`repair` rewrites the store's git
+hooks and names unnamed skills), `/memory-repository <set|unset|status|push> [url]` (a push-only
+mirror), `/sleeptime`, `/search <query>`, `/people`, `/facts [retry]`, `/palace` and `/agreements`. The footer's `mem:<identity> <age>` segment follows
+the store and is refreshed by every command that commits: `*` marks uncommitted changes, `(+N)`
+unreflected steps, `!N` consecutive failed reflection runs and ` sync blocked` a failed push. Skills in
+`<repo>/skills` join the session's skills. `mhc --omo-memory-mcp` serves the git store over MCP
+(`mhc --memory-mcp` still serves the mnemopi banks), and `mhc --memory-hook <stage>` is what the git
+hooks of a store call.
 
 ## Environment variables
 
@@ -100,10 +243,11 @@ one that is set wins. The table uses the canonical spelling shown by `mhc --help
 | `MAHO_CODING_AGENT_DIR` | Agent directory (default `~/.omo/agent`). Also recognized as `OMO_CODING_AGENT_DIR`, `SENPI_CODING_AGENT_DIR`, `PI_CODING_AGENT_DIR`. |
 | `MAHO_CODING_AGENT_SESSION_DIR` | Session storage directory (overridden by `--session-dir`). |
 | `MAHO_MEMORY_HOME` | Root of the persistent memory store (default `~/.omo/memory`). |
+| `MHC_MEMORY_LANE` | Set (to `reflection` or `facts`) by the memory engine for the children it starts; a process with it set runs no memory engine of its own. Not meant to be set by hand. |
 | `PI_OFFLINE` | `1`/`true`/`yes` disables startup network operations (same as `--offline`). |
 | `PI_PACKAGE_DIR` | Override the package directory (resources beside the executable). |
-| `OMO_SENPI_SKILLS_ROOT` | Override the builtin skills root (default `<executable dir>/skills`). |
-| `OMO_SENPI_DISABLED` | Disable the OmO feature layer. |
+| `MAHO_SKILLS_ROOT` | Override the builtin skills root (default `<executable dir>/skills`). Must be an absolute path to a readable directory; an invalid value is reported once and the default is used. `OMO_BUNDLED_SKILLS_DIR` and then `OMO_SENPI_SKILLS_ROOT` are accepted as older aliases when `MAHO_SKILLS_ROOT` is unset or empty. |
+| `OMO_SENPI_DISABLED` | `1` (exactly) turns off the OmO-derived workflow layer: the ultrawork engine, ulw-loop and ulw-execute continuation, claim receipts and skill pointers. Core tools stay on. |
 | `PI_RULES_DISABLED`, `PI_RULES_MAX_RULE_CHARS`, `PI_RULES_MAX_RESULT_CHARS` | Builtin rules switch and size caps. |
 | `PI_TELEMETRY` | Override install telemetry when set to `1`/`true`/`yes` (force enable) or `0`/`false`/`no` (force disable), taking precedence over the `enableInstallTelemetry` setting. |
 | `DO_NOT_TRACK` | Standard privacy variable: `1`/`true`/`yes` disables all telemetry and usage event dispatch across all subsystems. |

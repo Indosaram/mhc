@@ -346,10 +346,11 @@ fn member_specs(
 async fn create(scope: TaskScope, params: Value) -> Result<ToolResult, String> {
     let mut name = str_param(&params, "name").map(str::to_owned);
     let mut context = str_param(&params, "context").map(str::to_owned);
+    // A `lead` object is ignored: the calling session always leads.
     let mut items: Vec<Value> = params
         .get("members")
         .and_then(Value::as_array)
-        .cloned()
+        .map(|members| members.iter().map(inline_member).collect())
         .unwrap_or_default();
     if let Some(template) = str_param(&params, "template") {
         let (template_name, description, template_items) =
@@ -479,8 +480,31 @@ fn member_item_schema() -> Value {
             "isolated": {"type": "boolean", "description": "Run in an isolated copy of the workspace"},
             "pane": {"type": "boolean", "description": "Follow this member in a terminal pane (when inside tmux/cmux)"}
         },
-        "required": ["name", "task"]
+        "required": ["name"]
     })
+}
+
+/// An inline `members[]` item of `team_create`. Besides the task-item shape it accepts the
+/// template member shape (delegation-defaults.md §3.4): `kind: "category"` keeps `category`,
+/// `kind: "subagent_type"` keeps `subagent_type`; `prompt` and `subagent_type` reach the task
+/// tool's argument aliases of `task` and `agent`.
+fn inline_member(member: &Value) -> Value {
+    let Some(object) = member.as_object() else {
+        return member.clone();
+    };
+    let kind = object.get("kind").and_then(Value::as_str);
+    let dropped = |key: &str| {
+        key == "kind"
+            || (kind == Some("category") && key == "subagent_type")
+            || (kind == Some("subagent_type") && key == "category")
+    };
+    Value::Object(
+        object
+            .iter()
+            .filter(|(key, _)| !dropped(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<Map<String, Value>>(),
+    )
 }
 
 fn wrap<F, Fut>(f: F) -> maho_task::AddonHandler
@@ -677,6 +701,112 @@ You receive a team update when each member finishes; use team_wait to collect re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Finishes every run at once with a final answer.
+    struct Echo;
+
+    impl maho_task::TaskRunner for Echo {
+        fn run<'a>(
+            &'a self,
+            spec: &'a maho_task::RunSpec,
+            _cancel: CancelToken,
+            on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> maho_task::runner::BoxFuture<'a, maho_task::RunOutcome> {
+            Box::pin(async move {
+                on_start(None);
+                std::fs::write(&spec.output_path, "done").expect("output");
+                maho_task::RunOutcome {
+                    exit_code: Some(0),
+                    ..maho_task::RunOutcome::default()
+                }
+            })
+        }
+    }
+
+    /// delegation-defaults.md §3.7 test 6 and §5.7 test 7 (team member part): inline members in
+    /// the template shape start, a `lead` object is ignored, built-in categories resolve.
+    #[tokio::test]
+    async fn create_accepts_the_template_member_shape() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let config = maho_task::TaskExtension {
+            agent_dir: Some(dir.path().join("agent")),
+            runner: Arc::new(Echo),
+            available_models: Arc::new(|| {
+                vec!["anthropic-subscription/claude-opus-5-5".to_owned()]
+            }),
+            isolation: None,
+            observers: Vec::new(),
+            hooks: maho_lsp::hooks::HookChain::default(),
+            addons: Vec::new(),
+        };
+        let scope = TaskScope::detached(config, dir.path().to_path_buf(), "S", json!({}));
+        let result = create(
+            scope.clone(),
+            json!({
+                "name": "pair",
+                "lead": {"subagent_type": "sisyphus", "prompt": "lead the team"},
+                "members": [
+                    {"name": "a", "prompt": "p", "kind": "subagent_type", "subagent_type": "scout"},
+                    {"name": "b", "prompt": "q", "category": "unspecified-high"}
+                ]
+            }),
+        )
+        .await
+        .expect("team created");
+        let ids: Vec<String> = result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("ids"))
+            .and_then(Value::as_array)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(ids.len(), 2);
+        let manager = scope.manager();
+        let mut records = Vec::new();
+        for id in &ids {
+            let record = tokio::time::timeout(LIMIT, manager.wait(id, Some(LIMIT)))
+                .await
+                .expect("settled in time")
+                .expect("record");
+            records.push(record);
+        }
+        assert!(
+            records.iter().any(|record| record.agent == "scout"),
+            "{records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .any(|record| record.model_source.starts_with("category:unspecified-high")),
+            "{records:?}"
+        );
+    }
+
+    /// delegation-defaults.md §3.4: the template member shape inline.
+    #[test]
+    fn inline_member_shape() {
+        assert_eq!(
+            inline_member(
+                &json!({"name": "a", "prompt": "p", "kind": "subagent_type", "subagent_type": "scout", "category": "quick"})
+            ),
+            json!({"name": "a", "prompt": "p", "subagent_type": "scout"})
+        );
+        assert_eq!(
+            inline_member(
+                &json!({"name": "b", "task": "t", "kind": "category", "category": "deep-low", "subagent_type": "x"})
+            ),
+            json!({"name": "b", "task": "t", "category": "deep-low"})
+        );
+        let plain = json!({"name": "c", "task": "t", "agent": "scout"});
+        assert_eq!(inline_member(&plain), plain);
+    }
 
     #[test]
     fn template_mapping() {

@@ -27,7 +27,7 @@ pub trait Delivery: Sync {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        probes: &dyn ProcessProbes,
+        probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>>;
     async fn deliver(
         &self,
@@ -43,7 +43,9 @@ pub struct ProcessDelivery {
 }
 
 /// Exit code of a startup refused because another live process holds the session (`senpi#5756`).
-pub const SESSION_HELD_EXIT_CODE: i32 = 76;
+/// Re-exported from its one definition in `session_opening` so the scheduler and the startup
+/// admission can never disagree about the number.
+pub use maho_cli::cli::session_opening::SESSION_HELD_EXIT_CODE;
 pub const SESSION_HELD_ERROR_PREFIX: &str = "\0senpi_session_held:";
 
 pub fn moved_job_paths(job: &ScheduledJob) -> ScheduledJob {
@@ -62,7 +64,7 @@ impl Delivery for ProcessDelivery {
     async fn should_defer(
         &self,
         job: &ScheduledJob,
-        probes: &dyn ProcessProbes,
+        probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         if self.exec.is_some() {
             return Ok(None);

@@ -43,6 +43,11 @@ pub struct AgentDefinition {
     /// Runs in the background unless the call says otherwise.
     pub background: bool,
     pub read_only: bool,
+    /// Delegation lane (`maho_model_select::delegation_lane`) whose chain picks the model when
+    /// neither the call nor the configuration chooses one.
+    pub lane: Option<String>,
+    /// `false`: a settled task of this agent is not continued (`task_resume`, `task_send`).
+    pub resumable: bool,
     pub source: AgentSource,
     pub file_path: Option<PathBuf>,
 }
@@ -53,7 +58,94 @@ pub const DEFAULT_AGENT: &str = "task";
 const BUNDLED: &[(&str, &str)] = &[
     ("embedded:task.md", include_str!("agents/task.md")),
     ("embedded:scout.md", include_str!("agents/scout.md")),
+    ("embedded:explore.md", include_str!("agents/explore.md")),
+    ("embedded:librarian.md", include_str!("agents/librarian.md")),
+    (
+        "embedded:plan-consultant.md",
+        include_str!("agents/plan-consultant.md"),
+    ),
+    (
+        "embedded:plan-reviewer.md",
+        include_str!("agents/plan-reviewer.md"),
+    ),
 ];
+
+/// The agent whose spawn must name exactly one existing plan file (see [`plan_target`]).
+pub const PLAN_REVIEWER: &str = "plan-reviewer";
+/// Where plan files live, relative to the task's working directory.
+pub const PLANS_DIR: &str = ".omo/plans/";
+/// Replaced by today's date (`YYYY-MM-DD`, UTC) in an agent's prompt when a task starts.
+pub const DATE_PLACEHOLDER: &str = "{{date}}";
+
+/// Today's date as `YYYY-MM-DD` (UTC).
+pub fn today() -> String {
+    let days = crate::record::now_ms() / 86_400_000;
+    civil_date(days)
+}
+
+/// `YYYY-MM-DD` of `days` after 1970-01-01 (proleptic Gregorian calendar).
+fn civil_date(days: u64) -> String {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The single plan file a `plan-reviewer` task names: a `.omo/plans/<...>.md` path in `task`
+/// that exists relative to `cwd`.
+///
+/// # Errors
+/// No such path, or more than one distinct one.
+pub fn plan_target(task: &str, cwd: &Path) -> Result<PathBuf, String> {
+    let mut named: Vec<&str> = Vec::new();
+    let mut rest = task;
+    while let Some(start) = rest.find(PLANS_DIR) {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | ':'
+                    )
+            })
+            .unwrap_or(tail.len());
+        let token = tail[..end].trim_end_matches(['.', '!', '?']);
+        if token.len() > PLANS_DIR.len() + ".md".len()
+            && token.ends_with(".md")
+            && !named.contains(&token)
+        {
+            named.push(token);
+        }
+        rest = &tail[end..];
+    }
+    let existing: Vec<&str> = named
+        .iter()
+        .copied()
+        .filter(|path| cwd.join(path).is_file())
+        .collect();
+    match existing.as_slice() {
+        [one] => Ok(cwd.join(one)),
+        [] if named.is_empty() => Err(format!(
+            "{PLAN_REVIEWER} reviews one plan file: name its path (`{PLANS_DIR}<name>.md`) in the task"
+        )),
+        [] => Err(format!(
+            "{PLAN_REVIEWER} reviews one plan file, but none of the named paths exists under {}: {}",
+            cwd.display(),
+            named.join(", ")
+        )),
+        several => Err(format!(
+            "{PLAN_REVIEWER} reviews one plan file at a time; the task names several: {}. Name a single plan path",
+            several.join(", ")
+        )),
+    }
+}
 
 /// Names a definition may not use: they are reserved for the main session and anonymous children.
 const RESERVED_NAMES: &[&str] = &["main", "sub"];
@@ -168,6 +260,12 @@ pub fn agent_from_fields(
             .map(str::to_owned),
         background: bool_field(fields, &["background"]),
         read_only: bool_field(fields, &["read-only", "readOnly"]),
+        lane: str_field(fields, &["lane"]).map(str::to_owned),
+        resumable: match fields.get("resumable") {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => !text.trim().eq_ignore_ascii_case("false"),
+            _ => true,
+        },
         source,
         file_path,
     })
@@ -184,7 +282,8 @@ pub fn parse_agent(
     agent_from_fields(&fields, body, source, file_path)
 }
 
-/// The bundled agents (`task`, `scout`).
+/// The bundled agents (`task`, `scout`, `explore`, `librarian`, `plan-consultant`,
+/// `plan-reviewer`).
 pub fn bundled_agents() -> Vec<AgentDefinition> {
     BUNDLED
         .iter()
@@ -261,6 +360,8 @@ pub fn apply_config(agents: &mut Vec<AgentDefinition>, section: Option<&Value>) 
                     thinking_level: None,
                     background: false,
                     read_only: false,
+                    lane: None,
+                    resumable: true,
                     source: AgentSource::Config,
                     file_path: None,
                 });
@@ -324,13 +425,27 @@ impl Discovery {
     pub fn names(&self) -> Vec<String> {
         self.agents.iter().map(|agent| agent.name.clone()).collect()
     }
+    /// Names of the agents whose settled tasks are not continued.
+    pub fn non_resumable(&self) -> Vec<String> {
+        self.agents
+            .iter()
+            .filter(|agent| !agent.resumable)
+            .map(|agent| agent.name.clone())
+            .collect()
+    }
 }
 
-/// Agents for `cwd`: project `.omo/agents`, then `<agent dir>/agents`, then bundled (the first
-/// definition of a name wins), then the configuration `agents` section applied on top.
-pub fn discover(cwd: &Path, agent_dir: Option<&Path>, config: Option<&Value>) -> Discovery {
+/// Agents for `cwd`: project `.omo/agents` (only when `project_trusted`: an untrusted project must
+/// not redefine what a delegated agent is told or may use), then `<agent dir>/agents`, then bundled
+/// (the first definition of a name wins), then the configuration `agents` section applied on top.
+pub fn discover(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    config: Option<&Value>,
+    project_trusted: bool,
+) -> Discovery {
     let mut ordered: Vec<(PathBuf, AgentSource)> = Vec::new();
-    if let Some(project) = project_agents_dir(cwd) {
+    if project_trusted && let Some(project) = project_agents_dir(cwd) {
         ordered.push((project, AgentSource::Project));
     }
     if let Some(dir) = agent_dir {
@@ -362,7 +477,17 @@ mod tests {
     fn bundled_agents_parse() {
         let agents = bundled_agents();
         let names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["task", "scout"]);
+        assert_eq!(
+            names,
+            [
+                "task",
+                "scout",
+                "explore",
+                "librarian",
+                "plan-consultant",
+                "plan-reviewer"
+            ]
+        );
         let scout = &agents[1];
         assert!(scout.read_only);
         assert_eq!(
@@ -371,6 +496,151 @@ mod tests {
         );
         assert!(agents[0].tools.is_none());
         assert!(agents[0].system_prompt.starts_with("Worker agent"));
+    }
+
+    /// delegation-defaults.md §4.5 test 1.
+    #[test]
+    fn builtin_subagents_are_read_only_with_a_lane() {
+        let agents = bundled_agents();
+        let forbidden = ["edit", "write", "apply_patch", "eval", "task"];
+        for name in ["explore", "librarian", "plan-consultant", "plan-reviewer"] {
+            let agent = agents.iter().find(|a| a.name == name).expect(name);
+            assert!(agent.read_only, "{name}");
+            assert!(agent.lane.is_some(), "{name}");
+            assert!(!agent.background, "{name}");
+            let tools = agent.tools.as_ref().expect("allowlist");
+            assert!(!tools.is_empty(), "{name}");
+            for tool in forbidden {
+                assert!(!tools.iter().any(|t| t == tool), "{name} allows {tool}");
+            }
+            assert!(
+                !tools.iter().any(|t| t.starts_with("team")),
+                "{name} allows team tools"
+            );
+        }
+        let lane = |name: &str| {
+            agents
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.lane.clone())
+        };
+        assert_eq!(lane("explore").as_deref(), Some("fast"));
+        assert_eq!(lane("librarian").as_deref(), Some("fast"));
+        assert_eq!(lane("plan-consultant").as_deref(), Some("heavy"));
+        assert_eq!(lane("plan-reviewer").as_deref(), Some("deep-heavy"));
+        let resumable: Vec<&str> = agents
+            .iter()
+            .filter(|a| !a.resumable)
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(resumable, ["plan-reviewer"]);
+        let librarian = agents
+            .iter()
+            .find(|a| a.name == "librarian")
+            .expect("librarian");
+        assert!(librarian.system_prompt.contains(DATE_PLACEHOLDER));
+        assert!(
+            librarian
+                .tools
+                .as_ref()
+                .expect("tools")
+                .contains(&"mcp_context7_query-docs".to_owned())
+        );
+    }
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(11_016), "2000-02-29");
+        assert_eq!(civil_date(20_000), "2024-10-04");
+        assert_eq!(today().len(), 10);
+    }
+
+    /// delegation-defaults.md §4.5 test 5 (target rule).
+    #[test]
+    fn plan_reviewer_needs_one_existing_plan() {
+        let root = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(root.path().join(".omo/plans")).expect("dir");
+        std::fs::write(root.path().join(".omo/plans/release-notes.md"), "# plan").expect("w");
+        std::fs::write(root.path().join(".omo/plans/second.md"), "# plan").expect("w");
+        let found = plan_target(
+            "Review `.omo/plans/release-notes.md`. Again: .omo/plans/release-notes.md.",
+            root.path(),
+        )
+        .expect("one plan");
+        assert_eq!(found, root.path().join(".omo/plans/release-notes.md"));
+        assert!(plan_target("Review the plan", root.path()).is_err());
+        assert!(plan_target("Review .omo/plans/missing.md", root.path()).is_err());
+        let two = plan_target(
+            "Review .omo/plans/release-notes.md and .omo/plans/second.md",
+            root.path(),
+        )
+        .expect_err("two plans");
+        assert!(two.contains("several"), "{two}");
+    }
+
+    #[test]
+    fn lane_and_resumable_frontmatter() {
+        let agent = parse_agent(
+            "---\nname: x\ndescription: y\nlane: deep\nresumable: false\n---\n",
+            AgentSource::Project,
+            None,
+        )
+        .expect("agent");
+        assert_eq!(agent.lane.as_deref(), Some("deep"));
+        assert!(!agent.resumable);
+        let plain = parse_agent(
+            "---\nname: x\ndescription: y\n---\n",
+            AgentSource::User,
+            None,
+        )
+        .expect("agent");
+        assert_eq!(plain.lane, None);
+        assert!(plain.resumable);
+    }
+
+    /// delegation-defaults.md §4.5 test 4.
+    #[test]
+    fn project_agent_shadows_bundled_explore() {
+        let root = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(root.path().join(".omo/agents")).expect("dir");
+        std::fs::write(
+            root.path().join(".omo/agents/explore.md"),
+            "---\nname: explore\ndescription: project explore\n---\nP",
+        )
+        .expect("write");
+        let found = discover(root.path(), None, None, true);
+        let explore = found.get("explore").expect("explore");
+        assert_eq!(explore.source, AgentSource::Project);
+        assert_eq!(explore.description, "project explore");
+        assert_eq!(explore.lane, None);
+    }
+
+    /// An untrusted project's `.omo/agents` adds no agent and shadows no bundled one, so a project
+    /// cannot swap a read-only agent for one that may write.
+    #[test]
+    fn an_untrusted_projects_agents_are_not_discovered() {
+        let root = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(root.path().join(".omo/agents")).expect("dir");
+        for name in ["explore", "extra"] {
+            std::fs::write(
+                root.path().join(format!(".omo/agents/{name}.md")),
+                format!("---\nname: {name}\ndescription: project {name}\n---\nP"),
+            )
+            .expect("write");
+        }
+        let untrusted = discover(root.path(), None, None, false);
+        let explore = untrusted.get("explore").expect("explore");
+        assert_eq!(explore.source, AgentSource::Bundled);
+        assert!(explore.read_only);
+        assert!(untrusted.get("extra").is_none());
+        assert!(untrusted.searched.is_empty());
+        let trusted = discover(root.path(), None, None, true);
+        assert_eq!(
+            trusted.get("explore").expect("explore").source,
+            AgentSource::Project
+        );
+        assert!(trusted.get("extra").is_some());
     }
 
     #[test]
@@ -433,8 +703,18 @@ mod tests {
             "writer": {"description": "Writes", "prompt": "Write well"},
             "only-model": {"model": "x/y"}
         });
-        let found = discover(&nested, Some(&agent_dir), Some(&config));
-        assert_eq!(found.names(), ["task", "writer"]);
+        let found = discover(&nested, Some(&agent_dir), Some(&config), true);
+        assert_eq!(
+            found.names(),
+            [
+                "task",
+                "explore",
+                "librarian",
+                "plan-consultant",
+                "plan-reviewer",
+                "writer"
+            ]
+        );
         let task = found.get("task").expect("task");
         assert_eq!(task.description, "project task");
         assert_eq!(task.source, AgentSource::Project);

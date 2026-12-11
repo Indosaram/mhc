@@ -72,7 +72,7 @@ One reviewer, not a panel. A single gate reviewer holding the full context (goal
 | Lane | Who runs it | Question it answers |
 |------|-------------|---------------------|
 | Manual QA | You, the orchestrator, on the real surface | Does it actually work? |
-| Gate review | One gate reviewer sub-agent (your configured read-only review agent) | Did we build what was asked - correctly, safely, well, and without missing context? |
+| Gate review | One gate reviewer sub-agent (`category="unspecified-high"`, told in its prompt to stay read-only) | Did we build what was asked - correctly, safely, well, and without missing context? |
 
 ---
 
@@ -157,7 +157,7 @@ If your review agent cannot read files or run commands, it receives everything i
 
 ```
 task(
-  subagent_type="reviewer",  # your read-only review agent
+  category="unspecified-high",  # read-only: the prompt forbids edits
   run_in_background=true,
   load_skills=[],
   description="Gate-review the completed work against goal, constraints, and QA evidence",

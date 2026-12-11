@@ -308,14 +308,51 @@ fn is_fire_only(previous: &[MonitorSnapshotEntry], next: &[MonitorSnapshotEntry]
         })
 }
 
+/// The completion signal of the first pass of the newest [`bind_monitor_events`] task. The task
+/// starts on whatever scheduler turn comes next, so a caller that needs that pass to land before
+/// the next `SessionStart` handler runs awaits [`Self::settled`] instead of guessing how many turns
+/// it takes. Nothing in production waits on it.
+#[derive(Clone, Default)]
+pub struct FirstMonitorSync(Arc<Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>);
+
+impl FirstMonitorSync {
+    /// The `first_pass` sender for a task about to start. A pass nobody awaited is forgotten: its
+    /// task is the one the new start aborts.
+    pub(crate) fn arm(&self) -> tokio::sync::oneshot::Sender<()> {
+        let (first_pass, landed) = tokio::sync::oneshot::channel();
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(landed);
+        first_pass
+    }
+
+    /// Waits for the first pass armed since the last call, and returns at once when none is
+    /// pending. A task that ended before its first pass (a newer start or the shutdown aborted it)
+    /// has nothing in flight either, so that settles too.
+    pub async fn settled(&self) {
+        let landed = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(landed) = landed {
+            let _ = landed.await;
+        }
+    }
+}
+
 /// Drives `onMonitorState` from the registry's state channel. The first snapshot (upstream
 /// `bundle.bind`) and every transition (`onChange`) are emitted with `transition = true`, then the
 /// manifest mirrors mute state and burned fire windows and prunes monitors that ended, in order.
 /// A fire (`onFire`) emits the state event only: no wake-source state, no manifest observe.
+/// `first_pass` is signalled once the first snapshot is emitted and the sync after it has run, or
+/// been skipped because no lifecycle is installed yet; it is dropped unsent if the task ends first.
 pub fn bind_monitor_events(
     mut state: tokio::sync::watch::Receiver<Vec<MonitorSnapshotEntry>>,
     sender: Arc<ExtensionApi>,
     lifecycle: Lifecycle,
+    mut first_pass: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut previous: Option<Vec<MonitorSnapshotEntry>> = None;
@@ -337,6 +374,9 @@ pub fn bind_monitor_events(
                 ));
             }
             previous = Some(snapshot);
+            if let Some(first_pass) = first_pass.take() {
+                let _ = first_pass.send(());
+            }
             if state.changed().await.is_err() {
                 return;
             }
@@ -1045,7 +1085,12 @@ mod tests {
             ..fired.clone()
         };
         let (publish, subscribe) = tokio::sync::watch::channel(vec![watch]);
-        let task = bind_monitor_events(subscribe, state.sender.clone(), state.lifecycle.clone());
+        let task = bind_monitor_events(
+            subscribe,
+            state.sender.clone(),
+            state.lifecycle.clone(),
+            None,
+        );
         async fn next(
             received: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
         ) -> &'static str {
@@ -1132,7 +1177,12 @@ mod tests {
             ..burned.clone()
         };
         let (publish, subscribe) = tokio::sync::watch::channel(vec![burned]);
-        let task = bind_monitor_events(subscribe, state.sender.clone(), state.lifecycle.clone());
+        let task = bind_monitor_events(
+            subscribe,
+            state.sender.clone(),
+            state.lifecycle.clone(),
+            None,
+        );
         async fn next(
             received: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>,
         ) -> &'static str {

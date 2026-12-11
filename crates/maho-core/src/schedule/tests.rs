@@ -51,6 +51,7 @@ impl ProcessProbes for Probes {
         Ok(self.starts.get(&pid).copied())
     }
 }
+impl crate::session_holder_records::SessionHolderProbes for Probes {}
 
 #[test]
 fn validates_wire_fields_and_utf8_size() -> Result<()> {
@@ -211,7 +212,7 @@ impl super::runner::Delivery for NoDelivery {
     async fn should_defer(
         &self,
         _job: &ScheduledJob,
-        _probes: &dyn ProcessProbes,
+        _probes: &dyn crate::session_holder_records::SessionHolderProbes,
     ) -> Result<Option<String>> {
         panic!("another session's job must not be delivered");
     }

@@ -688,7 +688,9 @@ fn eval_card(
     // A host theme that exports no colors (print/json modes) renders like senpi's `theme === undefined`.
     let theme = (!theme.colors.is_empty()).then(|| theme.clone());
     let live = match result {
-        None => theme.is_some(),
+        // senpi `renderEvalCall`: once a result exists the result half owns the live frame, so the
+        // call half stops its ticker. Arming it here repaints a settled card forever.
+        None => theme.is_some() && context.has_result != Some(true),
         Some(result) => {
             result
                 .details

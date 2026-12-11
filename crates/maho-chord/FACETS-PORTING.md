@@ -83,11 +83,8 @@ primitive and maho-ai abort integration. Later it should consume/adapt
 `maho_chord::context` and shared Context/AbortSignal contracts instead of its
 description-plus-TypeId identity. Nothing was moved or edited there.
 
-The inspected `maho-cli/src/experimental/mini/shared/protocol.rs` keeps its
-`ServiceToken` and const `define_service` unchanged. Later it should use validated
-`maho_chord::define_service` and typed `Service<T>` descriptors; runtime validation
-will require lazy initialization rather than the current unchecked const helper.
-No call site outside this crate was modified.
+maho-cli no longer consumes chord; the experimental mini protocol was removed
+under EXP-1. No call site outside this crate was modified.
 
 ## Verification
 

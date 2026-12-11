@@ -371,7 +371,7 @@ pub async fn handle_input_line_with_sink(
     line: &str,
     sink: Option<RpcRecordSink>,
 ) -> Result<Option<String>, serde_json::Error> {
-    handle_input_line_with_login_state(session, line, sink, None, None, None).await
+    handle_input_line_with_login_state(session, line, sink, None, None, None, false).await
 }
 /// `handle_input_line_with_sink` for a connection that tracks `lastAbortSource` for `get_state`.
 pub async fn handle_input_line_with_abort_source(
@@ -380,8 +380,16 @@ pub async fn handle_input_line_with_abort_source(
     sink: Option<RpcRecordSink>,
     last_abort_source: &LastAbortSource,
 ) -> Result<Option<String>, serde_json::Error> {
-    handle_input_line_with_login_state(session, line, sink, None, None, Some(last_abort_source))
-        .await
+    handle_input_line_with_login_state(
+        session,
+        line,
+        sink,
+        None,
+        None,
+        Some(last_abort_source),
+        false,
+    )
+    .await
 }
 async fn handle_input_line_with_login_state(
     session: &AgentSession,
@@ -390,6 +398,8 @@ async fn handle_input_line_with_login_state(
     active_logins: Option<ActiveLogins>,
     ui: Option<std::sync::Arc<dyn maho_ext_api::ExtensionUi>>,
     last_abort_source: Option<&LastAbortSource>,
+    // The connection entry guards before its own early answers and passes true here.
+    held_checked: bool,
 ) -> Result<Option<String>, serde_json::Error> {
     let parsed = serde_json::from_str::<serde_json::Value>(line);
     if parsed.is_err() {
@@ -430,6 +440,9 @@ async fn handle_input_line_with_login_state(
             },
         })
         .map(Some);
+    }
+    if !held_checked && let Some(refusal) = session_held_refusal_for_line(session, &value).await {
+        return crate::jsonl::serialize_json_line(&refusal).map(Some);
     }
     if let Some(response) = crate::connection_handler_p9::handle_extended_session_command(
         session,
@@ -866,10 +879,32 @@ fn rpc_queued_input(input: &maho_core::agent_session::QueuedInput) -> serde_json
         input.client_message_id.as_deref(),
     )
 }
+/// The typed command entry (the in-process session registry). It runs the holder guard itself; the line
+/// entries guard before any of their own early answers and then reach `dispatch_session_command` directly.
 pub async fn handle_session_command(
     session: &AgentSession,
     command: &RpcCommand,
 ) -> Option<RpcResponse> {
+    // The typed entry has no parsed line to read the type tag from; it is not the prompt hot path.
+    let kind = serde_json::to_value(command)
+        .ok()
+        .and_then(|value| value["type"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let switch_target = match &command.body {
+        RpcCommandBody::SwitchSession { session_path, .. } => Some(session_path.as_str()),
+        _ => None,
+    };
+    if let Some(refusal) = session_held_refusal(
+        session,
+        &kind,
+        switch_target,
+        command.id.clone(),
+        command.session_id.clone(),
+    )
+    .await
+    {
+        return Some(refusal);
+    }
     dispatch_session_command(session, command, None, None, None, None).await
 }
 /// Prompts run in their own boxed future so the large generic command future is not polled beneath the agent run.
@@ -1250,6 +1285,67 @@ fn command_response_coded(
         },
     }
 }
+/// The holder guard of a parsed input line (senpi `dispatchSessionBinding`), run before the line reaches
+/// any handler, early answers included: a command that would write to a session another live process
+/// holds, a prompt included, is refused with session_held and the holder detail.
+async fn session_held_refusal_for_line(
+    session: &AgentSession,
+    value: &serde_json::Value,
+) -> Option<RpcResponse> {
+    let kind = value["type"].as_str()?;
+    let switch_target = (kind == "switch_session")
+        .then(|| value["sessionPath"].as_str())
+        .flatten();
+    session_held_refusal(
+        session,
+        kind,
+        switch_target,
+        value["id"].as_str().map(str::to_owned),
+        value["sessionId"].as_str().map(str::to_owned),
+    )
+    .await
+}
+/// Answer a command with a session-held refusal when the session it targets is held by another live
+/// process, or None when the command may proceed. The command type decides whether the guard applies at
+/// all (senpi requiresSessionHeldCheck), so reads and turn controls are never refused.
+pub(crate) async fn session_held_refusal(
+    session: &AgentSession,
+    kind: &str,
+    switch_target: Option<&str>,
+    id: Option<String>,
+    routing_id: Option<String>,
+) -> Option<RpcResponse> {
+    if !crate::session_held::requires_binding_held_check(kind) {
+        return None;
+    }
+    // The switch target is the path the command carries, not the session it was sent on: the caller
+    // current session is exactly the one that is NOT held. Any other command targets this session,
+    // whose leases are keyed by its durable id; the wire `sessionId` is only the host routing handle.
+    let (session_file, session_id) = match switch_target {
+        Some(target) => (Some(target.to_owned()), None),
+        None => (session.session_file(), Some(session.session_id())),
+    };
+    let Err(refusal) = crate::session_held::check_session_held(
+        session_file.as_deref(),
+        session_id.as_deref(),
+        crate::session_held::no_family,
+    )
+    .await
+    else {
+        return None;
+    };
+    Some(RpcResponse {
+        id,
+        record_type: ResponseRecordType::Response,
+        command: kind.into(),
+        session_id: routing_id,
+        result: RpcResponseResult::Error {
+            error: refusal.message(session_file.as_deref()),
+            error_code: refusal.error_code().map(str::to_owned),
+            error_data: refusal.error_data(),
+        },
+    })
+}
 async fn handle_session_command_with_sink(
     session: &AgentSession,
     command: &RpcCommand,
@@ -1269,9 +1365,11 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::ArmToolBarrier { spec } => ("arm_tool_barrier",serde_json::from_value(spec.clone()).map_err(|e|e.to_string()).and_then(|spec|session.arm_tool_barrier(spec)).map(|()|None)),
         RpcCommandBody::ReleaseToolBarrier { barrier_id } => ("release_tool_barrier",Ok(Some(serde_json::json!({"released":session.release_tool_barrier(barrier_id)})))),
         RpcCommandBody::Prompt{..}=>unreachable!("prompt commands are routed to run_prompt_command"),
-        RpcCommandBody::SwitchSession{session_path,cwd_override}=>match session.switch_session_with_cwd_coded(session_path,cwd_override.as_deref()).await{
-            Ok(switched)=>("switch_session",Ok(Some(serde_json::json!({"cancelled":!switched})))),
-            Err(error)=>return Some(session_switch_failure(command,"switch_session",error)),
+        RpcCommandBody::SwitchSession{session_path,cwd_override}=>{
+            match session.switch_session_with_cwd_coded(session_path,cwd_override.as_deref()).await{
+                Ok(switched)=>("switch_session",Ok(Some(serde_json::json!({"cancelled":!switched})))),
+                Err(error)=>return Some(session_switch_failure(command,"switch_session",error)),
+            }
         },
         RpcCommandBody::Fork{entry_id,position}=>{
             let include_entry=matches!(position,Some(crate::rpc_types::ForkPosition::At));
@@ -1659,7 +1757,7 @@ async fn handle_session_command_with_sink(
             // senpi connection-handler.ts classic list; `retry_fallback_command` is conditional upstream and this binding
             // carries no `retry_fallback` command, so it is not advertised.
             let mut capabilities=CLASSIC_CAPABILITIES.map(str::to_owned).to_vec();
-            // Client flags cannot advertise a host guard this classic binding does not run.
+            // Client flags cannot advertise the host's open_session held guard: a classic binding has no open_session.
             for capability in crate::custom_capability::parse_client_capabilities(maho_core::brand::env_value("RPC_CLIENT_CAPABILITIES",&env).as_deref()){if capability!=crate::custom_capability::SESSION_HELD_CAPABILITY&&!capabilities.contains(&capability){capabilities.push(capability);}}
             data["protocolVersion"]=crate::host_decision::HOST_PROTOCOL_VERSION.into();
             data["serverVersion"]=maho_core::engine_build_identity::engine_build_identity().text.clone().into();
@@ -2594,6 +2692,13 @@ impl RpcConnectionHandler {
         connection: Option<&str>,
     ) -> Result<Option<String>, serde_json::Error> {
         let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+        // The holder guard runs before every early answer below (wake, resume_session, hold_input, ...),
+        // not only before the typed dispatch: none of them is a read or a turn control.
+        if let Some(value) = &parsed
+            && let Some(refusal) = session_held_refusal_for_line(&self.session, value).await
+        {
+            return crate::jsonl::serialize_json_line(&refusal).map(Some);
+        }
         if let Some(value) = &parsed
             && matches!(
                 value["type"].as_str(),
@@ -3042,6 +3147,7 @@ impl RpcConnectionHandler {
             Some(self.active_logins.clone()),
             Some(self.ui.clone()),
             Some(&self.last_abort_source),
+            true,
         )
         .await;
         if replaces {
@@ -3252,9 +3358,15 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod new_session_tests {
     use super::*;
+    use crate::session_held::test_support::plant_foreign_holder;
     use std::sync::Arc;
 
     pub(super) fn session() -> AgentSession {
+        session_with(maho_core::session_manager::SessionManager::in_memory(
+            "/tmp", None, None,
+        ))
+    }
+    fn session_with(session_manager: maho_core::session_manager::SessionManager) -> AgentSession {
         let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
             maho_core::model_runtime::CreateModelRuntimeOptions {
                 providers: Some(vec![]),
@@ -3269,9 +3381,7 @@ mod new_session_tests {
                 })),
                 ..Default::default()
             }),
-            session_manager: maho_core::session_manager::SessionManager::in_memory(
-                "/tmp", None, None,
-            ),
+            session_manager,
             settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
                 Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
                 false,
@@ -3628,6 +3738,148 @@ mod new_session_tests {
                 crate::rpc_types::RPC_ERROR_TRANSCRIPT_UNREADABLE.into()
             ),
             "{unreadable}"
+        );
+    }
+
+    /// T6: the switch_session COMMAND must refuse a held target. This drives the real command entry
+    /// (`handle_session_command`), so a guard that exists but is never reached fails the test.
+    #[tokio::test]
+    async fn switch_session_is_refused_when_held() {
+        let session = session();
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("held.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"})
+            ),
+        )
+        .expect("session header");
+        let holder = plant_foreign_holder(&path.to_string_lossy(), "held").await;
+        let command: RpcCommand = serde_json::from_value(
+            serde_json::json!({"id":"switch","type":"switch_session","sessionPath":path.to_string_lossy()}),
+        )
+        .expect("command");
+        let response = serde_json::to_value(
+            handle_session_command(&session, &command)
+                .await
+                .expect("response"),
+        )
+        .expect("wire");
+        assert_eq!(
+            response["success"], false,
+            "the switch must be refused: {response}"
+        );
+        assert_eq!(
+            response["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{response}"
+        );
+        assert_eq!(response["errorData"]["holders"][0]["pid"], holder.pid());
+    }
+
+    /// T6, the other half: the guard sits on the session the command targets. With that session itself
+    /// held by a live foreign process, a read passes, while a write and a prompt are refused before
+    /// they reach the session. The routing handle differs from the durable id, as it does for every
+    /// host-routed command, so a guard keyed by the handle would find no lease and fail this test.
+    #[tokio::test]
+    async fn commands_on_a_held_session_refuse_writes_and_prompts_but_not_reads() {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("held.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"session","version":3,"id":"held","timestamp":"2026-01-01T00:00:00Z","cwd":"/tmp"})
+            ),
+        )
+        .expect("session header");
+        let path = path.to_string_lossy().into_owned();
+        let session = session_with(
+            maho_core::session_manager::SessionManager::open(&path, None, Some("/tmp"), None)
+                .expect("open the held session"),
+        );
+        assert_eq!(session.session_id(), "held");
+        let holder = plant_foreign_holder(&path, "held").await;
+        let send = |body: serde_json::Value| {
+            let session = session.clone();
+            async move {
+                let command: RpcCommand = serde_json::from_value(body).expect("command");
+                serde_json::to_value(
+                    handle_session_command(&session, &command)
+                        .await
+                        .expect("response"),
+                )
+                .expect("wire")
+            }
+        };
+        let read =
+            send(serde_json::json!({"id":"snap","type":"get_snapshot","sessionId":"rpc-1"})).await;
+        assert_eq!(
+            read["success"], true,
+            "a read must pass the holder guard: {read}"
+        );
+        for body in [
+            serde_json::json!({"id":"name","type":"set_session_name","name":"n","sessionId":"rpc-1"}),
+            serde_json::json!({"id":"prompt","type":"prompt","message":"hi","sessionId":"rpc-1"}),
+        ] {
+            let response = send(body).await;
+            assert_eq!(
+                (response["success"].clone(), response["errorCode"].clone()),
+                (
+                    false.into(),
+                    crate::session_held::RPC_ERROR_SESSION_HELD.into()
+                ),
+                "{response}"
+            );
+            assert_eq!(response["errorData"]["holders"][0]["pid"], holder.pid());
+        }
+        // The line entries answer some writes before the typed dispatch (extended session commands,
+        // and the connection's own early answers such as wake): the guard must run ahead of those too.
+        let handler =
+            RpcConnectionHandler::create(session.clone(), Arc::new(|_| {}), Vec::new()).await;
+        // A command the host router answers for itself is not a write to this session: it still answers.
+        let info = serde_json::json!({"id":"info","type":"get_protocol_info"}).to_string();
+        for answer in [
+            handle_input_line(&session, &info).await,
+            handler.handle_input_line(&info).await,
+        ] {
+            let answer: serde_json::Value =
+                serde_json::from_str(&answer.expect("serialize").expect("an answer"))
+                    .expect("json");
+            assert_eq!(answer["success"], true, "{answer}");
+        }
+        let lines = [
+            serde_json::json!({"id":"arch","type":"set_session_archived","archived":true}),
+            serde_json::json!({"id":"wake","type":"wake","delivery_ids":[]}),
+        ];
+        for line in lines.map(|line| line.to_string()) {
+            let answers = [
+                handle_input_line(&session, &line).await,
+                handler.handle_input_line(&line).await,
+            ];
+            for answer in answers {
+                let answer: serde_json::Value =
+                    serde_json::from_str(&answer.expect("serialize").expect("an answer"))
+                        .expect("json");
+                assert_eq!(
+                    answer["errorCode"],
+                    crate::session_held::RPC_ERROR_SESSION_HELD,
+                    "{line} -> {answer}"
+                );
+            }
+        }
+        let transcript = std::fs::read_to_string(&path).expect("transcript");
+        // Creating the connection records its lifecycle; nothing else may have been written.
+        let written: Vec<&str> = transcript
+            .lines()
+            .skip(1)
+            .filter(|line| !line.contains("\"customType\":\"session-lifecycle\""))
+            .collect();
+        assert!(
+            written.is_empty(),
+            "a refused write must not reach the transcript: {written:?}"
         );
     }
 

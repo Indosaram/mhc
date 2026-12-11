@@ -12,6 +12,7 @@ pub mod extension;
 pub mod hints;
 pub mod params;
 pub mod paths;
+pub mod provision;
 pub mod resolve;
 pub mod schema;
 pub mod server;

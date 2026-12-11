@@ -5,12 +5,12 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
     if std::env::var_os(PROBE).is_some() {
         let mut env = std::env::vars().collect();
         assert!(
-            maho_cli::experimental::process::consume_internal_process_role(&mut env)
+            maho_cli::internal_process::consume_internal_process_role(&mut env)
                 .expect("valid role")
                 .is_some()
         );
         assert!(
-            maho_cli::experimental::process::consume_internal_process_role(&mut env)
+            maho_cli::internal_process::consume_internal_process_role(&mut env)
                 .expect("consumed role")
                 .is_none()
         );
@@ -78,7 +78,7 @@ fn role_consumption_does_not_leak_to_ordinary_descendants() {
 #[cfg(unix)]
 #[test]
 fn intentional_internal_spawns_keep_only_the_requested_role() {
-    use maho_cli::experimental::process::{InternalProcessRole, spawn_internal_process};
+    use maho_cli::internal_process::{InternalProcessRole, spawn_internal_process};
     const PROBE: &str = "MAHO_INTENTIONAL_ROLE_PROBE";
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -121,7 +121,7 @@ fn intentional_internal_spawns_keep_only_the_requested_role() {
             match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await {
                 Ok(status) => status.expect("reaped child"),
                 Err(error) => {
-                    maho_cli::experimental::process::terminate_internal_process(&mut child).await.expect("cleanup timed-out child");
+                    maho_cli::internal_process::terminate_internal_process(&mut child).await.expect("cleanup timed-out child");
                     panic!("internal child did not exit: {error}");
                 }
             }

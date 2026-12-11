@@ -27,7 +27,7 @@ pub enum EvalHandleBridgeError {
     Arguments(String),
     #[error("eval handle unavailable: no registered host")]
     Unavailable,
-    #[error(transparent)]
+    #[error("{}", host_message(.0))]
     Host(#[from] ExtensionFailure),
     /// An upstream `EvalHandleError` (handles/wait.ts) with its machine code.
     #[error("{code}: {message}")]
@@ -38,8 +38,34 @@ impl EvalHandleBridgeError {
     pub fn code(&self) -> Option<&'static str> {
         match self {
             Self::Coded { code, .. } => Some(code),
+            Self::Host(failure) => failure.code.as_deref().and_then(host_code),
             _ => None,
         }
+    }
+}
+
+/// The machine codes an eval handle host reports (interface facts of `eval-virtual-schemas.json`
+/// and the delegation spec), as the static strings the cell protocol carries.
+fn host_code(code: &str) -> Option<&'static str> {
+    [
+        "eval_handle_stale",
+        "eval_handle_forbidden",
+        "eval_handle_operation_unsupported",
+        "eval_handle_lost",
+        "eval_handle_cancelled",
+        "eval_agent_failed",
+        "eval_pool_open",
+        "eval_workpool_failed",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+
+/// A host failure as a cell sees it: `<code>: <message>` when the host named a code.
+fn host_message(failure: &ExtensionFailure) -> String {
+    match &failure.code {
+        Some(code) => format!("{code}: {}", failure.message),
+        None => failure.to_string(),
     }
 }
 
@@ -132,10 +158,10 @@ pub async fn run_handle_tool(
                     .ok_or_else(|| EvalHandleBridgeError::Arguments("/ref required".into()))?,
             )?;
             let watch = watch_handles(&options, vec![reference], context).await?;
+            (watch.close)();
             let value = watch.initial.first().cloned().ok_or_else(|| {
                 EvalHandleBridgeError::Arguments("no handle status snapshot".into())
             })?;
-            (watch.close)();
             Ok(snapshot_value(&value))
         }
         RESERVED_HANDLE_OUTPUT_TOOL => {
@@ -293,6 +319,8 @@ async fn wait_handles(
         updates,
         close,
     } = watch;
+    // Closed however the wait ends, also when the cell is killed and drops this future.
+    let close = CloseOnDrop(close);
     let mut revisions = std::collections::HashMap::<EvalHandleRef, i64>::new();
     let mut terminal = std::collections::HashMap::<EvalHandleRef, Value>::new();
     let mut updates = updates;
@@ -317,7 +345,7 @@ async fn wait_handles(
             if absorb_snapshot(snapshot,&mut revisions,&mut terminal,&options,mode).await?&&mode=="any"{return wait_result(&refs,mode,&terminal);}
         }
     }.await;
-    close();
+    drop(close);
     result
 }
 
@@ -433,7 +461,16 @@ async fn watch_handles(
                     EvalHandleBridgeError::Arguments(format!("no snapshot for {}", reference.id))
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>();
+    let snapshots = match snapshots {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            for close in &closers {
+                close();
+            }
+            return Err(error);
+        }
+    };
     Ok(EvalHandleWatch {
         initial: snapshots,
         updates: Box::pin(MergedUpdates { streams }),
@@ -443,6 +480,15 @@ async fn watch_handles(
             }
         }),
     })
+}
+
+/// Closes a watch when dropped.
+struct CloseOnDrop(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 struct MergedUpdates {

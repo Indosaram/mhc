@@ -109,8 +109,9 @@ pub async fn choose_resume_path(
     session_path: &str,
     source: &SessionScopeSource,
     ui: &dyn ResumeRebindUi,
+    probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
 ) -> Option<String> {
-    choose_resume_path_with(session_path, source, ui, git_identity).await
+    choose_resume_path_with(session_path, source, ui, git_identity, probes).await
 }
 
 /// [`choose_resume_path`] with an injected repository identity reader.
@@ -119,6 +120,7 @@ pub async fn choose_resume_path_with<F, Fut>(
     source: &SessionScopeSource,
     ui: &dyn ResumeRebindUi,
     read_identity: F,
+    probes: &dyn maho_core::session_holder_records::SessionHolderProbes,
 ) -> Option<String>
 where
     F: Fn(String) -> Fut,
@@ -136,6 +138,7 @@ where
             ui.confirm(REBIND_PROMPT, &message).await
         },
         read_identity,
+        probes,
     )
     .await;
     match target {
@@ -184,6 +187,35 @@ mod tests {
             origin_url: None,
         }))
     }
+
+    struct TestProbes;
+
+    #[async_trait::async_trait]
+    impl maho_core::schedule::runner_lease::ProcessProbes for TestProbes {
+        fn own_identity(&self) -> maho_core::schedule::store::RunnerIdentity {
+            maho_core::schedule::store::RunnerIdentity {
+                pid: std::process::id(),
+                process_started_at_ms: 0,
+            }
+        }
+        fn boot_at_ms(&self) -> u64 {
+            0
+        }
+        fn now(&self) -> u64 {
+            0
+        }
+        fn pid_alive(&self, _pid: u32) -> maho_core::schedule::Result<bool> {
+            Ok(true)
+        }
+        fn delivery_group_alive(&self, _pid: u32) -> maho_core::schedule::Result<bool> {
+            Ok(true)
+        }
+        async fn process_start_ms(&self, _pid: u32) -> maho_core::schedule::Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+
+    impl maho_core::session_holder_records::SessionHolderProbes for TestProbes {}
 
     struct Fixture {
         _root: tempfile::TempDir,
@@ -234,7 +266,7 @@ mod tests {
             ..FakeUi::default()
         };
         let source = shared(&fixture, &fixture.target_dir);
-        let path = choose_resume_path_with(&fixture.session_file, &source, &ui, same)
+        let path = choose_resume_path_with(&fixture.session_file, &source, &ui, same, &TestProbes)
             .await
             .expect("path");
         assert_eq!(
@@ -260,7 +292,8 @@ mod tests {
         let fixture = fixture();
         let ui = FakeUi::default();
         let source = shared(&fixture, &fixture.target_dir);
-        let path = choose_resume_path_with(&fixture.session_file, &source, &ui, same).await;
+        let path =
+            choose_resume_path_with(&fixture.session_file, &source, &ui, same, &TestProbes).await;
         assert_eq!(path.as_deref(), Some(fixture.session_file.as_str()));
         assert!(Path::new(&fixture.session_file).exists());
         assert_eq!(ui.asked.borrow().len(), 1);
@@ -277,7 +310,8 @@ mod tests {
             ..FakeUi::default()
         };
         let source = shared(&fixture, &blocker.join("sessions"));
-        let path = choose_resume_path_with(&fixture.session_file, &source, &ui, same).await;
+        let path =
+            choose_resume_path_with(&fixture.session_file, &source, &ui, same, &TestProbes).await;
         assert_eq!(path, None);
         let errors = ui.errors.borrow();
         assert_eq!(errors.len(), 1);

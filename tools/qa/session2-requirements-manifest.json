@@ -1,0 +1,2534 @@
+{
+  "schema": "session2-residual-requirements-manifest/v1",
+  "produced_by": "task-17",
+  "produced_at_assembly_head": "73846ed43cf523e34096bbc9db44888ea0888425",
+  "produced_at_assembly_head_note": "HISTORICAL SOURCE ANCESTRY ONLY. 73846ed43cf523e34096bbc9db44888ea0888425 is the head at which the mapping was reconciled, and it is NOT the current head and NOT a green gate head. It merged the three previously-pending repair lanes (llama 6a27147a at a52e776b, memory 14bc36b2 [includes e9959877] at bc2ec5bf, QA 95a69a20 at 73846ed4) onto 5163edcf, but the ONLY executed gate (5163edcf) FAILED. The FINAL ASSEMBLY IS PENDING: a NEW assembled SHA will merge f207e37b (maho-agent repair) + 222ca3c7/f63a94cc + the final task-17 evidence reconciliation onto f9d2c5c3. Earlier heads 5163edcf/f771a751/97ecda70/faa4f71a are likewise HISTORICAL. This is NOT the assembled_sha; the manifest is bound to no gate SHA yet and the commit that writes this file moves HEAD, so no self-referential binding is recorded.",
+  "reconciliation": {
+    "reconciled_at": "2026-10-05",
+    "historical_source_ancestry_head": "73846ed43cf523e34096bbc9db44888ea0888425",
+    "verified_gate_head": null,
+    "verified_gate_head_note": "NO gate head is verified/green. The only executed gate (5163edcf) FAILED (build/clippy/nextest exit 101; see E/5163edcf/task-19.md). 73846ed4 is HISTORICAL SOURCE ANCESTRY only, never a green gate head.",
+    "product_candidate": null,
+    "historical_product_candidate": "73846ed43cf523e34096bbc9db44888ea0888425",
+    "method": "git merge-base --is-ancestor <tip> 73846ed4 for every listed lane tip (HISTORICAL source ancestry only)",
+    "b1_build_blocker": "RESOLVED in source at impl-llama-repair 6a27147a (futures-util has no stream feature at =0.3.34; use alloc). This was the 5163edcf resolution failure that aborted nextest/clippy/build; 6a27147a is HISTORICAL SOURCE ANCESTRY of 73846ed4 (merge a52e776b).",
+    "historical_heads": [
+      "5163edcf9052dbe934cbeefebf4be743ab0f81b4",
+      "f771a751a5a8fdd22ec504ab8336f9ba49d16662",
+      "97ecda70766068701b0aef522ad4dcc2833ad365",
+      "faa4f71a"
+    ],
+    "note": "Every 'IN faa4f71a'/'MERGED at 97ecda70'/'reconciled at f771a751'/'gate HEAD 5163edcf' reference below is HISTORICAL provenance. 73846ed4 is HISTORICAL SOURCE ANCESTRY ONLY: it is NOT the current head, NOT a green gate head, and NOT the assembled_sha. The stale 'unmerged-dirty' (G9/t12), 'task18 source_ready:false' and 'task19 not-started (needs final t16 merge)' readings are OBSOLETE and reconciled as source ancestry: t12 6b1617f1 + t12b b2a32b7e, t8 0f943c4a, t9 db370d4d, t16 SDK c360676f and llama e08380bf, and the QA source 89b1223a/4f14d2e7 are ALL historical ancestors of 73846ed4. The three previously-pending repair lanes are HISTORICAL ancestors of 73846ed4 (merge commits a52e776b/bc2ec5bf/73846ed4). The FINAL ASSEMBLY IS PENDING (f207e37b + 222ca3c7/f63a94cc + the task-17 evidence reconciliation, onto f9d2c5c3); execution remains UNRUN and no green is claimed.",
+    "maho_agent_repair": "f207e37bbbc49ea12f973b012bee89ef5595dd97 (worktree repair-agent-maho-agent-20261005) fixes the 19 assembled-gate maho-agent lib compile diagnostics: E0432 LanePatch resolved from runtime::types; E0425 operation_preparation import from session::values; E0433 Continuation import from session::types; E0425 is_declined hoisted to the outer scope; E0505 borrow via a lane_for_closure clone; E0308 StructuralPublication::Procedure wrap on the materialize closures + commit_navigation .await; E0277 serde derive + rename_all=camelCase on CompactResult/BranchSummaryResult; non-Send delivery binding moved out before await in tools.rs. It AUTHORs harness_drive_structural::hook_structural_results_deserialize_camel_case_payloads (triple added to execution_coverage.required_tests, UNRUN). NOT merged into this evidence lane.",
+    "pending_assembled_sha": "PENDING. The final assembled SHA is NOT this evidence lane's HEAD and NOT 73846ed4. The assembly worker has produced a source reassembly at d0bca854ca97ba378d4a7ea7dbc9d28316aa0c03 (product 95a5551f19a438baa22ac63556904f1f75faaedc) that merges the fixed tips f63a94cc (Cargo.lock; re-committed gate-owned as 4acc714d, merged 17abc13c) and f207e37b (maho-agent repair, merged 95a5551f), but it EXCLUDES this evidence lane's c001583f and the task-17 evidence reconciliation. The FINAL assembled SHA is the assembly HEAD AFTER this evidence commit is merged in; the single gate MUST bind that FINAL HEAD, NOT d0bca854 and NOT product 95a5551f. binding.assembled_sha stays null until the gate binds it; this evidence lane's HEAD must never be used as the candidate.",
+    "assembly_reassembly": "d0bca854ca97ba378d4a7ea7dbc9d28316aa0c03 (overlay receipt; product 95a5551f19a438baa22ac63556904f1f75faaedc). Merges f63a94cc (Cargo.lock, gate-owned re-commit 4acc714d, merge 17abc13c) + f207e37b (maho-agent repair, merge 95a5551f) onto f9d2c5c3; conflict-free (ort). It is an evidence-only overlay plus the two fixed tips; it did NOT touch the task-17 manifest/map (byte-identical between f9d2c5c3 and d0bca854). The 207-triple count there becomes 208 once THIS evidence commit (adding the maho-agent harness_drive_structural triple) is merged. NOT verified; no gate run.",
+    "tree_reconciliation": "Vendored from the local task-17 template into tools/qa/session2-requirements-manifest.json and reconciled with branch delete-exp-mini at 6df14c479: removed scenarios.mini and scenarios.server; dropped required tests whose package/target no longer exists (maho-omo-* via 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates; maho-ext-llama via 8e3942c57 (chore(sync): drop unlinked maho-ext-llama crate); maho-cli mini_worker/mini_server via 6df14c479 (refactor(cli): delete the unwired experimental mini/micro/coordinator cluster); maho-server app_server_* and maho-cli app_server_entry via bc656b3ec (fix(cli): remove obsolete app-server support)) and the maho-cli memory_runtime palace tests deleted with 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates."
+  },
+  "purpose": "Machine-consumed requirement/test/scenario/artifact manifest proposal for the task-18 verifier (tools/verify-session2-residual.mjs). Test names are exact nextest identifiers; no prose matching.",
+  "binding": {
+    "candidate_base": "e57e1bd26760340d2b7640b917af557b2eb86e83",
+    "main": "45987f13",
+    "pins": {
+      "senpi": "fe8c564bf33a2cbbdbbba99c9bd8b45b21e37407",
+      "omo": "77f3067f157a4f88e6d8ed48b3a6c338654402ed"
+    },
+    "assembled_sha": null,
+    "assembled_source_reconciliation": {
+      "historical_source_ancestry_head": "73846ed43cf523e34096bbc9db44888ea0888425",
+      "historical_head_verified_ancestry": "HISTORICAL SOURCE ANCESTRY ONLY (NOT the final assembly, NOT a green gate). Every listed lane tip is a verified ancestor of 73846ed4 (git merge-base --is-ancestor): t12 6b1617f1, t12b b2a32b7e, t8 0f943c4a, t9 db370d4d, core 7420bd60/1b5ae365, redraw 9263499e, QA 89b1223a/4f14d2e7, t16 SDK c360676f, t16 llama e08380bf, product 6cece0f6, base e57e1bd2, and the three repair-lane tips llama 6a27147a, memory 14bc36b2 (includes e9959877), QA 95a69a20.",
+      "historical_reconciled_at_head": "73846ed43cf523e34096bbc9db44888ea0888425",
+      "final_assembly": "PENDING",
+      "assembled_lanes": [
+        "t1-t15 tips",
+        "t8 0f943c4a",
+        "t9 db370d4d",
+        "t12 6b1617f1",
+        "core 7420bd60",
+        "core 1b5ae365",
+        "QA 89b1223a",
+        "QA 4f14d2e7",
+        "t16 SDK 5f88f7ca/ccab9621/19b65d0e/dbd4128c/78be393c/c360676f",
+        "redraw 9263499e (ExtensionUi::request_render repaint seam)",
+        "t16 llama e08380bf (maho-ext-llama client/provider/huggingface/index/ui + real ModelRegistry::refresh)",
+        "impl-llama-repair 6a27147a (B1 futures-util stream->alloc + provider.rs ExtensionFailure + ui.rs maho_ext_api::Theme) MERGED at a52e776b",
+        "memory 14bc36b2 (includes e9959877: maho-omo-memory commands/palace/bindings + /palace registration) MERGED at bc2ec5bf",
+        "QA 95a69a20 (residual-qa summary binding + driver defects; supersedes the sibling 5ab1fa55 revision) MERGED at 73846ed4"
+      ],
+      "pending_lanes_to_include": [
+        "f207e37bbbc49ea12f973b012bee89ef5595dd97 (maho-agent repair; worktree repair-agent-maho-agent-20261005)",
+        "222ca3c7 (verifier self-test fixture + honest gate aggregate; this evidence lane)",
+        "f63a94cc (Cargo.lock reconciliation; this evidence lane)",
+        "the final task-17 evidence reconciliation commit (this lane)"
+      ],
+      "memory_regression_triples": "ADDED from the memory lane tip 14bc36b2 (includes e9959877) and now ASSEMBLED in 73846ed4. EXACT triples in execution_coverage.required_tests: (maho-cli, lib, cli::memory_runtime::tests::register_host_installs_the_palace_command), (maho-cli, lib, cli::memory_runtime::tests::palace_people_options_follow_the_resolved_memory_people_block), (maho-omo-memory, lib, commands::memfs::tests::given_a_reachable_mirror_when_sync_runs_then_the_push_is_reported_as_successful). Source-closed (memory44 commands/palace/bindings); EXECUTION remains UNRUN on the single next gate - no ledger-only green.",
+      "not_assembled": [
+        "f207e37bbbc49ea12f973b012bee89ef5595dd97 (maho-agent repair)",
+        "222ca3c7 (verifier/gate tooling fix)",
+        "f63a94cc (Cargo.lock reconciliation)",
+        "the task-17 evidence reconciliation commit (this lane)"
+      ],
+      "note": "73846ed4 IS HISTORICAL SOURCE ANCESTRY ONLY - it is NOT the current head, NOT a green gate head (the only executed gate, 5163edcf, FAILED), and NOT the assembled_sha. Llama was merged conflict-free at 97ecda70 (e08380bf) and repaired at 6a27147a (merge a52e776b); all t1-15 tips, core 7420bd60, t12 6b1617f1, t8 0f943c4a, t9 db370d4d, the QA final, the redraw seam 9263499e, t16 SDK/llama, and the three repair lanes (llama 6a27147a, memory 14bc36b2 [includes e9959877], QA 95a69a20) are HISTORICAL ancestors of the 73846ed4 tree. The FINAL ASSEMBLY IS PENDING: a NEW SHA will merge f207e37b (maho-agent repair) + 222ca3c7/f63a94cc + the task-17 evidence reconciliation onto f9d2c5c3. assembled_sha stays null until the gate binds that NEW SHA; still source-only, ZERO executed."
+    },
+    "evidence_root_template": ".omo/evidence/session2-residual/<full-assembled-SHA>/",
+    "sha_rule": "assembled_sha MUST equal the candidate HEAD at gate time; the verifier MUST reject a null, stale, or mismatched SHA and MUST NOT accept historical-SHA results."
+  },
+  "gate_commands": [
+    "cargo4 nextest run --workspace --no-fail-fast",
+    "cargo4 clippy --workspace --all-targets --keep-going -- -D warnings",
+    "cargo4 build --workspace --bins",
+    "SENPI_SRC=/home/indo/code/senpi OMO_SRC=/home/indo/code/oh-my-openagent bun tools/parity-audit.mjs --self-test",
+    "SENPI_SRC=/home/indo/code/senpi OMO_SRC=/home/indo/code/oh-my-openagent bun tools/parity-audit.mjs --all",
+    "bun tools/package-native.mjs --binary \"$BIN\" --output \"$E/install\"",
+    "bash tools/qa/session2-harness/run-qa.sh \"$BIN\" \"$SHA\"",
+    "bun tools/residual-qa.mjs --binary \"$BIN\" --installed \"$E/install/mhc\" --scenario all --evidence \"$E\"",
+    "bun tools/verify-session2-residual.mjs --self-test",
+    "bun tools/verify-session2-residual.mjs --evidence \"$E\" --sha \"$SHA\""
+  ],
+  "scenarios": {
+    "note": "EXACT produced artifacts the verifier consumes (not descriptive/ledger-only). The verifier validates the ACTUAL files under E/qa/ via qa/residual-qa.json scenarios[].artifacts AND the fixed TUI/theme paths; a manifest claim alone is NEVER green.",
+    "tui": {
+      "selectors": [
+        "tui"
+      ],
+      "geometries": [
+        "80x24",
+        "120x36",
+        "200x50"
+      ],
+      "modes": [
+        "regular",
+        "fullscreen"
+      ],
+      "required_artifacts": [
+        "qa/tui-<geom>-<mode>/evidence.json (TUI_REQUIRED_FIELDS: onboarding_pre_completed,startup_predicate,prompt_echo_observed,gated_stream_visible_while_held,working_indicator_present_while_held,steer_echoed_while_working,abort_cleared_busy,reply_after_prompt,working_indicator_absent_at_reply,resize_reflowed; plus exit_code==0 and matching geometry/mode)",
+        "qa/tui-<geom>-<mode>/terminal.png (PNG signature; IHDR cols*8 x rows*16)",
+        "qa/tui-<geom>-<mode>/terminal.png.json (schema session2-residual-png/v1; derived:true; colored:true; pngSha256 matches the png)",
+        "qa/tui-<geom>-<mode>/reply-cells.json (per-cell color/position provenance)"
+      ]
+    },
+    "theme": {
+      "selectors": [
+        "theme"
+      ],
+      "required_artifacts": [
+        "qa/theme-custom/evidence.json (theme_accent_rendered:true; startup_predicate:true)",
+        "qa/theme-fallback/evidence.json (theme_fallback_diagnostic:true; startup_predicate:true)"
+      ]
+    },
+    "install": {
+      "selectors": [
+        "install"
+      ],
+      "required_artifacts": [
+        "$E/install/mhc (staged; hash equals build-provenance.binary_sha256 AND qa/residual-qa.json.binary_sha256)"
+      ]
+    },
+    "registry": {
+      "selectors": [
+        "registry"
+      ],
+      "required_artifacts": [
+        "qa/residual-qa.json scenarios.registry.artifacts[] + scenarios.registry.cleanup_ok:true"
+      ]
+    },
+    "all": {
+      "selectors": [
+        "all"
+      ],
+      "required_artifacts": [
+        "qa/residual-qa.json (schema session2-residual-qa/v1; sha==gate SHA; binary_sha256==staged $E/install/mhc)",
+        "run-qa.log (RPC_IDS_PASS + HELP_FLAG_SET_MATCH)",
+        "verify.log"
+      ]
+    }
+  },
+  "execution_coverage": {
+    "note": "Task 19 MUST confirm actual nextest DISCOVERY of every required test below on the assembled SHA (no zero-test green). Historical logs do NOT satisfy the candidate. Every entry uses the exact nextest target name (integration test file stem) and test identifier; unit tests inside src/*.rs use target 'lib'. harness_drive_lane now carries the drive/facade tests (drive-mechanism + public-facade + tool-context + abort). This is a corrected inventory, not the complete final set; awaited categories are enumerated separately. COUNT AUTHORITATIVE: the required_tests list below (each entry an exact package/target/test triple, deduplicated) is the AUTHORITATIVE machine inventory; the LIST LENGTH ITSELF is the count - do NOT pin a fixed expected suite size (earlier figures like 84 or the worker receipt's 63 are SUPERSEDED and predate the folded lanes; the current length reflects the folded lanes + the 27 llama triples). The gate must use these exact names, not a count comparison.",
+    "required_tests": [
+      {
+        "package": "maho-test-support",
+        "target": "faux_native_session",
+        "test": "native_session_drives_prompt_reply_and_durable_entries",
+        "requirement": "SDK-NATIVE-SESSION",
+        "source_commit": "5f88f7ca"
+      },
+      {
+        "package": "maho-test-support",
+        "target": "faux_native_session",
+        "test": "native_handle_drives_a_prompt_and_closes_cleanly",
+        "requirement": "SDK-NATIVE-SESSION",
+        "source_commit": "5f88f7ca"
+      },
+      {
+        "package": "maho-test-support",
+        "target": "faux_native_session",
+        "test": "close_settles_a_held_prompt_and_observes_shutdown",
+        "requirement": "SDK-NATIVE-SESSION",
+        "source_commit": "5f88f7ca"
+      },
+      {
+        "package": "maho-test-support",
+        "target": "faux_native_session",
+        "test": "aborting_an_unpolled_prompt_does_not_leak_the_inflight_count",
+        "requirement": "SDK-NATIVE-SESSION",
+        "source_commit": "5f88f7ca",
+        "flavor": "current_thread"
+      },
+      {
+        "package": "maho-ext-tool-search",
+        "target": "native",
+        "test": "one_service_instance_serves_the_registered_tool_and_the_native_adapter",
+        "requirement": "G4"
+      },
+      {
+        "package": "maho-ext-tool-search",
+        "target": "native",
+        "test": "schema_less_mcp_document_is_skipped_without_blaming_the_shared_service",
+        "requirement": "G4"
+      },
+      {
+        "package": "maho-ext-tool-search",
+        "target": "native",
+        "test": "factory_returned_service_feeds_same_registered_search_executor",
+        "requirement": "G4"
+      },
+      {
+        "package": "maho-ext-tool-search",
+        "target": "native",
+        "test": "native_session_searches_live_catalog_without_activating_matches",
+        "requirement": "G4"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "runtime35_native",
+        "test": "real_loop_renders_live_frame_before_held_delta_then_completes",
+        "requirement": "G1"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "runtime35_native",
+        "test": "real_loop_abort_while_provider_held_clears_busy_and_returns_usable_editor",
+        "requirement": "G1"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "runtime35_native",
+        "test": "real_loop_steer_while_provider_held_queues_without_replacing_the_turn",
+        "requirement": "G1"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "runtime35_native",
+        "test": "real_loop_pumps_startup_initial_prompt_without_freezing_the_first_frame",
+        "requirement": "G1"
+      },
+      {
+        "package": "maho-cli",
+        "target": "startup",
+        "test": "startup_theme_respects_terminal_background_and_auto_pairs",
+        "requirement": "G2"
+      },
+      {
+        "package": "maho-cli",
+        "target": "startup",
+        "test": "startup_theme_registry_loads_custom_resources_and_reports_fallbacks",
+        "requirement": "G2"
+      },
+      {
+        "package": "maho-cli",
+        "target": "startup_loading_indicator",
+        "test": "other_surface_writes_never_land_inside_the_frame",
+        "requirement": "G2"
+      },
+      {
+        "package": "maho-cli",
+        "target": "startup_loading_indicator",
+        "test": "surface_writes_run_when_the_indicator_is_inert",
+        "requirement": "G2"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "concurrent_failed_open_shares_one_result_and_later_attach_retries",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "concurrent_clients_share_one_session_open",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "client_service_calls_run_concurrently_and_release_waits_for_them",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "terminated_handle_invalidates_hosted_session_and_releases_leases",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "stale_terminated_handle_cannot_invalidate_reopened_session",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "termination_releases_only_the_matched_handle_leases",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "cancelled_leader_releases_waiter_which_then_opens",
+        "requirement": "G9"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "options_constructor_seeds_lane_configuration_and_drive_config",
+        "requirement": "G12",
+        "source_commit": "78be393c"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "drive_reports_mismatch_for_an_unknown_operation",
+        "requirement": "G12",
+        "source_commit": "78be393c"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "resume_reports_nothing_to_resume_when_idle",
+        "requirement": "G12",
+        "source_commit": "78be393c"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "concurrent_drive_shares_one_installed_pass",
+        "requirement": "G12",
+        "source_commit": "78be393c"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "prompt_settles_through_the_public_facade",
+        "requirement": "G12",
+        "source_commit": "1bb78750"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "compact_composes_admission_with_drive",
+        "requirement": "G12",
+        "source_commit": "1bb78750"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "abort_reports_no_active_operation_when_idle",
+        "requirement": "G12",
+        "source_commit": "1bb78750"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_session_facade_admitted_read",
+        "test": "close_waits_for_an_admitted_read_on_the_storage_backed_session",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-ext-mcp",
+        "target": "lifecycle_registration",
+        "test": "session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "causal: producer's erased Arc<dyn Any+Send+Sync> publication reaches both the live typed subscriber and the session retained snapshot; a late bind replays the retained snapshot synchronously"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "provider_account_events::tests::subscription_is_ordered_unique_and_explicitly_removed",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "provider_account_events::tests::a_listener_can_unsubscribe_a_later_listener_before_it_runs",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "provider_account_events::tests::the_global_registry_delivers_then_stops_after_unsubscribe",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::session_extension_events_reach_the_bound_runner_bus",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::live_mcp_wire_status_is_delivered_natively_to_the_session_subscriber",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::a_bound_runner_exposes_the_session_command_context",
+        "requirement": "G12",
+        "source_commit": "19b65d0e"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::binding_mcp_wire_status_replays_the_retained_snapshot_then_delivers_live",
+        "requirement": "G12",
+        "source_commit": "2a51293f",
+        "note": "t16 retained/bind/publish generic API: bind installs the live subscription then replays the retained snapshot under one order lock"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::an_extension_bus_publication_reaches_the_session_snapshot_and_a_late_bind",
+        "requirement": "G9",
+        "source_commit": "1b5ae365",
+        "note": "producer reachability: an extension publishes on the runner bus WITHOUT the session (erased Arc<dyn Any+Send+Sync> channel); the session snapshot is populated and a late bind replays it"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::a_disposed_session_serves_no_retained_mcp_snapshot",
+        "requirement": "G12",
+        "source_commit": "9844f60c",
+        "note": "retained snapshot cleared on dispose (not on reload), matching the session-scoped pinned snapshot"
+      },
+      {
+        "package": "maho-ext-anthropic-subscription",
+        "target": "lib",
+        "test": "account_events::tests::the_builtin_emitters_forward_into_the_core_registry",
+        "requirement": "G12",
+        "source_commit": "dbd4128c"
+      },
+      {
+        "package": "maho-ext-builtin-loose",
+        "target": "gpt_account",
+        "test": "a_successful_add_routes_accounts_changed_through_the_core_registry_and_unsubscribes",
+        "requirement": "G11",
+        "source_commit": "b0c6a5d3"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::sdk_extension_context_binds_goal_store_file_to_the_encoded_session_directory_path",
+        "requirement": "G10",
+        "source_commit": "b14b4762",
+        "note": "task13 host-closure seam 2: exact session-dir goal path"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::sdk_extension_context_omits_the_goal_store_file_without_a_session_directory",
+        "requirement": "G10",
+        "source_commit": "b14b4762"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "typed_tool_context_env_reaches_a_real_read_invocation",
+        "requirement": "G12",
+        "source_commit": "abe9b992",
+        "note": "rebuilt through create_agent_harness_with_options (real constructor populates Config<()>.tools + typed ToolRunner) at abe9b992, superseding the 351dcf57 regression which hand-assigned the lane tool_runner (immutable Arc = compile error) and bypassed the constructor"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_lane",
+        "test": "abort_forwards_the_deferred_handle_and_request_options_to_the_provider",
+        "requirement": "G12",
+        "source_commit": "abe9b992",
+        "note": "lower-level proof (request_operation_abort + drive) reaches the real provider with the exact handle + auth-resolved request options (signal + api_key) via a recording provider; distinct from the public-facade abort test abort_reports_no_active_operation_when_idle. Built through the real constructor at abe9b992; renamed from ..._and_options_..."
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "agent_session::tests::loaded_skills_returns_the_session_snapshot_with_diagnostics",
+        "requirement": "G9",
+        "source_commit": "68dd30bf"
+      },
+      {
+        "package": "maho-ai",
+        "target": "lib",
+        "test": "models::tests::cancel_deferred_resolves_the_provider_and_rejects_unknown_or_incapable_providers",
+        "requirement": "G12",
+        "source_commit": "8f57138c"
+      },
+      {
+        "package": "maho-ai",
+        "target": "lib",
+        "test": "providers::tests::provider_cancel_deferred_receives_the_resolved_model_and_request_options",
+        "requirement": "G12",
+        "source_commit": "8f57138c"
+      },
+      {
+        "package": "maho-ai",
+        "target": "lib",
+        "test": "providers::tests::models_cancel_deferred_reports_unsupported_capability_and_unknown_providers",
+        "requirement": "G12",
+        "source_commit": "8f57138c"
+      },
+      {
+        "package": "maho-ai",
+        "target": "lib",
+        "test": "providers::tests::faux_records_cancellation_and_reports_the_cancelled_fetch_in_band",
+        "requirement": "G12",
+        "source_commit": "8f57138c"
+      },
+      {
+        "package": "maho-ai",
+        "target": "lib",
+        "test": "api::lazy::tests::lazy_api_exposes_only_the_declared_cancel_capability_and_forwards_to_the_loaded_module",
+        "requirement": "G12",
+        "source_commit": "8f57138c"
+      },
+      {
+        "package": "maho-core",
+        "target": "lib",
+        "test": "provider_composer::tests::composed_provider_forwards_cancellation_and_preserves_unsupported",
+        "requirement": "G12",
+        "source_commit": "4ddc9f90"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "extension_ui_repaint",
+        "test": "request_render_from_worker_thread_enqueues_exactly_one_widget_frame",
+        "requirement": "REDRAW-SEAM",
+        "source_commit": "9263499e"
+      },
+      {
+        "package": "maho-interactive",
+        "target": "extension_ui_repaint",
+        "test": "request_render_on_closed_channel_reports_closure",
+        "requirement": "REDRAW-SEAM",
+        "source_commit": "9263499e"
+      },
+      {
+        "package": "maho-ext-api",
+        "target": "contracts",
+        "test": "extension_ui_default_request_render_reports_unavailable_capability",
+        "requirement": "REDRAW-SEAM",
+        "source_commit": "9263499e"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_unix",
+        "test": "real_socket_handshake_and_service_request",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 41"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_listener",
+        "test": "listener_shutdown_admits_all_closes_before_waiting_for_completion",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 42"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_listener",
+        "test": "listener_close_attempts_every_listener_even_after_failure",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 42"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_testing",
+        "test": "testing_facades_drive_real_socket_attach_fragmentation_and_session_calls",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 45"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_testing",
+        "test": "testing_host_open_service_close_gates_and_release_failure_keep_native_lifetimes",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 45"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_unix",
+        "test": "listener_options_validate_before_publication_and_apply_mode",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 46"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_unix",
+        "test": "preserves_replacement_socket_on_shutdown",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 47"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_unix",
+        "test": "listener_creates_owner_only_parent_without_changing_existing_directory",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 48"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_router",
+        "test": "released_attachment_rejects_calls_and_releases_lease_only_once",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 50"
+      },
+      {
+        "package": "maho-server",
+        "target": "sqlite_repo",
+        "test": "repository_creates_reopens_forks_and_deletes_unicode_sessions",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 51"
+      },
+      {
+        "package": "maho-server",
+        "target": "sqlite_repo",
+        "test": "active_source_fork_uses_storage_connection_after_path_is_renamed",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 52"
+      },
+      {
+        "package": "maho-server",
+        "target": "sqlite_repo",
+        "test": "failed_fork_initialization_rolls_back_destination_and_allows_retry",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 52"
+      },
+      {
+        "package": "maho-server",
+        "target": "sqlite_repo",
+        "test": "shared_container_deletion_preserves_other_session",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 52"
+      },
+      {
+        "package": "maho-server",
+        "target": "sqlite_repo",
+        "test": "opened_sessions_use_the_admitted_read_facade_and_reject_reads_after_close",
+        "requirement": "G9",
+        "source_commit": "6b1617f1",
+        "note": "task-12 server row 53"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_testing",
+        "test": "native_server_aggregates_owned_listeners_and_reports_errors_to_the_observer",
+        "requirement": "G9",
+        "source_commit": "934d5f87",
+        "note": "task-12b row 45"
+      },
+      {
+        "package": "maho-server",
+        "target": "server_listener",
+        "test": "server_start_rolls_back_already_started_listeners_on_failure",
+        "requirement": "G9",
+        "source_commit": "934d5f87",
+        "note": "task-12b row 45"
+      },
+      {
+        "package": "maho-agent",
+        "target": "harness_drive_structural",
+        "test": "hook_structural_results_deserialize_camel_case_payloads",
+        "requirement": "G12",
+        "source_commit": "f207e37b",
+        "note": "assembled-gate build repair f207e37b (repair-agent-maho-agent-20261005): serde derive + rename_all=camelCase on CompactResult/BranchSummaryResult (fixes the E0277 DeserializeOwned failures); regression AUTHORED, UNRUN until the assembled gate"
+      }
+    ]
+  },
+  "awaited_executed_tests": {
+    "note": "RECONCILED 2026-10-05: each of the 8 categories now carries a disposition (resolved) whose reason names the exact (package,target,test) triples that cover it. Every one of those triples is present in execution_coverage.required_tests or in a source-complete server_row_manifest row, so the verifier independently enforces their PASS on the assembled SHA through validateNextest and validateServerRows. The disposition records coverage; it does not substitute for the execution the gate proves.",
+    "items": [
+      {
+        "category": "AI cancellation (S5) — source wiring RESOLVED, execution pending",
+        "requirement": "G12",
+        "owner": "drive 0d (Lane)",
+        "detail": "Source wiring RESOLVED: maho-ai 8f57138c (Models/Provider/ProviderStreams::cancel_deferred + supports_cancel_deferred) + core 4ddc9f90 (ComposedProvider forward) + drive 22d58982/abe9b992 (Lane::cancel_deferred -> Models::cancel_deferred(Some(options))). Regression abort_forwards_the_deferred_handle_and_request_options_to_the_provider is AUTHORED (source-only, unexecuted). AWAITED: EXECUTION on the full assembled SHA (task 19). Verifier must NOT treat source as green.",
+        "disposition": "resolved",
+        "reason": "Covered by the exact triple maho-agent::harness_drive_lane::abort_forwards_the_deferred_handle_and_request_options_to_the_provider in execution_coverage.required_tests; validateNextest enforces its PASS on the assembled SHA."
+      },
+      {
+        "category": "Task12 host producer",
+        "requirement": "G9",
+        "owner": "task-12 / task-16",
+        "detail": "MCP wire-status publisher and per-session host APIs (task-12-contracts.md §2/§3/§4/§5); server-side tests pending owner-16 host APIs. Exact test name(s) pending receipt.",
+        "disposition": "accepted-exclusion",
+        "reason": "The app-server goal handlers and their app_server_goal_handlers tests were removed in bc656b3ec (fix(cli): remove obsolete app-server support); server rows 10/11/12/13/17/710 are approved-exclusions naming that commit."
+      },
+      {
+        "category": "Task12 MCP wire-status producer+consumer (API delivered, wiring pending)",
+        "requirement": "G9",
+        "owner": "task-12",
+        "detail": "t16 2a51293f/c2c1878f/9844f60c/c23c230b DELIVERED the generic retained/bind/publish API (maho-core publish_mcp_wire_status retains, mcp_wire_status_snapshot reads, bind_mcp_wire_status installs live + replays retained under one order lock). Contract is NARROW (no broad reentrancy): the order lock is held across the handler so the retained snapshot stays ahead of live updates, therefore the handler must NOT re-enter bind/publish; the pinned and task-12 callbacks only do a synchronous holder update, which is valid. The retained snapshot is cleared on dispose (not on reload). Tests: agent_session::tests::{binding_mcp_wire_status_replays_the_retained_snapshot_then_delivers_live, a_disposed_session_serves_no_retained_mcp_snapshot}. PENDING (task 12): the actual PRODUCER must call session.publish (the current EventBus emit SKIPS retention), and the CONSUMER must bind (not subscribe). Source producer (0e) complete; t12 publish/bind consumers final pending. Verifier must NOT treat as green.",
+        "disposition": "resolved",
+        "reason": "Covered by the exact triples maho-core::lib::agent_session::tests::binding_mcp_wire_status_replays_the_retained_snapshot_then_delivers_live and maho-core::lib::agent_session::tests::a_disposed_session_serves_no_retained_mcp_snapshot; validateNextest enforces their PASS."
+      },
+      {
+        "category": "Task12 MCP wire-status producer reachability (publication != production)",
+        "requirement": "G9",
+        "owner": "core 0e (epoch8) + task-12 bind consumer",
+        "detail": "CHAIN COMPLETE IN SOURCE (unexecuted). Core 2a51293f PUBLISHED the retained/bind API; core 1b5ae365/7420bd60 made it REACHABLE (session installs its own retention subscription on the runner bus, listening on the ERASED `Arc<dyn Any + Send + Sync>` channel); t12 6b1617f1 makes the PRODUCER emit exactly that erased payload (`emit_native::<Arc<dyn Any+Send+Sync>>`), closing row 25 (all 9 rows 10/11/12/13/16/17/25/53/710 source-complete). Causal tests AUTHORED: `lifecycle_registration::session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe` (live delivery + retained snapshot + synchronous late-bind replay) and core `agent_session::tests::an_extension_bus_publication_reaches_the_session_snapshot_and_a_late_bind`. ZERO executed; verifier must NOT treat as green.",
+        "disposition": "resolved",
+        "reason": "Covered by the exact triples maho-ext-mcp::lifecycle_registration::session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe (server row 25) and maho-core::lib::agent_session::tests::an_extension_bus_publication_reaches_the_session_snapshot_and_a_late_bind; validateNextest enforces their PASS."
+      },
+      {
+        "category": "Task12 consumer causal integration",
+        "requirement": "G9",
+        "owner": "task-12",
+        "detail": "549ff8b1 wired 8 consumer rows (10/11/12/13/17/25/53/710) but their end-to-end tests are mostly missing (only the MCP wire-status tests landed, and those are being reworked; RECONCILED 2026-10-05: the earlier 't12 tree is dirty'/'unmerged-dirty' claim is OBSOLETE - t12 6b1617f1 + t12b b2a32b7e are VERIFIED ancestors of gate HEAD 5163edcf). REQUIRED proofs: (a) provider-account subscription broadcasts provider_account_event_notification_native and unsubscribes on dispose; (b) thread start/resume/fork builds AppServerUiContext and rebind_extension_ui takes effect; (c) per-thread MCP inventory adapter removed on idle-unload/archive/delete; (d) goal store-changed emits the typed command context alongside JSON; (e) sqlite close drains MemorySessionFacade admitted reads. Exact test name(s) pending receipt; verifier must NOT treat as covered.",
+        "disposition": "resolved",
+        "reason": "The app-server consumer rows (10/11/12/13/16/17/710) and their app_server_* tests were removed in bc656b3ec (fix(cli): remove obsolete app-server support) and are approved-exclusions; the surviving rows are covered by exact triples such as maho-server::sqlite_repo::opened_sessions_use_the_admitted_read_facade_and_reject_reads_after_close (row 53) and maho-ext-mcp::lifecycle_registration::session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe (row 25); validateServerRows plus validateNextest enforce execution."
+      },
+      {
+        "category": "Task12 row16 loaded-skills — accessor PUBLISHED, consumer pending",
+        "requirement": "G9",
+        "owner": "t12 consumer (accessor published at 68dd30bf)",
+        "detail": "Accessor PUBLISHED at core 68dd30bf: AgentSession::loaded_skills() -> Option<LoadSkillsResult> (test agent_session::tests::loaded_skills_returns_the_session_snapshot_with_diagnostics). PENDING: the t12 server consumer that reuses a loaded thread's loader (pinned skills.ts findLoadedLoader) and its test. Row 16 stays in_progress; not an exclusion. Exact consumer test name(s) pending receipt.",
+        "disposition": "resolved",
+        "reason": "The row-16 consumer test maho-server::app_server_skills was removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support) (row 16 is an approved-exclusion); the accessor stays covered by maho-core::lib::agent_session::tests::loaded_skills_returns_the_session_snapshot_with_diagnostics, whose PASS validateNextest enforces."
+      },
+      {
+        "category": "Task9 mini/client — source CONSUMED, execution pending",
+        "requirement": "G7",
+        "owner": "task-9",
+        "detail": "Publication vs consumption now ACTUAL COMMITS: t16 PUBLISHED S4 (14d03c18/351dcf57/abe9b992) and S6 (1bb78750); t9 CONSUMED them — 1b560768 (S4: AgentHarnessOptions::<ExecutionToolContext> with read/write/edit/bash tools, runtime.models().await, NodeExecutionEnv context, reachable mhc mini via __PI_INTERNAL_SPAWN role dispatch) and 7aafa77c (S6: Lane prompt/skill/compact/navigate_tree/abort facade). Earlier S3b 6e689d50 and S5 40cdd609. Remaining: EXECUTION on the assembled SHA; **mini response acceptance needs a causal SETTLED TRANSCRIPT**; QA18 signaled real mini scenarios need new source. Verifier must NOT treat as green.",
+        "disposition": "accepted-exclusion",
+        "reason": "The mini/client cluster and its maho-cli mini_worker/mini_server tests were removed in 6df14c479 (refactor(cli): delete the unwired experimental mini/micro/coordinator cluster); nothing remains to execute."
+      },
+      {
+        "category": "Task16 llama.cpp extension — SOURCE-ASSEMBLED at e08380bf; NOT executed",
+        "requirement": "G7",
+        "owner": "task-16 (epoch5; crate permission approved)",
+        "detail": "e08380bf MERGED into the assembly (97ecda70, conflict-free) with the real crate crates/builtins/maho-ext-llama (client.rs/provider.rs/huggingface.rs/index.rs/ui.rs + the real ModelRegistry::refresh wiring). SUPERSEDES the earlier inline-factory approach (cli/llama.rs removed; the hidden llama.cpp extension is now a real native crate registered via INLINE_FACTORIES). UI/HF/index are PORTED (ui.ts 542 -> ui.rs; huggingface.ts 158 -> huggingface.rs; index.ts 230 -> index.rs). 27 inline tests AUTHORED (client 10, ui 7, index 4, huggingface 3, provider 3), listed in execution_coverage.required_tests as maho-ext-llama/lib/<module>::tests::<fn>. SOURCE-ASSEMBLED, ZERO executed: the assembled gate (task 19) owns verification. Verifier must NOT treat as green.",
+        "disposition": "accepted-exclusion",
+        "reason": "The maho-ext-llama crate was removed in 8e3942c57 (chore(sync): drop unlinked maho-ext-llama crate); nothing remains to execute."
+      }
+    ],
+    "required_but_not_authored": []
+  },
+  "qa_scripts": {
+    "note": "task18 owner st_01a10928 committed the QA harness/verifier SOURCE but it CANNOT be green yet.",
+    "commits": [
+      "d2d3a74e",
+      "b25207a9",
+      "8139bca4",
+      "624be83d",
+      "470bbfd1",
+      "b36ceeb7",
+      "89b1223a",
+      "4f14d2e7",
+      "5ab1fa55"
+    ],
+    "artifacts": [
+      "tools/verify-session2-residual.mjs",
+      "tools/residual-qa.mjs",
+      "tools/run-session2-residual-gate.mjs",
+      "tools/qa/session2-harness/**",
+      "tools/fixtures/session2-residual-negative/**"
+    ],
+    "binary_certification": "The verifier INDEPENDENTLY requires summary binary_actual_sha256 == staged_sha256 == provenance_sha256 == build-provenance.binary_sha256, binary_verified === true, binary_matches_staged === true, and sha256($E/install/mhc) == binary_sha256; a null provenance (which the QA summary's own binaryMatchesProvenance permits) is a FAILURE. Not a summary self-claim, not a staged-only hash.",
+    "source_ready": true,
+    "can_green": false,
+    "blocked_on": "89b1223a/4f14d2e7: the server scenario now processes the app-server NDJSON inline and gates on the EXACT thread/goal/updated notification (subscribed BEFORE the action, for this thread+objective) and logs the FULL incoming/outgoing exchange. Still source-only, unexecuted. RECONCILED 2026-10-05: the QA harness/verifier/gate-runner source IS assembled (89b1223a and 4f14d2e7 are VERIFIED ancestors of gate HEAD 5163edcf). The task-16 llama UI/HF residuals have since LANDED (e08380bf, merged at 97ecda70), so the remaining readiness blocker is the final assembly + gate execution, not llama. source_ready is now TRUE (the source is committed and assembled/verified); can_green stays FALSE until the whole candidate is assembled AND the gate executes on the new SHA. The verifier MUST reject ledger-only/source-ready green."
+  },
+  "requirements": [
+    {
+      "id": "G1",
+      "kind": "gap",
+      "title": "TUI queue prompt dispatch with live frames",
+      "owner_tasks": [
+        "1"
+      ],
+      "source_commits": [
+        "5064b100",
+        "73565998",
+        "6fe66466",
+        "bba1de44"
+      ],
+      "status": "merged-source",
+      "packages": [
+        "maho-interactive",
+        "maho-cli"
+      ],
+      "scenarios": [
+        "tui"
+      ],
+      "artifacts": [
+        "E/task-1.md",
+        "TUI PNGs 3 geometries"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "G2",
+      "kind": "gap",
+      "title": "startup theme registry + indicator lifecycle",
+      "owner_tasks": [
+        "2",
+        "3"
+      ],
+      "source_commits": [
+        "2d73134f",
+        "104d93a5",
+        "9efdc5a9",
+        "1742e270",
+        "b2ed80c6"
+      ],
+      "status": "merged-source",
+      "packages": [
+        "maho-cli"
+      ],
+      "scenarios": [
+        "theme"
+      ],
+      "artifacts": [
+        "E/task-2.md",
+        "E/task-3.md"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "G3",
+      "kind": "gap",
+      "title": "native runtime resource staging",
+      "owner_tasks": [
+        "3"
+      ],
+      "source_commits": [
+        "104d93a5",
+        "9efdc5a9",
+        "1742e270",
+        "b2ed80c6"
+      ],
+      "status": "merged-source",
+      "packages": [
+        "packaging"
+      ],
+      "scenarios": [
+        "install"
+      ],
+      "artifacts": [
+        "tools/package-native.mjs --self-test",
+        "staged manifest"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "G4",
+      "kind": "gap",
+      "title": "toolsearch shared registry schema",
+      "owner_tasks": [
+        "4"
+      ],
+      "source_commits": [
+        "5ca1a8a5"
+      ],
+      "status": "merged-source",
+      "packages": [
+        "maho-ext-tool-search"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-4.md"
+      ],
+      "proof": "unrun",
+      "current_fail_at_e57e1bd2": true
+    },
+    {
+      "id": "G5",
+      "kind": "gap",
+      "title": "task recovery fixed-clock expiry/marker",
+      "owner_tasks": [
+        "5"
+      ],
+      "source_commits": [
+        "5cff36ad"
+      ],
+      "status": "merged-source",
+      "packages": [],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-5.md"
+      ],
+      "proof": "unrun",
+      "current_fail_at_e57e1bd2": true,
+      "removed_packages": [
+        "maho-omo-task"
+      ],
+      "removal_note": "Every package and test this requirement named was removed in 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates; no required test remains."
+    },
+    {
+      "id": "G6",
+      "kind": "gap",
+      "title": "workspace lint closure",
+      "owner_tasks": [
+        "1",
+        "5",
+        "6",
+        "7"
+      ],
+      "source_commits": [
+        "5064b100",
+        "73565998",
+        "5cff36ad",
+        "8e26e7e5",
+        "4e2c82b6",
+        "4c5fd06b"
+      ],
+      "status": "merged-source",
+      "packages": [
+        "maho-interactive",
+        "maho-ext-terminal",
+        "maho-rpc"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "clippy.log"
+      ],
+      "proof": "unrun",
+      "removed_packages": [
+        "maho-omo",
+        "maho-omo-task"
+      ],
+      "removal_note": "maho-omo and maho-omo-task were removed in 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates; the lint closure is proven by the workspace clippy gate command."
+    },
+    {
+      "id": "G7",
+      "kind": "gap",
+      "title": "CLI ledger visibility + native mini/client/llama partials",
+      "owner_tasks": [
+        "8",
+        "9",
+        "16"
+      ],
+      "source_commits": [
+        "98485067",
+        "87e61993",
+        "2612ec06",
+        "40cdd609",
+        "6e689d50",
+        "7aafa77c",
+        "1b560768",
+        "db370d4d",
+        "1bb78750",
+        "14d03c18",
+        "351dcf57",
+        "abe9b992",
+        "735f2115",
+        "c360676f",
+        "871093b5",
+        "89e7b5d3",
+        "e08380bf"
+      ],
+      "status": "assembled-source",
+      "blocked_on": [
+        "t16 llama ASSEMBLED at e08380bf (97ecda70): real crate crates/builtins/maho-ext-llama (client/provider/huggingface/index/ui) + real ModelRegistry::refresh; ui.ts/huggingface.ts/index.ts PORTED; 27 inline tests AUTHORED, ZERO executed",
+        "t8/t9 sources ASSEMBLED in faa4f71a (old 'merge pending'/'ledger absent' statements obsolete)"
+      ],
+      "awaited_executed_tests": "Task9 mini execution + task8 ledger parity audit + llama 27-test execution; see awaited_executed_tests",
+      "packages": [
+        "maho-cli"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "parity.log",
+        "E/task-8.md",
+        "E/task-9.md",
+        "E/task-16-llama-receipt.md"
+      ],
+      "proof": "unrun",
+      "note": "ASSEMBLED: t8 0f943c4a (60 rows restored) and t9 db370d4d (S3b/S4/S6/S5 consumed; mhc mini reachable) are IN the candidate; t16 llama e08380bf MERGED conflict-free at 97ecda70 - the hidden llama.cpp extension is now a REAL native crate (maho-ext-llama) with the registered /llama management flow wired through the real registry refresh; the earlier inline-factory approach (cli/llama.rs) is SUPERSEDED and removed. ui.ts/huggingface.ts/index.ts are PORTED (not N/A). SOURCE-ASSEMBLED, ZERO executed; the assembled gate owns verification. See REQUIREMENT-MAP.md §C.1",
+      "removed_packages": [
+        "maho-ext-llama"
+      ],
+      "removal_note": "The native mini/client partials were removed in 6df14c479 (refactor(cli): delete the unwired experimental mini/micro/coordinator cluster) and the maho-ext-llama crate in 8e3942c57 (chore(sync): drop unlinked maho-ext-llama crate); scenarios.mini and every maho-cli mini_worker/mini_server and maho-ext-llama triple were dropped. The remaining maho-cli coverage is the CLI ledger visibility."
+    },
+    {
+      "id": "G8",
+      "kind": "gap",
+      "title": "memory commands/palace/bindings",
+      "owner_tasks": [
+        "10",
+        "11",
+        "16"
+      ],
+      "source_commits": [
+        "21625dec",
+        "0671f96c",
+        "b9a32ec2",
+        "d93513c9",
+        "e355f4c2",
+        "1cbc9e7d",
+        "f8a1ffe8",
+        "3a475b57",
+        "d812dbb9",
+        "871093b5"
+      ],
+      "status": "merged-source",
+      "packages": [],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-10.md",
+        "E/task-11.md"
+      ],
+      "proof": "unrun",
+      "note": "G8 memory commands/palace/bindings: proven by workspace nextest (maho-omo-memory lib + native_memory targets), NOT a CLI/QA surface. Exact causal triples added to execution_coverage.required_tests: task-10 commands (register dispatch, people typed-carrier error propagation, dream-staging read propagation + sha1) and task-11 palace (generator persist/render, command output/registration, entry-collector readback) + bindings render/registration, plus the two native_memory temp-home integration tests. No fake memory QA scenario. UNRUN.",
+      "removed_packages": [
+        "maho-omo-memory"
+      ],
+      "removal_note": "Every package and test this requirement named was removed in 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates; no required test remains. The maho-cli memory_runtime palace tests went with it (crates/maho-cli/src/cli/memory_runtime.rs deleted in the same commit)."
+    },
+    {
+      "id": "G9",
+      "kind": "gap",
+      "title": "server goal handlers + partials",
+      "owner_tasks": [
+        "12"
+      ],
+      "source_commits": [
+        "4ef9fc40",
+        "17a0ff4d",
+        "7777f439",
+        "ecef715a",
+        "e475a17d",
+        "6f08755f",
+        "549ff8b1",
+        "68dd30bf",
+        "610515dd",
+        "2a51293f",
+        "9844f60c",
+        "1b5ae365",
+        "60acd2ef",
+        "6b1617f1"
+      ],
+      "status": "assembled-source",
+      "blocked_on": [
+        "ALL 9 task-12 rows ASSEMBLED in faa4f71a (6b1617f1 IN the candidate); source-complete, ZERO executed",
+        "row 16 accessor PUBLISHED at 68dd30bf; consumer AUTHORED, unrun"
+      ],
+      "publication_vs_reachability": "CHAIN COMPLETE IN SOURCE (unexecuted): core 2a51293f PUBLISHED the retained/bind API; core 1b5ae365 made it REACHABLE from the extension bus (session installs its own retention subscription on the runner bus listening on the ERASED Arc<dyn Any+Send+Sync> channel); t12 6b1617f1 makes the PRODUCER emit exactly that erased payload (emit_native::<Arc<dyn Any+Send+Sync>>) so the subscription catches it. Causal tests AUTHORED: lifecycle_registration::session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe and core agent_session::tests::an_extension_bus_publication_reaches_the_session_snapshot_and_a_late_bind. All 9 rows source-complete, ZERO executed; verifier must NOT treat as green.",
+      "awaited_executed_tests": "Task12 consumer causal integration + row16 consumer; see awaited_executed_tests",
+      "packages": [
+        "maho-server",
+        "maho-ext-mcp",
+        "maho-core"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-12.md",
+        "server QA log"
+      ],
+      "proof": "unrun",
+      "note": "All 9 task-12 consumer rows (10/11/12/13/16/17/25/53/710) are SOURCE-COMPLETE at 6b1617f1; the MCP producer emits the erased Arc<dyn Any+Send+Sync> payload matching core 1b5ae365, closing row 25. Row 16: accessor AgentSession::loaded_skills() PUBLISHED at core 68dd30bf (test agent_session::tests::loaded_skills_returns_the_session_snapshot_with_diagnostics); consumer AUTHORED (app_server_skills::loaded_thread_cwd_uses_its_live_session_skills_and_falls_back_only_when_absent), unrun. ZERO executed. See REQUIREMENT-MAP.md §G.3",
+      "removal_note": "The app-server and its maho-server app_server_* / maho-cli app_server_entry tests were removed in bc656b3ec (fix(cli): remove obsolete app-server support); scenarios.server was dropped and the corresponding server_row_manifest rows are approved-exclusions naming that commit. Remaining coverage: maho-server server_router/server_unix/server_listener/server_testing/sqlite_repo, maho-ext-mcp lifecycle_registration, maho-core lib."
+    },
+    {
+      "id": "G10",
+      "kind": "gap",
+      "title": "config-watch 9-case + ulw-loop coordinator",
+      "owner_tasks": [
+        "13"
+      ],
+      "source_commits": [
+        "f24daa87",
+        "2e48ac8f",
+        "cfc5e1c1",
+        "34b308bd",
+        "5385bfbe",
+        "b3ba43d8"
+      ],
+      "status": "merged-source",
+      "packages": [],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-13.md"
+      ],
+      "proof": "unrun",
+      "removed_packages": [
+        "maho-omo-config-watch",
+        "maho-omo-ulw-loop"
+      ],
+      "removal_note": "Every package and test this requirement named was removed in 973103fe7 (chore: finish MIT-only profile and land full code-review fixes), which removed the SUL maho-omo crates; no required test remains."
+    },
+    {
+      "id": "G11",
+      "kind": "gap",
+      "title": "builtin parity (btw/imagegen/openai-image-gen/builtin-loose) + herdr/reasoning",
+      "owner_tasks": [
+        "14",
+        "15"
+      ],
+      "source_commits": [
+        "411d32c5",
+        "72cf1d11",
+        "1091b69e",
+        "d0be9eca",
+        "37654edc",
+        "e158483d",
+        "20c283a0",
+        "4bb9a1db",
+        "b43db3a9",
+        "a9b8fb6e",
+        "74941a15",
+        "dd41d220",
+        "b0c6a5d3",
+        "f781d878",
+        "3b9331d1",
+        "249e3efe",
+        "42e5e483",
+        "0a63a19f",
+        "92035e5c",
+        "151fcef1"
+      ],
+      "status": "assembled-source",
+      "packages": [
+        "maho-ext-btw",
+        "maho-ext-builtin-loose",
+        "maho-ext-imagegen",
+        "maho-ext-openai-image-gen",
+        "maho-ext-herdr",
+        "maho-ext-reasoning"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "E/task-14.md",
+        "E/task-15.md"
+      ],
+      "proof": "unrun",
+      "partial_rows": [
+        "generate-image-extension 15/15",
+        "imagegen-arbitration 6/6",
+        "btw-side-query 19/20"
+      ],
+      "note": "t14 3b9331d1 and t15 80bada29 are ASSEMBLED in faa4f71a; the 3 rows are source-complete (tests present) and marked partial pending the assembled RUN only, NOT missing source; no maho-ext-mcp overlap"
+    },
+    {
+      "id": "G12",
+      "kind": "gap",
+      "title": "SDK/internal receipts + empty-export closure",
+      "owner_tasks": [
+        "16",
+        "17"
+      ],
+      "source_commits": [
+        "c360676f",
+        "871093b5",
+        "89e7b5d3",
+        "19b65d0e",
+        "dbd4128c",
+        "78be393c",
+        "c4d863f0",
+        "1bb78750",
+        "14d03c18",
+        "351dcf57",
+        "abe9b992",
+        "8f57138c",
+        "4ddc9f90",
+        "22d58982",
+        "2a51293f",
+        "9844f60c",
+        "5f88f7ca"
+      ],
+      "status": "assembled-source",
+      "blocked_on": [
+        "AI cancellation + MCP chain ASSEMBLED in faa4f71a (1b5ae365/2a51293f/22d58982/abe9b992 IN candidate); ZERO executed",
+        "t16 llama e08380bf ASSEMBLED at 97ecda70 (ui.ts/huggingface.ts/index.ts PORTED; 27 inline tests AUTHORED); ZERO executed"
+      ],
+      "awaited_executed_tests": "AI cancellation execution on the assembled SHA; see awaited_executed_tests",
+      "packages": [
+        "maho-core",
+        "maho-agent",
+        "maho-ext-api",
+        "maho-ai",
+        "maho-test-support"
+      ],
+      "scenarios": [
+        "registry"
+      ],
+      "artifacts": [
+        "SDK-RECEIPTS.md",
+        "E/task-16.md",
+        "E/task-16-ai-cancel.md"
+      ],
+      "proof": "unrun",
+      "note": "abe9b992 is the corrected drive final: both drive regressions now build through create_agent_harness_with_options (real constructor populates Config<()>.tools + typed ToolRunner), tempfile dev-dep, and the abort test asserts auth-resolved request options (signal + api_key). It SUPERSEDES the 351dcf57 regression, which hand-assigned the lane tool_runner (immutable Arc = compile error) and bypassed the constructor. 8f57138c published the maho-ai deferred-cancellation surface, 4ddc9f90 forwards it through ComposedProvider, 22d58982 connects Lane::cancel_deferred, and 2a51293f/9844f60c deliver the MCP retained/bind/publish API (retained cleared on dispose; handler must not re-enter bind/publish). Source wiring resolved; execution awaited."
+    },
+    {
+      "id": "REDRAW-SEAM",
+      "kind": "gap",
+      "title": "ExtensionUi::request_render repaint seam (owner65)",
+      "owner_tasks": [
+        "16"
+      ],
+      "source_commits": [
+        "9263499e"
+      ],
+      "status": "assembled-source",
+      "blocked_on": [
+        "production reachability ASSEMBLED at f771a751 (9263499e merged conflict-free; the 3 regressions are present)",
+        "NOT yet source-ready; execution unrun"
+      ],
+      "awaited_executed_tests": "REDRAW-SEAM execution on the assembled SHA; see awaited_executed_tests",
+      "packages": [
+        "maho-ext-api",
+        "maho-interactive"
+      ],
+      "scenarios": [
+        "tui"
+      ],
+      "artifacts": [
+        "E/task-16.md",
+        "task-16-extension-ui-repaint-receipt.md"
+      ],
+      "proof": "unrun",
+      "note": "9263499e (5 files) adds Send-safe ExtensionUi::request_render() -> Result<(), ExtensionFailure> (ext-api default reports the unavailable capability) and the native WidgetFrame enqueue in maho-interactive (interactive_extension_ui.rs). REQUIRED tests AUTHORED, unexecuted: maho-interactive/extension_ui_repaint::{request_render_from_worker_thread_enqueues_exactly_one_widget_frame, request_render_on_closed_channel_reports_closure}; maho-ext-api/contracts::extension_ui_default_request_render_reports_unavailable_capability. The llama CONSUMER of this seam remains PENDING task 16. Source-only, ZERO executed; verifier must NOT treat as green."
+    },
+    {
+      "id": "G13",
+      "kind": "gap",
+      "title": "evidence provenance + lost raw log",
+      "owner_tasks": [
+        "17",
+        "18",
+        "19"
+      ],
+      "source_commits": [],
+      "status": "unrun",
+      "packages": [],
+      "scenarios": [],
+      "artifacts": [
+        "preserved e57e1bd2 logs",
+        "loss provenance"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "G14",
+      "kind": "gap",
+      "title": "assembled gate + authorized integration",
+      "owner_tasks": [
+        "19",
+        "20"
+      ],
+      "source_commits": [],
+      "status": "not-started",
+      "packages": [
+        "workspace"
+      ],
+      "scenarios": [
+        "all"
+      ],
+      "artifacts": [
+        "nextest.log",
+        "clippy.log",
+        "build.log",
+        "parity.log",
+        "qa.log",
+        "F1-F4.md",
+        "IS-6-post-integration.md"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-1",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "1",
+        "18",
+        "19"
+      ],
+      "status": "unrun",
+      "scenarios": [
+        "tui"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-2",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "2",
+        "3",
+        "18",
+        "19"
+      ],
+      "status": "unrun",
+      "scenarios": [
+        "theme",
+        "install"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-3",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "4",
+        "5",
+        "6",
+        "7",
+        "19"
+      ],
+      "status": "unrun",
+      "scenarios": [],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-4",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "19"
+      ],
+      "status": "unrun",
+      "scenarios": [],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-5",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "17",
+        "18",
+        "19",
+        "F1",
+        "F2",
+        "F3",
+        "F4"
+      ],
+      "status": "unrun",
+      "scenarios": [
+        "all"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "IS-6",
+      "kind": "ideal_state",
+      "owner_tasks": [
+        "17",
+        "20"
+      ],
+      "status": "unrun",
+      "scenarios": [],
+      "proof": "unrun"
+    },
+    {
+      "id": "SDK-NATIVE-SESSION",
+      "kind": "sdk",
+      "title": "NativeSession seam + 4 required tests",
+      "owner_tasks": [
+        "16"
+      ],
+      "source_commits": [
+        "5f88f7ca",
+        "ccab9621",
+        "6e1973a0",
+        "c4d863f0"
+      ],
+      "status": "assembled-source",
+      "packages": [
+        "maho-test-support"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "SDK-RECEIPTS.md §2"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "SDK-ROW10-14",
+      "kind": "sdk",
+      "title": "foundation/branch56 rows 1-14",
+      "owner_tasks": [
+        "16"
+      ],
+      "status": "pending",
+      "packages": [
+        "maho-core",
+        "maho-agent"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "SDK-RECEIPTS.md §1"
+      ],
+      "proof": "unrun"
+    },
+    {
+      "id": "PARSE-HIDDEN-ROW",
+      "kind": "verifier_negative",
+      "title": "parser rejects table split by intra-table blank line with rows after it",
+      "owner_tasks": [
+        "18"
+      ],
+      "status": "pending",
+      "packages": [
+        "tools"
+      ],
+      "scenarios": [],
+      "artifacts": [
+        "verify-session2-residual.mjs --self-test fixture"
+      ],
+      "proof": "unrun",
+      "note": "guards the Task 8 blank@line-88 defect; a hidden row MUST fail"
+    }
+  ],
+  "unresolved": [
+    {
+      "id": "IsInContentFullscreen",
+      "kind": "unresolved-literal",
+      "status": "unresolved",
+      "record": "mandated",
+      "disposition": "accepted-unresolved",
+      "note": "MANDATED TRUTHFUL RECORD (approved plan task 17: Record IsInContentFullscreen literal unresolved (not found) separately from actual implemented fullscreen). grep -rn IsInContentFullscreen over /home/indo/code/senpi, /home/indo/code/oh-my-openagent and candidate crates/ returns ZERO hits; the identifier appears only in the plan/handoff as an opaque original handoff identifier; no contextual use located. This is a HISTORICAL/LITERAL provenance record, NOT a required current behavior and NOT a blocking scope: the plan explicitly mandates recording it, and plan line 53s exclusion ban targets invented N/A for REAL behavior, not this literal. It must never be equated with the implemented fullscreen mode (senpi cli/args.ts --tui-mode regular|fullscreen + FullscreenExitOutput; native settings_selector.rs TuiMode::Regular|Fullscreen; maho-tui/src/alt_screen_search.rs), whose proof is the tui scenario at 3 geometries x regular+fullscreen."
+    },
+    {
+      "id": "recovery-nextest.log",
+      "kind": "lost-raw-log",
+      "status": "unrecoverable",
+      "record": "mandated",
+      "disposition": "accepted-exclusion",
+      "note": "MANDATED HISTORICAL PROVENANCE (approved plan line 58: the overwritten original recovery-nextest.log is lost, never reconstructed as equivalent proof). Overwritten during the earlier recovery wave and UNRECOVERABLE; NOT reconstructed and no equivalent invented. This is a HISTORICAL LOSS record, NOT a required current behavior and NOT a missing new-candidate verification: fresh gate proof is produced on the new SHA, and the frozen e57e1bd2 logs stand in as provenance only. Not a blocking scope."
+    },
+    {
+      "id": "provider-image-correction",
+      "kind": "resolved-in-candidate",
+      "status": "resolved-equivalent",
+      "record": "resolved",
+      "disposition": "resolved",
+      "branch": "resume/provider-image-correction",
+      "tip": "892c30d0",
+      "note": "NARROWED CONTRACT (reconciled 2026-10-05, empirical). 892c30d0 is docs-only (60-line lane29 warm-cache handoff); its real code commits are bf06bcfe (await provider payload/response hooks) and 2ec1d51b (settle image responses before callbacks outside retry). The candidate ALREADY contains the equivalent behavior: apply_payload_hook/apply_response_hook (candidate f2cbde04). The two causal test files are BYTE-IDENTICAL between this worktree and 892c30d0: crates/maho-ai/tests/provider_async_hooks.rs (sha256 4f6ddff684ac756ce6962b3b6be589da5f4776ed49ccb1df6308906e69a36608) and crates/maho-ai/tests/independent_image_boundary.rs (sha256 3a1fd31f22050fe57293f339f4d7527a2608c2a0545b37d5afeb8f9bf50a528e). They are TRACKED and SCHEDULED/REQUIRED by the manifest's execution_coverage.required_tests (scheduled for the workspace nextest gate); execution is UNRUN on the new candidate - the only executed gate (5163edcf) FAILED with build exit 101, so 0/207 tests ran. The disposition is EQUIVALENCE BY SOURCE (byte-identical causal test files), NOT executed proof; no separate integration or user decision is required. The earlier note faux.rs identical is stale (candidate faux.rs evolved as a superset); the causal proof rests on the two identical test files. Residual: the only place provider-image appears is the HANDOFF merge-order row (provider | correct-provider-images | resume/provider-image-correction | 892c30d0 | 0) - a merge-order entry, not a plan todo; no plan task names provider-image, so there is NO uncovered behavior to block."
+    }
+  ],
+  "empty_lib_exports": {
+    "note": "main 45987f13 has 29 one-byte src/lib.rs; candidate e57e1bd2 and current assembly 5163edcf have exactly 1 remaining. 28 were filled by the session-1/residual merges already in the candidate.",
+    "remaining": [],
+    "resolved_in_candidate_examples": [
+      {
+        "path": "crates/omo/maho-omo/src/lib.rs",
+        "size_bytes": 1709,
+        "exports": "pub mod capture/component_list/compose/coordinator/entry/logger/provisioning/runtime/scheduler/tool_hook_status/task_coordinator + re-exports"
+      },
+      {
+        "path": "crates/maho-server/src/lib.rs",
+        "size_bytes": 86,
+        "exports": "pub mod protocol/client/server/app_server/sqlite"
+      },
+      {
+        "path": "crates/omo/components/maho-omo-memory/src/lib.rs",
+        "size_bytes": 1869,
+        "exports": "pub mod binding/capabilities/composition/context/dream_*/engine_session/identity_runtime/index/journal_wiring/... + palace/commands"
+      },
+      {
+        "path": "crates/builtins/maho-ext-goal/src/lib.rs",
+        "size_bytes": 1478
+      },
+      {
+        "path": "crates/extensions/maho-ext-omo-zcode-oauth/src/lib.rs",
+        "size_bytes": 129
+      }
+    ],
+    "removal_note": "The only recorded empty lib, crates/extensions/maho-ext-quiet-model-profile, was deleted in 37aff5365 (chore(mit): drop maho-ext-quiet-model-profile); no workspace member has an empty src/lib.rs."
+  },
+  "not_started": [
+    {
+      "id": "task-19",
+      "kind": "task",
+      "note": "assembled gate; runs before F1-F4 and task 20"
+    },
+    {
+      "id": "task-20",
+      "kind": "task",
+      "note": "ONLY this step needs fresh explicit user main-merge authorization (F1-F4 do not)"
+    },
+    {
+      "id": "F1",
+      "kind": "review",
+      "note": "read-only readiness review; runs AFTER gate 19 and BEFORE task 20; NO approval needed to start"
+    },
+    {
+      "id": "F2",
+      "kind": "review",
+      "note": "read-only readiness review; after 19, before 20; no approval needed"
+    },
+    {
+      "id": "F3",
+      "kind": "review",
+      "note": "read-only readiness review; after 19, before 20; no approval needed"
+    },
+    {
+      "id": "F4",
+      "kind": "review",
+      "note": "read-only readiness review; after 19, before 20; no approval needed"
+    }
+  ],
+  "assembled_source_scopes": [
+    {
+      "id": "task-8",
+      "kind": "task",
+      "verified_ancestor": "0f943c4a",
+      "note": "RECONCILED 2026-10-05: the task-8 ledger fix (blank@line-88 removed, 143 rows parse) is a VERIFIED ancestor of gate HEAD 5163edcf. REMOVED from not_started because source IS assembled (not-started = no source exists). No row promoted to done; the ledger's execution proof is still unrun."
+    },
+    {
+      "id": "task-18",
+      "kind": "task",
+      "verified_ancestor": "89b1223a/4f14d2e7",
+      "note": "RECONCILED 2026-10-05: the QA harness/verifier/gate-runner source is a VERIFIED ancestor of gate HEAD 5163edcf. REMOVED from not_started because source IS assembled. source_ready true; can_green false until the gate executes on the new SHA."
+    }
+  ],
+  "server_row_manifest": {
+    "note": "Per-row source/test/scenario manifest for the accepted task-12 server partials (maho-server + the MCP extension). EVERY row is source-only, proof=unrun: a source inventory, NOT executed coverage. status is the task-12 classification; the nine previously in_progress rows (10,11,12,13,16,17,25,710,53) were resumed to SOURCE-COMPLETE. required_tests lists the exact (package,target,test) triples, linked into execution_coverage.required_tests so validateNextest proves them PASS; [] means approved-exclusion only. NOTE (2026-10-05): all ten previously-empty rows are filled (10,710,12,13,37,39,40,45,53,42); rows 1/2/3 are the only approved-exclusions; target/fn mismatches corrected (row 11, row 25). T12B FOLD (934d5f87, merged 5c73dda4): rows 37/45 GENUINE gaps now IMPLEMENTED (app_server_websocket_auth::managed_token_receipt_is_written_through_the_injected_stderr_seam; server_testing::native_server_aggregates_owned_listeners_and_reports_errors_to_the_observer; server_listener::server_start_rolls_back_already_started_listeners_on_failure); rows 6/32/39/40 STALE-with-evidence (row 32 gained app_server_turn_runtime::logged_items_are_returned_as_json_for_the_matching_turn_only; row 6 cites maho-cli::app_server_entry::shutdown_escalates_from_graceful_to_forced; row 40 cites app_server_core::initialized_core_routes_user_input_responses_and_reports_unknown_ids). UB1 runtime MCP inventory now covered by app_server_goal_handlers::runtime_registers_a_per_thread_mcp_inventory_on_thread_start; UB2 bus-wire regression AUTHORED (app_server_goal_event::session_bus_store_changed_event_reaches_the_bound_goal_delivery_and_queues_a_continuation); UB3 source-closed. CURRENT state (2026-10-05): the UB1 runner-bound UI rebind is SOURCE-CLOSED (9c23841a+b2a32b7e, merged 59751393) - the earlier \"Remaining open blocker: UB1 runner-bound UI rebind only\" line was the HISTORICAL pre-t12b state and is SUPERSEDED; rows 10/12/13 carry the SOURCE-CLOSED note (runtime_rebinds_the_connection_ui_into_the_session_runner_on_thread_{start,resume,loaded_thread_resume,fork} + runtime_binds_distinct_ui_contexts_per_owning_thread). NO source blocker remains on any server row. ALL rows remain proof=unrun (source-complete; execution pending the new assembled gate).",
+    "rows": [
+      {
+        "id": 1,
+        "ts": "chord/services/wire.ts",
+        "module": "client/service_wire.rs",
+        "status": "approved-exclusion",
+        "targets": [],
+        "tests": [],
+        "required_tests": [],
+        "proof": "unrun"
+      },
+      {
+        "id": 2,
+        "ts": "chord/services/state-codec.ts",
+        "module": "client/service_wire.rs",
+        "status": "approved-exclusion",
+        "targets": [],
+        "tests": [],
+        "required_tests": [],
+        "proof": "unrun"
+      },
+      {
+        "id": 3,
+        "ts": "chord/delta/index.ts",
+        "module": "client/service_wire.rs",
+        "status": "approved-exclusion",
+        "targets": [],
+        "tests": [],
+        "required_tests": [],
+        "proof": "unrun"
+      },
+      {
+        "id": 4,
+        "ts": "daemon/probe.ts",
+        "module": "daemon_probe.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_daemon_probe"
+        ],
+        "tests": [
+          "settings_and_cleanup_use_real_files_and_propagate_io_failures",
+          "initialize_requires_numeric_correlated_id_and_string_user_agent"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module daemon_probe.rs and its tests (app_server_daemon_probe) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 5,
+        "ts": "daemon/process.ts",
+        "module": "daemon_process.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_daemon_process"
+        ],
+        "tests": [
+          "identity_guard_matches_current_process_and_never_signals_mismatched_child"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "Historical Windows identity-probe exclusion; the Linux probe test app_server_daemon_process was removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support)."
+      },
+      {
+        "id": 6,
+        "ts": "app-server/index.ts",
+        "module": "index.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_daemon"
+        ],
+        "tests": [
+          "mode_startup_failure_disposes_loaded_native_sessions"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "STALE-with-evidence (t12b 934d5f87): second-signal escalation is delivered in the CLI entry (crates/maho-cli/src/cli/app_server.rs ShutdownSignals/SignalEscalation); proven by maho-cli::app_server_entry::shutdown_escalates_from_graceful_to_forced. UNRUN.",
+        "reason": "App-server module index.rs and its tests (app_server_daemon) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 7,
+        "ts": "protocol/base.ts",
+        "module": "protocol/base.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_protocol_facade"
+        ],
+        "tests": [
+          "optional_nonnull_facade_fields_reject_null_but_allow_omission"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module protocol/base.rs and its tests (app_server_protocol_facade) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 8,
+        "ts": "protocol/catalogs.ts",
+        "module": "protocol/catalogs.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_protocol_facade"
+        ],
+        "tests": [
+          "optional_nonnull_facade_fields_reject_null_but_allow_omission"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module protocol/catalogs.rs and its tests (app_server_protocol_facade) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 9,
+        "ts": "protocol/config.ts",
+        "module": "protocol/config.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_protocol_facade"
+        ],
+        "tests": [
+          "optional_nonnull_facade_fields_reject_null_but_allow_omission"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module protocol/config.rs and its tests (app_server_protocol_facade) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 10,
+        "ts": "runtime.ts",
+        "module": "runtime.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_core"
+        ],
+        "tests": [
+          "runtime_subscribes_to_provider_account_events_and_unsubscribes_on_dispose",
+          "initialized_core_routes_user_input_responses_and_reports_unknown_ids"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": " UB1 SOURCE-CLOSED (9c23841a+b2a32b7e, merged 59751393): explicit runner-bound UI rebind now proven on ALL paths via app_server_goal_handlers::{runtime_rebinds_the_connection_ui_into_the_session_runner_on_thread_start, ..._on_thread_resume, ..._on_loaded_thread_resume, ..._on_thread_fork} + runtime_binds_distinct_ui_contexts_per_owning_thread; each uses a pre-trigger Notify anchor (no sleep/poll). UNRUN.",
+        "reason": "App-server module runtime.rs and its tests (app_server_core) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 710,
+        "ts": "threads/goal-handlers.ts",
+        "module": "goal_handlers.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_goal_event",
+          "app_server_goal_handlers"
+        ],
+        "tests": [
+          "goal_set_get_clear_roundtrip_and_response_precedes_notification",
+          "goal_set_updates_status_and_budget_and_rejects_unknown_thread_without_state_change",
+          "invalid_status_transition_leaves_persisted_goal_unchanged",
+          "typed_goal_event_observes_owning_thread_context_and_gates_on_active_status"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "First three fns are app_server_goal_handlers.rs (set/get/clear roundtrip + response-before-notification; status/budget update + unknown-thread rejection; invalid-transition state preservation = 37.md rust_tests=4 incl. the boundary); the fourth is app_server_goal_event.rs::typed_goal_event_observes_owning_thread_context_and_gates_on_active_status, which drives GoalRuntime::store_changed_with_context — the exact function the builtin goal consumer invokes. The consumer is IMPLEMENTED (maho-ext-goal/src/delivery.rs::GoalDelivery::subscribe handles GOAL_STORE_CHANGED_EVENT -> store_changed_with_context + queue(SessionStart), installed via the extension.rs SessionStart handler), NOT missing; delivery::tests::concurrent_admission_delivers_once_and_records_before_followup covers the queue/admission path. Only TEST GAP: the subscribe wiring itself (SessionStart installing the bus handler) has no direct unit test. UNRUN. UB2 (t12b 934d5f87): the real bus-wire regression is AUTHORED - app_server_goal_event::session_bus_store_changed_event_reaches_the_bound_goal_delivery_and_queues_a_continuation; UNRUN.",
+        "reason": "App-server module goal_handlers.rs and its tests (app_server_goal_event, app_server_goal_handlers) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 11,
+        "ts": "server/account.ts",
+        "module": "account.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_account"
+        ],
+        "tests": [
+          "account_methods_validate_inputs_and_preserve_correlated_errors",
+          "account_read_uses_native_stored_credentials"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "Corrected target/fn mismatch: the previously-cited runtime_subscribes_to_provider_account_events_and_unsubscribes_on_dispose lives in app_server_core.rs (runtime.ts, row 10), NOT app_server_account.rs. account.ts's own behavior is proven by the two app_server_account.rs fns (input validation + correlated errors; native stored-credential read). The provider-account event subscription is row 10. UNRUN.",
+        "reason": "App-server module account.rs and its tests (app_server_account) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 12,
+        "ts": "server/approval-ui-context.ts",
+        "module": "approval_ui_context.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_approval_ui_context"
+        ],
+        "tests": [
+          "permission_selection_maps_wire_decision_and_preserves_feedback_for_next_input",
+          "app_server_ui_retains_editor_and_tool_expansion_state_without_theme_mutation"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": " UB1 SOURCE-CLOSED (9c23841a+b2a32b7e, merged 59751393): explicit runner-bound UI rebind now proven on ALL paths via app_server_goal_handlers::{runtime_rebinds_the_connection_ui_into_the_session_runner_on_thread_start, ..._on_thread_resume, ..._on_loaded_thread_resume, ..._on_thread_fork} + runtime_binds_distinct_ui_contexts_per_owning_thread; each uses a pre-trigger Notify anchor (no sleep/poll). UNRUN.",
+        "reason": "App-server module approval_ui_context.rs and its tests (app_server_approval_ui_context) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 13,
+        "ts": "server/catalogs.ts",
+        "module": "catalogs.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_catalogs"
+        ],
+        "tests": [
+          "catalogs_validate_scoped_cursor_and_safe_integer_limits"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": " UB1 SOURCE-CLOSED (9c23841a+b2a32b7e, merged 59751393): explicit runner-bound UI rebind now proven on ALL paths via app_server_goal_handlers::{runtime_rebinds_the_connection_ui_into_the_session_runner_on_thread_start, ..._on_thread_resume, ..._on_loaded_thread_resume, ..._on_thread_fork} + runtime_binds_distinct_ui_contexts_per_owning_thread; each uses a pre-trigger Notify anchor (no sleep/poll). UNRUN.",
+        "reason": "App-server module catalogs.rs and its tests (app_server_catalogs) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 14,
+        "ts": "server/model-list.ts",
+        "module": "model_list.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_model_list"
+        ],
+        "tests": [
+          "model_pagination_filters_hidden_before_cursor_and_rejects_invalid_scope"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module model_list.rs and its tests (app_server_model_list) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 15,
+        "ts": "server/server-core.ts",
+        "module": "server_core.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_core"
+        ],
+        "tests": [
+          "initialize_dispatch_correlates_errors_and_gates_notifications"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module server_core.rs and its tests (app_server_core) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 16,
+        "ts": "server/skills.ts",
+        "module": "skills.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_skills"
+        ],
+        "tests": [
+          "loaded_thread_cwd_uses_its_live_session_skills_and_falls_back_only_when_absent"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module skills.rs and its tests (app_server_skills) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 17,
+        "ts": "server/user-input-bridge.ts",
+        "module": "user_input_bridge.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_core"
+        ],
+        "tests": [
+          "initialized_core_routes_user_input_responses_and_reports_unknown_ids"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module user_input_bridge.rs and its tests (app_server_core) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 18,
+        "ts": "handler-params.ts",
+        "module": "handler_params.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_js_semantics"
+        ],
+        "tests": [
+          "cursor_number_roundtrips_and_matches_parse_int_semantics"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module handler_params.rs and its tests (app_server_js_semantics) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 19,
+        "ts": "history.ts",
+        "module": "history_handlers.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_history",
+          "app_server_wire_history"
+        ],
+        "tests": [
+          "persisted_history_contains_only_user_messages_and_preserves_image_inputs",
+          "unloaded_history_reads_disk_without_creating_a_native_session"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module history_handlers.rs and its tests (app_server_history, app_server_wire_history) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 20,
+        "ts": "list-handlers.ts",
+        "module": "list_handlers.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_registry_listing",
+          "app_server_js_semantics"
+        ],
+        "tests": [
+          "cursor_decoding_preserves_node_decimal_prefix_and_urlsafe_base64",
+          "cursor_number_roundtrips_and_matches_parse_int_semantics"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module list_handlers.rs and its tests (app_server_registry_listing, app_server_js_semantics) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 21,
+        "ts": "metadata-handlers.ts",
+        "module": "metadata_handlers.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_metadata_state"
+        ],
+        "tests": [
+          "git_info_merge_distinguishes_omitted_fields_and_explicit_null"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module metadata_handlers.rs and its tests (app_server_metadata_state) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 22,
+        "ts": "projection-wire-items.ts",
+        "module": "projection_wire_items.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_projection_wire_items"
+        ],
+        "tests": [
+          "output_cap_preserves_utf8_and_tool_classification_obeys_mcp_prefix",
+          "tool_items_preserve_wire_nulls_and_terminal_status"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module projection_wire_items.rs and its tests (app_server_projection_wire_items) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 23,
+        "ts": "projection.ts",
+        "module": "projection.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_projection"
+        ],
+        "tests": [
+          "assistant_done_does_not_finish_pending_tool_and_turn_finalize_is_idempotent"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module projection.rs and its tests (app_server_projection) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 24,
+        "ts": "registry-listing.ts",
+        "module": "registry_listing.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_registry_listing"
+        ],
+        "tests": [
+          "threads_sort_by_parsed_updated_at_and_locale_id_tiebreak"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module registry_listing.rs and its tests (app_server_registry_listing) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 25,
+        "ts": "registry.ts",
+        "module": "thread_registry.rs",
+        "status": "source-complete",
+        "targets": [
+          "app_server_fork"
+        ],
+        "tests": [
+          "fork_copies_history_into_a_new_persisted_session_referencing_the_source",
+          "session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-ext-mcp",
+            "target": "lifecycle_registration",
+            "test": "session_start_attach_publishes_live_mcp_status_to_the_bound_subscriber_and_stops_after_unsubscribe"
+          }
+        ],
+        "proof": "unrun",
+        "note": "Corrected target: 'lifecycle_registration' is NOT a maho-server test file; the MCP-status fn lives in crates/builtins/maho-ext-mcp/tests/lifecycle_registration.rs (cross-crate). The in-crate fork behavior is app_server_fork.rs::fork_copies_history_into_a_new_persisted_session_referencing_the_source; registry adapter registration/removal + late-adapter replay = the maho-ext-mcp lifecycle_registration fn. UNRUN."
+      },
+      {
+        "id": 26,
+        "ts": "search-cache.ts",
+        "module": "search_cache.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_search_cache"
+        ],
+        "tests": [
+          "parser_accepts_non_rfc3339_session_timestamps",
+          "cache_invalidates_submillisecond_file_modification"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module search_cache.rs and its tests (app_server_search_cache) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 27,
+        "ts": "search-occurrences.ts",
+        "module": "search_occurrences.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_search_occurrences"
+        ],
+        "tests": [
+          "occurrence_search_uses_visible_messages_markdown_and_utf16_ranges"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module search_occurrences.rs and its tests (app_server_search_occurrences) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 28,
+        "ts": "search-params.ts",
+        "module": "search_params.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_js_semantics",
+          "app_server_search_params"
+        ],
+        "tests": [
+          "to_locale_lowercase_matches_default_unicode_case_conversion"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module search_params.rs and its tests (app_server_js_semantics, app_server_search_params) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 29,
+        "ts": "search.ts",
+        "module": "search.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_search"
+        ],
+        "tests": [
+          "search_orders_by_parsed_dates_including_non_rfc3339_forms"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module search.rs and its tests (app_server_search) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 30,
+        "ts": "settings-handlers.ts",
+        "module": "settings_handlers.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_daemon"
+        ],
+        "tests": [
+          "thread_settings_validate_before_mutation_and_respond_before_notification"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module settings_handlers.rs and its tests (app_server_daemon) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 31,
+        "ts": "turn-log.ts",
+        "module": "turn_log.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_turn_log"
+        ],
+        "tests": [
+          "duration_uses_non_rfc3339_date_parse"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module turn_log.rs and its tests (app_server_turn_log) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 32,
+        "ts": "turn-runtime.ts",
+        "module": "turn_runtime.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_turn_runtime"
+        ],
+        "tests": [
+          "terminal_turns_use_seconds_and_nullable_completion_fields"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "STALE-with-evidence (t12b 934d5f87): buildTurn/buildUserMessage/parseInput ported; non-JSON conversion N/A (Rust WireItem is serde_json::Map); the one uncovered read is now tested by app_server_turn_runtime::logged_items_are_returned_as_json_for_the_matching_turn_only. UNRUN.",
+        "reason": "App-server module turn_runtime.rs and its tests (app_server_turn_runtime) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 33,
+        "ts": "turns.ts",
+        "module": "turns.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_turn_terminal",
+          "app_server_daemon"
+        ],
+        "tests": [
+          "failed_turn_emits_error_before_completion_but_interrupted_turn_does_not",
+          "daemon_socket_faux_turn_detach_and_reattach_retains_transcript"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module turns.rs and its tests (app_server_turn_terminal, app_server_daemon) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 34,
+        "ts": "wire-thread.ts",
+        "module": "wire_thread.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_wire_history"
+        ],
+        "tests": [
+          "logged_turn_accepts_non_rfc3339_started_and_completed_at"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module wire_thread.rs and its tests (app_server_wire_history) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 35,
+        "ts": "transports/stdio.ts",
+        "module": "stdio.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_stdio"
+        ],
+        "tests": [
+          "shared_stdio_rejects_a_second_active_transport_and_restarts_after_close",
+          "shared_stdio_reports_eof_reason_once_and_cleans_up",
+          "explicit_shared_stdio_shutdown_removes_connection_without_input_eof",
+          "duplex_transport_orders_parse_error_initialize_and_final_unterminated_request"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module stdio.rs and its tests (app_server_stdio) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 36,
+        "ts": "transports/unix-socket.ts",
+        "module": "unix_socket.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_unix_socket"
+        ],
+        "tests": [
+          "unix_websocket_initializes_and_removes_socket_after_shutdown"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module unix_socket.rs and its tests (app_server_unix_socket) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 37,
+        "ts": "transports/websocket-auth.ts",
+        "module": "websocket_auth.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_websocket_auth"
+        ],
+        "tests": [
+          "bearer_auth_rejects_missing_wrong_case_and_blank_expected_tokens",
+          "managed_token_self_heals_blank_file_and_explicit_blank_file_fails_closed",
+          "token_file_trims_bom_but_preserves_next_line_character"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "3 fns = 37.md rust_tests=3: constant-time bearer auth, managed-token self-heal/blank fail-closed, exact JS trim. UNRUN. GENUINE gap now IMPLEMENTED (t12b 934d5f87): injectable stderr receipt seam (websocket_auth.rs TokenReceiptWriter + resolve_websocket_listener_auth_with_receipt); test app_server_websocket_auth::managed_token_receipt_is_written_through_the_injected_stderr_seam. UNRUN.",
+        "reason": "App-server module websocket_auth.rs and its tests (app_server_websocket_auth) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 38,
+        "ts": "transports/websocket-connection-handler.ts",
+        "module": "websocket_connection_handler.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_websocket"
+        ],
+        "tests": [
+          "websocket_real_handshake_and_text_initialize_remove_connection_on_close"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "reason": "App-server module websocket_connection_handler.rs and its tests (app_server_websocket) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 39,
+        "ts": "transports/websocket.ts",
+        "module": "websocket.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_websocket"
+        ],
+        "tests": [
+          "tcp_listener_initializes_client_and_releases_listening_port",
+          "tcp_listener_http_readiness_rejects_origin_before_path_and_does_not_require_auth",
+          "readiness_keeps_http_connection_for_pipelined_requests_and_consumes_body"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "3 fns (37.md rust_tests=1 counts only the single Rust file-level row; these three are the module behaviors in app_server_websocket.rs): IP-literal/TCP listener, HTTP readiness with origin rejection, and persistent HTTP connection (pipelined requests + body consumption). UNRUN. STALE-with-evidence (t12b 934d5f87): default auth resolution done in app_server/index.rs::run_mode; persistent HTTP covered by readiness_keeps_http_connection_for_pipelined_requests_and_consumes_body. UNRUN.",
+        "reason": "App-server module websocket.rs and its tests (app_server_websocket) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 40,
+        "ts": "turn-adapter.ts",
+        "module": "turn_adapter.rs",
+        "status": "approved-exclusion",
+        "targets": [
+          "app_server_turn_adapter"
+        ],
+        "tests": [
+          "input_adapter_normalizes_supported_wire_shapes_and_preserves_client_identity",
+          "invalid_input_adapter_shapes_are_rejected_before_thread_resolution"
+        ],
+        "required_tests": [],
+        "proof": "unrun",
+        "note": "2 fns = 37.md rust_tests=2: typed start/steer input normalization + interrupt boundary. The routed approval/user-input core + full session event adapter remain partial (unimplemented in this module). UNRUN. STALE-with-evidence (t12b 934d5f87): routed approval/user-input core = server_core.rs::receive (app_server_core::initialized_core_routes_user_input_responses_and_reports_unknown_ids), session adapter = turns.rs, list handler = list_handlers.rs; no duplication. UNRUN.",
+        "reason": "App-server module turn_adapter.rs and its tests (app_server_turn_adapter) were removed with the app-server in bc656b3ec (fix(cli): remove obsolete app-server support); no shipped code remains to cover."
+      },
+      {
+        "id": 41,
+        "ts": "server/connection.ts",
+        "module": "server/types.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_unix"
+        ],
+        "tests": [
+          "real_socket_handshake_and_service_request"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "real_socket_handshake_and_service_request"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 42,
+        "ts": "server/index.ts",
+        "module": "server/mod.rs",
+        "status": "done",
+        "targets": [
+          "server_unix",
+          "server_listener"
+        ],
+        "tests": [
+          "listener_shutdown_admits_all_closes_before_waiting_for_completion",
+          "listener_close_attempts_every_listener_even_after_failure",
+          "real_socket_handshake_and_service_request"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_listener",
+            "test": "listener_shutdown_admits_all_closes_before_waiting_for_completion"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_listener",
+            "test": "listener_close_attempts_every_listener_even_after_failure"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "real_socket_handshake_and_service_request"
+          }
+        ],
+        "proof": "unrun",
+        "note": "server/mod.rs is the module barrel (pub mod errors/listener/runtime/session_router/state_codec/types/unix/testing; pub use runtime::Server) with NO test of its own; the cited fns exercise the re-exported behavior: 2 server_listener.rs shutdown-aggregation fns + 1 server_unix.rs real socket handshake/service request. UNRUN."
+      },
+      {
+        "id": 43,
+        "ts": "server/server.ts",
+        "module": "server/server.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_listener",
+          "server_unix"
+        ],
+        "tests": [
+          "listener_shutdown_admits_all_closes_before_waiting_for_completion",
+          "listener_close_attempts_every_listener_even_after_failure"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_listener",
+            "test": "listener_shutdown_admits_all_closes_before_waiting_for_completion"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_listener",
+            "test": "listener_close_attempts_every_listener_even_after_failure"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 44,
+        "ts": "session-router.ts",
+        "module": "session_router.rs",
+        "status": "done",
+        "targets": [
+          "server_router"
+        ],
+        "tests": [
+          "concurrent_failed_open_shares_one_result_and_later_attach_retries",
+          "concurrent_clients_share_one_session_open",
+          "client_service_calls_run_concurrently_and_release_waits_for_them",
+          "terminated_handle_invalidates_hosted_session_and_releases_leases",
+          "stale_terminated_handle_cannot_invalidate_reopened_session",
+          "termination_releases_only_the_matched_handle_leases",
+          "cancelled_leader_releases_waiter_which_then_opens"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "concurrent_failed_open_shares_one_result_and_later_attach_retries"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "concurrent_clients_share_one_session_open"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "client_service_calls_run_concurrently_and_release_waits_for_them"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "terminated_handle_invalidates_hosted_session_and_releases_leases"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "stale_terminated_handle_cannot_invalidate_reopened_session"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "termination_releases_only_the_matched_handle_leases"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "cancelled_leader_releases_waiter_which_then_opens"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 45,
+        "ts": "testing/server.ts",
+        "module": "testing/server.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_testing"
+        ],
+        "tests": [
+          "testing_facades_drive_real_socket_attach_fragmentation_and_session_calls",
+          "testing_host_open_service_close_gates_and_release_failure_keep_native_lifetimes"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_testing",
+            "test": "testing_facades_drive_real_socket_attach_fragmentation_and_session_calls"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_testing",
+            "test": "testing_host_open_service_close_gates_and_release_failure_keep_native_lifetimes"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_testing",
+            "test": "native_server_aggregates_owned_listeners_and_reports_errors_to_the_observer"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_listener",
+            "test": "server_start_rolls_back_already_started_listeners_on_failure"
+          }
+        ],
+        "proof": "unrun",
+        "note": "2 fns exercise create_test_server/TestServerHost: real-socket attach/fragmentation/session calls and host open/service/close gates + release-failure native lifetimes (37.md rust_tests=1 counts one Rust row; listener options + onError remain partial via native Server aggregation). UNRUN. GENUINE gap now IMPLEMENTED (t12b 934d5f87): native Server listener aggregation + error observer (server.rs with_options/start/report_error; listener.rs start rollback; testing/server.rs listeners+on_error); tests server_testing::native_server_aggregates_owned_listeners_and_reports_errors_to_the_observer and server_listener::server_start_rolls_back_already_started_listeners_on_failure. UNRUN."
+      },
+      {
+        "id": 46,
+        "ts": "transports/unix/index.ts",
+        "module": "server/unix.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_unix"
+        ],
+        "tests": [
+          "listener_options_validate_before_publication_and_apply_mode"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "listener_options_validate_before_publication_and_apply_mode"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 47,
+        "ts": "transports/unix/listener.ts",
+        "module": "server/unix.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_unix"
+        ],
+        "tests": [
+          "preserves_replacement_socket_on_shutdown",
+          "real_socket_handshake_and_service_request"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "preserves_replacement_socket_on_shutdown"
+          },
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "real_socket_handshake_and_service_request"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 48,
+        "ts": "transports/unix/preset.ts",
+        "module": "server/unix.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_unix"
+        ],
+        "tests": [
+          "listener_creates_owner_only_parent_without_changing_existing_directory"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "listener_creates_owner_only_parent_without_changing_existing_directory"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 49,
+        "ts": "transports/unix/types.ts",
+        "module": "server/unix.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_unix"
+        ],
+        "tests": [
+          "listener_options_validate_before_publication_and_apply_mode"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_unix",
+            "test": "listener_options_validate_before_publication_and_apply_mode"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 50,
+        "ts": "server/types.ts",
+        "module": "server/types.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "server_router"
+        ],
+        "tests": [
+          "released_attachment_rejects_calls_and_releases_lease_only_once"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "server_router",
+            "test": "released_attachment_rejects_calls_and_releases_lease_only_once"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 51,
+        "ts": "sqlite/index.ts",
+        "module": "sqlite/mod.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "sqlite_repo"
+        ],
+        "tests": [
+          "repository_creates_reopens_forks_and_deletes_unicode_sessions"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "sqlite_repo",
+            "test": "repository_creates_reopens_forks_and_deletes_unicode_sessions"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 52,
+        "ts": "sqlite/repo.ts",
+        "module": "sqlite/repo.rs",
+        "status": "stale-with-test",
+        "targets": [
+          "sqlite_repo"
+        ],
+        "tests": [
+          "active_source_fork_uses_storage_connection_after_path_is_renamed",
+          "failed_fork_initialization_rolls_back_destination_and_allows_retry",
+          "shared_container_deletion_preserves_other_session"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "sqlite_repo",
+            "test": "active_source_fork_uses_storage_connection_after_path_is_renamed"
+          },
+          {
+            "package": "maho-server",
+            "target": "sqlite_repo",
+            "test": "failed_fork_initialization_rolls_back_destination_and_allows_retry"
+          },
+          {
+            "package": "maho-server",
+            "target": "sqlite_repo",
+            "test": "shared_container_deletion_preserves_other_session"
+          }
+        ],
+        "proof": "unrun"
+      },
+      {
+        "id": 53,
+        "ts": "sqlite/session.ts",
+        "module": "sqlite/repo.rs",
+        "status": "source-complete",
+        "targets": [
+          "sqlite_repo"
+        ],
+        "tests": [
+          "opened_sessions_use_the_admitted_read_facade_and_reject_reads_after_close"
+        ],
+        "required_tests": [
+          {
+            "package": "maho-server",
+            "target": "sqlite_repo",
+            "test": "opened_sessions_use_the_admitted_read_facade_and_reject_reads_after_close"
+          }
+        ],
+        "proof": "unrun",
+        "note": "1 fn: opened sessions use the admitted-read facade and reject reads after close (the pinned SqliteOpenSession lifecycle in sqlite/repo.rs; 37.md rust_tests=0, so this is the test the row needs - it does not pin the ts row's count). UNRUN."
+      }
+    ],
+    "uncovered_behavior": [],
+    "also_done_in_commit_1": [
+      692,
+      701,
+      704,
+      705,
+      711,
+      713,
+      739
+    ],
+    "removal_note": "Rows 4, 6-24, 26-40 and 710 covered app-server modules whose code and app_server_* tests were removed in bc656b3ec (fix(cli): remove obsolete app-server support); they are approved-exclusions with a reason naming that commit (row 5 keeps its historical exclusion; its Linux probe test went with the app-server too). Row 44's client_service_calls_serialize_on_one_attachment was renamed to client_service_calls_run_concurrently_and_release_waits_for_them in 466a438cb. scenarios.server was dropped: no residual-qa scenario drives a server surface."
+  }
+}

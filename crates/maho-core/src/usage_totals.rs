@@ -19,6 +19,21 @@ pub fn create_usage_totals() -> UsageTotals {
     UsageTotals::default()
 }
 
+/// Renders a cache-hit rate for display. `rate` is already a percentage in `0..=100`.
+///
+/// A rate that rounds up to a full 100 while the prompt was not entirely served from
+/// cache renders as `<100%`: a 99.96% turn is indistinguishable from a real full hit
+/// once rounded, and reporting it as `100%` reads as a broken calculation. Rates that
+/// are exactly 100 keep the plain form, so a genuinely fully-cached prompt still shows
+/// as `100%`.
+pub fn format_cache_hit_rate(rate: f64, decimals: usize) -> String {
+    let text = format!("{:.*}", decimals, rate);
+    if rate < 100.0 && text == format!("{:.*}", decimals, 100.0_f64) {
+        return "<100%".into();
+    }
+    format!("{text}%")
+}
+
 pub fn add_usage_to_totals(totals: &mut UsageTotals, usage: &Usage) {
     totals.input += usage.input as i64;
     totals.output += usage.output as i64;
@@ -166,6 +181,18 @@ mod tests {
     fn usage(input: u64, output: u64, total: f64) -> Value {
         json!({ "input": input, "output": output, "cacheRead": 0, "cacheWrite": 0, "totalTokens": input + output,
             "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": total } })
+    }
+
+    #[test]
+    fn cache_hit_rate_keeps_a_real_full_hit_and_marks_only_rounding_near_misses() {
+        assert_eq!(format_cache_hit_rate(100.0, 1), "100.0%");
+        assert_eq!(format_cache_hit_rate(100.0, 0), "100%");
+        assert_eq!(format_cache_hit_rate(99.96, 1), "<100%");
+        assert_eq!(format_cache_hit_rate(99.6, 0), "<100%");
+        assert_eq!(format_cache_hit_rate(99.94, 1), "99.9%");
+        assert_eq!(format_cache_hit_rate(99.4, 0), "99%");
+        assert_eq!(format_cache_hit_rate(0.0, 1), "0.0%");
+        assert_eq!(format_cache_hit_rate(42.26, 1), "42.3%");
     }
 
     #[test]

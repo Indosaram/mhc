@@ -9,7 +9,7 @@ const checks = [
 	["frontmatter name", /^---\nname: adversarial-plan\n/],
 	["frontmatter description", /\ndescription: .+\n/],
 	["1 child-session stop before team_create", /top-level session[\s\S]*child[\s\S]*Do not call `team_create`/],
-	["2 tools-absent stop message", /`team_create`, `task_send` and `team_delete`[\s\S]*If any is missing, stop/],
+	["2 tools-absent stop message", /`team_create`, `task_send` and `team_stop`[\s\S]*If any is missing, stop/],
 	["3 exactly one team_create + single deep-low retry", /Exactly one call[\s\S]*retry \*\*once\*\*[\s\S]*minus `evidence`/],
 	["4 gated rounds", /a round starts only when every expected reply/i],
 	["4 round-3 only own attacks", /\*\*only the attacks aimed at its own findings\*\*/],
@@ -20,7 +20,7 @@ const checks = [
 	["6 four obligations", /constraint holds[\s\S]*mitigation is attached[\s\S]*decision gate[\s\S]*success criteria/],
 	["6 full bundle in prompt", /INSIGHTS:\n<full insight bundle>/],
 	["7 plan shown unchanged + provenance line", /planner's output \*\*unchanged\*\*, preceded by one line/],
-	["8 team_delete force after planner", /Only after the planner has returned[\s\S]*"force": true/],
+	["8 team_stop after planner", /Only after the planner has returned[\s\S]*team_stop\(\{ "team": "adversarial-plan" \}\)/],
 	["roster ids", /`minimalist`[\s\S]*`breakage`[\s\S]*`evidence`[\s\S]*`structure`[\s\S]*`alternatives`/],
 	["no softening", /\*\*Do not soften it\*\*/],
 ];

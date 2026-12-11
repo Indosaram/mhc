@@ -290,7 +290,7 @@ fn usage_to(
     reason: &str,
     detail: &str,
 ) -> Result<i32, String> {
-    let help = USAGE.replace("{app}", &maho_core::config::app_name());
+    let help = USAGE.replace("{app}", &maho_core::config::app_command());
     writeln!(stderr, "{detail}\n{help}").map_err(|error| error.to_string())?;
     let payload = serde_json::json!({ "action": "error", "reason": reason, "detail": detail });
     writeln!(stdout, "{payload}").map_err(|error| error.to_string())?;
@@ -408,6 +408,13 @@ fn host_session_key_root_with(
 
 /// senpi `runHostSessionCommand`: one JSON line on stdout and the outcome's exit code.
 pub async fn run_host_session_command(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let help = USAGE
+            .replacen("usage:", "Usage:", 1)
+            .replace("{app}", &maho_core::config::app_command());
+        writeln!(std::io::stdout().lock(), "{help}").map_err(|error| error.to_string())?;
+        return Ok(0);
+    }
     let parsed = match parse_host_session_args(args) {
         Ok(parsed) => parsed,
         Err(detail) => return usage("usage", &detail),
@@ -579,6 +586,38 @@ mod tests {
                 }
             );
         }
+    }
+
+    // task-7b: the `held_session_refusal` remedy line prints `mhc host session close <session_ref>`
+    // with the session FILE PATH as `<session_ref>` (not a bare id); confirm that round-trips through
+    // this file's own `parse_host_session_args` into `HostSessionCommand::Close { reference: <path> }`,
+    // i.e. the remedy a user is told to run actually parses the way `close` expects.
+    #[test]
+    fn the_held_session_refusal_remedy_round_trips_through_close_parsing() {
+        use maho_core::foreign_session_holders::held_session_refusal;
+        use maho_core::session_holder_records::SessionHolder;
+
+        let session_ref = "/home/user/.omo/agent/sessions/work/sess-abc.jsonl";
+        let holders = [SessionHolder {
+            pid: 4242,
+            cwd: Some("/home/user/work".into()),
+            host_socket: None,
+            host_instance: None,
+        }];
+        let message = held_session_refusal(session_ref, &holders);
+        let remedy = format!("mhc host session close {session_ref}");
+        assert!(
+            message.contains(&remedy),
+            "remedy {remedy:?} missing from message {message:?}"
+        );
+
+        let parsed = parse_host_session_args(&argv(&["close", session_ref])).unwrap();
+        assert_eq!(
+            parsed.command,
+            HostSessionCommand::Close {
+                reference: session_ref.to_owned(),
+            }
+        );
     }
 
     #[test]

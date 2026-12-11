@@ -326,6 +326,35 @@ fn unknown_values_preserve_equals_and_boolean_forms() {
     assert!(value.unknown_flags.get("three") == Some(&FlagValue::String("string".to_owned())));
 }
 #[test]
+fn a_known_switch_before_the_prompt_leaves_the_prompt_alone() {
+    // Given switches the parser knows before extensions load: a legacy kill switch, a current
+    // switch, an owner-registered legacy switch and a negated switch
+    for switch in [
+        "--omo-senpi-lsp-disabled",
+        "--ulw-loop-disabled",
+        "--omo-senpi-onboarding-disabled",
+        "--no-omo-task",
+        "--no-omo-task-usage-hint",
+    ] {
+        // When the switch comes right before the prompt
+        let value = parse(&["-p", switch, "hello"]);
+        // Then the switch is on and the word stays the prompt
+        assert_eq!(value.messages, ["hello"], "{switch}");
+        assert!(
+            value.unknown_flags.get(&switch[2..]) == Some(&FlagValue::Boolean(true)),
+            "{switch}"
+        );
+    }
+}
+#[test]
+fn an_unknown_flag_before_a_word_still_takes_it_as_its_value() {
+    let value = parse(&["--pi-rules-mode", "static", "hello"]);
+    assert!(
+        value.unknown_flags.get("pi-rules-mode") == Some(&FlagValue::String("static".to_owned()))
+    );
+    assert_eq!(value.messages, ["hello"]);
+}
+#[test]
 fn legacy_provider_ids_are_rejected_when_typed() {
     for id in ["openai-codex", "claude-sdk-oauth"] {
         assert!(parse_args(&["--provider".to_owned(), id.to_owned()], false).is_err());
@@ -400,6 +429,18 @@ fn extension_flags_section_lists_flags_with_value_hint_and_fallback_description(
         )
     );
     assert!(extension_flags_text(&[]).is_empty());
+}
+#[test]
+fn a_flag_longer_than_the_column_keeps_a_gap_before_its_description() {
+    let text = extension_flags_text(&[serde_json::json!({
+        "name": "omo-senpi-init-deep-advisor-disabled",
+        "type": "boolean",
+        "description": "Do not offer init-deep"
+    })]);
+    assert_eq!(
+        text,
+        "\n  --omo-senpi-init-deep-advisor-disabled  Do not offer init-deep\n"
+    );
 }
 // senpi v2026.10.27-2 cli-spawned-by-args.test.ts (oh-my-openagent#10782).
 #[test]

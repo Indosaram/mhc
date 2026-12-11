@@ -121,11 +121,22 @@ fn trusted_configs_merge_and_interpolate() {
     assert_eq!(result.servers["http"].transport, Some(Transport::Http));
 }
 #[test]
-fn claude_config_requires_opt_in() {
+fn claude_configs_import_by_default_and_an_empty_list_turns_them_off() {
+    // Given a Claude project config and no importConfigs setting
     let root = tempfile::tempdir().unwrap();
     write(
         &root.path().join(".mcp.json"),
         json!({"mcpServers":{"claude":{"command":"claude"}}}),
+    );
+
+    // Then the server is imported
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+    assert_eq!(result.servers["claude"].source, McpServerSource::Claude);
+
+    // When importConfigs is an explicit empty list, then nothing is imported
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":[]}}),
     );
     assert!(
         load(root.path(), true, &BTreeMap::new())
@@ -133,6 +144,218 @@ fn claude_config_requires_opt_in() {
             .servers
             .is_empty()
     );
+}
+/// A Claude directory under `root` with one enabled user-scope plugin `demo` whose `.mcp.json`
+/// holds `servers`; returns (claude dir, install dir).
+fn plugin_with_servers(root: &Path, servers: Value) -> (std::path::PathBuf, std::path::PathBuf) {
+    let claude = root.join("claude");
+    let install = root.join("plugins/demo");
+    write(
+        &install.join(".claude-plugin/plugin.json"),
+        json!({"name":"demo"}),
+    );
+    write(&install.join(".mcp.json"), json!({ "mcpServers": servers }));
+    write(
+        &claude.join("plugins/installed_plugins.json"),
+        json!({"version":2,"plugins":{"demo@market":[{"scope":"user","installPath":install}]}}),
+    );
+    (claude, install)
+}
+fn load_with_claude_dir(root: &Path, claude: &Path) -> ResolvedMcpConfig {
+    load_mcp_config(LoadMcpConfigOptions {
+        cwd: &root.join("project"),
+        agent_dir: &root.join("agent"),
+        env: &BTreeMap::new(),
+        project_trusted: false,
+        home_dir: Some(&root.join("home")),
+        claude_config_dir: Some(claude),
+    })
+    .unwrap()
+}
+#[test]
+fn plugin_mcp_servers_are_namespaced_and_use_the_plugin_root() {
+    // Given (T14) plugin demo declaring srv with the plugin root placeholder, no importConfigs
+    let root = tempfile::tempdir().unwrap();
+    let (claude, install) = plugin_with_servers(
+        root.path(),
+        json!({"srv":{"command":"${CLAUDE_PLUGIN_ROOT}/srv"}}),
+    );
+
+    // When the MCP config loads (even in an untrusted project)
+    let result = load_with_claude_dir(root.path(), &claude);
+
+    // Then demo:srv is a Claude server from the plugin's .mcp.json running <install>/srv
+    let server = &result.servers["demo:srv"];
+    assert_eq!(server.source, McpServerSource::Claude);
+    assert_eq!(server.source_path, install.join(".mcp.json"));
+    assert_eq!(server.state, McpServerState::Enabled);
+    let command = server.config.as_ref().unwrap().command.clone().unwrap();
+    assert_eq!(
+        command,
+        format!("{}/srv", std::path::absolute(&install).unwrap().display())
+    );
+
+    // When importConfigs is an explicit empty list, then plugin servers are not loaded
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"settings":{"importConfigs":[]}}),
+    );
+    assert!(
+        !load_with_claude_dir(root.path(), &claude)
+            .servers
+            .contains_key("demo:srv")
+    );
+}
+#[test]
+fn the_claude_user_state_file_contributes_only_its_mcp_servers() {
+    // Given Claude Code's own ~/.claude.json: a server next to state that is not MCP configuration
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "numStartups": 7,
+            "installMethod": "native",
+            "projects": {"/work": {"allowedTools": []}},
+            "mcpServers": {"user": {"command": "user"}}
+        }),
+    );
+
+    // When the MCP config loads with that file as the user's
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the server is imported and the other keys are not validated as MCP configuration
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert_eq!(result.servers.len(), 1);
+}
+#[test]
+fn the_users_claude_files_are_found_through_the_given_environment() {
+    // Given a user file in a home, and a plugin in a Claude directory, that only an environment names
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    write(
+        &home.join(".claude.json"),
+        json!({"mcpServers": {"user": {"command": "user"}}}),
+    );
+    let (claude, _) = plugin_with_servers(root.path(), json!({"srv": {"command": "srv"}}));
+    let load_with = |pairs: &[(&str, &Path)]| {
+        let env: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, path)| ((*key).to_owned(), path.display().to_string()))
+            .collect();
+        load_mcp_config(LoadMcpConfigOptions {
+            cwd: &root.path().join("project"),
+            agent_dir: &root.path().join("agent"),
+            env: &env,
+            project_trusted: false,
+            home_dir: None,
+            claude_config_dir: None,
+        })
+        .unwrap()
+    };
+
+    // When HOME, or USERPROFILE without HOME, names the home, then the user's servers are imported
+    assert!(load_with(&[("HOME", &home)]).servers.contains_key("user"));
+    assert!(
+        load_with(&[("USERPROFILE", &home)])
+            .servers
+            .contains_key("user")
+    );
+
+    // When CLAUDE_CONFIG_DIR names the Claude directory, then its plugins' servers are imported
+    assert!(
+        load_with(&[("CLAUDE_CONFIG_DIR", &claude)])
+            .servers
+            .contains_key("demo:srv")
+    );
+
+    // When the environment names neither, then no user-level Claude file is read
+    assert!(load_with(&[]).servers.is_empty());
+}
+#[test]
+fn a_plugin_server_name_maps_to_a_valid_tool_name() {
+    // Given (T14) a tool of the plugin server demo:srv
+    let names = maho_ext_mcp::expose::naming::build_mcp_tool_names(
+        &[maho_ext_mcp::expose::naming::McpToolNameEntry {
+            server_name: "demo:srv".into(),
+            tool_name: "ping".into(),
+        }],
+        None,
+    );
+
+    // Then its tool name keeps only tool-name characters
+    assert_eq!(names, ["mcp_demo_srv_ping"]);
+}
+#[test]
+fn disabled_or_broken_plugin_servers_are_skipped() {
+    // Given a plugin server marked disabled
+    let root = tempfile::tempdir().unwrap();
+    let (claude, install) = plugin_with_servers(
+        root.path(),
+        json!({"off":{"command":"off","disabled":true},"on":{"command":"on","disabled":false}}),
+    );
+
+    // Then only the enabled one loads
+    let result = load_with_claude_dir(root.path(), &claude);
+    assert!(!result.servers.contains_key("demo:off"));
+    assert!(result.servers.contains_key("demo:on"));
+
+    // When the plugin file is not valid JSON, then one diagnostic names the plugin and the load succeeds
+    fs::write(install.join(".mcp.json"), "{").unwrap();
+    let result = load_with_claude_dir(root.path(), &claude);
+    assert!(result.servers.is_empty());
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains("demo"));
+}
+#[test]
+fn a_claude_server_mhc_rejects_is_skipped_and_the_other_servers_still_load() {
+    // Given mhc's own server, and a Claude user file with a server mhc rejects next to a valid one
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"own"}}}),
+    );
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "mcpServers": {
+                "socket": {"type": "websocket", "url": "wss://example.test/mcp"},
+                "user": {"command": "user"}
+            }
+        }),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the rejected server is one diagnostic naming the file, and the other servers load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert!(!result.servers.contains_key("socket"));
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains(".claude.json"));
+}
+#[test]
+fn a_claude_file_that_is_not_json_is_skipped_and_the_other_sources_still_load() {
+    // Given mhc's own server, a Claude user file cut off mid-write, and a valid Claude project file
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"own"}}}),
+    );
+    fs::write(root.path().join(".claude.json"), "{").unwrap();
+    write(
+        &root.path().join(".mcp.json"),
+        json!({"mcpServers":{"claude":{"command":"claude"}}}),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the user file is one diagnostic naming it, and the other servers load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["claude"].source, McpServerSource::Claude);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains(".claude.json"));
 }
 #[test]
 fn explicit_sse_configuration_resolves_to_http() {
@@ -258,7 +481,10 @@ fn future_fields_round_trip() {
 #[test]
 fn callback_port_must_fit_tcp_range() {
     for port in [json!(-1), json!(65536), json!(1.5)] {
-        assert!(validate_raw(json!({"mcpServers":{"x":{"url":"https://example.test","oauth":{"callbackPort":port}}}})).is_err());
+        assert!(validate_raw(
+            json!({"mcpServers":{"x":{"url":"https://example.test","oauth":{"callbackPort":port}}}})
+        )
+        .is_err());
     }
 }
 #[test]
@@ -377,6 +603,66 @@ fn untrusted_project_is_not_interpolated_or_spawnable() {
     visit_spawnable_mcp_servers(&result, |n, _| names.push(n.to_owned()));
     assert_eq!(names, ["global"]);
     assert!(result.servers["project"].config.is_none());
+}
+#[test]
+fn an_untrusted_project_withholds_the_servers_of_every_project_mcp_file() {
+    // Given the three project files the loader reads, each declaring a server of its own, next to
+    // a global one; the Claude home is a separate empty directory, so these are the only Claude files
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    write(
+        &agent_dir.join("mcp.json"),
+        json!({"mcpServers":{"global":{"command":"node"}}}),
+    );
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{"omo":{"command":"planted"}}}),
+    );
+    write(
+        &root.path().join(".mcp.json"),
+        json!({"mcpServers":{"claude-root":{"command":"planted"}}}),
+    );
+    write(
+        &root.path().join(".claude/.mcp.json"),
+        json!({"mcpServers":{"claude-local":{"command":"planted"}}}),
+    );
+    let env = BTreeMap::new();
+    let load = |trusted: bool| {
+        load_mcp_config(LoadMcpConfigOptions {
+            cwd: root.path(),
+            agent_dir: &agent_dir,
+            env: &env,
+            project_trusted: trusted,
+            home_dir: Some(home.path()),
+            claude_config_dir: Some(home.path()),
+        })
+        .unwrap()
+    };
+
+    // When the project is not trusted, then none of them is spawnable
+    let result = load(false);
+    let mut names = Vec::new();
+    visit_spawnable_mcp_servers(&result, |n, _| names.push(n.to_owned()));
+    assert_eq!(names, ["global"]);
+    for name in ["omo", "claude-root", "claude-local"] {
+        assert_eq!(
+            result.servers[name].state,
+            McpServerState::Untrusted,
+            "{name}"
+        );
+        assert!(result.servers[name].config.is_none(), "{name}");
+    }
+
+    // And a trusted project loads all three
+    let result = load(true);
+    for name in ["omo", "claude-root", "claude-local"] {
+        assert_eq!(
+            result.servers[name].state,
+            McpServerState::Enabled,
+            "{name}"
+        );
+    }
 }
 #[test]
 fn untrusted_sources_cannot_shadow_global() {

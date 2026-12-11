@@ -76,14 +76,8 @@ pub async fn run_eval_output(
     let calls = parsed
         .ids
         .iter()
-        .map(|id| {
-            let params = if id.starts_with("st_") {
-                json!({"task_id":id, "mode":mode})
-            } else {
-                json!({"name":id, "mode":mode})
-            };
-            executor.execute_tool(tool_name, params, options.clone())
-        })
+        // `task_output` resolves a task id or a task name from `id`.
+        .map(|id| executor.execute_tool(tool_name, json!({"id":id, "mode":mode}), options.clone()))
         .collect::<Vec<_>>();
     // Poll all calls together, preserving Promise.all's input order without spawning
     // detached tasks or requiring a 'static session executor.

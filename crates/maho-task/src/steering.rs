@@ -76,6 +76,47 @@ fn completed_assistant(message: Option<&Value>) -> bool {
         )
 }
 
+/// How a child's last run ended, read from its transcript (task-integration.md §5): used to settle
+/// a run whose owning process ended before the child reported back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The last assistant message finished normally.
+    Finished,
+    /// The last assistant message ended in an error or was aborted (its error text, when any).
+    Failed(Option<String>),
+}
+
+/// The end of the last assistant message in `text` (session JSON lines); `None` when there is no
+/// assistant message or the last one stopped for a tool call the child never got to finish.
+pub fn last_run_end(text: &str) -> Option<RunEnd> {
+    let mut end = None;
+    for line in text.lines() {
+        let Ok(entry) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("message") {
+            continue;
+        }
+        let Some(message) = entry.get("message") else {
+            continue;
+        };
+        if message.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        end = match message.get("stopReason").and_then(Value::as_str) {
+            Some("stop" | "length") => Some(RunEnd::Finished),
+            Some("error" | "aborted") => Some(RunEnd::Failed(
+                message
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            )),
+            _ => None,
+        };
+    }
+    end
+}
+
 /// The session file of `session_id` under `sessions_dir` (`<timestamp>_<id>.jsonl` or
 /// `<id>.jsonl`, directly or one directory below).
 pub fn session_file(sessions_dir: &Path, session_id: &str) -> Option<PathBuf> {
@@ -114,6 +155,81 @@ pub fn read_transcript(sessions_dir: &Path, session_id: &str) -> Option<Transcri
     let path = session_file(sessions_dir, session_id)?;
     let text = std::fs::read_to_string(path).ok()?;
     Some(Transcript::parse(&text))
+}
+
+fn content_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// The latest run of a child session (the entries after its last user message) as plain lines:
+/// assistant text, one line per tool call naming the tool, one line per tool error.
+pub fn run_lines(text: &str) -> Vec<String> {
+    let messages: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|mut entry| entry.get_mut("message").map(Value::take))
+        .collect();
+    let role = |message: &Value| {
+        message
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let start = messages
+        .iter()
+        .rposition(|message| role(message).as_deref() == Some("user"))
+        .map_or(0, |index| index + 1);
+    let mut lines = Vec::new();
+    for message in &messages[start..] {
+        match role(message).as_deref() {
+            Some("assistant") => {
+                for item in message
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => lines.extend(
+                            item.get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .lines()
+                                .map(str::to_owned),
+                        ),
+                        Some("toolCall") => lines.push(format!(
+                            "[tool call] {}",
+                            item.get("name").and_then(Value::as_str).unwrap_or("?")
+                        )),
+                        _ => {}
+                    }
+                }
+            }
+            Some("toolResult") if message.get("isError").and_then(Value::as_bool) == Some(true) => {
+                let detail = content_text(message.get("content"));
+                lines.push(format!(
+                    "[tool error] {}: {}",
+                    message
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?"),
+                    detail.lines().next().unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 /// The delivery id of a steer written to `path` (the gateway names inbox files
@@ -162,6 +278,55 @@ mod tests {
         assert_eq!(transcript.admission("d1"), Admission::Answered);
         assert_eq!(transcript.admission("d2"), Admission::Unanswered);
         assert_eq!(transcript.admission("d3"), Admission::NotAdmitted);
+    }
+
+    #[test]
+    fn last_run_end_reads_the_final_assistant_message() {
+        let user =
+            json!({"type": "message", "message": {"role": "user", "content": []}}).to_string();
+        assert_eq!(last_run_end(&user), None);
+        let finished = [user.clone(), assistant("error"), assistant("stop")].join("\n");
+        assert_eq!(last_run_end(&finished), Some(RunEnd::Finished));
+        let failed = json!({"type": "message", "message": {"role": "assistant",
+            "stopReason": "error", "errorMessage": "rate limited"}})
+        .to_string();
+        assert_eq!(
+            last_run_end(&[assistant("stop"), failed].join("\n")),
+            Some(RunEnd::Failed(Some("rate limited".into())))
+        );
+        assert_eq!(last_run_end(&assistant("toolUse")), None);
+    }
+
+    #[test]
+    fn run_lines_render_the_latest_run() {
+        let entry = |message: serde_json::Value| {
+            json!({"type": "message", "id": "m", "parentId": null, "timestamp": "t", "message": message})
+                .to_string()
+        };
+        let text = [
+            json!({"type": "session", "id": "sid"}).to_string(),
+            entry(json!({"role": "user", "content": "first"})),
+            entry(json!({"role": "assistant", "content": [{"type": "text", "text": "old run"}]})),
+            entry(json!({"role": "user", "content": [{"type": "text", "text": "again"}]})),
+            entry(json!({"role": "assistant", "content": [
+                {"type": "text", "text": "line one\nline two"},
+                {"type": "toolCall", "id": "c1", "name": "grep", "arguments": {}}
+            ]})),
+            entry(json!({"role": "toolResult", "toolCallId": "c1", "toolName": "grep", "isError": true,
+                "content": [{"type": "text", "text": "no such file\nmore"}]})),
+            entry(json!({"role": "toolResult", "toolCallId": "c2", "toolName": "read", "isError": false,
+                "content": [{"type": "text", "text": "fine"}]})),
+        ]
+        .join("\n");
+        assert_eq!(
+            run_lines(&text),
+            [
+                "line one",
+                "line two",
+                "[tool call] grep",
+                "[tool error] grep: no such file"
+            ]
+        );
     }
 
     #[test]

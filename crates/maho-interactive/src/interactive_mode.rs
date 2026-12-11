@@ -283,11 +283,18 @@ type ReloadShortcutSnapshot = (
 );
 type ReloadFollowup = Option<(ReloadShortcutSnapshot, RendererSnapshot)>;
 
+/// Why `SwitchTail::Cancelled` carries no replacement: a local holder still owns the session file,
+/// or the `SessionBeforeSwitch` extension event vetoed the switch.
+enum SwitchCancelReason {
+    Holder(Vec<maho_core::session_holder_records::SessionHolder>),
+    ExtensionVeto,
+}
+
 enum SwitchTail {
     Prompt(maho_core::session_cwd::SessionCwdIssue),
     Replaced(RendererSnapshot),
     Local,
-    Cancelled,
+    Cancelled(SwitchCancelReason),
     Failed(String),
 }
 
@@ -7063,8 +7070,24 @@ impl InteractiveMode {
             };
             self.park_action(
                 async move {
-                    let target =
-                        crate::resume_rebind::choose_resume_path(&path, &source, &ui).await;
+                    let native = maho_core::schedule::native_probes::NativeProbes::new(
+                        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis().max(0) as u64),
+                    );
+                    let target = match native {
+                        Ok(native) => {
+                            let probes =
+                                maho_rpc::session_held::HostGenerationProbes::from_process_env(
+                                    &native,
+                                );
+                            crate::resume_rebind::choose_resume_path(&path, &source, &ui, &probes)
+                                .await
+                        }
+                        Err(error) => {
+                            *ui.error.borrow_mut() =
+                                Some(format!("Could not check who holds the session: {error}"));
+                            None
+                        }
+                    };
                     (target, ui.error.into_inner())
                 },
                 |mode, (target, error)| {
@@ -7503,6 +7526,25 @@ impl InteractiveMode {
         }
     }
 
+    /// Live foreign holders of `path`, reusing the `NativeProbes` + `HostGenerationProbes` pair
+    /// the `/resume-pick` selector already builds (senpi#3658 admission, no new probe type); a failed
+    /// probe or lookup is advisory only and never blocks the switch.
+    async fn session_holder_pids(
+        path: &str,
+    ) -> Vec<maho_core::session_holder_records::SessionHolder> {
+        let native =
+            maho_core::schedule::native_probes::NativeProbes::new(std::sync::Arc::new(|| {
+                chrono::Utc::now().timestamp_millis().max(0) as u64
+            }));
+        let Ok(native) = native else {
+            return Vec::new();
+        };
+        let probes = maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
+        maho_core::foreign_session_holders::foreign_session_holders(Some(path), None, &probes)
+            .await
+            .unwrap_or_default()
+    }
+
     fn park_session_switch(
         &mut self,
         path: String,
@@ -7540,7 +7582,7 @@ impl InteractiveMode {
                             SwitchTail::Replaced(session.tool_renderers_snapshot().await)
                         }
                         Ok(crate::interactive_session::ReplacementOutcome::Cancelled) => {
-                            SwitchTail::Cancelled
+                            SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
                         }
                         Ok(crate::interactive_session::ReplacementOutcome::LocalHandoff) => {
                             match session
@@ -7548,20 +7590,31 @@ impl InteractiveMode {
                                 .await
                             {
                                 Ok(true) => SwitchTail::Local,
-                                Ok(false) => SwitchTail::Cancelled,
+                                Ok(false) => {
+                                    SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
+                                }
                                 Err(error) => SwitchTail::Failed(error),
                             }
                         }
                         Err(error) => SwitchTail::Failed(error),
                     },
-                    None => match session
-                        .switch_session_with_cwd(&path, cwd_override.as_deref())
-                        .await
-                    {
-                        Ok(true) => SwitchTail::Local,
-                        Ok(false) => SwitchTail::Cancelled,
-                        Err(error) => SwitchTail::Failed(error),
-                    },
+                    None => {
+                        let holders = Self::session_holder_pids(&path).await;
+                        if !holders.is_empty() {
+                            SwitchTail::Cancelled(SwitchCancelReason::Holder(holders))
+                        } else {
+                            match session
+                                .switch_session_with_cwd(&path, cwd_override.as_deref())
+                                .await
+                            {
+                                Ok(true) => SwitchTail::Local,
+                                Ok(false) => {
+                                    SwitchTail::Cancelled(SwitchCancelReason::ExtensionVeto)
+                                }
+                                Err(error) => SwitchTail::Failed(error),
+                            }
+                        }
+                    }
                 }
             },
             move |mode, tail| mode.finish_session_switch(tail, prompt_path, resumed_in_cwd),
@@ -7607,7 +7660,9 @@ impl InteractiveMode {
                     .into(),
                 );
             }
-            SwitchTail::Cancelled => {}
+            SwitchTail::Cancelled(reason) => {
+                self.show_status(switch_cancelled_status(&reason, &path));
+            }
             SwitchTail::Failed(error) => {
                 self.handle_fatal_runtime_error("Failed to resume session", &error)
             }
@@ -9648,11 +9703,12 @@ impl InteractiveMode {
                 .into_iter()
                 .map(|model| format!("{}/{}", model.provider, model.id))
                 .collect::<Vec<_>>();
-            let report = maho_doctor::build_report(
-                &std::path::PathBuf::from(self.session.cwd()),
-                &maho_config::process_env(),
-                Some(&available),
-            );
+            let cwd = std::path::PathBuf::from(self.session.cwd());
+            let mut report =
+                maho_doctor::build_report(&cwd, &maho_config::process_env(), Some(&available));
+            report
+                .lines
+                .extend(maho_doctor::extra_lines(&cwd, &self.session.session_id()));
             self.chat.add_component(Rc::new(RefCell::new(
                 maho_tui::components::spacer::Spacer::new(1),
             )));
@@ -12107,6 +12163,34 @@ impl InteractiveMode {
         action: &str,
         changelog_url: &str,
     ) {
+        self.show_update_notice(
+            "Update Available",
+            crate::theme::ThemeColor::Warning,
+            &format!("New version {new_version} is available."),
+            action,
+            changelog_url,
+        );
+    }
+
+    /// Startup auto-update finished: `version` is installed and new sessions start on it.
+    pub fn show_update_installed_notification(&mut self, version: &str, changelog_url: &str) {
+        self.show_update_notice(
+            "Updated",
+            crate::theme::ThemeColor::Success,
+            &format!("mhc {version} is installed."),
+            "New sessions use it; this session keeps running its current version.",
+            changelog_url,
+        );
+    }
+
+    fn show_update_notice(
+        &mut self,
+        title: &str,
+        tone: crate::theme::ThemeColor,
+        why: &str,
+        action: &str,
+        changelog_url: &str,
+    ) {
         self.frame_dirty = true;
         use crate::components::earendil_announcement::{NoticeLine, NoticeSpec, build_notice_box};
         let link = if maho_tui::terminal_image::get_capabilities().hyperlinks {
@@ -12115,11 +12199,9 @@ impl InteractiveMode {
             changelog_url.to_owned()
         };
         let spec = NoticeSpec {
-            title: "Update Available".into(),
-            tone: Some(crate::theme::ThemeColor::Warning),
-            why: crate::extension_error_format::sanitize_tui_error_message(&format!(
-                "New version {new_version} is available."
-            )),
+            title: title.into(),
+            tone: Some(tone),
+            why: crate::extension_error_format::sanitize_tui_error_message(why),
             extra: vec![
                 NoticeLine {
                     text: action.to_owned(),
@@ -12618,6 +12700,18 @@ impl InteractiveMode {
         let reason = match reason {
             maho_ext_api::CompactionReason::Manual => CompactionStatusReason::Manual,
             maho_ext_api::CompactionReason::Threshold => CompactionStatusReason::Threshold,
+            // The session compacts a pre-output refusal on the overflow route; name the real cause.
+            maho_ext_api::CompactionReason::Overflow
+                if self
+                    .session
+                    .messages()
+                    .iter()
+                    .rev()
+                    .find_map(maho_agent::types::AgentMessage::as_assistant)
+                    .is_some_and(maho_ai::utils::stop_details::is_pre_output_refusal) =>
+            {
+                CompactionStatusReason::Refusal
+            }
             maho_ext_api::CompactionReason::Overflow => CompactionStatusReason::Overflow,
             maho_ext_api::CompactionReason::PrePrompt => CompactionStatusReason::PrePrompt,
             maho_ext_api::CompactionReason::Branch => CompactionStatusReason::Branch,
@@ -16354,6 +16448,75 @@ pub fn missing_session_cwd_issue(
         session_cwd,
         fallback_cwd: fallback_cwd.to_owned(),
     })
+}
+
+/// One visible status line for `SwitchTail::Cancelled`: a holder names its pid(s) and the command
+/// that frees the session (`mhc host session close <ref>`, never the host's own `--attach` flag),
+/// an extension veto says plainly that the switch was declined.
+fn switch_cancelled_status(reason: &SwitchCancelReason, path: &str) -> String {
+    match reason {
+        SwitchCancelReason::Holder(holders) => {
+            maho_core::foreign_session_holders::held_session_refusal(path, holders)
+        }
+        SwitchCancelReason::ExtensionVeto => "Resume declined by an extension".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod cancelled_status_tests {
+    use super::{SwitchCancelReason, switch_cancelled_status};
+    use maho_core::session_holder_records::SessionHolder;
+
+    fn holder(pid: u32) -> SessionHolder {
+        SessionHolder {
+            pid,
+            cwd: Some("/work".to_owned()),
+            host_socket: None,
+            host_instance: None,
+        }
+    }
+
+    /// The held case must be THE shared formatter's output, not a second copy of the wording, so the
+    /// CLI and the TUI can never drift apart.
+    #[test]
+    fn a_holder_refusal_is_the_shared_formatter() {
+        let holders = [holder(4242)];
+        let path = "/sessions/s1.jsonl";
+        assert_eq!(
+            switch_cancelled_status(&SwitchCancelReason::Holder(holders.to_vec()), path),
+            maho_core::foreign_session_holders::held_session_refusal(path, &holders)
+        );
+        let line = switch_cancelled_status(&SwitchCancelReason::Holder(holders.to_vec()), path);
+        assert!(
+            line.contains("4242"),
+            "the line must name the holder: {line}"
+        );
+        assert!(
+            line.contains("host session close"),
+            "it must offer the remedy: {line}"
+        );
+        assert!(
+            !line.contains("--attach"),
+            "the remedy must not be --attach: {line}"
+        );
+    }
+
+    /// An extension veto is a different reason and must not be collapsed into the held wording.
+    #[test]
+    fn an_extension_veto_is_distinguishable_from_a_holder_refusal() {
+        let veto =
+            switch_cancelled_status(&SwitchCancelReason::ExtensionVeto, "/sessions/s1.jsonl");
+        let held = switch_cancelled_status(
+            &SwitchCancelReason::Holder(vec![holder(4242)]),
+            "/sessions/s1.jsonl",
+        );
+        assert_eq!(veto, "Resume declined by an extension");
+        assert_ne!(veto, held);
+        assert!(
+            !veto.contains("host session close"),
+            "a veto has no holder to close: {veto}"
+        );
+    }
 }
 
 /// senpi `importFromJsonl` destination planning: imports are stored beside the

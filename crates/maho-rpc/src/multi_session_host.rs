@@ -269,6 +269,14 @@ impl OpenRefusal {
             data: None,
         }
     }
+    /// A held-session refusal: the holders and their `session_held` detail, or a failed holder read.
+    fn held(refusal: &crate::session_held::HeldRefusal, session_ref: Option<&str>) -> Self {
+        Self {
+            message: refusal.message(session_ref),
+            code: refusal.error_code().map(str::to_owned),
+            data: refusal.error_data(),
+        }
+    }
     /// senpi router `error(id, command, code(cause), detail(cause))`: the registry's detail (who holds a path, when
     /// to retry) rides as `errorData`.
     fn from_registry(error: &crate::session_registry::RpcSessionRegistryError) -> Self {
@@ -764,6 +772,18 @@ impl HostCore {
     pub fn uses_worker_runtime(&self) -> bool {
         self.workers.is_some()
     }
+    /// Processes a held-session check counts as this host's own family (senpi `registry.holderPids`):
+    /// its session workers, or the processes registered to its daemon. Only the open-time checks pass it.
+    /// The per-command guard runs in the process that owns the session, which drops its own pid, and passes
+    /// no family: a lease held by another process of this daemon is excused at open but still refuses a
+    /// later write (conservative, not symmetric). A worker-runtime host installs no endpoint reservations,
+    /// so unlike an in-process host it does not count a predecessor generation's processes.
+    async fn holder_pids(&self) -> Vec<u32> {
+        match &self.workers {
+            Some(workers) => workers.holder_pids(),
+            None => self.registry.lock().await.holder_pids(),
+        }
+    }
     /// Sessions the host holds in whichever registry serves them.
     pub async fn session_count(&self) -> usize {
         match &self.workers {
@@ -891,6 +911,10 @@ impl HostCore {
             EFFECT_TOOLS_DENY_CAPABILITY,
             TOOLS_EXCLUDE_CAPABILITY,
             SUPERVISOR_WORK_TOOLS_CAPABILITY,
+            SUPERVISOR_SUBMIT_SCOPE_CAPABILITY,
+            SUPERVISOR_RECOMMEND_OPTION_CAPABILITY,
+            SUPERVISOR_SECRETARY_TOOLS_CAPABILITY,
+            SUPERVISOR_WORK_CORRECT_CAPABILITY,
             MEMORY_RECEIPTS_CAPABILITY,
             MEMORY_FORGET_CAPABILITY,
         ])
@@ -2727,6 +2751,18 @@ impl HostCore {
             spawned_by: serde_json::from_value(spawned_by.clone()).ok(),
             session_start_reason: None,
         };
+        // A reopen of a path or durable id another process still holds is refused before admission,
+        // mirroring the `switch_session` boundary check (senpi `dispatchSessionBinding`).
+        if crate::session_held::requires_session_held_check("open_session")
+            && let Err(refusal) = crate::session_held::check_session_held(
+                session_path.as_deref(),
+                durable_session_id.as_deref(),
+                || self.holder_pids(),
+            )
+            .await
+        {
+            return Err(OpenRefusal::held(&refusal, session_path.as_deref()));
+        }
         let retain = retain_on_disconnect.unwrap_or(false);
         let opened = self
             .open_admitted(connection, profile, retain, overlay, attach_only)
@@ -2850,6 +2886,48 @@ impl HostCore {
                 };
                 if let Err(error) = created {
                     return Err(OpenRefusal::from_registry(&error));
+                }
+                // A holder that opened this same session between admission and runtime creation is caught
+                // here: a freshly created runtime is rolled back rather than left orphaned and attached to
+                // (senpi `dispatchSessionBinding` runs this guard before every command, including the one
+                // that would otherwise follow this open).
+                if crate::session_held::requires_session_held_check("open_session") {
+                    let identity = {
+                        let registry = self.registry.lock().await;
+                        registry
+                            .get(&handle)
+                            .and_then(|entry| entry.runtime.as_ref())
+                            .map(|runtime| {
+                                let session = runtime.session();
+                                (session.session_file(), session.session_id())
+                            })
+                    };
+                    if let Some((session_file, session_id)) = identity
+                        && let Err(refusal) = crate::session_held::check_session_held(
+                            session_file.as_deref(),
+                            Some(&session_id),
+                            || self.holder_pids(),
+                        )
+                        .await
+                    {
+                        // An unconditional close: a detach would keep a retained fresh runtime alive.
+                        let finalized = {
+                            let mut registry = self.registry.lock().await;
+                            match registry.mark_close(&handle, false) {
+                                Ok(claim) if claim.finalizer == Some(true) => {
+                                    let _ = registry
+                                        .close_marked(&handle, self.options.close_grace_ms)
+                                        .await;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        };
+                        if finalized {
+                            self.forget_session(&handle);
+                        }
+                        return Err(OpenRefusal::held(&refusal, session_file.as_deref()));
+                    }
                 }
                 if let Some(overlay) = overlay.and_then(serde_json::Value::as_object) {
                     let overlay = overlay.clone();
@@ -3034,6 +3112,39 @@ impl HostCore {
             let overlay = overlay.clone();
             workers.with_entry(&handle, |entry| entry.context_overlay = Some(overlay));
         }
+        // senpi `open` held_recheck: the worker has now published its own lease. Recheck before attaching or
+        // replying, so an opener racing the initial lookup is rolled back rather than admitted; this host's own
+        // workers are its family, so only a foreign holder refuses.
+        if crate::session_held::requires_session_held_check("open_session") {
+            let identity = workers
+                .with_entry(&handle, |entry| {
+                    (entry.session_path.clone(), entry.durable_session_id.clone())
+                })
+                .unwrap_or_default();
+            if let Err(refusal) = crate::session_held::check_session_held(
+                identity.0.as_deref(),
+                identity.1.as_deref(),
+                || self.holder_pids(),
+            )
+            .await
+            {
+                // Undo only this open (senpi rolls back an attach with `releaseOwnedSession` and a fresh open with
+                // an unconditional close): a fresh worker is torn down even when the open asked to be retained.
+                if attached {
+                    self.release_owned_session(&handle).await;
+                } else {
+                    // A second opener that joined meanwhile keeps the session: only a close that finalized
+                    // tears it down and forgets its records.
+                    if let Ok(claim) = workers.mark_close(&handle, false)
+                        && claim.finalizer == Some(true)
+                    {
+                        let _ = workers.close_marked(&handle).await;
+                        self.forget_session(&handle);
+                    }
+                }
+                return Err(OpenRefusal::held(&refusal, identity.0.as_deref()));
+            }
+        }
         let Some(worker) = workers.worker(&handle) else {
             return Err(OpenRefusal::plain(
                 crate::rpc_types::RPC_ERROR_UNKNOWN_SESSION,
@@ -3202,7 +3313,9 @@ impl HostCore {
     }
     /// Attaches one opening connection to a session (senpi `open`): ownership, the fanout target
     /// with its capabilities and late-joiner replay, the session's visibility class, and the shared
-    /// binding the first opener creates. A stdio open owns no connection and keeps no binding.
+    /// binding the first opener creates. A stdio open owns no connection but still gets the binding: a
+    /// host with no per-connection identity owns every session (senpi `ownOpen`), and routed commands
+    /// reach the session only through it.
     async fn attach_connection(
         &self,
         connection: Option<&str>,
@@ -3250,19 +3363,18 @@ impl HostCore {
                 }
             }
         }
-        let Some(connection) = connection else {
-            return Ok(());
-        };
-        // senpi `setConnectionCapabilities` always withdraws a non-presenting connection's grants.
-        if declared {
-            self.presenters
-                .capabilities_changed(connection, &capabilities);
+        if let Some(connection) = connection {
+            // senpi `setConnectionCapabilities` always withdraws a non-presenting connection's grants.
+            if declared {
+                self.presenters
+                    .capabilities_changed(connection, &capabilities);
+            }
+            self.attachments
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .attach(connection, session_id);
+            self.presenters.attach(connection, session_id);
         }
-        self.attachments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attach(connection, session_id);
-        self.presenters.attach(connection, session_id);
         let Some(runtime) = runtime else {
             return Ok(());
         };
@@ -3315,11 +3427,13 @@ impl HostCore {
         {
             drop(bindings);
             binding.dispose().await;
-            self.attachments
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release(connection, session_id);
-            self.release_owner_attachment(connection, session_id).await;
+            if let Some(connection) = connection {
+                self.attachments
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .release(connection, session_id);
+                self.release_owner_attachment(connection, session_id).await;
+            }
             self.release_owned_session(session_id).await;
             return Err(error);
         }
@@ -4750,6 +4864,7 @@ fn route_session_record(
 #[cfg(test)]
 mod handoff_tests {
     use super::*;
+    use crate::session_held::test_support::{plant_foreign_holder, plant_holder_lease};
     #[test]
     fn presenter_pipe_paths_are_private_random_pipe_names() {
         let first = presenter_pipe_path();
@@ -4861,6 +4976,108 @@ mod handoff_tests {
         assert!(futures::poll!(waiting.as_mut()).is_pending());
         drop(answering);
         waiting.await;
+    }
+    /// A lease left by another live process must refuse an open or a switch at the RPC boundary, while a
+    /// read on the same session is not refused. The plant must be readable as a provable live holder,
+    /// or the tests below prove nothing.
+    #[tokio::test]
+    async fn a_planted_holder_is_a_provable_live_holder() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
+        let holder = plant_foreign_holder(&path, "held").await;
+        let probes = crate::session_held::native_probes().unwrap();
+        let holders = crate::session_held::session_held_check(
+            Some(&path),
+            Some("held"),
+            &probes,
+            crate::session_held::no_family,
+        )
+        .await;
+        let Err(crate::session_held::HeldRefusal::Held(holders)) = holders else {
+            panic!("a planted live holder must be read as one: {holders:?}");
+        };
+        assert_eq!(holders.len(), 1);
+        assert_eq!(holders[0].pid, holder.pid());
+    }
+    #[tokio::test]
+    async fn open_session_is_refused_when_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
+        let holder = plant_foreign_holder(&path, "held").await;
+        let mut owner = peer(&core, "a");
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let answer = reply_to(&mut owner, "o").await;
+        assert_eq!(answer["success"], false);
+        assert_eq!(
+            answer["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD
+        );
+        assert_eq!(answer["errorData"]["holders"][0]["pid"], holder.pid());
+    }
+    #[tokio::test]
+    async fn switch_session_guard_refuses_the_held_target_and_spares_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let first = temp
+            .path()
+            .join("first.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        let held = temp
+            .path()
+            .join("held.jsonl")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&held, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
+        let mut owner = peer(&core, "a");
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":first})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut owner, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let holder = plant_foreign_holder(&held, "held").await;
+        // The real command path: a switch on the caller's (unheld) session to the held target is
+        // refused, naming the target's holder.
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"sw","type":"switch_session","sessionId":handle,"sessionPath":held})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut owner, "sw").await;
+        assert_eq!(
+            (refused["success"].clone(), refused["errorCode"].clone()),
+            (
+                false.into(),
+                crate::session_held::RPC_ERROR_SESSION_HELD.into()
+            ),
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+        // A read on the same session still answers: the guard protects writes, not reads.
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"st","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = reply_to(&mut owner, "st").await;
+        assert_eq!(state["success"], true, "{state}");
     }
     #[tokio::test]
     async fn begin_handover_reaches_the_gate_and_a_foreign_agent_dir_is_refused() {
@@ -5055,6 +5272,10 @@ mod handoff_tests {
             "effect_tools_deny",
             "tools_exclude",
             "supervisor_work_tools",
+            "supervisor_submit_scope",
+            "supervisor_recommend_option",
+            "supervisor_secretary_tools",
+            "supervisor_work_correct",
             "memory_receipts",
             "memory_forget",
         ] {
@@ -5413,6 +5634,18 @@ mod handoff_tests {
         tokio::sync::mpsc::UnboundedReceiver<()>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
     ) {
+        gated_core_writing(dir, tokio::io::sink())
+    }
+    /// `gated_core` whose stdio (connection-less) records go to `out`.
+    fn gated_core_writing(
+        dir: &std::path::Path,
+        out: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+    ) -> (
+        std::sync::Arc<HostCore>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
         let (gate, gate_rx) = tokio::sync::watch::channel(false);
         let (calls_tx, calls) = tokio::sync::mpsc::unbounded_channel();
         let (disposed_tx, disposed) = tokio::sync::mpsc::unbounded_channel();
@@ -5552,9 +5785,7 @@ mod handoff_tests {
                     >
             },
         );
-        let writer = std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(
-            tokio::io::sink(),
-        ));
+        let writer = std::sync::Arc::new(crate::session_event_writer::SessionWriterActor::new(out));
         let core = std::sync::Arc::new(HostCore::new(
             HostCoreOptions {
                 agent_dir: dir.to_path_buf(),
@@ -5958,18 +6189,17 @@ mod handoff_tests {
             })
         );
     }
+    /// A worker-runtime host whose worker is a stand-in shell loop for `path`: it answers prepare with the
+    /// path and commit with an idle snapshot of durable session "d" (running the shell `on_commit` first),
+    /// then stays up.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_worker_reattach_to_a_sealed_session_is_refused_at_open() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
-        // A stand-in worker: answers prepare with the path and commit with an idle snapshot, then stays up.
+    fn stand_in_worker_core(path: &str, on_commit: &str) -> std::sync::Arc<HostCore> {
         let script = format!(
             r#"while IFS= read -r line; do
   r=$(printf '%s' "$line" | sed -n 's/.*"request":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"type":"prepare"'*) printf '{{"type":"prepared","request":%s,"sessionPath":"{path}"}}\n' "$r" ;;
-    *'"type":"commit"'*) printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
+    *'"type":"commit"'*) {on_commit} printf '{{"type":"ready","request":%s,"snapshot":{{"state":{{"sessionId":"d"}},"sessionPath":"{path}","liveSessionPaths":["{path}"],"busy":false,"streaming":false}}}}\n' "$r" ;;
     *'"request":'*) printf '{{"type":"result","request":%s}}\n' "$r" ;;
   esac
 done"#
@@ -5992,7 +6222,14 @@ done"#
                 spawn,
                 0,
             ));
-        let core = std::sync::Arc::new(core);
+        std::sync::Arc::new(core)
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_worker_reattach_to_a_sealed_session_is_refused_at_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        let core = stand_in_worker_core(&path, ":;");
         let mut client = peer(&core, "c");
         let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
             .to_string();
@@ -6018,6 +6255,224 @@ done"#
             workers.with_entry(&session_id, |entry| entry.close.attachments),
             Some(1)
         );
+    }
+    /// A worker-runtime host's own worker holds the lease of the session it runs. A second open of
+    /// that path must attach to it, not be refused as held by a foreign process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_open_of_a_worker_held_session_attaches_instead_of_refusing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"d\"}\n").unwrap();
+        let core = stand_in_worker_core(&path, ":;");
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let opened = reply_to(&mut client, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let session_id = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        // The worker writes its lease as a real one does once it owns the session.
+        let worker_pid = core
+            .workers
+            .as_ref()
+            .and_then(|workers| workers.worker(&session_id))
+            .and_then(|worker| worker.pid())
+            .expect("a running worker has a pid");
+        plant_holder_lease(&path, "d", worker_pid).await;
+        let reopen = serde_json::json!({"id":"o2","type":"open_session","cwd":temp.path(),"sessionPath":path})
+            .to_string();
+        core.handle(Some("c"), &reopen).await.unwrap();
+        let reopened = reply_to(&mut client, "o2").await;
+        assert_eq!(reopened["success"], true, "{reopened}");
+        assert_eq!(reopened["data"]["sessionId"], session_id.as_str());
+    }
+    /// An in-process host counts the processes registered to its daemon (a generation's host child) as its
+    /// own family (senpi `holderPids`): their lease does not refuse an open, while the same lease held by an
+    /// unregistered process does.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_lease_held_by_this_daemons_own_process_does_not_refuse_an_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
+        let holder = plant_foreign_holder(&path, "held").await;
+        let mut owner = peer(&core, "a");
+        let open = |id: &str| {
+            serde_json::json!({"id":id,"type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":path})
+                .to_string()
+        };
+        core.handle(Some("a"), &open("foreign")).await.unwrap();
+        let refused = reply_to(&mut owner, "foreign").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        let daemon = temp.path().join("daemon");
+        let generation = daemon.join("generations/g1");
+        std::fs::create_dir_all(&generation).unwrap();
+        std::fs::write(
+            generation.join("host-child.pid"),
+            serde_json::json!({
+                "pid": holder.pid(),
+                "processStartTime": crate::host_reservations::read_process_start_time(holder.pid()),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        core.registry.lock().await.set_path_reservations(Some(
+            crate::host_reservations::create_session_path_reservations(
+                &daemon,
+                "this-host".into(),
+                None,
+                |_| {},
+            ),
+        ));
+        core.handle(Some("a"), &open("family")).await.unwrap();
+        let admitted = reply_to(&mut owner, "family").await;
+        assert_eq!(admitted["success"], true, "{admitted}");
+    }
+    /// The in-process host answers set_permission_preset before the binding; it still passes the held guard.
+    #[tokio::test]
+    async fn set_permission_preset_is_refused_on_a_held_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, _disposed) = gated_core(temp.path());
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"held\"}\n").unwrap();
+        let mut owner = peer(&core, "a");
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":path})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = reply_to(&mut owner, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        let holder = plant_foreign_holder(&path, "held").await;
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"p","type":"set_permission_preset","permissionPreset":"guarded","sessionId":handle})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut owner, "p").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+    }
+    /// The in-process post-open recheck reads the runtime's own durable id: a lease on it that the pre-check
+    /// (keyed by the id the open named) missed refuses the open and disposes the fresh runtime, even when
+    /// the open asked to be retained.
+    #[tokio::test]
+    async fn an_in_process_open_refused_at_its_recheck_disposes_the_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let (core, _gate, _calls, mut disposed) = gated_core(temp.path());
+        let path = temp.path().join("p.jsonl").to_string_lossy().into_owned();
+        std::fs::write(&path, "{\"type\":\"session\",\"id\":\"A\"}\n").unwrap();
+        let holder = plant_foreign_holder(&path, "A").await;
+        let mut owner = peer(&core, "a");
+        core.handle(
+            Some("a"),
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy(),"sessionPath":path,"durableSessionId":"pre","retain_on_disconnect":true})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let refused = reply_to(&mut owner, "o").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+        assert_eq!(core.registry.lock().await.size(), 0);
+        tokio::time::timeout(std::time::Duration::from_secs(10), disposed.recv())
+            .await
+            .expect("the refused runtime is disposed in time")
+            .expect("the dispose hook ran");
+    }
+    /// A foreign lease that appears while a worker-runtime open is in flight is caught once the worker owns
+    /// the session: the open is refused and the fresh worker torn down, even when the open asked to be retained.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_holder_that_appears_during_a_worker_open_rolls_the_open_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let holder = plant_foreign_holder(&staging.join("s.jsonl").to_string_lossy(), "d").await;
+        let path = temp.path().join("s.jsonl").to_string_lossy().into_owned();
+        // The lease lands only at commit, after the open's first held check passed.
+        let on_commit = format!(
+            "cp -R '{}' '{}';",
+            staging.join("session-holders").display(),
+            temp.path().display()
+        );
+        let core = stand_in_worker_core(&path, &on_commit);
+        let mut client = peer(&core, "c");
+        let open = serde_json::json!({"id":"o","type":"open_session","cwd":temp.path(),"sessionPath":path,"retain_on_disconnect":true})
+            .to_string();
+        core.handle(Some("c"), &open).await.unwrap();
+        let refused = reply_to(&mut client, "o").await;
+        assert_eq!(
+            refused["errorCode"],
+            crate::session_held::RPC_ERROR_SESSION_HELD,
+            "{refused}"
+        );
+        assert_eq!(refused["errorData"]["holders"][0]["pid"], holder.pid());
+        assert_eq!(core.workers.as_ref().unwrap().size(), 0);
+    }
+    /// A stdio host has no per-connection identity and owns every session: a command routed to a session
+    /// it just opened reaches that session instead of answering unknown_session.
+    #[tokio::test]
+    async fn a_stdio_open_session_answers_routed_commands() {
+        use tokio::io::AsyncBufReadExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (client_read, host_write) = tokio::io::duplex(1 << 20);
+        let (core, _gate, _calls, _disposed) = gated_core_writing(temp.path(), host_write);
+        let mut lines = tokio::io::BufReader::new(client_read).lines();
+        async fn answer(
+            lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::io::DuplexStream>>,
+            id: &str,
+        ) -> serde_json::Value {
+            loop {
+                let line =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                        .await
+                        .expect("an answer in time")
+                        .unwrap()
+                        .expect("the stdio stream stays open");
+                let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if record["id"] == id {
+                    return record;
+                }
+            }
+        }
+        core.handle(
+            None,
+            &serde_json::json!({"id":"o","type":"open_session","cwd":temp.path().to_string_lossy()})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+        let opened = answer(&mut lines, "o").await;
+        assert_eq!(opened["success"], true, "{opened}");
+        let handle = opened["data"]["sessionId"].as_str().unwrap().to_owned();
+        core.handle(
+            None,
+            &serde_json::json!({"id":"s","type":"get_state","sessionId":handle}).to_string(),
+        )
+        .await
+        .unwrap();
+        let state = answer(&mut lines, "s").await;
+        assert_eq!(state["success"], true, "{state}");
     }
     /// dialog-observer.test.ts (senpi#4266): a `dialogs: true` observer that is not attached receives the session's
     /// dialog feed and its own snapshot marker, never another connection's marker; the owner keeps its content.

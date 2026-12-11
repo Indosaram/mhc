@@ -217,7 +217,7 @@ pub async fn remove_account_dir(
 
 fn finish_account_dir_removal(
     account_dir: PathBuf,
-    before: std::fs::Metadata,
+    #[cfg_attr(not(unix), allow(unused_variables))] before: std::fs::Metadata,
     signed_out: bool,
     signal: Option<&AbortSignal>,
 ) -> anyhow::Result<RemoveAccountDirOutcome> {

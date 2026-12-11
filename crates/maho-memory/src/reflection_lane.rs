@@ -1,0 +1,2264 @@
+//! The reflection lane: a child agent revises memory in a git worktree, and the result is merged
+//! back when it validates.
+//!
+//! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §8. When to reserve a run is
+//! [`crate::reflection_machine`]; the persisted reservation is
+//! [`crate::reflection_reservation::ReservationStore`]; the per-conversation progress is
+//! [`crate::cursor`]. This module captures snapshots, runs a reserved run end to end, and backs
+//! `mhc memory run-lane`.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::cursor::{
+    ReflectionTranscriptState, TranscriptEntry, capture_cursor_snapshot_with_max_bytes,
+    count_completed_steps, derive_state, initial_reflection_state, parse_state,
+};
+use crate::engine::{
+    EngineConfig, LANE_ENV, MemoryStore, Turn, acquire_lock, now_iso, read_session_file,
+    write_atomic,
+};
+use crate::reflection::{DreamPeoplePolicy, DreamPolicy, RunRecord};
+use crate::reflection_machine::{
+    CapturedConversation, DreamOrigin, EvaluationAction, JournalSnapshot, MachineState,
+    ReflectionEvent, ReflectionOutcome, ReflectionRequest, ReflectionTrigger, ReservedRun,
+    TriggerConfig,
+};
+use crate::reflection_reservation::{ReservationPaths, ReservationResult, ReservationStore};
+
+/// Snapshot budget and dream-pressure threshold.
+pub const SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// Most conversation text one run reads.
+pub const MAX_PAYLOAD_CHARS: usize = 150_000;
+const BRANCH_PREFIX: &str = "memory-run/";
+const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
+
+/// What a manual `/reflect` or `/dream` was asked for, beyond the default (`memory-surface.md` §4):
+/// the conversations it covers, its focus and the document a dream writes into. At most one of
+/// `recent`, `conversations` and `transcript` is set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSelection {
+    /// What the run should pay particular attention to.
+    pub focus: Option<String>,
+    /// This conversation plus the newest others that still have unreflected text.
+    pub recent: Option<usize>,
+    /// Exactly these conversations.
+    pub conversations: Option<Vec<String>>,
+    /// A session file imported as the only conversation of a dream.
+    pub transcript: Option<PathBuf>,
+    /// The repository document a dream writes its findings into.
+    pub target_doc: Option<String>,
+}
+
+/// One finished run, as `run-lane` prints it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunReport {
+    pub run_id: String,
+    pub trigger: String,
+    pub outcome: ReflectionOutcome,
+}
+
+impl RunReport {
+    pub fn line(&self) -> String {
+        format!("{} {} {}", self.run_id, self.trigger, self.outcome)
+    }
+}
+
+/// How the reflection child ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildExit {
+    Exited { success: bool },
+    TimedOut,
+    StartFailed(String),
+}
+
+/// Everything a reflection child is started with.
+#[derive(Clone, Debug)]
+pub struct ChildLaunch {
+    pub worktree: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+    /// Where the child's stderr goes.
+    pub log: PathBuf,
+    /// Where the child's stdout goes; may equal `log`.
+    pub output: PathBuf,
+    /// An argv prefix the child runs under (the OS sandbox); empty starts it directly.
+    pub wrapper: Vec<String>,
+}
+
+/// Starts the reflection child; tests substitute one that edits the worktree directly.
+pub trait ReflectionChild: Send + Sync {
+    fn run(&self, launch: &ChildLaunch) -> ChildExit;
+}
+
+/// The real child: an `mhc` executable in print mode.
+pub struct ProcessChild {
+    pub executable: PathBuf,
+}
+
+impl ReflectionChild for ProcessChild {
+    fn run(&self, launch: &ChildLaunch) -> ChildExit {
+        let err = match std::fs::File::create(&launch.log) {
+            Ok(file) => file,
+            Err(error) => return ChildExit::StartFailed(error.to_string()),
+        };
+        let out = if launch.output == launch.log {
+            err.try_clone()
+        } else {
+            std::fs::File::create(&launch.output)
+        };
+        let Ok(log) = out else {
+            return ChildExit::StartFailed("cannot open the child output".to_owned());
+        };
+        let mut command = match launch.wrapper.split_first() {
+            Some((program, prefix)) => {
+                let mut command = Command::new(program);
+                command.args(prefix).arg(&self.executable);
+                command
+            }
+            None => Command::new(&self.executable),
+        };
+        command
+            .args(&launch.args)
+            .current_dir(&launch.worktree)
+            .envs(launch.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(err);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return ChildExit::StartFailed(error.to_string()),
+        };
+        match wait_timeout::ChildExt::wait_timeout(&mut child, launch.timeout) {
+            Ok(Some(status)) => ChildExit::Exited {
+                success: status.success(),
+            },
+            Ok(None) => {
+                let _ignored = child.kill();
+                let _ignored = child.wait();
+                ChildExit::TimedOut
+            }
+            Err(error) => ChildExit::StartFailed(error.to_string()),
+        }
+    }
+}
+
+fn trigger_name(trigger: ReflectionTrigger) -> String {
+    serde_json::to_value(trigger)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn trigger_config(config: &EngineConfig) -> TriggerConfig {
+    TriggerConfig {
+        step_count: Some(
+            usize::try_from(config.number("/reflection/trigger/step_count", 25)).unwrap_or(25),
+        ),
+        on_compaction: Some(config.flag("/reflection/trigger/on_compaction", true)),
+        snapshot_max_bytes: Some(SNAPSHOT_MAX_BYTES),
+    }
+}
+
+fn reservations(store: &MemoryStore, config: &EngineConfig) -> ReservationStore {
+    ReservationStore::new(
+        ReservationPaths::under(&store.paths.reflection),
+        trigger_config(config),
+    )
+}
+
+fn scheduler_lock(store: &MemoryStore) -> Result<crate::engine::WriterGuard, String> {
+    acquire_lock(
+        &crate::locks::reflection_scheduler_lock_path(&store.paths.locks),
+        "memory-reflection-scheduler",
+        SCHEDULER_WAIT,
+    )
+}
+
+/// A session's entries as reflection transcript entries: user and assistant text.
+pub fn transcript_entries(entries: &[Value]) -> Vec<TranscriptEntry> {
+    let stamps: BTreeMap<&str, &str> = entries
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                entry.get("id")?.as_str()?,
+                entry.get("timestamp").and_then(Value::as_str).unwrap_or(""),
+            ))
+        })
+        .collect();
+    crate::engine::conversation_turns(entries)
+        .into_iter()
+        .map(|turn| TranscriptEntry {
+            captured_at: stamps
+                .get(turn.id.as_str())
+                .copied()
+                .unwrap_or("")
+                .to_owned(),
+            source_line_id: turn.id.clone(),
+            source_message_id: turn.id,
+            kind: turn.role,
+            text: Some(turn.text),
+        })
+        .collect()
+}
+
+fn journal_path(store: &MemoryStore, session: &str) -> PathBuf {
+    store.paths.reflection_sessions.join(format!(
+        "{}.json",
+        crate::ledger::sanitize_session_filename(session)
+    ))
+}
+
+/// The stored progress of one conversation.
+pub fn read_journal_state(store: &MemoryStore, session: &str) -> ReflectionTranscriptState {
+    std::fs::read_to_string(journal_path(store, session))
+        .ok()
+        .and_then(|text| parse_state(&text).ok())
+        .unwrap_or_else(initial_reflection_state)
+}
+
+fn write_journal_state(store: &MemoryStore, session: &str, state: &ReflectionTranscriptState) {
+    let path = journal_path(store, session);
+    let written = serde_json::to_vec_pretty(state)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| write_atomic(&path, &bytes));
+    if let Err(error) = written {
+        crate::engine::warn(&format!("memory reflection journal: {error}"));
+    }
+}
+
+fn journal(store: &MemoryStore, session: &str, entries: &[Value]) -> JournalSnapshot {
+    let transcript = transcript_entries(entries);
+    let state = derive_state(&read_journal_state(store, session), &transcript);
+    write_journal_state(store, session, &state);
+    JournalSnapshot {
+        conversation_id: session.to_owned(),
+        snapshot: capture_cursor_snapshot_with_max_bytes(
+            &transcript,
+            &state,
+            Some(SNAPSHOT_MAX_BYTES),
+        ),
+        state,
+    }
+}
+
+/// Record an accepted compaction for the session (§8.1).
+pub fn note_compaction(store: &MemoryStore, session: &str) {
+    let mut state = read_journal_state(store, session);
+    state.pending_compaction = Some(true);
+    write_journal_state(store, session, &state);
+}
+
+fn dream_too_recent(store: &MemoryStore, config: &EngineConfig) -> bool {
+    let hours = config.number("/dream/min_hours_between", 24);
+    let Some(last) = std::fs::read_to_string(store.paths.runtime.join("dream/state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("last_dream_at")?.as_str().map(str::to_owned))
+        .and_then(|at| crate::time_format::parse_millis(&at))
+    else {
+        return false;
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    now - last
+        < i64::try_from(hours)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(3_600_000)
+}
+
+fn ensure_dream_policy(store: &MemoryStore, config: &EngineConfig) {
+    let path = store.paths.reflection.join("dream-policy.json");
+    if path.exists() {
+        return;
+    }
+    let policy = DreamPolicy {
+        version: 1,
+        people: DreamPeoplePolicy {
+            enabled: config.flag("/people/enabled", false),
+            max_entries: usize::try_from(config.number("/people/max_entries", 40)).unwrap_or(40),
+            max_entry_chars: usize::try_from(config.number("/people/max_entry_chars", 200))
+                .unwrap_or(200),
+        },
+    };
+    let written = serde_json::to_vec_pretty(&policy)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| write_atomic(&path, &bytes));
+    if let Err(error) = written {
+        crate::engine::warn(&format!("memory dream policy: {error}"));
+    }
+}
+
+fn dream_max_chars(config: &EngineConfig) -> usize {
+    usize::try_from(config.number("/dream/auto_select_max_chars", 150_000)).unwrap_or(150_000)
+}
+
+/// Other conversations of this identity, newest first, within the dream's size limits.
+fn dream_conversations(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    sessions_dir: Option<&Path>,
+    current: &str,
+) -> Vec<CapturedConversation> {
+    let max = usize::try_from(config.number("/dream/auto_select_max", 5)).unwrap_or(5);
+    newest_unreflected(
+        store,
+        sessions_dir,
+        current,
+        max.saturating_sub(1),
+        dream_max_chars(config),
+    )
+}
+
+/// Up to `limit` conversations other than `current` that still have unreflected text, newest
+/// first, whose text fits `max_chars` together.
+fn newest_unreflected(
+    store: &MemoryStore,
+    sessions_dir: Option<&Path>,
+    current: &str,
+    limit: usize,
+    max_chars: usize,
+) -> Vec<CapturedConversation> {
+    let Some(dir) = sessions_dir else {
+        return Vec::new();
+    };
+    let Ok(listing) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = listing
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .collect();
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for (_, path) in files {
+        if out.len() >= limit {
+            break;
+        }
+        let Some((id, entries)) = read_session_file(&path) else {
+            continue;
+        };
+        if id == current {
+            continue;
+        }
+        let transcript = transcript_entries(&entries);
+        let state = derive_state(&read_journal_state(store, &id), &transcript);
+        let Some(snapshot) =
+            capture_cursor_snapshot_with_max_bytes(&transcript, &state, Some(SNAPSHOT_MAX_BYTES))
+        else {
+            continue;
+        };
+        let size: usize = snapshot
+            .entries
+            .iter()
+            .map(|entry| entry.text.as_deref().map_or(0, str::len))
+            .sum();
+        if used + size > max_chars {
+            continue;
+        }
+        used += size;
+        out.push(CapturedConversation {
+            conversation_id: id,
+            snapshot,
+        });
+    }
+    out
+}
+
+fn capture(
+    store: &MemoryStore,
+    conversation_id: &str,
+    entries: &[Value],
+) -> Option<CapturedConversation> {
+    let transcript = transcript_entries(entries);
+    let state = derive_state(&read_journal_state(store, conversation_id), &transcript);
+    capture_cursor_snapshot_with_max_bytes(&transcript, &state, Some(SNAPSHOT_MAX_BYTES)).map(
+        |snapshot| CapturedConversation {
+            conversation_id: conversation_id.to_owned(),
+            snapshot,
+        },
+    )
+}
+
+/// Snapshots of the named conversations; the current one comes from its journal, the others from
+/// their session files. Naming a conversation without a session file is an error.
+fn capture_named(
+    store: &MemoryStore,
+    sessions_dir: Option<&Path>,
+    ids: &[String],
+    current: &JournalSnapshot,
+) -> Result<Vec<CapturedConversation>, String> {
+    let mut found: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    if let Some(listing) = sessions_dir.and_then(|dir| std::fs::read_dir(dir).ok()) {
+        for path in listing.flatten().map(|entry| entry.path()) {
+            if path.extension().is_none_or(|ext| ext != "jsonl") {
+                continue;
+            }
+            if let Some((id, entries)) = read_session_file(&path)
+                && ids.contains(&id)
+                && id != current.conversation_id
+            {
+                found.insert(id, entries);
+            }
+        }
+    }
+    let missing: Vec<&str> = ids
+        .iter()
+        .filter(|id| **id != current.conversation_id && !found.contains_key(*id))
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "no session file found for conversation {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(ids
+        .iter()
+        .filter_map(|id| {
+            if *id == current.conversation_id {
+                current
+                    .snapshot
+                    .clone()
+                    .map(|snapshot| CapturedConversation {
+                        conversation_id: id.clone(),
+                        snapshot,
+                    })
+            } else {
+                capture(store, id, found.get(id)?)
+            }
+        })
+        .collect())
+}
+
+/// Copy a session file into the identity's transcript staging directory under a fresh
+/// conversation id and capture it whole.
+fn import_transcript(store: &MemoryStore, path: &Path) -> Result<CapturedConversation, String> {
+    if !path.is_file() {
+        return Err(format!("no session file at {}", path.display()));
+    }
+    let (_, entries) = read_session_file(path)
+        .ok_or_else(|| format!("{} is not a session file", path.display()))?;
+    let id = crate::random_ids::random_id();
+    std::fs::create_dir_all(&store.paths.transcripts)
+        .map_err(|error| format!("{}: {error}", store.paths.transcripts.display()))?;
+    let staged = store.paths.transcripts.join(format!("{id}.jsonl"));
+    std::fs::copy(path, &staged).map_err(|error| format!("{}: {error}", staged.display()))?;
+    capture(store, &id, &entries)
+        .ok_or_else(|| format!("{} has no conversation text", path.display()))
+}
+
+fn widen_dream(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    request: &mut ReflectionRequest,
+    sessions_dir: Option<&Path>,
+    current: &str,
+) {
+    ensure_dream_policy(store, config);
+    for captured in dream_conversations(store, config, sessions_dir, current) {
+        if !request.conversation_ids.contains(&captured.conversation_id) {
+            request
+                .conversation_ids
+                .push(captured.conversation_id.clone());
+            request.snapshots.push(captured);
+        }
+    }
+}
+
+fn reserve(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    request: ReflectionRequest,
+) -> Result<ReservationResult, String> {
+    let _guard = scheduler_lock(store)?;
+    reservations(store, config)
+        .reserve(request)
+        .map_err(|error| error.to_string())
+}
+
+/// Record what a lane child, which has no model registry of its own, chooses its model from: the
+/// session's model (the last fallback) and `available`, the `provider/id` of every model the
+/// session has credentials for.
+pub fn remember_session_model(store: &MemoryStore, model: Option<&str>, available: &[String]) {
+    let Some(model) = model else { return };
+    let path = store.paths.reflection.join("lane.json");
+    let written = write_atomic(
+        &path,
+        serde_json::json!({ "model": model, "available": available })
+            .to_string()
+            .as_bytes(),
+    );
+    if let Err(error) = written {
+        crate::engine::warn(&format!("memory lane settings: {error}"));
+    }
+}
+
+/// A completed agent step: update the journal and reserve when the machine says so (§8.1).
+pub fn on_settled(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    entries: &[Value],
+    sessions_dir: Option<&Path>,
+) -> Result<Option<ReservationResult>, String> {
+    let snapshot = journal(store, session, entries);
+    let reservation = {
+        let _guard = scheduler_lock(store)?;
+        reservations(store, config)
+            .read_state()
+            .map_err(|error| error.to_string())?
+    };
+    let evaluated = crate::reflection_machine::evaluate_transitions(
+        MachineState {
+            journal: snapshot,
+            reservation,
+            config: trigger_config(config),
+        },
+        ReflectionEvent::Settled { success: true },
+    );
+    let EvaluationAction::Reserve(mut request) = evaluated.action else {
+        return Ok(None);
+    };
+    if request.trigger == ReflectionTrigger::Dream {
+        if !config.flag("/dream/enabled", true) || dream_too_recent(store, config) {
+            return Ok(None);
+        }
+        widen_dream(store, config, &mut request, sessions_dir, session);
+    }
+    reserve(store, config, request).map(Some)
+}
+
+/// `/reflect [--recent N | --conversation <ids>] [focus]`: a manual run for the current
+/// conversation, or for the conversations `selection` names.
+pub fn request_reflection(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    entries: &[Value],
+    sessions_dir: Option<&Path>,
+    selection: &RunSelection,
+) -> Result<ReservationResult, String> {
+    let current = journal(store, session, entries);
+    let evaluated = crate::reflection_machine::evaluate_transitions(
+        MachineState {
+            journal: current.clone(),
+            reservation: Default::default(),
+            config: trigger_config(config),
+        },
+        ReflectionEvent::Manual {
+            focus: selection.focus.clone(),
+            recent_n: selection.recent,
+            conversation_ids: selection.conversations.clone(),
+        },
+    );
+    let EvaluationAction::Reserve(mut request) = evaluated.action else {
+        return Err("nothing to reflect on".to_owned());
+    };
+    if let Some(ids) = &selection.conversations {
+        request.snapshots = capture_named(store, sessions_dir, ids, &current)?;
+    } else if let Some(recent) = selection.recent {
+        for captured in newest_unreflected(
+            store,
+            sessions_dir,
+            session,
+            recent.saturating_sub(1),
+            usize::MAX,
+        ) {
+            request
+                .conversation_ids
+                .push(captured.conversation_id.clone());
+            request.snapshots.push(captured);
+        }
+    }
+    reserve(store, config, request)
+}
+
+/// A dream over this and other recent conversations; `None` when an automatic dream is too soon.
+pub fn request_dream(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    entries: &[Value],
+    sessions_dir: Option<&Path>,
+    origin: DreamOrigin,
+    selection: &RunSelection,
+) -> Result<Option<ReservationResult>, String> {
+    if origin.is_automatic() && dream_too_recent(store, config) {
+        return Ok(None);
+    }
+    let mut request = ReflectionRequest {
+        trigger: ReflectionTrigger::Dream,
+        origin: Some(origin),
+        conversation_ids: Vec::new(),
+        snapshots: Vec::new(),
+        focus: selection.focus.clone(),
+        recent_n: selection.recent,
+        target_doc: selection.target_doc.clone(),
+    };
+    if let Some(path) = &selection.transcript {
+        ensure_dream_policy(store, config);
+        let captured = import_transcript(store, path)?;
+        request
+            .conversation_ids
+            .push(captured.conversation_id.clone());
+        request.snapshots.push(captured);
+    } else if let Some(ids) = &selection.conversations {
+        ensure_dream_policy(store, config);
+        let current = journal(store, session, entries);
+        request.snapshots = capture_named(store, sessions_dir, ids, &current)?;
+        request.conversation_ids = ids.clone();
+    } else {
+        let current = journal(store, session, entries);
+        request.conversation_ids.push(session.to_owned());
+        if let Some(snapshot) = current.snapshot {
+            request.snapshots.push(CapturedConversation {
+                conversation_id: session.to_owned(),
+                snapshot,
+            });
+        }
+        match selection.recent {
+            Some(recent) => {
+                ensure_dream_policy(store, config);
+                for captured in newest_unreflected(
+                    store,
+                    sessions_dir,
+                    session,
+                    recent.saturating_sub(1),
+                    dream_max_chars(config),
+                ) {
+                    request
+                        .conversation_ids
+                        .push(captured.conversation_id.clone());
+                    request.snapshots.push(captured);
+                }
+                if request.snapshots.is_empty() {
+                    return Err("no conversation has new text to dream over".to_owned());
+                }
+            }
+            None => widen_dream(store, config, &mut request, sessions_dir, session),
+        }
+    }
+    if origin.is_automatic() && request.snapshots.is_empty() {
+        return Ok(None);
+    }
+    reserve(store, config, request).map(Some)
+}
+
+fn payload(request: &ReflectionRequest) -> String {
+    let mut all: Vec<(String, Turn)> = Vec::new();
+    for captured in &request.snapshots {
+        for entry in &captured.snapshot.entries {
+            if let Some(text) = &entry.text {
+                all.push((
+                    captured.conversation_id.clone(),
+                    Turn {
+                        id: entry.source_message_id.clone(),
+                        role: entry.kind.clone(),
+                        text: text.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for (conversation, turn) in all.into_iter().rev() {
+        let size = turn.text.chars().count() + turn.role.len() + 4;
+        if used + size > MAX_PAYLOAD_CHARS {
+            break;
+        }
+        used += size;
+        kept.push((conversation, turn));
+    }
+    kept.reverse();
+    let mut grouped: Vec<(String, Vec<Turn>)> = Vec::new();
+    for (conversation, turn) in kept {
+        match grouped.last_mut() {
+            Some((id, turns)) if *id == conversation => turns.push(turn),
+            _ => grouped.push((conversation, vec![turn])),
+        }
+    }
+    if grouped.is_empty() {
+        return "(There is no new conversation text for this run.)\n".to_owned();
+    }
+    grouped
+        .iter()
+        .map(|(id, turns)| {
+            format!(
+                "## Conversation {id}\n\n{}",
+                crate::engine::render_turns(turns)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn instructions(request: &ReflectionRequest) -> String {
+    let mut text = String::from(
+        "# Memory reflection\n\n\
+         You are maintaining your own long-term memory. The current directory is a scratch copy of \
+         your memory repository; edit the files in it directly with your file tools.\n\n\
+         1. Read conversations.md (its path is in the task) to see what happened.\n\
+         2. Keep what will still matter later: lessons about the project or the work go into \
+         notes/ or reference/; reactions from the person, reviewers or tests to how you behaved go \
+         as dated lines into reference/self/observations.md.\n\
+         3. Rewrite system/self-aware.md so it summarises those observations.\n\
+         4. Record only what the conversations show. Never put words in the person's mouth.\n\
+         5. Every memory file keeps its frontmatter with a one-line description. Never write \
+         passwords, keys or tokens.\n\
+         6. Do not run git; the changes are collected for you.\n\
+         7. Finish by printing one line that summarises what you changed.\n",
+    );
+    if let Some(focus) = request
+        .focus
+        .as_deref()
+        .filter(|focus| !focus.trim().is_empty())
+    {
+        text.push_str(&format!("\nPay particular attention to: {focus}\n"));
+    }
+    if request.trigger == ReflectionTrigger::Dream {
+        text.push_str(
+            "\nThis run covers several conversations. Look for patterns that recur across them \
+             rather than details of any single one.\n",
+        );
+    }
+    if let Some(doc) = request.target_doc.as_deref() {
+        text.push_str(&format!(
+            "\nPut what this run finds into {doc}; create it with frontmatter and a one-line \
+             description if it does not exist yet.\n"
+        ));
+    }
+    text
+}
+
+fn lane_settings(store: &MemoryStore) -> Option<Value> {
+    std::fs::read_to_string(store.paths.reflection.join("lane.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+}
+
+/// The session model last recorded for this identity.
+pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
+    lane_settings(store).and_then(|value| value.get("model")?.as_str().map(str::to_owned))
+}
+
+/// The model of a lane child (reflection, dream, detached facts): the first model of category
+/// `memory.reflection.category` (default `quick`) with credentials, through the same candidates
+/// as the advisor (configured models first, then the built-in lane), else the recorded session
+/// model. Credentials are those the session recorded; without that record only a model the person
+/// configured for the category is trusted, since a built-in lane model may have no login here.
+pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
+    let category = config
+        .text("/reflection/category")
+        .unwrap_or_else(|| "quick".to_owned());
+    let available: Option<Vec<String>> = lane_settings(store).and_then(|value| {
+        value.get("available")?.as_array().map(|models| {
+            models
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+    });
+    let chosen = match available {
+        Some(available) => config
+            .category_candidates(&category)
+            .into_iter()
+            .find(|candidate| maho_task::models::is_available(&available, candidate)),
+        None => config.category_model(&category),
+    };
+    chosen.or_else(|| recorded_session_model(store))
+}
+
+fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
+    let path = worktree.to_string_lossy().into_owned();
+    let removed = store
+        .git(&["worktree", "remove", "--force", &path])
+        .is_ok_and(|output| output.success);
+    if !removed && worktree.exists() {
+        let _ignored = std::fs::remove_dir_all(worktree);
+    }
+    let _ignored = store.git(&["worktree", "prune"]);
+    let _ignored = store.git(&["branch", "-D", branch]);
+}
+
+/// Run ids that left a worktree under `runtime/worktrees` although no reservation owns them.
+pub fn orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let state = crate::reflection_reservation::read_state(&ReservationPaths::under(
+        &store.paths.reflection,
+    ))
+    .map_err(|error| error.to_string())?;
+    let owned: BTreeSet<String> = state
+        .active
+        .into_iter()
+        .chain(state.pending)
+        .map(|run| run.run_id)
+        .collect();
+    let Ok(listing) = std::fs::read_dir(&store.paths.worktrees) else {
+        return Ok(Vec::new());
+    };
+    let mut leftovers: Vec<String> = listing
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|run_id| !owned.contains(run_id))
+        .collect();
+    leftovers.sort();
+    Ok(leftovers)
+}
+
+/// The run branches `memory.reflection.merge: integration` leaves for a manual merge: `memory-run/*`
+/// branches HEAD does not contain yet.
+pub fn unmerged_run_branches(store: &MemoryStore) -> Result<Vec<String>, String> {
+    if store.head().is_none() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!("{BRANCH_PREFIX}*");
+    let listing = store.git_ok(
+        &store.paths.repo,
+        &[
+            "branch",
+            "--no-merged",
+            "HEAD",
+            "--list",
+            &pattern,
+            "--format=%(refname:short)",
+        ],
+    )?;
+    let mut branches: Vec<String> = listing
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    branches.sort();
+    Ok(branches)
+}
+
+/// Remove the worktree and branch of every run [`orphan_runs`] names, holding the scheduler lock so
+/// no reservation can appear meanwhile; returns the run ids removed. A run no reservation owns has
+/// no launcher either (the active reservation records it), so none is still executing one of them.
+pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let _guard = scheduler_lock(store)?;
+    let orphans = orphan_runs(store)?;
+    for run_id in &orphans {
+        remove_worktree(
+            store,
+            &store.paths.worktrees.join(run_id),
+            &format!("{BRANCH_PREFIX}{run_id}"),
+        );
+    }
+    Ok(orphans)
+}
+
+fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
+    let mut paths = BTreeSet::new();
+    for entry in store.status_in(worktree, &[])? {
+        paths.insert(entry.path);
+        if let Some(from) = entry.from {
+            paths.insert(from);
+        }
+    }
+    Ok(paths)
+}
+
+fn invalid_changes(store: &MemoryStore, worktree: &Path, paths: &BTreeSet<String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for path in paths {
+        if let Err(error) = crate::engine_tools::confined(worktree, path) {
+            problems.push(error);
+            continue;
+        }
+        if crate::engine_tools::read_only(store, worktree, path) {
+            problems.push(format!("{path}: the file is read-only"));
+        }
+        if path == "system/persona.md" && !worktree.join(path).exists() {
+            problems.push(format!("{path}: the persona may not be deleted"));
+        }
+    }
+    problems.extend(crate::engine_tools::validate_results(worktree, paths));
+    problems
+}
+
+struct Executed {
+    outcome: ReflectionOutcome,
+    files_changed: usize,
+    sandboxed: bool,
+    detail: Option<String>,
+}
+
+impl Executed {
+    fn new(outcome: ReflectionOutcome, files_changed: usize) -> Self {
+        Self {
+            outcome,
+            files_changed,
+            sandboxed: false,
+            detail: None,
+        }
+    }
+}
+
+/// `memory.reflection.merge: integration` keeps the run branch for a manual merge (§12).
+fn integration_merge(config: &EngineConfig) -> bool {
+    config.text("/reflection/merge").as_deref() == Some("integration")
+}
+
+/// The branch a run commits on.
+pub fn run_branch(run_id: &str) -> String {
+    format!("{BRANCH_PREFIX}{run_id}")
+}
+
+/// Drop every line the run added that restates or contains a line the owner suppressed, reading
+/// the suppressions under the writer lock (`session-policy.md` §10.6). Lines the file already had
+/// at `HEAD` stay.
+fn withhold_suppressed(
+    store: &MemoryStore,
+    worktree: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<(), String> {
+    let _guard = store.writer_lock("memory-reflection-suppressions")?;
+    let suppressions = crate::owner_requests::Suppressions::load(store)?;
+    if suppressions.is_empty() {
+        return Ok(());
+    }
+    for path in paths {
+        let target = worktree.join(path);
+        let Ok(new) = std::fs::read_to_string(&target) else {
+            continue;
+        };
+        let old = store.committed_text(path).unwrap_or_default();
+        let mut existing: BTreeMap<&str, usize> = BTreeMap::new();
+        for line in old.lines() {
+            *existing.entry(line).or_default() += 1;
+        }
+        let kept: String = new
+            .split_inclusive('\n')
+            .filter(|line| {
+                let key = line.trim_end_matches(['\n', '\r']);
+                if let Some(count) = existing.get_mut(key)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    return true;
+                }
+                !suppressions.withholds(line)
+            })
+            .collect();
+        if kept != new {
+            std::fs::write(&target, kept).map_err(|error| format!("{path}: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn execute(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+    run: &ReservedRun,
+    model: Option<&str>,
+    sandbox: &dyn crate::sandbox::SandboxHost,
+) -> Executed {
+    let failed = |files_changed| Executed::new(ReflectionOutcome::Failed, files_changed);
+    let trigger = trigger_name(run.request.trigger);
+    let branch = format!("{BRANCH_PREFIX}{}", run.run_id);
+    let worktree = store.paths.worktrees.join(&run.run_id);
+    let run_dir = store.paths.reflection.join("runs").join(&run.run_id);
+    if std::fs::create_dir_all(&run_dir).is_err() {
+        return failed(0);
+    }
+    remove_worktree(store, &worktree, &branch);
+    let added = store
+        .writer_lock("memory-reflection-worktree")
+        .and_then(|_guard| {
+            let path = worktree.to_string_lossy().into_owned();
+            store.git_ok(
+                &store.paths.repo,
+                &["worktree", "add", "-q", "-b", &branch, &path, "HEAD"],
+            )
+        });
+    if let Err(error) = added {
+        crate::engine::warn(&format!("memory reflection {}: {error}", run.run_id));
+        return failed(0);
+    }
+    let conversations = run_dir.join("conversations.md");
+    let instructions_file = run_dir.join("instructions.md");
+    let written = std::fs::write(&conversations, payload(&run.request))
+        .and_then(|()| std::fs::write(&instructions_file, instructions(&run.request)));
+    if written.is_err() {
+        return failed(0);
+    }
+    let mut args = vec![
+        "-p".to_owned(),
+        "--mode".to_owned(),
+        "text".to_owned(),
+        "--session-dir".to_owned(),
+        run_dir.join("session").to_string_lossy().into_owned(),
+    ];
+    if let Some(model) = model {
+        args.push("--model".to_owned());
+        args.push(model.to_owned());
+    }
+    args.push("--append-system-prompt".to_owned());
+    args.push(instructions_file.to_string_lossy().into_owned());
+    args.push("--".to_owned());
+    args.push(format!(
+        "Reflect on the conversations in {} and update the memory files in this directory as \
+         your instructions describe.",
+        conversations.display()
+    ));
+    let depth = std::env::var("MHC_TASK_DEPTH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    let mut env = vec![
+        (LANE_ENV.to_owned(), "reflection".to_owned()),
+        ("MHC_TASK_DEPTH".to_owned(), (depth + 1).to_string()),
+    ];
+    let mut protected = vec![store.memory_root()];
+    protected.extend(crate::sandbox::protected_agent_paths(sandbox));
+    let grants = crate::sandbox::Grants {
+        run: vec![
+            worktree.clone(),
+            store.paths.repo.join(".git"),
+            run_dir.clone(),
+        ],
+        protected,
+    };
+    let mut sandboxed = false;
+    let mut detail = None;
+    let mut wrapper = Vec::new();
+    match crate::sandbox::plan(
+        crate::sandbox::SandboxMode::from_config(config),
+        sandbox,
+        &grants,
+        &run_dir,
+    ) {
+        crate::sandbox::SandboxPlan::Plain => {}
+        crate::sandbox::SandboxPlan::Wrapped { prefix, temp } => {
+            wrapper = prefix;
+            sandboxed = true;
+            env.push(("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()));
+        }
+        crate::sandbox::SandboxPlan::Unsandboxed { warning } => detail = Some(warning),
+        crate::sandbox::SandboxPlan::Refused { reason } => {
+            return Executed {
+                detail: Some(reason),
+                ..failed(0)
+            };
+        }
+    }
+    let launch = ChildLaunch {
+        worktree: worktree.clone(),
+        args,
+        env,
+        timeout: Duration::from_secs(config.number("/reflection/timeout_minutes", 15).max(1) * 60),
+        log: run_dir.join("child.log"),
+        output: run_dir.join("child.log"),
+        wrapper,
+    };
+    let finish = |executed: Executed| Executed {
+        sandboxed,
+        detail: detail.clone(),
+        ..executed
+    };
+    match child.run(&launch) {
+        ChildExit::Exited { success: true } => {}
+        ChildExit::Exited { success: false } | ChildExit::StartFailed(_) => {
+            return finish(failed(0));
+        }
+        ChildExit::TimedOut => {
+            return finish(Executed::new(ReflectionOutcome::TimedOut, 0));
+        }
+    }
+    let paths = match changed_paths(store, &worktree) {
+        Ok(paths) => paths,
+        Err(_) => return finish(failed(0)),
+    };
+    if paths.is_empty() {
+        return finish(Executed::new(ReflectionOutcome::NoChanges, 0));
+    }
+    let problems = invalid_changes(store, &worktree, &paths);
+    if !problems.is_empty() {
+        let _ignored = std::fs::write(run_dir.join("rejected.txt"), problems.join("\n"));
+        return finish(failed(paths.len()));
+    }
+    if let Err(error) = withhold_suppressed(store, &worktree, &paths) {
+        crate::engine::warn(&format!(
+            "memory reflection {}: skipped, owner suppressions cannot be applied: {error}",
+            run.run_id
+        ));
+        return failed(paths.len());
+    }
+    let list: Vec<String> = paths.iter().cloned().collect();
+    let message = format!(
+        "reflection: {trigger} {}\n\nGenerated-By: memory reflection",
+        run.run_id
+    );
+    if store.commit_paths_in(&worktree, &list, &message).is_err() {
+        return finish(failed(paths.len()));
+    }
+    if integration_merge(config) {
+        return finish(Executed::new(ReflectionOutcome::AwaitingMerge, paths.len()));
+    }
+    let merged = store
+        .writer_lock("memory-reflection-merge")
+        .and_then(|_guard| {
+            if !store.status_in(&store.paths.repo, &list)?.is_empty() {
+                return Ok(ReflectionOutcome::ParentDirty);
+            }
+            let subject = format!("merge(reflection): {trigger} {}", run.run_id);
+            let merge = store.git(&["merge", "--no-ff", "--no-edit", "-m", &subject, &branch])?;
+            if merge.success {
+                return Ok(ReflectionOutcome::Merged);
+            }
+            let _ignored = store.git(&["merge", "--abort"]);
+            Ok(ReflectionOutcome::MergeConflict)
+        });
+    Executed {
+        outcome: merged.unwrap_or(ReflectionOutcome::Failed),
+        files_changed: paths.len(),
+        sandboxed,
+        detail,
+    }
+}
+
+fn previous_streak(store: &MemoryStore) -> usize {
+    newest_record(store).map_or(0, |record| record.consecutive_failures)
+}
+
+/// The newest run record of this identity.
+pub fn newest_record(store: &MemoryStore) -> Option<RunRecord> {
+    let dir = store.paths.reflection.join("completions");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| RunRecord::parse(&std::fs::read_to_string(entry.path()).ok()?).ok())
+        .max_by(|left, right| left.finished_at.cmp(&right.finished_at))
+}
+
+fn finalize_journals(store: &MemoryStore, run: &ReservedRun, at: &str) {
+    for captured in &run.request.snapshots {
+        let mut state = read_journal_state(store, &captured.conversation_id);
+        let completed = count_completed_steps(&captured.snapshot.entries);
+        state.reflected_through_message_id = Some(captured.snapshot.end_message_id.clone());
+        state.reflected_completed_steps = state
+            .total_completed_steps
+            .min(state.reflected_completed_steps + completed);
+        state.steps_since_last_successful_reflection = state
+            .total_completed_steps
+            .saturating_sub(state.reflected_completed_steps);
+        state.last_reflection_succeeded_at = Some(at.to_owned());
+        state.consecutive_failures = Some(0);
+        if run.request.trigger == ReflectionTrigger::Compaction {
+            state.pending_compaction = Some(false);
+        }
+        write_journal_state(store, &captured.conversation_id, &state);
+    }
+}
+
+fn run_one(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+    run: &ReservedRun,
+    sandbox: &dyn crate::sandbox::SandboxHost,
+) -> Result<RunReport, String> {
+    let started = Instant::now();
+    let started_at = now_iso();
+    let model = child_model(store, config);
+    let mut executed = execute(store, config, child, run, model.as_deref(), sandbox);
+    let worktree = store.paths.worktrees.join(&run.run_id);
+    let branch = run_branch(&run.run_id);
+    if executed.outcome == ReflectionOutcome::AwaitingMerge {
+        let path = worktree.to_string_lossy().into_owned();
+        let _ignored = store.git(&["worktree", "remove", "--force", &path]);
+        let _ignored = store.git(&["worktree", "prune"]);
+        let hint = format!(
+            "left on branch {branch} for a manual merge: run `git merge {branch}` in {}",
+            store.paths.repo.display()
+        );
+        executed.detail = Some(match executed.detail.take() {
+            Some(warning) => format!("{hint}; {warning}"),
+            None => hint,
+        });
+    } else {
+        remove_worktree(store, &worktree, &branch);
+    }
+    let finished_at = now_iso();
+    let record = RunRecord {
+        schema_version: 1,
+        run_id: run.run_id.clone(),
+        identity: store.identity.clone(),
+        category: config
+            .text("/reflection/category")
+            .unwrap_or_else(|| "quick".to_owned()),
+        model: model.unwrap_or_default(),
+        conversation_ids: run.request.conversation_ids.clone(),
+        trigger: run.request.trigger,
+        origin: run.request.origin,
+        outcome: executed.outcome,
+        started_at,
+        finished_at: finished_at.clone(),
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        files_changed: executed.files_changed,
+        consecutive_failures: RunRecord::streak_after(previous_streak(store), executed.outcome),
+        sandboxed: executed.sandboxed,
+        detail: executed.detail.clone(),
+    };
+    let completions = store.paths.reflection.join("completions");
+    let rendered = record.render().map_err(|error| error.to_string())?;
+    write_atomic(
+        &completions.join(format!("{}.json", run.run_id)),
+        rendered.as_bytes(),
+    )?;
+    let journals: BTreeMap<String, JournalSnapshot> = run
+        .request
+        .conversation_ids
+        .iter()
+        .chain(
+            reservations(store, config)
+                .read_state()
+                .ok()
+                .and_then(|state| state.pending)
+                .map(|pending| pending.request.conversation_ids)
+                .unwrap_or_default()
+                .iter(),
+        )
+        .map(|id| {
+            (
+                id.clone(),
+                JournalSnapshot {
+                    conversation_id: id.clone(),
+                    state: read_journal_state(store, id),
+                    snapshot: None,
+                },
+            )
+        })
+        .collect();
+    {
+        let _guard = scheduler_lock(store)?;
+        reservations(store, config)
+            .complete(&run.run_id, executed.outcome, &journals)
+            .map_err(|error| error.to_string())?;
+    }
+    if matches!(
+        executed.outcome,
+        ReflectionOutcome::Merged | ReflectionOutcome::NoChanges | ReflectionOutcome::AwaitingMerge
+    ) {
+        finalize_journals(store, run, &finished_at);
+    }
+    if run.request.trigger == ReflectionTrigger::Dream {
+        let _ignored = crate::reflection_reservation::write_dream_state(
+            &store.paths.runtime,
+            &finished_at,
+            &run.run_id,
+        );
+    }
+    let event = match executed.outcome {
+        ReflectionOutcome::Merged | ReflectionOutcome::AwaitingMerge => {
+            crate::receipts::ReceiptEvent::Committed
+        }
+        ReflectionOutcome::NoChanges => crate::receipts::ReceiptEvent::NoChange,
+        ReflectionOutcome::ParentDirty | ReflectionOutcome::MergeConflict => {
+            crate::receipts::ReceiptEvent::RolledBack
+        }
+        _ => crate::receipts::ReceiptEvent::Failed,
+    };
+    let trigger = trigger_name(run.request.trigger);
+    let kind = if run.request.trigger == ReflectionTrigger::Dream {
+        "dream"
+    } else {
+        "reflection"
+    };
+    store.append_receipt(
+        &crate::receipts::Receipt::new(
+            crate::receipts::ReceiptKind::Run {
+                kind: kind.to_owned(),
+                run_id: run.run_id.clone(),
+                trigger: trigger.clone(),
+                generation: 1,
+            },
+            event,
+            &finished_at,
+            &crate::host_identity::hostname(),
+            std::process::id(),
+        )
+        .with_detail(&match &executed.detail {
+            Some(detail) => format!("{}: {detail}", executed.outcome),
+            None => executed.outcome.to_string(),
+        }),
+    );
+    if executed.outcome == ReflectionOutcome::Merged {
+        store.push_in_background(config);
+    }
+    Ok(RunReport {
+        run_id: run.run_id.clone(),
+        trigger,
+        outcome: executed.outcome,
+    })
+}
+
+/// Whether a run left a worktree or branch behind.
+fn has_leftovers(store: &MemoryStore, run_id: &str) -> bool {
+    let branch = format!("{BRANCH_PREFIX}{run_id}");
+    store.paths.worktrees.join(run_id).exists()
+        || store
+            .git(&[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{branch}"),
+            ])
+            .is_ok_and(|output| output.success)
+}
+
+/// What to do with an active run before executing it.
+#[derive(Debug, PartialEq, Eq)]
+enum Takeover {
+    /// A fresh run, or the leftovers of a run whose launcher is gone (now removed).
+    Run,
+    /// The run may still be executing elsewhere; leave it alone.
+    Leave(String),
+}
+
+/// Decide whether this process may execute `run` (§8.2 recovery).
+///
+/// Leftovers mean an earlier executor started the run. Only a launcher proven gone by
+/// [`crate::stale_holder::classify_reflection_launcher`] lets them be removed and the run re-executed;
+/// a live or uncheckable launcher may still be working on it.
+fn takeover(
+    store: &MemoryStore,
+    run_id: &str,
+    probe: &dyn crate::stale_holder::ReflectionLockProbe,
+) -> Takeover {
+    if !has_leftovers(store, run_id) {
+        return Takeover::Run;
+    }
+    match crate::stale_holder::classify_reflection_launcher(&store.paths.reflection, probe) {
+        crate::stale_holder::LauncherVerdict::Gone { .. } => {
+            remove_worktree(
+                store,
+                &store.paths.worktrees.join(run_id),
+                &format!("{BRANCH_PREFIX}{run_id}"),
+            );
+            Takeover::Run
+        }
+        crate::stale_holder::LauncherVerdict::Live { .. } => {
+            Takeover::Leave(format!("run {run_id} is still held by a live launcher"))
+        }
+        crate::stale_holder::LauncherVerdict::Stuck { reason, .. } => {
+            Takeover::Leave(format!("run {run_id} cannot be recovered: {reason}"))
+        }
+        crate::stale_holder::LauncherVerdict::None => Takeover::Run,
+    }
+}
+
+/// Record this process as the one executing the active run, so a crash is detectable later.
+fn claim_active(store: &MemoryStore, config: &EngineConfig, run_id: &str) -> Result<(), String> {
+    let _guard = scheduler_lock(store)?;
+    let mut state = reservations(store, config)
+        .read_state()
+        .map_err(|error| error.to_string())?;
+    let Some(active) = state.active.as_mut().filter(|run| run.run_id == run_id) else {
+        return Err(format!("run {run_id} is no longer active"));
+    };
+    let pid = std::process::id();
+    active.launcher_pid = Some(pid);
+    active.launcher_hostname = Some(crate::host_identity::hostname());
+    active.launcher_process_start = {
+        use crate::lock_record::LockHost;
+        crate::host_identity::SystemLockHost.process_start(pid)
+    };
+    crate::reflection_reservation::write_state(
+        &ReservationPaths::under(&store.paths.reflection),
+        &state,
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Run the identity's active reservation, and every run it launches, to completion (§8.2, §8.4).
+pub fn run_lane(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+) -> Result<Vec<RunReport>, String> {
+    run_lane_with(
+        store,
+        config,
+        child,
+        &crate::stale_holder::SystemReflectionLockProbe,
+    )
+}
+
+fn run_lane_with(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+    probe: &dyn crate::stale_holder::ReflectionLockProbe,
+) -> Result<Vec<RunReport>, String> {
+    run_lane_in(
+        store,
+        config,
+        child,
+        probe,
+        &crate::sandbox::SystemSandboxHost,
+    )
+}
+
+/// The machine-wide reflection slot directory (`memory.reflection.max_concurrent_runs`, §12).
+pub fn reflection_slots_dir(store: &MemoryStore) -> PathBuf {
+    store.memory_root().join("reflection-slots")
+}
+
+/// The marker naming the active run that `run-lane` left behind because every machine-wide slot
+/// was taken.
+fn slot_wait_path(store: &MemoryStore) -> PathBuf {
+    store.paths.reflection.join("slot-wait")
+}
+
+/// Whether the active run waits for a machine-wide slot that is free now, in which case the
+/// caller must start `run-lane` again. Nothing else would: the run stays active with no runner,
+/// and new triggers only merge into pending. The marker is consumed, so one settle relaunches
+/// once; a run whose slot is still taken keeps waiting.
+pub fn take_slot_wait(store: &MemoryStore, config: &EngineConfig) -> bool {
+    let marker = slot_wait_path(store);
+    let Ok(waiting) = std::fs::read_to_string(&marker) else {
+        return false;
+    };
+    // A busy or unreadable scheduler keeps the marker for the next settle.
+    let Ok(guard) = scheduler_lock(store) else {
+        return false;
+    };
+    let Ok(state) = reservations(store, config).read_state() else {
+        return false;
+    };
+    drop(guard);
+    if state.active.is_none_or(|run| run.run_id != waiting.trim()) {
+        let _stale = std::fs::remove_file(&marker);
+        return false;
+    }
+    let free = crate::engine::take_slot(
+        &reflection_slots_dir(store),
+        config.number("/reflection/max_concurrent_runs", 1),
+        "memory-reflection-slot-probe",
+    )
+    .is_some();
+    free && std::fs::remove_file(&marker).is_ok()
+}
+
+fn run_lane_in(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    child: &dyn ReflectionChild,
+    probe: &dyn crate::stale_holder::ReflectionLockProbe,
+    sandbox: &dyn crate::sandbox::SandboxHost,
+) -> Result<Vec<RunReport>, String> {
+    let mut reports = Vec::new();
+    loop {
+        let state = {
+            let _guard = scheduler_lock(store)?;
+            reservations(store, config)
+                .read_state()
+                .map_err(|error| error.to_string())?
+        };
+        let Some(active) = state.active else {
+            return Ok(reports);
+        };
+        let Some(_slot) = crate::engine::take_slot(
+            &reflection_slots_dir(store),
+            config.number("/reflection/max_concurrent_runs", 1),
+            "memory-reflection-slot",
+        ) else {
+            // The reservation stays active, and later triggers only merge into pending, so record
+            // that it waits: a later settle of this identity starts `run-lane` again once a slot
+            // is free (`take_slot_wait`).
+            write_atomic(&slot_wait_path(store), active.run_id.as_bytes())?;
+            return Ok(reports);
+        };
+        let _cleared = std::fs::remove_file(slot_wait_path(store));
+        let lock = crate::locks::run_finalization_lock_path(&store.paths.locks, &active.run_id)
+            .map_err(|error| error.to_string())?;
+        let Ok(_running) = acquire_lock(&lock, "memory-reflection-run", Duration::ZERO) else {
+            return Ok(reports);
+        };
+        if let Takeover::Leave(reason) = takeover(store, &active.run_id, probe) {
+            crate::engine::warn(&format!("memory reflection: {reason}"));
+            return Ok(reports);
+        }
+        claim_active(store, config, &active.run_id)?;
+        reports.push(run_one(store, config, child, &active, sandbox)?);
+    }
+}
+
+/// The reservation, in one line.
+pub fn reservation_line(store: &MemoryStore, config: &EngineConfig) -> String {
+    match reservations(store, config).read_state() {
+        Ok(state) => {
+            let describe = |run: Option<&ReservedRun>| {
+                run.map_or_else(
+                    || "none".to_owned(),
+                    |run| format!("{} ({})", run.run_id, trigger_name(run.request.trigger)),
+                )
+            };
+            format!(
+                "active {}, pending {}",
+                describe(state.active.as_ref()),
+                describe(state.pending.as_ref())
+            )
+        }
+        Err(error) => format!("unreadable: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Writes(Vec<(&'static str, &'static str)>);
+
+    impl ReflectionChild for Writes {
+        fn run(&self, launch: &ChildLaunch) -> ChildExit {
+            assert!(launch.env.iter().any(|(key, _)| key == LANE_ENV));
+            for (path, text) in &self.0 {
+                let target = launch.worktree.join(path);
+                std::fs::create_dir_all(target.parent().expect("parent")).expect("dir");
+                std::fs::write(target, text).expect("write");
+            }
+            ChildExit::Exited { success: true }
+        }
+    }
+
+    fn store(dir: &Path) -> MemoryStore {
+        let store = MemoryStore::new(dir, "proj-12345678");
+        store.open().expect("open");
+        store
+    }
+
+    fn entries() -> Vec<Value> {
+        vec![
+            serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "Please always run the tests before committing."}}),
+            serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood, I will."}]}}),
+        ]
+    }
+
+    fn branches(store: &MemoryStore) -> String {
+        store
+            .git_ok(&store.paths.repo, &["branch", "--list", "memory-run/*"])
+            .expect("branches")
+    }
+
+    #[test]
+    fn a_valid_note_from_the_child_is_merged() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        assert_eq!(reserved.status, "active");
+        let child = Writes(vec![(
+            "notes/testing.md",
+            "---\ndescription: testing habits\n---\nRun the tests before committing.\n",
+        )]);
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Merged);
+        let subject = store
+            .git_ok(&store.paths.repo, &["log", "-1", "--format=%s"])
+            .expect("log");
+        assert!(
+            subject.starts_with("merge(reflection): manual "),
+            "{subject}"
+        );
+        assert!(store.paths.repo.join("notes/testing.md").is_file());
+        assert!(!store.paths.worktrees.join(&reserved.run.run_id).exists());
+        assert!(branches(&store).trim().is_empty());
+        let record = newest_record(&store).expect("record");
+        assert_eq!(record.outcome, ReflectionOutcome::Merged);
+        assert_eq!(record.run_id, reserved.run.run_id);
+        assert!(
+            reservations(&store, &config)
+                .read_state()
+                .expect("state")
+                .active
+                .is_none()
+        );
+        assert_eq!(
+            read_journal_state(&store, "s1")
+                .reflected_through_message_id
+                .as_deref(),
+            Some("a1")
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_description_fails_and_leaves_the_repo_alone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let head = store.head();
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Writes(vec![("notes/bad.md", "no frontmatter\n")]);
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Failed);
+        assert_eq!(store.head(), head);
+        assert!(!store.paths.repo.join("notes/bad.md").exists());
+        assert!(branches(&store).trim().is_empty());
+        assert_eq!(
+            read_journal_state(&store, "s1").reflected_through_message_id,
+            None
+        );
+    }
+
+    #[test]
+    fn a_child_that_changes_nothing_reports_no_changes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let reports = run_lane(&store, &config, &Writes(Vec::new())).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges);
+    }
+
+    #[test]
+    fn enough_settled_steps_reserve_a_step_count_run() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"reflection": {"trigger": {"step_count": 1}}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let reserved = on_settled(&store, &config, "s1", &entries(), None)
+            .expect("settle")
+            .expect("reserved");
+        assert_eq!(reserved.run.request.trigger, ReflectionTrigger::StepCount);
+        let second = on_settled(&store, &config, "s1", &entries(), None).expect("settle");
+        assert!(second.is_none());
+    }
+
+    struct Probe {
+        alive: bool,
+    }
+
+    impl crate::stale_holder::ReflectionLockProbe for Probe {
+        fn read_text(&self, path: &Path) -> Result<String, crate::stale_holder::LockReadError> {
+            std::fs::read_to_string(path)
+                .map_err(|_| crate::stale_holder::LockReadError::new("ENOENT"))
+        }
+        fn hostname(&self) -> String {
+            crate::host_identity::hostname()
+        }
+        fn pid_liveness(&self, _pid: u32) -> crate::stale_holder::ProcessLiveness {
+            if self.alive {
+                crate::stale_holder::ProcessLiveness::Alive
+            } else {
+                crate::stale_holder::ProcessLiveness::Dead
+            }
+        }
+        fn process_start_identity(&self, _pid: u32) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    fn orphan(store: &MemoryStore, config: &EngineConfig) -> String {
+        let reserved = request_reflection(
+            store,
+            config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let run_id = reserved.run.run_id;
+        let path = store
+            .paths
+            .worktrees
+            .join(&run_id)
+            .to_string_lossy()
+            .into_owned();
+        let branch = format!("{BRANCH_PREFIX}{run_id}");
+        store
+            .git_ok(
+                &store.paths.repo,
+                &["worktree", "add", "-q", "-b", &branch, &path, "HEAD"],
+            )
+            .expect("leftover worktree");
+        run_id
+    }
+
+    #[test]
+    fn a_run_left_by_a_dead_launcher_is_cleaned_and_rerun() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let run_id = orphan(&store, &config);
+        let child = Writes(vec![(
+            "notes/testing.md",
+            "---\ndescription: testing habits\n---\nRun the tests first.\n",
+        )]);
+        let reports = run_lane_with(&store, &config, &child, &Probe { alive: false }).expect("run");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].run_id, run_id);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Merged);
+        assert!(!store.paths.worktrees.join(&run_id).exists());
+        assert!(branches(&store).trim().is_empty());
+        assert!(
+            reservations(&store, &config)
+                .read_state()
+                .expect("state")
+                .active
+                .is_none()
+        );
+        assert_eq!(newest_record(&store).expect("record").run_id, run_id);
+    }
+
+    #[test]
+    fn a_run_held_by_a_live_launcher_is_left_alone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let run_id = orphan(&store, &config);
+        let reports = run_lane_with(&store, &config, &Writes(Vec::new()), &Probe { alive: true })
+            .expect("run");
+        assert!(reports.is_empty());
+        assert!(store.paths.worktrees.join(&run_id).exists());
+        assert_eq!(
+            reservations(&store, &config)
+                .read_state()
+                .expect("state")
+                .active
+                .map(|run| run.run_id),
+            Some(run_id)
+        );
+    }
+
+    #[test]
+    fn no_active_reservation_means_nothing_to_run() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let reports = run_lane(&store, &EngineConfig::default(), &Writes(Vec::new())).expect("run");
+        assert!(reports.is_empty());
+    }
+
+    fn write_session(dir: &Path, id: &str, text: &str) {
+        let lines = [
+            serde_json::json!({"type": "session", "id": id}),
+            serde_json::json!({"type": "message", "id": format!("{id}-u"), "message": {"role": "user", "content": text}}),
+            serde_json::json!({"type": "message", "id": format!("{id}-a"), "message": {"role": "assistant", "content": [{"type": "text", "text": "Done."}]}}),
+        ];
+        let body: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(dir.join(format!("{id}.jsonl")), body).expect("session file");
+    }
+
+    fn active_request(store: &MemoryStore) -> ReflectionRequest {
+        reservations(store, &EngineConfig::default())
+            .read_state()
+            .expect("state")
+            .active
+            .expect("an active run")
+            .request
+    }
+
+    #[test]
+    fn a_dream_over_the_three_newest_conversations_reserves_three_ids() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        write_session(&sessions, "older-1", "We ship on Tuesdays.");
+        write_session(&sessions, "older-2", "The staging host is slow.");
+        write_session(&sessions, "older-3", "Lint with clippy.");
+        let selection = RunSelection {
+            recent: Some(3),
+            ..RunSelection::default()
+        };
+        request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect("reserve")
+        .expect("a run");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids.len(), 3);
+        assert_eq!(request.conversation_ids[0], "s1");
+        assert_eq!(request.recent_n, Some(3));
+        assert_eq!(request.focus, None);
+    }
+
+    #[test]
+    fn a_reflection_over_named_conversations_needs_their_session_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions");
+        write_session(&sessions, "a", "Use the fish shell.");
+        let unknown = RunSelection {
+            conversations: Some(vec!["a".to_owned(), "ghost".to_owned()]),
+            ..RunSelection::default()
+        };
+        let error = request_reflection(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            &unknown,
+        )
+        .expect_err("an unknown conversation");
+        assert!(error.contains("ghost"), "{error}");
+
+        let known = RunSelection {
+            conversations: Some(vec!["a".to_owned(), "s1".to_owned()]),
+            focus: Some("hello".to_owned()),
+            ..RunSelection::default()
+        };
+        request_reflection(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            Some(&sessions),
+            &known,
+        )
+        .expect("reserve");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids, ["a", "s1"]);
+        assert_eq!(request.snapshots.len(), 2);
+        assert_eq!(request.focus.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn a_dream_from_a_missing_transcript_names_the_path() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let selection = RunSelection {
+            transcript: Some(dir.path().join("missing.jsonl")),
+            ..RunSelection::default()
+        };
+        let error = request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            None,
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect_err("a missing transcript");
+        assert!(error.contains("missing.jsonl"), "{error}");
+    }
+
+    #[test]
+    fn a_dream_from_a_transcript_stages_it_and_writes_into_the_target_document() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(&dir.path().join("memory"));
+        write_session(dir.path(), "exported", "Releases are cut from main.");
+        let selection = RunSelection {
+            transcript: Some(dir.path().join("exported.jsonl")),
+            target_doc: Some("notes/release.md".to_owned()),
+            ..RunSelection::default()
+        };
+        request_dream(
+            &store,
+            &EngineConfig::default(),
+            "s1",
+            &entries(),
+            None,
+            DreamOrigin::Manual,
+            &selection,
+        )
+        .expect("reserve")
+        .expect("a run");
+        let request = active_request(&store);
+        assert_eq!(request.conversation_ids.len(), 1);
+        assert_ne!(request.conversation_ids[0], "exported");
+        assert!(
+            store
+                .paths
+                .transcripts
+                .join(format!("{}.jsonl", request.conversation_ids[0]))
+                .is_file()
+        );
+        assert_eq!(request.target_doc.as_deref(), Some("notes/release.md"));
+        assert!(instructions(&request).contains("notes/release.md"));
+    }
+
+    #[test]
+    fn a_worktree_no_reservation_owns_is_an_orphan_and_is_removed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+        let leftover = store.paths.worktrees.join("reflection-run-9");
+        std::fs::create_dir_all(&leftover).expect("leftover directory");
+        assert_eq!(orphan_runs(&store), Ok(vec!["reflection-run-9".to_owned()]));
+        assert_eq!(
+            remove_orphan_runs(&store),
+            Ok(vec!["reflection-run-9".to_owned()])
+        );
+        assert!(!leftover.exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn the_worktree_of_the_active_run_is_not_an_orphan() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let run_id = orphan(&store, &EngineConfig::default());
+        assert!(store.paths.worktrees.join(&run_id).exists());
+        assert_eq!(orphan_runs(&store), Ok(Vec::new()));
+    }
+
+    struct Recording {
+        writes: Vec<(&'static str, &'static str)>,
+        wrappers: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    impl Recording {
+        fn new(writes: Vec<(&'static str, &'static str)>) -> Self {
+            Self {
+                writes,
+                wrappers: std::sync::Mutex::default(),
+            }
+        }
+
+        fn launches(&self) -> Vec<Vec<String>> {
+            self.wrappers.lock().expect("wrappers").clone()
+        }
+    }
+
+    impl ReflectionChild for Recording {
+        fn run(&self, launch: &ChildLaunch) -> ChildExit {
+            self.wrappers
+                .lock()
+                .expect("wrappers")
+                .push(launch.wrapper.clone());
+            Writes(self.writes.clone()).run(launch)
+        }
+    }
+
+    /// A Linux host with or without a working `bwrap`, whose home is a temp dir.
+    struct FakeHost(bool, PathBuf);
+
+    impl crate::sandbox::SandboxHost for FakeHost {
+        fn os(&self) -> &str {
+            "linux"
+        }
+
+        fn which(&self, program: &str) -> Option<PathBuf> {
+            (self.0 && program == "bwrap").then(|| PathBuf::from("/usr/bin/bwrap"))
+        }
+
+        fn runs(&self, _argv: &[String]) -> bool {
+            self.0
+        }
+
+        fn home(&self) -> PathBuf {
+            self.1.clone()
+        }
+
+        fn var(&self, _key: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn sandbox_config(mode: &str) -> EngineConfig {
+        let view = serde_json::json!({"memory": {"reflection": {"sandbox": mode}}});
+        EngineConfig::for_identity(&view, "proj-12345678")
+    }
+
+    fn run_with(
+        store: &MemoryStore,
+        config: &EngineConfig,
+        child: &dyn ReflectionChild,
+        bwrap: bool,
+    ) -> Vec<RunReport> {
+        run_lane_in(
+            store,
+            config,
+            child,
+            &crate::stale_holder::SystemReflectionLockProbe,
+            &FakeHost(bwrap, store.memory_root().join("home")),
+        )
+        .expect("run")
+    }
+
+    #[test]
+    fn sandbox_off_starts_the_child_without_a_wrapper() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("off");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Recording::new(Vec::new());
+        run_with(&store, &config, &child, true);
+        assert_eq!(child.launches(), vec![Vec::<String>::new()]);
+        assert!(!newest_record(&store).expect("record").sandboxed);
+    }
+
+    #[test]
+    fn sandbox_required_wraps_the_child_in_bwrap() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("required");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Recording::new(Vec::new());
+        run_with(&store, &config, &child, true);
+        let launches = child.launches();
+        assert_eq!(launches.len(), 1);
+        assert_eq!(
+            launches[0].first().map(String::as_str),
+            Some("/usr/bin/bwrap")
+        );
+        assert!(newest_record(&store).expect("record").sandboxed);
+        // The child is a whole session: its agent home stays writable, the store does not.
+        let home = store.memory_root().join("home");
+        let bound = |flag: &str, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            launches[0]
+                .windows(3)
+                .position(|w| w[0] == flag && w[1] == path && w[2] == path)
+        };
+        let agent_home = bound("--bind", &home.join(".omo")).expect("agent home");
+        let memory = bound("--ro-bind", &store.memory_root()).expect("memory root");
+        let worktree = bound("--bind", &store.paths.repo.join(".git")).expect("git dir");
+        assert!(
+            agent_home < memory && memory < worktree,
+            "{:?}",
+            launches[0]
+        );
+    }
+
+    #[test]
+    fn sandbox_required_without_bwrap_fails_without_starting_the_child() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("required");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Recording::new(Vec::new());
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Failed);
+        assert!(child.launches().is_empty());
+        let record = newest_record(&store).expect("record");
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(crate::sandbox::UNAVAILABLE_REASON)),
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn sandbox_auto_without_bwrap_runs_the_child_and_records_a_warning() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("auto");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Recording::new(Vec::new());
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges);
+        assert_eq!(child.launches().len(), 1);
+        let record = newest_record(&store).expect("record");
+        assert!(!record.sandboxed);
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("without a sandbox")),
+            "{record:?}"
+        );
+    }
+
+    #[test]
+    fn integration_merge_leaves_the_run_branch_for_a_manual_merge() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"reflection": {"merge": "integration", "sandbox": "off"}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let head = store.head();
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Writes(vec![(
+            "notes/testing.md",
+            "---\ndescription: testing habits\n---\nRun the tests first.\n",
+        )]);
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::AwaitingMerge);
+        assert_eq!(store.head(), head);
+        let branch = run_branch(&reserved.run.run_id);
+        assert!(branches(&store).contains(&branch));
+        assert!(!store.paths.worktrees.join(&reserved.run.run_id).exists());
+        let record = newest_record(&store).expect("record");
+        assert_eq!(record.outcome, ReflectionOutcome::AwaitingMerge);
+        assert!(
+            record
+                .render()
+                .expect("render")
+                .contains("\"awaiting_merge\"")
+        );
+        assert!(
+            record
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains(&format!("git merge {branch}")))
+        );
+    }
+
+    #[test]
+    fn a_full_reflection_slot_leaves_the_reservation_active() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let reserved = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let held = crate::engine::take_slot(&reflection_slots_dir(&store), 1, "test-holder")
+            .expect("slot");
+        let child = Recording::new(Vec::new());
+        let reports = run_with(&store, &config, &child, false);
+        assert!(reports.is_empty());
+        assert!(child.launches().is_empty());
+        assert_eq!(
+            reservations(&store, &config)
+                .read_state()
+                .expect("state")
+                .active
+                .map(|run| run.run_id),
+            Some(reserved.run.run_id)
+        );
+        // While the slot is held the run keeps waiting; once it is free, exactly one relaunch is due.
+        assert!(!take_slot_wait(&store, &config));
+        drop(held);
+        assert!(take_slot_wait(&store, &config));
+        assert!(!take_slot_wait(&store, &config));
+        // The relaunched runner takes the slot and runs the stranded reservation.
+        let reports = run_with(&store, &config, &child, false);
+        assert_eq!(reports.len(), 1);
+        assert!(!take_slot_wait(&store, &config));
+    }
+
+    /// Given no category configuration and a session with credentials for a built-in fast model,
+    /// when a lane child picks its model, then it runs on that fast model, not the session model.
+    #[test]
+    fn a_lane_child_resolves_the_built_in_quick_lane_before_the_session_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let fast = config
+            .category_candidates("quick")
+            .last()
+            .cloned()
+            .expect("the quick category has fast candidates");
+        remember_session_model(
+            &store,
+            Some("big/opus"),
+            &[fast.clone(), "big/opus".to_owned()],
+        );
+        assert_eq!(child_model(&store, &config), Some(fast));
+        // No credentialed category model: the recorded session model.
+        remember_session_model(&store, Some("big/opus"), &["big/opus".to_owned()]);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("big/opus"));
+    }
+
+    #[test]
+    fn a_configured_category_model_comes_first_for_a_lane_child() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"categories": {"quick": {"model": "acme/small"}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        let mut available = config.category_candidates("quick");
+        available.push("big/opus".to_owned());
+        remember_session_model(&store, Some("big/opus"), &available);
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        // A record from before credentials were recorded trusts only the configured model.
+        std::fs::write(
+            store.paths.reflection.join("lane.json"),
+            r#"{"model": "big/opus"}"#,
+        )
+        .expect("old record");
+        assert_eq!(child_model(&store, &config).as_deref(), Some("acme/small"));
+        let unconfigured = EngineConfig::default();
+        assert_eq!(
+            child_model(&store, &unconfigured).as_deref(),
+            Some("big/opus")
+        );
+    }
+}

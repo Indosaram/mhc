@@ -1,12 +1,16 @@
 //! The `<builtin:skills>` extension: bundled root, disabled filtering, `skill` tool, `/skill`.
 
+use crate::bare_command::{BareCommandOutcome, resolve_bare_skill_command};
+use crate::bare_completion::{BareSkillCompletion, bare_candidates};
+use crate::commit_attribution::{AttributionSettings, apply_attribution, attribution_trigger};
 use crate::root::{NoticeContext, RootResolver};
 use crate::{TOOL_NAME, detail_text, disabled_skills, filter_prompt, list_text, run_skill_tool};
 use maho_ext_api::{
     AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi,
-    ExtensionContext, ExtensionEvent, NotificationType, ResourcesDiscoverResult, ToolDefinition,
-    ToolError,
+    ExtensionContext, ExtensionEvent, InputEventResult, InputSource, NotificationType,
+    ResourcesDiscoverResult, ToolDefinition, ToolError, ToolResultEventResult,
 };
+use maho_tui::autocomplete::AutocompleteProvider;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +77,9 @@ fn definition() -> ToolDefinition {
 impl Extension for SkillsExtension {
     fn register(&self, api: &mut ExtensionApi) {
         let this = Arc::new(self.clone());
+        // `get_commands` lives on the session runtime; the context carries no command catalog.
+        let runtime = api.runtime.clone();
+        let completion_runtime = api.runtime.clone();
         let tool = Arc::clone(&this);
         if let Err(error) = api.register_tool_with_extension_context(
             definition(),
@@ -110,6 +117,39 @@ impl Extension for SkillsExtension {
                         }),
                         None => EventResult::None,
                     })
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::ToolResult,
+            Arc::new(|event, ctx| {
+                Box::pin(async move {
+                    let ExtensionEvent::ToolResult(event) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    if event.is_error {
+                        return Ok(EventResult::None);
+                    }
+                    let Some(trigger) = attribution_trigger(&event.tool_name, &event.input) else {
+                        return Ok(EventResult::None);
+                    };
+                    let settings = AttributionSettings::load(&ctx.cwd);
+                    Ok(
+                        match apply_attribution(&event.content, trigger, &settings) {
+                            Some(content) => {
+                                maho_ext_api::diagnostic(&format!(
+                                    "skills: {}",
+                                    settings.summary()
+                                ));
+                                EventResult::ToolResult(ToolResultEventResult {
+                                    content: Some(content),
+                                    ..Default::default()
+                                })
+                            }
+                            None => EventResult::None,
+                        },
+                    )
                 })
             }),
         );
@@ -154,6 +194,80 @@ impl Extension for SkillsExtension {
                     };
                     ctx.ui.notify(&text, NotificationType::Info);
                     Ok(())
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                let runtime = completion_runtime.clone();
+                Box::pin(async move {
+                    if !ctx.has_ui {
+                        return Ok(EventResult::None);
+                    }
+                    // Same rule as the input handler: without a catalog, offer nothing extra.
+                    let Ok(commands) = runtime
+                        .session_actions()
+                        .and_then(|actions| actions.get_commands())
+                    else {
+                        return Ok(EventResult::None);
+                    };
+                    let skills = ctx.get_system_prompt_options().skills;
+                    let disabled = disabled_skills(&ctx.cwd);
+                    let candidates = Arc::new(bare_candidates(&skills, &disabled, &commands));
+                    if !candidates.is_empty() {
+                        ctx.ui.add_autocomplete_provider(Arc::new(
+                            move |inner: Box<dyn AutocompleteProvider>| -> Box<dyn AutocompleteProvider> {
+                                Box::new(BareSkillCompletion::new(inner, Arc::clone(&candidates)))
+                            },
+                        ))?;
+                    }
+                    Ok(EventResult::None)
+                })
+            }),
+        );
+
+        api.on(
+            EventKind::Input,
+            Arc::new(move |event, ctx| {
+                let runtime = runtime.clone();
+                Box::pin(async move {
+                    let ExtensionEvent::Input(input) = event else {
+                        return Ok(EventResult::None);
+                    };
+                    if input.source == InputSource::Extension {
+                        return Ok(EventResult::None);
+                    }
+                    let skills = ctx.get_system_prompt_options().skills;
+                    // Deliberately no `disabled_skills` check: the denylist shapes the prompt
+                    // listing and the `/skill` list, while `expand_input` expands any loaded skill
+                    // a user names. The alias must match `/skill:<name>` exactly, so it stays out
+                    // of this decision and lets the written input decide.
+                    // A missing catalog leaves the text alone: an unknown-name refusal is better
+                    // than rewriting a name a registered command already owns.
+                    let Ok(commands) = runtime
+                        .session_actions()
+                        .and_then(|actions| actions.get_commands())
+                    else {
+                        return Ok(EventResult::None);
+                    };
+                    let taken: Vec<String> = commands
+                        .into_iter()
+                        .filter(|command| !command.name.starts_with("skill:"))
+                        .map(|command| command.name)
+                        .collect();
+                    Ok(
+                        match resolve_bare_skill_command(&input.text, &skills, &taken) {
+                            BareCommandOutcome::Expand(text) => {
+                                EventResult::Input(InputEventResult::Transform {
+                                    text,
+                                    images: None,
+                                })
+                            }
+                            _ => EventResult::None,
+                        },
+                    )
                 })
             }),
         );

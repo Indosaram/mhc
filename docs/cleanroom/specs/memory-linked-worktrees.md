@@ -27,6 +27,10 @@ filesystem probe; tests supply an in-memory map.
 Returned paths:
 
 - `hash_source` = main working tree joined with the subdirectory the caller started in.
+- `legacy_hash_source` = the same with a plain `Path::join`, which leaves a trailing separator at
+  the worktree root. An unset `memory.auto_identity` hashes this one, so linked worktrees keep the
+  identity their stores were created under (decision Q1); only an explicit `auto_identity: "git"`
+  hashes `hash_source` and joins the main checkout's identity.
 - `slug_source` = the main directory's name, or the subdirectory's name when the caller started below the root.
 
 So a session in `linked/src` of a linked worktree returns `hash_source = <main>/src`, `slug_source = "src"`.

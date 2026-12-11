@@ -216,6 +216,8 @@ fn request(cwd: &Path, name: &str, task: &str, choice: ModelChoice) -> SpawnRequ
         quiet: false,
         owner_session: Some("P".into()),
         root_session: Some("P".into()),
+        owner_kind: None,
+        options: Default::default(),
     }
 }
 
@@ -234,6 +236,7 @@ fn endpoint(session_id: &str) -> Endpoint {
         cwd: "/".into(),
         pid: std::process::id(),
         started_at: maho_gateway::store::now(),
+        ..Endpoint::default()
     }
 }
 

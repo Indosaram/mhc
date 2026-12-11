@@ -1,6 +1,6 @@
 //! Request-auth probe: skip candidates the first turn could not use (spec model-selection §6.6).
 
-use crate::profile::{Exclusions, ProfileResolution};
+use crate::profile::{DeclaredProvider, Exclusions, ProfileResolution};
 use serde_json::Value;
 use std::future::Future;
 use std::path::Path;
@@ -293,6 +293,40 @@ where
         failures,
         kept,
     }
+}
+
+/// The providers `<agent dir>/models.json` declares with at least one model id: provider keys in
+/// file order, each with the non-empty string `id`s of its `models` array in array order. A
+/// missing, unreadable or unparsable file, or a `providers` value that is not an object, declares
+/// nothing.
+pub fn declared_providers(agent_dir: &Path) -> Vec<DeclaredProvider> {
+    let Some(value) = maho_support::read_jsonc_file(&agent_dir.join("models.json")) else {
+        return Vec::new();
+    };
+    let Some(providers) = value.get("providers").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    providers
+        .iter()
+        .filter_map(|(provider, entry)| {
+            let models: Vec<String> = entry
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("id").and_then(Value::as_str))
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (!models.is_empty()).then(|| DeclaredProvider {
+                provider: provider.clone(),
+                models,
+            })
+        })
+        .collect()
 }
 
 /// Whether `<agent dir>/models.json` allows credential rotation for `provider` (an unreadable

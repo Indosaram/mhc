@@ -1151,22 +1151,58 @@ mod orphan_tests {
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0)
     }
 
+    /// The watcher's shell prints this once it runs. A spawned pid does not prove the exec has
+    /// finished, and the reaper reads the final environment and command line from the kernel.
+    const READY: &str = "watcher-ready";
+
+    /// Resolves once `seen` (a watcher's output so far) and `output` (its live stream) have shown
+    /// `READY`: the shell runs, so `/proc/<pid>/environ` and `cmdline` are final. Awaits the output
+    /// event under a bound; nothing polls or sleeps.
+    async fn until_ready(
+        mut seen: String,
+        mut output: tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !seen.contains(READY) {
+                let chunk = output
+                    .recv()
+                    .await
+                    .expect("the watcher exited before it was ready");
+                seen.push_str(&chunk);
+            }
+        })
+        .await
+        .expect("watcher ready");
+    }
+
+    /// `until_ready` for the watcher `monitor_id` runs under in `manager`.
+    async fn ready(manager: &mut crate::manager::TerminalManager, monitor_id: &str) {
+        let id = manager.resolve_id(monitor_id).expect("bound watch");
+        let (seen, output) = manager
+            .get(&id)
+            .expect("live runtime")
+            .subscribe_output()
+            .expect("output history");
+        until_ready(seen, output).await;
+    }
+
     /// Spawn a watch as the monitor tool does (stable id in the environment), and record it with
-    /// its runtime identity.
+    /// its runtime identity once its shell runs.
     async fn record_live_watch(
         dir: &std::path::Path,
         manager: &mut crate::manager::TerminalManager,
         monitor_id: &str,
     ) -> crate::process_identity::ChildProcessIdentity {
-        let command = "while true; do read line; done";
-        let options = crate::tools::spawn::command_options(command, Some(dir), None)
+        let command = format!("printf {READY}; while true; do read line; done");
+        let options = crate::tools::spawn::command_options(&command, Some(dir), None)
             .expect("fixture command options")
             .0
             .env(crate::shared::MONITOR_ENV_ID, monitor_id);
         let id = manager
-            .create(command, options)
+            .create(&command, options)
             .expect("create fixture watch");
         manager.bind_monitor_id(monitor_id, &id);
+        ready(manager, monitor_id).await;
         let identity = manager
             .get(&id)
             .expect("registered watch")
@@ -1179,7 +1215,7 @@ mod orphan_tests {
                     monitor_id: monitor_id.to_owned(),
                     spec: MonitorSpec::Command {
                         description: "ticker".into(),
-                        command: command.into(),
+                        command,
                         filter: None,
                         human_input: None,
                         wakes_per_hour: None,
@@ -1209,6 +1245,8 @@ mod orphan_tests {
         let mut next = TerminalManifestWriter::new(dir, "orphans");
         let digest = next.restore_live(manager, registry, now_ms()).await;
         assert_eq!(digest.restored, 1, "{digest:?}");
+        // The respawned watcher is what the next crash leaves behind: let its shell run first.
+        ready(manager, &digest.results[0].monitor_id).await;
         next.persist_restored(now_ms()).await;
         let saved = next
             .read_restore_state()
@@ -1236,6 +1274,35 @@ mod orphan_tests {
         .await
         .expect("orphan stopped")
         .expect("exit channel open");
+    }
+
+    /// `ready` is not a formality: the shell has to run first. A watcher held back on `read go`
+    /// is not ready until the test releases it.
+    #[tokio::test]
+    async fn a_watcher_is_ready_only_once_its_shell_has_printed() {
+        let command = format!("read go; printf {READY}; while true; do read line; done");
+        let mut manager = crate::manager::TerminalManager::default();
+        let id = manager
+            .create(&command, crate::shared::test_sh_options(&command))
+            .expect("create fixture watch");
+        let (seen, output) = manager
+            .get(&id)
+            .expect("registered watch")
+            .subscribe_output()
+            .expect("output history");
+        let mut waiting = std::pin::pin!(until_ready(seen, output));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        manager
+            .get(&id)
+            .expect("registered watch")
+            .write(b"go\n")
+            .expect("release the shell");
+        waiting.await;
+        manager.teardown().unwrap();
     }
 
     #[tokio::test]

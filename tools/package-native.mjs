@@ -67,6 +67,7 @@
 //   --schema <path>        published config JSON Schema to stage (default: <repo-root>/assets/omo.schema.json)
 //   --force                overwrite an existing non-empty staging directory
 //   --verify-only <dir>    verify an existing staging directory against its manifest
+//   --refresh-executables <dir>  recompute manifest.executables hashes/sizes/modes after in-place code signing, then verify
 //   --self-test            run the deterministic fixture self-test
 //
 // The script never writes to a real install path: --output is mandatory and must be named
@@ -178,6 +179,7 @@ const IGNORED_FILE_NAMES = new Set([".gitignore", ".npmignore", "pyrightconfig.j
 function usage() {
 	console.log(`usage: bun tools/package-native.mjs --binary <mhc> --output <dir> [--launcher-binary <path>] [--build-version <v>] [--git-bash-binary <path>] [--desktop-engine-binary <path>] [--repo-root <dir>] [--schema <path>] --omowright-runtime <dir> [--latest-assets <dir>] [--force]
        bun tools/package-native.mjs --verify-only <dir>
+       bun tools/package-native.mjs --refresh-executables <dir>
        bun tools/package-native.mjs --self-test`);
 }
 
@@ -582,7 +584,7 @@ export async function stage(options) {
 		// pin say so explicitly instead of being mistaken for a drifted source.
 		...(overlay.pinCommit === null ? {} : { pinCommit: overlay.pinCommit }),
 		manifest: LATEST_MANIFEST_NAME,
-		loader: { skillsRoot: SKILLS_DIR, env: "OMO_SENPI_SKILLS_ROOT" },
+		loader: { skillsRoot: SKILLS_DIR, env: "MAHO_SKILLS_ROOT" },
 	};
 	// The staged engine runtime, with the immutable upstream identity it was materialized from.
 	if (browserRuntime !== null) {
@@ -916,6 +918,45 @@ function manifestFileCount(manifest) {
 	return (manifest?.executables?.length ?? 0) + (manifest?.licenses?.length ?? 0) + (manifest?.schema ? 1 : 0) + (manifest?.skills?.files?.length ?? 0) + (manifest?.conditionalSkills?.files?.length ?? 0);
 }
 
+/**
+ * Recomputes sha256, size and mode for every declared entry in `manifest.executables` after
+ * in-place signing (for example macOS Developer ID `codesign`), keeping every other manifest field
+ * and recorded file entry untouched, then runs full `verify()` so unrelated tampering still fails.
+ */
+export async function refreshExecutables(directory) {
+	const root = resolve(directory);
+	const manifestPath = join(root, MANIFEST_NAME);
+	if (!existsSync(manifestPath)) throw new Error(`${MANIFEST_NAME} not found in ${root}`);
+	let manifest;
+	try {
+		manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+	} catch (error) {
+		throw new Error(`${MANIFEST_NAME} is not valid JSON: ${error.message}`);
+	}
+	if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest) || !Array.isArray(manifest.executables) || manifest.executables.length === 0) {
+		throw new Error(`${MANIFEST_NAME} declares no executables in ${root}`);
+	}
+	const updated = [];
+	for (const entry of manifest.executables) {
+		if (entry === null || typeof entry !== "object" || typeof entry.path !== "string" || entry.path.length === 0) {
+			throw new Error(`${MANIFEST_NAME} contains an executable entry without a path`);
+		}
+		const absolute = join(root, entry.path);
+		if (!existsSync(absolute) || !(await stat(absolute)).isFile()) {
+			throw new Error(`declared executable is missing or not a regular file: ${entry.path}`);
+		}
+		updated.push(await fileEntry(root, entry.path, entry.source));
+	}
+	const nextManifest = { ...manifest, executables: updated };
+	await writeFile(manifestPath, `${JSON.stringify(nextManifest, null, 2)}\n`, "utf8");
+	const verification = await verify(root);
+	if (!verification.ok) {
+		await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+		throw new Error(`refreshed manifest failed verification:\n  ${verification.errors.join("\n  ")}`);
+	}
+	return { ok: true, output: root, manifestPath, manifest: nextManifest };
+}
+
 // ---------- self-test ----------
 
 async function selfTest() {
@@ -1142,6 +1183,18 @@ async function selfTest() {
 		const badHash = await verify(tampered);
 		check("verify rejects a file whose bytes no longer match the manifest", !badHash.ok && badHash.errors.some((error) => error.includes("sha256")));
 
+		const resigned = join(root, "resigned-stage");
+		await copyTree(out, resigned);
+		const resignedBin = join(resigned, CLI_BINARY_NAME);
+		const prevHash = result.manifest.executables.find((entry) => entry.path === CLI_BINARY_NAME).sha256;
+		await writeFile(resignedBin, "#!/bin/sh\necho v2026.1.2-fixture\n# signed-bytes\n");
+		await chmod(resignedBin, 0o755);
+		const refreshed = await refreshExecutables(resigned);
+		const nextHash = refreshed.manifest.executables.find((entry) => entry.path === CLI_BINARY_NAME).sha256;
+		check("refreshExecutables updates modified executable hashes and passes verify", refreshed.ok && nextHash !== prevHash && (await verify(resigned)).ok);
+		await writeFile(join(resigned, "licenses/MIT.txt"), "tampered\n");
+		await expectReject("refreshExecutables refuses a stage with a tampered non-executable file", refreshExecutables(resigned), "sha256");
+
 		const extra = join(root, "extra-stage");
 		await copyTree(out, extra);
 		await writeFile(join(extra, "skills/alpha/undeclared.md"), "x\n");
@@ -1242,6 +1295,7 @@ async function main(argv) {
 	let omowrightRuntime = null;
 	let schema = null;
 	let verifyOnly = null;
+	let refreshExecs = null;
 	let force = false;
 	let self = false;
 	let cursor = 0;
@@ -1266,6 +1320,7 @@ async function main(argv) {
 		else if (argument === "--omowright-runtime") omowrightRuntime = next(argument);
 		else if (argument === "--schema") schema = next(argument);
 		else if (argument === "--verify-only") verifyOnly = next(argument);
+		else if (argument === "--refresh-executables") refreshExecs = next(argument);
 		else if (argument === "--force") force = true;
 		else if (argument === "--self-test") self = true;
 		else if (argument === "--help" || argument === "-h") {
@@ -1284,6 +1339,11 @@ async function main(argv) {
 		console.error(`package-native: verification failed for ${resolve(verifyOnly)}`);
 		for (const error of result.errors) console.error(`  ${error}`);
 		process.exit(1);
+	}
+	if (refreshExecs !== null) {
+		const result = await refreshExecutables(resolve(refreshExecs));
+		console.log(`package-native: refreshed ${result.manifest.executables.length} executable(s) and verified ${result.output} (${manifestFileCount(result.manifest)} files)`);
+		process.exit(0);
 	}
 	if (binary === null || output === null) usageError("--binary and --output are required");
 	// `--mhc-lsp-binary` is the documented spelling for the LSP daemon sibling; `--lsp-daemon-binary`

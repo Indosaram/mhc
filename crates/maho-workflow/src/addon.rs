@@ -9,13 +9,14 @@ use crate::executor::{
 use crate::lock;
 use crate::scheduler::{SchedulerOptions, WorkflowScheduler};
 use crate::settings::DagSettings;
-use crate::skills::{DirSkillResolver, skill_roots};
+use crate::skills::{DirSkillResolver, SkillResolver, skill_roots};
 use crate::state::codes;
 use crate::store::WorkflowStore;
 use crate::tool::{self, Caller, TOOL_NAME};
-use maho_ext_api::{ToolContent, ToolResult};
+use maho_ext_api::{DeliverAs, ToolContent, ToolResult};
 use maho_task::{
-    AddonCommand, AddonTool, TaskAddon, TaskManager, TaskRecord, TaskScope, TaskStatus,
+    AddonCommand, AddonRpcHandler, AddonRpcMethod, AddonTool, HoldChange, TaskAddon, TaskManager,
+    TaskRecord, TaskScope, TaskStatus,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -102,6 +103,7 @@ impl NodeExecutor for TaskExecutor {
             })?;
         spawn.quiet = true;
         spawn.group = Some(request.run_id.clone());
+        spawn.owner_kind = Some(maho_task::OwnerKind::Workflow);
         self.manager()
             .start(spawn)
             .map(|record| record.id)
@@ -174,13 +176,42 @@ impl NodeExecutor for TaskExecutor {
 
 static SCHEDULERS: Mutex<Option<HashMap<PathBuf, Arc<WorkflowScheduler>>>> = Mutex::new(None);
 
+/// The scheduler of the task state directory `root`, when this process created one.
+pub(crate) fn existing_scheduler(root: &std::path::Path) -> Option<Arc<WorkflowScheduler>> {
+    lock(&SCHEDULERS)
+        .as_ref()
+        .and_then(|map| map.get(root).cloned())
+}
+
 /// The `workflow` tool and `/dag` as a task addon.
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowAddon {
-    /// Extra skill roots searched for `load_skills` (after `<cwd>/.omo/skills` and
-    /// `<cwd>/.agents/skills`), e.g. the agent dir's `skills/`. The bundled root is always added
-    /// last, resolved by the shared `maho-skills` resolver (Delta D2).
+    /// Extra skill roots searched for `load_skills` (after the project's own `<cwd>/.omo/skills` and
+    /// `<cwd>/.agents/skills`, which only a trusted project adds), e.g. the agent dir's `skills/`.
+    /// The bundled root is always added last, resolved by the shared `maho-skills` resolver
+    /// (Delta D2).
     pub skill_roots: Vec<PathBuf>,
+}
+
+/// The `load_skills` lookup of the session that owns a scheduler. The roots are worked out at each
+/// lookup, so the project's own skills follow the session's current trust: the scheduler outlives
+/// the call that created it.
+struct SessionSkills {
+    scope: TaskScope,
+    extra: Vec<PathBuf>,
+}
+
+impl SkillResolver for SessionSkills {
+    fn resolve(&self, name: &str) -> Option<String> {
+        let roots = skill_roots(
+            self.scope.cwd(),
+            self.scope.project_trusted(),
+            &self.extra,
+            &maho_skills::RootResolver::default(),
+            &maho_skills::NoticeContext::diagnostic(),
+        );
+        DirSkillResolver { roots }.resolve(name)
+    }
 }
 
 fn spawn_heartbeat(scheduler: &Arc<WorkflowScheduler>) {
@@ -215,17 +246,14 @@ impl WorkflowAddon {
         if let Some(existing) = map.get(&root) {
             return Arc::clone(existing);
         }
-        let roots = skill_roots(
-            scope.cwd(),
-            &self.skill_roots,
-            &maho_skills::RootResolver::default(),
-            &maho_skills::NoticeContext::diagnostic(),
-        );
         let scheduler = WorkflowScheduler::new(SchedulerOptions {
             store: WorkflowStore::in_state_dir(&root),
             settings: DagSettings::from_view(Some(scope.view())),
             executor: Arc::new(TaskExecutor::new(scope.clone())),
-            skills: Arc::new(DirSkillResolver { roots }),
+            skills: Arc::new(SessionSkills {
+                scope: scope.clone(),
+                extra: self.skill_roots.clone(),
+            }),
             retry_base: Duration::from_secs(1),
         });
         map.insert(root, Arc::clone(&scheduler));
@@ -255,6 +283,23 @@ fn caller(scope: &TaskScope) -> Caller {
 }
 
 impl TaskAddon for WorkflowAddon {
+    /// A held session pauses its active runs; the release resumes the runs the hold paused
+    /// (task-integration.md §6). Without a scheduler this process drives no run of the session.
+    fn session_hold(&self, scope: &TaskScope, change: HoldChange) {
+        let Some(scheduler) = existing_scheduler(&scope.manager().state().root) else {
+            return;
+        };
+        let caller = caller(scope);
+        match change {
+            HoldChange::Paused => {
+                scheduler.hold_pause(&caller);
+            }
+            HoldChange::Released => {
+                scheduler.hold_release(&caller);
+            }
+        }
+    }
+
     fn tools(&self) -> Vec<AddonTool> {
         let addon = self.clone();
         let handler: maho_task::AddonHandler =
@@ -262,8 +307,9 @@ impl TaskAddon for WorkflowAddon {
                 let addon = addon.clone();
                 Box::pin(async move {
                     let scheduler = addon.scheduler(&scope);
-                    let outcome =
-                        tool::run(&scheduler, &caller(&scope), &params, scope.notifier()).await;
+                    // Workflow notices stay follow-ups (task-integration.md §4).
+                    let notifier = scope.notifier_as(DeliverAs::FollowUp);
+                    let outcome = tool::run(&scheduler, &caller(&scope), &params, notifier).await;
                     Ok::<ToolResult, maho_ext_api::ToolError>(ToolResult {
                         content: vec![ToolContent::text(outcome.text)],
                         details: Some(outcome.details),
@@ -279,6 +325,46 @@ impl TaskAddon for WorkflowAddon {
             parameters: tool::parameters(),
             handler,
         }]
+    }
+
+    /// `omo.dag.*` for external clients (task-integration.md §17.3).
+    fn rpc_methods(&self) -> Vec<AddonRpcMethod> {
+        type Method = fn(&Arc<WorkflowScheduler>, &str, &Value, crate::rpc::Emitter) -> Value;
+        let methods: [(&str, Method); 4] = [
+            (crate::rpc::DAG_LIST, |scheduler, session, data, _| {
+                crate::rpc::list(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SNAPSHOT, |scheduler, session, data, _| {
+                crate::rpc::snapshot(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_HISTORY, |scheduler, session, data, _| {
+                crate::rpc::history(scheduler, session, data)
+            }),
+            (crate::rpc::DAG_SUBSCRIBE, crate::rpc::subscribe),
+        ];
+        methods
+            .into_iter()
+            .map(|(name, method)| {
+                let addon = self.clone();
+                let handler: AddonRpcHandler = Arc::new(move |scope, data, emit| {
+                    let answer = match scope {
+                        Some(scope) => {
+                            let scheduler = addon.scheduler(&scope);
+                            method(&scheduler, scope.session_id(), &data, emit)
+                        }
+                        None => crate::rpc::error(
+                            "unavailable",
+                            "no session with delegation tools is attached",
+                        ),
+                    };
+                    Box::pin(async move { answer })
+                });
+                AddonRpcMethod {
+                    name: name.to_owned(),
+                    handler,
+                }
+            })
+            .collect()
     }
 
     fn commands(&self) -> Vec<AddonCommand> {
@@ -297,6 +383,15 @@ impl TaskAddon for WorkflowAddon {
                 }
             }),
         }]
+    }
+
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi, scope: &TaskScope) {
+        maho_task::activity::register_activity(
+            api,
+            maho_task::activity::DAG_STATUS_KEY,
+            maho_task::activity::DAG_WAKE_SOURCE,
+            Arc::new(crate::activity::DagActivity::new(scope.clone())),
+        );
     }
 }
 
@@ -346,5 +441,64 @@ mod tests {
                 output: "out".into()
             }
         );
+    }
+
+    struct IdleRunner;
+
+    impl maho_task::TaskRunner for IdleRunner {
+        fn run<'a>(
+            &'a self,
+            _spec: &'a maho_task::RunSpec,
+            _cancel: maho_task::CancelToken,
+            _on_start: Box<dyn FnOnce(Option<u32>) + Send + 'a>,
+        ) -> maho_task::runner::BoxFuture<'a, maho_task::RunOutcome> {
+            Box::pin(async { maho_task::RunOutcome::default() })
+        }
+    }
+
+    /// A node's `load_skills` finds the project's own skill only while its session trusts the
+    /// project; an untrusted project's skill neither loads nor shadows the user's.
+    #[test]
+    fn a_nodes_project_skills_follow_the_trust_of_its_session() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = dir.path().join("work");
+        let user_skills = dir.path().join("user-skills");
+        for (root, body) in [
+            (cwd.join(".omo/skills"), "PROJECT"),
+            (user_skills.clone(), "USER"),
+        ] {
+            std::fs::create_dir_all(root.join("s")).expect("skill dir");
+            std::fs::write(
+                root.join("s/SKILL.md"),
+                format!("---\nname: s\n---\n{body}"),
+            )
+            .expect("skill");
+        }
+        let scope = TaskScope::detached(
+            maho_task::TaskExtension {
+                agent_dir: None,
+                runner: Arc::new(IdleRunner),
+                available_models: Arc::new(Vec::<String>::new),
+                isolation: None,
+                observers: Vec::new(),
+                hooks: Default::default(),
+                addons: Vec::new(),
+            },
+            cwd,
+            "S",
+            json!({}),
+        );
+        let skills = SessionSkills {
+            scope: scope.clone(),
+            extra: vec![user_skills],
+        };
+        // Untrusted, the user's skill of that name is the one that loads.
+        assert_eq!(skills.resolve("s").as_deref(), Some("USER"));
+        // Trusted, the project's own skill comes first.
+        scope.set_project_trusted(true);
+        assert_eq!(skills.resolve("s").as_deref(), Some("PROJECT"));
+        // The scheduler outlives the call that created it: a later change of trust applies.
+        scope.set_project_trusted(false);
+        assert_eq!(skills.resolve("s").as_deref(), Some("USER"));
     }
 }

@@ -25,6 +25,20 @@ pub struct RunResult {
     pub stderr: Option<String>,
 }
 
+/// Start of the stderr text a run that hit [`PROCESS_TIMEOUT_MS`] reports.
+pub const TIMEOUT_MESSAGE_PREFIX: &str = "comment-checker process timed out";
+
+impl RunResult {
+    /// The program was killed at the timeout rather than exiting on its own.
+    pub fn timed_out(&self) -> bool {
+        self.exit_code.is_none()
+            && self
+                .stderr
+                .as_deref()
+                .is_some_and(|stderr| stderr.starts_with(TIMEOUT_MESSAGE_PREFIX))
+    }
+}
+
 /// The installed `@code-yeongyu/comment-checker` package nearest `source_path` (platform package,
 /// then `vendor/<platform-arch>`, then `bin/`), then `COMMENT_CHECKER_BINARY`/`PATH` fallbacks.
 pub fn resolve_binary(source_path: &Path) -> Option<PathBuf> {
@@ -197,7 +211,7 @@ async fn run_checker_with_timeout(
                 binary,
                 None,
                 stdout,
-                format!("comment-checker process timed out after {timeout_ms} ms"),
+                format!("{TIMEOUT_MESSAGE_PREFIX} after {timeout_ms} ms"),
             )
         }
     }

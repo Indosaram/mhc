@@ -1,6 +1,7 @@
 //! Model profiles: named model chains for the main session at session start (spec
 //! model-selection §6). Pure resolution; the session-start glue lives in `ext`.
 
+use crate::delegate::ChainRung;
 use crate::grammar::{normalize_reasoning, split_reasoning_suffix};
 use crate::matching::match_available;
 use crate::transforms::{strip_provider, transform_for};
@@ -42,6 +43,16 @@ pub struct ModelProfile {
     pub rungs: Vec<ProfileRung>,
     /// Defined by the user (rungs with providers then match exactly).
     pub user_defined: bool,
+    /// One-line warning shown (emphasised) when the profile is applied.
+    pub caution: Option<String>,
+}
+
+/// A provider the user declared in `<agent dir>/models.json`, with the model ids it lists in
+/// file order (only providers that list at least one id).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclaredProvider {
+    pub provider: String,
+    pub models: Vec<String>,
 }
 
 fn level_name(level: ThinkingLevel) -> &'static str {
@@ -70,16 +81,39 @@ fn recommended_rung(model: &str, reasoning: Option<&str>) -> ProfileRung {
     }
 }
 
+/// A built-in rung with an explicit provider list and reasoning level.
+fn rung(providers: &[&str], model: &str, reasoning: &str) -> ProfileRung {
+    ProfileRung {
+        providers: providers.iter().map(|p| (*p).to_owned()).collect(),
+        model: model.to_owned(),
+        reasoning: Some(reasoning.to_owned()),
+    }
+}
+
+// Provider groups of the built-in lanes (interface data, spec profile-config-onboarding §2.2).
+// The Claude, Kimi and GPT groups are the recommended-models lists themselves, so the two can
+// never drift apart.
+use maho_ext_recommended_models::{
+    CLAUDE_PROVIDERS as CLAUDE_GROUP, GPT_PROVIDERS as GPT_GROUP, KIMI_PROVIDERS as KIMI_GROUP,
+};
+/// Copilot does not serve GPT-6.2 Astra.
+const ASTRA_62_GROUP: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
+const SOL_GROUP: &[&str] = &["chatgpt-subscription", "openai"];
+
+/// The caution carried by both Obsessive lanes.
+pub const OBSESSIVE_CAUTION: &str =
+    "Not recommended for writing or everyday work: use this lane for one hard task.";
+
 fn label_for(family: &str, tier: &str) -> String {
     let family = match family {
         "daily" => "Daily",
-        _ => "Geeky",
+        _ => "Obsessive",
     };
     let tier = match tier {
-        "heavy" => "heavy",
-        _ => "normal",
+        "heavy" => "Heavy",
+        _ => "Normal",
     };
-    format!("{family} ({tier})")
+    format!("{family} \u{00b7} {tier}")
 }
 
 /// The launch-gated model id (compared after `.` -> `-` and without a `provider/` prefix).
@@ -143,19 +177,6 @@ pub fn gate_rungs(
         .collect()
 }
 
-/// The released top model of the gated model's family, from the MIT recommended-model data.
-fn same_family_top_model() -> &'static str {
-    use maho_ext_recommended_models::{
-        FABLE55_PROMOTE_DEFAULTS, FABLE55_RELEASED, recommended_fable_model,
-    };
-    let current = recommended_fable_model(FABLE55_RELEASED, FABLE55_PROMOTE_DEFAULTS);
-    if is_launch_gated(current) {
-        recommended_fable_model(false, false)
-    } else {
-        current
-    }
-}
-
 /// Built-in profiles plus the rungs the launch gate dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuiltProfiles {
@@ -163,15 +184,11 @@ pub struct BuiltProfiles {
     pub dropped: Vec<DroppedRung>,
 }
 
-/// The built-in profiles, sourced from the MIT recommended-model list
-/// (`maho-ext-recommended-models`): model ids, provider rankings and default thinking levels.
-///
-/// Composition (suggested in the spec, to be confirmed by the maintainer): `daily-normal` is the
-/// first recommended general model at medium effort with the non-GPT alternates after it;
-/// `daily-heavy` stages the launch-gated model at xhigh, then the released top model of the same
-/// family at xhigh, then the recommended top general model at high effort; the `geeky-*` lanes
-/// use the recommended GPT-family models. Gated rungs pass through [`gate_rungs`] with the
-/// release flag of `maho-ext-recommended-models`.
+/// The built-in profiles: the owner-confirmed lane table (spec profile-config-onboarding §2.2,
+/// each rung with its own provider group and reasoning level), followed by the extra rungs kept
+/// by owner decision Q1 (built from the recommended-model data). `daily-heavy` stages the
+/// launch-gated model first at xhigh; gated rungs pass through [`gate_rungs`] with the release
+/// flag of `maho-ext-recommended-models`.
 pub fn builtin_profiles() -> Vec<ModelProfile> {
     build_builtin_profiles(
         maho_ext_recommended_models::FABLE55_RELEASED,
@@ -190,8 +207,9 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "daily",
             "normal",
             vec![
-                recommended_rung("claude-opus-5-5", Some("medium")),
-                recommended_rung("kimi-k3.1-pro", None),
+                rung(CLAUDE_GROUP, "claude-opus-5-5", "medium"),
+                rung(CLAUDE_GROUP, "claude-fable-5-2", "medium"),
+                rung(KIMI_GROUP, "kimi-k3.1-pro", "max"),
                 recommended_rung("glm-5.3", None),
             ],
         ),
@@ -200,8 +218,9 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "daily",
             "heavy",
             vec![
-                recommended_rung(LAUNCH_GATED_MODEL, Some("xhigh")),
-                recommended_rung(same_family_top_model(), Some("xhigh")),
+                rung(CLAUDE_GROUP, LAUNCH_GATED_MODEL, "xhigh"),
+                rung(CLAUDE_GROUP, "claude-fable-5-2", "high"),
+                rung(CLAUDE_GROUP, "claude-fable-5-1", "xhigh"),
                 recommended_rung("claude-opus-5-5", Some("high")),
             ],
         ),
@@ -210,8 +229,13 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "geeky",
             "normal",
             vec![
-                recommended_rung("gpt-6.1-sol", Some("medium")),
-                recommended_rung("gpt-6-astra", Some("medium")),
+                rung(ASTRA_62_GROUP, "gpt-6.2-astra", "medium"),
+                rung(GPT_GROUP, "gpt-6-astra", "medium"),
+                rung(SOL_GROUP, "gpt-6.2-sol-fast", "medium"),
+                rung(SOL_GROUP, "gpt-6.2-sol", "medium"),
+                rung(SOL_GROUP, "gpt-6.1-sol-fast", "medium"),
+                rung(SOL_GROUP, "gpt-6.1-sol", "medium"),
+                rung(GPT_GROUP, "gpt-5.6-sol", "medium"),
             ],
         ),
         (
@@ -219,7 +243,8 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             "geeky",
             "heavy",
             vec![
-                recommended_rung("gpt-6-astra", None),
+                rung(ASTRA_62_GROUP, "gpt-6.2-astra", "high"),
+                rung(GPT_GROUP, "gpt-6-astra", "high"),
                 recommended_rung("gpt-6.1-sol", Some("high")),
             ],
         ),
@@ -234,9 +259,59 @@ pub fn build_builtin_profiles(released: bool, warn: &mut dyn FnMut(&str)) -> Bui
             tier: Some(tier.into()),
             rungs: gate_rungs(id, rungs, released, &mut dropped, &mut *warn),
             user_defined: false,
+            caution: (family == "geeky").then(|| OBSESSIVE_CAUTION.to_owned()),
         })
         .collect();
     BuiltProfiles { profiles, dropped }
+}
+
+/// Delegation lane ids: default model chains of the built-in subagents and categories.
+pub const DELEGATION_LANE_IDS: &[&str] = &["fast", "standard", "heavy", "deep", "deep-heavy"];
+
+/// The built-in profile whose rungs a delegation lane reuses (`fast` has its own list).
+fn lane_profile(lane: &str) -> Option<&'static str> {
+    match lane {
+        "standard" => Some("daily-normal"),
+        "heavy" => Some("daily-heavy"),
+        "deep" => Some("geeky-normal"),
+        "deep-heavy" => Some("geeky-heavy"),
+        _ => None,
+    }
+}
+
+fn chain_rung(rung: &ProfileRung) -> ChainRung {
+    ChainRung {
+        providers: rung.providers.clone(),
+        model: rung.model.clone(),
+        variant: rung.reasoning.clone(),
+    }
+}
+
+/// The rungs of delegation lane `lane` (`None` for an unknown id). `standard`, `heavy`, `deep` and
+/// `deep-heavy` are the rungs of the built-in profiles `daily-normal`, `daily-heavy`,
+/// `geeky-normal` and `geeky-heavy` (launch gate included); `fast` is the MIT list of small fast
+/// models. Lanes are delegation data only: they are not model profiles.
+pub fn delegation_lane(lane: &str) -> Option<Vec<ChainRung>> {
+    if lane == "fast" {
+        return Some(
+            maho_ext_recommended_models::RECOMMENDED_FAST_MODELS
+                .iter()
+                .map(|(model, level)| ChainRung {
+                    providers: maho_ext_recommended_models::ranked_providers(model)
+                        .iter()
+                        .map(|p| (*p).to_owned())
+                        .collect(),
+                    model: (*model).to_owned(),
+                    variant: Some(level_name(*level).to_owned()),
+                })
+                .collect(),
+        );
+    }
+    let id = lane_profile(lane)?;
+    builtin_profiles()
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .map(|profile| profile.rungs.iter().map(chain_rung).collect())
 }
 
 /// Parses one user rung: `provider/model[:level]`, a bare `model[:level]` (any provider), or an
@@ -271,7 +346,8 @@ pub fn parse_user_rung(value: &Value) -> Option<ProfileRung> {
 }
 
 /// Built-ins in their order, each replaced wholesale by a user entry of the same id, then new
-/// user ids appended. `display_name`/`family`/`tier` fall back to the replaced built-in.
+/// user ids appended. `display_name`/`family`/`tier`/`caution` fall back to the replaced
+/// built-in.
 pub fn merge_profiles(model_profiles: Option<&Value>) -> Vec<ModelProfile> {
     let mut out = builtin_profiles();
     let Some(entries) = model_profiles.and_then(Value::as_object) else {
@@ -290,6 +366,7 @@ pub fn merge_profiles(model_profiles: Option<&Value>) -> Vec<ModelProfile> {
                     text("display_name").unwrap_or_else(|| builtin.display_name.clone());
                 builtin.family = text("family").or_else(|| builtin.family.clone());
                 builtin.tier = text("tier").or_else(|| builtin.tier.clone());
+                builtin.caution = text("caution").or_else(|| builtin.caution.clone());
                 builtin.rungs = rungs;
                 builtin.user_defined = true;
             }
@@ -300,6 +377,7 @@ pub fn merge_profiles(model_profiles: Option<&Value>) -> Vec<ModelProfile> {
                 tier: text("tier"),
                 rungs,
                 user_defined: true,
+                caution: text("caution"),
             }),
         }
     }
@@ -359,11 +437,15 @@ fn split_entry(entry: &str) -> (String, String) {
     }
 }
 
-/// Matches one rung against `available` (§6.4).
+/// Matches one rung against `available` (§6.4). A built-in rung that none of its listed providers
+/// serves falls back to the `declared` providers, in declaration order: the first one outside the
+/// rung's list that declares exactly the rung's model id and is available as exactly
+/// `<provider>/<id>`.
 pub fn match_rung(
     rung: &ProfileRung,
     user_defined: bool,
     available: &[String],
+    declared: &[DeclaredProvider],
 ) -> Option<(String, String)> {
     if rung.providers.is_empty() {
         return match_available(&rung.model, available, None).map(|entry| split_entry(&entry));
@@ -392,15 +474,24 @@ pub fn match_rung(
             }
         }
     }
-    None
+    declared
+        .iter()
+        .filter(|d| !rung.providers.contains(&d.provider))
+        .find(|d| {
+            d.models.contains(&rung.model)
+                && available.contains(&format!("{}/{}", d.provider, rung.model))
+        })
+        .map(|d| (d.provider.clone(), rung.model.clone()))
 }
 
 /// Resolves `active` (a profile id or a `provider/model[:level]` pin) against `available`.
+/// `declared` (from `models.json`) only serves rungs of built-in profiles.
 pub fn resolve_profile(
     profiles: &[ModelProfile],
     active: &str,
     available: &[String],
     exclusions: &Exclusions,
+    declared: &[DeclaredProvider],
 ) -> ProfileResolution {
     let active = active.trim();
     let pool = exclusions.filter(available);
@@ -408,7 +499,7 @@ pub fn resolve_profile(
         let rung = parse_user_rung(&Value::String(active.to_owned()));
         if let Some(rung) = &rung
             && !available.is_empty()
-            && let Some((provider, model_id)) = match_rung(rung, false, available)
+            && let Some((provider, model_id)) = match_rung(rung, false, available, &[])
         {
             return ProfileResolution::Resolved {
                 profile: active.to_owned(),
@@ -444,7 +535,9 @@ pub fn resolve_profile(
     if !pool.is_empty() {
         let mut skipped = Vec::new();
         for rung in &profile.rungs {
-            if let Some((provider, model_id)) = match_rung(rung, profile.user_defined, &pool) {
+            if let Some((provider, model_id)) =
+                match_rung(rung, profile.user_defined, &pool, declared)
+            {
                 return ProfileResolution::Resolved {
                     profile: profile.id.clone(),
                     provider,
@@ -468,10 +561,11 @@ pub fn resolve_default(
     profiles: &[ModelProfile],
     available: &[String],
     exclusions: &Exclusions,
+    declared: &[DeclaredProvider],
 ) -> ProfileResolution {
     let mut first = None;
     for id in DEFAULT_PROFILE_ORDER {
-        let result = resolve_profile(profiles, id, available, exclusions);
+        let result = resolve_profile(profiles, id, available, exclusions, declared);
         if matches!(result, ProfileResolution::Resolved { .. }) {
             return result;
         }
@@ -497,4 +591,51 @@ pub fn effective_profile(
         return None;
     }
     Some(configured.to_owned())
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use super::*;
+
+    /// delegation-defaults.md §5.7 test 8.
+    #[test]
+    fn lanes_reuse_the_builtin_profiles() {
+        let profiles = builtin_profiles();
+        for (lane, profile) in [
+            ("standard", "daily-normal"),
+            ("heavy", "daily-heavy"),
+            ("deep", "geeky-normal"),
+            ("deep-heavy", "geeky-heavy"),
+        ] {
+            let expected: Vec<ChainRung> = profiles
+                .iter()
+                .find(|p| p.id == profile)
+                .expect("builtin profile")
+                .rungs
+                .iter()
+                .map(chain_rung)
+                .collect();
+            assert!(!expected.is_empty(), "{profile}");
+            assert_eq!(delegation_lane(lane), Some(expected), "{lane}");
+        }
+        assert_eq!(delegation_lane("nope"), None);
+        for lane in DELEGATION_LANE_IDS {
+            assert!(delegation_lane(lane).is_some(), "{lane}");
+        }
+    }
+
+    #[test]
+    fn fast_lane_is_separate_from_the_default_recommendations() {
+        let fast = delegation_lane("fast").expect("fast lane");
+        let models: Vec<&str> = fast.iter().map(|rung| rung.model.as_str()).collect();
+        assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
+        assert_eq!(fast[0].providers[0], "chatgpt-subscription");
+        assert_eq!(fast[1].providers[0], "anthropic-subscription");
+        let defaults: Vec<&str> = maho_ext_recommended_models::RECOMMENDED_DEFAULT_MODELS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert!(!defaults.contains(&"gpt-6-luna"));
+        assert!(!defaults.contains(&"claude-haiku-5-5"));
+    }
 }
