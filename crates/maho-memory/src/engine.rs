@@ -110,13 +110,13 @@ impl GitLayoutProbe for FsLayoutProbe {
 /// unset: the identity existing stores carry, so a linked worktree root keeps the hash of its main
 /// checkout path with a trailing separator.
 pub fn derive_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
-    derive_with(cwd, probe, |source| source.legacy_hash_source)
+    derive_with(cwd, probe, |source| source.legacy_hash_source.clone())
 }
 
 /// The identity for an explicit `memory.auto_identity: "git"`: a linked worktree resolves to the
 /// same identity as its main checkout reached directly.
 pub fn derive_git_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
-    derive_with(cwd, probe, |source| source.hash_source)
+    derive_with(cwd, probe, |source| source.hash_source.clone())
 }
 
 fn derive_with(
