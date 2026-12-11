@@ -88,6 +88,50 @@ fn endpoints_and_deliveries_round_trip() {
 }
 
 #[test]
+fn given_concurrent_updates_of_one_record_when_they_finish_then_none_is_lost() {
+    let (_dir, store) = store();
+    let mut record = endpoint("aaaa1111", None, "2026-10-28T00:00:01.000Z");
+    record.alias = Some("0".into());
+    store.register(&record).expect("register");
+    let threads = 8;
+    let rounds = 25;
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                for _ in 0..rounds {
+                    store
+                        .update_endpoint("aaaa1111", |endpoint| {
+                            let count: u32 = endpoint
+                                .alias
+                                .as_deref()
+                                .and_then(|alias| alias.parse().ok())
+                                .unwrap_or_default();
+                            endpoint.alias = Some((count + 1).to_string());
+                        })
+                        .expect("update");
+                }
+            });
+        }
+    });
+    let expected = (threads * rounds).to_string();
+    assert_eq!(store.live()[0].alias.as_deref(), Some(expected.as_str()));
+    assert_eq!(store.known()[0].alias.as_deref(), Some(expected.as_str()));
+}
+
+#[test]
+fn given_a_forgotten_session_when_a_late_update_arrives_then_it_stays_forgotten() {
+    let (_dir, store) = store();
+    store
+        .register(&endpoint("aaaa1111", None, "2026-10-28T00:00:01.000Z"))
+        .expect("register");
+    store.forget("aaaa1111");
+    store
+        .update_endpoint("aaaa1111", |endpoint| endpoint.name = Some("late".into()))
+        .expect("the live record still accepts the update");
+    assert!(store.known().is_empty());
+}
+
+#[test]
 fn invalid_ids_are_refused() {
     let (_dir, store) = store();
     assert!(store.register(&endpoint("../evil", None, "t")).is_err());
