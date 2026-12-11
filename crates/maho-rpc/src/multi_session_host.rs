@@ -914,6 +914,7 @@ impl HostCore {
             SUPERVISOR_SUBMIT_SCOPE_CAPABILITY,
             SUPERVISOR_RECOMMEND_OPTION_CAPABILITY,
             SUPERVISOR_SECRETARY_TOOLS_CAPABILITY,
+            SUPERVISOR_WORK_CORRECT_CAPABILITY,
             MEMORY_RECEIPTS_CAPABILITY,
             MEMORY_FORGET_CAPABILITY,
         ])
@@ -5274,6 +5275,7 @@ mod handoff_tests {
             "supervisor_submit_scope",
             "supervisor_recommend_option",
             "supervisor_secretary_tools",
+            "supervisor_work_correct",
             "memory_receipts",
             "memory_forget",
         ] {
