@@ -44,12 +44,12 @@ Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project e
 language servers and formatters in `node_modules/.bin`) for one run, `--no-approve` / `-na`
 ignores them. `/trust` in the TUI saves the decision.
 
-The TUI asks for a trust decision when the project holds settings, MCP or LSP config,
+The TUI asks for a trust decision when the project holds settings, MCP or LSP config, a `loop.md`,
 extensions, skills, prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md` in `.omo/` (or the legacy
 `.pi/`), an MCP file (`.mcp.json`, `.claude/.mcp.json`), Claude Code commands or skills
-(`.claude/commands`, `.claude/skills`), `.agents/skills`, or a `node_modules/.bin` directory in the
-project folder or a parent. Other runs treat such a project as untrusted until a decision is saved,
-`--approve` is passed or `defaultProjectTrust` allows it.
+(`.claude/commands`, `.claude/skills`), `.agents/skills`, agent definitions (`.omo/agents`), or a
+`node_modules/.bin` directory in the project folder or a parent. Other runs treat such a project as
+untrusted until a decision is saved, `--approve` is passed or `defaultProjectTrust` allows it.
 
 ## Main options
 

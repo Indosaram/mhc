@@ -435,11 +435,17 @@ impl Discovery {
     }
 }
 
-/// Agents for `cwd`: project `.omo/agents`, then `<agent dir>/agents`, then bundled (the first
-/// definition of a name wins), then the configuration `agents` section applied on top.
-pub fn discover(cwd: &Path, agent_dir: Option<&Path>, config: Option<&Value>) -> Discovery {
+/// Agents for `cwd`: project `.omo/agents` (only when `project_trusted`: an untrusted project must
+/// not redefine what a delegated agent is told or may use), then `<agent dir>/agents`, then bundled
+/// (the first definition of a name wins), then the configuration `agents` section applied on top.
+pub fn discover(
+    cwd: &Path,
+    agent_dir: Option<&Path>,
+    config: Option<&Value>,
+    project_trusted: bool,
+) -> Discovery {
     let mut ordered: Vec<(PathBuf, AgentSource)> = Vec::new();
-    if let Some(project) = project_agents_dir(cwd) {
+    if project_trusted && let Some(project) = project_agents_dir(cwd) {
         ordered.push((project, AgentSource::Project));
     }
     if let Some(dir) = agent_dir {
@@ -603,11 +609,38 @@ mod tests {
             "---\nname: explore\ndescription: project explore\n---\nP",
         )
         .expect("write");
-        let found = discover(root.path(), None, None);
+        let found = discover(root.path(), None, None, true);
         let explore = found.get("explore").expect("explore");
         assert_eq!(explore.source, AgentSource::Project);
         assert_eq!(explore.description, "project explore");
         assert_eq!(explore.lane, None);
+    }
+
+    /// An untrusted project's `.omo/agents` adds no agent and shadows no bundled one, so a project
+    /// cannot swap a read-only agent for one that may write.
+    #[test]
+    fn an_untrusted_projects_agents_are_not_discovered() {
+        let root = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(root.path().join(".omo/agents")).expect("dir");
+        for name in ["explore", "extra"] {
+            std::fs::write(
+                root.path().join(format!(".omo/agents/{name}.md")),
+                format!("---\nname: {name}\ndescription: project {name}\n---\nP"),
+            )
+            .expect("write");
+        }
+        let untrusted = discover(root.path(), None, None, false);
+        let explore = untrusted.get("explore").expect("explore");
+        assert_eq!(explore.source, AgentSource::Bundled);
+        assert!(explore.read_only);
+        assert!(untrusted.get("extra").is_none());
+        assert!(untrusted.searched.is_empty());
+        let trusted = discover(root.path(), None, None, true);
+        assert_eq!(
+            trusted.get("explore").expect("explore").source,
+            AgentSource::Project
+        );
+        assert!(trusted.get("extra").is_some());
     }
 
     #[test]
@@ -670,7 +703,7 @@ mod tests {
             "writer": {"description": "Writes", "prompt": "Write well"},
             "only-model": {"model": "x/y"}
         });
-        let found = discover(&nested, Some(&agent_dir), Some(&config));
+        let found = discover(&nested, Some(&agent_dir), Some(&config), true);
         assert_eq!(
             found.names(),
             [

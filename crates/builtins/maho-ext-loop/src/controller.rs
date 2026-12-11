@@ -542,6 +542,7 @@ impl LoopController for NativeLoopController {
                 &session.context.cwd.to_string_lossy(),
                 &self.home,
                 &crate::loopfile::NodeFs,
+                session.context.is_project_trusted(),
             )
             .ok()
             .flatten()

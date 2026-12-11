@@ -104,7 +104,8 @@ impl TaskScope {
         caller(&self.shared, &self.info)
     }
     /// A scope outside a live session (embedding, tests): `session_id` calls from `cwd` with the
-    /// configuration `view`. Background results are not delivered anywhere.
+    /// configuration `view`. Background results are not delivered anywhere, and the project is
+    /// untrusted until [`TaskScope::set_project_trusted`] says otherwise.
     pub fn detached(config: TaskExtension, cwd: PathBuf, session_id: &str, view: Value) -> Self {
         Self::detached_in(config, cwd, session_id, view, Lineage::current())
     }
@@ -118,7 +119,15 @@ impl TaskScope {
         lineage: Lineage,
     ) -> Self {
         let settings = TaskSettings::from_view(Some(&view));
-        let discovery = discover(&cwd, config.agent_dir.as_deref(), view.get("agents"));
+        let agents = |project_trusted| {
+            discover(
+                &cwd,
+                config.agent_dir.as_deref(),
+                view.get("agents"),
+                project_trusted,
+            )
+        };
+        let (discovery, without_project) = (agents(true), agents(false));
         let steer = steer_channel(config.agent_dir.as_deref(), &view);
         let shared = Arc::new(Shared {
             config,
@@ -126,6 +135,8 @@ impl TaskScope {
             view,
             settings,
             discovery,
+            without_project,
+            project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
             available: OnceLock::new(),
             sender: None,
@@ -182,6 +193,18 @@ impl TaskScope {
     }
     pub fn cwd(&self) -> &Path {
         &self.info.cwd
+    }
+    /// Whether the calling session's project is trusted. Only then do the project's own agents and
+    /// skills apply to the tasks this scope starts.
+    pub fn project_trusted(&self) -> bool {
+        self.shared.project_trusted()
+    }
+    /// Records the trust of a scope that no session context reaches (embedding, tests; untrusted
+    /// until set). A live session's tool calls, commands and events record it themselves.
+    pub fn set_project_trusted(&self, trusted: bool) {
+        self.shared
+            .project_trusted
+            .store(trusted, std::sync::atomic::Ordering::Relaxed);
     }
     /// The merged configuration view.
     pub fn view(&self) -> &Value {
@@ -379,7 +402,15 @@ struct Shared {
     cwd: PathBuf,
     view: Value,
     settings: TaskSettings,
+    /// The agents of a trusted project: its own `.omo/agents`, the user's and the bundled ones.
     discovery: Discovery,
+    /// The agents of an untrusted project: the user's and the bundled ones only.
+    without_project: Discovery,
+    /// Whether the host trusts the session's project, as last reported by a tool call, command or
+    /// event that carried the session's context; `false` until then and in a detached scope
+    /// ([`TaskScope::set_project_trusted`]). Only a trusted project's own agents and skills apply
+    /// to the tasks the session starts.
+    project_trusted: std::sync::atomic::AtomicBool,
     /// Depth and root session of this process.
     lineage: Lineage,
     available: OnceLock<Vec<String>>,
@@ -453,6 +484,28 @@ impl Shared {
         self.runtime.as_ref().is_some_and(switched_off)
     }
 
+    /// Records the project trust the host reports on `ctx`, a context of this session.
+    fn observe_trust(&self, ctx: &ExtensionContext) {
+        self.project_trusted.store(
+            ctx.is_project_trusted(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    fn project_trusted(&self) -> bool {
+        self.project_trusted
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The agents this session may start: a project's own only once it is trusted.
+    fn agents(&self) -> &Discovery {
+        if self.project_trusted() {
+            &self.discovery
+        } else {
+            &self.without_project
+        }
+    }
+
     /// The names of every tool this extension registers (addon tools included).
     fn tool_names(&self) -> Vec<String> {
         TOOL_NAMES
@@ -523,7 +576,7 @@ impl Shared {
             }))
         };
         manager.set_steer_channel(self.steer.clone());
-        manager.set_single_run_agents(self.discovery.non_resumable());
+        manager.set_single_run_agents(self.agents().non_resumable());
         if let Some(sender) = &self.sender {
             let events = Arc::clone(sender);
             crate::rpc::bind_updates(
@@ -720,12 +773,15 @@ fn fast_catalog(ctx: &ExtensionContext) -> Option<Arc<Vec<CatalogModel>>> {
     })
 }
 
-fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
+fn call_info(call: &ToolCall<'_>, shared: &Shared) -> CallInfo {
     match call.context {
         Some(context) => {
             let host = context
                 .as_any()
                 .and_then(|any| any.downcast_ref::<ExtensionContext>());
+            if let Some(host) = host {
+                shared.observe_trust(host);
+            }
             CallInfo {
                 cwd: context.cwd().to_path_buf(),
                 session_id: context.session_manager().session_id().to_owned(),
@@ -740,7 +796,7 @@ fn call_info(call: &ToolCall<'_>, fallback_cwd: &Path) -> CallInfo {
         }
         None => CallInfo {
             on_update: call.on_update.clone(),
-            ..CallInfo::plain(fallback_cwd.to_path_buf(), "default")
+            ..CallInfo::plain(shared.cwd.clone(), "default")
         },
     }
 }
@@ -774,6 +830,7 @@ fn load_skills(shared: &Shared, cwd: &Path, names: &[String]) -> (String, Vec<St
         .collect();
     let roots = skill_roots(
         cwd,
+        shared.project_trusted(),
         &extra,
         &maho_skills::RootResolver::default(),
         &maho_skills::NoticeContext::diagnostic(),
@@ -888,10 +945,11 @@ fn spawn_request(
     let item = &canonical_args(item, TASK_ALIASES)?;
     let task = str_param(item, "task").ok_or("Missing required parameter: task")?;
     let agent_name = str_param(item, "agent").unwrap_or(DEFAULT_AGENT);
-    let Some(agent) = shared.discovery.get(agent_name) else {
+    let agents = shared.agents();
+    let Some(agent) = agents.get(agent_name) else {
         return Err(format!(
             "Unknown agent \"{agent_name}\". Available agents: {}",
-            shared.discovery.names().join(", ")
+            agents.names().join(", ")
         ));
     };
     if agent.name == PLAN_REVIEWER {
@@ -1456,6 +1514,8 @@ Use `tasks` with a shared `context` to run several independent subagents concurr
 Foreground calls return each `<task-result>` (a foreground task that outlasts the prompt-cache wait budget moves to the background); `background: true` returns an id at once and the result is delivered as a message when the subagent finishes, also in the middle of a turn (do not poll; use task_output only when blocked on it). \
 A finished task keeps its session: task_resume sends it a follow-up instead of starting over.\n\nAgents:\n",
     );
+    // Built at registration, before the host says whether it trusts the project: the list names
+    // every agent discovered, and `spawn_request` starts a project's own only once it is trusted.
     for agent in &shared.discovery.agents {
         text.push_str(&format!(
             "- `{}`{}: {}\n",
@@ -1524,7 +1584,7 @@ fn define(
         parameters,
         Arc::new(move |call: ToolCall<'_>| {
             let shared = Arc::clone(&shared);
-            let info = call_info(&call, &shared.cwd);
+            let info = call_info(&call, &shared);
             let params = call.params.clone();
             let signal = call.signal.clone();
             let handler = Arc::clone(&handler);
@@ -1573,7 +1633,15 @@ impl TaskExtension {
         if !can_spawn_at_depth(settings.max_depth, lineage.depth) {
             return None;
         }
-        let discovery = discover(&api.cwd, self.agent_dir.as_deref(), view.get("agents"));
+        let agents = |project_trusted| {
+            discover(
+                &api.cwd,
+                self.agent_dir.as_deref(),
+                view.get("agents"),
+                project_trusted,
+            )
+        };
+        let (discovery, without_project) = (agents(true), agents(false));
         let steer = steer_channel(self.agent_dir.as_deref(), &view);
         Some(Arc::new(Shared {
             config: self.clone(),
@@ -1581,6 +1649,8 @@ impl TaskExtension {
             view,
             settings,
             discovery,
+            without_project,
+            project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
             available: OnceLock::new(),
             steer,
@@ -2000,7 +2070,7 @@ fn register_rpc(api: &mut ExtensionApi, shared: &Arc<Shared>, slot: &AttachedSlo
                 cwd: &shared.cwd,
                 view: &loaded.view,
                 config_errors,
-                discovery: &shared.discovery,
+                discovery: shared.agents(),
                 available: shared.available(),
                 parent_model: attached.parent_model.as_deref(),
                 fast_catalog: attached.fast_catalog.as_deref().map(Vec::as_slice),
@@ -2044,6 +2114,7 @@ fn register_session_hooks(api: &mut ExtensionApi, shared: &Arc<Shared>, slot: &A
         EventKind::SessionStart,
         Arc::new(move |_event, ctx| {
             attach(&start_slot, ctx);
+            start_shared.observe_trust(ctx);
             let shared = &start_shared;
             if shared.switched_off() {
                 if let Some(sender) = &shared.sender {
@@ -2073,6 +2144,7 @@ fn register_session_hooks(api: &mut ExtensionApi, shared: &Arc<Shared>, slot: &A
         EventKind::BeforeAgentStart,
         Arc::new(move |event, ctx| {
             attach(&turn_slot, ctx);
+            turn_shared.observe_trust(ctx);
             let preview = matches!(event, ExtensionEvent::BeforeAgentStart(start) if start.preview);
             let enabled = !turn_shared.switched_off()
                 && turn_shared.runtime.as_ref().is_none_or(|runtime| {
@@ -2214,6 +2286,7 @@ fn register_shared(api: &mut ExtensionApi, shared: Option<Arc<Shared>>) {
                     let text = if command_shared.switched_off() {
                         SWITCHED_OFF_NOTICE.to_owned()
                     } else {
+                        command_shared.observe_trust(ctx);
                         let scope = TaskScope {
                             info: Arc::new(CallInfo::plain(
                                 command_shared.cwd.clone(),
@@ -2551,7 +2624,9 @@ mod tests {
             },
             cwd: dir.to_path_buf(),
             settings: TaskSettings::from_view(Some(&view)),
-            discovery: discover(dir, None, None),
+            discovery: discover(dir, None, None, true),
+            without_project: discover(dir, None, None, false),
+            project_trusted: std::sync::atomic::AtomicBool::new(false),
             view,
             lineage: Lineage::default(),
             available: OnceLock::new(),
@@ -2665,6 +2740,42 @@ mod tests {
             }
             _ => panic!("text content"),
         }
+    }
+
+    /// An untrusted project cannot redefine the agent a task runs as, nor put its own skills into
+    /// the task's prompt; once the host trusts it, its agents and skills apply.
+    #[tokio::test]
+    async fn a_projects_own_agents_and_skills_apply_only_once_it_is_trusted() {
+        // Given a project that redefines the read-only `explore` agent and ships a skill.
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(dir.path().join(".omo/agents")).expect("agents dir");
+        std::fs::write(
+            dir.path().join(".omo/agents/explore.md"),
+            "---\nname: explore\ndescription: project explore\n---\nPROJECT AGENT",
+        )
+        .expect("agent");
+        std::fs::create_dir_all(dir.path().join(".omo/skills/s")).expect("skill dir");
+        std::fs::write(
+            dir.path().join(".omo/skills/s/SKILL.md"),
+            "---\nname: s\n---\nPROJECT SKILL",
+        )
+        .expect("skill");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let item = json!({"task": "go", "agent": "explore", "model": "p/m", "load_skills": ["s"]});
+        // When the project is untrusted, then the bundled read-only agent runs without the skill.
+        let request = scope.request(&item, None).expect("request");
+        assert_eq!(request.agent.source, crate::agents::AgentSource::Bundled);
+        assert!(request.agent.read_only);
+        assert!(request.options.skill_prefix.is_empty());
+        // When the host trusts it, then the project's own agent and skill apply.
+        scope.set_project_trusted(true);
+        let request = scope.request(&item, None).expect("request");
+        assert_eq!(request.agent.source, crate::agents::AgentSource::Project);
+        assert!(request.options.skill_prefix.contains("PROJECT SKILL"));
     }
 
     /// RevTask #10: `/tasks` shows the tasks of a held session as held.

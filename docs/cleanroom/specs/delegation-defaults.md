@@ -408,8 +408,8 @@ Add a `PROVENANCE`/changelog line where the skill directory keeps one (`assets/o
    called, then a background task with agent `scout` and task text `x` is started.
 2. Given `{"task":"a","prompt":"b"}`, then the call fails naming `task` and `prompt`, and no task
    is started.
-3. Given a skill `demo` under `<cwd>/.omo/skills/demo/SKILL.md` and `load_skills:["demo"]`, then
-   the child's prompt file starts with that skill body followed by the task text; with
+3. Given a skill `demo` under `<cwd>/.omo/skills/demo/SKILL.md` in a trusted project and `load_skills:["demo"]`, then
+   the child's prompt file starts with that skill body followed by the task text; in an untrusted project the project root is not searched, so `demo` counts as missing (project trust gating, 2026-12-11); with
    `load_skills:["missing"]` the task still runs and the result warns about `missing` (owner decision 2026-12-11, see §3.2).
 4. Given `task_summary` of 120 characters and no `description`, then the record description is 80
    characters ending in an ellipsis.
@@ -439,8 +439,8 @@ and creates a team visible with `/team`. Then `/skill:init-deep` on a small repo
 - Shipped as bundled markdown agents next to `task.md`/`scout.md` in
   `crates/maho-task/src/agents/` and listed in `BUNDLED` (`crates/maho-task/src/agents.rs:53`).
   Names are interface facts: `explore`, `librarian`, `plan-consultant`, `plan-reviewer`.
-- Discovery precedence is unchanged (`agents.rs:331`): project `.omo/agents`, then
-  `<agent dir>/agents`, then bundled; the `agents.<name>` config section applies on top
+- Discovery precedence is unchanged (`agents.rs:331`): project `.omo/agents` (only in a trusted
+  project; project trust gating, 2026-12-11), then `<agent dir>/agents`, then bundled; the `agents.<name>` config section applies on top
   (`apply_config`, `agents.rs:227`): `disable: true` removes one, `models`/`reasoning`/`tools`/
   `prompt`/`prompt_append` override as today.
 - New neutral frontmatter field `lane: <lane id>` (§5.2) selects the default model chain; it is
@@ -542,7 +542,8 @@ accordingly.
 3. Given `agents.explore.models: ["x/y"]` in config, the record model is `x/y`; given
    `agents.librarian.disable: true`, `subagent_type:"librarian"` fails with "Unknown agent"
    listing the remaining agents.
-4. Given a project `.omo/agents/explore.md`, it shadows the bundled one.
+4. Given a project `.omo/agents/explore.md`, it shadows the bundled one in a trusted project; in an
+   untrusted project it is ignored and the bundled `explore` runs.
 5. Given `plan-reviewer` with a task naming `.omo/plans/release-notes.md` that exists → spawns; naming none or
    two → fails before spawning.
 6. Given a completed `plan-reviewer` task, `task_resume` is refused; given a completed `explore`

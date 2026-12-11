@@ -35,20 +35,23 @@ impl SkillResolver for DirSkillResolver {
     }
 }
 
-/// The roots `load_skills` searches, in order: `<cwd>/.omo/skills`, `<cwd>/.agents/skills`, the
-/// caller's `extra` roots, then the bundled root from the shared `maho-skills` resolver (validated
-/// `MAHO_SKILLS_ROOT` override with its once-per-process notice, else the executable sibling;
-/// Delta D2). Each root appears once.
+/// The roots `load_skills` searches, in order: `<cwd>/.omo/skills` and `<cwd>/.agents/skills` (the
+/// project's own, searched only when `project_trusted`: an untrusted project's skills must neither
+/// load nor shadow the user's), the caller's `extra` roots, then the bundled root from the shared
+/// `maho-skills` resolver (validated `MAHO_SKILLS_ROOT` override with its once-per-process notice,
+/// else the executable sibling; Delta D2). Each root appears once.
 pub fn skill_roots(
     cwd: &Path,
+    project_trusted: bool,
     extra: &[PathBuf],
     resolver: &maho_skills::RootResolver,
     notices: &maho_skills::NoticeContext<'_>,
 ) -> Vec<PathBuf> {
-    let mut roots = vec![
-        cwd.join(".omo").join("skills"),
-        cwd.join(".agents").join("skills"),
-    ];
+    let mut roots = Vec::new();
+    if project_trusted {
+        roots.push(cwd.join(".omo").join("skills"));
+        roots.push(cwd.join(".agents").join("skills"));
+    }
     roots.extend(extra.iter().cloned());
     roots.extend(resolver.resolve(None, notices));
     let mut seen = std::collections::HashSet::new();
@@ -159,7 +162,7 @@ mod tests {
         let cwd = dir.path().join("work");
         for _ in 0..2 {
             // No extra roots: the bundled root can only come from the resolver.
-            let roots = skill_roots(&cwd, &[], &resolver, &notices);
+            let roots = skill_roots(&cwd, true, &[], &resolver, &notices);
             assert_eq!(roots.last(), Some(&bin.join("skills")), "{roots:?}");
             assert_eq!(
                 roots
@@ -175,5 +178,55 @@ mod tests {
         let logged = logged.lock().expect("log").clone();
         assert_eq!(logged.len(), 1, "{logged:?}");
         assert!(logged[0].contains(maho_skills::SKILLS_ROOT_ENV));
+    }
+
+    /// An untrusted project's skills neither load nor shadow the user's: its `.omo/skills` and
+    /// `.agents/skills` are searched only for a trusted project, and then first.
+    #[test]
+    fn project_skill_roots_are_searched_only_for_a_trusted_project() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let cwd = dir.path().join("work");
+        let user = dir.path().join("user-skills");
+        for (root, body) in [
+            (cwd.join(".omo/skills"), "PROJECT"),
+            (cwd.join(".agents/skills"), "AGENTS"),
+            (user.clone(), "USER"),
+        ] {
+            std::fs::create_dir_all(root.join("s")).expect("mkdir");
+            std::fs::write(
+                root.join("s/SKILL.md"),
+                format!("---\nname: s\n---\n{body}"),
+            )
+            .expect("write");
+        }
+        let resolver = maho_skills::RootResolver {
+            env: std::sync::Arc::new(|_: &str| None::<String>),
+            exe: None,
+            ledger: std::sync::Arc::new(maho_skills::NoticeLedger::default()),
+        };
+        let log = |_: &str| {};
+        let notices = maho_skills::NoticeContext {
+            log: &log,
+            ui: None,
+        };
+        for (trusted, expected) in [(false, "USER"), (true, "PROJECT")] {
+            let roots = skill_roots(
+                &cwd,
+                trusted,
+                std::slice::from_ref(&user),
+                &resolver,
+                &notices,
+            );
+            assert_eq!(
+                roots.contains(&cwd.join(".omo/skills")),
+                trusted,
+                "{roots:?}"
+            );
+            assert_eq!(
+                DirSkillResolver { roots }.resolve("s").as_deref(),
+                Some(expected),
+                "trusted: {trusted}"
+            );
+        }
     }
 }

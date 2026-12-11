@@ -569,6 +569,7 @@ impl Extension for WorkerExtension {
             Arc::new(move |_event, ctx| {
                 let session = ctx.session_manager.session_id().to_owned();
                 let cwd = ctx.cwd.clone();
+                let project_trusted = ctx.is_project_trusted();
                 let start = start.clone();
                 Box::pin(async move {
                     let mut started = false;
@@ -580,6 +581,8 @@ impl Extension for WorkerExtension {
                             maho_task::settings::current_depth(),
                         ) {
                             let scope = TaskScope::detached(tasks, cwd, &session, view);
+                            // Workers start agents of the project only once the host trusts it.
+                            scope.set_project_trusted(project_trusted);
                             let addon = start.addon();
                             // `engine` reattaches a newly created engine itself.
                             let known = lock(&ENGINES)

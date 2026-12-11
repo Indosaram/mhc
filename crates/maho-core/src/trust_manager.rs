@@ -56,13 +56,15 @@ pub struct ProjectTrustOption {
     pub saved_path: Option<String>,
 }
 
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 9] = [
+pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 10] = [
     "settings.json",
     // A project MCP config declares servers that mhc starts.
     "mcp.json",
     // A project LSP config maps file extensions to servers that may be looked up in the
     // checkout's `node_modules/.bin`, so it must not make a project trusted by default.
     "lsp-client.json",
+    // A project `loop.md` is sent as a user message on every `/loop` tick.
+    "loop.md",
     "extensions",
     "skills",
     "prompts",
@@ -311,7 +313,8 @@ pub fn project_agents_skill_dirs(cwd: &str, home_dir: Option<&str>) -> Vec<Strin
 
 /// True when cwd has project-local resources that must be gated by project trust: resources in the
 /// project config folder (and the legacy `.pi` one), Claude Code commands, skills and MCP files, and,
-/// in cwd or a parent folder, `.agents/skills` or a `node_modules/.bin` directory.
+/// in cwd or a parent folder, `.agents/skills`, the config folder's `agents` (project agent
+/// definitions) or a `node_modules/.bin` directory.
 pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) -> bool {
     let home = home_dir
         .map(str::to_owned)
@@ -361,6 +364,19 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
             .to_string_lossy()
             .into_owned();
         if agents_skills_dir != user_agents_skills_dir && Path::new(&agents_skills_dir).exists() {
+            return true;
+        }
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): senpi has
+        // no project agent definitions. mhc's task tool reads the nearest `<config dir>/agents` of
+        // cwd or a parent folder, and an agent's tool list and prompt decide what a delegated agent
+        // may do, so such a folder needs a trust decision too. In the home directory it is the
+        // user's own, not a project's.
+        if current_dir != home_dir
+            && Path::new(&current_dir)
+                .join(&config_dir)
+                .join("agents")
+                .is_dir()
+        {
             return true;
         }
         // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream
@@ -1050,6 +1066,41 @@ mod tests {
         // The user's own ~/.claude in the home directory is not a project resource
         std::fs::create_dir_all(tmp.path().join(".claude/commands")).expect("mkdir");
         assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+    }
+
+    #[test]
+    fn project_agents_and_a_loop_file_require_trust() {
+        // Given a folder below a repository root and a home directory outside it, none holding a
+        // resource that needs trust
+        let tmp = crate::test_support::isolated_tempdir();
+        let home_path = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        let work = repo.join("src");
+        std::fs::create_dir_all(&home_path).expect("mkdir");
+        std::fs::create_dir_all(&work).expect("mkdir");
+        let home = home_path.to_string_lossy().into_owned();
+        let cwd = work.to_string_lossy().into_owned();
+        let config_dir = config_dir_name();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // When a parent folder defines agents, then the project needs trust
+        std::fs::create_dir_all(repo.join(&config_dir).join("agents")).expect("mkdir");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+        std::fs::remove_dir_all(repo.join(&config_dir)).expect("remove");
+
+        // The agents of the home directory itself are the user's own
+        let below_home = home_path.join("proj");
+        std::fs::create_dir_all(&below_home).expect("mkdir");
+        std::fs::create_dir_all(home_path.join(&config_dir).join("agents")).expect("mkdir");
+        assert!(!has_trust_requiring_project_resources(
+            &below_home.to_string_lossy(),
+            Some(&home)
+        ));
+
+        // When the folder holds a loop file, then the project needs trust
+        std::fs::create_dir_all(work.join(&config_dir)).expect("mkdir");
+        std::fs::write(work.join(&config_dir).join("loop.md"), "tasks").expect("write");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
     }
 
     #[test]
