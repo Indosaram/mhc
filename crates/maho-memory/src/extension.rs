@@ -1137,11 +1137,7 @@ impl MemoryExtension {
             }
         }
         register_memory_commands(api, &engine, &sender, self.sessions_dir.clone());
-        let summary_engine = Arc::clone(&engine);
-        maho_doctor::register_extra_lines(
-            "memory",
-            Arc::new(move |_cwd: &Path| vec![summary_engine.doctor_summary()]),
-        );
+        register_doctor_summary(&engine);
         let command = Arc::new(MemoryCommand {
             memory: Arc::clone(&memory),
             engine: Arc::clone(&engine),
@@ -1607,6 +1603,40 @@ fn send_delivery(advisor: &Advisor, sender: &ExtensionApi, delivery: &Delivery) 
     }
 }
 
+/// The engines of this process's sessions for the built-in `/doctor` line. The registry of
+/// `/doctor` sources is process-wide, so it must neither keep a closed session's engine alive nor
+/// stop working when the engine that registered last goes away.
+static DOCTOR_ENGINES: Mutex<Vec<std::sync::Weak<Engine>>> = Mutex::new(Vec::new());
+
+fn register_doctor_summary(engine: &Arc<Engine>) {
+    {
+        let mut engines = DOCTOR_ENGINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engines.retain(|weak| weak.strong_count() > 0);
+        engines.push(Arc::downgrade(engine));
+    }
+    maho_doctor::register_extra_lines("memory", Arc::new(doctor_lines));
+}
+
+/// The `/doctor` memory line for the session running in `cwd`.
+fn doctor_lines(cwd: &Path) -> Vec<String> {
+    let engine = live_engine(
+        &DOCTOR_ENGINES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    engine
+        .map(|engine| engine.doctor_summary(cwd))
+        .into_iter()
+        .collect()
+}
+
+/// The newest engine of `engines` that is still alive.
+fn live_engine(engines: &[std::sync::Weak<Engine>]) -> Option<Arc<Engine>> {
+    engines.iter().rev().find_map(std::sync::Weak::upgrade)
+}
+
 /// Start the advisor's helper for this session when it may wake (`memory-surface.md` §6.3).
 fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionContext) {
     let session = ctx.session_manager.session_id().to_owned();
@@ -2031,5 +2061,22 @@ mod tests {
         assert!(people_enabled(
             &json!({"memory": {"people": {"enabled": true}}})
         ));
+    }
+
+    /// Given the engines of two sessions, when the newer session closes, then the `/doctor` line
+    /// comes from the engine still alive and the closed one is not kept alive by the registry.
+    #[test]
+    fn the_doctor_line_holds_engines_weakly() {
+        let dir = tempfile::tempdir().expect("dir");
+        let older = Arc::new(Engine::new(&dir.path().join("a"), &json!({})));
+        let newer = Arc::new(Engine::new(&dir.path().join("b"), &json!({})));
+        let engines = vec![Arc::downgrade(&older), Arc::downgrade(&newer)];
+        assert!(live_engine(&engines).is_some_and(|engine| Arc::ptr_eq(&engine, &newer)));
+        let closed = Arc::downgrade(&newer);
+        drop(newer);
+        assert!(closed.upgrade().is_none());
+        assert!(live_engine(&engines).is_some_and(|engine| Arc::ptr_eq(&engine, &older)));
+        drop(older);
+        assert!(live_engine(&engines).is_none());
     }
 }

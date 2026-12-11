@@ -980,8 +980,9 @@ impl Engine {
         self.facts_model(ctx, config)
     }
 
-    /// The one-line memory summary of the built-in `/doctor` for this directory's identity.
-    pub fn doctor_summary(&self) -> String {
+    /// The one-line memory summary of the built-in `/doctor` for the identity of `cwd`, the
+    /// working directory of the session that runs `/doctor` (not necessarily this engine's).
+    pub fn doctor_summary(&self, cwd: &Path) -> String {
         if let Some(reason) = &self.off_reason {
             return if reason.is_empty() {
                 "memory: off inside a memory lane".to_owned()
@@ -989,11 +990,28 @@ impl Engine {
                 format!("memory: off ({reason})")
             };
         }
-        let identity = identity_for(&self.view, &self.cwd);
-        let store = MemoryStore::new(&self.root, &identity);
-        let config = EngineConfig::for_identity(&self.view, &identity);
+        let view = if cwd == self.cwd {
+            self.view.clone()
+        } else {
+            crate::engine::load_engine_view(cwd, &maho_config::process_env())
+        };
+        let (store, config) = self.doctor_store(cwd, &view);
         crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
             .summary_line()
+    }
+
+    /// The store and config `/doctor` summarises for `cwd` under `view`.
+    fn doctor_store(&self, cwd: &Path, view: &Value) -> (MemoryStore, EngineConfig) {
+        let root = if cwd == self.cwd {
+            self.root.clone()
+        } else {
+            crate::identity_layout::resolve_memory_root(&process_env(), cwd)
+        };
+        let identity = identity_for(view, cwd);
+        (
+            MemoryStore::new(&root, &identity),
+            EngineConfig::for_identity(view, &identity),
+        )
     }
 
     fn request_on(
@@ -1390,6 +1408,19 @@ pub async fn run_lane_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Given an engine created for one directory, when `/doctor` runs in a session of another
+    /// directory, then the summary is about that other directory's store.
+    #[test]
+    fn the_doctor_summary_reads_the_store_of_the_asked_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        let view = serde_json::json!({});
+        let engine = Engine::new(&second, &view);
+        let (store, _) = engine.doctor_store(&first, &view);
+        assert_eq!(store.identity, identity_for(&view, &first));
+        assert_ne!(store.identity, identity_for(&view, &second));
+    }
 
     fn entries() -> Vec<Value> {
         vec![
