@@ -12,6 +12,7 @@ use maho_ext_api::{CustomMessage, ToolContent};
 use serde_json::{Value, json};
 
 use crate::engine::MemoryStore;
+use crate::git_layout::resolve_from;
 
 /// The hidden steer message listing a touched project's notes (an interface fact).
 pub const PROJECT_MESSAGE_TYPE: &str = "omo-memory:project";
@@ -103,7 +104,7 @@ pub fn touched_project(
     let through_link = links.iter().find_map(|(link, target)| {
         dir.strip_prefix(link)
             .ok()
-            .map(|rest| (target.join(rest), target.clone()))
+            .map(|rest| (resolve_from(target, rest), target.clone()))
             .or_else(|| {
                 dir.starts_with(target)
                     .then(|| (dir.clone(), target.clone()))

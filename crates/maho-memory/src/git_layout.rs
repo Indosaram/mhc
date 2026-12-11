@@ -111,7 +111,9 @@ fn from_pointer_file(
         return None;
     }
     let (root, slug) = main_working_tree(&resolve_from(&admin, Path::new(&common)), probe)?;
-    let hash_source = root.join(subpath);
+    // `resolve_from` and not `join`: joining an empty subpath appends a separator, which would give the
+    // main checkout's root a different hash than the same directory reached directly.
+    let hash_source = resolve_from(&root, subpath);
     let slug_source = if subpath.as_os_str().is_empty() {
         slug
     } else {
