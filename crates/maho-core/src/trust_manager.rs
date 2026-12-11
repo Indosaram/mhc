@@ -56,8 +56,11 @@ pub struct ProjectTrustOption {
     pub saved_path: Option<String>,
 }
 
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 7] = [
+pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 8] = [
     "settings.json",
+    // A project LSP config maps file extensions to servers that may be looked up in the
+    // checkout's `node_modules/.bin`, so it must not make a project trusted by default.
+    "lsp-client.json",
     "extensions",
     "skills",
     "prompts",
@@ -321,6 +324,14 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
     if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
         .iter()
         .any(|entry| Path::new(&config_dir).join(entry).exists())
+    {
+        return true;
+    }
+    // maho-lsp also reads the legacy `.pi/lsp-client.json`.
+    if Path::new(&current_dir)
+        .join(".pi")
+        .join("lsp-client.json")
+        .exists()
     {
         return true;
     }
@@ -843,6 +854,26 @@ mod tests {
 
         std::fs::create_dir_all(std::path::Path::new(&cwd).join(".agents/skills")).expect("mkdir");
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    // RevSecurity #3: a project whose only config is an LSP remap (plus a planted
+    // `node_modules/.bin` server) must not be trusted by default.
+    #[test]
+    fn a_project_lsp_config_requires_trust() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
+        std::fs::write(project.join("node_modules/.bin/zls"), "").expect("write");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for dir in [".omo", ".pi"] {
+            std::fs::create_dir_all(project.join(dir)).expect("mkdir");
+            std::fs::write(project.join(dir).join("lsp-client.json"), "{}").expect("write");
+            assert!(has_trust_requiring_project_resources(&cwd, Some(&home)), "{dir}");
+            std::fs::remove_dir_all(project.join(dir)).expect("remove");
+        }
     }
 
     #[test]
