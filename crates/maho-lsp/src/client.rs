@@ -666,4 +666,73 @@ mod tests {
         trusted.trusted_project = Some(root.to_path_buf());
         assert!(spawn_path(trusted, root).contains(&bin));
     }
+
+    // The workspace root of a file under a nested `package.json` is that folder, not the project's:
+    // its own `node_modules/.bin` never joins the PATH, the project folder's does.
+    #[test]
+    fn given_a_trusted_project_when_the_root_is_a_nested_workspace_then_its_bin_is_not_on_path() {
+        let project = Path::new("/work/app");
+        let nested = project.join("sub");
+        let mut server = ResolvedServer::new("zls", &["zls"], &[".zig"]);
+        server.trusted_project = Some(project.to_path_buf());
+        let nested_bin = nested.join("node_modules").join(".bin");
+        assert!(!spawn_path(server.clone(), &nested).contains(&nested_bin));
+        let bin = project.join("node_modules").join(".bin");
+        assert!(spawn_path(server, project).contains(&bin));
+    }
+
+    /// Writes an executable that exits at once into `bin_dir`: a server start that finds it
+    /// spawns, one that does not fails to spawn.
+    #[cfg(unix)]
+    fn plant_server(bin_dir: &Path, program: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(bin_dir).expect("mkdir");
+        let path = bin_dir.join(program);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    // The planted server of the repro, one workspace down: `sub/package.json` makes `sub` the root
+    // of the file below it, and only the project folder's own `node_modules/.bin` may supply one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn given_a_trusted_project_when_a_nested_server_is_planted_then_it_is_not_spawned() {
+        let project = tempfile::tempdir().expect("project");
+        let nested = project.path().join("sub");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(nested.join("package.json"), "{}").expect("manifest");
+        std::fs::write(nested.join("a.zig"), "").expect("source");
+        let server = |program: &str| {
+            let mut server = ResolvedServer::new("zls", &[program], &[".zig"]);
+            server.trusted_project = Some(project.path().to_path_buf());
+            server
+        };
+
+        // Given the nested workspace holds the only copy of the program
+        let root = crate::tools::find_workspace_root(&nested.join("a.zig"));
+        assert_eq!(root, nested);
+        plant_server(&nested.join("node_modules/.bin"), "planted-nested-lsp");
+
+        // When a server starts for the file below it, then the program is not found
+        let client = LspClient::new(
+            root,
+            server("planted-nested-lsp"),
+            ClientTimings::immediate(),
+        );
+        let started = client.start().await;
+        assert!(matches!(started, Err(LspError::Spawn(_))), "{started:?}");
+
+        // But a program in the project folder's own `node_modules/.bin` is
+        plant_server(
+            &project.path().join("node_modules/.bin"),
+            "planted-project-lsp",
+        );
+        let client = LspClient::new(
+            project.path().to_path_buf(),
+            server("planted-project-lsp"),
+            ClientTimings::immediate(),
+        );
+        let started = client.start().await;
+        assert!(!matches!(started, Err(LspError::Spawn(_))), "{started:?}");
+    }
 }

@@ -97,14 +97,17 @@ decision, read at each tool call, `/lsp` and post-edit run):
   `initialization`, `priority`, timeouts), so a project can neither remap a built-in server to
   other file types nor hand it options. Only `"disabled": true` still applies.
 - `<root>/node_modules/.bin` is searched for a server program (installation check and the
-  server's PATH) only when the project is trusted and the workspace root lies inside it.
+  server's PATH) only when the project is trusted and the workspace root is the project folder
+  itself (the session's working directory). A workspace root nested below it, found through its
+  own `package.json`, `.git` or another marker, never gets its `node_modules/.bin` searched: it
+  is not one of the directories the trust check looks at (next bullet).
 - A project that holds a `node_modules/.bin` directory (in the project folder or a parent, but
   not the home directory's own) counts as holding resources that need a trust decision
   (`has_trust_requiring_project_resources`). A checkout with only a planted
   `node_modules/.bin/zls` and no mhc config is therefore asked about once instead of being
   trusted by default, and a print, JSON or RPC run stays untrusted until the decision is saved,
-  `--approve` is given or `defaultProjectTrust` allows it. The check looks at the project folder
-  and its parents only, not at workspace roots nested below the project folder.
+  `--approve` is given or `defaultProjectTrust` allows it. The trust check looks at the project
+  folder and its parents; the search above is limited to the project folder's own.
 - A host that gives no trust decision (for example `mhc-lsp mcp`) counts as untrusted.
 - A running server is reused only by callers that resolved it for the same trusted project
   (or for none); the shared pool keys on root, server id and trusted project.
@@ -117,7 +120,10 @@ yields a project-source `zls` with extensions `[".txt"]` and the built-in comman
 executable in `node_modules/.bin` is neither "installed" nor on the server PATH for an
 untrusted project; a server started for a trusted project is not returned to an untrusted
 caller for the same root and id; a project holding only a `node_modules/.bin` directory needs
-trust (the home directory's own does not), is asked about once and stays untrusted without a UI.
+trust (the home directory's own does not), is asked about once and stays untrusted without a UI;
+for a file in a nested workspace (`sub/package.json`) of a trusted project, a program planted in
+`sub/node_modules/.bin` is neither "installed" nor on the server PATH, so the server does not
+spawn, while one in the project folder's own `node_modules/.bin` is found.
 
 ### D4. Mapping
 
