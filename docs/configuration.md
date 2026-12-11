@@ -80,6 +80,9 @@ receipts and skill pointers. Core tools (task, memory, LSP, skills, MCP) stay on
 | `--omo-senpi-ulw-execute-continuation-disabled`, `--omo-senpi-start-work-continuation-disabled` | automatic continuation of an open ulw-execute plan (`.omo/boulder.json`) | `--ulw-execute-continuation-disabled` |
 | `--omo-senpi-claim-receipt-disabled` | the claim-receipt check | `--claim-receipt-disabled` |
 | `--omo-senpi-skill-pointers-disabled` | the `ulw plan` / `ulw loop` / `ulw research` skill hints | `--skill-pointers-disabled` |
+| `--omo-senpi-init-deep-advisor-disabled` | the session-start offer to run `/init-deep` | - |
+| `--omo-senpi-onboarding-disabled` | the onboarding tour | - |
+| `--omo-senpi-fallback-architect-disabled` | the hint that points at the `architect` category after a refusal fallback | - |
 | any other `--omo-senpi-<name>-disabled` | nothing; a notice says the flag has no effect | - |
 
 `--omo-senpi-claim-receipt-nudge` (alias of `--claim-receipt-nudge`) shows a notice when an answer

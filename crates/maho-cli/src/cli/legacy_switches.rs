@@ -2,8 +2,9 @@
 //!
 //! Scripts written for the OmO build pass `--maho-omo-disabled` and
 //! `--omo-senpi-<component>-disabled`. They are registered here as hidden flags so the command
-//! line still parses. The workflow components read their own aliases; every other name is accepted
-//! and inert, with one notice per process saying so.
+//! line still parses. The workflow components read their own aliases. Three names are the real
+//! switches of their own extensions, which register them (hidden), so they are not registered here
+//! again. Every other name is accepted and inert, with one notice per process saying so.
 
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionHandler,
@@ -62,18 +63,40 @@ pub const EFFECTIVE_COMPONENTS: [&str; 6] = [
     "claim-receipt",
     "skill-pointers",
 ];
+/// Legacy names another extension owns and registers itself: the init-deep advisor, the onboarding
+/// tour and the fallback-architect hint. They are effective and never registered twice.
+pub const OWNED_ELSEWHERE: [&str; 3] = [
+    maho_context_files::advisor::DISABLE_FLAG,
+    maho_onboarding::tour::text::DISABLE_FLAG,
+    maho_model_select::fallback_architect::DISABLE_FLAG,
+];
 const LAYER: &str = "the ultrawork engine, ulw-loop and ulw-execute continuation, claim receipts and skill pointers";
 
 pub fn legacy_flag(component: &str) -> String {
     format!("omo-senpi-{component}-disabled")
 }
 
+fn owned_elsewhere(flag: &str) -> bool {
+    OWNED_ELSEWHERE.contains(&flag)
+}
+
 /// Every hidden flag this extension registers.
 pub fn legacy_flags() -> Vec<String> {
     let mut flags = vec![GLOBAL_DISABLE_FLAG.to_owned()];
-    flags.extend(LEGACY_COMPONENTS.iter().map(|name| legacy_flag(name)));
+    flags.extend(
+        LEGACY_COMPONENTS
+            .iter()
+            .map(|name| legacy_flag(name))
+            .filter(|flag| !owned_elsewhere(flag)),
+    );
     flags.push(legacy_flag(START_WORK_COMPONENT));
     flags
+}
+
+/// Whether `name` is one of the legacy switches, registered here or by its owner. They are all
+/// booleans, which the argv parser needs to know before any extension loads.
+pub fn is_legacy_flag(name: &str) -> bool {
+    owned_elsewhere(name) || legacy_flags().iter().any(|flag| flag == name)
 }
 
 /// The inert legacy flags that are set to `true`.
@@ -82,6 +105,7 @@ pub fn inert_flags_set(runtime: &ExtensionRuntime) -> Vec<String> {
         .iter()
         .filter(|name| !EFFECTIVE_COMPONENTS.contains(name))
         .map(|name| legacy_flag(name))
+        .filter(|flag| !owned_elsewhere(flag))
         .filter(|flag| matches!(runtime.get_flag(flag), Some(FlagValue::Boolean(true))))
         .collect()
 }
@@ -180,7 +204,10 @@ mod tests {
             .iter()
             .map(|flag| flag.name.as_str())
             .collect();
-        assert_eq!(names.len(), LEGACY_COMPONENTS.len() + 2);
+        assert_eq!(
+            names.len(),
+            LEGACY_COMPONENTS.len() + 2 - OWNED_ELSEWHERE.len()
+        );
         assert!(names.contains(&"maho-omo-disabled"));
         assert!(names.contains(&"omo-senpi-lsp-disabled"));
         assert!(names.contains(&"omo-senpi-start-work-continuation-disabled"));
@@ -199,6 +226,41 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert!(first[0].contains("--omo-senpi-thread-disabled"));
         assert!(due_notices(&api.runtime).is_empty());
+    }
+
+    #[test]
+    fn switches_owned_by_other_extensions_are_neither_registered_here_nor_called_inert() {
+        // Given the legacy switches registered and all three owned switches set
+        let mut api = api();
+        LegacySwitches.register(&mut api);
+        for flag in OWNED_ELSEWHERE {
+            api.runtime.set_flag(flag, FlagValue::Boolean(true));
+        }
+        // When the registry and the notices are read
+        let registered: Vec<&str> = api
+            .registered
+            .flags
+            .iter()
+            .map(|flag| flag.name.as_str())
+            .collect();
+        let notices = due_notices(&api.runtime);
+        // Then none of them is registered twice and none is reported as having no effect
+        for flag in OWNED_ELSEWHERE {
+            assert!(!registered.contains(&flag), "{flag} registered twice");
+            assert!(
+                !notices.iter().any(|notice| notice.contains(flag)),
+                "{flag} reported inert: {notices:?}"
+            );
+            assert!(is_legacy_flag(flag));
+        }
+        assert_eq!(
+            OWNED_ELSEWHERE.map(str::to_owned),
+            [
+                legacy_flag("init-deep-advisor"),
+                legacy_flag("onboarding"),
+                legacy_flag("fallback-architect"),
+            ]
+        );
     }
 
     #[test]

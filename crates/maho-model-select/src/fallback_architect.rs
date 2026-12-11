@@ -282,7 +282,8 @@ fn model_ref(model: &maho_ext_api::Model) -> String {
 
 impl Extension for FallbackArchitectExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        api.register_flag(
+        // A legacy OmO switch name: accepted on the command line, never advertised.
+        api.register_flag_hidden(
             DISABLE_FLAG,
             FlagType::Boolean {
                 default: Some(false),
