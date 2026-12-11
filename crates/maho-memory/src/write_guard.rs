@@ -374,16 +374,28 @@ pub fn filesystem_policy(role: Arc<SessionRole>, roots: Vec<PathBuf>) -> Filesys
     }
 }
 
+/// The `/memory` subcommands that only read (a bare `/memory` reads too). `doctor` reads unless it
+/// is asked to `--fix`.
+pub const READ_ONLY_MEMORY_SUBCOMMANDS: &[&str] =
+    &["view", "status", "stats", "engine", "search", "doctor"];
+
+/// Whether `/memory <args>` only reads memory: the one allowlist both the memory extension and the
+/// host command gate (`maho-cli` `session_role_policy`) apply to a recall-only session.
+pub fn memory_command_is_read_only(args: &str) -> bool {
+    let mut words = args.split_whitespace();
+    match words.next() {
+        None => true,
+        Some("doctor") => !words.any(|word| word == "--fix"),
+        Some(first) => READ_ONLY_MEMORY_SUBCOMMANDS.contains(&first),
+    }
+}
+
 /// Why one of the memory extension's own commands is refused, or `None` when it may run. `/memory`
-/// keeps its read-only forms (`view`, `status`, `engine`, `search` and `doctor`, whose `--fix` asks
-/// [`write_refusal`] itself); `/reflect` and `/dream` change memory and are refused outright. An
-/// effect-denied session runs every memory command.
+/// keeps its read-only forms ([`memory_command_is_read_only`]); `/reflect` and `/dream` change
+/// memory and are refused outright. An effect-denied session runs every memory command.
 pub fn memory_command_refusal(role: &SessionRole, command: &str, args: &str) -> Option<String> {
     let refused = match command {
-        "memory" => !matches!(
-            args.split_whitespace().next(),
-            None | Some("view" | "status" | "stats" | "engine" | "search" | "doctor")
-        ),
+        "memory" => !memory_command_is_read_only(args),
         "reflect" | "dream" => true,
         _ => false,
     };
@@ -762,6 +774,8 @@ mod tests {
             "prune",
             "import-legacy --dry-run",
             "unlock .git/index.lock",
+            "doctor --fix",
+            "doctor --json --fix --dry-run",
             "bogus",
         ] {
             let reason = memory_command_refusal(&recall_only, "memory", args).expect(args);

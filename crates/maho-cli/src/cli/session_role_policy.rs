@@ -13,7 +13,9 @@ use maho_core::agent_session::ExtensionCommandGate;
 /// The role sets and their one matching rule live in `maho_memory::write_guard`, shared with the
 /// memory extension's own tool-call guard.
 pub use maho_memory::write_guard::{EFFECT_TOOLS, is_effect_tool, is_memory_write_tool};
-use maho_memory::write_guard::{effect_exclusions, memory_write_exclusions};
+use maho_memory::write_guard::{
+    effect_exclusions, memory_command_is_read_only, memory_write_exclusions,
+};
 use maho_rpc::rpc_input_validation::{
     EFFECT_TOOLS_CONTEXT_KEY, EFFECT_TOOLS_DENY, MEMORY_WRITE_CONTEXT_KEY, MEMORY_WRITE_DENY,
     TOOLS_EXCLUDE_CONTEXT_KEY, parse_tools_exclude, session_policy_error,
@@ -370,10 +372,7 @@ pub fn command_refusal(
         && match name {
             "tasks" | "history" | "rules" => true,
             "hooks" => matches!(first, None | Some("list" | "diagnostics")),
-            "memory" => {
-                !memory_write_denied
-                    || matches!(first, None | Some("status" | "stats" | "engine" | "search"))
-            }
+            "memory" => !memory_write_denied || memory_command_is_read_only(args),
             "reflect" | "dream" => !memory_write_denied,
             _ => false,
         };
@@ -756,6 +755,9 @@ mod tests {
             ("memory", "search x"),
             ("memory", ""),
             ("memory", "status"),
+            ("memory", "view"),
+            ("memory", "doctor"),
+            ("memory", "doctor --json"),
             ("tasks", "anything"),
             ("history", ""),
             ("rules", "x"),
@@ -767,6 +769,8 @@ mod tests {
         }
         for (name, args) in [
             ("memory", "prune"),
+            ("memory", "doctor --fix"),
+            ("memory", "forget m1"),
             ("reflect", ""),
             ("todo", "export /tmp/x"),
             ("unknown", ""),
