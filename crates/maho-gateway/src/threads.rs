@@ -4,12 +4,12 @@
 
 use crate::control::{ControlAction, ControlRecord, ControlReply, ReasoningScope};
 use crate::relay;
-use crate::store::{Delivery, Endpoint, Mode, Sender, Store, valid_id, write_atomic};
+use crate::store::{Delivery, Endpoint, Mode, Sender, Store, open_locked, valid_id, write_atomic};
 use crate::tools::ToolOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -474,15 +474,26 @@ fn ledger_path(env: &ThreadEnv, tool: &str, key: &str) -> Option<PathBuf> {
     })
 }
 
-fn ledger_lookup(env: &ThreadEnv, tool: &str, key: &str) -> Option<ToolOutcome> {
-    let record: Value =
-        serde_json::from_slice(&std::fs::read(ledger_path(env, tool, key)?).ok()?).ok()?;
+/// What the ledger says about a call carrying an idempotency key.
+enum LedgerClaim {
+    /// This call owns the key and must record its outcome in the ledger file (if any).
+    Run(Option<PathBuf>),
+    /// A call with this key already succeeded inside the window.
+    Replay(ToolOutcome),
+    /// A call with this key is still running.
+    Busy,
+}
+
+/// The record in `text` when it belongs to `key` and is still inside the window.
+fn live_record(text: &str, key: &str) -> Option<Value> {
+    let record: Value = serde_json::from_str(text).ok()?;
     let at = record.get("at_ms")?.as_i64()?;
-    if chrono::Utc::now().timestamp_millis() - at > IDEMPOTENCY_WINDOW_MS
-        || record.get("key")?.as_str()? != key
-    {
-        return None;
-    }
+    (chrono::Utc::now().timestamp_millis() - at <= IDEMPOTENCY_WINDOW_MS
+        && record.get("key")?.as_str()? == key)
+        .then_some(record)
+}
+
+fn replay(record: &Value) -> Option<ToolOutcome> {
     Some(ToolOutcome {
         text: record.get("text")?.as_str()?.to_owned(),
         details: record.get("details")?.clone(),
@@ -490,18 +501,84 @@ fn ledger_lookup(env: &ThreadEnv, tool: &str, key: &str) -> Option<ToolOutcome> 
     })
 }
 
-fn ledger_store(env: &ThreadEnv, tool: &str, key: &str, outcome: &ToolOutcome) {
-    let Some(path) = ledger_path(env, tool, key) else {
+fn rewrite(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Removes ledger records not touched for longer than the window.
+fn prune_ledger(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let record = json!({
-        "key": key,
-        "at_ms": chrono::Utc::now().timestamp_millis(),
-        "text": outcome.text,
-        "details": outcome.details,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&record) {
-        let _ = write_atomic(&path, &bytes);
+    let window = Duration::from_millis(u64::try_from(IDEMPOTENCY_WINDOW_MS).unwrap_or(u64::MAX));
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > window);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Decides, under the OS lock of the key's ledger file, whether this call runs: a fresh claim is
+/// written before the lock is released, so a concurrent call with the same key (in this or
+/// another process) sees it and does not act a second time.
+fn ledger_claim(env: &ThreadEnv, tool: &str, key: &str) -> Outcome<LedgerClaim> {
+    let Some(path) = ledger_path(env, tool, key) else {
+        return Ok(LedgerClaim::Run(None));
+    };
+    if let Some(dir) = path.parent() {
+        prune_ledger(dir);
+    }
+    let claim = || -> std::io::Result<LedgerClaim> {
+        let mut file = open_locked(&path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        if let Some(record) = live_record(&text, key) {
+            if record.get("pending").and_then(Value::as_bool) == Some(true) {
+                return Ok(LedgerClaim::Busy);
+            }
+            if let Some(outcome) = replay(&record) {
+                return Ok(LedgerClaim::Replay(outcome));
+            }
+        }
+        let pending = json!({
+            "key": key,
+            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "pending": true,
+        });
+        rewrite(&mut file, pending.to_string().as_bytes())?;
+        Ok(LedgerClaim::Run(Some(path.clone())))
+    };
+    claim().map_err(|error| io(format!("cannot use the idempotency ledger: {error}")))
+}
+
+/// Records the outcome of a claimed call: a success is replayed to later calls with the key, a
+/// failure clears the claim so the key can be retried.
+fn ledger_finish(path: &Path, key: &str, outcome: &ToolOutcome) {
+    let record = if outcome.is_error {
+        String::new()
+    } else {
+        json!({
+            "key": key,
+            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "text": outcome.text,
+            "details": outcome.details,
+        })
+        .to_string()
+    };
+    let written = open_locked(path).and_then(|mut file| rewrite(&mut file, record.as_bytes()));
+    if let Err(error) = written {
+        maho_ext_api::diagnostic(&format!(
+            "gateway: cannot record the idempotency key outcome: {error}"
+        ));
     }
 }
 
@@ -509,11 +586,21 @@ fn ledger_store(env: &ThreadEnv, tool: &str, key: &str, outcome: &ToolOutcome) {
 /// caller within ten minutes returns the first successful result without acting again.
 pub async fn run(env: &ThreadEnv, tool: &str, params: &Value) -> ToolOutcome {
     let key = text_param(params, "idempotency_key").map(str::to_owned);
-    if let Some(key) = &key
-        && let Some(previous) = ledger_lookup(env, tool, key)
-    {
-        return previous;
-    }
+    let ledger = match &key {
+        None => None,
+        Some(key) => match ledger_claim(env, tool, key) {
+            Ok(LedgerClaim::Run(path)) => path,
+            Ok(LedgerClaim::Replay(previous)) => return previous,
+            Ok(LedgerClaim::Busy) => {
+                return fail(
+                    "in_progress",
+                    "a call with this idempotency_key is still running; retry after it finishes",
+                    Value::Null,
+                );
+            }
+            Err(error) => return error,
+        },
+    };
     let outcome = match tool {
         "thread_list" => list(env, params),
         "thread_read" => read(env, params).await,
@@ -539,10 +626,8 @@ pub async fn run(env: &ThreadEnv, tool: &str, params: &Value) -> ToolOutcome {
         )),
     }
     .unwrap_or_else(|error| error);
-    if let Some(key) = &key
-        && !outcome.is_error
-    {
-        ledger_store(env, tool, key, &outcome);
+    if let (Some(path), Some(key)) = (&ledger, &key) {
+        ledger_finish(path, key, &outcome);
     }
     outcome
 }
