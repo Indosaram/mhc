@@ -59,10 +59,13 @@ pub trait ProjectTrustContext: Send + Sync {
 }
 
 pub fn format_project_trust_prompt(cwd: &str) -> String {
+    // SAFETY-DIVERGENCE(packages/coding-agent/src/core/project-trust.ts): upstream's prompt stops after the
+    // project extensions; mhc appends one line naming what else trust unlocks here: project config, MCP
+    // servers and programs in `node_modules/.bin` (`TRUST-PROMPT`).
     format!(
-        "Trust project folder?\n{cwd}\n\nThis allows {} to load {} settings and resources, install missing project packages, and execute project extensions.",
-        app_name(),
-        config_dir_name()
+        "Trust project folder?\n{cwd}\n\nThis allows {app} to load {config} settings and resources, install missing project packages, and execute project extensions.\nIn {app}, trust also unlocks project config, MCP servers and programs in node_modules/.bin.",
+        app = app_name(),
+        config = config_dir_name()
     )
 }
 
