@@ -11,6 +11,7 @@ use maho_ai::types::{
 };
 use maho_ai::utils::lazy::setup_error_message;
 use mhc_fx_wasm::{FxEngineHost, FxEngineOptions, compute_excluded_tools};
+#[cfg(unix)]
 use mhc_hand::{HandConfig, HandExecutor};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -36,6 +37,7 @@ fn tool_call_block(id: &str, name: &str, args: Value) -> ContentBlock {
     })
 }
 
+#[cfg(unix)]
 fn scripted_stream_fn() -> StreamFn {
     let step = Arc::new(AtomicUsize::new(0));
     Arc::new(move |model, _context, _opts| {
@@ -191,6 +193,7 @@ fn decision_and_ingest_contexts_exclude_all_effect_tools() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn conversation_work_tool_and_lane_hand_relay_execute_end_to_end() {
     let sandbox_dir = tempfile::tempdir().expect("tempdir");
