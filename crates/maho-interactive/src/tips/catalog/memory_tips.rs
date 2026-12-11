@@ -107,9 +107,9 @@ pub const MEMORY_TIPS: &[TipDefinition] = &[
     TipDefinition {
         id: "memory.doctor-command",
         bindings: &[],
-        requires_command: Some("doctor"),
+        requires_command: Some("memory"),
         render: |_k| {
-            "Use /doctor when memory feels off; it checks the setup and tells you what to fix."
+            "Use /memory doctor when memory feels off; it checks the setup and tells you what to fix."
                 .to_string()
         },
     },
