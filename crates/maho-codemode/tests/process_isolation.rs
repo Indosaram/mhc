@@ -237,7 +237,8 @@ async fn process_kernel(session: &str) -> JavaScriptKernel {
 }
 
 #[tokio::test]
-async fn given_a_global_when_a_cell_calls_process_exit_then_the_cell_fails_and_the_kernel_keeps_its_globals() {
+async fn given_a_global_when_a_cell_calls_process_exit_then_the_cell_fails_and_the_kernel_keeps_its_globals()
+ {
     let kernel = process_kernel("process-exit-guard").await;
     let pid = kernel.pid().expect("child pid");
     cell(&kernel, "define", "globalThis.m = 41").await;

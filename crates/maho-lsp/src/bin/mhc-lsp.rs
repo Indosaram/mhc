@@ -7,16 +7,14 @@
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: mhc-lsp mcp | serve [--socket PATH] | ping [--socket PATH] | socket | --version";
+const USAGE: &str =
+    "usage: mhc-lsp mcp | serve [--socket PATH] | ping [--socket PATH] | socket | --version";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let mut argv = std::env::args();
     let program = argv.next().unwrap_or_default();
-    let args = maho_lsp::mcp::alias_args(
-        &maho_lsp::mcp::program_stem(&program),
-        argv.collect(),
-    );
+    let args = maho_lsp::mcp::alias_args(&maho_lsp::mcp::program_stem(&program), argv.collect());
     match args.first().map(String::as_str) {
         Some("mcp") => run_mcp().await,
         Some("--version" | "-V") => {

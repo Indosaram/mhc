@@ -1,5 +1,5 @@
 //! Additive client feature gates. Absent flags preserve classic output.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 pub const CUSTOM_UNSUPPORTED_CAPABILITY: &str = "custom_unsupported";
 pub const EXTENSION_EVENTS_CAPABILITY: &str = "extension_events";
 pub const RENDERED_COMPONENTS_CAPABILITY: &str = "rendered_components";

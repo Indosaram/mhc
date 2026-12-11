@@ -848,7 +848,11 @@ async fn t27_wired_usage_and_memory_readers_render_their_sections() {
     // then both sections are rendered
     let rows = sections::compose(&panel.view(), 60, &plain);
     assert!(rows.iter().any(|r| r.starts_with("USAGE")), "{rows:?}");
-    assert!(rows.iter().any(|r| r.starts_with("5h ") && r.contains("41%")), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("5h ") && r.contains("41%")),
+        "{rows:?}"
+    );
     assert!(
         rows.iter().any(|r| r.contains("MEMORY repo-1a2b3c4d")),
         "{rows:?}"

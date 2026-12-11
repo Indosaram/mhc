@@ -18,11 +18,11 @@ pub mod schema;
 pub mod server;
 pub mod tools;
 
-pub use error::{Phase, ToolError, ERROR_CODES};
-pub use exec::{abort_channel, AbortHandle, AbortSignal};
+pub use error::{ERROR_CODES, Phase, ToolError};
+pub use exec::{AbortHandle, AbortSignal, abort_channel};
 pub use extension::{AstGrepExtension, SERVER_NAME};
 pub use resolve::Toolchain;
 pub use server::{
-    handle_message, idle_timeout, run_cli, serve, Server, ServerOptions, ToolReply, USAGE,
+    Server, ServerOptions, ToolReply, USAGE, handle_message, idle_timeout, run_cli, serve,
 };
 pub use tools::Context;

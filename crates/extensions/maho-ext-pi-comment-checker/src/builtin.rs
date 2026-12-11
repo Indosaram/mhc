@@ -8,8 +8,8 @@ use crate::checker::HookInput;
 use crate::cli::{RunResult, RunStatus, run_checker};
 use crate::core::{extract_comment_check_requests, to_hook_input};
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType,
-    ToolContent, ToolResultEventResult,
+    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType, ToolContent,
+    ToolResultEventResult,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -83,13 +83,18 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn normalize(message: &str) -> String {
-    message.replace("\r\n", "\n").replace('\r', "\n").trim().to_owned()
+    message
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_owned()
 }
 
 fn failure_notice(result: &RunResult, binary: &Path) -> String {
-    let cause = result
-        .exit_code
-        .map_or_else(|| "it did not start".to_owned(), |code| format!("it exited with code {code}"));
+    let cause = result.exit_code.map_or_else(
+        || "it did not start".to_owned(),
+        |code| format!("it exited with code {code}"),
+    );
     let first_line = result
         .stderr
         .as_deref()

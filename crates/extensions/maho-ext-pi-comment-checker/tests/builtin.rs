@@ -170,7 +170,11 @@ fn fake_checker(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
 fn register(checker: BuiltinCommentChecker, dir: &Path) -> ExtensionApi {
     let runtime = ExtensionRuntime::default().registration_scope();
     let mut api = ExtensionApi::new(
-        LoadedExtension::new("<builtin:comment-checker>", dir.to_path_buf(), SourceInfo::default()),
+        LoadedExtension::new(
+            "<builtin:comment-checker>",
+            dir.to_path_buf(),
+            SourceInfo::default(),
+        ),
         ExtensionSessionProfile::default(),
         EventBus::default(),
         runtime,
@@ -224,7 +228,11 @@ fn write_event(path: &str) -> ToolResultEvent {
 
 impl Fixture {
     async fn emit(&self, event: ToolResultEvent) -> EventResult {
-        let ctx = context(Arc::clone(&self.ui), self.dir.path(), Arc::clone(&self.statuses));
+        let ctx = context(
+            Arc::clone(&self.ui),
+            self.dir.path(),
+            Arc::clone(&self.statuses),
+        );
         let handler = handlers(&self.api, EventKind::ToolResult)
             .pop()
             .expect("tool result handler");
@@ -233,7 +241,11 @@ impl Fixture {
     }
 
     async fn turn_start(&self) {
-        let ctx = context(Arc::clone(&self.ui), self.dir.path(), Arc::clone(&self.statuses));
+        let ctx = context(
+            Arc::clone(&self.ui),
+            self.dir.path(),
+            Arc::clone(&self.statuses),
+        );
         for handler in handlers(&self.api, EventKind::TurnStart) {
             let mut event = ExtensionEvent::TurnStart {
                 turn_index: 1,
@@ -273,8 +285,14 @@ async fn given_comments_found_when_a_write_succeeds_then_one_block_names_the_fil
     let blocks = appended(&result);
     assert_eq!(blocks.len(), 1);
     let absolute = fixture.dir.path().join("a.rs");
-    assert!(blocks[0].contains(&absolute.display().to_string()), "{blocks:?}");
-    assert!(blocks[0].contains("\nC1") && !blocks[0].contains('\r'), "{blocks:?}");
+    assert!(
+        blocks[0].contains(&absolute.display().to_string()),
+        "{blocks:?}"
+    );
+    assert!(
+        blocks[0].contains("\nC1") && !blocks[0].contains('\r'),
+        "{blocks:?}"
+    );
     assert_eq!(
         fixture.statuses.lock().expect("statuses").as_slice(),
         [HOOK_STATUS]
@@ -317,8 +335,14 @@ async fn given_a_checker_failure_then_one_warning_and_the_checker_stays_off() {
     assert_eq!(notices.len(), 1);
     let (message, kind) = &notices[0];
     assert!(matches!(kind, NotificationType::Warning));
-    assert!(message.contains("code 7") && message.contains("boom"), "{message}");
-    assert!(message.contains(&fixture.binary.display().to_string()), "{message}");
+    assert!(
+        message.contains("code 7") && message.contains("boom"),
+        "{message}"
+    );
+    assert!(
+        message.contains(&fixture.binary.display().to_string()),
+        "{message}"
+    );
     assert!(!message.contains("more"), "{message}");
     assert!(matches!(
         fixture.emit(write_event("b.rs")).await,
@@ -374,7 +398,11 @@ fn tar_gz_with(name: &str, contents: &[u8]) -> Vec<u8> {
     encoder.finish().expect("gzip finish")
 }
 
-fn downloading_checker(dir: &Path, archive: Vec<u8>, fetches: Arc<AtomicUsize>) -> (BuiltinCommentChecker, Locator) {
+fn downloading_checker(
+    dir: &Path,
+    archive: Vec<u8>,
+    fetches: Arc<AtomicUsize>,
+) -> (BuiltinCommentChecker, Locator) {
     let locator = Locator {
         binary_env: None,
         legacy_env: None,
@@ -406,8 +434,11 @@ async fn given_no_binary_when_the_first_edit_arrives_then_the_release_is_install
     let dir = tempfile::tempdir().expect("dir");
     let fetches = Arc::new(AtomicUsize::new(0));
     let script = b"#!/bin/sh\ncat > /dev/null\nprintf 'C9' >&2\nexit 2\n";
-    let (checker, locator) =
-        downloading_checker(dir.path(), tar_gz_with("comment-checker", script), Arc::clone(&fetches));
+    let (checker, locator) = downloading_checker(
+        dir.path(),
+        tar_gz_with("comment-checker", script),
+        Arc::clone(&fetches),
+    );
     let fixture = Fixture {
         ui: Arc::new(Ui::default()),
         statuses: Arc::new(Mutex::new(Vec::new())),
@@ -432,10 +463,15 @@ async fn given_two_concurrent_edits_with_no_binary_then_one_download_happens() {
     let dir = tempfile::tempdir().expect("dir");
     let fetches = Arc::new(AtomicUsize::new(0));
     let script = b"#!/bin/sh\ncat > /dev/null\nexit 0\n";
-    let (checker, _) =
-        downloading_checker(dir.path(), tar_gz_with("comment-checker", script), Arc::clone(&fetches));
+    let (checker, _) = downloading_checker(
+        dir.path(),
+        tar_gz_with("comment-checker", script),
+        Arc::clone(&fetches),
+    );
     let api = register(checker, dir.path());
-    let handler = handlers(&api, EventKind::ToolResult).pop().expect("handler");
+    let handler = handlers(&api, EventKind::ToolResult)
+        .pop()
+        .expect("handler");
     let ui = Arc::new(Ui::default());
     let statuses = Arc::new(Mutex::new(Vec::new()));
     let first_ctx = context(Arc::clone(&ui), dir.path(), Arc::clone(&statuses));

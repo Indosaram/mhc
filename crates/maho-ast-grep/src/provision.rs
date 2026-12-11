@@ -177,7 +177,9 @@ pub fn offline_from_env() -> bool {
 pub fn http_fetcher() -> Fetcher {
     Arc::new(|url: String| -> FetchFuture {
         Box::pin(async move {
-            let response = reqwest::get(&url).await.map_err(|error| error.to_string())?;
+            let response = reqwest::get(&url)
+                .await
+                .map_err(|error| error.to_string())?;
             let status = response.status();
             if !status.is_success() {
                 return Err(format!("HTTP {}", status.as_u16()));
@@ -261,9 +263,7 @@ pub fn install(bytes: &[u8], target: &Path, windows: bool) -> Result<PathBuf, St
             wanted[0], wanted[1]
         ));
     };
-    let mut entry = archive
-        .by_index(index)
-        .map_err(|error| error.to_string())?;
+    let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
     if !matches!(
         entry.compression(),
         zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
@@ -393,13 +393,7 @@ mod tests {
         let mode = std::fs::metadata(&target).expect("sg").permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
         assert!(probe(&target).await);
-        assert!(
-            harness
-                .provisioner
-                .toolchain
-                .candidates()
-                .contains(&target)
-        );
+        assert!(harness.provisioner.toolchain.candidates().contains(&target));
     }
 
     #[tokio::test]
@@ -411,16 +405,13 @@ mod tests {
         let outcome = harness.provisioner.run().await;
         assert!(matches!(outcome, Outcome::Failed(_)));
         let target = harness.provisioner.target_dir().expect("target");
-        assert!(
-            !target.exists()
-                || std::fs::read_dir(&target)
-                    .expect("dir")
-                    .next()
-                    .is_none()
-        );
+        assert!(!target.exists() || std::fs::read_dir(&target).expect("dir").next().is_none());
         let lines = lines(&harness);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains(&expected) && lines[0].contains(&actual), "{lines:?}");
+        assert!(
+            lines[0].contains(&expected) && lines[0].contains(&actual),
+            "{lines:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -485,10 +476,8 @@ mod tests {
             ]
         );
         assert!(
-            PINNED_ASSETS
-                .iter()
-                .all(|pin| pin.sha256.len() == 64
-                    && pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            PINNED_ASSETS.iter().all(|pin| pin.sha256.len() == 64
+                && pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
         );
     }
 }

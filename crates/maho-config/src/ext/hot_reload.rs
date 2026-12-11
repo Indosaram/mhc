@@ -6,11 +6,11 @@ use crate::env::{Env, account_home, home_dir_with};
 use crate::fs::{ConfigFs, RealFs};
 use crate::load::{LoadResult, load_native};
 use crate::paths::project_paths_farthest_first;
+use maho_core::session_log::{SessionLogger, SessionLoggerOptions};
 use maho_ext_api::{
     BusSubscription, ConfigWatchTargetKind, ConfigWatchTargetSpec, ConfigWatchValidation, EventBus,
     EventKind, EventResult, Extension, ExtensionApi, RegisteredConfigWatch,
 };
-use maho_core::session_log::{SessionLogger, SessionLoggerOptions};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -391,9 +391,7 @@ fn on_rejected(shared: &Arc<Shared>, payload: &serde_json::Value) {
     if payload["registrationId"].as_str() != Some(REGISTRATION_ID) || !shared.active() {
         return;
     }
-    shared
-        .log
-        .record("rejected", Some(paths_of(payload).len()));
+    shared.log.record("rejected", Some(paths_of(payload).len()));
     let targets = (shared.compute)().targets;
     let allowed = shared
         .budget
@@ -498,9 +496,7 @@ impl Extension for ConfigHotReload {
                 if let Some(shared) = weak.upgrade()
                     && payload["registrationId"].as_str() == Some(REGISTRATION_ID)
                 {
-                    shared
-                        .log
-                        .record("reloaded", Some(paths_of(payload).len()));
+                    shared.log.record("reloaded", Some(paths_of(payload).len()));
                 }
             }),
         ));

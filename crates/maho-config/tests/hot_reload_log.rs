@@ -1,13 +1,13 @@
 //! Hot-reload events go to the session log, never to stderr (spec profile-config-onboarding §3 D3).
 
-use maho_config::ext::hot_reload::{CONFIG_WATCH_REJECTED, LOG_EVENT, REGISTRATION_ID};
-use maho_config::ext::ConfigHotReload;
 use maho_config::Env;
+use maho_config::ext::ConfigHotReload;
+use maho_config::ext::hot_reload::{CONFIG_WATCH_REJECTED, LOG_EVENT, REGISTRATION_ID};
 use maho_ext_api::{
     EventBus, Extension, ExtensionApi, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension,
     SourceInfo,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 

@@ -361,7 +361,8 @@ pub fn format_lookup_error(lookup: &ServerLookup) -> String {
                 String::new(),
                 format!("Available servers: {}{more}", shown.join(", ")),
                 String::new(),
-                "Configure a custom server in your user config '~/.omo/agent/lsp-client.json'".to_owned(),
+                "Configure a custom server in your user config '~/.omo/agent/lsp-client.json'"
+                    .to_owned(),
                 "(a project's .omo/lsp-client.json cannot set a server command):".to_owned(),
                 "  {".to_owned(),
                 "    \"lsp\": {".to_owned(),

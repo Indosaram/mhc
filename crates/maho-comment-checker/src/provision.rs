@@ -49,7 +49,9 @@ pub fn download_url(asset: &str) -> String {
 pub fn http_fetcher() -> Fetcher {
     Arc::new(|url: String| -> FetchFuture {
         Box::pin(async move {
-            let response = reqwest::get(&url).await.map_err(|error| error.to_string())?;
+            let response = reqwest::get(&url)
+                .await
+                .map_err(|error| error.to_string())?;
             let status = response.status();
             if !status.is_success() {
                 return Err(format!("HTTP {}", status.as_u16()));
@@ -318,7 +320,12 @@ fn contained(path: &Path) -> Result<Option<PathBuf>, String> {
 
 /// A link target must stay inside the destination when resolved from the link's directory.
 fn check_link(entry: &Path, target: &Path) -> Result<(), String> {
-    let escapes = || format!("archive link {} points outside the destination", entry.display());
+    let escapes = || {
+        format!(
+            "archive link {} points outside the destination",
+            entry.display()
+        )
+    };
     if target.is_absolute() {
         return Err(escapes());
     }
@@ -351,7 +358,10 @@ fn extract_tar_gz(bytes: &[u8], destination: &Path) -> Result<(), String> {
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
     for entry in archive.entries().map_err(|error| error.to_string())? {
         let mut entry = entry.map_err(|error| error.to_string())?;
-        let raw = entry.path().map_err(|error| error.to_string())?.into_owned();
+        let raw = entry
+            .path()
+            .map_err(|error| error.to_string())?
+            .into_owned();
         let Some(relative) = contained(&raw)? else {
             continue;
         };
@@ -435,8 +445,7 @@ mod tests {
             builder.append(&header, *contents).expect("append");
         }
         let tar = builder.into_inner().expect("tar");
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&tar).expect("gzip");
         encoder.finish().expect("gzip finish")
     }
@@ -532,7 +541,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&found).expect("binary").permissions().mode();
+            let mode = std::fs::metadata(&found)
+                .expect("binary")
+                .permissions()
+                .mode();
             assert_eq!(mode & 0o777, 0o755);
         }
         assert_eq!(harness.locator.find_installed(), Some(found));

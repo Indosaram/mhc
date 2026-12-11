@@ -96,7 +96,10 @@ pub fn legacy_files_notice(cwd: &Path, env: &Env, home: &Path) -> Option<Startup
     let mut markers: Vec<Value> = maho_support::read_jsonc_file(&user)
         .and_then(|config| config.get("_migrations").and_then(Value::as_array).cloned())
         .unwrap_or_default();
-    if markers.iter().any(|id| id.as_str() == Some(marker.as_str())) {
+    if markers
+        .iter()
+        .any(|id| id.as_str() == Some(marker.as_str()))
+    {
         return None;
     }
     if markers.iter().all(Value::is_string) {

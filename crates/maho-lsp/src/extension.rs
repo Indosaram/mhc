@@ -197,7 +197,6 @@ fn search_keywords(name: &str) -> &'static [&'static str] {
     }
 }
 
-
 /// The six tool definitions over `tools`.
 pub fn tool_definitions(tools: &LspTools, cwd: &Path) -> Vec<ToolDefinition> {
     tool_schemas()
@@ -632,7 +631,11 @@ mod tests {
                 definition.name
             );
         }
-        let diagnostics = tools[0].definition.search_keywords.clone().unwrap_or_default();
+        let diagnostics = tools[0]
+            .definition
+            .search_keywords
+            .clone()
+            .unwrap_or_default();
         assert!(diagnostics.iter().any(|keyword| keyword == "errors"));
         assert!(has_tool_result_handler(&api));
     }

@@ -4,11 +4,11 @@
 mod common;
 
 use common::Tree;
-use maho_config::ext::advisories::{is_unserved_devin_lane, LEGACY_FILES_DETECTED};
-use maho_config::ext::notices::{startup_notices, ConfigLoader, MigrationRunner};
+use maho_config::ext::advisories::{LEGACY_FILES_DETECTED, is_unserved_devin_lane};
+use maho_config::ext::notices::{ConfigLoader, MigrationRunner, startup_notices};
 use maho_config::ext::{NoticeLevel, StartupNotice};
 use maho_config::migrate::plans::StartupMigration;
-use maho_config::{load, Env, LoadOptions};
+use maho_config::{Env, LoadOptions, load};
 use std::path::Path;
 use std::sync::Arc;
 
