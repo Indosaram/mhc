@@ -637,23 +637,34 @@ pub fn load_mcp_config(
 ) -> Result<ResolvedMcpConfig, McpConfigValidationError> {
     let global_path = options.agent_dir.join("mcp.json");
     let project_path = options.cwd.join(".omo/mcp.json");
+    // The user's Claude locations come from the injected directories, else from `options.env` (the
+    // process environment when the product loads), so a load depends on its inputs only. Without a
+    // home there are no user-level Claude files to read.
+    let env_dir = |key: &str| {
+        options
+            .env
+            .get(key)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from)
+    };
     let home_dir = options
         .home_dir
         .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-        .unwrap_or_default();
+        .or_else(|| env_dir("HOME").or_else(|| env_dir("USERPROFILE")));
     // Without injected locations the Claude directory honours CLAUDE_CONFIG_DIR, as Claude Code does.
     let claude_config_dir = options
         .claude_config_dir
         .map(Path::to_path_buf)
         .or_else(|| {
-            options.home_dir.is_none().then(|| {
-                maho_ext_hooks::claude_plugins::ClaudeLocations::from_process_env().claude_dir
-            })
+            if options.home_dir.is_none() {
+                env_dir("CLAUDE_CONFIG_DIR")
+            } else {
+                None
+            }
         })
-        .unwrap_or_else(|| home_dir.join(".claude"));
-    let claude_user_path = home_dir.join(".claude.json");
-    let claude_config_path = claude_config_dir.join(".mcp.json");
+        .or_else(|| home_dir.as_ref().map(|home| home.join(".claude")));
+    let claude_user_path = home_dir.as_ref().map(|home| home.join(".claude.json"));
+    let claude_config_path = claude_config_dir.as_ref().map(|dir| dir.join(".mcp.json"));
     let claude_project_path = options.cwd.join(".mcp.json");
     let claude_local_path = options.cwd.join(".claude/.mcp.json");
     let mut diagnostics = Vec::new();
@@ -681,18 +692,28 @@ pub fn load_mcp_config(
     let mut claude_configs = Vec::new();
     let mut plugin_servers = Vec::new();
     if import {
-        let locations = maho_ext_hooks::claude_plugins::ClaudeLocations {
-            claude_dir: claude_config_dir.clone(),
-            home: home_dir.clone(),
-        };
-        plugin_servers = plugin_mcp_servers(&locations, &options, &mut diagnostics);
-        for (path, trusted) in [
-            (&claude_user_path, true),
-            (&claude_config_path, true),
-            (&claude_project_path, options.project_trusted),
-            (&claude_local_path, options.project_trusted),
-        ] {
+        if let Some(claude_dir) = &claude_config_dir {
+            let locations = maho_ext_hooks::claude_plugins::ClaudeLocations {
+                claude_dir: claude_dir.clone(),
+                home: home_dir.clone().unwrap_or_default(),
+            };
+            plugin_servers = plugin_mcp_servers(&locations, &options, &mut diagnostics);
+        }
+        // (file, trusted, whether it is Claude Code's whole user state file)
+        let candidates = [
+            (claude_user_path.as_ref(), true, true),
+            (claude_config_path.as_ref(), true, false),
+            (Some(&claude_project_path), options.project_trusted, false),
+            (Some(&claude_local_path), options.project_trusted, false),
+        ];
+        for (path, trusted, state_file) in candidates {
+            let Some(path) = path else { continue };
             let raw = read_config(path, trusted, &mut diagnostics)?;
+            let raw = if state_file {
+                raw.map(claude_state_mcp_config)
+            } else {
+                raw
+            };
             let config = if trusted {
                 trusted_config(raw.clone(), options.env, path)?
             } else {
@@ -822,6 +843,21 @@ pub fn load_mcp_config(
         }
     }
     Ok(result)
+}
+/// The MCP part of `~/.claude.json`. Claude Code keeps its whole user state in that file, so its other
+/// keys (startup counters, per-project state, ...) are not MCP configuration and must not be validated
+/// as such; only `mcpServers` is read.
+fn claude_state_mcp_config(raw: Value) -> Value {
+    match raw {
+        Value::Object(mut state) => {
+            let mut config = serde_json::Map::new();
+            if let Some(servers) = state.remove("mcpServers") {
+                config.insert("mcpServers".to_owned(), servers);
+            }
+            Value::Object(config)
+        }
+        other => other,
+    }
 }
 /// MCP servers of the installed Claude Code plugins (`<install dir>/.mcp.json`), named
 /// `<plugin>:<server>`. Plugins are installed by the user, so their files load as trusted; a file

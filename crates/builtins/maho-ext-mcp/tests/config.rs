@@ -207,6 +207,71 @@ fn plugin_mcp_servers_are_namespaced_and_use_the_plugin_root() {
     );
 }
 #[test]
+fn the_claude_user_state_file_contributes_only_its_mcp_servers() {
+    // Given Claude Code's own ~/.claude.json: a server next to state that is not MCP configuration
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "numStartups": 7,
+            "installMethod": "native",
+            "projects": {"/work": {"allowedTools": []}},
+            "mcpServers": {"user": {"command": "user"}}
+        }),
+    );
+
+    // When the MCP config loads with that file as the user's
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the server is imported and the other keys are not validated as MCP configuration
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert_eq!(result.servers.len(), 1);
+}
+#[test]
+fn the_users_claude_files_are_found_through_the_given_environment() {
+    // Given a user file in a home, and a plugin in a Claude directory, that only an environment names
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    write(
+        &home.join(".claude.json"),
+        json!({"mcpServers": {"user": {"command": "user"}}}),
+    );
+    let (claude, _) = plugin_with_servers(root.path(), json!({"srv": {"command": "srv"}}));
+    let load_with = |pairs: &[(&str, &Path)]| {
+        let env: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, path)| ((*key).to_owned(), path.display().to_string()))
+            .collect();
+        load_mcp_config(LoadMcpConfigOptions {
+            cwd: &root.path().join("project"),
+            agent_dir: &root.path().join("agent"),
+            env: &env,
+            project_trusted: false,
+            home_dir: None,
+            claude_config_dir: None,
+        })
+        .unwrap()
+    };
+
+    // When HOME, or USERPROFILE without HOME, names the home, then the user's servers are imported
+    assert!(load_with(&[("HOME", &home)]).servers.contains_key("user"));
+    assert!(
+        load_with(&[("USERPROFILE", &home)])
+            .servers
+            .contains_key("user")
+    );
+
+    // When CLAUDE_CONFIG_DIR names the Claude directory, then its plugins' servers are imported
+    assert!(
+        load_with(&[("CLAUDE_CONFIG_DIR", &claude)])
+            .servers
+            .contains_key("demo:srv")
+    );
+
+    // When the environment names neither, then no user-level Claude file is read
+    assert!(load_with(&[]).servers.is_empty());
+}
+#[test]
 fn a_plugin_server_name_maps_to_a_valid_tool_name() {
     // Given (T14) a tool of the plugin server demo:srv
     let names = maho_ext_mcp::expose::naming::build_mcp_tool_names(
