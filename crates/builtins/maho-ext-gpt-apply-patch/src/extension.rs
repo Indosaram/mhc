@@ -92,6 +92,8 @@ pub fn sync_tool_names(
     Some(unique)
 }
 
+pub type ApplyPatchExtensionApi = maho_ext_api::ExtensionApi;
+
 #[derive(Default)]
 pub struct ApplyPatchExtension;
 

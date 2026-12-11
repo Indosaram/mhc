@@ -173,7 +173,6 @@ pub trait ApplyPatchTheme {
     fn bold(&self, text: &str) -> String;
     fn inverse(&self, text: &str) -> String;
 }
-pub type ApplyPatchExtensionApi = maho_ext_api::ExtensionApi;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FreeformToolFormat {
     pub kind: &'static str,
