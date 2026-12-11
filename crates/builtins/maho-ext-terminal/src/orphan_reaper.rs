@@ -474,6 +474,32 @@ mod tests {
         }
     }
 
+    /// The macOS identity records libproc's `<sec>.<usec>` start and the reaper reads the same
+    /// instant back as `ps` `lstart`, floored to the second: they agree whatever the load. The wall
+    /// clock read after a spawn that stalled for ten seconds does not.
+    #[tokio::test]
+    async fn darwin_confirms_the_libproc_start_where_a_stalled_wall_clock_is_rejected() {
+        let probe = probes(
+            Platform::Darwin,
+            true,
+            parse_darwin_evidence("Tue Nov 14 22:15:00 2023 sh -c sleep 9"),
+        );
+        let libproc_start = crate::process_identity::darwin_started_at_ms("1700000100.700000");
+        let stalled_wall_clock = START + 10_700.0;
+        let mut identity = runtime(&["sh", "-c", "sleep 9"]);
+        for (recorded, verdict) in [
+            (libproc_start.unwrap(), OwnerVerdict::Confirmed),
+            (stalled_wall_clock, OwnerVerdict::Unverifiable),
+        ] {
+            identity.started_at_ms = recorded;
+            assert_eq!(
+                confirm_owner(&identity, Some("mon_1"), &probe).await,
+                verdict,
+                "recorded start {recorded}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn linux_env_marker_and_start_time() {
         let probe = probes(

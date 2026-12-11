@@ -392,10 +392,10 @@ pub struct TerminalRuntimeSession {
     pub command: String,
     /// Upstream `startedAtMs`: wall-clock instant the child was spawned.
     pub started_at_ms: f64,
-    /// The child's start instant as the OS reports it (`manifest_lease::read_process_start_ms`),
+    /// The child's start instant as the OS reports it (`process_identity::read_os_started_at_ms`),
     /// read right after the spawn; `None` where the platform cannot say. The orphan reaper later
-    /// reads this same source for the pid, so `identity()` records it instead of the wall clock:
-    /// a wall clock taken after a slow spawn would put a live, unchanged child outside the
+    /// reads the same kernel start for the pid, so `identity()` records it instead of the wall
+    /// clock: a wall clock taken after a slow spawn would put a live, unchanged child outside the
     /// reaper's start tolerance.
     os_started_at_ms: Option<f64>,
     /// Upstream `argv`: the spawned program and its arguments.
@@ -484,7 +484,7 @@ impl TerminalRuntimeSession {
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
         let os_started_at_ms = session
             .pid()
-            .and_then(|pid| crate::manifest_lease::read_process_start_ms(f64::from(pid)));
+            .and_then(crate::process_identity::read_os_started_at_ms);
         let kill_requested = Arc::new(AtomicBool::new(false));
         let exit_kill_requested = Arc::clone(&kill_requested);
         let final_screen = Arc::new(Mutex::new(None));
@@ -1219,9 +1219,9 @@ mod tests {
         let identity = runtime.identity().expect("a spawned child has a pid");
         assert_eq!(Some(identity.pid), runtime.pid());
         assert!(identity.process_group_id.is_some_and(|group| group > 0));
-        // The OS's own start instant where the platform reports one (floored to the second, so it
-        // may precede `before`), else the wall clock read after the spawn.
-        match crate::manifest_lease::read_process_start_ms(f64::from(identity.pid)) {
+        // The OS's own start instant where the platform reports one (Linux's is floored to the
+        // `btime` second, so it may precede `before`), else the wall clock read after the spawn.
+        match crate::process_identity::read_os_started_at_ms(identity.pid) {
             Some(os_started_at_ms) => assert_eq!(identity.started_at_ms, os_started_at_ms),
             None => assert!(identity.started_at_ms >= before),
         }
