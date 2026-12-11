@@ -106,10 +106,26 @@ impl GitLayoutProbe for FsLayoutProbe {
     }
 }
 
-/// The identity derived from a working directory (§2.1 step 2).
+/// The identity derived from a working directory (§2.1 step 2) when `memory.auto_identity` is
+/// unset: the identity existing stores carry, so a linked worktree root keeps the hash of its main
+/// checkout path with a trailing separator.
 pub fn derive_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.legacy_hash_source)
+}
+
+/// The identity for an explicit `memory.auto_identity: "git"`: a linked worktree resolves to the
+/// same identity as its main checkout reached directly.
+pub fn derive_git_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
+    derive_with(cwd, probe, |source| source.hash_source)
+}
+
+fn derive_with(
+    cwd: &Path,
+    probe: &dyn GitLayoutProbe,
+    hashed: fn(&crate::git_layout::LinkedWorktreeSource) -> PathBuf,
+) -> String {
     let (hash_source, slug_source) = match resolve_linked_worktree_source(cwd, probe) {
-        Some(source) => (source.hash_source, source.slug_source),
+        Some(source) => (hashed(&source), source.slug_source),
         None => {
             let name = cwd
                 .file_name()
@@ -144,8 +160,9 @@ pub fn identity_for(view: &Value, cwd: &Path) -> String {
 /// [`identity_for`] with an explicit layout probe.
 ///
 /// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
-/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` (and an unset
-/// key) resolves a linked worktree to its main checkout first.
+/// only for an explicitly configured key: `path` derives from `cwd` itself, `git` resolves a
+/// linked worktree to its main checkout's identity, and an unset key keeps the identity linked
+/// worktrees had before the key existed ([`derive_identity`]).
 pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
     match view.pointer("/memory/agent").and_then(Value::as_str) {
         Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
@@ -154,6 +171,7 @@ pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> St
             .and_then(Value::as_str)
         {
             Some("path") => derive_path_identity(cwd),
+            Some("git") => derive_git_identity(cwd, probe),
             _ => derive_identity(cwd, probe),
         },
     }
@@ -1124,7 +1142,24 @@ mod tests {
         assert!(on_feat_path.starts_with("feat-"), "{on_feat_path}");
         assert_eq!(on_feat_git, identity_for(&git_view, &main));
         assert_ne!(on_feat_path, on_feat_git);
-        assert_eq!(identity_for(&unset, &feat), on_feat_git);
+        // An unset key keeps the identity existing stores were created under: the main checkout
+        // path with the trailing separator `Path::join("")` leaves.
+        let real_main = main.canonicalize().expect("main");
+        let legacy_hash: String = sha256_hex(&real_main.join("").to_string_lossy())
+            .chars()
+            .take(8)
+            .collect();
+        let main_name = main
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let on_feat_unset = identity_for(&unset, &feat);
+        assert_eq!(
+            on_feat_unset,
+            format!("{}-{legacy_hash}", safe_form(&main_name))
+        );
+        assert_ne!(on_feat_unset, on_feat_git);
+        assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
     }
 
     #[test]
