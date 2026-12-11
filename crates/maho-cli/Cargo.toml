@@ -136,7 +136,7 @@ serde = { workspace = true, features = ["derive"] }
 regex.workspace = true
 sha2.workspace = true
 flate2 = "=1.1.8"
-tar = "0.4"
+tar = "=0.4.46"
 zip = { version = "=9.2.2", default-features = false, features = ["deflate"] }
 url.workspace = true
 percent-encoding.workspace = true
