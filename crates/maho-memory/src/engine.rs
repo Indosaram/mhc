@@ -503,6 +503,16 @@ impl MemoryStore {
 
     /// Make the store usable; idempotent (§3.1). Returns whether it seeded a new store.
     pub fn open(&self) -> Result<bool, String> {
+        self.prepare()?;
+        if self.head().is_some() {
+            return Ok(false);
+        }
+        let guard = self.writer_lock("memory-seed")?;
+        self.seed(&guard)
+    }
+
+    /// Create the store's directories and the repository with its local identity.
+    fn prepare(&self) -> Result<(), String> {
         let directories = [
             &self.paths.repo,
             &self.paths.locks,
@@ -543,10 +553,21 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
+        Ok(())
+    }
+
+    /// [`MemoryStore::open`] for a caller that already holds the writer lock (`/memfs reset`
+    /// replaces the repository and seeds the new one in one critical section).
+    pub fn open_holding(&self, writer: &WriterGuard) -> Result<bool, String> {
+        self.prepare()?;
         if self.head().is_some() {
             return Ok(false);
         }
-        let _guard = self.writer_lock("memory-seed")?;
+        self.seed(writer)
+    }
+
+    /// Write and commit the seed files; the writer lock is held by the caller.
+    fn seed(&self, _writer: &WriterGuard) -> Result<bool, String> {
         let mut written = Vec::new();
         for seed in crate::seeds::default_seed_files() {
             let target = self.paths.repo.join(&seed.relative_path);
