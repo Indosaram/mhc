@@ -71,3 +71,8 @@ Built in (`crates/maho-core/src/slash_commands.rs`): `/settings`, `/model`, `/th
 `/hotkeys` shows the keybindings, which can be overridden in `keybindings.json` in the agent
 directory. `/doctor` renders the same read-only configuration and model-profile report as
 `mhc doctor` in the transcript, without leaving the session.
+
+The delegation extension adds `/tasks [--all]`: without an argument it lists the delegated tasks
+of this session, one detailed row each (status, marked `held` while the session is stopped,
+agent, model or category, spend, turns, tool calls and elapsed time); `--all` lists the tasks of
+every session under this agent directory, grouped by session, without changing any of them.

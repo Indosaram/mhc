@@ -1274,11 +1274,17 @@ async fn run_output_tool(
 }
 
 fn list_text(manager: &TaskManager) -> String {
-    rows_text(&manager.list(), now_ms(), "No tasks in this session.")
+    rows_text(
+        &manager.list(),
+        now_ms(),
+        "No tasks in this session.",
+        manager.is_held(),
+    )
 }
 
-/// One [`task_row`] per record, newest first; `empty` when there is none.
-fn rows_text(records: &[TaskRecord], now: u64, empty: &str) -> String {
+/// One [`task_row`] per record, newest first; `empty` when there is none. `held`: the owning
+/// session is held (§6).
+fn rows_text(records: &[TaskRecord], now: u64, empty: &str, held: bool) -> String {
     if records.is_empty() {
         return empty.to_owned();
     }
@@ -1286,7 +1292,7 @@ fn rows_text(records: &[TaskRecord], now: u64, empty: &str) -> String {
     records.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then(b.id.cmp(&a.id)));
     records
         .iter()
-        .map(|record| task_row(record, now))
+        .map(|record| task_row(record, now, held))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1310,20 +1316,33 @@ fn parse_tasks_args(raw: &str) -> Result<TasksScope, String> {
     }
 }
 
+/// Whether the session whose state directory is `root` is held in this process (§6).
+fn held_here(root: &Path) -> bool {
+    lock(&MANAGERS)
+        .as_ref()
+        .and_then(|managers| managers.get(root))
+        .is_some_and(|manager| manager.is_held())
+}
+
 /// The tasks of every state directory in `dirs` grouped by owning session (a header line per
 /// session), newest session first. Reads records as stored; nothing is written.
 fn all_sessions_text(dirs: &[PathBuf], now: u64) -> String {
     let mut groups: Vec<(String, Vec<TaskRecord>)> = Vec::new();
+    let mut held = std::collections::HashSet::new();
     for dir in dirs {
         let fallback = dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let held_dir = held_here(dir);
         for record in StateDir::new(dir).load_all() {
             let owner = record
                 .owner_session
                 .clone()
                 .unwrap_or_else(|| fallback.clone());
+            if held_dir {
+                held.insert(owner.clone());
+            }
             match groups.iter_mut().find(|(session, _)| *session == owner) {
                 Some((_, records)) => records.push(record),
                 None => groups.push((owner, vec![record])),
@@ -1341,7 +1360,12 @@ fn all_sessions_text(dirs: &[PathBuf], now: u64) -> String {
     });
     groups
         .iter()
-        .map(|(session, records)| format!("session {session}\n{}", rows_text(records, now, "")))
+        .map(|(session, records)| {
+            format!(
+                "session {session}\n{}",
+                rows_text(records, now, "", held.contains(session))
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -2179,7 +2203,7 @@ mod tests {
         let second = default_state_root(dir.path(), "S2");
         stored(&first, "Alpha", "S1", 10);
         stored(&second, "Beta", "S2", 20);
-        let own = rows_text(&StateDir::new(&first).load_all(), 100, "none");
+        let own = rows_text(&StateDir::new(&first).load_all(), 100, "none", false);
         assert_eq!(own.lines().count(), 1);
         assert!(own.contains("Alpha"));
         let all = all_sessions_text(&[first, second], 100);
@@ -2212,12 +2236,12 @@ mod tests {
         old.started_at_ms = 1;
         let mut new = sample("New");
         new.started_at_ms = 2;
-        let text = rows_text(&[old, new], 3, "none");
+        let text = rows_text(&[old, new], 3, "none", false);
         assert!(
             text.find("New").expect("new") < text.find("Old").expect("old"),
             "{text}"
         );
-        assert_eq!(rows_text(&[], 0, "none"), "none");
+        assert_eq!(rows_text(&[], 0, "none", false), "none");
     }
 
     #[derive(Default)]
@@ -2546,6 +2570,29 @@ mod tests {
         let sent = lock(&sink.sent);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.custom_type, "team-update");
+    }
+
+    /// RevTask #10: `/tasks` shows the tasks of a held session as held.
+    #[tokio::test]
+    async fn tasks_of_a_held_session_are_listed_as_held() {
+        // Given a held session with a background task waiting for the release.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let manager = shared.manager(SESSION);
+        manager.hold(1);
+        run_task_tool(
+            Arc::clone(&shared),
+            json!({"task": "later", "name": "Later", "model": "p/m", "background": true}),
+            info(dir.path(), None),
+            CancelToken::default(),
+        )
+        .await
+        .expect("started");
+        // When the tasks are listed, then its row says it is held.
+        let (text, _) = tasks_command_text(&shared, SESSION, "");
+        assert!(text.contains("queued (held)"), "{text}");
+        manager.release(1);
     }
 
     /// RevTask #9: the `omo.task.updated` publisher (a read of every record) runs off the thread
