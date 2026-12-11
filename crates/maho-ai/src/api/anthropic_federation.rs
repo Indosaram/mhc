@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
+// The wasm32 `token` stub never reads these fields; only the native token exchange does.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) struct Federation {
     base_url: String,

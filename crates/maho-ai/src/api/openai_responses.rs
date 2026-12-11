@@ -1262,6 +1262,7 @@ pub enum WebSocketEvent {
     Close(WebSocketCloseEvent),
 }
 
+// wasm32 builds no socket task (`run_web_socket` is native-only), so nothing reads these payloads.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum WebSocketCommand {
     Send(String),

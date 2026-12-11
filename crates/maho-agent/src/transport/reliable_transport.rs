@@ -1,7 +1,9 @@
 //! Port of senpi `packages/agent/src/transport/reliable-transport.ts`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use maho_ai::types::BoxFuture;
@@ -362,7 +364,6 @@ impl ReliableTransport {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = OnceLock::<()>::new();
             let transport = self.clone();
             maho_ai::wasm_rt::spawn_detached(async move {
                 transport.deliver_loop(lane, handler).await;

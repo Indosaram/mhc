@@ -126,7 +126,6 @@ impl OAuthTransport for ReqwestTransport {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = Duration::ZERO;
             let client = self.client.clone();
             let sig = signal.clone();
             let (tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<HttpResponse>>();
