@@ -18,7 +18,10 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [dev-dependencies]
 maho-agent = { path = "../maho-agent" }
 maho-ai = { path = "../maho-ai" }
+maho-ext-host = { path = "../maho-ext-host" }
+maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [lints]
 workspace = true

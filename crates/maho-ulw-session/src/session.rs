@@ -2,20 +2,20 @@
 //! the `ulw-loop` footer label, run-completion reports and `OMO_ULW_LOOP_STEER` directives.
 
 use crate::footer::FooterAnimator;
-use crate::plan_continuation::has_continuable_work;
+use crate::plan_continuation::{has_continuable_work, plan_continuation_disabled};
 use crate::plan_state::{
-    PlanRead, is_active, is_complete, read_plan, session_dir, status_snapshot,
+    PlanRead, is_active, is_complete, normalize_session_id, read_plan, session_dir, status_snapshot,
 };
-use crate::steer_directive::{SteerApplier, cli_applier, find_directives, outcome_note};
 use crate::{log_info, log_warn};
 use maho_ext_api::{
     CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionHandler, FlagType, InputEventResult, InputSource, LifecycleApi,
-    SendMessageOptions, ToolContent,
+    ExtensionEvent, ExtensionHandler, ExtensionRuntime, FlagType, InputEventResult, InputSource,
+    LifecycleApi, SendMessageOptions, ToolContent,
 };
 use maho_ultrawork::switches::component_disabled;
 use maho_ultrawork::turn_outcome::{TurnPayload, check_turn_outcome};
-use serde_json::Value;
+use maho_ulw_loop::steer::directive::{self, Report};
+use maho_ulw_loop::store::{LOCK_WAIT, SessionPaths};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,7 +26,15 @@ pub const DISABLE_FLAG: &str = "ulw-loop-disabled";
 pub const LEGACY_DISABLE_FLAG: &str = "omo-senpi-ulw-loop-disabled";
 pub const CONTINUATION_CAP: u32 = 10;
 pub const IDLE_STOP: u32 = 3;
-const REFRESH_TOOLS: [&str; 4] = ["create_goal", "update_goal", "bash", "interactive_bash"];
+/// `eval` is here because in the default code mode `bash` only runs inside an eval cell, so an
+/// `mhc ulw-loop` call comes back as an `eval` result.
+const REFRESH_TOOLS: [&str; 5] = [
+    "create_goal",
+    "update_goal",
+    "bash",
+    "interactive_bash",
+    "eval",
+];
 const EDIT_TOOLS: [&str; 3] = ["edit", "write", "apply_patch"];
 
 /// The run as last read from disk.
@@ -34,6 +42,11 @@ const EDIT_TOOLS: [&str; 3] = ["edit", "write", "apply_patch"];
 pub struct RunState {
     pub active: bool,
     pub snapshot: Option<String>,
+}
+
+/// True when a result of `tool` may have changed this session's ulw-loop state on disk.
+pub fn refreshes_run_state(tool: &str) -> bool {
+    REFRESH_TOOLS.contains(&tool)
 }
 
 impl RunState {
@@ -102,6 +115,32 @@ impl LoopEngine {
     /// A user message resets every per-session counter.
     pub fn on_user_input(&self, session: &str) {
         self.with(session, |state| *state = LoopSessionState::default());
+    }
+
+    /// Drops everything kept for `session` (on session shutdown).
+    pub fn forget(&self, session: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
+    }
+
+    /// True while any state is kept for `session`.
+    pub fn tracks(&self, session: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(session)
+    }
+
+    /// True when the next `on_settled` would weigh progress, so a worktree fingerprint is worth
+    /// computing: a decision is pending, its turn ended cleanly and the run is active.
+    pub fn needs_fingerprint(&self, session: &str) -> bool {
+        self.with(session, |state| {
+            state.pending.as_ref().is_some_and(|pending| {
+                pending.run.active && check_turn_outcome(&pending.turn).is_ok()
+            })
+        })
     }
 
     /// A successful edit happened in the current turn.
@@ -194,7 +233,10 @@ impl RunCompletion {
             }
             PlanRead::Invalid => return None,
         };
-        let created = plan.get("createdAt").and_then(Value::as_str)?.to_owned();
+        let created = plan.created_at.clone();
+        if created.is_empty() {
+            return None;
+        }
         let complete = is_complete(plan);
         let seen_before = seen.seen_without_plan;
         let entry = seen
@@ -222,6 +264,49 @@ pub fn continuation_text() -> String {
 /// The block appended to a user steer while a run is open.
 pub fn steering_reminder() -> String {
     "<omo-senpi-ulw-loop>\nA ulw-loop run is open in this directory. Its CLI status and ledger are the source of truth; fold this message into that run instead of starting separate work.\n</omo-senpi-ulw-loop>".to_owned()
+}
+
+fn shorten(text: &str) -> String {
+    const LIMIT: usize = 120;
+    if text.chars().count() <= LIMIT {
+        return text.to_owned();
+    }
+    let head: String = text.chars().take(LIMIT).collect();
+    format!("{head}…")
+}
+
+fn directive_block(lines: &[String]) -> String {
+    format!(
+        "<omo-senpi-ulw-loop>\nSteering directives in this message, as applied to this session's ulw-loop plan (`mhc ulw-loop status --json` shows the plan now):\n{}\n</omo-senpi-ulw-loop>",
+        lines.join("\n")
+    )
+}
+
+/// The note appended to a prompt after its steering directives were applied, one line per
+/// directive: applied, already applied earlier, or not applied with the reasons.
+pub fn directive_note(reports: &[Report]) -> String {
+    let lines: Vec<String> = reports
+        .iter()
+        .map(|report| {
+            let text = shorten(&report.directive_text);
+            match (report.accepted, report.deduped) {
+                (true, true) => format!("- {text}: already applied earlier; nothing changed."),
+                (true, false) => format!("- {text}: applied."),
+                (false, _) => format!(
+                    "- {text}: not applied ({}).",
+                    report.rejected_reasons.join("; ")
+                ),
+            }
+        })
+        .collect();
+    directive_block(&lines)
+}
+
+/// The note appended when a prompt's steering directives could not be applied at all.
+pub fn directive_failure_note(reason: &str) -> String {
+    directive_block(&[format!(
+        "- none of them were applied: {reason}. The plan is unchanged."
+    )])
 }
 
 type Fingerprint = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
@@ -265,7 +350,6 @@ pub struct UlwLoopExtension {
     cache: Arc<Mutex<StateCache>>,
     goal: Arc<Mutex<GoalCache>>,
     fingerprint: Fingerprint,
-    applier: SteerApplier,
 }
 
 impl Default for UlwLoopExtension {
@@ -277,7 +361,6 @@ impl Default for UlwLoopExtension {
             cache: Arc::default(),
             goal: Arc::default(),
             fingerprint: Arc::new(git_fingerprint),
-            applier: cli_applier(),
         }
     }
 }
@@ -293,13 +376,6 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 impl UlwLoopExtension {
-    /// Replaces how steering directives are applied (tests use a recorder).
-    #[must_use]
-    pub fn with_steer_applier(mut self, applier: SteerApplier) -> Self {
-        self.applier = applier;
-        self
-    }
-
     /// Replaces the worktree fingerprint source.
     #[must_use]
     pub fn with_fingerprint(mut self, fingerprint: Fingerprint) -> Self {
@@ -312,10 +388,11 @@ impl UlwLoopExtension {
     }
 
     fn read(&self, ctx: &ExtensionContext, lifecycle: &dyn LifecycleApi) -> RunState {
-        let Some(dir) = session_dir(&ctx.cwd, &session_of(ctx)) else {
+        let session = session_of(ctx);
+        let Some(dir) = session_dir(&ctx.cwd, &session) else {
             return RunState::default();
         };
-        let read = read_plan(&dir);
+        let read = read_plan(&ctx.cwd, &session);
         if let Some(run_id) = self.completion.observe(&read)
             && let Err(error) = lifecycle.mark_run_completed(&run_id)
         {
@@ -405,9 +482,10 @@ impl UlwLoopExtension {
         *self.goal.lock().unwrap_or_else(PoisonError::into_inner) = GoalCache::default();
     }
 
-    /// The rewritten user input, if any: applied steering directives are noted, and a steer sent
-    /// while a turn runs gets the reminder when the run is open. The second value is a warning to
-    /// log when directives could not be applied.
+    /// The rewritten user input, if any: steering directives are applied to the session's plan in
+    /// process and the outcome is noted, and a steer sent while a turn runs gets the reminder when
+    /// the run is open. The second value is a warning to log when directives could not be applied.
+    /// It blocks on the plan's state lock; the input hook runs it on the blocking pool.
     pub fn transform_user_input(
         &self,
         cwd: &Path,
@@ -416,27 +494,53 @@ impl UlwLoopExtension {
         streaming: bool,
     ) -> (Option<String>, Option<String>) {
         let mut transformed = text.to_owned();
-        let mut warning = None;
-        let directives = find_directives(text);
-        if !directives.is_empty() {
-            let batch = Value::Array(directives.iter().map(|d| d.proposal.clone()).collect());
-            let result = (self.applier)(cwd, session, &batch);
-            if let Err(error) = &result {
-                warning = Some(format!(
-                    "ulw-loop: steering directive for session {session} failed: {error}"
-                ));
-            }
-            transformed = format!(
-                "{transformed}\n\n{}",
-                outcome_note(directives.len(), &result)
-            );
+        let (note, warning) = apply_directives(cwd, session, text);
+        if let Some(note) = note {
+            transformed = format!("{transformed}\n\n{note}");
         }
-        let run_open = session_dir(cwd, session)
-            .is_some_and(|dir| matches!(read_plan(&dir), PlanRead::Plan(plan) if is_active(&plan)));
+        let run_open = matches!(read_plan(cwd, session), PlanRead::Plan(plan) if is_active(&plan));
         if streaming && run_open {
             transformed = format!("{transformed}\n\n{}", steering_reminder());
         }
         ((transformed != text).then_some(transformed), warning)
+    }
+}
+
+/// True when plan continuation takes this session's next turn, so ulw-loop stays out of its way:
+/// plan continuation is switched on and has continuable work for the session.
+pub fn yields_to_plan_continuation(runtime: &ExtensionRuntime, cwd: &Path, session: &str) -> bool {
+    !plan_continuation_disabled(runtime) && has_continuable_work(cwd, session)
+}
+
+/// Applies the steering directives of `text` to the plan of `session` under `cwd`. Returns the
+/// note for the prompt (none when the text holds no directive) and a warning to log when nothing
+/// could be applied.
+fn apply_directives(cwd: &Path, session: &str, text: &str) -> (Option<String>, Option<String>) {
+    let Some(sid) = normalize_session_id(session) else {
+        let found = directive::scan(text);
+        if found.directives.is_empty() && found.malformed.is_empty() {
+            return (None, None);
+        }
+        let reason = "this session has no id a ulw-loop plan can belong to";
+        return (
+            Some(directive_failure_note(reason)),
+            Some(format!(
+                "ulw-loop: steering directives were not applied: {reason}"
+            )),
+        );
+    };
+    match directive::apply_prompt(&SessionPaths::new(cwd, &sid), text, LOCK_WAIT) {
+        Ok(reports) if reports.is_empty() => (None, None),
+        Ok(reports) => (Some(directive_note(&reports)), None),
+        Err(error) => (
+            Some(directive_failure_note(&format!(
+                "{} ({})",
+                error.message, error.code
+            ))),
+            Some(format!(
+                "ulw-loop: steering directives for session {session} were not applied: {error}"
+            )),
+        ),
     }
 }
 
@@ -485,7 +589,7 @@ impl Extension for UlwLoopExtension {
                 if EDIT_TOOLS.contains(&tool) && !result.is_error {
                     this.engine.note_edit(&session_of(ctx));
                 }
-                if REFRESH_TOOLS.contains(&tool) {
+                if refreshes_run_state(tool) {
                     let run = this.refresh_after_tool(ctx, life.as_ref());
                     this.update_footer(ctx, &run);
                 }
@@ -507,12 +611,22 @@ impl Extension for UlwLoopExtension {
                 let session = session_of(ctx);
                 this.engine.on_user_input(&session);
                 *this.cache.lock().unwrap_or_else(PoisonError::into_inner) = StateCache::default();
-                let (text, warning) = this.transform_user_input(
-                    &ctx.cwd,
-                    &session,
-                    &input.text,
-                    input.streaming_behavior.is_some(),
-                );
+                let (worker, cwd, text) = (this.clone(), ctx.cwd.clone(), input.text.clone());
+                let streaming = input.streaming_behavior.is_some();
+                let session_id = session.clone();
+                let transformed = tokio::task::spawn_blocking(move || {
+                    worker.transform_user_input(&cwd, &session_id, &text, streaming)
+                })
+                .await;
+                let (text, warning) = match transformed {
+                    Ok(result) => result,
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "ulw-loop: reading the prompt of session {session} failed: {error}"
+                        )),
+                    ),
+                };
                 if let Some(warning) = warning {
                     log_warn(ctx, &warning);
                 }
@@ -528,8 +642,14 @@ impl Extension for UlwLoopExtension {
         api.on(EventKind::Input, on_input);
 
         let (this, disabled, life) = (self.clone(), Arc::clone(&off), Arc::clone(&lifecycle));
+        let runtime = api.runtime.clone();
         let on_end: ExtensionHandler = Arc::new(move |event, ctx| {
-            let (this, disabled, life) = (this.clone(), Arc::clone(&disabled), Arc::clone(&life));
+            let (this, disabled, life, runtime) = (
+                this.clone(),
+                Arc::clone(&disabled),
+                Arc::clone(&life),
+                runtime.clone(),
+            );
             Box::pin(async move {
                 let ExtensionEvent::AgentEnd {
                     messages,
@@ -545,7 +665,7 @@ impl Extension for UlwLoopExtension {
                 }
                 let session = session_of(ctx);
                 let turn = TurnPayload::from_agent_end(messages, *aborted, *will_retry);
-                let precedence = has_continuable_work(&ctx.cwd, &session);
+                let precedence = yields_to_plan_continuation(&runtime, &ctx.cwd, &session);
                 let decision = this.engine.on_agent_end(&session, turn, precedence, || {
                     let run = this.read(ctx, life.as_ref());
                     this.update_footer(ctx, &run);
@@ -577,7 +697,21 @@ impl Extension for UlwLoopExtension {
                     return Ok(EventResult::None);
                 }
                 let session = session_of(ctx);
-                let fingerprint = (this.fingerprint)(&ctx.cwd);
+                let fingerprint = if this.engine.needs_fingerprint(&session) {
+                    let (fingerprint, cwd) = (Arc::clone(&this.fingerprint), ctx.cwd.clone());
+                    match tokio::task::spawn_blocking(move || fingerprint(&cwd)).await {
+                        Ok(value) => value,
+                        Err(error) => {
+                            log_warn(
+                                ctx,
+                                &format!("ulw-loop: worktree fingerprint failed: {error}"),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 match this.engine.on_settled(&session, fingerprint) {
                     SettleDecision::Skip(reason) => {
                         log_info(ctx, &format!("ulw-loop continuation skipped: {reason:?}"));
@@ -615,6 +749,7 @@ impl Extension for UlwLoopExtension {
             let this = this.clone();
             Box::pin(async move {
                 this.stop(ctx);
+                this.engine.forget(&session_of(ctx));
                 Ok(EventResult::None)
             })
         });
