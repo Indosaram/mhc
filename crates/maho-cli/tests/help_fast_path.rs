@@ -131,6 +131,53 @@ fn help_commands_equal_the_command_table() {
     }
 }
 
+/// The command words that `main.rs` dispatches on: every match arm of the form `"word" =>` or
+/// `Some("word") =>`.
+fn dispatched_command_words(main_rs: &str) -> Vec<String> {
+    main_rs
+        .lines()
+        .filter_map(|line| {
+            let arm = line.trim_start();
+            let arm = arm.strip_prefix("Some(").unwrap_or(arm);
+            let rest = arm.strip_prefix('"')?;
+            let (word, tail) = rest.split_once('"')?;
+            let tail = tail.trim_start();
+            let tail = tail.strip_prefix(')').unwrap_or(tail).trim_start();
+            let is_word = !word.is_empty()
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            (is_word && tail.starts_with("=>")).then(|| word.to_owned())
+        })
+        .collect()
+}
+
+// RevWiring L3: a command dispatched in `main.rs` must also be in the command table, which
+// `help_commands_equal_the_command_table` ties to `help.txt`.
+#[test]
+fn every_dispatched_command_is_in_the_command_table() {
+    let main_rs = include_str!("../src/main.rs");
+    let dispatched = dispatched_command_words(main_rs);
+    for expected in ["doctor", "host", "config", "home", "init-deep", "import-omo"] {
+        assert!(
+            dispatched.iter().any(|word| word == expected),
+            "the dispatch scan missed `{expected}`: {dispatched:?}"
+        );
+    }
+    let first_words: Vec<&str> = COMMAND_WORDS
+        .iter()
+        .filter_map(|phrase| phrase.split(' ').next())
+        .collect();
+    let missing: Vec<&String> = dispatched
+        .iter()
+        .filter(|word| !first_words.contains(&word.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "main.rs dispatches {missing:?} but command_words.rs does not list them"
+    );
+}
+
 #[test]
 fn a_removed_help_line_is_named_in_the_failure() {
     let help_text = include_str!("../src/cli/help.txt");
