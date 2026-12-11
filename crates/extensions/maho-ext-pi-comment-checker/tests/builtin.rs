@@ -326,7 +326,7 @@ async fn given_a_clean_check_when_a_write_succeeds_then_the_result_is_unchanged(
 
 #[tokio::test]
 async fn given_a_checker_failure_then_one_warning_and_the_checker_stays_off() {
-    let fixture = fixture("printf 'boom\\nmore' >&2\nexit 7");
+    let fixture = fixture("printf 'boom\\nsecond-stderr-line' >&2\nexit 7");
     assert!(matches!(
         fixture.emit(write_event("a.rs")).await,
         EventResult::None
@@ -343,7 +343,7 @@ async fn given_a_checker_failure_then_one_warning_and_the_checker_stays_off() {
         message.contains(&fixture.binary.display().to_string()),
         "{message}"
     );
-    assert!(!message.contains("more"), "{message}");
+    assert!(!message.contains("second-stderr-line"), "{message}");
     assert!(matches!(
         fixture.emit(write_event("b.rs")).await,
         EventResult::None
