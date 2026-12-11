@@ -182,8 +182,8 @@ pub fn has_format_shadow(cwd: &Path) -> bool {
 
 /// `bun` resolves and, in a fresh temp directory, `bun format --help` succeeds and
 /// `bun format --write` rewrites an unformatted TypeScript file.
-pub async fn bun_formats(host: &Host, cwd: &Path) -> bool {
-    let Some(bun) = host.resolve_binary(cwd, "bun") else {
+pub async fn bun_formats(host: &Host, cwd: &Path, project_trusted: bool) -> bool {
+    let Some(bun) = host.resolve_binary(cwd, "bun", project_trusted) else {
         return false;
     };
     let Ok(dir) = tempfile::tempdir() else {
@@ -216,10 +216,10 @@ pub async fn bun_formats(host: &Host, cwd: &Path) -> bool {
 
 /// The prettier row after the Bun substitution: `bun format` when the project is a Bun project,
 /// nothing shadows `format`, and Bun proves it formats; prettier otherwise.
-pub async fn prettier_or_bun(host: &Host, cwd: &Path) -> FormatterKind {
+pub async fn prettier_or_bun(host: &Host, cwd: &Path, project_trusted: bool) -> FormatterKind {
     if is_bun_project(cwd, host.home_dir().as_deref())
         && !has_format_shadow(cwd)
-        && bun_formats(host, cwd).await
+        && bun_formats(host, cwd, project_trusted).await
     {
         FormatterKind::BunFormat
     } else {
