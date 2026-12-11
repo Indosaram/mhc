@@ -871,7 +871,10 @@ mod tests {
         for dir in [".omo", ".pi"] {
             std::fs::create_dir_all(project.join(dir)).expect("mkdir");
             std::fs::write(project.join(dir).join("lsp-client.json"), "{}").expect("write");
-            assert!(has_trust_requiring_project_resources(&cwd, Some(&home)), "{dir}");
+            assert!(
+                has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{dir}"
+            );
             std::fs::remove_dir_all(project.join(dir)).expect("remove");
         }
     }
