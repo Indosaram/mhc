@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/maho-apply-patch",
     "crates/maho-approval-gates",
     "crates/maho-ast-grep",
     "crates/maho-feedback",

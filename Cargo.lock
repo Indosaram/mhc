@@ -3023,6 +3023,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "maho-apply-patch"
+version = "0.0.0"
+dependencies = [
+ "icu_collator",
+ "maho-ai",
+ "maho-ext-api",
+ "maho-tools",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "maho-approval-gates"
 version = "0.0.0"
 dependencies = [
@@ -3654,16 +3668,14 @@ dependencies = [
 name = "maho-ext-gpt-apply-patch"
 version = "0.0.0"
 dependencies = [
- "icu_collator",
  "maho-ai",
+ "maho-apply-patch",
  "maho-ext-api",
  "maho-ext-host",
  "maho-interactive",
  "maho-test-support",
  "maho-tools",
  "maho-tui",
- "regex",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4638,9 +4650,9 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "maho-ai",
+ "maho-apply-patch",
  "maho-config",
  "maho-ext-api",
- "maho-ext-gpt-apply-patch",
  "maho-ext-host",
  "maho-task",
  "nix 0.30.1",

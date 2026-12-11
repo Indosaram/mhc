@@ -1,4 +1,4 @@
-use maho_ext_gpt_apply_patch::{
+use maho_apply_patch::{
     parser::parse_patch, patch_diff::create_patch_diff, text::strip_heredoc,
     workspace::resolve_patch_path,
 };

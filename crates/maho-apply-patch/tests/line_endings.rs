@@ -2,7 +2,7 @@
 //! `test/suite/regressions/2656-apply-patch-main-merge.test.ts` (senpi 903b8336): only the lines a
 //! patch changes are rewritten, so CRLF and mixed-ending files keep their endings.
 
-use maho_ext_gpt_apply_patch::apply::apply_patch_detailed;
+use maho_apply_patch::apply::apply_patch_detailed;
 use std::path::{Path, PathBuf};
 
 fn workspace_with(name: &str, content: &str) -> (tempfile::TempDir, PathBuf) {
@@ -112,8 +112,8 @@ async fn applies_a_duplicate_context_addition_on_a_crlf_file_and_counts_one_addi
         read(&file),
         "const a = 1;\r\nconst a = 1;\r\nconst b = 2;\r\n"
     );
-    let parsed = maho_ext_gpt_apply_patch::parser::parse_patch(patch).unwrap();
-    let maho_ext_gpt_apply_patch::types::ParsedPatch::Update { chunks, .. } = &parsed[0] else {
+    let parsed = maho_apply_patch::parser::parse_patch(patch).unwrap();
+    let maho_apply_patch::types::ParsedPatch::Update { chunks, .. } = &parsed[0] else {
         panic!("expected update hunk")
     };
     let counts = chunks.iter().fold((0, 0), |(added, removed), chunk| {

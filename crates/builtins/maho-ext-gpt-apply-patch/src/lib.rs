@@ -1,21 +1,13 @@
-pub mod apply;
+//! The `gpt-apply-patch` builtin extension: the `apply_patch` tool definition, its registration and
+//! the themed renderers. The patch engine (parsers, applier, previews) lives in `maho-apply-patch`;
+//! its modules are re-exported here under their original paths.
+pub use maho_apply_patch::{
+    apply, errors, line_endings, parser, patch_diff, patch_replace, preview, preview_format,
+    recovery, seek_sequence, streaming_parser, streaming_render, text, types, workspace,
+};
 pub mod constants;
-pub mod errors;
 pub mod extension;
 pub mod index;
-pub mod line_endings;
 pub mod params;
-pub mod parser;
-pub mod patch_diff;
-pub mod patch_replace;
-pub mod preview;
-pub mod preview_format;
-pub mod recovery;
 pub mod render;
-pub mod seek_sequence;
-pub mod streaming_parser;
-pub mod streaming_render;
-pub mod text;
 pub mod tool;
-pub mod types;
-pub mod workspace;

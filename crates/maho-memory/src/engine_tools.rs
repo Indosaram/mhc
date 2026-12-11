@@ -1,13 +1,13 @@
 //! `memory_apply_patch` and `memory_search`, plus the change validation a reflection run reuses.
 //!
 //! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §5. Patches are parsed and applied by
-//! `maho-ext-gpt-apply-patch`; every path is confined with [`crate::paths`], every resulting file is
+//! `maho-apply-patch`; every path is confined with [`crate::paths`], every resulting file is
 //! checked with [`crate::frontmatter`] and [`crate::redact`], and a failed write is rolled back to
 //! the exact bytes it started from.
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use maho_ext_gpt_apply_patch::types::ParsedPatch;
+use maho_apply_patch::types::ParsedPatch;
 
 use crate::bm25::RecallDocument;
 use crate::engine::{EngineConfig, MemoryStore, is_content_path, restore_snapshot, snapshot_files};
@@ -64,8 +64,7 @@ pub fn confined(repo: &Path, raw: &str) -> Result<String, String> {
         validate_memory_path(repo, trimmed, ValidateMemoryPathOptions::default())
     }
     .map_err(|error| format!("{raw}: {error}"))?;
-    let resolved =
-        maho_ext_gpt_apply_patch::workspace::resolve_patch_path(repo, Path::new(raw.trim()));
+    let resolved = maho_apply_patch::workspace::resolve_patch_path(repo, Path::new(raw.trim()));
     if resolved != target {
         return Err(format!(
             "{raw}: use a path relative to the memory repository (for example notes/topic.md)"
@@ -177,7 +176,7 @@ pub async fn apply_patch_with_trailers(
     trailers: &[String],
 ) -> Result<PatchOutcome, String> {
     let repo = store.paths.repo.clone();
-    let hunks = maho_ext_gpt_apply_patch::apply::parse_non_empty_patch(patch)?;
+    let hunks = maho_apply_patch::apply::parse_non_empty_patch(patch)?;
     let mut touched = BTreeSet::new();
     let mut errors = Vec::new();
     for hunk in &hunks {
@@ -210,7 +209,7 @@ pub async fn apply_patch_with_trailers(
     }
     let _guard = store.writer_lock("memory-apply-patch")?;
     let snapshot = snapshot_files(&repo, &touched);
-    let failures = match maho_ext_gpt_apply_patch::apply::apply_patch_detailed(&repo, patch).await {
+    let failures = match maho_apply_patch::apply::apply_patch_detailed(&repo, patch).await {
         Ok(result) if result.failures.is_empty() => validate_results(&repo, &touched),
         Ok(result) => result
             .failures

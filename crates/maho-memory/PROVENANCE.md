@@ -67,7 +67,7 @@
   git history) and no OmO checkout or binary was opened while writing it.
 - Implemented in `src/engine.rs` (identity, session binding, store, git runner, writer lock,
   commit, push), `src/engine_prompt.rs` (projection, reminders), `src/engine_tools.rs`
-  (`memory_apply_patch` on top of the MIT `maho-ext-gpt-apply-patch` parser/applier,
+  (`memory_apply_patch` on top of the MIT `maho-apply-patch` parser/applier,
   `memory_search`), `src/engine_recall.rs` (per-turn note recall), `src/facts_lane.rs`,
   `src/reflection_lane.rs`, `src/engine_session.rs` (event wiring, `/reflect`, `/dream`,
   `/memory engine`, `run-lane`), and the engine half of `src/extension.rs`. It wires the

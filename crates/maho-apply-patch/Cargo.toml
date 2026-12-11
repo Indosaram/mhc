@@ -1,0 +1,28 @@
+[package]
+name = "maho-apply-patch"
+description = "Host-agnostic core of the apply_patch tool: the patch envelope parsers (batch and streaming), the atomic applier with fuzzy seeking and line-ending preservation, previews and failure-recovery text. Shared by the gpt-apply-patch extension and the memory engine."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license = "MIT"
+autotests = false
+
+[dependencies]
+maho-ai = { path = "../maho-ai" }
+maho-ext-api = { path = "../maho-ext-api" }
+maho-tools = { path = "../maho-tools" }
+icu_collator = "=2.3.1"
+serde = { version = "=1.0.228", features = ["derive"] }
+tokio = { version = "=1.52.3", features = ["fs", "io-util", "rt"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+serde_json = "=1.0.149"
+tempfile = "=3.27.0"
+tokio = { version = "=1.52.3", features = ["macros"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
