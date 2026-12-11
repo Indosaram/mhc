@@ -1,5 +1,5 @@
 //! Additive client feature gates. Absent flags preserve classic output.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 pub const CUSTOM_UNSUPPORTED_CAPABILITY: &str = "custom_unsupported";
 pub const EXTENSION_EVENTS_CAPABILITY: &str = "extension_events";
 pub const RENDERED_COMPONENTS_CAPABILITY: &str = "rendered_components";
@@ -74,21 +74,27 @@ pub const RELEASE_CALLER_AWARE_CAPABILITY: &str = "release_caller_aware";
 pub const RECLAIM_SESSION_CAPABILITY: &str = "reclaim_session";
 /// The host honors `context.memory_write = "deny"`: recall-only memory, sticky across resume.
 pub const MEMORY_WRITE_DENY_CAPABILITY: &str = "memory_write_deny";
-/// A `memory_write = "deny"` session never registers the memory write tools (`retain`,
-/// `memory_forget`, `memory_apply_patch`) nor the effect set (maho-cli `session_role_policy`, refused
-/// again at call time by `maho-memory`): shells and process steering, `eval`, `apply_patch`, the
-/// LSP/ast-grep writers, `generate_image`, `computer`, the child-session spawners, `browser`,
-/// `git_bash`, `session_send`, `team`, `schedule_prompt`, `schedule_wakeup`, and the `task_*`/`team_*`
-/// tool families. It refuses every MCP tool outside the remote read-only allowlist, prompt-dispatched
-/// extension commands outside a builtin read-only allowlist, and client-submitted user bash. Not
+/// A `memory_write = "deny"` session never registers the memory write tools nor the effect set; both
+/// sets are the one shared table in `maho-memory` `write_guard` (`MEMORY_WRITE_TOOLS`, `EFFECT_TOOLS`,
+/// `EFFECT_TOOL_PREFIXES`), withheld by maho-cli `session_role_policy` and refused again at call time
+/// by `maho-memory`. The memory writers are `retain`, `memory_forget`, `memory_apply_patch`, the
+/// legacy `memory` and `onboarding_memory_apply`. The effect set covers shells and process steering,
+/// `eval`, `apply_patch`, the LSP/ast-grep writers, `generate_image`, `computer`,
+/// `computer_actions`, the child-session spawners, `browser`, `omo_browser_bridge`,
+/// `omo_desktop_toolkit`, `onboarding_understand`, `git_bash`, `session_send`, `team`,
+/// `schedule_prompt`, `schedule_wakeup`, and the `task_*`/`team_*`/`thread_*`/`desktop_*` tool
+/// families. In such a session only the builtin MCP extension's servers load, and every MCP tool
+/// outside their remote read-only allowlist is refused; so are prompt-dispatched extension commands
+/// outside a builtin read-only allowlist, and client-submitted user bash. Not
 /// covered: `write`/`edit` stay registered unless the client excludes them (`tools_exclude`; the
 /// memory root is guarded either way), and non-MCP tools of user-installed third-party extensions
 /// are not refused.
 pub const MEMORY_WRITE_DENY_EFFECTS_CAPABILITY: &str = "memory_write_deny_effects";
 /// The host honors `context.effect_tools = "deny"`: the session never registers that same effect set
-/// (the `task_*`/`team_*` families included) while its memory writes stay allowed; sticky across
-/// resume like `memory_write`. It refuses every MCP tool outside the remote read-only allowlist (no
-/// memory MCP server is allowed), prompt-dispatched extension commands outside the builtin read-only
+/// (the `task_*`/`team_*`/`thread_*`/`desktop_*` families included) while its memory writes stay
+/// allowed; sticky across resume like `memory_write`. Only the builtin MCP extension's servers load
+/// and every MCP tool outside their remote read-only allowlist is refused (no memory MCP server is
+/// allowed), as are prompt-dispatched extension commands outside the builtin read-only
 /// allowlist and the memory commands, and client-submitted user bash; the open requires memory.
 /// Not covered: `write`/`edit` stay registered unless the client excludes them (`tools_exclude`),
 /// and non-MCP tools of user-installed third-party extensions are not refused.
