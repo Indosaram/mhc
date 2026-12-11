@@ -49,7 +49,7 @@ the setting stays as the user config, or the default, has it.
 | `memory.reflection.sandbox` | The OS sandbox around the memory reflection and facts children |
 | `memory.reflection.merge` | Whether a reflection run's branch waits for a manual merge |
 | `memory.write_notice.enabled`, `memory.soul.edit_notice` | The notices that memory was written and that the soul was edited |
-| `task.isolation.enabled`, `task.isolation.apply` | Whether delegated tasks run in an isolated copy, and whether an isolated task's changes are applied to the workspace by themselves |
+| `task.isolation.enabled`, `task.isolation.apply`, `task.isolation.backend` | Whether delegated tasks run in an isolated copy, whether an isolated task's changes are applied to the workspace by themselves, and which backend makes the copy (the `btrfs`, `zfs` and `overlayfs` backends run the programs `btrfs`, `zfs` and `fuse-overlayfs`) |
 | `computer.stop_hotkey`, `computer.allow_host_relay_only_stop`, `computer.audit_log.enabled` | The computer-use stop chord, whether a session may rely on the host relay alone to stop, and the audit trail |
 
 Every `memory.*` key above is also user-only under `memory.agents.<name>`. `omo.jsonc` has no

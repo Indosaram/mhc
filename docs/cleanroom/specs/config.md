@@ -250,7 +250,7 @@ the rule the language-server config already follows: a project config can never 
 | `memory.reflection.sandbox` | the OS sandbox around the reflection and facts children |
 | `memory.reflection.merge` | whether a reflection run's branch waits for a manual merge |
 | `memory.write_notice.enabled`, `memory.soul.edit_notice` | the notices that memory was written and the soul edited |
-| `task.isolation.enabled`, `task.isolation.apply` | isolated delegated tasks and the manual apply of their changes |
+| `task.isolation.enabled`, `task.isolation.apply`, `task.isolation.backend` | isolated delegated tasks, the manual apply of their changes, and the backend that makes the copy (it may run a system tool such as `btrfs`, `zfs` or `fuse-overlayfs`) |
 | `computer.stop_hotkey`, `computer.allow_host_relay_only_stop`, `computer.audit_log.enabled` | the computer-use stop chord, a stop path through the host relay alone, and the audit trail |
 
 Each `memory.*` key is also listed under `memory.agents.<name>`. A key joins the list only when
@@ -908,9 +908,11 @@ User-only keys
     user's.
 59. Given the keys inside a project's `[native]` block, its `profiles.<name>` body or a harness block
     inside that body, then they are dropped too, and the user file's values apply in the view.
-60. Given the schema, then every key whose name matches path, command, cmd, url, endpoint, remote,
-    token, secret, key, env, program, executable or sandbox is either on the list or named, with a
-    reason, in the test's allow-list; a new key of that kind fails until it is.
+60. Given the schema, then every key with a path segment that matches path, command, cmd, url,
+    endpoint, remote, token, secret, key, env, program, executable, sandbox, isolation, approval or
+    permission is either covered by the list (the key itself or a container above it) or named, with
+    a reason, in the test's allow-lists; a new key of that kind fails until it is, a new child of a
+    matching container such as `task.isolation` included.
 
 Union lists
 61. Given `exclude_models` in the user file and in two project files (farthest, nearest), then the

@@ -167,7 +167,8 @@ fn collect_without_effect(section: &Value, prefix: &str, found: &mut Vec<String>
 /// container (the document, a typed harness block, a `profiles.<name>` body, or a harness block
 /// inside one) and `*` matches any map key. Every key here has a consumer, and the memory keys are
 /// listed twice because `memory.agents.<name>` overrides them per agent. `tests/user_only_keys.rs`
-/// fails when a new schema key looks like one of these and is neither listed nor explained.
+/// fails when a schema key with a word like these anywhere in its path, a new child of
+/// `task.isolation` included, is neither listed nor explained.
 ///
 /// Instruction text (`prompt`, `prompt_append`) and model references stay settable by a project:
 /// the first steers the model the way `AGENTS.md` does, the second only picks among providers the
@@ -192,10 +193,12 @@ pub const USER_ONLY_KEYS: &[&str] = &[
     "memory.agents.*.write_notice.enabled",
     "memory.soul.edit_notice",
     "memory.agents.*.soul.edit_notice",
-    // Whether delegated tasks run in an isolated copy, and whether an isolated task's changes are
-    // applied to the workspace by themselves.
+    // Task isolation: whether delegated tasks run in an isolated copy, whether an isolated task's
+    // changes are applied to the workspace by themselves, and which backend makes the copy (the
+    // `btrfs`, `zfs` and `overlayfs` backends run the programs `btrfs`, `zfs` and `fuse-overlayfs`).
     "task.isolation.enabled",
     "task.isolation.apply",
+    "task.isolation.backend",
     // Computer use: the stop chord, whether a session may rely on the host relay alone to stop, and
     // the audit trail.
     "computer.stop_hotkey",

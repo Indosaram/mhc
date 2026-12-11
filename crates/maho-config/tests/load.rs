@@ -1314,7 +1314,7 @@ fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
                 "write_notice": {"enabled": true},
                 "soul": {"edit_notice": true}
             },
-            "task": {"isolation": {"enabled": true, "apply": false}},
+            "task": {"isolation": {"enabled": true, "apply": false, "backend": "rcopy"}},
             "computer": {"audit_log": {"enabled": true}, "stop_hotkey": "ctrl+alt+shift+k"}
         }"#,
     );
@@ -1327,7 +1327,7 @@ fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
                 "soul": {"edit_notice": false},
                 "agents": {"a": {"reflection": {"sandbox": "off"}}}
             },
-            "task": {"isolation": {"enabled": false, "apply": true}, "max_depth": 2},
+            "task": {"isolation": {"enabled": false, "apply": true, "backend": "overlayfs"}, "max_depth": 2},
             "computer": {
                 "enabled": true,
                 "allow_host_relay_only_stop": true,
@@ -1348,6 +1348,7 @@ fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
     assert!(r.view["memory"]["agents"].get("a").is_none());
     assert_eq!(r.view["task"]["isolation"]["enabled"], json!(true));
     assert_eq!(r.view["task"]["isolation"]["apply"], json!(false));
+    assert_eq!(r.view["task"]["isolation"]["backend"], json!("rcopy"));
     assert_eq!(r.view["computer"]["audit_log"]["enabled"], json!(true));
     assert_eq!(r.view["computer"]["stop_hotkey"], json!("ctrl+alt+shift+k"));
     assert!(
@@ -1375,6 +1376,7 @@ fn a_project_file_cannot_switch_off_a_safety_control_the_user_set() {
             "memory.soul.edit_notice",
             "memory.write_notice.enabled",
             "task.isolation.apply",
+            "task.isolation.backend",
             "task.isolation.enabled",
         ]
     );

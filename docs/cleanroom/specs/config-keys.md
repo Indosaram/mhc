@@ -29,9 +29,9 @@ whole string must match.
 - User-only keys: `computer.engine_path`, `git_master.git_env_prefix`, `memory.sync.remote`,
   `memory.reflection.sandbox`, `memory.reflection.merge`, `memory.write_notice.enabled`,
   `memory.soul.edit_notice` (each also under `memory.agents.<name>`), `task.isolation.enabled`,
-  `task.isolation.apply`, `computer.stop_hotkey`, `computer.allow_host_relay_only_stop` and
-  `computer.audit_log.enabled` are accepted in the user layer only; every other layer loses them
-  (config.md §4.7).
+  `task.isolation.apply`, `task.isolation.backend`, `computer.stop_hotkey`,
+  `computer.allow_host_relay_only_stop` and `computer.audit_log.enabled` are accepted in the user
+  layer only; every other layer loses them (config.md §4.7).
 - `profiles.<name>`: may contain the same keys as a typed harness block **except `gateway`**, plus
   the four harness blocks.
 - Inside layers (single files) every field is optional and no defaults apply; required markers
