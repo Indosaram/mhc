@@ -1616,7 +1616,7 @@ fn register_doctor_summary(engine: &Arc<Engine>) {
         engines.retain(|weak| weak.strong_count() > 0);
         engines.push(Arc::downgrade(engine));
     }
-    maho_doctor::register_extra_lines("memory", Arc::new(doctor_lines));
+    maho_config::doctor_extras::register_extra_lines("memory", Arc::new(doctor_lines));
 }
 
 /// The `/doctor` memory line for `session` running in `cwd`.

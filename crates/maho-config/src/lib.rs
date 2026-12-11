@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod cst;
 pub mod diagnostics;
+pub mod doctor_extras;
 pub mod env;
 pub mod ext;
 pub mod fs;

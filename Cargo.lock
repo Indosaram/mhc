@@ -4639,7 +4639,6 @@ dependencies = [
  "chrono",
  "maho-ai",
  "maho-config",
- "maho-doctor",
  "maho-ext-api",
  "maho-ext-gpt-apply-patch",
  "maho-ext-host",

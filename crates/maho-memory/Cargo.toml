@@ -12,7 +12,6 @@ maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-host = { path = "../maho-ext-host" }
 maho-ext-gpt-apply-patch = { path = "../builtins/maho-ext-gpt-apply-patch" }
 maho-ai = { path = "../maho-ai" }
-maho-doctor = { path = "../maho-doctor" }
 # The built-in category table and lanes the advisor resolves `memory.recall.category` through.
 maho-task = { path = "../maho-task" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }

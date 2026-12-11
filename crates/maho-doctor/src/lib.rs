@@ -11,6 +11,8 @@ use maho_model_select::{
 };
 use std::path::{Path, PathBuf};
 
+pub use maho_config::doctor_extras::extra_lines;
+
 /// `id (Display name)` when the display name differs from the id, else the id.
 fn profile_label(profiles: &[ModelProfile], id: &str) -> String {
     profiles
@@ -481,37 +483,6 @@ fn resolve_ast_grep(toolchain: &Toolchain) -> Option<PathBuf> {
     })
 }
 
-/// A source of extra lines for the interactive `/doctor`, given the session's working directory
-/// and its session id (a subsystem may have bound the session to state other than the
-/// directory's).
-pub type ExtraLines = std::sync::Arc<dyn Fn(&Path, &str) -> Vec<String> + Send + Sync>;
-
-static EXTRA_LINES: std::sync::Mutex<std::collections::BTreeMap<String, ExtraLines>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-
-/// Register (or replace) the extra-line source `name`; an extension that owns a subsystem adds its
-/// one-line summary this way without the interactive mode depending on it.
-pub fn register_extra_lines(name: &str, source: ExtraLines) {
-    EXTRA_LINES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(name.to_owned(), source);
-}
-
-/// The lines of every registered source for session `session_id` in `cwd`, in name order.
-pub fn extra_lines(cwd: &Path, session_id: &str) -> Vec<String> {
-    let sources: Vec<ExtraLines> = EXTRA_LINES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .values()
-        .cloned()
-        .collect();
-    sources
-        .iter()
-        .flat_map(|source| source(cwd, session_id))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,17 +578,6 @@ mod tests {
             "{text}"
         );
         assert!(!report.failed, "{text}");
-    }
-
-    #[test]
-    fn registered_sources_add_their_lines() {
-        register_extra_lines(
-            "test-source",
-            std::sync::Arc::new(|cwd: &Path, session: &str| {
-                vec![format!("seen {} in {session}", cwd.display())]
-            }),
-        );
-        assert!(extra_lines(Path::new("/w"), "s1").contains(&"seen /w in s1".to_owned()));
     }
 
     #[test]
