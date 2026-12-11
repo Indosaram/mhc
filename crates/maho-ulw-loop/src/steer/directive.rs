@@ -6,12 +6,12 @@
 //! the same validation and ledger recording as `mhc ulw-loop steer`, with the source fixed to
 //! `user_prompt_submit` and a signature that keeps a retyped directive from applying twice.
 
-use super::{apply, Item};
+use super::{Item, apply};
 use crate::error::UlwResult;
 use crate::model::now_rfc3339;
 use crate::rules::collapse_ws;
 use crate::store::{self, SessionPaths};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 

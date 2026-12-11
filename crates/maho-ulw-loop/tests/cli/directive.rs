@@ -1,4 +1,4 @@
-use crate::common::{Workspace, SID};
+use crate::common::{SID, Workspace};
 use maho_ulw_loop::steer::directive::{apply_prompt, scan};
 use maho_ulw_loop::store::SessionPaths;
 use serde_json::json;
@@ -179,10 +179,12 @@ fn an_applied_directive_is_recorded_with_the_prompt_source_and_not_applied_twice
         .find(|entry| entry["kind"] == "steering_accepted")
         .expect("a steering entry");
     assert_eq!(entry["steering"]["source"], "user_prompt_submit");
-    assert!(entry["steering"]["directiveText"]
-        .as_str()
-        .expect("directive text")
-        .starts_with("OMO_ULW_LOOP_STEER:"));
+    assert!(
+        entry["steering"]["directiveText"]
+            .as_str()
+            .expect("directive text")
+            .starts_with("OMO_ULW_LOOP_STEER:")
+    );
     // When the same prompt is applied again.
     let second = apply_prompt(&paths, &prompt, WAIT).expect("second");
     // Then it is deduped and no story is added.
@@ -209,10 +211,12 @@ fn a_rejected_directive_reports_its_reasons_and_changes_no_story() {
     let reports = apply_prompt(&paths, &prompt_with(&directive), WAIT).expect("applied");
     // Then the report says why and the plan keeps its one story.
     assert!(!reports[0].accepted);
-    assert!(reports[0]
-        .rejected_reasons
-        .iter()
-        .any(|reason| reason.contains("evidence")));
+    assert!(
+        reports[0]
+            .rejected_reasons
+            .iter()
+            .any(|reason| reason.contains("evidence"))
+    );
     assert_eq!(
         ws.ok(&["status"])["plan"]["goals"]
             .as_array()
