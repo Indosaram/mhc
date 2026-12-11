@@ -250,11 +250,12 @@ fn materialize(paths: &SessionPaths, plan: &Plan, ledger: &[LedgerEntry]) -> Ulw
     write_if_changed(paths, &paths.brief(), brief.as_bytes())
 }
 
-/// Reads the session state. `Ok(None)` when no plan exists at all; `ULW_LOOP_PLAN_INVALID` when
-/// `goals.json` is present but is not a v1 plan and no revision rescues it.
-pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
-    let records = read_records(paths);
-    let newest = records.last();
+/// Picks the plan a read uses from the cached view and the newest record; the flag says whether
+/// it came from the record (so the views are stale). `Ok(None)` when no plan exists at all.
+fn select_plan(
+    paths: &SessionPaths,
+    newest: Option<&RevisionRecord>,
+) -> UlwResult<Option<(Plan, bool)>> {
     let cached = read_cached_plan(paths)?;
     let (plan, from_record) = match (cached, newest) {
         (Cached::Plan(cached), Some(record)) => {
@@ -297,6 +298,16 @@ pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
             ),
         ));
     }
+    Ok(Some((plan, from_record)))
+}
+
+/// Reads the session state. `Ok(None)` when no plan exists at all; `ULW_LOOP_PLAN_INVALID` when
+/// `goals.json` is present but is not a v1 plan and no revision rescues it.
+pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
+    let records = read_records(paths);
+    let Some((plan, from_record)) = select_plan(paths, records.last())? else {
+        return Ok(None);
+    };
     let ledger = merge_ledger(
         read_legacy_ledger(paths),
         &records,
@@ -306,6 +317,13 @@ pub fn load(paths: &SessionPaths) -> UlwResult<Option<State>> {
         materialize(paths, &plan, &ledger)?;
     }
     Ok(Some(State { plan, ledger }))
+}
+
+/// The plan [`load`] would use, read without the lock and without refreshing the materialized
+/// views or merging the ledger. Session hooks use it: they observe the plan and never write.
+pub fn peek_plan(paths: &SessionPaths) -> UlwResult<Option<Plan>> {
+    let records = read_records(paths);
+    Ok(select_plan(paths, records.last())?.map(|(plan, _)| plan))
 }
 
 /// Like [`load`], but a missing plan is `ULW_LOOP_PLAN_MISSING` with recovery advice.

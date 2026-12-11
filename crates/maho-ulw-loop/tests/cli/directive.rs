@@ -1,4 +1,4 @@
-use crate::common::{SID, Workspace};
+use crate::common::{Workspace, SID};
 use maho_ulw_loop::steer::directive::{apply_prompt, scan};
 use maho_ulw_loop::store::SessionPaths;
 use serde_json::json;
@@ -62,6 +62,33 @@ fn an_array_directive_is_a_batch_with_one_signature_per_proposal() {
         directive.proposals[0]["promptSignature"],
         directive.proposals[1]["promptSignature"]
     );
+}
+
+#[test]
+fn every_documented_alias_is_a_directive_and_the_source_is_forced() {
+    // Given one prompt per alias the skill documents, each carrying a proposal that names its own
+    // source.
+    for name in [
+        "omo.ulw-loop.steer",
+        "omo ulw-loop steer",
+        "ulw-loop steer",
+        "OMO_ULW_LOOP_STEER",
+    ] {
+        let prompt =
+            format!("please {name}: {{\"kind\":\"annotate_ledger\",\"source\":\"agent\"}} thanks");
+        // When the prompt is scanned.
+        let found = scan(&prompt);
+        // Then exactly one directive is found under the name as typed, and its source is the
+        // prompt's.
+        assert!(found.malformed.is_empty(), "{name}: {found:?}");
+        assert_eq!(found.directives.len(), 1, "{name}");
+        let directive = &found.directives[0];
+        assert!(directive.text.starts_with(&format!("{name}:")), "{name}");
+        assert_eq!(directive.proposals[0]["source"], "user_prompt_submit");
+    }
+    // And a mention of the CLI subcommand without a colon is not a directive.
+    let mention = scan("run mhc ulw-loop steer --session-id x");
+    assert!(mention.directives.is_empty() && mention.malformed.is_empty());
 }
 
 #[test]
@@ -152,12 +179,10 @@ fn an_applied_directive_is_recorded_with_the_prompt_source_and_not_applied_twice
         .find(|entry| entry["kind"] == "steering_accepted")
         .expect("a steering entry");
     assert_eq!(entry["steering"]["source"], "user_prompt_submit");
-    assert!(
-        entry["steering"]["directiveText"]
-            .as_str()
-            .expect("directive text")
-            .starts_with("OMO_ULW_LOOP_STEER:")
-    );
+    assert!(entry["steering"]["directiveText"]
+        .as_str()
+        .expect("directive text")
+        .starts_with("OMO_ULW_LOOP_STEER:"));
     // When the same prompt is applied again.
     let second = apply_prompt(&paths, &prompt, WAIT).expect("second");
     // Then it is deduped and no story is added.
@@ -184,12 +209,10 @@ fn a_rejected_directive_reports_its_reasons_and_changes_no_story() {
     let reports = apply_prompt(&paths, &prompt_with(&directive), WAIT).expect("applied");
     // Then the report says why and the plan keeps its one story.
     assert!(!reports[0].accepted);
-    assert!(
-        reports[0]
-            .rejected_reasons
-            .iter()
-            .any(|reason| reason.contains("evidence"))
-    );
+    assert!(reports[0]
+        .rejected_reasons
+        .iter()
+        .any(|reason| reason.contains("evidence")));
     assert_eq!(
         ws.ok(&["status"])["plan"]["goals"]
             .as_array()
