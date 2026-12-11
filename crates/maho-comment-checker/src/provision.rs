@@ -3,12 +3,14 @@
 //! when none is.
 
 use crate::binary::{BINARY_ENV, BinaryLookup, resolve_binary};
+use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Pinned release of `code-yeongyu/go-claude-code-comment-checker`.
 pub const VERSION: &str = "0.8.0";
@@ -16,6 +18,45 @@ pub const VERSION: &str = "0.8.0";
 pub const VERSION_MARKER: &str = "comment-checker.version";
 /// Legacy override some users still have set; honoured only for an absolute path to a file.
 pub const LEGACY_BINARY_ENV: &str = "OMO_COMMENT_CHECKER_BIN";
+
+/// One release asset and the lowercase hex SHA-256 it must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedAsset {
+    pub asset: &'static str,
+    pub sha256: &'static str,
+}
+
+/// Digests of the 0.8.0 assets, as listed in the release's `checksums.txt` (GitHub publishes the
+/// same values).
+pub const PINNED_ASSETS: [PinnedAsset; 5] = [
+    PinnedAsset {
+        asset: "comment-checker_v0.8.0_darwin_amd64.tar.gz",
+        sha256: "7408f026ece59fcc90fb7e598364e3c947e1cab277e59c639bf59096822ee4dc",
+    },
+    PinnedAsset {
+        asset: "comment-checker_v0.8.0_darwin_arm64.tar.gz",
+        sha256: "ac73b76f1ecf9615e859a0a7a00e76f25305563f87a7ee168cdd2e76c8e3855a",
+    },
+    PinnedAsset {
+        asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+        sha256: "0ff026fe244aa0af9567d53b0461c97abf5a50f86ce1ceb5531fd5419497dd4f",
+    },
+    PinnedAsset {
+        asset: "comment-checker_v0.8.0_linux_arm64.tar.gz",
+        sha256: "213e6d06c3d93c0614cc81ff52d542ad0fb59bc66af9d93c532981e098f18ae6",
+    },
+    PinnedAsset {
+        asset: "comment-checker_v0.8.0_windows_amd64.zip",
+        sha256: "6f69120be60b64bc25f8e36666b23bc4c2c62769b4da0a19b3b533f6c824ce95",
+    },
+];
+
+/// Time allowed to open the connection.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest pause between two reads of the response before the download is abandoned.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for the whole download (the archive is about 50 MB).
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub type FetchFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send>>;
 /// Downloads a URL into memory. Production uses [`http_fetcher`]; tests inject a fake.
@@ -45,11 +86,35 @@ pub fn download_url(asset: &str) -> String {
     )
 }
 
-/// HTTPS downloads with the process proxy settings; non-2xx statuses are errors.
+/// Lowercase hex SHA-256 of `bytes`.
+pub fn hex_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// HTTPS downloads with the process proxy settings and the default time limits; non-2xx
+/// statuses are errors.
 pub fn http_fetcher() -> Fetcher {
-    Arc::new(|url: String| -> FetchFuture {
+    http_fetcher_with(CONNECT_TIMEOUT, IDLE_TIMEOUT, TOTAL_TIMEOUT)
+}
+
+/// [`http_fetcher`] with explicit limits: a server that stops answering ends the download with an
+/// error instead of holding the caller forever.
+pub fn http_fetcher_with(connect: Duration, idle: Duration, total: Duration) -> Fetcher {
+    let client = reqwest::Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(idle)
+        .timeout(total)
+        .build()
+        .map_err(|error| error.to_string());
+    Arc::new(move |url: String| -> FetchFuture {
+        let client = client.clone();
         Box::pin(async move {
-            let response = reqwest::get(&url)
+            let response = client?
+                .get(&url)
+                .send()
                 .await
                 .map_err(|error| error.to_string())?;
             let status = response.status();
@@ -84,6 +149,8 @@ pub struct Locator {
     /// Node-style arch (`x64`, `arm64`).
     pub arch: String,
     pub offline: bool,
+    /// Digests a downloaded asset must match; an asset without one is never installed.
+    pub pins: Vec<PinnedAsset>,
     pub fetch: Fetcher,
     pub report: Reporter,
 }
@@ -122,6 +189,7 @@ impl Locator {
                     "" | "0" | "false" | "no" | "off"
                 )
             }),
+            pins: PINNED_ASSETS.to_vec(),
             fetch: http_fetcher(),
             report: Arc::new(|line: &str| eprintln!("{line}")),
         }
@@ -226,10 +294,22 @@ impl Locator {
         let Some(target) = self.managed_dir() else {
             return Err("cannot install: the home directory is unknown".to_owned());
         };
+        let Some(pin) = self.pins.iter().find(|pin| pin.asset == asset) else {
+            return Err(format!(
+                "no pinned checksum for {asset}; install comment-checker yourself"
+            ));
+        };
         let url = download_url(&asset);
         let bytes = (self.fetch)(url.clone())
             .await
             .map_err(|error| format!("download of {url} failed: {error}"))?;
+        let actual = hex_digest(&bytes);
+        if actual != pin.sha256 {
+            return Err(format!(
+                "checksum mismatch for {asset}: expected {}, got {actual}",
+                pin.sha256
+            ));
+        }
         let kind = if asset.ends_with(".zip") {
             ArchiveKind::Zip
         } else {
@@ -464,6 +544,7 @@ mod tests {
         let urls = Arc::new(Mutex::new(Vec::new()));
         let lines = Arc::new(Mutex::new(Vec::new()));
         let (counter, seen, sink) = (Arc::clone(&fetches), Arc::clone(&urls), Arc::clone(&lines));
+        let sha256: &'static str = Box::leak(hex_digest(&archive).into_boxed_str());
         let locator = Locator {
             binary_env: None,
             legacy_env: None,
@@ -474,6 +555,10 @@ mod tests {
             platform: "linux".to_owned(),
             arch: "x64".to_owned(),
             offline: false,
+            pins: vec![PinnedAsset {
+                asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+                sha256,
+            }],
             fetch: Arc::new(move |url: String| -> FetchFuture {
                 counter.fetch_add(1, Ordering::SeqCst);
                 seen.lock().expect("urls").push(url);
@@ -491,19 +576,66 @@ mod tests {
         }
     }
 
-    fn block_on<F: Future>(future: F) -> F::Output {
-        struct Noop;
-        impl std::task::Wake for Noop {
-            fn wake(self: Arc<Self>) {}
-        }
-        let waker = std::task::Waker::from(Arc::new(Noop));
-        let mut context = std::task::Context::from_waker(&waker);
-        let mut future = std::pin::pin!(future);
-        loop {
-            if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                return value;
+    #[tokio::test]
+    async fn given_a_server_that_never_answers_when_downloading_then_the_fetch_fails_on_its_own() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let holder = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
             }
-        }
+        });
+        let fetch = http_fetcher_with(
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(500),
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            fetch(format!("http://{address}/asset.tar.gz")),
+        )
+        .await
+        .expect("a stalled download must end without the caller's own deadline");
+        assert!(outcome.is_err(), "{outcome:?}");
+        holder.abort();
+    }
+
+    #[tokio::test]
+    async fn given_an_archive_whose_digest_differs_from_the_pin_when_locating_then_nothing_is_installed()
+     {
+        let mut harness = harness(tar_gz(&[("comment-checker", b"#!/bin/sh\nexit 0\n")]));
+        harness.locator.pins = vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }];
+        assert_eq!(harness.locator.locate().await, None);
+        assert!(!harness.locator.managed_dir().expect("managed").exists());
+        let lines = harness.lines.lock().expect("lines").clone();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("checksum mismatch"), "{lines:?}");
+    }
+
+    #[test]
+    fn the_pin_table_covers_every_release_asset() {
+        let expected: Vec<String> = [
+            ("darwin", "x64"),
+            ("darwin", "arm64"),
+            ("linux", "x64"),
+            ("linux", "arm64"),
+            ("win32", "x64"),
+        ]
+        .into_iter()
+        .filter_map(|(platform, arch)| release_asset(platform, arch))
+        .collect();
+        let pinned: Vec<&str> = PINNED_ASSETS.iter().map(|pin| pin.asset).collect();
+        assert_eq!(pinned, expected);
+        assert!(
+            PINNED_ASSETS.iter().all(|pin| pin.sha256.len() == 64
+                && pin.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        );
     }
 
     #[test]
@@ -524,10 +656,10 @@ mod tests {
         assert_eq!(release_asset("freebsd", "x64"), None);
     }
 
-    #[test]
-    fn given_no_binary_when_locating_then_the_release_is_extracted_with_its_marker() {
+    #[tokio::test]
+    async fn given_no_binary_when_locating_then_the_release_is_extracted_with_its_marker() {
         let harness = harness(tar_gz(&[("comment-checker", b"#!/bin/sh\nexit 0\n")]));
-        let found = block_on(harness.locator.locate()).expect("installed");
+        let found = harness.locator.locate().await.expect("installed");
         let managed = harness.locator.managed_dir().expect("managed");
         assert_eq!(found, managed.join("comment-checker"));
         assert_eq!(
@@ -550,8 +682,8 @@ mod tests {
         assert_eq!(harness.locator.find_installed(), Some(found));
     }
 
-    #[test]
-    fn given_a_stale_marker_when_locating_then_the_copy_is_replaced() {
+    #[tokio::test]
+    async fn given_a_stale_marker_when_locating_then_the_copy_is_replaced() {
         let harness = harness(tar_gz(&[("comment-checker", b"new")]));
         let managed = harness.locator.managed_dir().expect("managed");
         std::fs::create_dir_all(&managed).expect("managed dir");
@@ -559,20 +691,20 @@ mod tests {
         std::fs::write(managed.join("leftover"), "x").expect("leftover");
         std::fs::write(managed.join(VERSION_MARKER), "0.7.0\n").expect("old marker");
         assert_eq!(harness.locator.find_installed(), None);
-        let found = block_on(harness.locator.locate()).expect("installed");
+        let found = harness.locator.locate().await.expect("installed");
         assert_eq!(std::fs::read_to_string(&found).expect("binary"), "new");
         assert!(marker_matches(&managed));
         assert!(!managed.join("leftover").exists());
         assert_eq!(harness.fetches.load(Ordering::SeqCst), 1);
     }
 
-    #[test]
-    fn given_an_escaping_entry_when_installing_then_nothing_lands_outside_and_it_fails() {
+    #[tokio::test]
+    async fn given_an_escaping_entry_when_installing_then_nothing_lands_outside_and_it_fails() {
         let harness = harness(tar_gz(&[
             ("../evil", b"x"),
             ("comment-checker", b"#!/bin/sh\n"),
         ]));
-        assert_eq!(block_on(harness.locator.locate()), None);
+        assert_eq!(harness.locator.locate().await, None);
         let runtime = harness
             .root
             .path()
@@ -588,11 +720,11 @@ mod tests {
         assert!(lines[0].contains("escapes"), "{lines:?}");
     }
 
-    #[test]
-    fn given_offline_mode_when_locating_then_nothing_is_fetched() {
+    #[tokio::test]
+    async fn given_offline_mode_when_locating_then_nothing_is_fetched() {
         let mut harness = harness(tar_gz(&[("comment-checker", b"x")]));
         harness.locator.offline = true;
-        assert_eq!(block_on(harness.locator.locate()), None);
+        assert_eq!(harness.locator.locate().await, None);
         assert_eq!(harness.fetches.load(Ordering::SeqCst), 0);
     }
 
@@ -616,12 +748,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn given_a_failing_download_when_locating_then_one_line_names_the_url() {
+    #[tokio::test]
+    async fn given_a_failing_download_when_locating_then_one_line_names_the_url() {
         let mut harness = harness(Vec::new());
         harness.locator.fetch =
             Arc::new(|_url: String| -> FetchFuture { Box::pin(async { Err("HTTP 404".into()) }) });
-        assert_eq!(block_on(harness.locator.locate()), None);
+        assert_eq!(harness.locator.locate().await, None);
         let lines = harness.lines.lock().expect("lines").clone();
         assert_eq!(lines.len(), 1);
         assert!(
