@@ -86,7 +86,7 @@ pub struct ReapResult {
 pub const OWNER_START_TOLERANCE_MS: f64 = 2_000.0;
 pub const DEFAULT_KILL_GRACE_MS: u64 = 1_000;
 /// `ps -o lstart=` is always `Www Mmm dd hh:mm:ss yyyy`; the command follows.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const LSTART_LENGTH: usize = 24;
 
 /// EPERM: the pid exists but belongs to someone else - alive, and certainly not ours to kill.
@@ -123,26 +123,46 @@ async fn read_linux_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence
     }))
 }
 
-#[cfg(target_os = "macos")]
-async fn read_darwin_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence>> {
-    let output = std::process::Command::new("ps")
+/// `ps -o lstart=,command= -p <pid>`. `lstart` is printed in the local zone, but an identity
+/// records an epoch instant and `process_start_time_ms` reads the text as UTC, so the child runs
+/// in UTC: a zone offset would put the start hours away and the owner would never be confirmed.
+/// The C locale keeps the month and weekday names English.
+#[cfg(any(target_os = "macos", test))]
+fn darwin_ps_command(pid: u32) -> std::process::Command {
+    let mut command = std::process::Command::new("ps");
+    command
         .args(["-o", "lstart=,command=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other("ps failed"));
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        .env("TZ", "UTC0");
+    command
+}
+
+/// The evidence in `ps -o lstart=,command=` output (see `darwin_ps_command`): the fixed-width
+/// start in UTC, then the command line. A start with no command after it is no evidence.
+#[cfg(any(target_os = "macos", test))]
+fn parse_darwin_evidence(output: &str) -> Option<ProcessEvidence> {
+    let text = output.trim();
     if text.len() <= LSTART_LENGTH || !text.is_char_boundary(LSTART_LENGTH) {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(ProcessEvidence {
+    Some(ProcessEvidence {
         started_at_ms: maho_tool_child::group_ownership::process_start_time_ms(
             &text[..LSTART_LENGTH],
         ),
         argv: Some(text[LSTART_LENGTH..].trim().to_owned()),
         environ: None,
-    }))
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn read_darwin_evidence(pid: u32) -> std::io::Result<Option<ProcessEvidence>> {
+    let output = darwin_ps_command(pid).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("ps failed"));
+    }
+    Ok(parse_darwin_evidence(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
 }
 
 fn default_evidence(platform: Platform, pid: u32) -> EvidenceFuture {
@@ -384,6 +404,74 @@ mod tests {
             .await,
             OwnerVerdict::Confirmed
         );
+    }
+
+    #[test]
+    fn darwin_ps_prints_the_start_in_utc_in_the_c_locale() {
+        let command = darwin_ps_command(4242);
+        assert_eq!(command.get_program(), "ps");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, ["-o", "lstart=,command=", "-p", "4242"]);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for pinned in [("TZ", "UTC0"), ("LC_ALL", "C")] {
+            assert!(
+                envs.contains(&(pinned.0.to_owned(), Some(pinned.1.to_owned()))),
+                "{pinned:?} missing from {envs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn darwin_evidence_reads_the_utc_start_and_the_command_line() {
+        // `Tue Nov 14 22:15:00 2023` is `START`.
+        let evidence =
+            parse_darwin_evidence(" Tue Nov 14 22:15:00 2023 /bin/bash -c tail -f log\n").unwrap();
+        assert_eq!(evidence.started_at_ms, Some(START));
+        assert_eq!(evidence.argv.as_deref(), Some("/bin/bash -c tail -f log"));
+        assert_eq!(evidence.environ, None);
+        // A one-digit day is space padded; the start is still the first 24 columns.
+        let evidence = parse_darwin_evidence("Sat Oct  3 05:00:00 2026 sh -c sleep 9").unwrap();
+        assert_eq!(evidence.started_at_ms, Some(1_791_003_600_000.0));
+        assert_eq!(evidence.argv.as_deref(), Some("sh -c sleep 9"));
+        // A start with no command after it, or nothing at all, is no evidence.
+        assert_eq!(parse_darwin_evidence("Tue Nov 14 22:15:00 2023\n"), None);
+        assert_eq!(parse_darwin_evidence(""), None);
+    }
+
+    /// An identity records an epoch instant, so the start `ps` prints has to be UTC to compare
+    /// with it: the same instant printed in a +09:00 zone reads nine hours late and is not the
+    /// owner.
+    #[tokio::test]
+    async fn darwin_confirms_a_start_printed_in_utc_and_not_the_same_instant_in_local_time() {
+        let mut identity = runtime(&["sh", "-c", "sleep 9"]);
+        // The wall clock after the spawn, inside the second `ps` floors the start to.
+        identity.started_at_ms += 700.0;
+        for (lstart, verdict) in [
+            ("Tue Nov 14 22:15:00 2023", OwnerVerdict::Confirmed),
+            ("Wed Nov 15 07:15:00 2023", OwnerVerdict::Unverifiable),
+        ] {
+            let probe = probes(
+                Platform::Darwin,
+                true,
+                parse_darwin_evidence(&format!("{lstart} sh -c sleep 9")),
+            );
+            assert_eq!(
+                confirm_owner(&identity, Some("mon_1"), &probe).await,
+                verdict,
+                "{lstart}"
+            );
+        }
     }
 
     #[tokio::test]
