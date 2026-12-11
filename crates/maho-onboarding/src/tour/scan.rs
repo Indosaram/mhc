@@ -145,7 +145,7 @@ impl ScanOptions {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    fn is_project_dir(&self, dir: &Path) -> bool {
+    pub(super) fn is_project_dir(&self, dir: &Path) -> bool {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return false;
         }
@@ -279,7 +279,7 @@ pub fn list_transcripts(
             });
         }
     })?;
-    found.sort_by(|a, b| b.modified.cmp(&a.modified));
+    found.sort_by_key(|entry| std::cmp::Reverse(entry.modified));
     let total = found.len();
     found.truncate(cap);
     Ok((found, total))
@@ -416,10 +416,8 @@ fn read_claude(text: &str, builder: &mut Builder) {
             builder.cwd = str_at(&line, "/cwd").map(str::to_owned);
         }
         match str_at(&line, "/type") {
-            Some("summary") => {
-                if builder.title.is_none() {
-                    builder.title = str_at(&line, "/summary").map(str::to_owned);
-                }
+            Some("summary") if builder.title.is_none() => {
+                builder.title = str_at(&line, "/summary").map(str::to_owned);
             }
             Some("user") => {
                 builder.stamp(str_at(&line, "/timestamp"));
@@ -646,7 +644,7 @@ fn mhc_projects(
             files.push((path, modified));
         }
     })?;
-    files.sort_by(|a, b| b.1.cmp(&a.1));
+    files.sort_by_key(|file| std::cmp::Reverse(file.1));
     files.truncate(options.limits.per_source);
     for (path, modified) in files {
         if options.expired() {
@@ -714,7 +712,7 @@ pub fn scan(scan_id: &str, options: &ScanOptions) -> ScanReport {
             Err(error) => failure = Some(format!("{}: {error}", source.as_str())),
         }
     }
-    transcripts.sort_by(|a, b| b.modified.cmp(&a.modified));
+    transcripts.sort_by_key(|transcript| std::cmp::Reverse(transcript.modified));
     let mut in_scope = Vec::new();
     for transcript in transcripts {
         if options.expired() {

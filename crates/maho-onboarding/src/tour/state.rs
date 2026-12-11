@@ -154,7 +154,8 @@ impl TourState {
         let claimed_at = parsed
             .as_ref()
             .and_then(|value| value.get("claimedAt"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let Some(claimed_at) = claimed_at else {
             let completed_at = parsed
                 .as_ref()
@@ -175,7 +176,7 @@ impl TourState {
         });
         Ok((
             Marker::Held(Held {
-                claimed_at: parse_time(claimed_at),
+                claimed_at: parse_time(&claimed_at),
                 owner,
                 nonce: value
                     .get("nonce")
