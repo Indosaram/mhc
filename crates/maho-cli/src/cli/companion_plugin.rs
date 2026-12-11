@@ -279,7 +279,8 @@ fn install_packages(packages: Vec<String>, plugin: &str, paths: &Paths) -> Vec<S
     kept
 }
 
-/// Backs the settings up, then replaces them atomically; returns the backup path.
+/// Backs the settings up, then replaces them atomically; returns the backup path. A symlinked
+/// settings file (dotfiles) is written through to its target, which keeps its mode.
 fn write_settings(
     agent_dir: &Path,
     settings_path: &Path,
@@ -288,24 +289,46 @@ fn write_settings(
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(agent_dir)
         .map_err(|error| format!("cannot create {}: {error}", agent_dir.display()))?;
+    let target = write_target(settings_path)?;
+    let directory = target.parent().unwrap_or(agent_dir);
+    let permissions = std::fs::metadata(&target)
+        .ok()
+        .map(|metadata| metadata.permissions());
     let backup = original.unwrap_or_else(|| b"{}\n".to_vec());
     let backup_path = create_backup(settings_path, &backup)?;
     let mut text = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
     text.push('\n');
-    let mut temporary = tempfile::NamedTempFile::new_in(agent_dir)
-        .map_err(|error| format!("cannot write in {}: {error}", agent_dir.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
     temporary
         .write_all(text.as_bytes())
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| format!("cannot write settings: {error}"))?;
-    temporary.persist(settings_path).map_err(|error| {
-        format!(
-            "cannot replace {}: {}",
-            settings_path.display(),
-            error.error
-        )
-    })?;
+    if let Some(permissions) = permissions {
+        temporary
+            .as_file()
+            .set_permissions(permissions)
+            .map_err(|error| format!("cannot keep the mode of {}: {error}", target.display()))?;
+    }
+    temporary
+        .persist(&target)
+        .map_err(|error| format!("cannot replace {}: {}", target.display(), error.error))?;
     Ok(backup_path)
+}
+
+/// The file a settings write replaces: the settings path, or for a symlink its final target so
+/// the link survives. A link whose target is missing is refused rather than replaced.
+fn write_target(settings_path: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(settings_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(settings_path)
+            .map_err(|error| {
+                format!(
+                    "cannot resolve the symlink {}: {error}",
+                    settings_path.display()
+                )
+            }),
+        _ => Ok(settings_path.to_path_buf()),
+    }
 }
 
 /// `<settings>.<unix seconds>.backup`, else `<settings>.<unix seconds>-<n>.backup` with the
@@ -641,5 +664,53 @@ mod tests {
         assert_eq!(names.len(), 2, "{names:?}");
         assert!(names.iter().any(|name| name == "settings.json"));
         assert!(names.iter().any(|name| name.ends_with(".backup")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_written_through_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        // Given settings.json linked to a 0644 file in a dotfiles directory.
+        let fixture = Fixture::new().with_plugin();
+        let dotfiles = fixture.paths.home.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let linked = dotfiles.join("settings.json");
+        std::fs::write(&linked, r#"{"theme":"dark"}"#).unwrap();
+        std::fs::set_permissions(&linked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::create_dir_all(&fixture.paths.agent_dir).unwrap();
+        std::os::unix::fs::symlink(&linked, fixture.settings_path()).unwrap();
+        // When installing.
+        run(Action::Install, &fixture.paths).unwrap();
+        // Then the link stays, its target holds the new settings and keeps its mode.
+        let link = std::fs::symlink_metadata(fixture.settings_path()).unwrap();
+        assert!(link.file_type().is_symlink());
+        let written: Value = serde_json::from_slice(&std::fs::read(&linked).unwrap()).unwrap();
+        assert_eq!(written["theme"], json!("dark"));
+        assert_eq!(written["packages"], json!([fixture.plugin()]));
+        let mode = std::fs::metadata(&linked).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_settings_symlink_is_refused_and_left_alone() {
+        // Given settings.json linked to a file that does not exist.
+        let fixture = Fixture::new().with_plugin();
+        let missing = fixture.paths.home.join("dotfiles/settings.json");
+        std::fs::create_dir_all(&fixture.paths.agent_dir).unwrap();
+        std::os::unix::fs::symlink(&missing, fixture.settings_path()).unwrap();
+        // When installing.
+        let error = run(Action::Install, &fixture.paths).unwrap_err();
+        // Then it fails naming the link, the link is untouched and nothing else is written.
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(
+            std::fs::read_link(fixture.settings_path()).unwrap(),
+            missing
+        );
+        assert!(!missing.exists());
+        assert_eq!(
+            std::fs::read_dir(&fixture.paths.agent_dir).unwrap().count(),
+            1
+        );
     }
 }
