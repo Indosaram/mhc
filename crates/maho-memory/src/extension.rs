@@ -1619,22 +1619,31 @@ fn register_doctor_summary(engine: &Arc<Engine>) {
     maho_doctor::register_extra_lines("memory", Arc::new(doctor_lines));
 }
 
-/// The `/doctor` memory line for the session running in `cwd`.
-fn doctor_lines(cwd: &Path) -> Vec<String> {
+/// The `/doctor` memory line for `session` running in `cwd`.
+fn doctor_lines(cwd: &Path, session: &str) -> Vec<String> {
     let engine = live_engine(
         &DOCTOR_ENGINES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
+        session,
     );
     engine
-        .map(|engine| engine.doctor_summary(cwd))
+        .map(|engine| engine.doctor_summary(cwd, session))
         .into_iter()
         .collect()
 }
 
-/// The newest engine of `engines` that is still alive.
-fn live_engine(engines: &[std::sync::Weak<Engine>]) -> Option<Arc<Engine>> {
-    engines.iter().rev().find_map(std::sync::Weak::upgrade)
+/// The engine that bound `session`, else the newest engine of `engines` that is still alive.
+fn live_engine(engines: &[std::sync::Weak<Engine>], session: &str) -> Option<Arc<Engine>> {
+    let live: Vec<Arc<Engine>> = engines
+        .iter()
+        .rev()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    let binding = live.iter().position(|engine| engine.binds(session));
+    binding
+        .or_else(|| (!live.is_empty()).then_some(0))
+        .map(|index| Arc::clone(&live[index]))
 }
 
 /// Start the advisor's helper for this session when it may wake (`memory-surface.md` §6.3).
@@ -2071,12 +2080,12 @@ mod tests {
         let older = Arc::new(Engine::new(&dir.path().join("a"), &json!({})));
         let newer = Arc::new(Engine::new(&dir.path().join("b"), &json!({})));
         let engines = vec![Arc::downgrade(&older), Arc::downgrade(&newer)];
-        assert!(live_engine(&engines).is_some_and(|engine| Arc::ptr_eq(&engine, &newer)));
+        assert!(live_engine(&engines, "s1").is_some_and(|engine| Arc::ptr_eq(&engine, &newer)));
         let closed = Arc::downgrade(&newer);
         drop(newer);
         assert!(closed.upgrade().is_none());
-        assert!(live_engine(&engines).is_some_and(|engine| Arc::ptr_eq(&engine, &older)));
+        assert!(live_engine(&engines, "s1").is_some_and(|engine| Arc::ptr_eq(&engine, &older)));
         drop(older);
-        assert!(live_engine(&engines).is_none());
+        assert!(live_engine(&engines, "s1").is_none());
     }
 }

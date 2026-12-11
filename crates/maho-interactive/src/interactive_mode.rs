@@ -9706,7 +9706,9 @@ impl InteractiveMode {
             let cwd = std::path::PathBuf::from(self.session.cwd());
             let mut report =
                 maho_doctor::build_report(&cwd, &maho_config::process_env(), Some(&available));
-            report.lines.extend(maho_doctor::extra_lines(&cwd));
+            report
+                .lines
+                .extend(maho_doctor::extra_lines(&cwd, &self.session.session_id()));
             self.chat.add_component(Rc::new(RefCell::new(
                 maho_tui::components::spacer::Spacer::new(1),
             )));

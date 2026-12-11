@@ -990,9 +990,15 @@ impl Engine {
         self.facts_model(ctx, config)
     }
 
-    /// The one-line memory summary of the built-in `/doctor` for the identity of `cwd`, the
-    /// working directory of the session that runs `/doctor` (not necessarily this engine's).
-    pub fn doctor_summary(&self, cwd: &Path) -> String {
+    /// Whether this engine has bound `session` to a store.
+    pub fn binds(&self, session: &str) -> bool {
+        self.cached(session).is_some()
+    }
+
+    /// The one-line memory summary of the built-in `/doctor` run by `session` in `cwd`: the
+    /// store the session is bound to, else the identity of `cwd` (not necessarily this engine's
+    /// directory).
+    pub fn doctor_summary(&self, cwd: &Path, session: &str) -> String {
         if let Some(reason) = &self.off_reason {
             return if reason.is_empty() {
                 "memory: off inside a memory lane".to_owned()
@@ -1001,15 +1007,23 @@ impl Engine {
             };
         }
         crate::engine::blocking_in_place(|| {
-            let view = if cwd == self.cwd {
-                self.view.clone()
-            } else {
-                crate::engine::load_engine_view(cwd, &maho_config::process_env())
-            };
-            let (store, config) = self.doctor_store(cwd, &view);
+            let (store, config) = self.doctor_target(cwd, session);
             crate::memory_doctor::run_checks(&store, &config, chrono::Utc::now().timestamp_millis())
                 .summary_line()
         })
+    }
+
+    /// The store `/doctor` summarises: the session's bound one, else the identity of `cwd`.
+    fn doctor_target(&self, cwd: &Path, session: &str) -> (MemoryStore, EngineConfig) {
+        if let Some(bound) = self.bound_store(session) {
+            return bound;
+        }
+        let view = if cwd == self.cwd {
+            self.view.clone()
+        } else {
+            crate::engine::load_engine_view(cwd, &maho_config::process_env())
+        };
+        self.doctor_store(cwd, &view)
     }
 
     /// The store and config `/doctor` summarises for `cwd` under `view`.
@@ -1443,6 +1457,41 @@ mod tests {
         let (store, _) = engine.doctor_store(&first, &view);
         assert_eq!(store.identity, identity_for(&view, &first));
         assert_ne!(store.identity, identity_for(&view, &second));
+    }
+
+    /// Given a session bound to an identity other than its directory's, when it runs `/doctor`,
+    /// then the memory line is about the bound store; an unbound session gets the directory's.
+    #[test]
+    fn the_doctor_summary_follows_the_session_binding() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let engine = Engine::new(dir.path(), &view);
+        let bound = MemoryStore::new(dir.path(), "bound-elsewhere-1234");
+        let state = Arc::new(SessionState {
+            config: EngineConfig::for_identity(&view, &bound.identity),
+            store: bound,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+        });
+        engine
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert("s1".to_owned(), state);
+        assert!(engine.binds("s1"));
+        assert_eq!(
+            engine.doctor_target(dir.path(), "s1").0.identity,
+            "bound-elsewhere-1234"
+        );
+        assert!(!engine.binds("s2"));
+        assert_eq!(
+            engine.doctor_target(dir.path(), "s2").0.identity,
+            identity_for(&view, dir.path())
+        );
     }
 
     fn entries() -> Vec<Value> {
