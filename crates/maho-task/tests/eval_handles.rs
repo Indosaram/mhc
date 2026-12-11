@@ -168,6 +168,33 @@ fn code<T>(result: Result<T, ExtensionFailure>) -> Option<String> {
     result.err().and_then(|failure| failure.code)
 }
 
+/// RevTask #8: a watch whose update stream is dropped without `close` (a cell killed mid-wait)
+/// still ends, exactly once, so the listener feeding it does not outlive it.
+#[tokio::test]
+async fn given_a_watch_when_its_stream_is_dropped_without_close_then_it_ends_once() {
+    // Given a watch whose end is counted.
+    let (_sender, changes) = tokio::sync::broadcast::channel::<()>(4);
+    let ended = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&ended);
+    let watch = maho_task::eval_handles::watch_changes(
+        &[agent("T", 1)],
+        Vec::new(),
+        changes,
+        |_| None,
+        move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
+    let close = Arc::clone(&watch.close);
+    // When it is dropped without being closed, and closed afterwards.
+    drop(watch);
+    let after_drop = ended.load(std::sync::atomic::Ordering::SeqCst);
+    close();
+    // Then it ended on the drop and not again on the late close.
+    assert_eq!(after_drop, 1);
+    assert_eq!(ended.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn given_a_running_task_when_watched_then_one_succeeded_update_follows_completion() {
     let f = fixture();

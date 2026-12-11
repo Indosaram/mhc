@@ -225,6 +225,10 @@ pub struct WorkflowRun {
     /// Stopped by the user (only the user-facing resume control restarts it).
     #[serde(default)]
     pub user_paused: bool,
+    /// Paused because the user held the parent session (task-integration.md §6): no node is
+    /// dispatched, running nodes keep running, and the end of the hold resumes the run.
+    #[serde(default)]
+    pub held: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guidance: Vec<Guidance>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -310,6 +314,7 @@ mod tests {
             error: None,
             amendments: 0,
             user_paused: false,
+            held: false,
             guidance: Vec::new(),
             diagnostics: Vec::new(),
             warnings: Vec::new(),

@@ -303,7 +303,7 @@ Apply at the top level and inside each `tasks[]` item (`crates/maho-task/src/ext
 | `prompt` | `task` | alias |
 | `subagent_type` | `agent` | alias |
 | `run_in_background` | `background` | alias |
-| `load_skills` (array of skill names) | — (new) | accepted; each named skill's `SKILL.md` body is placed before the task text in the child prompt, in the listed order, using the **same lookup roots and missing-skill rule as workflow nodes** (`workflow-dag.md` §3.2, `crates/maho-workflow/src/skills.rs`). Move that resolver into `maho-task` (or `maho-skills`) and let `maho-workflow` call it, so there is one implementation. Empty array = no-op. An unknown skill name fails the call before spawning, listing the unknown names. |
+| `load_skills` (array of skill names) | — (new) | accepted; each named skill's `SKILL.md` body is placed before the task text in the child prompt, in the listed order, using the **same lookup roots and missing-skill rule as workflow nodes** (`workflow-dag.md` §3.2, `crates/maho-workflow/src/skills.rs`). Move that resolver into `maho-task` (or `maho-skills`) and let `maho-workflow` call it, so there is one implementation. Empty array = no-op. An unknown skill name does not fail the call: the task runs without it and the result carries one warning per unknown name (owner decision 2026-12-11: `task-integration.md` §9 wins over the earlier "fail the call" wording here). |
 | `description` | — (new) | accepted; becomes the record's `description` (shown by `task_list`, `/tasks`) instead of the text derived from the task |
 | `task_summary` | — (new) | accepted; same field as `description` when `description` is absent; longer than 80 characters → cut to 80 with an ellipsis |
 | `tools`, `apply`, `merge` | — | accepted names; behaviour defined by the A12 spec. Until that lands, they are ignored with a one-line note appended to the tool result naming the ignored arguments (never silently). |
@@ -410,7 +410,7 @@ Add a `PROVENANCE`/changelog line where the skill directory keeps one (`assets/o
    is started.
 3. Given a skill `demo` under `<cwd>/.omo/skills/demo/SKILL.md` and `load_skills:["demo"]`, then
    the child's prompt file starts with that skill body followed by the task text; with
-   `load_skills:["missing"]` the call fails naming `missing`.
+   `load_skills:["missing"]` the task still runs and the result warns about `missing` (owner decision 2026-12-11, see §3.2).
 4. Given `task_summary` of 120 characters and no `description`, then the record description is 80
    characters ending in an ellipsis.
 5. Given a running task with a 30-line transcript, `task_output {"task_id":T,"mode":"tail","tail_lines":5}`

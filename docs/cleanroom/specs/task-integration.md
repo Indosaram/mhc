@@ -270,7 +270,10 @@ toggle key) and see the task's spend and the tasks total.
   clears stale state), and an explicit `activeCount: 0` at session shutdown.
 
 `omo-dag`: same rules over active runs of this session: `id` = run id, `description` = run name,
-`startedAtMs` = run start (or creation) time.
+`startedAtMs` = run start (or creation) time. A run the user paused explicitly (`/dag pause`)
+stays in the `omo-dag` footer value as `paused` but is not counted here: only the user's resume
+restarts it, so it must not keep the parent busy (Stop hook held, ferryx "working") until then.
+Runs held by §6 stay counted, like held tasks.
 
 A drain (`activeCount` becoming 0) must be emitted **after** the completion message that wakes
 the parent has been handed to `send_message` (§4), so consumers that wait for a drain never see an
@@ -408,18 +411,23 @@ continues. `maho-workpool` already implements this (`crates/maho-workpool/src/ex
 - On `paused` with sequence `s`: record the hold for the session (keep the max sequence). Queued
   tasks of the session are not started while held. Running background children keep running (a
   child process cannot be suspended portably) but their results are **not delivered** while held:
-  completions are kept queued in the batcher and delivered on release. Foreground tasks are
+  completions are kept queued in the batcher and delivered on release. Other notices to the parent
+  (team updates, workflow notices) are kept the same way and sent in order on release. Foreground tasks are
   already cancelled by the stop itself (tool cancellation path, `extension.rs:505-520`).
 - On `resumed` with sequence `r >= s`: release; start queued tasks; flush held completions in one
   batch. A resume with an older sequence is ignored.
 - Held active tasks count as `paused` in §1.
 
 `maho-workflow`:
-- On `paused`: for each active run of the session call the existing user-pause path
-  (`scheduler_ops.rs:692` `user_pause`), recording that the pause came from a session hold
-  (neutral flag) so it can be told apart from an explicit `/dag` pause.
-- On `resumed` (sequence rule as above): call `user_resume` (`scheduler_ops.rs:723`) only for runs
-  paused by the hold; runs paused explicitly by the user stay paused.
+- On `paused`: mark each active run of the session as held (a persisted `held` flag, kept apart
+  from the explicit `/dag` pause `user_paused`) and set its status `paused`. No node is dispatched
+  while held. Nodes already running keep running, as held tasks do (their children cannot be
+  suspended portably and killing them would throw away the work); their results are recorded and
+  the notices they produce wait for the release like every other notice to the parent.
+- On `resumed` (sequence rule as above): clear `held` on the runs it held and continue them; runs
+  paused explicitly by the user stay paused. A held run picked up by a new process after its
+  owner ended is no longer held (the hold belonged to the ended process) and continues.
+- Held runs count as `paused` in the `omo-dag` footer value.
 
 ### 6.2 Tests
 
@@ -427,8 +435,9 @@ continues. `maho-workpool` already implements this (`crates/maho-workpool/src/ex
 2. Given a running background task that settles while held, then no `task-result` is sent until
    `resumed`, then exactly one.
 3. Given `resumed` with a smaller `pause_seq` than the hold, then nothing is released.
-4. Given a running workflow run, when `paused`, then the run status is `paused` and its active
-   nodes are `paused`; when `resumed`, the run continues.
+4. Given a running workflow run, when `paused`, then the run status is `paused`, it is marked
+   held (not user-paused), its running nodes keep running and no further node starts; when
+   `resumed`, the run continues with the next node.
 5. Given a run paused explicitly before the hold, then `resumed` leaves it paused.
 6. Given a held session, then `omo-task` reports the held tasks in `paused`.
 

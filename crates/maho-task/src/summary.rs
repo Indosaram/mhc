@@ -210,15 +210,20 @@ fn route(record: &TaskRecord) -> (Option<String>, bool) {
 }
 
 /// One detailed line per task for `/tasks` and `task_list` (task-integration.md §12.1); parts
-/// that are unknown are left out. `now_ms` is the clock for running tasks.
-pub fn task_row(record: &TaskRecord, now_ms: u64) -> String {
+/// that are unknown are left out. `now_ms` is the clock for running tasks; `held` says the owning
+/// session is held (§6), which active tasks show next to their status.
+pub fn task_row(record: &TaskRecord, now_ms: u64, held: bool) -> String {
     let label = record.display_label();
     let mut parts = vec![if label == record.id {
         label.to_owned()
     } else {
         format!("{label} ({})", record.id)
     }];
-    parts.push(status_label(record));
+    parts.push(if held && record.status.is_active() {
+        format!("{} (held)", status_label(record))
+    } else {
+        status_label(record)
+    });
     parts.push(record.agent.clone());
     let (route, fallback) = route(record);
     if let Some(route) = route {
@@ -317,7 +322,7 @@ mod tests {
         record.cost_usd = Some(0.37);
         record.activity = Some(format!("bash {}", "y".repeat(100)));
         record.started_at_ms = 1_000;
-        let row = task_row(&record, 126_000);
+        let row = task_row(&record, 126_000, false);
         for part in [
             "pid:4711",
             "turns:4",
@@ -339,7 +344,7 @@ mod tests {
         record.status = TaskStatus::Completed;
         record.finished_at_ms = Some(7_201_000);
         record.model_source = "category:quick (fallback)".into();
-        let row = task_row(&record, 0);
+        let row = task_row(&record, 0, false);
         assert!(row.contains("quick"), "{row}");
         assert!(row.contains("fallback"), "{row}");
         assert!(row.contains("2h00m"), "{row}");
@@ -350,9 +355,21 @@ mod tests {
     fn given_a_named_task_then_the_row_shows_the_label_and_the_id() {
         let mut record = sample("Fix-2");
         record.name = Some("Fix".into());
-        assert!(task_row(&record, 1).starts_with("Fix (Fix-2)"));
+        assert!(task_row(&record, 1, false).starts_with("Fix (Fix-2)"));
         record.name = None;
         record.description = String::new();
-        assert!(task_row(&record, 1).starts_with("Fix-2  running"));
+        assert!(task_row(&record, 1, false).starts_with("Fix-2  running"));
+    }
+
+    /// RevTask #10 (task-integration.md §12.1): an active task of a held session says so; a
+    /// settled one does not.
+    #[test]
+    fn given_a_held_session_then_active_rows_say_held() {
+        let mut record = sample("Wait");
+        assert!(task_row(&record, 1, true).contains("running (held)"));
+        assert!(!task_row(&record, 1, false).contains("held"));
+        record.status = TaskStatus::Completed;
+        record.finished_at_ms = Some(2);
+        assert!(!task_row(&record, 3, true).contains("held"));
     }
 }

@@ -50,6 +50,9 @@ pub type RecordListener = Arc<dyn Fn(&TaskRecord) + Send + Sync>;
 /// A plain "something may have changed" wake callback (activity sources, scheduler saves).
 pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
+/// A notice to the parent kept back while its session is held; it reports whether it was sent.
+pub type HeldNotice = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
 pub struct TaskManagerOptions {
     pub state: StateDir,
     pub settings: TaskSettings,
@@ -185,6 +188,9 @@ pub struct TaskManager {
     hold: tokio::sync::watch::Sender<Option<u64>>,
     /// The delivery batcher of this manager, once a session sender is bound.
     batcher: Mutex<Option<Arc<SettledBatcher>>>,
+    /// Notices to the parent sent while it was held, in order (task-integration.md §6); they go
+    /// out when the hold ends. Locked across hold checks so none overtakes an earlier one.
+    held_notices: Mutex<Vec<HeldNotice>>,
     /// Agents whose settled tasks are not continued (`resumable: false`).
     single_run_agents: Mutex<Vec<String>>,
 }
@@ -259,6 +265,7 @@ impl TaskManager {
             listeners: Mutex::default(),
             hold: tokio::sync::watch::channel(None).0,
             batcher: Mutex::default(),
+            held_notices: Mutex::default(),
             single_run_agents: Mutex::default(),
         })
     }
@@ -401,6 +408,8 @@ impl TaskManager {
     /// Ends the hold when `sequence` is not older than it; returns whether it ended. Queued runs
     /// start and the results kept during the hold go out together.
     pub fn release(&self, sequence: u64) -> bool {
+        // Taken first, so a notice sent while this release runs waits behind the held ones.
+        let mut held_notices = lock(&self.held_notices);
         let released = self.hold.send_if_modified(|held| match *held {
             Some(current) if sequence >= current => {
                 *held = None;
@@ -409,9 +418,33 @@ impl TaskManager {
             _ => false,
         });
         if released {
+            for send in held_notices.drain(..) {
+                if let Err(error) = send() {
+                    maho_ext_api::diagnostic(&format!(
+                        "task: a notice kept during the hold was not delivered: {error}"
+                    ));
+                }
+            }
+            drop(held_notices);
             self.announce_active();
         }
         released
+    }
+
+    /// Runs `send` (a notice to the parent) now and returns its result, or, when the owning
+    /// session is held, keeps it until the hold ends and returns `Ok` (task-integration.md §6: no
+    /// progress the user did not ask for). Notices keep their order either way.
+    ///
+    /// # Errors
+    /// The error of a notice sent now.
+    pub fn send_unless_held(&self, send: HeldNotice) -> Result<(), String> {
+        let mut held_notices = lock(&self.held_notices);
+        if self.is_held() {
+            held_notices.push(send);
+            Ok(())
+        } else {
+            send()
+        }
     }
 
     /// Tells the listeners about each active record: a hold change moves them between running or
@@ -524,7 +557,7 @@ impl TaskManager {
     /// Follows the running child of `record`, started by an ended process, until it exits; then
     /// settles it from its transcript and delivers its result. While followed it is live here, so
     /// waits, cancels and counts treat it like a run started by this process.
-    fn reattach(self: &Arc<Self>, record: TaskRecord) {
+    fn reattach(self: &Arc<Self>, mut record: TaskRecord) {
         let cancel = CancelToken::default();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -536,6 +569,14 @@ impl TaskManager {
                 generation,
             },
         );
+        // The tool call that waited on a foreground run ended with its process: from now on the
+        // result comes back as a message, and the run counts as background work while it runs
+        // (task-integration.md §5.1.3).
+        if !record.background
+            && let Ok((stored, ())) = self.update(&record.id, |stored| stored.background = true)
+        {
+            record = stored;
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let id = record.id.clone();
@@ -571,8 +612,8 @@ impl TaskManager {
                     settle_orphan(stored, &sessions);
                 }
             });
-            if let Ok((settled, ())) = settled {
-                manager.deliver(&settled).await;
+            if let Ok((settled, ())) = &settled {
+                manager.deliver(settled).await;
             }
             lock(&manager.cancelling).remove(&id);
             {
@@ -583,6 +624,11 @@ impl TaskManager {
                 {
                     live.remove(&id);
                 }
+            }
+            // As in `launch`: the run is over only once it left `live`, so wake sources drain
+            // here, after the delivery was handed over (task-integration.md §3.3).
+            if let Ok((settled, ())) = &settled {
+                manager.changed(settled);
             }
             let _ = done_tx.send(true);
         });
@@ -995,29 +1041,39 @@ impl TaskManager {
             () = released(self.hold.subscribe()) => {}
             () = cancel.cancelled() => {}
         }
-        let permit = match &self.slots {
-            Some(slots) => {
-                let slots = Arc::clone(slots);
-                tokio::select! {
-                    permit = slots.acquire_owned() => permit.ok(),
-                    () = cancel.cancelled() => None,
-                }
-            }
-            None => None,
-        };
-        // Process-wide, per-provider and per-model bounds (task-integration.md §16), always taken
-        // in the same order so two runs never wait on each other's pools.
+        // Provider and model bounds first, then this manager's slot and the process-wide bound
+        // (task-integration.md §16): a run waiting on a busy provider holds no slot or global
+        // permit another provider's run could use, and every run takes them in this one order.
         let mut pools = Vec::new();
         for pool in crate::limits::pools_for(&self.options.settings, record.model.as_deref()) {
             if cancel.is_cancelled() {
                 break;
             }
             tokio::select! {
-                permit = pool.acquire_owned() => pools.extend(permit.ok()),
+                permit = pool.acquire() => pools.extend(permit),
+                () = cancel.cancelled() => {}
+            }
+        }
+        let permit = match &self.slots {
+            Some(slots) if !cancel.is_cancelled() => {
+                let slots = Arc::clone(slots);
+                tokio::select! {
+                    permit = slots.acquire_owned() => permit.ok(),
+                    () = cancel.cancelled() => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(global) = crate::limits::global_pool(&self.options.settings)
+            && !cancel.is_cancelled()
+        {
+            tokio::select! {
+                permit = global.acquire() => pools.extend(permit),
                 () = cancel.cancelled() => {}
             }
         }
         if cancel.is_cancelled() {
+            drop(permit);
             drop(pools);
             let settled = self.finish(
                 record,
@@ -2033,5 +2089,107 @@ mod tests {
         let record = manager.get("Job").expect("record");
         assert_eq!(record.status, TaskStatus::Cancelled);
         assert_eq!(record.pid, Some(42));
+    }
+
+    /// RevTask #3: a run queued on a busy provider holds no manager slot, so a run of another
+    /// provider starts on the free slot.
+    #[tokio::test]
+    async fn provider_wait_does_not_hold_a_slot() {
+        // Given two slots and provider `order-x` bounded to one run, with one `order-x` run going.
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::default());
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings {
+                concurrency: 2,
+                global_concurrency: 0,
+                provider_concurrency: [("order-x".to_owned(), 1)].into(),
+                ..TaskSettings::default()
+            },
+            runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let job = |name: &str, model: &str| {
+            let mut req = request(dir.path(), "wait", true);
+            req.name = Some(name.to_owned());
+            req.choice.model = Some(model.to_owned());
+            req
+        };
+        manager.start(job("X1", "order-x/a")).expect("start");
+        let bounded = Duration::from_secs(10);
+        tokio::time::timeout(bounded, runner.started.acquire())
+            .await
+            .expect("first run starts")
+            .expect("permit")
+            .forget();
+        // When a second `order-x` run is queued before an `order-y` run.
+        manager.start(job("X2", "order-x/b")).expect("start");
+        manager.start(job("Y1", "order-y/a")).expect("start");
+        // Then the `order-y` run starts on the second slot.
+        tokio::time::timeout(bounded, runner.started.acquire())
+            .await
+            .expect("the other provider's run starts")
+            .expect("permit")
+            .forget();
+        let models: Vec<Option<String>> = lock(&runner.specs)
+            .iter()
+            .map(|spec| spec.model.clone())
+            .collect();
+        assert_eq!(
+            models,
+            [Some("order-x/a".to_owned()), Some("order-y/a".to_owned())]
+        );
+        for id in ["X1", "X2", "Y1"] {
+            manager.cancel(id);
+        }
+    }
+
+    /// RevTask #2: a re-attached foreground run counts as background work while it runs, and its
+    /// listeners hear once more after it left `live`, so a wake source never stays stuck on a quiet
+    /// task that delivers nothing.
+    #[tokio::test]
+    async fn reattached_run_counts_while_running_and_drains_after_leaving_live() {
+        // Given a running foreground quiet record left by an ended process of `parent`.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _) = manager(dir.path(), 2);
+        let mut record = crate::record::sample("Quiet");
+        record.quiet = true;
+        record.owner_session = Some("parent".into());
+        manager.state().save(&record).expect("save");
+        let seen: Arc<Mutex<Vec<(TaskStatus, bool, bool)>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let weak = Arc::downgrade(&manager);
+        manager.set_change_listener(
+            "probe",
+            Some(Arc::new(move |record: &TaskRecord| {
+                let live = weak
+                    .upgrade()
+                    .is_some_and(|manager| manager.live_here(&record.id));
+                lock(&sink).push((record.status, record.background, live));
+            })),
+        );
+        // When it is re-attached and its child is found gone.
+        manager.reattach(record);
+        let settled = tokio::time::timeout(Duration::from_secs(10), manager.wait("Quiet", None))
+            .await
+            .expect("bounded wait")
+            .expect("record");
+        // Then it was background work while still running, and the last notice came after it
+        // left `live`.
+        assert!(settled.background);
+        let seen = lock(&seen).clone();
+        assert_eq!(
+            seen.first(),
+            Some(&(TaskStatus::Running, true, true)),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&(TaskStatus::Interrupted, true, false)),
+            "{seen:?}"
+        );
     }
 }

@@ -326,6 +326,45 @@ async fn malformed_json_is_data_not_exception() {
     );
 }
 
+/// RevTask #4: a foreground `agent()` asks the task tool not to promote the run when its schema
+/// offers `promote`; a handle call does not.
+#[tokio::test]
+async fn given_a_promote_parameter_when_bridged_in_the_foreground_then_promotion_is_switched_off() {
+    let fixture = fixture("ok", json!({"task_id":"T","run_epoch":1}));
+    let tools = task_schema(&["task", "background", "promote"]);
+    invoke_with(json!({"prompt":"p"}), &fixture, Some(&tools), None)
+        .await
+        .unwrap();
+    invoke_with(
+        json!({"prompt":"p","handle":true}),
+        &fixture,
+        Some(&tools),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *fixture.calls.lock().unwrap(),
+        [
+            json!({"task":"p","background":false,"promote":false}),
+            json!({"task":"p","background":true})
+        ]
+    );
+}
+
+/// RevTask #4: a promotion notice is never returned as the child's answer.
+#[tokio::test]
+async fn given_a_promoted_foreground_run_when_bridged_then_the_notice_is_an_error_not_text() {
+    let fixture = fixture(
+        "Task T is still running and now continues in the background",
+        json!({"task_id":"T","run_epoch":1,"promoted":["T"]}),
+    );
+    let error = invoke(json!({"prompt":"p","schema":{}}), &fixture)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Some("task_promoted"));
+}
+
 #[tokio::test]
 async fn forwards_requested_kernel_tool_names_and_still_denies_unknown_arguments() {
     let fixture = fixture("ok", json!({}));

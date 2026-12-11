@@ -13,7 +13,7 @@ use crate::models::{
 };
 use crate::progress::{ProgressSink, wait_with_progress};
 use crate::record::{StateDir, TaskRecord, default_state_root, now_ms, sweep_expired};
-use crate::render::CATEGORY_UNAVAILABLE_TYPE;
+use crate::render::{CATEGORY_UNAVAILABLE_TYPE, TASK_NOTE_TYPE};
 use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::skills::{DirSkillResolver, skill_block, skill_roots};
@@ -199,7 +199,7 @@ impl TaskScope {
         let (mut request, notes) =
             spawn_request(&self.shared, item, context, Some(true), &self.info)?;
         for note in notes {
-            maho_ext_api::diagnostic(&format!("task: {note}"));
+            report_note(&self.shared, &self.info, &note);
         }
         request.background = true;
         Ok(request)
@@ -211,24 +211,29 @@ impl TaskScope {
     }
 
     /// [`TaskScope::notifier`] with an explicit delivery mode (workflow notices stay follow-ups).
+    /// While the session is held the notice is accepted and sent when the hold ends
+    /// (task-integration.md §6): a notice triggers a turn the user did not ask for.
     pub fn notifier_as(&self, deliver_as: DeliverAs) -> Option<Notifier> {
         let sender = self.shared.sender.clone()?;
+        let manager = self.shared.manager(&self.info.session_id);
         Some(Arc::new(
             move |custom_type: &str, text: &str, details: Value| {
-                sender
-                    .send_message(
-                        CustomMessage {
-                            custom_type: custom_type.to_owned(),
-                            content: vec![ToolContent::text(text)],
-                            display: true,
-                            details: Some(details),
-                        },
-                        SendMessageOptions {
-                            trigger_turn: true,
-                            deliver_as: Some(deliver_as),
-                        },
-                    )
-                    .map_err(|error| error.to_string())
+                let message = CustomMessage {
+                    custom_type: custom_type.to_owned(),
+                    content: vec![ToolContent::text(text)],
+                    display: true,
+                    details: Some(details),
+                };
+                let options = SendMessageOptions {
+                    trigger_turn: true,
+                    deliver_as: Some(deliver_as),
+                };
+                let sender = Arc::clone(&sender);
+                manager.send_unless_held(Box::new(move || {
+                    sender
+                        .send_message(message, options)
+                        .map_err(|error| error.to_string())
+                }))
             },
         ))
     }
@@ -503,20 +508,46 @@ impl Shared {
                 self.settings.completion_batch_limit,
             );
             let spend = Arc::clone(&self.spend);
-            manager.set_change_listener(
-                SPEND_LISTENER,
-                Some(Arc::new(move |_record: &TaskRecord| spend.publish())),
-            );
+            manager.set_change_listener(SPEND_LISTENER, Some(coalesced(move || spend.publish())));
             let (state, session) = (manager.state().clone(), session_id.to_owned());
             manager.set_change_listener(
                 &format!("{UPDATED_LISTENER}:{session_id}"),
-                Some(Arc::new(move |_record: &TaskRecord| {
+                Some(coalesced(move || {
                     crate::rpc::publish_updates(&state, &session);
                 })),
             );
         }
         manager
     }
+}
+
+/// A record listener that runs `work` (a read of every record) off the writing thread, which may be
+/// a runtime worker or a delivery callback. Writes that arrive while a run is waiting are folded
+/// into it and runs never overlap, so the last run always reads the latest records. Without a
+/// runtime the work runs in place.
+fn coalesced(work: impl Fn() + Send + Sync + 'static) -> crate::manager::RecordListener {
+    let work = Arc::new(work);
+    let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let running = Arc::new(Mutex::new(()));
+    Arc::new(move |_record: &TaskRecord| {
+        if scheduled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (work, scheduled, running) = (
+            Arc::clone(&work),
+            Arc::clone(&scheduled),
+            Arc::clone(&running),
+        );
+        let run = move || {
+            let _running = lock(&running);
+            scheduled.store(false, std::sync::atomic::Ordering::SeqCst);
+            work();
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(run)),
+            Err(_) => run(),
+        }
+    })
 }
 
 fn text_result(text: String, details: Value) -> ToolResult {
@@ -752,6 +783,36 @@ fn tool_allowlist(
     Ok(Some(tools))
 }
 
+/// Shows a warning about a task started for a feature (a workflow node, a team member, a pool
+/// worker) whose tool result does not carry it: a UI warning and a displayed message that does not
+/// start a turn, so the user and the model both see it. Once per session and text, since features
+/// build the same request again (retries, previews).
+fn report_note(shared: &Shared, info: &CallInfo, note: &str) {
+    maho_ext_api::diagnostic(&format!("task: {note}"));
+    if !first_warning(&info.session_id, &format!("note:{note}")) {
+        return;
+    }
+    if let Some(ui) = &info.ui {
+        ui.notify(note, NotificationType::Warning);
+    }
+    if let Some(sender) = &shared.sender
+        && let Err(error) = sender.send_message(
+            CustomMessage {
+                custom_type: TASK_NOTE_TYPE.to_owned(),
+                content: vec![ToolContent::text(note)],
+                display: true,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: false,
+                deliver_as: None,
+            },
+        )
+    {
+        maho_ext_api::diagnostic(&format!("task: {error}"));
+    }
+}
+
 /// Tells the user once per session and category that a category fell back (§13).
 fn warn_unavailable_category(shared: &Shared, info: &CallInfo, report: &CategoryUnavailable) {
     if !shared
@@ -964,6 +1025,12 @@ async fn run_task_tool(
     let params = canonical_args(&params, TASK_ALIASES).map_err(ToolError::Message)?;
     let context = str_param(&params, "context");
     let background = bool_param(&params, "background");
+    // `promote: false` (the eval `agent()` bridge): the caller blocks on the result anyway, so
+    // moving the run to the background would only hand back a notice instead of the answer.
+    let wait_budget = match bool_param(&params, "promote") {
+        Some(false) => None,
+        _ => info.wait_budget,
+    };
     let items: Vec<Value> = match params.get("tasks").and_then(Value::as_array) {
         Some(items) if !items.is_empty() => items
             .iter()
@@ -1004,14 +1071,14 @@ async fn run_task_tool(
     let promoted = wait_foreground(
         &manager,
         &foreground,
-        info.wait_budget,
+        wait_budget,
         info.on_update.as_ref(),
         &cancel,
     )
     .await?;
     for id in &foreground {
         if promoted.contains(id) {
-            sections.push(promotion_notice(id, info.wait_budget));
+            sections.push(promotion_notice(id, wait_budget));
         } else if let Some(text) = manager.result_text(id) {
             sections.push(text);
         }
@@ -1237,11 +1304,17 @@ async fn run_output_tool(
 }
 
 fn list_text(manager: &TaskManager) -> String {
-    rows_text(&manager.list(), now_ms(), "No tasks in this session.")
+    rows_text(
+        &manager.list(),
+        now_ms(),
+        "No tasks in this session.",
+        manager.is_held(),
+    )
 }
 
-/// One [`task_row`] per record, newest first; `empty` when there is none.
-fn rows_text(records: &[TaskRecord], now: u64, empty: &str) -> String {
+/// One [`task_row`] per record, newest first; `empty` when there is none. `held`: the owning
+/// session is held (§6).
+fn rows_text(records: &[TaskRecord], now: u64, empty: &str, held: bool) -> String {
     if records.is_empty() {
         return empty.to_owned();
     }
@@ -1249,7 +1322,7 @@ fn rows_text(records: &[TaskRecord], now: u64, empty: &str) -> String {
     records.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms).then(b.id.cmp(&a.id)));
     records
         .iter()
-        .map(|record| task_row(record, now))
+        .map(|record| task_row(record, now, held))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1273,20 +1346,33 @@ fn parse_tasks_args(raw: &str) -> Result<TasksScope, String> {
     }
 }
 
+/// Whether the session whose state directory is `root` is held in this process (§6).
+fn held_here(root: &Path) -> bool {
+    lock(&MANAGERS)
+        .as_ref()
+        .and_then(|managers| managers.get(root))
+        .is_some_and(|manager| manager.is_held())
+}
+
 /// The tasks of every state directory in `dirs` grouped by owning session (a header line per
 /// session), newest session first. Reads records as stored; nothing is written.
 fn all_sessions_text(dirs: &[PathBuf], now: u64) -> String {
     let mut groups: Vec<(String, Vec<TaskRecord>)> = Vec::new();
+    let mut held = std::collections::HashSet::new();
     for dir in dirs {
         let fallback = dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let held_dir = held_here(dir);
         for record in StateDir::new(dir).load_all() {
             let owner = record
                 .owner_session
                 .clone()
                 .unwrap_or_else(|| fallback.clone());
+            if held_dir {
+                held.insert(owner.clone());
+            }
             match groups.iter_mut().find(|(session, _)| *session == owner) {
                 Some((_, records)) => records.push(record),
                 None => groups.push((owner, vec![record])),
@@ -1304,7 +1390,12 @@ fn all_sessions_text(dirs: &[PathBuf], now: u64) -> String {
     });
     groups
         .iter()
-        .map(|(session, records)| format!("session {session}\n{}", rows_text(records, now, "")))
+        .map(|(session, records)| {
+            format!(
+                "session {session}\n{}",
+                rows_text(records, now, "", held.contains(session))
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1484,6 +1575,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
     if let Some(properties) = task_properties.as_object_mut() {
         properties.insert("context".into(), json!({"type": "string", "description": "Shared background for every task of a batch (goal, constraints, interfaces)"}));
         properties.insert("tasks".into(), json!({"type": "array", "description": "Batch of independent tasks run concurrently", "items": {"type": "object", "properties": task_item_properties()}}));
+        properties.insert("promote".into(), json!({"type": "boolean", "description": "Foreground tasks only: `false` keeps waiting for the result however long it takes instead of moving the task to the background once a longer wait would let the prompt cache expire (default true)"}));
     }
     let id_schema = |extra: Value| {
         let mut properties = json!({"id": {"type": "string", "description": "Task id"}});
@@ -2141,7 +2233,7 @@ mod tests {
         let second = default_state_root(dir.path(), "S2");
         stored(&first, "Alpha", "S1", 10);
         stored(&second, "Beta", "S2", 20);
-        let own = rows_text(&StateDir::new(&first).load_all(), 100, "none");
+        let own = rows_text(&StateDir::new(&first).load_all(), 100, "none", false);
         assert_eq!(own.lines().count(), 1);
         assert!(own.contains("Alpha"));
         let all = all_sessions_text(&[first, second], 100);
@@ -2174,12 +2266,12 @@ mod tests {
         old.started_at_ms = 1;
         let mut new = sample("New");
         new.started_at_ms = 2;
-        let text = rows_text(&[old, new], 3, "none");
+        let text = rows_text(&[old, new], 3, "none", false);
         assert!(
             text.find("New").expect("new") < text.find("Old").expect("old"),
             "{text}"
         );
-        assert_eq!(rows_text(&[], 0, "none"), "none");
+        assert_eq!(rows_text(&[], 0, "none", false), "none");
     }
 
     #[derive(Default)]
@@ -2485,6 +2577,116 @@ mod tests {
         assert_eq!(sent[1].1.deliver_as, Some(DeliverAs::FollowUp));
     }
 
+    /// RevTask #5: a team notice sent while the session is held goes out only when the hold ends.
+    #[tokio::test]
+    async fn notices_wait_for_the_end_of_a_hold() {
+        // Given a held session.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let manager = scope.shared.manager(SESSION);
+        manager.hold(3);
+        // When a team member's update is sent.
+        let team = scope.notifier().expect("a sender");
+        team("team-update", "[team crew] Ana completed", json!({})).expect("accepted");
+        // Then nothing reaches the parent until the hold is released.
+        assert!(lock(&sink.sent).is_empty());
+        assert!(!manager.release(2));
+        assert!(lock(&sink.sent).is_empty());
+        assert!(manager.release(3));
+        let sent = lock(&sink.sent);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.custom_type, "team-update");
+    }
+
+    /// RevTask #11: a warning about a task a feature starts reaches the parent as a displayed
+    /// message that starts no turn, once.
+    #[tokio::test]
+    async fn feature_task_warnings_reach_the_parent_once() {
+        // Given a feature scope with a message sender.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let item = json!({"task": "go", "model": "p/m", "load_skills": ["rev-task-11-missing"]});
+        // When the same request with a missing skill is built twice.
+        scope.request(&item, None).expect("request");
+        scope.request(&item, None).expect("request");
+        // Then one warning message naming the skill was sent, without starting a turn.
+        let sent = lock(&sink.sent);
+        let notes: Vec<_> = sent
+            .iter()
+            .filter(|(message, _)| message.custom_type == TASK_NOTE_TYPE)
+            .collect();
+        assert_eq!(notes.len(), 1, "{} messages sent", sent.len());
+        assert!(!notes[0].1.trigger_turn);
+        match &notes[0].0.content[0] {
+            ToolContent::Text { text, .. } => {
+                assert!(text.contains("rev-task-11-missing"), "{text}")
+            }
+            _ => panic!("text content"),
+        }
+    }
+
+    /// RevTask #10: `/tasks` shows the tasks of a held session as held.
+    #[tokio::test]
+    async fn tasks_of_a_held_session_are_listed_as_held() {
+        // Given a held session with a background task waiting for the release.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let manager = shared.manager(SESSION);
+        manager.hold(1);
+        run_task_tool(
+            Arc::clone(&shared),
+            json!({"task": "later", "name": "Later", "model": "p/m", "background": true}),
+            info(dir.path(), None),
+            CancelToken::default(),
+        )
+        .await
+        .expect("started");
+        // When the tasks are listed, then its row says it is held.
+        let (text, _) = tasks_command_text(&shared, SESSION, "");
+        assert!(text.contains("queued (held)"), "{text}");
+        manager.release(1);
+    }
+
+    /// RevTask #9: the `omo.task.updated` publisher (a read of every record) runs off the thread
+    /// that wrote the record.
+    #[tokio::test]
+    async fn record_updates_are_published_off_the_writing_thread() {
+        // Given a session manager whose update events are recorded with their thread.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let manager = shared.manager(SESSION);
+        let (tx, mut published) = mpsc::unbounded_channel();
+        crate::rpc::bind_updates(
+            &manager.state().root,
+            Arc::new(move |_name: &str, _payload: &Value| {
+                let _ = tx.send(std::thread::current().id());
+            }),
+        );
+        let mut record = sample("Written");
+        record.owner_session = Some(SESSION.to_owned());
+        manager.state().save(&record).expect("save");
+        // When a record is written on this thread.
+        manager
+            .update("Written", |record| record.description = "changed".into())
+            .expect("update");
+        // Then the event is published, from another thread.
+        let thread = tokio::time::timeout(LIMIT, published.recv())
+            .await
+            .expect("published in time")
+            .expect("open");
+        assert_ne!(thread, std::thread::current().id());
+    }
+
     /// task-integration.md §8 test 1: a foreground run that outlasts the budget is promoted, and
     /// its result arrives later as a `task-result` message.
     #[tokio::test(start_paused = true)]
@@ -2526,6 +2728,45 @@ mod tests {
             ToolContent::Text { text, .. } => assert!(text.contains("id=\"Slow\""), "{text}"),
             _ => panic!("text content"),
         }
+    }
+
+    /// RevTask #4: `promote: false` (sent by the eval `agent()` bridge) keeps waiting past the
+    /// budget and returns the run inline instead of a promotion notice.
+    #[tokio::test(start_paused = true)]
+    async fn promote_false_waits_past_the_budget() {
+        // Given a foreground run held past a one-second budget.
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+        let mut params = item("Kept", "hold until the test releases it");
+        params["promote"] = json!(false);
+        let call = tokio::spawn(run_task_tool(
+            Arc::clone(&shared),
+            params,
+            info(dir.path(), Some(1.0)),
+            CancelToken::default(),
+        ));
+        // When the (paused, virtual) clock passes the budget before the run is released; the
+        // budget itself is the behavior under test.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        runner.gate.add_permits(1);
+        let result = tokio::time::timeout(LIMIT, call)
+            .await
+            .expect("bounded")
+            .expect("joined")
+            .expect("tool result");
+        // Then the run was not promoted and its answer is returned inline.
+        let details = result.details.clone().expect("details");
+        assert_eq!(details["promoted"], json!([]));
+        assert_eq!(details["result"], json!("done Kept"));
+        assert!(
+            !shared
+                .manager(SESSION)
+                .get("Kept")
+                .expect("record")
+                .background
+        );
     }
 
     /// task-integration.md §8 test 2: a run that finishes within the budget is returned inline.

@@ -149,6 +149,7 @@ impl PoolHandles {
             initial,
             changes,
             move |reference| Self::snapshot(&engine, &revisions, reference, &owner).ok(),
+            || {},
         ))
     }
 
