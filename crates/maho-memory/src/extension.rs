@@ -1693,8 +1693,10 @@ pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDe
                     ToolError::Message("Persistent memory is not available.".into())
                 })?;
                 let (turn, trailers) = engine.save_trailers(&session);
-                let outcome = engine_tools::apply_patch_with_trailers(
+                // The push threads run on; this session outlives them.
+                let (outcome, _pushes) = engine_tools::apply_patch_and_push(
                     &store,
+                    &config,
                     &patch,
                     message.as_deref(),
                     &trailers,

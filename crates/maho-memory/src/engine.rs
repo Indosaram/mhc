@@ -706,18 +706,20 @@ impl MemoryStore {
     }
 
     /// Push the current branch in the background after an engine commit (§3.5), and the
-    /// memory-repository mirror when one is configured.
-    pub fn push_in_background(&self, config: &EngineConfig) {
+    /// memory-repository mirror when one is configured. Returns the push threads, which a
+    /// short-lived process (the memory MCP server) joins before it exits; a session ignores them.
+    pub fn push_in_background(&self, config: &EngineConfig) -> Vec<std::thread::JoinHandle<()>> {
+        let mut pushes = Vec::new();
         if crate::mirror::url(self).is_some() {
             let store = self.clone();
-            std::thread::spawn(move || {
+            pushes.push(std::thread::spawn(move || {
                 if let Err(error) = crate::mirror::push(&store) {
                     warn(&format!("memory repository push: {error}"));
                 }
-            });
+            }));
         }
         if !config.flag("/sync/enabled", true) {
-            return;
+            return pushes;
         }
         let remote = config.text("/sync/remote").or_else(|| {
             self.git(&["remote", "get-url", "origin"])
@@ -725,9 +727,12 @@ impl MemoryStore {
                 .filter(|output| output.success)
                 .map(|_| "origin".to_owned())
         });
-        let Some(remote) = remote else { return };
+        let Some(remote) = remote else {
+            return pushes;
+        };
         let store = self.clone();
-        std::thread::spawn(move || store.push_now(&remote));
+        pushes.push(std::thread::spawn(move || store.push_now(&remote)));
+        pushes
     }
 
     fn push_now(&self, remote: &str) {
