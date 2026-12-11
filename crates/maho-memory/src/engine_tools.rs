@@ -219,7 +219,7 @@ pub async fn apply_patch_with_trailers(
             .collect(),
         Err(error) => vec![error],
     };
-    finish_write(store, touched, &snapshot, failures, message)
+    finish_write(store, touched, &snapshot, failures, message, trailers)
 }
 
 /// Validate, then commit or roll back, a write the caller already applied under the writer lock.
@@ -229,6 +229,7 @@ fn finish_write(
     snapshot: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
     failures: Vec<String>,
     message: Option<&str>,
+    trailers: &[String],
 ) -> Result<PatchOutcome, String> {
     let repo = &store.paths.repo;
     if !failures.is_empty() {
@@ -306,7 +307,7 @@ pub fn write_files(
     if failures.is_empty() {
         failures = validate_results(&repo, &touched);
     }
-    finish_write(store, touched, &snapshot, failures, message)
+    finish_write(store, touched, &snapshot, failures, message, &[])
 }
 
 /// Every working-tree content document, for search and recall.

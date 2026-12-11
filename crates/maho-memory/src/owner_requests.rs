@@ -958,7 +958,7 @@ pub fn plan_removal(
         };
         let new_body: String = body
             .split_inclusive('\n')
-            .filter(|line| !restates(*line))
+            .filter(|line| !restates(line))
             .collect();
         if new_body.lines().any(contains) {
             plan.possible.push(path.clone());

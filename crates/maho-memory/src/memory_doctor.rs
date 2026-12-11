@@ -256,6 +256,7 @@ fn repo_markdown(repo: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)] // the statvfs counts are u32 on macOS and u64 on Linux
 fn free_bytes(path: &Path) -> Option<u64> {
     let stat = nix::sys::statvfs::statvfs(path).ok()?;
     Some(u64::from(stat.blocks_available()).saturating_mul(u64::from(stat.fragment_size())))

@@ -533,7 +533,7 @@ pub fn memory_repository(scope: &CommandScope, host: &dyn CommandHost, raw: &str
     if mutating && host.write_denied() {
         return denied(&format!("/memory-repository {}", words[0]));
     }
-    if words.first().is_some() && repository_missing(store) {
+    if !words.is_empty() && repository_missing(store) {
         return not_initialized(store);
     }
     match words.as_slice() {
