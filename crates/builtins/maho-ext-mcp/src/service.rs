@@ -181,6 +181,9 @@ pub struct McpService {
     wire_status_by_session: BTreeMap<String, crate::service_types::McpWireStatusSnapshot>,
     latest_wire_status: crate::service_types::McpWireStatusSnapshot,
     startup_windows: Arc<crate::startup_window::McpStartupWindows>,
+    /// The session runs a restricted role (`memory_write`/`effect_tools` denied): only the builtin
+    /// MCP extension's servers load ([`crate::config::retain_role_restricted_servers`]).
+    role_restricted: bool,
 }
 /// Upstream `McpSessionBinding`: lifetime, presentation and declared sources of one session's binding.
 pub struct McpSessionBinding {
@@ -537,7 +540,13 @@ impl McpService {
             wire_status_by_session: BTreeMap::new(),
             latest_wire_status: Default::default(),
             startup_windows: Arc::default(),
+            role_restricted: false,
         }
+    }
+    /// Restrict this session to the builtin MCP extension's servers (a restricted session role).
+    /// Takes effect from the next config sync; never lifted.
+    pub fn restrict_to_builtin_servers(&mut self) {
+        self.role_restricted = true;
     }
     /// Upstream `bindMcpMrtrPresentation`: keeps the binding's presentation current (a missing one keeps
     /// the last grant, as upstream does).
@@ -927,12 +936,16 @@ impl McpService {
     }
     async fn sync_from_config_with(
         &mut self,
-        config: ResolvedMcpConfig,
+        mut config: ResolvedMcpConfig,
         cwd: &Path,
         agent_dir: &Path,
         env: &BTreeMap<String, String>,
         mut startup_connects: Option<&mut Vec<futures::future::BoxFuture<'static, ()>>>,
     ) -> Result<(), McpServiceError> {
+        // Every path that loads servers syncs here, so a restricted role is enforced once.
+        if self.role_restricted {
+            crate::config::retain_role_restricted_servers(&mut config);
+        }
         // Every wanted server's references resolve into this sync's connection generation; a failing server
         // is reported and stays unconnected without aborting its siblings (config-generation.ts).
         let mut wanted = config
@@ -948,7 +961,6 @@ impl McpService {
             Some(agent_dir),
             &mut self.reference_errors,
         );
-        let mut config = config;
         for (name, error) in &self.reference_errors {
             let diagnostic = format!("MCP server '{name}' skipped: {error}");
             if !config.diagnostics.contains(&diagnostic) {

@@ -33,7 +33,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     owner: u64,
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 ) -> Arc<tokio::sync::Mutex<McpService>> {
-    let service = McpService::new(registry, owner);
+    let mut service = McpService::new(registry, owner);
+    if crate::config::role_restricted(&api.profile.session_context) {
+        service.restrict_to_builtin_servers();
+    }
     let subscriptions = service.wire_status_subscriptions();
     let service = Arc::new(tokio::sync::Mutex::new(service));
     let publish_events = api.events.clone();
