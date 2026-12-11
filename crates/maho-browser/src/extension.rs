@@ -1017,7 +1017,7 @@ fn define(
     definition
 }
 
-const COMPUTER_ACTIONS_DESCRIPTION: &str = "Coordinate-only control of this machine's desktop through mhc's bundled desktop engine (available after the user runs /computer on). Actions: screenshot, click/double_click (`x`, `y`, `button`), move (`x`, `y`), drag (`x`, `y` to `to_x`, `to_y`), scroll (`scroll_x`/`scroll_y` in pixels at `x`, `y`; positive is right/down, one wheel notch is about 40 px), type (`text`), keypress (`keys`: keys pressed together), wait (`ms`), batch (`actions`: a list of the other actions, run in order, stopping at the first failure). `include_screenshot` captures the screen after the action; `timeout` limits each action in seconds. Coordinates are pixels of the latest screenshot. Fields an action does not use are refused with COMPUTER_INVALID_ARGUMENTS before any input.";
+const COMPUTER_ACTIONS_DESCRIPTION: &str = "Coordinate-only control of this machine's desktop through mhc's bundled desktop engine (available after the user runs /computer on). Actions: screenshot, click/double_click (`x`, `y`, `button`), move (`x`, `y`), drag (`x`, `y` to `to_x`, `to_y`), scroll (`scroll_x`/`scroll_y` in pixels at `x`, `y`; positive is right/down, one wheel notch is about 40 px), type (`text`), keypress (`keys`: keys pressed together), wait (`ms`, at most 30000), batch (`actions`: up to 50 of the other actions, run in order, stopping at the first failure, when the call is cancelled, or when the user stops computer input). `include_screenshot` captures the screen after the action; `timeout` limits each action in seconds. Coordinates are pixels of the latest screenshot. Fields an action does not use are refused with COMPUTER_INVALID_ARGUMENTS before any input.";
 
 fn computer_actions_schema() -> Value {
     let step = json!({
@@ -1031,34 +1031,18 @@ fn computer_actions_schema() -> Value {
         "scroll_y": {"type": "number"},
         "text": {"type": "string"},
         "keys": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-        "ms": {"type": "integer", "minimum": 0},
+        "ms": {"type": "integer", "minimum": 0, "maximum": native_desktop::MAX_WAIT_MS},
         "timeout": {"type": "number", "exclusiveMinimum": 0},
         "include_screenshot": {"type": "boolean"}
     });
     let mut properties = step.clone();
     properties["action"] = json!({"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "keypress", "wait", "batch"]});
-    properties["actions"] = json!({"type": "array", "items": {"type": "object", "properties": step, "required": ["action"]}});
+    properties["actions"] = json!({"type": "array", "maxItems": native_desktop::MAX_BATCH_STEPS, "items": {"type": "object", "properties": step, "required": ["action"]}});
     json!({"type": "object", "properties": properties, "required": ["action"]})
 }
 
-async fn run_computer_actions(
-    session: Arc<Mutex<Session>>,
-    params: Value,
-) -> Result<ToolResult, ToolError> {
-    let job = move || {
-        session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .native
-            .run_cua(&params)
-    };
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle
-            .spawn_blocking(job)
-            .await
-            .map_err(|error| ToolError::Message(format!("computer_actions task failed: {error}"))),
-        Err(_) => Ok(job()),
-    }
+fn native_of(session: &mut Session) -> &mut NativeDesktop {
+    &mut session.native
 }
 
 /// The tool definitions over one session.
@@ -1096,9 +1080,11 @@ pub fn tool_definitions(session: &Arc<Mutex<Session>>) -> Vec<ToolDefinition> {
             COMPUTER_ACTIONS_DESCRIPTION,
             computer_actions_schema(),
             Arc::new(move |call: ToolCall<'_>| {
-                Box::pin(run_computer_actions(
+                Box::pin(native_desktop::run_cua(
                     Arc::clone(&shared),
+                    native_of,
                     call.params.clone(),
+                    call.signal.clone(),
                 ))
             }),
         );

@@ -230,6 +230,11 @@ fn answer(mut stream: TcpStream, seen: &std::sync::mpsc::Sender<(String, String)
     let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let method = request["method"].as_str().unwrap_or_default().to_owned();
     let _ = seen.send((method.clone(), authorization));
+    if method == "tools/call" && request["params"]["name"] == json!("hang") {
+        // Never answer; hold the connection until the client drops it.
+        let _ = reader.read_to_end(&mut Vec::new());
+        return;
+    }
     let result = match method.as_str() {
         "initialize" => Some(json!({
             "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -238,6 +243,7 @@ fn answer(mut stream: TcpStream, seen: &std::sync::mpsc::Sender<(String, String)
         })),
         "tools/list" => Some(json!({"tools": [
             {"name": "send", "description": "Send a message", "inputSchema": {"type": "object"}},
+            {"name": "hang", "description": "Never answers", "inputSchema": {"type": "object"}},
             {"name": "x y", "inputSchema": {"type": "object"}}
         ]})),
         "tools/call" => Some(json!({"content": [{"type": "text", "text": "sent"}]})),
@@ -261,6 +267,13 @@ fn answer(mut stream: TcpStream, seen: &std::sync::mpsc::Sender<(String, String)
 type Registered = Arc<Mutex<Vec<ToolDefinition>>>;
 
 fn thread_toolkit(broker: ToolkitBroker) -> (Arc<ThreadToolkit>, Registered) {
+    thread_toolkit_with(broker, DiscoveryLimits::default())
+}
+
+fn thread_toolkit_with(
+    broker: ToolkitBroker,
+    limits: DiscoveryLimits,
+) -> (Arc<ThreadToolkit>, Registered) {
     let registered: Registered = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&registered);
     let thread = ThreadToolkit::new(
@@ -270,8 +283,94 @@ fn thread_toolkit(broker: ToolkitBroker) -> (Arc<ThreadToolkit>, Registered) {
             Ok(())
         }),
         Arc::new(|name: &str| name == "desktop_taken"),
+        limits,
     );
     (thread, registered)
+}
+
+/// A loopback endpoint that accepts connections and never answers.
+fn silent_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { break };
+            held.push(stream);
+        }
+    });
+    endpoint
+}
+
+/// Grants the next thread toolkit request with `endpoint`.
+async fn grant_thread(
+    broker: &ToolkitBroker,
+    requests: &mut mpsc::UnboundedReceiver<Value>,
+    endpoint: &str,
+    token: &Path,
+) {
+    let request = next_request(requests).await;
+    assert_eq!(request["toolkit"], json!("thread"));
+    let answer = broker.grant(&json!({
+        "requestId": request["requestId"],
+        "grant": {"endpoint": endpoint, "tokenFile": token}
+    }));
+    assert_eq!(answer, json!({"accepted": true}));
+}
+
+#[tokio::test]
+async fn the_first_turn_does_not_wait_forever_for_a_silent_toolkit() {
+    // Given the app grants a thread toolkit whose endpoint never answers, and a short first-turn
+    // wait
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = token_file(&dir);
+    let (broker, mut requests) = make_broker(Some("thread"), ACQUIRE_TIMEOUT);
+    let (thread, registered) = thread_toolkit_with(
+        broker.clone(),
+        DiscoveryLimits {
+            first_turn: Duration::from_millis(100),
+            ..DiscoveryLimits::default()
+        },
+    );
+    thread.start();
+    grant_thread(&broker, &mut requests, &silent_server(), &token).await;
+    // When the first turn starts
+    // Then it stops waiting after the first-turn limit, with nothing registered
+    tokio::time::timeout(WAIT, thread.before_turn())
+        .await
+        .expect("the first turn starts without the toolkit");
+    assert!(lock(&registered).is_empty());
+    thread.shutdown();
+}
+
+#[tokio::test]
+async fn a_silent_toolkit_fails_discovery_and_is_retried() {
+    // Given the app grants a thread toolkit whose endpoint never answers, and a short discovery
+    // limit
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = token_file(&dir);
+    let (broker, mut requests) = make_broker(Some("thread"), ACQUIRE_TIMEOUT);
+    let (thread, registered) = thread_toolkit_with(
+        broker.clone(),
+        DiscoveryLimits {
+            discovery: Duration::from_millis(100),
+            ..DiscoveryLimits::default()
+        },
+    );
+    thread.start();
+    grant_thread(&broker, &mut requests, &silent_server(), &token).await;
+    // When the first turn waits for that attempt
+    tokio::time::timeout(WAIT, thread.before_turn())
+        .await
+        .expect("discovery gives up");
+    // Then nothing is registered and the toolkit is asked for again two turns later
+    assert!(lock(&registered).is_empty());
+    thread.before_turn().await;
+    assert!(requests.try_recv().is_err());
+    thread.before_turn().await;
+    let retry = next_request(&mut requests).await;
+    assert_eq!(retry["toolkit"], json!("thread"));
+    thread.shutdown();
 }
 
 #[tokio::test]
@@ -293,10 +392,10 @@ async fn the_thread_toolkit_registers_its_tools() {
     tokio::time::timeout(WAIT, thread.before_turn())
         .await
         .expect("first turn waits for discovery");
-    // Then desktop_send is registered and the invalid descriptor is skipped
+    // Then desktop_send and desktop_hang are registered and the invalid descriptor is skipped
     let tools = lock(&registered).clone();
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert_eq!(names, ["desktop_send"]);
+    assert_eq!(names, ["desktop_send", "desktop_hang"]);
     // When the agent calls it
     let signal = maho_ext_api::AbortSignal::default();
     let result = (tools[0].execute)(ToolCall {
@@ -317,6 +416,30 @@ async fn the_thread_toolkit_registers_its_tools() {
         calls.contains(&("tools/call".to_owned(), "Bearer secret-token".to_owned())),
         "{calls:?}"
     );
+
+    // When the agent calls a tool the app never answers, and the call is aborted
+    let signal = maho_ext_api::AbortSignal::default();
+    let pending = (tools[1].execute)(ToolCall {
+        id: "hang",
+        params: json!({}),
+        signal: signal.clone(),
+        on_update: None,
+        context: None,
+    });
+    let aborter = tokio::task::spawn_blocking(move || {
+        // Abort once the app has received the call.
+        let received = seen
+            .recv_timeout(WAIT)
+            .is_ok_and(|(method, _)| method == "tools/call");
+        signal.abort();
+        received
+    });
+    // Then the call ends as aborted
+    let outcome = tokio::time::timeout(WAIT, pending)
+        .await
+        .expect("the aborted call ends");
+    assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+    assert!(aborter.await.expect("aborter"), "the app received the call");
     thread.shutdown();
 }
 
