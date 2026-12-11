@@ -5,19 +5,55 @@
 //! the long-term memory writer, the registry-backed model, secret redaction, process liveness,
 //! and the paths of this install.
 
+use maho_ext_api::{EventKind, EventResult, Extension, ExtensionApi, ExtensionHandler};
 use maho_memory::engine_session::{Engine, RegistryModel};
 use maho_memory::facts_extraction::{FactsExtractionRecord, FactsPersonReference};
 use maho_memory::facts_lane::TextModel as _;
+use maho_memory::write_guard;
 use maho_onboarding::tour::{
     ApplyOutcome, FactApplier, FactRecord, HistorySettings, ModelFuture, ModelSource, ProcessProbe,
     ScanOptions, TourExtension, TourModel, TourSettings, UnderstandLimits, default_homes,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-/// Writes chosen facts through the memory engine's facts lane.
-struct MemoryFacts;
+/// The action named in a refusal of the apply tool.
+const APPLY_ACTION: &str = "onboarding_memory_apply";
+
+/// The memory role of each started session: `true` when it may not write memory. Recorded at
+/// session start from the effective session context (which already folds in a recorded policy or
+/// denying binding), so the shared applier can tell sessions apart.
+#[derive(Default)]
+struct SessionRoles(Mutex<HashMap<String, bool>>);
+
+impl SessionRoles {
+    fn record(&self, session_id: &str, memory_denied: bool) {
+        let mut roles = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let denied = roles.entry(session_id.to_owned()).or_insert(memory_denied);
+        // A restriction is never lifted for the same session.
+        *denied |= memory_denied;
+    }
+
+    /// `Ok` only for a session known to allow memory writes; an unknown session fails closed.
+    fn write_gate(&self, session_id: &str) -> Result<(), String> {
+        let roles = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match roles.get(session_id) {
+            Some(false) => Ok(()),
+            Some(true) => Err(write_guard::refusal_text(APPLY_ACTION)),
+            None => Err(format!(
+                "{APPLY_ACTION} is refused: the memory role of session {session_id} is not known \
+                 (it has not started here)"
+            )),
+        }
+    }
+}
+
+/// Writes chosen facts through the memory engine's facts lane, for sessions that may write memory.
+struct MemoryFacts {
+    roles: Arc<SessionRoles>,
+}
 
 impl FactApplier for MemoryFacts {
     fn apply(
@@ -26,6 +62,7 @@ impl FactApplier for MemoryFacts {
         cwd: &Path,
         facts: &[FactRecord],
     ) -> Result<ApplyOutcome, String> {
+        self.roles.write_gate(session_id)?;
         let view = maho_memory::engine::load_engine_view(cwd, &maho_config::process_env());
         if view.pointer("/memory/enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(ApplyOutcome::MemoryOff);
@@ -99,8 +136,27 @@ impl ModelSource for RegistryModels {
     }
 }
 
+/// The tour extension plus the session-role record its memory writer checks.
+pub struct OnboardingTour {
+    tour: TourExtension,
+    roles: Arc<SessionRoles>,
+}
+
+impl Extension for OnboardingTour {
+    fn register(&self, api: &mut ExtensionApi) {
+        let memory_denied = write_guard::denies_memory_writes(&api.profile);
+        let roles = Arc::clone(&self.roles);
+        let on_start: ExtensionHandler = Arc::new(move |_event, ctx| {
+            roles.record(ctx.session_manager.session_id(), memory_denied);
+            Box::pin(async { Ok(EventResult::None) })
+        });
+        api.on(EventKind::SessionStart, on_start);
+        self.tour.register(api);
+    }
+}
+
 /// The tour extension for this process.
-pub fn extension() -> TourExtension {
+pub fn extension() -> OnboardingTour {
     let agent_dir = PathBuf::from(maho_core::config::get_agent_dir());
     let home = maho_core::config::home_dir_path();
     let env = |key: &str| std::env::var(key).ok();
@@ -113,7 +169,8 @@ pub fn extension() -> TourExtension {
     scan.excluded.push(maho_isolation::settings::base_dir(Some(
         agent_dir.as_path(),
     )));
-    TourExtension::new(TourSettings {
+    let roles = Arc::new(SessionRoles::default());
+    let tour = TourExtension::new(TourSettings {
         skills_root: maho_skills::bundled_skills_root().unwrap_or_else(|| agent_dir.join("skills")),
         agent_dir,
         scan,
@@ -121,9 +178,55 @@ pub fn extension() -> TourExtension {
             start_identity: Arc::new(maho_isolation::owner::process_start_token),
             ..ProcessProbe::default()
         },
-        applier: Some(Arc::new(MemoryFacts)),
+        applier: Some(Arc::new(MemoryFacts {
+            roles: Arc::clone(&roles),
+        })),
         models: Some(Arc::new(RegistryModels)),
         history: HistorySettings::default(),
         limits: UnderstandLimits::default(),
-    })
+    });
+    OnboardingTour { tour, roles }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact() -> FactRecord {
+        FactRecord {
+            text: "prefers short answers".to_owned(),
+            about: None,
+            date: "2026-12-11".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_recall_only_session_cannot_apply_onboarding_facts() {
+        // Given a session that started with memory writes denied
+        let roles = Arc::new(SessionRoles::default());
+        roles.record("s-recall", true);
+        let applier = MemoryFacts {
+            roles: Arc::clone(&roles),
+        };
+        let missing = tempfile::tempdir().expect("dir");
+        // When it applies chosen facts
+        let refused = applier
+            .apply("s-recall", missing.path(), &[fact()])
+            .expect_err("refused before any write");
+        // Then the refusal names the policy, and a later allowing record does not lift it
+        assert!(refused.starts_with("memory_write_denied: "), "{refused}");
+        roles.record("s-recall", false);
+        assert!(roles.write_gate("s-recall").is_err());
+    }
+
+    #[test]
+    fn an_unknown_session_fails_closed_and_a_writing_session_passes_the_gate() {
+        // Given one session recorded as allowed to write and one never seen
+        let roles = SessionRoles::default();
+        roles.record("s-open", false);
+        // When / Then
+        assert_eq!(roles.write_gate("s-open"), Ok(()));
+        let unknown = roles.write_gate("s-elsewhere").expect_err("unknown");
+        assert!(unknown.contains(APPLY_ACTION), "{unknown}");
+    }
 }
