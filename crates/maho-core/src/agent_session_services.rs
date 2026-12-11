@@ -222,14 +222,33 @@ pub fn apply_extension_flag_values(
     let mut diagnostics = Vec::new();
     let mut unknown = Vec::new();
     for (name, value) in extension_flag_values {
+        // `--no-<switch>` turns a registered on/off flag off, unless an extension registered the
+        // `no-` name itself (e.g. `--no-ask-user`).
+        let negated = name
+            .strip_prefix("no-")
+            .filter(|_| !registered_flags.contains_key(name))
+            .filter(|base| {
+                matches!(
+                    registered_flags.get(*base),
+                    Some(maho_ext_api::FlagType::Boolean { .. })
+                )
+            });
+        if let (Some(base), Some(loaded)) = (negated, extensions) {
+            match switch_value(value) {
+                Some(on) => loaded.runtime.set_flag(base, FlagValue::Boolean(!on)),
+                None => diagnostics.push(switch_value_error(name, value)),
+            }
+            continue;
+        }
         let (Some(kind), Some(loaded)) = (registered_flags.get(name), extensions) else {
             unknown.push(name.clone());
             continue;
         };
         match (kind, value) {
-            (maho_ext_api::FlagType::Boolean { .. }, _) => {
-                loaded.runtime.set_flag(name, FlagValue::Boolean(true))
-            }
+            (maho_ext_api::FlagType::Boolean { .. }, _) => match switch_value(value) {
+                Some(on) => loaded.runtime.set_flag(name, FlagValue::Boolean(on)),
+                None => diagnostics.push(switch_value_error(name, value)),
+            },
             (maho_ext_api::FlagType::String { .. }, FlagValue::String(value)) => loaded
                 .runtime
                 .set_flag(name, FlagValue::String(value.clone())),
@@ -254,6 +273,34 @@ pub fn apply_extension_flag_values(
         });
     }
     diagnostics
+}
+
+/// The on/off state an on/off flag's CLI value asks for: a bare `--flag` is on, `--flag=false`
+/// (or `0`, `no`, `off`) is off. Any other word is not a switch state.
+fn switch_value(value: &FlagValue) -> Option<bool> {
+    match value {
+        FlagValue::Boolean(on) => Some(*on),
+        FlagValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// A word attached to an on/off flag is refused rather than dropped: it is usually the prompt the
+/// argv parser took as the flag's value before the extension that owns the flag had loaded.
+fn switch_value_error(name: &str, value: &FlagValue) -> AgentSessionRuntimeDiagnostic {
+    let word = match value {
+        FlagValue::String(text) => text.as_str(),
+        FlagValue::Boolean(_) => "",
+    };
+    AgentSessionRuntimeDiagnostic {
+        kind: AgentSessionRuntimeDiagnosticType::Error,
+        message: format!(
+            "Extension flag \"--{name}\" is an on/off switch and cannot take \"{word}\"; write --{name}=true or --{name}=false, or put the prompt before the flag"
+        ),
+    }
 }
 
 /// Create cwd-bound runtime services (no AgentSession).
@@ -362,6 +409,82 @@ mod tests {
         assert_eq!(
             loaded.runtime.get_flag("no-ask-user"),
             Some(FlagValue::Boolean(true))
+        );
+    }
+
+    fn boolean(default: bool) -> maho_ext_api::FlagType {
+        maho_ext_api::FlagType::Boolean {
+            default: Some(default),
+        }
+    }
+
+    #[test]
+    fn a_no_prefix_turns_a_registered_switch_off() {
+        // Given a switch that defaults to on (`--omo-task`)
+        let loaded = loaded_with_flag("omo-task", boolean(true));
+        // When the command line carries `--no-omo-task`
+        let flags = BTreeMap::from([("no-omo-task".to_owned(), FlagValue::Boolean(true))]);
+        let diagnostics = apply_extension_flag_values(Some(&loaded), Some(&flags));
+        // Then it is accepted and the switch reads off
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(
+            loaded.runtime.get_flag("omo-task"),
+            Some(FlagValue::Boolean(false))
+        );
+    }
+
+    #[test]
+    fn an_explicit_false_value_turns_a_switch_off_and_true_turns_it_on() {
+        for (text, expected) in [("false", false), ("0", false), ("true", true), ("1", true)] {
+            // Given a registered switch
+            let loaded = loaded_with_flag("omo-task-usage-hint", boolean(true));
+            // When it is written as `--omo-task-usage-hint=<text>`
+            let flags = BTreeMap::from([(
+                "omo-task-usage-hint".to_owned(),
+                FlagValue::String(text.to_owned()),
+            )]);
+            let diagnostics = apply_extension_flag_values(Some(&loaded), Some(&flags));
+            // Then the switch takes that state
+            assert!(diagnostics.is_empty(), "{text}: {diagnostics:?}");
+            assert_eq!(
+                loaded.runtime.get_flag("omo-task-usage-hint"),
+                Some(FlagValue::Boolean(expected)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registered_no_name_keeps_its_own_meaning() {
+        // Given an extension that registers `no-ask-user` itself
+        let loaded = loaded_with_flag("no-ask-user", boolean(false));
+        // When `--no-ask-user` is passed
+        let flags = BTreeMap::from([("no-ask-user".to_owned(), FlagValue::Boolean(true))]);
+        assert!(apply_extension_flag_values(Some(&loaded), Some(&flags)).is_empty());
+        // Then that flag is on, and no `ask-user` flag is invented
+        assert_eq!(
+            loaded.runtime.get_flag("no-ask-user"),
+            Some(FlagValue::Boolean(true))
+        );
+        assert_eq!(loaded.runtime.get_flag("ask-user"), None);
+    }
+
+    #[test]
+    fn a_word_taken_as_a_switch_value_is_refused_not_dropped() {
+        // Given a switch whose following word the argv parser took as its value
+        let loaded = loaded_with_flag("some-switch", boolean(false));
+        let flags = BTreeMap::from([(
+            "some-switch".to_owned(),
+            FlagValue::String("hello".to_owned()),
+        )]);
+        // When the values are applied
+        let diagnostics = apply_extension_flag_values(Some(&loaded), Some(&flags));
+        // Then the run fails with an error that names the word instead of silently losing it
+        assert!(
+            diagnostics.iter().any(|diagnostic| diagnostic.kind
+                == AgentSessionRuntimeDiagnosticType::Error
+                && diagnostic.message.contains("\"hello\"")),
+            "{diagnostics:?}"
         );
     }
 
