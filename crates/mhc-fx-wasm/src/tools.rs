@@ -41,7 +41,7 @@ const MAX_GOAL_ID_CHARS: usize = 128;
 pub type OutboundEmitter = Arc<dyn Fn(Value) + Send + Sync>;
 pub type PendingReplies = Arc<Mutex<BTreeMap<String, oneshot::Sender<Value>>>>;
 
-/// Transport from the WASM/cloud brain to a remote `mhc-hand` sandbox executor.
+/// Transport from the WASM/cloud brain to the connected `mhc-hand` host executor.
 pub trait MachineOpTransport: Send + Sync {
     fn execute(&self, request: MachineOpRequest) -> BoxFuture<'static, OpOutcome>;
 }
@@ -463,7 +463,7 @@ pub fn build_session_tools(ctx: &SessionToolContext) -> Vec<AgentTool> {
             "bash",
             "Execute Shell Command",
             "bash.exec",
-            "Execute a sandboxed shell command via mhc-hand.",
+            "Execute a shell command on the connected host executor (mhc-hand).",
             json!({
                 "type": "object",
                 "properties": {

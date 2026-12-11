@@ -39,7 +39,8 @@ mod bash;
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 /// Default operation timeout when `deadline_ms` is omitted (30s).
 pub const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest file `fs.read` returns (4 MiB); a bigger one is refused instead of read into memory.
+/// Largest file `fs.read` returns and `fs.edit` modifies (4 MiB); a bigger one is refused instead of
+/// read into memory.
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 /// How many settled ops a hand remembers for retries and `machine_op_result` lookups; past it the
 /// oldest outcome is forgotten, and its op id would run again if a request repeated it.
@@ -549,28 +550,9 @@ impl HandExecutor {
             Ok(p) => p,
             Err(err) => return err,
         };
-        let mut bytes = Vec::new();
-        let read = async {
-            let file = tokio::fs::File::open(&target).await?;
-            file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).await
-        };
-        if let Err(err) = read.await {
-            return OpOutcome::failed("io_error", format!("failed reading '{raw_path}': {err}"));
-        }
-        if bytes.len() as u64 > MAX_READ_BYTES {
-            return OpOutcome::refused(
-                "file_too_large",
-                format!("'{raw_path}' is larger than the {MAX_READ_BYTES}-byte fs.read limit"),
-            );
-        }
-        let content = match String::from_utf8(bytes) {
+        let content = match read_text_capped(&target, raw_path).await {
             Ok(text) => text,
-            Err(err) => {
-                return OpOutcome::failed(
-                    "io_error",
-                    format!("failed reading '{raw_path}': {err}"),
-                );
-            }
+            Err(err) => return err,
         };
         let offset = args
             .get("offset")
@@ -712,14 +694,9 @@ impl HandExecutor {
             Ok(p) => p,
             Err(err) => return err,
         };
-        let original = match tokio::fs::read_to_string(&target).await {
+        let original = match read_text_capped(&target, raw_path).await {
             Ok(text) => text,
-            Err(err) => {
-                return OpOutcome::failed(
-                    "io_error",
-                    format!("failed reading '{raw_path}': {err}"),
-                );
-            }
+            Err(err) => return err,
         };
         let count = original.matches(old_text).count();
         if count == 0 {
@@ -792,6 +769,31 @@ impl HandExecutor {
             "bash.exec is only supported on unix hosts",
         )
     }
+}
+
+/// Reads the file at `target` as UTF-8 text. A file larger than [`MAX_READ_BYTES`] is refused with
+/// `file_too_large`, and at most one byte past the limit is ever read into memory.
+#[allow(clippy::result_large_err)]
+async fn read_text_capped(target: &Path, raw_path: &str) -> Result<String, OpOutcome> {
+    let mut bytes = Vec::new();
+    let read = async {
+        let file = tokio::fs::File::open(target).await?;
+        file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).await
+    };
+    if let Err(err) = read.await {
+        return Err(OpOutcome::failed(
+            "io_error",
+            format!("failed reading '{raw_path}': {err}"),
+        ));
+    }
+    if bytes.len() as u64 > MAX_READ_BYTES {
+        return Err(OpOutcome::refused(
+            "file_too_large",
+            format!("'{raw_path}' is larger than the {MAX_READ_BYTES}-byte file size limit"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| OpOutcome::failed("io_error", format!("failed reading '{raw_path}': {err}")))
 }
 
 fn to_json_response(resp: maho_rpc_proto::delegation_wire::DelegationResponse) -> Value {
@@ -1365,6 +1367,44 @@ mod tests {
             .await;
         assert_eq!(over_cap.state, OpState::Refused);
         assert_eq!(over_cap.error.expect("error").code, "file_too_large");
+    }
+
+    #[tokio::test]
+    async fn fs_edit_refuses_a_file_over_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        let cap = usize::try_from(MAX_READ_BYTES).expect("cap fits in usize");
+        let file_of = |len: usize| {
+            let mut bytes = b"needle".to_vec();
+            bytes.resize(len, b'a');
+            bytes
+        };
+        let over_cap = file_of(cap + 1);
+        std::fs::write(dir.path().join("at_cap.txt"), file_of(cap)).expect("write");
+        std::fs::write(dir.path().join("over_cap.txt"), &over_cap).expect("write");
+        let edit = |path: &str, op_id: &str| {
+            op_request(
+                "fs.edit",
+                op_id,
+                json!({ "path": path, "oldText": "needle", "newText": "pin" }),
+            )
+        };
+
+        let at_cap = hand.execute_op(edit("at_cap.txt", "op-edit-at-cap")).await;
+        assert_eq!(at_cap.state, OpState::Applied);
+        let edited = std::fs::metadata(dir.path().join("at_cap.txt")).expect("metadata");
+        assert_eq!(edited.len(), MAX_READ_BYTES - 3);
+
+        let refused = hand
+            .execute_op(edit("over_cap.txt", "op-edit-over-cap"))
+            .await;
+        assert_eq!(refused.state, OpState::Refused);
+        assert_eq!(refused.error.expect("error").code, "file_too_large");
+        assert_eq!(
+            std::fs::read(dir.path().join("over_cap.txt")).expect("read"),
+            over_cap,
+            "a refused edit must leave the file untouched"
+        );
     }
 
     #[tokio::test]

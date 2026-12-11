@@ -196,8 +196,8 @@ fn decision_and_ingest_contexts_exclude_all_effect_tools() {
 #[cfg(unix)]
 #[tokio::test]
 async fn conversation_work_tool_and_lane_hand_relay_execute_end_to_end() {
-    let sandbox_dir = tempfile::tempdir().expect("tempdir");
-    let hand = Arc::new(HandExecutor::new(HandConfig::new(sandbox_dir.path())).expect("hand"));
+    let workspace_dir = tempfile::tempdir().expect("tempdir");
+    let hand = Arc::new(HandExecutor::new(HandConfig::new(workspace_dir.path())).expect("hand"));
 
     let states: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let states_sink = states.clone();
@@ -341,7 +341,8 @@ async fn conversation_work_tool_and_lane_hand_relay_execute_end_to_end() {
     }
 
     assert_eq!(final_text, "Verified: wasm-brain-to-hand");
-    let on_disk = std::fs::read_to_string(sandbox_dir.path().join("hello.txt")).expect("hello.txt");
+    let on_disk =
+        std::fs::read_to_string(workspace_dir.path().join("hello.txt")).expect("hello.txt");
     assert_eq!(on_disk, "wasm-brain-to-hand\n");
 
     let recorded_states = states.lock().expect("lock").clone();
