@@ -219,8 +219,147 @@ pub fn remove_lock(store: &MemoryStore, target: &LockTarget) -> Result<String, S
             holders.join(", ")
         ));
     }
+    // A git command run by hand (or by another tool) in the store owns its lock without any of
+    // the engine's locks; one that cannot be ruled out keeps the file.
+    let running = git_processes_in(&[store.paths.repo.clone(), store.paths.worktrees.clone()])
+        .map_err(|why| format!("{} was kept: {why}", target.shown))?;
+    if !running.is_empty() {
+        return Err(format!(
+            "{} was kept: git is running in the memory repository ({})",
+            target.shown,
+            running.join(", ")
+        ));
+    }
     std::fs::remove_file(&target.path).map_err(|error| format!("{}: {error}", target.shown))?;
     Ok(format!("Removed {}.", target.shown))
+}
+
+/// Whether `arg` (or the value of a `--flag=value` argument) names a path inside `dirs`.
+#[cfg(target_os = "linux")]
+fn names_a_path_in(arg: &str, dirs: &[PathBuf]) -> bool {
+    let value = arg.split_once('=').map_or(arg, |(_, value)| value);
+    [arg, value]
+        .iter()
+        .any(|text| dirs.iter().any(|dir| Path::new(text).starts_with(dir)))
+}
+
+/// The git processes working in one of `dirs`: their working directory or an argument is inside
+/// one. Linux reads `/proc`; a process of another user whose details cannot be read cannot be
+/// writing this user's store and is skipped.
+#[cfg(target_os = "linux")]
+fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    let dirs: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    let own = std::process::id();
+    let entries =
+        std::fs::read_dir("/proc").map_err(|error| format!("cannot list processes: {error}"))?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == own {
+            continue;
+        }
+        let process = entry.path();
+        let Ok(comm) = std::fs::read_to_string(process.join("comm")) else {
+            continue;
+        };
+        if !comm.trim().starts_with("git") {
+            continue;
+        }
+        let in_cwd = std::fs::read_link(process.join("cwd"))
+            .is_ok_and(|cwd| dirs.iter().any(|dir| cwd.starts_with(dir)));
+        let in_args = std::fs::read(process.join("cmdline")).is_ok_and(|cmdline| {
+            String::from_utf8_lossy(&cmdline)
+                .split('\0')
+                .any(|arg| names_a_path_in(arg, &dirs))
+        });
+        if in_cwd || in_args {
+            found.push(format!("{} pid {pid}", comm.trim()));
+        }
+    }
+    Ok(found)
+}
+
+/// Other Unix systems: `ps` lists the git processes and `lsof` names each one's working
+/// directory; a git process whose directory cannot be read is reported as an error.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn git_processes_in(dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    let dirs: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    let listing = std::process::Command::new("ps")
+        .args(["-axo", "pid=,comm="])
+        .output()
+        .map_err(|error| format!("cannot list processes: {error}"))?;
+    if !listing.status.success() {
+        return Err("cannot list processes".to_owned());
+    }
+    let own = std::process::id();
+    let mut found = Vec::new();
+    for line in String::from_utf8_lossy(&listing.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(command)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let name = Path::new(command)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !name.starts_with("git") || pid.parse::<u32>().ok() == Some(own) {
+            continue;
+        }
+        let cwd = std::process::Command::new("lsof")
+            .args(["-a", "-p", pid, "-d", "cwd", "-Fn"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .find_map(|line| line.strip_prefix('n').map(PathBuf::from))
+            })
+            .ok_or_else(|| format!("cannot tell where {name} pid {pid} runs"))?;
+        if dirs.iter().any(|dir| cwd.starts_with(dir)) {
+            found.push(format!("{name} pid {pid}"));
+        }
+    }
+    Ok(found)
+}
+
+/// Windows offers no safe way to read another process's working directory, so any running git
+/// keeps the lock file.
+#[cfg(windows)]
+fn git_processes_in(_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    let listing = std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq git.exe", "/FO", "CSV", "/NH"])
+        .output()
+        .map_err(|error| format!("cannot list processes: {error}"))?;
+    if !listing.status.success() {
+        return Err("cannot list processes".to_owned());
+    }
+    if String::from_utf8_lossy(&listing.stdout)
+        .to_ascii_lowercase()
+        .contains("git.exe")
+    {
+        return Err(
+            "a git process is running and where it works cannot be checked here".to_owned(),
+        );
+    }
+    Ok(Vec::new())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn git_processes_in(_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+    Err("running git processes cannot be checked here".to_owned())
 }
 
 #[cfg(test)]
@@ -412,5 +551,35 @@ mod tests {
         drop(held);
         assert!(remove_lock(&store, &target).is_ok());
         assert!(!path.exists());
+    }
+
+    /// Given a git command running in the store (and none of the engine's locks held), when the
+    /// person asks to remove `index.lock`, then the file is kept; once git exits it is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unlock_keeps_the_lock_while_git_runs_in_the_store() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let lock = lock_file(&store, "index.lock", "");
+        let target = lock_target(&store.paths.repo, "index.lock").expect("target");
+        let mut git = std::process::Command::new("git")
+            .args(["cat-file", "--batch"])
+            .current_dir(&store.paths.repo)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("git");
+        let kept = remove_lock(&store, &target);
+        drop(git.stdin.take());
+        let exited = git.wait().expect("git exits once its input closes");
+        assert!(exited.success());
+        let kept = kept.expect_err("kept while git runs");
+        assert!(kept.contains("git is running"), "{kept}");
+        assert!(lock.exists());
+        assert_eq!(
+            remove_lock(&store, &target).expect("removed"),
+            "Removed index.lock."
+        );
+        assert!(!lock.exists());
     }
 }
