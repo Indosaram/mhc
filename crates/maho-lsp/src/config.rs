@@ -341,9 +341,20 @@ pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Pat
             .first()
             .cloned()
             .unwrap_or_default();
-        let install_hint = install_hint(&configured.server.id)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Install '{first}' and ensure it's in your PATH"));
+        let held_back = paths.trusted_project.is_none()
+            && !first.is_empty()
+            && additional_path_bases(cwd)
+                .iter()
+                .any(|bin| bin.join(&first).exists());
+        let install_hint = if held_back {
+            format!(
+                "'{first}' is in this project's node_modules/.bin, which is used only once the project is trusted (trust it when asked, or start with --approve)"
+            )
+        } else {
+            install_hint(&configured.server.id)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("Install '{first}' and ensure it's in your PATH"))
+        };
         return ServerLookup::NotInstalled {
             server: configured.server.clone(),
             install_hint,
@@ -788,6 +799,38 @@ mod tests {
         let text = format_lookup_error(&lookup);
         assert!(text.starts_with("LSP server 'gopls' is configured but NOT INSTALLED."));
         assert!(text.contains("Command not found: gopls"));
+    }
+
+    // QA follow-up: an untrusted project's own server is held back, not missing, and the error
+    // says how to use it.
+    #[test]
+    fn an_untrusted_projects_own_server_is_reported_as_held_back_not_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).expect("mkdir");
+        let program = "mhc-test-held-back-lsp";
+        std::fs::write(bin.join(program), "").expect("write");
+        let user = dir.path().join("user-lsp-client.json");
+        std::fs::write(
+            &user,
+            serde_json::json!({"lsp": {"held": {"command": [program], "extensions": [".mhcq"]}}})
+                .to_string(),
+        )
+        .expect("user config");
+        let paths = ConfigPaths {
+            project: Vec::new(),
+            user: vec![user],
+            trusted_project: None,
+        };
+        let hint = || match find_server_for_extension(&paths, ".mhcq", dir.path()) {
+            ServerLookup::NotInstalled { install_hint, .. } => install_hint,
+            other => panic!("unexpected {other:?}"),
+        };
+        let held = hint();
+        assert!(held.contains("node_modules/.bin"), "{held}");
+        assert!(held.contains("trusted"), "{held}");
+        std::fs::remove_file(bin.join(program)).expect("remove");
+        assert!(!hint().contains("node_modules/.bin"));
     }
 
     #[test]
