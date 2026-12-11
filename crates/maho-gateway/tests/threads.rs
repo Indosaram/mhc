@@ -105,19 +105,19 @@ impl ControlHost for FakeHost {
         Ok(())
     }
     fn close(&self) -> Result<(), String> {
-        *self.closed.lock().unwrap() = true;
+        *self.closed.lock().expect("closed flag lock") = true;
         Ok(())
     }
     fn set_model(&self, model: &str, _provider: Option<&str>) -> Result<String, String> {
         let applied = format!("prov/{model}");
-        *self.model.lock().unwrap() = Some(applied.clone());
+        *self.model.lock().expect("model lock") = Some(applied.clone());
         Ok(applied)
     }
     fn set_reasoning(&self, _level: &str, _scope: ReasoningScope) -> Result<(), String> {
         Ok(())
     }
     fn rename(&self, name: &str) -> Result<(), String> {
-        *self.renamed.lock().unwrap() = Some(name.into());
+        *self.renamed.lock().expect("renamed lock") = Some(name.into());
         Ok(())
     }
 }
@@ -403,7 +403,10 @@ struct FakeLauncher {
 
 impl SessionLauncher for FakeLauncher {
     fn launch(&self, spec: &LaunchSpec) -> Result<Option<String>, String> {
-        self.launched.lock().unwrap().push(spec.clone());
+        self.launched
+            .lock()
+            .expect("launched lock")
+            .push(spec.clone());
         let boot = take_boot(&self.store, &spec.boot).ok_or("no boot record")?;
         if let Some(message) = &boot.message {
             append(&self.session_file, &session_line("user", message));
@@ -421,7 +424,8 @@ impl SessionLauncher for FakeLauncher {
                 ..Endpoint::default()
             })
             .map_err(|error| error.to_string())?;
-        finish_boot(&self.store, &spec.boot, &self.session_id).map_err(|error| error.to_string())?;
+        finish_boot(&self.store, &spec.boot, &self.session_id)
+            .map_err(|error| error.to_string())?;
         Ok(None)
     }
 }

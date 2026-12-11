@@ -2,7 +2,7 @@
 //! for another (interrupt, close, model and reasoning changes, rename), applied by the target's
 //! inbox poller, oldest first, and answered with a reply file the caller waits for.
 
-use crate::store::{json_files, now, valid_id, write_atomic, Store};
+use crate::store::{Store, json_files, now, valid_id, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;

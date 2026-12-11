@@ -11,9 +11,8 @@ use crate::threads::{self, BOOT_ENV, SessionLauncher, THREAD_TOOL_NAMES, ThreadC
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
 use maho_ext_api::{
     AbortSource, AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension,
-    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionMode, InputSource,
-    ModelThinkingLevel, SendUserMessageOptions, ToolDefinition, ToolError, ToolExposure,
-    UserMessageContent,
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionMode, InputSource, ModelThinkingLevel,
+    SendUserMessageOptions, ToolDefinition, ToolError, ToolExposure, UserMessageContent,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -122,11 +121,18 @@ impl ControlHost for SessionControl {
         let sender = Arc::clone(&self.sender);
         let (done, result) = std::sync::mpsc::channel();
         handle.spawn(async move {
-            let _ = done.send(sender.set_model(found).await.map_err(|error| error.to_string()));
+            let _ = done.send(
+                sender
+                    .set_model(found)
+                    .await
+                    .map_err(|error| error.to_string()),
+            );
         });
         match result.recv_timeout(MODEL_SWITCH_WAIT) {
             Ok(Ok(true)) => Ok(label),
-            Ok(Ok(false)) => Err(format!("model {label} could not be selected (no credentials?)")),
+            Ok(Ok(false)) => Err(format!(
+                "model {label} could not be selected (no credentials?)"
+            )),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(format!("switching to {label} did not finish")),
         }
@@ -292,7 +298,9 @@ impl State {
         if let Some(store) = lock(&self.store).clone()
             && let Err(error) = store.update_endpoint(&session_id, change)
         {
-            maho_ext_api::diagnostic(&format!("gateway: cannot update the session record: {error}"));
+            maho_ext_api::diagnostic(&format!(
+                "gateway: cannot update the session record: {error}"
+            ));
         }
     }
 
@@ -329,7 +337,9 @@ impl State {
         if let Some(level) = restore
             && let Err(error) = self.sender.set_model_thinking_level(level)
         {
-            maho_ext_api::diagnostic(&format!("gateway: cannot restore the thinking level: {error}"));
+            maho_ext_api::diagnostic(&format!(
+                "gateway: cannot restore the thinking level: {error}"
+            ));
         }
         self.update_own_endpoint(|endpoint| endpoint.turn = turn);
     }

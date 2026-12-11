@@ -80,13 +80,7 @@ fn all_bindings(store: &Store) -> Vec<Binding> {
 }
 
 fn load_binding(store: &Store, binding_id: &str) -> Outcome<Binding> {
-    let not_found = || {
-        fail(
-            "not_found",
-            format!("no binding {binding_id}"),
-            Value::Null,
-        )
-    };
+    let not_found = || fail("not_found", format!("no binding {binding_id}"), Value::Null);
     if !valid_id(binding_id) {
         return Err(not_found());
     }
@@ -115,8 +109,13 @@ fn write_outbox(store: &Store, binding_id: &str, rows: &[OutboxRow]) -> Outcome<
         text.push_str(&line);
         text.push('\n');
     }
-    write_atomic(&outbox_path(store, binding_id), text.as_bytes())
-        .map_err(|error| fail("io", format!("cannot write the outbox: {error}"), Value::Null))
+    write_atomic(&outbox_path(store, binding_id), text.as_bytes()).map_err(|error| {
+        fail(
+            "io",
+            format!("cannot write the outbox: {error}"),
+            Value::Null,
+        )
+    })
 }
 
 fn required<'a>(params: &'a Value, key: &str) -> Outcome<&'a str> {
@@ -173,7 +172,13 @@ pub(crate) fn bind(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
         &bindings_dir(&env.store).join(format!("{}.json", binding.binding_id)),
         &bytes,
     )
-    .map_err(|error| fail("io", format!("cannot write the binding: {error}"), Value::Null))?;
+    .map_err(|error| {
+        fail(
+            "io",
+            format!("cannot write the binding: {error}"),
+            Value::Null,
+        )
+    })?;
     Ok(success(json!({
         "binding_id": binding.binding_id,
         "expires_at": binding.expires_at,
@@ -249,8 +254,7 @@ pub(crate) fn report(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
     };
     let mut rows = read_outbox(&env.store, &binding.binding_id);
     let cursor = rows.last().map_or(1, |row| row.cursor + 1);
-    let reply_token =
-        (kind == "question").then(|| uuid::Uuid::new_v4().simple().to_string());
+    let reply_token = (kind == "question").then(|| uuid::Uuid::new_v4().simple().to_string());
     rows.push(OutboxRow {
         cursor,
         kind: kind.to_owned(),
@@ -292,13 +296,8 @@ pub(crate) fn outbox(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
 /// `thread_outbox_ack`: marks every row up to `cursor` as posted.
 pub(crate) fn outbox_ack(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
     let binding = load_binding(&env.store, required(params, "binding_id")?)?;
-    let cursor = u64_param(params, "cursor", 1, u64::MAX)?.ok_or_else(|| {
-        fail(
-            "invalid_arguments",
-            "`cursor` is required",
-            Value::Null,
-        )
-    })?;
+    let cursor = u64_param(params, "cursor", 1, u64::MAX)?
+        .ok_or_else(|| fail("invalid_arguments", "`cursor` is required", Value::Null))?;
     let provider_message_id = text_param(params, "provider_message_id");
     if provider_message_id.is_some_and(|id| id.chars().count() > 256) {
         return Err(fail(
@@ -358,7 +357,13 @@ pub(crate) fn answer(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
     );
     env.store
         .deliver(&binding.session_id, &delivery)
-        .map_err(|error| fail("io", format!("could not write the delivery: {error}"), Value::Null))?;
+        .map_err(|error| {
+            fail(
+                "io",
+                format!("could not write the delivery: {error}"),
+                Value::Null,
+            )
+        })?;
     write_outbox(&env.store, &binding.binding_id, &rows)?;
     Ok(success(json!({
         "binding_id": binding.binding_id,

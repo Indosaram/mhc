@@ -231,7 +231,7 @@ pub fn valid_alias(alias: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
-fn alias_param<'a>(params: &'a Value) -> Outcome<Option<&'a str>> {
+fn alias_param(params: &Value) -> Outcome<Option<&str>> {
     match params.get("alias").and_then(Value::as_str) {
         None => Ok(None),
         Some(alias) if valid_alias(alias) => Ok(Some(alias)),
@@ -378,7 +378,7 @@ fn resolve(env: &ThreadEnv, target: &str, lookup: Lookup) -> Outcome<ThreadRow> 
     ];
     if !target.is_empty() {
         for stage in stages {
-            let matches: Vec<&ThreadRow> = rows.iter().filter(|row| stage(*row)).collect();
+            let matches: Vec<&ThreadRow> = rows.iter().filter(|row| stage(row)).collect();
             match matches.as_slice() {
                 [] => {}
                 [one] => return finish((*one).clone()),
@@ -475,8 +475,8 @@ fn ledger_path(env: &ThreadEnv, tool: &str, key: &str) -> Option<PathBuf> {
 }
 
 fn ledger_lookup(env: &ThreadEnv, tool: &str, key: &str) -> Option<ToolOutcome> {
-    let record: Value = serde_json::from_slice(&std::fs::read(ledger_path(env, tool, key)?).ok()?)
-        .ok()?;
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(ledger_path(env, tool, key)?).ok()?).ok()?;
     let at = record.get("at_ms")?.as_i64()?;
     if chrono::Utc::now().timestamp_millis() - at > IDEMPOTENCY_WINDOW_MS
         || record.get("key")?.as_str()? != key
@@ -652,12 +652,8 @@ fn render_entry(line: &str) -> Option<(String, Option<String>)> {
                     .unwrap_or_default();
                 lines.push(format!("tool call: {name} {}", clip(&arguments, 120)));
             }
-            (!lines.is_empty()).then(|| {
-                (
-                    lines.join("\n"),
-                    (!text.trim().is_empty()).then_some(text),
-                )
-            })
+            (!lines.is_empty())
+                .then(|| (lines.join("\n"), (!text.trim().is_empty()).then_some(text)))
         }
         "toolResult" => {
             let name = message
@@ -1085,7 +1081,11 @@ async fn set_reasoning(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> 
     let scope = match text_param(params, "scope").unwrap_or("session") {
         "session" => ReasoningScope::Session,
         "turn" => ReasoningScope::Turn,
-        other => return Err(invalid(format!("unknown scope {other:?} (session or turn)"))),
+        other => {
+            return Err(invalid(format!(
+                "unknown scope {other:?} (session or turn)"
+            )));
+        }
     };
     let row = resolve(env, target, lookup(params, true)?)?;
     require_live(&row)?;
@@ -1137,7 +1137,10 @@ pub struct BootSpec {
 }
 
 fn boot_path(store: &Store, token: &str, extension: &str) -> PathBuf {
-    store.root().join("boot").join(format!("{token}.{extension}"))
+    store
+        .root()
+        .join("boot")
+        .join(format!("{token}.{extension}"))
 }
 
 /// Writes the boot spec for `token`.
@@ -1232,12 +1235,19 @@ fn create_worktree(cwd: &Path, branch: &str, base: Option<&str>) -> Outcome<Path
             cwd.display()
         )));
     }
-    let repo = top
-        .file_name()
-        .map_or_else(|| "repo".to_owned(), |name| name.to_string_lossy().into_owned());
+    let repo = top.file_name().map_or_else(
+        || "repo".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let suffix: String = branch
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     let path = top
         .parent()
@@ -1319,7 +1329,12 @@ async fn handoff(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
         .session_file
         .clone()
         .map(PathBuf::from)
-        .ok_or_else(|| io(format!("session {} has no session file to reopen", row.id())))?;
+        .ok_or_else(|| {
+            io(format!(
+                "session {} has no session file to reopen",
+                row.id()
+            ))
+        })?;
     let spec = BootSpec {
         name: None,
         alias: None,

@@ -98,7 +98,7 @@ impl RulesInjector {
             return None;
         }
         match lookup(&self.db, session_id) {
-            Ok(Some((scope, block))) if scopes.iter().any(|wanted| *wanted == scope) => {
+            Ok(Some((scope, block))) if scopes.contains(&scope) => {
                 Some(place_rules(system_prompt, &block))
             }
             Ok(_) => None,
