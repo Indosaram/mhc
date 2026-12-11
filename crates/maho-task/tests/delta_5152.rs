@@ -236,6 +236,7 @@ fn endpoint(session_id: &str) -> Endpoint {
         cwd: "/".into(),
         pid: std::process::id(),
         started_at: maho_gateway::store::now(),
+        ..Endpoint::default()
     }
 }
 

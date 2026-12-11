@@ -81,10 +81,7 @@ impl Revisions {
             Some((_, _, revision)) => revision + 1,
             None => 1,
         };
-        seen.insert(
-            reference.clone(),
-            (phase.clone(), host_status.clone(), revision),
-        );
+        seen.insert(reference.clone(), (phase, host_status.clone(), revision));
         EvalHandleSnapshot {
             reference: reference.clone(),
             phase,

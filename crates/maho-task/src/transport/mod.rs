@@ -172,7 +172,7 @@ impl SettledBatcher {
     }
 
     fn flush(self: &Arc<Self>) {
-        let _pending = FlushPending(&**self);
+        let _pending = FlushPending(self);
         loop {
             if self.held() {
                 // The flag stays set: the waiting flush takes the queue on release.
