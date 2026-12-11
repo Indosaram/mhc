@@ -596,6 +596,66 @@ fn session_history_rejects_bad_parameters_and_lists_a_fixture_scan() {
     assert_eq!(result.details["digestCount"], 2);
 }
 
+#[test]
+fn digest_files_are_private_and_old_scan_dirs_are_removed() {
+    use maho_onboarding::tour::scan::{KEPT_SCAN_DIRS, digests_path, write_digests};
+    let state = tempfile::tempdir().expect("tmp");
+    let home = tempfile::tempdir().expect("tmp");
+    two_sessions(home.path());
+    let options = scan_options(vec![(Source::ClaudeAgent, home.path().to_path_buf())]);
+    let base = SystemTime::now() - Duration::from_secs(3_600);
+    // given more scans than are kept, each older than the next
+    let total = KEPT_SCAN_DIRS + 3;
+    for index in 0..total {
+        let report = scan(&format!("scan-{index:02}"), &options);
+        let file = write_digests(state.path(), &report).expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(base + Duration::from_secs(index as u64))
+            .expect("mtime");
+    }
+    // then only the newest scan directories remain, the latest included
+    let kept = entries(&state.path().join("onboarding/scans"));
+    let expected: Vec<String> = (total - KEPT_SCAN_DIRS..total)
+        .map(|index| format!("scan-{index:02}"))
+        .collect();
+    assert_eq!(kept, expected);
+    // and the digests file is readable by its owner only
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let latest = digests_path(state.path(), &format!("scan-{:02}", total - 1));
+        let mode = std::fs::metadata(latest)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn the_desktop_scan_cache_keeps_only_the_newest_reports() {
+    use maho_onboarding::tour::extension::KEPT_SCANS;
+    let dir = tempfile::tempdir().expect("tmp");
+    let extension = extension(dir.path(), Vec::new());
+    let shared = extension.shared();
+    let options = scan_options(Vec::new());
+    // given more scans than the cache keeps
+    for index in 0..=KEPT_SCANS {
+        shared.remember_scan(scan(&format!("desktop-{index}"), &options));
+    }
+    // then the oldest one is forgotten and the newest are still answered
+    assert!(shared.scan_report("desktop-0").is_none());
+    assert!(shared.scan_report("desktop-1").is_some());
+    assert!(
+        shared
+            .scan_report(&format!("desktop-{KEPT_SCANS}"))
+            .is_some()
+    );
+}
+
 struct ScriptedModel {
     calls: AtomicUsize,
     reply: Result<String, String>,

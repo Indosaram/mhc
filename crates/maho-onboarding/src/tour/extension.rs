@@ -9,7 +9,7 @@ use maho_ext_api::{
     ToolExecutionMode, ToolExposure, WidgetContent, WidgetPlacement,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -55,7 +55,7 @@ pub struct Shared {
     pub applier: Option<Arc<dyn FactApplier>>,
     pub models: Option<Arc<dyn ModelSource>>,
     pub limits: UnderstandLimits,
-    scans: Mutex<HashMap<String, Arc<ScanReport>>>,
+    scans: Mutex<VecDeque<Arc<ScanReport>>>,
     runs: Mutex<HashMap<String, RunControl>>,
     tool_scan: Mutex<Option<Arc<ScanReport>>>,
     registry: Mutex<Option<(Arc<dyn ModelRegistry>, PathBuf)>>,
@@ -65,13 +65,23 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Most desktop scan reports kept in memory; a long-lived host keeps only the newest ones.
+pub const KEPT_SCANS: usize = 8;
+
 impl Shared {
     pub fn remember_scan(&self, report: ScanReport) {
-        locked(&self.scans).insert(report.scan_id.clone(), Arc::new(report));
+        let mut scans = locked(&self.scans);
+        scans.push_back(Arc::new(report));
+        while scans.len() > KEPT_SCANS {
+            scans.pop_front();
+        }
     }
 
     pub fn scan_report(&self, scan_id: &str) -> Option<Arc<ScanReport>> {
-        locked(&self.scans).get(scan_id).cloned()
+        locked(&self.scans)
+            .iter()
+            .find(|report| report.scan_id == scan_id)
+            .cloned()
     }
 
     pub fn track_run(&self, id: &str, control: RunControl) {

@@ -792,20 +792,85 @@ pub fn digests_path(state_dir: &Path, scan_id: &str) -> PathBuf {
         .join("digests.jsonl")
 }
 
-/// Writes the scan's digests, one JSON object per line.
+/// Most scan directories kept under `<state dir>/onboarding/scans`, the newest included; older
+/// ones are removed when a new scan writes its digests.
+pub const KEPT_SCAN_DIRS: usize = 8;
+
+/// Writes the scan's digests, one JSON object per line, readable by the owner only (they hold
+/// excerpts of transcripts), then removes scan directories beyond [`KEPT_SCAN_DIRS`].
 ///
 /// # Errors
 /// The file could not be written.
 pub fn write_digests(state_dir: &Path, report: &ScanReport) -> std::io::Result<PathBuf> {
     let path = digests_path(state_dir, &report.scan_id);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    let Some(dir) = path.parent() else {
+        return Err(std::io::Error::other("the digests path has no parent"));
+    };
+    create_private_dir(dir)?;
     let mut text = String::new();
     for digest in &report.digests {
         text.push_str(&digest.to_json_line());
         text.push('\n');
     }
-    std::fs::write(&path, text)?;
+    write_private(&path, text.as_bytes())?;
+    if let Some(scans) = dir.parent() {
+        prune_scans(scans, &report.scan_id);
+    }
     Ok(path)
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    // `mode` applies only to a new file; an existing one is narrowed as well.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
+}
+
+/// Removes the scan directories under `scans` beyond the newest [`KEPT_SCAN_DIRS`], ranked by
+/// the modification time of their digests file; `current` is always kept. Removal is best
+/// effort: a directory that cannot be listed or removed now is retried by the next scan.
+fn prune_scans(scans: &Path, current: &str) {
+    let Ok(entries) = std::fs::read_dir(scans) else {
+        return;
+    };
+    let mut others: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy() != current)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| {
+            let path = entry.path();
+            let modified = std::fs::metadata(path.join("digests.jsonl"))
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (modified, path)
+        })
+        .collect();
+    others.sort_by(|a, b| b.cmp(a));
+    for (_, stale) in others.into_iter().skip(KEPT_SCAN_DIRS.saturating_sub(1)) {
+        // Best effort by design (see above): a failure leaves the directory for the next scan.
+        let _ = std::fs::remove_dir_all(&stale);
+    }
 }
