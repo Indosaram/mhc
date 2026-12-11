@@ -4720,6 +4720,66 @@ async fn event_context_signal_observes_cancellation_only_during_invocation() {
 }
 
 #[tokio::test]
+async fn user_abort_fires_the_signal_of_a_running_extension_command() {
+    // Given an extension command that runs until its context signal aborts, with no turn running
+    let session = test_session();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let observed = Arc::new(AtomicBool::new(false));
+    let (handler_entered, handler_observed) = (entered.clone(), observed.clone());
+    let factory = maho_ext_host::loader::NativeAsyncExtensionFactory {
+        path: "command-abort".into(),
+        source_info: empty_source_info(),
+        factory: Arc::new(move |api| {
+            let entered = handler_entered.clone();
+            let observed = handler_observed.clone();
+            api.register_command(
+                "wait",
+                None,
+                None,
+                Arc::new(move |_, ctx| {
+                    let entered = entered.clone();
+                    let observed = observed.clone();
+                    Box::pin(async move {
+                        let signal = ctx.signal.clone().expect("a command gets a live signal");
+                        assert!(!signal.is_aborted(), "the signal starts live");
+                        entered.notify_one();
+                        signal.cancelled().await;
+                        observed.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                }),
+            );
+            Box::pin(async { Ok(()) })
+        }),
+    };
+    let runner = ExtensionRunner::from_async_factories(
+        vec![factory],
+        replacement_test_context(&session),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    session.set_extension_runner(runner).await;
+
+    // When the command is running and the user aborts the session
+    let command = session.try_execute_extension_command("/wait");
+    let abort = async {
+        entered.notified().await;
+        session.abort().await;
+    };
+    let (ran, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(command, abort)
+    })
+    .await
+    .expect("the abort ends the running command");
+
+    // Then the command saw its signal abort and the session forgot the finished command
+    assert_eq!(ran, Ok(true));
+    assert!(observed.load(Ordering::SeqCst));
+    assert!(session.state().extension_command_signals.is_empty());
+}
+
+#[tokio::test]
 async fn compaction_preparation_details_are_scoped_to_the_hook() {
     use maho_ext_api::ExtensionContextActions;
     let session = test_session();
