@@ -524,7 +524,7 @@ impl TaskManager {
     /// Follows the running child of `record`, started by an ended process, until it exits; then
     /// settles it from its transcript and delivers its result. While followed it is live here, so
     /// waits, cancels and counts treat it like a run started by this process.
-    fn reattach(self: &Arc<Self>, record: TaskRecord) {
+    fn reattach(self: &Arc<Self>, mut record: TaskRecord) {
         let cancel = CancelToken::default();
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -536,6 +536,14 @@ impl TaskManager {
                 generation,
             },
         );
+        // The tool call that waited on a foreground run ended with its process: from now on the
+        // result comes back as a message, and the run counts as background work while it runs
+        // (task-integration.md §5.1.3).
+        if !record.background
+            && let Ok((stored, ())) = self.update(&record.id, |stored| stored.background = true)
+        {
+            record = stored;
+        }
         let manager = Arc::clone(self);
         tokio::spawn(async move {
             let id = record.id.clone();
@@ -571,8 +579,8 @@ impl TaskManager {
                     settle_orphan(stored, &sessions);
                 }
             });
-            if let Ok((settled, ())) = settled {
-                manager.deliver(&settled).await;
+            if let Ok((settled, ())) = &settled {
+                manager.deliver(settled).await;
             }
             lock(&manager.cancelling).remove(&id);
             {
@@ -583,6 +591,11 @@ impl TaskManager {
                 {
                     live.remove(&id);
                 }
+            }
+            // As in `launch`: the run is over only once it left `live`, so wake sources drain
+            // here, after the delivery was handed over (task-integration.md §3.3).
+            if let Ok((settled, ())) = &settled {
+                manager.changed(settled);
             }
             let _ = done_tx.send(true);
         });
@@ -2033,5 +2046,51 @@ mod tests {
         let record = manager.get("Job").expect("record");
         assert_eq!(record.status, TaskStatus::Cancelled);
         assert_eq!(record.pid, Some(42));
+    }
+
+    /// RevTask #2: a re-attached foreground run counts as background work while it runs, and its
+    /// listeners hear once more after it left `live`, so a wake source never stays stuck on a quiet
+    /// task that delivers nothing.
+    #[tokio::test]
+    async fn reattached_run_counts_while_running_and_drains_after_leaving_live() {
+        // Given a running foreground quiet record left by an ended process of `parent`.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _) = manager(dir.path(), 2);
+        let mut record = crate::record::sample("Quiet");
+        record.quiet = true;
+        record.owner_session = Some("parent".into());
+        manager.state().save(&record).expect("save");
+        let seen: Arc<Mutex<Vec<(TaskStatus, bool, bool)>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let weak = Arc::downgrade(&manager);
+        manager.set_change_listener(
+            "probe",
+            Some(Arc::new(move |record: &TaskRecord| {
+                let live = weak
+                    .upgrade()
+                    .is_some_and(|manager| manager.live_here(&record.id));
+                lock(&sink).push((record.status, record.background, live));
+            })),
+        );
+        // When it is re-attached and its child is found gone.
+        manager.reattach(record);
+        let settled = tokio::time::timeout(Duration::from_secs(10), manager.wait("Quiet", None))
+            .await
+            .expect("bounded wait")
+            .expect("record");
+        // Then it was background work while still running, and the last notice came after it
+        // left `live`.
+        assert!(settled.background);
+        let seen = lock(&seen).clone();
+        assert_eq!(
+            seen.first(),
+            Some(&(TaskStatus::Running, true, true)),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen.last(),
+            Some(&(TaskStatus::Interrupted, true, false)),
+            "{seen:?}"
+        );
     }
 }
