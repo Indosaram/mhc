@@ -33,12 +33,14 @@ fn node_counts(run: &WorkflowRun) -> BackgroundTaskStatus {
     counts
 }
 
-/// One footer unit per run (its node counts) and one waiting child per active run.
+/// One footer unit per run (its node counts) and one waiting child per active run. A run the user
+/// stopped explicitly stays in the footer but is not waited for: only the user's resume restarts
+/// it, so it must not keep the parent busy until then.
 pub fn dag_snapshot(runs: &[WorkflowRun]) -> ActivitySnapshot {
     let mut snapshot = ActivitySnapshot::default();
     for run in runs {
         let active = run_active(run.status);
-        if active {
+        if active && !run.user_paused {
             snapshot.waiting.push(WakeItem {
                 id: run.run_id.clone(),
                 description: run.name.clone(),
@@ -250,6 +252,21 @@ mod tests {
         )];
         let snapshot = dag_snapshot(&settled);
         assert!(!snapshot.units[0].active);
+        assert!(snapshot.waiting.is_empty());
+    }
+
+    /// RevTask #6: a run the user paused explicitly stays in the footer but does not keep the
+    /// parent waiting.
+    #[test]
+    fn user_paused_run_is_shown_but_not_waited_for() {
+        // Given a run the user stopped.
+        let mut stopped = run("wf_4", RunStatus::Paused, &[("a", NodeState::Paused)]);
+        stopped.user_paused = true;
+        // When the snapshot is taken.
+        let snapshot = dag_snapshot(&[stopped]);
+        // Then its unit shows the paused node and nothing is waited for.
+        assert!(snapshot.units[0].active);
+        assert_eq!(snapshot.units[0].counts.paused, 1);
         assert!(snapshot.waiting.is_empty());
     }
 

@@ -270,7 +270,10 @@ toggle key) and see the task's spend and the tasks total.
   clears stale state), and an explicit `activeCount: 0` at session shutdown.
 
 `omo-dag`: same rules over active runs of this session: `id` = run id, `description` = run name,
-`startedAtMs` = run start (or creation) time.
+`startedAtMs` = run start (or creation) time. A run the user paused explicitly (`/dag pause`)
+stays in the `omo-dag` footer value as `paused` but is not counted here: only the user's resume
+restarts it, so it must not keep the parent busy (Stop hook held, ferryx "working") until then.
+Runs held by §6 stay counted, like held tasks.
 
 A drain (`activeCount` becoming 0) must be emitted **after** the completion message that wakes
 the parent has been handed to `send_message` (§4), so consumers that wait for a drain never see an
