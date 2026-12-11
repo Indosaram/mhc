@@ -503,14 +503,14 @@ fn closed_gates_and_non_repositories_do_nothing() {
 fn onboarding_must_predate_this_process() {
     let agent = tempfile::tempdir().expect("agent");
     let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
-    assert!(!onboarded_before(agent.path(), later));
-    write(
-        agent.path(),
-        "omo-senpi/omo-native/onboarding-completion",
-        "{}",
-    );
-    assert!(onboarded_before(agent.path(), later));
-    assert!(!onboarded_before(agent.path(), std::time::UNIX_EPOCH));
+    let markers = [
+        agent.path().join("state/claim"),
+        agent.path().join("state/completion"),
+    ];
+    assert!(!onboarded_before(&markers, later));
+    write(agent.path(), "state/completion", "{}");
+    assert!(onboarded_before(&markers, later));
+    assert!(!onboarded_before(&markers, std::time::UNIX_EPOCH));
 }
 
 #[test]

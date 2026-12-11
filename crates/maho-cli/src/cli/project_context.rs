@@ -9,6 +9,16 @@
 
 use std::sync::Arc;
 
+/// The onboarding tour's claim marker and completion record under `agent_dir`; their locations
+/// belong to `maho_onboarding`, so the advisor never spells them out itself.
+fn onboarding_markers(agent_dir: &std::path::Path) -> [std::path::PathBuf; 2] {
+    let state = maho_onboarding::tour::state_dir(agent_dir);
+    [
+        state.join(maho_onboarding::tour::state::CLAIM_FILE),
+        state.join(maho_onboarding::tour::state::COMPLETION_FILE),
+    ]
+}
+
 /// The context-files extension with this process's bundled skill root, the onboarding check
 /// (onboarding must predate this process) and the session-log writer.
 pub fn extension() -> maho_context_files::ContextFilesExtension {
@@ -16,7 +26,7 @@ pub fn extension() -> maho_context_files::ContextFilesExtension {
     maho_context_files::ContextFilesExtension {
         skills_root: maho_skills::bundled_skills_root(),
         onboarded_earlier: Some(Arc::new(move |agent_dir: &std::path::Path| {
-            maho_context_files::advisor::onboarded_before(agent_dir, started)
+            maho_context_files::advisor::onboarded_before(&onboarding_markers(agent_dir), started)
         })),
         log: Some(Arc::new(
             |event: &str, record: &serde_json::Map<String, serde_json::Value>| {
@@ -125,6 +135,25 @@ mod tests {
             maho_skills::resolve_bare_skill_command("/init-deep --x", &skills, &commands),
             maho_skills::BareCommandOutcome::Expand("/skill:init-deep --x".into())
         );
+    }
+
+    #[test]
+    fn given_a_completed_tour_then_the_advisor_sees_onboarding_from_an_earlier_process() {
+        use maho_onboarding::tour::{ProcessProbe, TourState, state_dir};
+        let agent = tempfile::tempdir().expect("agent dir");
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let markers = super::onboarding_markers(agent.path());
+        assert!(!maho_context_files::advisor::onboarded_before(
+            &markers, later
+        ));
+        // when the tour records its completion through its own state
+        TourState::new(state_dir(agent.path()), ProcessProbe::default())
+            .complete()
+            .expect("complete");
+        // then the advisor's onboarding check finds it
+        assert!(maho_context_files::advisor::onboarded_before(
+            &markers, later
+        ));
     }
 
     #[test]

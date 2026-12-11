@@ -38,20 +38,23 @@ pub const RECOMMENDED_FAST_MODELS: &[(&str, ThinkingLevel)] = &[
     ("gpt-6-luna", ThinkingLevel::Low),
     ("claude-haiku-5-5", ThinkingLevel::Low),
 ];
-const CLAUDE_PROVIDERS: &[&str] = &[
+/// Providers serving the Claude models, best first.
+pub const CLAUDE_PROVIDERS: &[&str] = &[
     "anthropic-subscription",
     "anthropic",
     "anthropic-api",
     "github-copilot",
     "opencode",
 ];
-const KIMI_PROVIDERS: &[&str] = &[
+/// Providers serving the Kimi models, best first.
+pub const KIMI_PROVIDERS: &[&str] = &[
     "kimi-coding",
     "kimi-for-coding",
     "moonshotai",
     "opencode-go",
 ];
-const GPT_PROVIDERS: &[&str] = &[
+/// Providers serving the GPT models, best first.
+pub const GPT_PROVIDERS: &[&str] = &[
     "chatgpt-subscription",
     "openai",
     "github-copilot",

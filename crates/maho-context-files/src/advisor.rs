@@ -170,15 +170,12 @@ pub fn gates_open(gates: &Gates) -> bool {
         && gates.skill_shipped
 }
 
-/// The onboarding claim marker and completion record (names from the onboarding state).
-pub const ONBOARDING_MARKERS: [&str; 2] = ["onboarding-completed", "onboarding-completion"];
-
-/// Whether onboarding happened in an earlier process: a marker exists and was last modified
-/// before `started`.
-pub fn onboarded_before(agent_dir: &Path, started: SystemTime) -> bool {
-    let dir = agent_dir.join("omo-senpi").join("omo-native");
-    ONBOARDING_MARKERS.iter().any(|name| {
-        std::fs::metadata(dir.join(name))
+/// Whether onboarding happened in an earlier process: one of `markers` (the onboarding claim
+/// marker and completion record, whose locations the onboarding state owns and the host passes
+/// in) exists and was last modified before `started`.
+pub fn onboarded_before(markers: &[PathBuf], started: SystemTime) -> bool {
+    markers.iter().any(|marker| {
+        std::fs::metadata(marker)
             .and_then(|meta| meta.modified())
             .is_ok_and(|modified| modified < started)
     })
