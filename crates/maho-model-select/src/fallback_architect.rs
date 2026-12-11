@@ -418,8 +418,9 @@ mod tests {
     #[test]
     fn a_failed_send_is_recorded_in_the_session_log() {
         use maho_ext_api::{EventBus, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension};
+        type LogRecords = Vec<(String, Map<String, Value>)>;
         // given an extension with a log and a session that cannot take messages
-        let records: Arc<Mutex<Vec<(String, Map<String, Value>)>>> = Arc::default();
+        let records: Arc<Mutex<LogRecords>> = Arc::default();
         let sink = Arc::clone(&records);
         let extension = FallbackArchitectExtension {
             architect: None,
