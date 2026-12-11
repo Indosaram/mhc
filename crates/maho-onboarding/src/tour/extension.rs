@@ -222,7 +222,7 @@ fn definition(name: &str, label: &str, description: &str, parameters: Value) -> 
     definition
 }
 
-fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
+fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>, sink: &MessageSink) {
     let history = Arc::clone(shared);
     let registered = api.register_tool_with_extension_context(
         definition(
@@ -259,6 +259,7 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
     report_registration(registered);
 
     let understanding = Arc::clone(shared);
+    let history_sink = sink.clone();
     let registered = api.register_tool_with_extension_context(
         definition(
             UNDERSTAND_TOOL,
@@ -270,11 +271,16 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
         ),
         Arc::new(move |_id, params, signal, _update, ctx| {
             let shared = Arc::clone(&understanding);
+            let history_sink = history_sink.clone();
             Box::pin(async move {
                 let checked = match tools::understand_params(&params) {
                     Ok(checked) => checked,
                     Err(reason) => return Ok(error_result(reason, Value::Null)),
                 };
+                // Consent given inside a tour run: only now may the transcript history go out.
+                shared
+                    .tour
+                    .history_consented(ctx.session_manager.session_id(), &history_sink);
                 let Some(model) = checked.model.or_else(|| {
                     ctx.model
                         .as_ref()
@@ -503,7 +509,7 @@ impl Extension for TourExtension {
             })
         };
         let shared = &self.shared;
-        register_tools(api, shared);
+        register_tools(api, shared, &sink);
         register_rpcs(api, shared, &emit);
 
         let (on_start, flags, start_sink) = (Arc::clone(shared), Arc::clone(&handle), sink.clone());
@@ -538,16 +544,11 @@ impl Extension for TourExtension {
             }),
         );
 
-        let (on_prompt, flags, history_sink) =
-            (Arc::clone(shared), Arc::clone(&handle), sink.clone());
+        let (on_prompt, flags) = (Arc::clone(shared), Arc::clone(&handle));
         api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
-                let (shared, flags, sink) = (
-                    Arc::clone(&on_prompt),
-                    Arc::clone(&flags),
-                    history_sink.clone(),
-                );
+                let (shared, flags) = (Arc::clone(&on_prompt), Arc::clone(&flags));
                 Box::pin(async move {
                     let ExtensionEvent::BeforeAgentStart(start) = event else {
                         return Ok(EventResult::None);
@@ -563,7 +564,6 @@ impl Extension for TourExtension {
                         ctx.session_manager.session_id(),
                         branch_has_context(ctx),
                         &UiWelcome(ctx.ui.as_ref()),
-                        &sink,
                     );
                     Ok(message.map_or(EventResult::None, |message| {
                         EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
