@@ -307,6 +307,57 @@ fn disabled_or_broken_plugin_servers_are_skipped() {
     assert!(result.diagnostics[0].contains("demo"));
 }
 #[test]
+fn a_claude_server_mhc_rejects_is_skipped_and_the_other_servers_still_load() {
+    // Given mhc's own server, and a Claude user file with a server mhc rejects next to a valid one
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"own"}}}),
+    );
+    write(
+        &root.path().join(".claude.json"),
+        json!({
+            "mcpServers": {
+                "socket": {"type": "websocket", "url": "wss://example.test/mcp"},
+                "user": {"command": "user"}
+            }
+        }),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the rejected server is one diagnostic naming the file, and the other servers load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["user"].source, McpServerSource::Claude);
+    assert!(!result.servers.contains_key("socket"));
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains(".claude.json"));
+}
+#[test]
+fn a_claude_file_that_is_not_json_is_skipped_and_the_other_sources_still_load() {
+    // Given mhc's own server, a Claude user file cut off mid-write, and a valid Claude project file
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"own"}}}),
+    );
+    fs::write(root.path().join(".claude.json"), "{").unwrap();
+    write(
+        &root.path().join(".mcp.json"),
+        json!({"mcpServers":{"claude":{"command":"claude"}}}),
+    );
+
+    // When the MCP config loads
+    let result = load(root.path(), true, &BTreeMap::new()).unwrap();
+
+    // Then the user file is one diagnostic naming it, and the other servers load
+    assert_eq!(result.servers["own"].source, McpServerSource::Global);
+    assert_eq!(result.servers["claude"].source, McpServerSource::Claude);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert!(result.diagnostics[0].contains(".claude.json"));
+}
+#[test]
 fn explicit_sse_configuration_resolves_to_http() {
     let root = tempfile::tempdir().unwrap();
     write(

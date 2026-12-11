@@ -708,18 +708,31 @@ pub fn load_mcp_config(
         ];
         for (path, trusted, state_file) in candidates {
             let Some(path) = path else { continue };
-            let raw = read_config(path, trusted, &mut diagnostics)?;
-            let raw = if state_file {
-                raw.map(claude_state_mcp_config)
-            } else {
-                raw
-            };
-            let config = if trusted {
-                trusted_config(raw.clone(), options.env, path)?
-            } else {
-                None
-            };
-            claude_configs.push((config, raw, path.clone(), trusted));
+            // Claude Code writes these files, not mhc: one mhc cannot use is a diagnostic naming
+            // it, never a failed load that drops mhc's own servers too (as for a plugin's file).
+            let loaded = read_config(path, trusted, &mut diagnostics).and_then(|raw| {
+                let raw = if state_file {
+                    raw.map(claude_state_mcp_config)
+                } else {
+                    raw
+                };
+                let config = if trusted {
+                    claude_file_config(raw.clone(), options.env, path, &mut diagnostics)?
+                } else {
+                    None
+                };
+                Ok((config, raw))
+            });
+            match loaded {
+                Ok((config, raw)) => claude_configs.push((config, raw, path.clone(), trusted)),
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "Skipped the MCP servers of Claude Code config {}: {}",
+                        path.display(),
+                        error.0
+                    ));
+                }
+            }
         }
     }
     let claude_settings = claude_configs
@@ -858,6 +871,36 @@ fn claude_state_mcp_config(raw: Value) -> Value {
         }
         other => other,
     }
+}
+/// `trusted_config` for a file Claude Code writes: a server mhc's schema rejects is dropped
+/// with one diagnostic naming the file, so the file's other servers still load.
+fn claude_file_config(
+    mut raw: Option<Value>,
+    env: &BTreeMap<String, String>,
+    path: &Path,
+    diagnostics: &mut Vec<String>,
+) -> Result<Option<RawConfig>, McpConfigValidationError> {
+    let servers = raw
+        .as_mut()
+        .and_then(|file| file.get_mut("mcpServers"))
+        .and_then(Value::as_object_mut);
+    if let Some(servers) = servers {
+        servers.retain(|name, server| {
+            let alone = serde_json::json!({ "mcpServers": { name.clone(): server.clone() } });
+            match trusted_config(Some(alone), env, path) {
+                Ok(_) => true,
+                Err(error) => {
+                    diagnostics.push(format!(
+                        "Skipped MCP server '{name}' of Claude Code config {}: {}",
+                        path.display(),
+                        error.0
+                    ));
+                    false
+                }
+            }
+        });
+    }
+    trusted_config(raw, env, path)
 }
 /// MCP servers of the installed Claude Code plugins (`<install dir>/.mcp.json`), named
 /// `<plugin>:<server>`. Plugins are installed by the user, so their files load as trusted; a file
