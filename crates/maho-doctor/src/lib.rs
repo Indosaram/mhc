@@ -35,6 +35,11 @@ pub struct DoctorInputs {
     pub toolchain: Toolchain,
     /// Problems the model runtime reported while registering providers.
     pub provider_problems: Vec<String>,
+    /// Whether the project at the first argument has local resources that need a trust decision
+    /// (the second argument is the home to leave out). The production walk also reads every
+    /// directory above the project, so a test that is about the report replaces it and stays
+    /// independent of where its temporary directory sits.
+    pub project_needs_trust: fn(&str, Option<&str>) -> bool,
 }
 
 impl DoctorInputs {
@@ -44,6 +49,7 @@ impl DoctorInputs {
             agent_dir: PathBuf::from(maho_core::config::get_agent_dir()),
             toolchain: Toolchain::from_env(),
             provider_problems: Vec::new(),
+            project_needs_trust: maho_core::trust_manager::has_trust_requiring_project_resources,
         }
     }
 }
@@ -214,7 +220,7 @@ pub fn build_report_with(
 
     lines.push(String::new());
     lines.push("Project trust".to_owned());
-    lines.extend(trust_lines(cwd, &loaded, &inputs.agent_dir));
+    lines.extend(trust_lines(cwd, &loaded, inputs));
 
     lines.push(String::new());
     lines.push("Credentials".to_owned());
@@ -245,22 +251,17 @@ pub fn any_failed(lines: &[String]) -> bool {
 
 /// Project trust: whether the project-local resources of `cwd` are trusted. An untrusted project
 /// is a warning, so scripts that run the doctor in such a checkout still succeed.
-fn trust_lines(cwd: &Path, loaded: &maho_config::LoadResult, agent_dir: &Path) -> Vec<String> {
+fn trust_lines(cwd: &Path, loaded: &maho_config::LoadResult, inputs: &DoctorInputs) -> Vec<String> {
     let cwd_text = cwd.to_string_lossy();
     let home = loaded.home.to_string_lossy();
     let project_config = loaded
         .sources
         .iter()
         .any(|source| source.scope == maho_config::Scope::Project && source.exists);
-    if !project_config
-        && !maho_core::trust_manager::has_trust_requiring_project_resources(
-            &cwd_text,
-            Some(home.as_ref()),
-        )
-    {
+    if !project_config && !(inputs.project_needs_trust)(&cwd_text, Some(home.as_ref())) {
         return vec!["PASS no project-local resources here need trust".to_owned()];
     }
-    let store = agent_dir.join("trust.json");
+    let store = inputs.agent_dir.join("trust.json");
     let data = match maho_core::trust_manager::read_trust_file(&store.to_string_lossy()) {
         Ok(data) => data,
         Err(_) => {
@@ -525,6 +526,7 @@ mod tests {
             agent_dir: agent_dir.to_path_buf(),
             toolchain: Toolchain::default(),
             provider_problems: Vec::new(),
+            project_needs_trust: maho_core::trust_manager::has_trust_requiring_project_resources,
         }
     }
 
@@ -681,7 +683,11 @@ mod tests {
         let home = tempfile::tempdir().expect("home");
         let project = home.path().join("plain");
         std::fs::create_dir_all(&project).expect("project");
-        let report = report_in(&project, home.path(), Some(&[]));
+        // Given that the machine reports no project resources: the real walk also reads the
+        // directories above the fixture, so where the temporary directory sits would decide.
+        let mut inputs = inputs(&home.path().join("agent"));
+        inputs.project_needs_trust = |_, _| false;
+        let report = build_report_with(&project, &env_for(home.path()), Some(&[]), &inputs);
         let trust = section(&report, "Project trust");
         assert_eq!(trust.len(), 1, "{trust:?}");
         assert!(trust[0].starts_with("PASS "), "{trust:?}");
