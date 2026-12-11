@@ -1,6 +1,5 @@
 //! `#[wasm_bindgen]` FFI surface exported by `mhc_fx_wasm.wasm` for Cloudflare Workers,
 //! Deno, Node.js, Browser WebWorkers, and Tauri WebViews.
-#![allow(unsafe_code)]
 
 use std::sync::Arc;
 
@@ -98,8 +97,13 @@ impl FxWasmHost {
 
 struct SendJsCallback(js_sys::Function);
 
-// SAFETY: `wasm32-unknown-unknown` without `+atomics` executes on a single JS isolate thread.
+// SAFETY: `wasm32-unknown-unknown` without `+atomics` executes on a single JS isolate thread, so the
+// wrapped function is never used from another thread.
+#[allow(unsafe_code)]
 unsafe impl Send for SendJsCallback {}
+
+// SAFETY: as for `Send`: with one thread, no other thread can hold a `&SendJsCallback`.
+#[allow(unsafe_code)]
 unsafe impl Sync for SendJsCallback {}
 
 impl SendJsCallback {
