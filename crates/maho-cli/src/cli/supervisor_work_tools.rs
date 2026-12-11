@@ -17,10 +17,18 @@
 //! http(s) URL, an absolute file, an argv without a shell, a mail sender or the calendar) is polled
 //! by the hub's own timer. A calendar event is only proposed (`calendar_propose_event`);
 //! `calendar_decide` relays the owner's decision, which the hub honours only when the owner's own
-//! later message names the proposal. Owner actions (approve work, pause, resume, cancel work, teach,
-//! forget) are not model-callable.
+//! later message names the proposal.
+//!
+//! `supervisor_correct_work` only relays a follow-up to a goal the hub already admitted; the hub
+//! decides whether that goal is still running and in this conversation's scope. The fleet session
+//! tools ([`sessions`]) name a session only by the `sessionRef` the hub's own `list_sessions`
+//! reported: the hub resolves it against its fleet, refuses sending, answering and stopping from
+//! its hub-event conversation, and passes every prompt answer through its own decision gate, so a
+//! model can neither reach a session the hub does not see nor answer a prompt the hub would not.
+//! Owner actions (approve work, pause, resume, cancel work, teach, forget) are not model-callable.
 mod checks;
 mod secretary;
+mod sessions;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +47,7 @@ pub const SUPERVISOR_SUBMIT_WORK_TOOL: &str = "supervisor_submit_work";
 pub const SUPERVISOR_WORK_STATUS_TOOL: &str = "supervisor_work_status";
 pub const SUPERVISOR_RECOMMEND_OPTION_TOOL: &str = "supervisor_recommend_option";
 pub use secretary::SECRETARY_TOOL_NAMES;
+pub use sessions::{SESSION_TOOL_NAMES, SUPERVISOR_CORRECT_WORK_TOOL};
 /// The tools a supervisor work session cannot open without; the others register beside them and a
 /// client may exclude them (`tools_exclude`) without losing the role.
 pub const SUPERVISOR_WORK_TOOL_NAMES: [&str; 2] =
@@ -130,6 +139,19 @@ fn identifier(field: &str, value: &str, max: usize) -> Result<String, String> {
     Ok(value)
 }
 
+/// A goal id as the hub's receipts print it: ASCII letters, digits, `-` and `_`.
+fn goal_id(value: &str) -> Result<String, String> {
+    let goal = bounded("goal_id", value, MAX_GOAL_ID_CHARS)?;
+    if goal
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        Ok(goal)
+    } else {
+        Err("goal_id must be an identifier".to_owned())
+    }
+}
+
 fn submit_payload(params: Value) -> Result<Value, String> {
     let params: SubmitWorkParams =
         serde_json::from_value(params).map_err(|error| error.to_string())?;
@@ -193,21 +215,8 @@ fn recommend_option_payload(params: Value) -> Result<Value, String> {
 fn status_payload(params: Value) -> Result<Value, String> {
     let params: WorkStatusParams =
         serde_json::from_value(params).map_err(|error| error.to_string())?;
-    let goal_id = params
-        .goal_id
-        .map(|goal| {
-            let goal = bounded("goal_id", &goal, MAX_GOAL_ID_CHARS)?;
-            if goal
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-            {
-                Ok(goal)
-            } else {
-                Err("goal_id must be an identifier".to_owned())
-            }
-        })
-        .transpose()?;
-    Ok(json!({"goalId":goal_id}))
+    let goal = params.goal_id.as_deref().map(goal_id).transpose()?;
+    Ok(json!({"goalId":goal}))
 }
 
 /// Hands a hub reply to the waiting call; an unknown or malformed reply is a typed failure.
@@ -362,7 +371,8 @@ pub fn register_supervisor_work_tools(api: &mut ExtensionApi) -> Result<(), Exte
     Ok(())
 }
 
-/// Every work tool, in registration order: submit, status, recommend, then the secretary tools.
+/// Every work tool, in registration order: submit, status, recommend, correct, the secretary
+/// tools, then the fleet session tools.
 fn work_tools() -> Vec<WorkTool> {
     let submit = WorkTool {
         name: SUPERVISOR_SUBMIT_WORK_TOOL,
@@ -395,9 +405,10 @@ fn work_tools() -> Vec<WorkTool> {
             "reason":{"type":"string","maxLength":MAX_REASON_CHARS,"description":"One line, why this option."}}}),
         payload: recommend_option_payload,
     };
-    [submit, status, recommend]
+    [submit, status, recommend, sessions::correct_tool()]
         .into_iter()
         .chain(secretary::secretary_tools())
+        .chain(sessions::session_tools())
         .collect()
 }
 
@@ -452,8 +463,12 @@ mod tests {
             .collect::<Vec<_>>();
         let expected = SUPERVISOR_WORK_TOOL_NAMES
             .into_iter()
-            .chain([SUPERVISOR_RECOMMEND_OPTION_TOOL])
+            .chain([
+                SUPERVISOR_RECOMMEND_OPTION_TOOL,
+                SUPERVISOR_CORRECT_WORK_TOOL,
+            ])
             .chain(SECRETARY_TOOL_NAMES)
+            .chain(SESSION_TOOL_NAMES)
             .collect::<Vec<_>>();
         assert_eq!(names, expected);
         assert!(
@@ -482,8 +497,8 @@ mod tests {
         assert!(status_payload(json!({"goal_id":"g-1","action":"approve"})).is_err());
     }
 
-    /// Every tool sends the action name the hub's parser serves (`parse_work_call` and the
-    /// secretary `ACTIONS` table).
+    /// Every tool sends the action name the hub's parser serves (`parse_work_call`, including the
+    /// `correct` and fleet session actions, and the secretary `ACTIONS` table).
     #[test]
     fn tools_send_the_hub_action_names() {
         let actions = work_tools()
@@ -496,6 +511,7 @@ mod tests {
                 "submit",
                 "status",
                 "recommend_option",
+                "correct",
                 "remind",
                 "watch",
                 "schedule",
@@ -503,7 +519,12 @@ mod tests {
                 "cancel_job",
                 "calendar_list",
                 "calendar_propose_event",
-                "calendar_decide"
+                "calendar_decide",
+                "list_sessions",
+                "read_session",
+                "answer_prompt",
+                "send_to_session",
+                "stop_session"
             ]
         );
     }

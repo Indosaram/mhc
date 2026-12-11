@@ -107,6 +107,11 @@ pub const SUPERVISOR_RECOMMEND_OPTION_CAPABILITY: &str = "supervisor_recommend_o
 /// `calendar_propose_event`, `calendar_decide`); the name is the Ferryx hub's
 /// `secretary::instructions::CAPABILITY`.
 pub const SUPERVISOR_SECRETARY_TOOLS_CAPABILITY: &str = "supervisor_secretary_tools";
+/// The work tools include `supervisor_correct_work` (action `correct`: `goalId`, `text`) and the
+/// fleet session tools (`supervisor_list_sessions`, `supervisor_read_session`,
+/// `supervisor_answer_prompt`, `supervisor_send_to_session`, `supervisor_stop_session`); the name
+/// is the Ferryx hub's `meta::mhc_profile::WORK_CORRECT_CAPABILITY`.
+pub const SUPERVISOR_WORK_CORRECT_CAPABILITY: &str = "supervisor_work_correct";
 /// The memory extension serves session-routed `memory_receipts` extension requests: owner teach
 /// receipts idempotent by source message id, with distinct accepted/persisted/applied states.
 /// Like `memory_forget`, it names what this build serves; a session whose memory extension did not
