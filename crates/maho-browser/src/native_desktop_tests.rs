@@ -1,5 +1,4 @@
 use super::*;
-use base64::Engine as _;
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::AtomicUsize;
 

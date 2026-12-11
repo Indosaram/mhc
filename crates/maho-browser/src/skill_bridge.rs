@@ -240,7 +240,7 @@ mod tests {
             .expect("rpc");
         assert_eq!(stop(json!({})).await.ok(), Some(json!({"stopped": true})));
         // Then status reports the stop
-        let signal = maho_ai::utils::abort::AbortController::new().signal();
+        let signal = maho_ext_api::AbortSignal::default();
         let call = |params: Value| ToolCall {
             id: "call",
             params,

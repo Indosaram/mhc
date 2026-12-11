@@ -298,7 +298,7 @@ async fn the_thread_toolkit_registers_its_tools() {
     let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(names, ["desktop_send"]);
     // When the agent calls it
-    let signal = maho_ai::utils::abort::AbortController::new().signal();
+    let signal = maho_ext_api::AbortSignal::default();
     let result = (tools[0].execute)(ToolCall {
         id: "call",
         params: json!({"text": "hi"}),
