@@ -9,8 +9,8 @@
 //! Event, RPC, tool, context-key names and the `desktop_` prefix are interface facts kept
 //! verbatim.
 use maho_ext_api::{
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ToolCall, ToolContent,
-    ToolDefinition, ToolError, ToolExecutionMode, ToolExposure, ToolResult,
+    AbortSignal, EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, ToolCall,
+    ToolContent, ToolDefinition, ToolError, ToolExecutionMode, ToolExposure, ToolResult,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -29,6 +29,12 @@ pub const TOOL_PREFIX: &str = "desktop_";
 pub const THREAD_TOOLKIT: &str = "thread";
 /// How long an acquire waits for the app's answer.
 pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long connecting to a granted toolkit endpoint may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long connecting to the thread toolkit and listing its tools may take.
+pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the first real turn waits for the session-start attempt.
+pub const FIRST_TURN_WAIT: Duration = Duration::from_secs(30);
 /// Turns to wait before each background retry of the thread toolkit (the last gap repeats).
 const RETRY_GAPS: [u32; 3] = [2, 3, 5];
 const RPC_EVENT_CHANNEL: &str = "senpi:extension-rpc-event";
@@ -254,6 +260,7 @@ impl McpClient {
             .to_owned();
         let http = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(|error| error.to_string())?;
         let client = Self {
@@ -420,11 +427,13 @@ async fn call_remote(
     client: Arc<McpClient>,
     name: String,
     arguments: Value,
+    signal: AbortSignal,
 ) -> Result<ToolResult, ToolError> {
-    let result = client
-        .request("tools/call", json!({"name": name, "arguments": arguments}))
-        .await
-        .map_err(ToolError::Message)?;
+    let call = client.request("tools/call", json!({"name": name, "arguments": arguments}));
+    let result = tokio::select! {
+        result = call => result.map_err(ToolError::Message)?,
+        () = signal.cancelled() => return Err(ToolError::Aborted),
+    };
     Ok(map_call_result(&result))
 }
 
@@ -455,6 +464,7 @@ pub fn remote_tool_definition(
                 Arc::clone(&client),
                 remote.clone(),
                 call.params.clone(),
+                call.signal.clone(),
             ))
         }),
     );
@@ -509,21 +519,46 @@ struct Discovery {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Time limits of thread toolkit discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryLimits {
+    /// Connecting to the granted endpoint and listing its tools.
+    pub discovery: Duration,
+    /// The first real turn's wait for the session-start attempt.
+    pub first_turn: Duration,
+}
+
+impl Default for DiscoveryLimits {
+    fn default() -> Self {
+        Self {
+            discovery: DISCOVERY_TIMEOUT,
+            first_turn: FIRST_TURN_WAIT,
+        }
+    }
+}
+
 /// Background discovery of the `thread` toolkit's tools.
 pub struct ThreadToolkit {
     broker: ToolkitBroker,
     register: ToolRegistrar,
     taken: ToolTaken,
+    limits: DiscoveryLimits,
     state: Mutex<Discovery>,
     shutdown: watch::Sender<bool>,
 }
 
 impl ThreadToolkit {
-    pub fn new(broker: ToolkitBroker, register: ToolRegistrar, taken: ToolTaken) -> Arc<Self> {
+    pub fn new(
+        broker: ToolkitBroker,
+        register: ToolRegistrar,
+        taken: ToolTaken,
+        limits: DiscoveryLimits,
+    ) -> Arc<Self> {
         Arc::new(Self {
             broker,
             register,
             taken,
+            limits,
             state: Mutex::new(Discovery::default()),
             shutdown: watch::channel(false).0,
         })
@@ -558,7 +593,14 @@ impl ThreadToolkit {
             let _ = shutdown.wait_for(|stopped| *stopped).await;
         };
         let outcome = match self.broker.request(THREAD_TOOLKIT, cancelled).await {
-            Ok(grant) => self.discover(&grant).await,
+            Ok(grant) => tokio::time::timeout(self.limits.discovery, self.discover(&grant))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(format!(
+                        "the toolkit did not list its tools within {}s",
+                        self.limits.discovery.as_secs_f64()
+                    ))
+                }),
             Err(reason) => Err(format!("the app did not grant it ({reason})")),
         };
         let mut state = lock(&self.state);
@@ -599,8 +641,9 @@ impl ThreadToolkit {
         Ok(registered)
     }
 
-    /// Before a real (non-preview) agent turn: the first waits for the session-start attempt;
-    /// later ones start a due retry in the background without waiting.
+    /// Before a real (non-preview) agent turn: the first waits for the session-start attempt (at
+    /// most `limits.first_turn`; the attempt goes on in the background); later ones start a due
+    /// retry in the background without waiting.
     pub async fn before_turn(self: &Arc<Self>) {
         let initial = {
             let mut state = lock(&self.state);
@@ -613,7 +656,17 @@ impl ThreadToolkit {
         };
         if let Some(initial) = initial {
             if let Some(mut done) = initial {
-                let _ = done.wait_for(|finished| *finished).await;
+                let waited = tokio::time::timeout(
+                    self.limits.first_turn,
+                    done.wait_for(|finished| *finished),
+                )
+                .await
+                .is_ok();
+                if !waited {
+                    maho_ext_api::diagnostic(
+                        "desktop toolkits: the thread toolkit is still loading; this turn starts without it",
+                    );
+                }
             }
             return;
         }
@@ -699,6 +752,7 @@ impl Extension for AppToolkitsExtension {
                     .map_err(|error| error.message)
             }),
             Arc::new(move |name: &str| runtime.live_tool_definition(name).is_some()),
+            DiscoveryLimits::default(),
         );
         let starter = Arc::clone(&thread);
         api.on(
