@@ -859,6 +859,7 @@ fn extension(agent_dir: &Path, homes: Vec<(Source, PathBuf)>) -> TourExtension {
         models: None,
         history: HistorySettings::default(),
         limits: UnderstandLimits::default(),
+        log: None,
     })
 }
 
@@ -875,6 +876,49 @@ fn registered(extension: &TourExtension, cwd: &Path) -> ExtensionApi {
     );
     extension.register(&mut api);
     api
+}
+
+#[test]
+fn registration_failures_go_to_the_session_log() {
+    use maho_onboarding::tour::extension::{LOG_EVENT, TourLog};
+    let dir = tempfile::tempdir().expect("tmp");
+    let records: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let sink = Arc::clone(&records);
+    let log: TourLog = Arc::new(
+        move |event: &str, record: &serde_json::Map<String, Value>| {
+            sink.lock()
+                .expect("records")
+                .push((event.to_owned(), Value::Object(record.clone())));
+        },
+    );
+    let extension = TourExtension::new(TourSettings {
+        agent_dir: dir.path().to_path_buf(),
+        skills_root: PathBuf::from(SKILLS),
+        scan: scan_options(Vec::new()),
+        probe: ProcessProbe::default(),
+        applier: None,
+        models: None,
+        history: HistorySettings::default(),
+        limits: UnderstandLimits::default(),
+        log: Some(log),
+    });
+    // given the extension already registered on this api
+    let mut api = registered(&extension, dir.path());
+    assert!(records.lock().expect("records").is_empty());
+    // when it registers again, its RPC handlers are refused as duplicates
+    extension.register(&mut api);
+    // then each refusal is a session-log record, not a stderr line
+    let records = records.lock().expect("records");
+    assert!(!records.is_empty());
+    for (event, record) in records.iter() {
+        assert_eq!(event, LOG_EVENT);
+        assert_eq!(record["action"], "register");
+        assert!(
+            record["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+    }
 }
 
 #[tokio::test]

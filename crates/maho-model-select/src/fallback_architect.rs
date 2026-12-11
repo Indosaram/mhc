@@ -263,7 +263,14 @@ impl FallbackArchitectExtension {
             match effect {
                 Effect::Send(message, options) => {
                     if let Err(error) = sender.send_message(message, options) {
-                        maho_ext_api::diagnostic(&format!("fallback-architect: {error}"));
+                        // The failure goes to the session log, not to stderr (print and json
+                        // modes stay clean); only a host without a log falls back to stderr.
+                        match &self.log {
+                            Some(log) => log(LOG_EVENT, &log_record(&[("action", "send_failed")])),
+                            None => {
+                                maho_ext_api::diagnostic(&format!("fallback-architect: {error}"));
+                            }
+                        }
                     }
                 }
                 Effect::Log(record) => {
@@ -405,6 +412,48 @@ mod tests {
             "anthropic/claude-opus-5-5",
             || status,
         )
+    }
+
+    #[test]
+    fn a_failed_send_is_recorded_in_the_session_log() {
+        use maho_ext_api::{EventBus, ExtensionRuntime, ExtensionSessionProfile, LoadedExtension};
+        // given an extension with a log and a session that cannot take messages
+        let records: Arc<Mutex<Vec<(String, Map<String, Value>)>>> = Arc::default();
+        let sink = Arc::clone(&records);
+        let extension = FallbackArchitectExtension {
+            architect: None,
+            log: Some(Arc::new(move |event: &str, record: &Map<String, Value>| {
+                sink.lock()
+                    .expect("records")
+                    .push((event.to_owned(), record.clone()));
+            })),
+        };
+        let api = ExtensionApi::new(
+            LoadedExtension::new(
+                "<builtin:fallback-architect>",
+                std::env::temp_dir(),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            ExtensionSessionProfile::default(),
+            EventBus::default(),
+            ExtensionRuntime::default(),
+        );
+        let message = CustomMessage {
+            custom_type: DIRECTIVE_TYPE.to_owned(),
+            content: vec![ToolContent::text("directive")],
+            display: false,
+            details: None,
+        };
+        // when the directive cannot be sent
+        extension.perform(
+            &api,
+            vec![Effect::Send(message, SendMessageOptions::default())],
+        );
+        // then one content-free failure record reaches the log
+        let records = records.lock().expect("records");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, LOG_EVENT);
+        assert_eq!(records[0].1.get("action"), Some(&json!("send_failed")));
     }
 
     #[test]
