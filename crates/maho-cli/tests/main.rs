@@ -54,6 +54,8 @@ pub mod fs_watch;
 pub mod generated_parity;
 #[path = "git.rs"]
 pub mod git;
+#[path = "extension_flag_argv.rs"]
+pub mod extension_flag_argv;
 #[path = "help_fast_path.rs"]
 pub mod help_fast_path;
 #[path = "hook_sources.rs"]
