@@ -33,13 +33,26 @@ pub const EFFECT_TOOLS_DENIED: &str = "effect_tools_denied";
 /// Field of a `memory-binding` entry that records the recall-only role.
 pub const BINDING_DENY_FIELD: &str = "memoryWrite";
 
-/// Tools that write memory (interface fact for this build). `memory` is the legacy name.
-pub const MEMORY_WRITE_TOOLS: [&str; 4] =
-    ["retain", "memory_forget", "memory_apply_patch", "memory"];
+// The tables below are the single source of the role sets: the host (`maho-cli`
+// `session_role_policy`) builds its exclusion list from them and matches with the same predicates,
+// so the two sides cannot drift.
+
+/// Tools that write memory (interface fact for this build). `memory` is the legacy name;
+/// `onboarding_memory_apply` commits the facts chosen during the onboarding tour.
+pub const MEMORY_WRITE_TOOLS: &[&str] = &[
+    "retain",
+    "memory_forget",
+    "memory_apply_patch",
+    "memory",
+    "onboarding_memory_apply",
+];
 
 /// Tools that can change the machine or other sessions outside the `write`/`edit` filesystem
 /// policy (interface fact: what `memory_write_deny_effects` and `effect_tools_deny` promise).
-pub const EFFECT_TOOLS: [&str; 24] = [
+/// `computer_actions` drives the desktop, `omo_desktop_toolkit` acquires the hosting app's
+/// `desktop_*` tools, `omo_browser_bridge` steers the browser skill, and `onboarding_understand`
+/// sends other agents' transcripts to a model.
+pub const EFFECT_TOOLS: &[&str] = &[
     "bash",
     "bash_input",
     "bash_output",
@@ -64,13 +77,44 @@ pub const EFFECT_TOOLS: [&str; 24] = [
     "team",
     "schedule_prompt",
     "schedule_wakeup",
+    "computer_actions",
+    "omo_desktop_toolkit",
+    "omo_browser_bridge",
+    "onboarding_understand",
 ];
 
-/// Tool families in the effect set, matched by prefix.
-pub const EFFECT_TOOL_PREFIXES: [&str; 2] = ["task_", "team_"];
+/// Tool families in the effect set, matched by prefix. `thread_` covers the gateway tools that
+/// launch, steer and close other sessions (the whole family, so a new one cannot slip past), and
+/// `desktop_` the tools a hosting app grants through `omo_desktop_toolkit`.
+pub const EFFECT_TOOL_PREFIXES: &[&str] = &["task_", "team_", "thread_", "desktop_"];
+
+/// The tool-exclusion entries that withhold the effect set: every name, then each prefix family as
+/// a `prefix*` pattern (the form the host's exclusion list understands).
+pub fn effect_exclusions() -> Vec<String> {
+    EFFECT_TOOLS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(
+            EFFECT_TOOL_PREFIXES
+                .iter()
+                .map(|prefix| format!("{prefix}*")),
+        )
+        .collect()
+}
+
+/// The tool-exclusion entries that withhold the memory write tools.
+pub fn memory_write_exclusions() -> Vec<String> {
+    MEMORY_WRITE_TOOLS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect()
+}
 
 /// MCP tools a restricted session may still call: `(server, tool)` of the remote read-only builtin
-/// servers (interface fact).
+/// servers (interface fact). The names alone do not prove the owner: in a restricted session the
+/// MCP client (`maho-ext-mcp`, `retain_role_restricted_servers`) loads only the servers the builtin
+/// MCP extension declared, so a user, project, Claude, plugin or skill server cannot answer to one
+/// of these names.
 pub const READ_ONLY_MCP_TOOLS: [(&str, &str); 3] = [
     ("context7", "resolve-library-id"),
     ("context7", "query-docs"),
@@ -611,6 +655,85 @@ mod tests {
             json!({"type": "message", "message": {"role": "user", "content": "{\"customType\":\"memory-binding\",\"data\":{\"memoryWrite\":\"deny\"}}"}}),
         ];
         assert!(!binding_denies(&message));
+    }
+
+    #[test]
+    fn the_session_spawning_desktop_and_onboarding_tools_are_effects() {
+        // Given a session without effect tools
+        let role = role(false, true);
+        // When / Then: the thread, desktop, browser-bridge and onboarding model tools are refused
+        for name in [
+            "thread_create",
+            "thread_send",
+            "thread_close",
+            "thread_list",
+            "computer_actions",
+            "omo_desktop_toolkit",
+            "desktop_send",
+            "omo_browser_bridge",
+            "onboarding_understand",
+        ] {
+            let reason = tool_call_refusal(&role, name, &json!({}), &[])
+                .unwrap_or_else(|| panic!("{name} must be refused"));
+            assert!(reason.starts_with("effect_tools_denied: "), "{reason}");
+        }
+        // And the read-only onboarding history stays available
+        assert_eq!(
+            tool_call_refusal(&role, "onboarding_session_history", &json!({}), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_onboarding_apply_tool_is_a_memory_writer() {
+        // Given a recall-only session and an effect-denied one
+        let recall_only = role(true, false);
+        let effect = role(false, true);
+        // When / Then: only the recall-only session withholds and refuses it
+        assert!(is_memory_write_tool("onboarding_memory_apply"));
+        assert!(!keeps_tool(&recall_only, "onboarding_memory_apply"));
+        let reason = tool_call_refusal(&recall_only, "onboarding_memory_apply", &json!({}), &[])
+            .expect("refused");
+        assert!(reason.starts_with("memory_write_denied: "), "{reason}");
+        assert!(keeps_tool(&effect, "onboarding_memory_apply"));
+        assert_eq!(
+            tool_call_refusal(&effect, "onboarding_memory_apply", &json!({}), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn the_exclusion_entries_withhold_exactly_what_the_predicates_classify() {
+        // Given the exclusion entries the host builds from the shared tables
+        let effects = effect_exclusions();
+        let writers = memory_write_exclusions();
+        let withheld = |entries: &[String], name: &str| {
+            entries.iter().any(|entry| match entry.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix),
+                None => entry == name,
+            })
+        };
+        // When / Then: every classified name is withheld, and an unrelated name is not
+        for name in EFFECT_TOOLS.iter().copied().chain([
+            "task_send",
+            "team_create",
+            "thread_create",
+            "desktop_send",
+        ]) {
+            assert!(is_effect_tool(name), "{name}");
+            assert!(withheld(&effects, name), "{name} in {effects:?}");
+        }
+        for name in MEMORY_WRITE_TOOLS.iter().copied() {
+            assert!(withheld(&writers, name), "{name} in {writers:?}");
+        }
+        for name in [
+            "read",
+            "recall",
+            "session_list",
+            "onboarding_session_history",
+        ] {
+            assert!(!is_effect_tool(name) && !withheld(&effects, name), "{name}");
+        }
     }
 
     #[test]
