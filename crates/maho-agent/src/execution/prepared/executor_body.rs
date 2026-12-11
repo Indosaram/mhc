@@ -52,7 +52,7 @@ pub async fn run_body(
     let (update_tx, mut update_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToolResult>();
     let update_sender = Arc::new(Mutex::new(Some(update_tx)));
     let on_update_drainer = Arc::clone(&on_update);
-    let update_drainer = tokio::spawn(async move {
+    let update_drainer = maho_ai::wasm_rt::spawn(async move {
         while let Some(partial) = update_rx.recv().await {
             on_update_drainer(partial);
         }

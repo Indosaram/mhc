@@ -13,12 +13,7 @@ workspace = true
 name = "pi-ai"
 path = "src/bin/pi-ai.rs"
 
-# Dependencies for maho-ai and for the lanes that fill its declared modules
-# (todos 10-13: wire APIs over reqwest/SSE, OAuth, credential store). Exact versions.
 [build-dependencies]
-# Compiles crates/maho-ai/proto/agent.proto (vendored from senpi's
-# packages/ai/proto/cursor/agent.proto) into gen/agent_pb.rs at build time, so
-# the wire encoding stays derived from the same schema as the pinned TS client.
 prost-build = "=0.14.4"
 
 [dependencies]
@@ -28,12 +23,7 @@ async-trait = "=0.1.92"
 base64 = "=0.22.1"
 bytes = "=1.12.1"
 prost = "=0.14.4"
-h2 = "=0.4.19"
 http = "=1.4.0"
-rustls = "=0.23.45"
-rustls-pki-types = "=1.14.0"
-tokio-rustls = "=0.26.4"
-webpki-roots = "=1.0.5"
 chrono = { workspace = true, features = ["alloc", "clock"] }
 dirs = { workspace = true }
 eventsource-stream = "=0.2.3"
@@ -44,22 +34,37 @@ hex = { workspace = true }
 idna = "=1.1.0"
 indexmap = { workspace = true, features = ["serde"] }
 regex = { workspace = true }
-reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "http2"] }
-ring = "=0.17.14"
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "fs", "io-util", "net"] }
 tokio-util = "=0.7.18"
 unicode-general-category = { workspace = true }
 unicode-normalization = { workspace = true }
 unicode-segmentation = "=1.13.3"
 url = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+h2 = "=0.4.19"
+rustls = "=0.23.45"
+rustls-pki-types = "=1.14.0"
+tokio-rustls = "=0.26.4"
+webpki-roots = "=1.0.5"
+reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "http2"] }
+ring = "=0.17.14"
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "fs", "io-util", "net"] }
 uuid = { workspace = true, features = ["v4", "v7"] }
 zstd = "=0.14.3"
 tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "=0.3.85"
+reqwest = { workspace = true, features = ["json", "stream"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "io-util"] }
+uuid = { workspace = true, features = ["js", "v4", "v7"] }
+wasm-bindgen = "=0.2.108"
+wasm-bindgen-futures = "=0.4.58"
 
 [dev-dependencies]
 axum = "=0.8.9"

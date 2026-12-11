@@ -293,7 +293,7 @@ impl HandLink {
 
             tokio::select! {
                 res = rx => res.ok().flatten(),
-                _ = tokio::time::sleep(Duration::from_millis(ms)) => {
+                _ = maho_ai::wasm_rt::sleep(Duration::from_millis(ms)) => {
                     inner.waited_out.store(true, Ordering::SeqCst);
                     None
                 }

@@ -7,10 +7,15 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::{SinkExt, Stream, StreamExt};
+#[cfg(not(target_arch = "wasm32"))]
+use futures::SinkExt;
+use futures::{Stream, StreamExt};
 use serde_json::{Map, Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message as WebSocketMessage};
 
 use crate::api::cloudflare::{is_cloudflare_provider, resolve_cloudflare_base_url};
@@ -1134,7 +1139,7 @@ pub struct CachedWebSocketConnection {
     busy: AtomicBool,
     /// The armed idle-expiry timer; re-arming aborts the previous one so each release leaves at
     /// most one timer task per entry.
-    idle_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    idle_task: Mutex<Option<crate::wasm_rt::TaskHandle<()>>>,
 }
 
 impl CachedWebSocketConnection {
@@ -1211,9 +1216,9 @@ fn remove_websocket_session_entry(session_id: &str, entry: &Arc<CachedWebSocketC
 pub fn schedule_session_websocket_expiry(session_id: &str, entry: Arc<CachedWebSocketConnection>) {
     let session_id = session_id.to_owned();
     let armed = entry.clone();
-    let task = tokio::spawn(async move {
+    let task = crate::wasm_rt::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(SESSION_WEBSOCKET_CACHE_TTL_MS)).await;
+            crate::wasm_rt::sleep(Duration::from_millis(SESSION_WEBSOCKET_CACHE_TTL_MS)).await;
             if entry.busy() {
                 if is_websocket_reusable(entry.socket.as_ref()) {
                     continue;
@@ -1257,6 +1262,8 @@ pub enum WebSocketEvent {
     Close(WebSocketCloseEvent),
 }
 
+// wasm32 builds no socket task (`run_web_socket` is native-only), so nothing reads these payloads.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum WebSocketCommand {
     Send(String),
     Ping(String),
@@ -1275,10 +1282,12 @@ pub struct TungsteniteWebSocket {
     ready_state: tokio::sync::watch::Receiver<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type TungsteniteStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 impl TungsteniteWebSocket {
+    #[cfg(not(target_arch = "wasm32"))]
     fn spawn(socket: TungsteniteStream) -> Arc<Self> {
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel();
@@ -1335,6 +1344,7 @@ impl LivenessCapableSocket for TungsteniteWebSocket {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn run_web_socket(
     mut socket: TungsteniteStream,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<WebSocketCommand>,
@@ -1435,6 +1445,7 @@ pub async fn connect_web_socket(
         .map_err(|error| error.to_string())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) async fn connect_web_socket_typed(
     url: &str,
     headers: &BTreeMap<String, String>,
@@ -1479,6 +1490,19 @@ pub(crate) async fn connect_web_socket_typed(
     Ok(TungsteniteWebSocket::spawn(socket))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn connect_web_socket_typed(
+    _url: &str,
+    _headers: &BTreeMap<String, String>,
+    _signal: Option<&AbortSignal>,
+    _connect_timeout_ms: Option<u64>,
+) -> Result<Arc<TungsteniteWebSocket>, ResponsesApiError> {
+    Err(ResponsesApiError::Message(String::from(
+        "WebSocket transport is unavailable on wasm32; falling back to HTTP SSE",
+    )))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn websocket_connect_error(error: tokio_tungstenite::tungstenite::Error) -> ResponsesApiError {
     if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
         return ResponsesApiError::HttpWithHeaders {
@@ -1644,7 +1668,7 @@ async fn next_web_socket_frame(state: &mut ParseWebSocketState) -> Option<Bytes>
         let idle_timeout_ms = state.options.idle_timeout_ms.filter(|ms| *ms > 0);
         let idle = async move {
             match idle_timeout_ms {
-                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                Some(ms) => crate::wasm_rt::sleep(Duration::from_millis(ms)).await,
                 None => std::future::pending::<()>().await,
             }
         };
@@ -1920,7 +1944,7 @@ pub fn stream(
     let context = context.clone();
     let options = options.unwrap_or_default();
     let sink = stream.clone();
-    tokio::spawn(async move {
+    crate::wasm_rt::spawn_detached(async move {
         run_stream(model, context, options, sink).await;
     });
     stream
@@ -2244,9 +2268,9 @@ async fn drive(
                                 // stream that is still delivering events (long reasoning turns ran
                                 // past 300s and died mid-thinking); stream silence is the agent
                                 // loop's idle watchdog's job.
-                                let response = tokio::time::timeout(
+                                let response = crate::wasm_rt::timeout(
                                     Duration::from_millis(timeout_ms),
-                                    request.send(),
+                                    crate::utils::http_client::send_http_request(request),
                                 )
                                 .await
                                 .map_err(|_| crate::utils::tool_choice_fallback::HttpFailure {
@@ -2574,24 +2598,19 @@ pub async fn warm_openai_responses_prompt_cache(
         responses_base_url(model, options.request.env.as_ref()).trim_end_matches('/')
     );
     let request = async {
-        let response = client
-            .post(url)
-            .headers(headers)
-            .json(&params)
-            .send()
-            .await
-            .map_err(|error| error.to_string())?;
+        let response = crate::utils::http_client::send_http_request(
+            client.post(url).headers(headers).json(&params),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.map_err(|error| error.to_string())?;
             return Err(format!("{status}: {body}"));
         }
-        response
-            .json::<Value>()
-            .await
-            .map_err(|error| error.to_string())
+        response.json::<Value>().await
     };
-    let bounded = tokio::time::timeout(
+    let bounded = crate::wasm_rt::timeout(
         Duration::from_millis(options.request.timeout_ms.unwrap_or(30_000)),
         request,
     );

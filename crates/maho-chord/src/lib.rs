@@ -11,6 +11,7 @@ pub mod js_string;
 pub mod json;
 pub mod services;
 pub mod types;
+pub mod wasm_rt;
 pub mod facets {
     pub mod host;
     pub mod loader;

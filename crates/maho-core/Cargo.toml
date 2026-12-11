@@ -8,6 +8,7 @@ autotests = false
 
 [dependencies]
 maho-ai = { path = "../maho-ai" }
+maho-rpc-proto = { path = "../maho-rpc-proto" }
 maho-agent = { path = "../maho-agent" }
 maho-tui = { path = "../maho-tui" }
 maho-ext-api = { path = "../maho-ext-api" }

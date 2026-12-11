@@ -10,6 +10,7 @@ pub mod coordinator_plan;
 pub mod coordinator_sequential;
 pub mod coordinator_types;
 pub mod device_files;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod device_files_node;
 pub mod grant_verify;
 pub mod ledger;

@@ -57,16 +57,7 @@ impl RuntimeBuildIdInput {
     }
 }
 
-/// A well-formed id, or `None`: anything else proves nothing.
-pub fn parse_runtime_build_id(value: &serde_json::Value) -> Option<&str> {
-    let text = value.as_str()?;
-    let hex = text.strip_prefix("sha256:")?;
-    (hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then_some(text)
-}
+pub use maho_rpc_proto::runtime_build_id::parse_runtime_build_id;
 
 /// Node's `process.platform` / `process.arch` names, which the manifest carries.
 fn node_platform() -> &'static str {
@@ -298,19 +289,5 @@ mod tests {
             sha256(b"builtin:tools")
         );
         assert_eq!(id, format!("sha256:{}", sha256(manifest.as_bytes())));
-    }
-
-    #[test]
-    fn only_well_formed_ids_parse() {
-        assert!(
-            parse_runtime_build_id(&serde_json::json!(format!("sha256:{}", "a".repeat(64))))
-                .is_some()
-        );
-        assert!(
-            parse_runtime_build_id(&serde_json::json!(format!("sha256:{}", "A".repeat(64))))
-                .is_none()
-        );
-        assert!(parse_runtime_build_id(&serde_json::json!("sha1:abc")).is_none());
-        assert!(parse_runtime_build_id(&serde_json::json!(1)).is_none());
     }
 }

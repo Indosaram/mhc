@@ -583,7 +583,7 @@ async fn schedule_chunk(
     match tokens_per_second {
         Some(rate) if rate > 0.0 => {
             let delay_ms = (estimate_tokens(chunk) as f64 / rate) * 1000.0;
-            tokio::time::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
+            crate::wasm_rt::sleep(Duration::from_secs_f64(delay_ms / 1000.0)).await;
         }
         _ => tokio::task::yield_now().await,
     }
@@ -893,7 +893,7 @@ impl FauxCore {
         let model = model.clone();
         let context = context.clone();
         let outer_for_task = outer.clone();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             if let Err(error) = options
                 .request
                 .apply_response_hook(
@@ -1031,7 +1031,7 @@ impl FauxCore {
         let model = model.clone();
         let handle = handle.clone();
         let outer_for_task = outer.clone();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             let options = options.unwrap_or_default();
             if let Err(error) = options
                 .request

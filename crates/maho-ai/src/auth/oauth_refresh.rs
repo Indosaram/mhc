@@ -271,7 +271,7 @@ pub async fn refresh_oauth_credential(
     if started {
         let inflight_clone = inflight.clone();
         let exchange_signal = inflight.controller.signal();
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             let result = serialize_exchange(&request, exchange_signal).await;
             *inflight_clone
                 .result

@@ -20,6 +20,9 @@ crates/
 ├── maho-tui/            # Keyboard input, fuzzy search, terminal mux primitives
 ├── maho-interactive/    # Terminal UI, streaming reveal pacing, theme engine
 ├── maho-rpc/            # Headless JSONL RPC protocol and print mode
+├── maho-rpc-proto/      # OS-independent JSONL RPC wire records (machine_op_v1, delegation, validation)
+├── mhc-fx-wasm/         # Ferryx cloud-lane engine host (wasm32 + native); delegates fs/shell ops to mhc-hand
+├── mhc-hand/            # machine_op_v1 executor: confined fs.* ops + bash.exec; not a sandbox, run inside one
 ├── maho-server/         # Daemon RPC server, SQLite storage, protocol frames
 ├── maho-codemode/       # eval kernel (bun/js only) and the code-mode tool host
 ├── maho-process-env/    # Safe process-environment updates at CLI startup (edition 2021)

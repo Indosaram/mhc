@@ -440,7 +440,7 @@ impl BindingInner {
         let owner = self.clone();
         let binding = binding.clone();
         let revision = binding.revision.load(Ordering::Acquire);
-        tokio::spawn(async move {
+        crate::wasm_rt::spawn(async move {
             let result = match std::panic::AssertUnwindSafe(owner.start_binding(&binding, revision))
                 .catch_unwind()
                 .await
@@ -768,7 +768,7 @@ impl RemoteServices for RemoteServiceBindingImpl {
         Ok(Box::new(move || {
             stopped.store(true, Ordering::Release);
             stop();
-            let cleanup = tokio::spawn(async move {
+            let cleanup = crate::wasm_rt::spawn(async move {
                 if directory.observer_count() == 0 {
                     let removed = {
                         let mut bindings = lock(&owner.bindings);
@@ -876,7 +876,7 @@ impl RemoteServices for RemoteServiceBindingImpl {
                     binding.revision.fetch_add(1, Ordering::AcqRel);
                 }
                 let context = crate::context::without_abort_signal(&context);
-                tokio::spawn(async move {
+                crate::wasm_rt::spawn(async move {
                     let mut errors = Vec::new();
                     for binding in bindings.values() {
                         if let Err(error) = clear_binding(binding, true) {
@@ -947,7 +947,7 @@ impl RemoteServiceBinding for RemoteServiceBindingImpl {
                 starts.push(start);
                 let owner = self.inner.clone();
                 let context = context.clone();
-                tokio::spawn(async move {
+                crate::wasm_rt::spawn(async move {
                     let mut errors = release.err().into_iter().collect::<Vec<_>>();
                     let subscription = binding.subscription.lock().await.take();
                     if let Some(mut subscription) = subscription

@@ -420,7 +420,7 @@ pub fn stream(
     let context = context.clone();
     let options = options.unwrap_or_default();
     let sink = stream.clone();
-    tokio::spawn(async move {
+    crate::wasm_rt::spawn_detached(async move {
         run_stream(model, context, options, sink).await;
     });
     stream
@@ -536,9 +536,11 @@ async fn drive(
         let headers = attempt_headers.clone();
         let body = attempt_body.clone();
         async move {
-            let response = tokio::time::timeout(
+            let response = crate::wasm_rt::timeout(
                 std::time::Duration::from_millis(timeout_ms),
-                client.post(&url).headers(headers).body(body).send(),
+                crate::utils::http_client::send_http_request(
+                    client.post(&url).headers(headers).body(body),
+                ),
             )
             .await
             .map_err(|_| {

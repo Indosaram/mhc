@@ -367,7 +367,7 @@ pub fn with_empty_assistant_recovery(model: &Model, stream_function: StreamFn) -
         let active = Arc::new(std::sync::Mutex::new(first_stream.clone()));
         let task_outer = outer_stream.clone();
         let create_stream_for_task = create_stream.clone();
-        let task = tokio::spawn(async move {
+        let task = maho_ai::wasm_rt::spawn(async move {
             tokio::select! {
                 biased;
                 _ = signal.cancelled() => {},

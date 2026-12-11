@@ -167,7 +167,36 @@ fn truncate_http_body(body: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn load_radius_gateway_config(
+    gateway: &str,
+    api_key: Option<&str>,
+    signal: &crate::utils::abort::AbortSignal,
+    fetch: &reqwest::Client,
+) -> Result<RadiusGatewayConfig, String> {
+    load_radius_gateway_config_inner(gateway, api_key, signal, fetch).await
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn load_radius_gateway_config(
+    gateway: &str,
+    api_key: Option<&str>,
+    signal: &crate::utils::abort::AbortSignal,
+    fetch: &reqwest::Client,
+) -> Result<RadiusGatewayConfig, String> {
+    let gateway_owned = gateway.to_owned();
+    let api_key_owned = api_key.map(str::to_owned);
+    let signal = signal.clone();
+    let fetch = fetch.clone();
+    crate::wasm_rt::spawn(async move {
+        load_radius_gateway_config_inner(&gateway_owned, api_key_owned.as_deref(), &signal, &fetch)
+            .await
+    })
+    .await
+    .map_err(|error| format!("Could not load Radius config from {gateway}: {error}"))?
+}
+
+async fn load_radius_gateway_config_inner(
     gateway: &str,
     api_key: Option<&str>,
     signal: &crate::utils::abort::AbortSignal,

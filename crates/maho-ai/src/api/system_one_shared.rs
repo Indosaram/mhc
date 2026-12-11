@@ -129,10 +129,7 @@ pub(crate) async fn post(
         for (name, value) in &headers { builder = builder.header(name, value); }
         async move {
             let operation = async {
-                let response = builder.send().await.map_err(|e| RequestError { message: e.to_string(), status: None, headers: None })?;
-                let status = response.status();
-                let headers = response.headers().clone();
-                let text = response.text().await.map_err(|e| RequestError { message: e.to_string(), status: None, headers: None })?;
+                let (status, headers, text) = send_builder_text(builder).await?;
                 if !status.is_success() {
                     let normalized = crate::utils::error_body::normalize_provider_error(
                         &crate::utils::error_body::ThrownProviderError::Error(Box::new(
@@ -155,7 +152,7 @@ pub(crate) async fn post(
             };
             let bounded = async {
                 match request.timeout_ms {
-                    Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), operation).await
+                    Some(ms) => crate::wasm_rt::timeout(std::time::Duration::from_millis(ms), operation).await
                         .map_err(|_| RequestError { message: format!("Request timed out after {ms}ms"), status: None, headers: None })?,
                     None => operation.await,
                 }
@@ -175,6 +172,52 @@ pub(crate) async fn post(
         hook(response, model.clone()).await?;
     }
     Ok(body)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn send_builder_text(
+    builder: reqwest::RequestBuilder,
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String), RequestError> {
+    let response = builder.send().await.map_err(|e| RequestError {
+        message: e.to_string(),
+        status: None,
+        headers: None,
+    })?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response.text().await.map_err(|e| RequestError {
+        message: e.to_string(),
+        status: None,
+        headers: None,
+    })?;
+    Ok((status, headers, text))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn send_builder_text(
+    builder: reqwest::RequestBuilder,
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap, String), RequestError> {
+    crate::wasm_rt::spawn(async move {
+        let response = builder.send().await.map_err(|e| RequestError {
+            message: e.to_string(),
+            status: None,
+            headers: None,
+        })?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = response.text().await.map_err(|e| RequestError {
+            message: e.to_string(),
+            status: None,
+            headers: None,
+        })?;
+        Ok((status, headers, text))
+    })
+    .await
+    .map_err(|e| RequestError {
+        message: e.to_string(),
+        status: None,
+        headers: None,
+    })?
 }
 
 pub fn wire_request(context: &ClassifierContext) -> Result<Value, String> {

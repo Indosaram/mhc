@@ -768,7 +768,7 @@ pub fn stream(
     let context = context.clone();
     let options = options.unwrap_or_default();
     let sink = event_stream.clone();
-    tokio::spawn(async move {
+    crate::wasm_rt::spawn_detached(async move {
         run_stream(model, context, options, sink).await;
     });
     event_stream
@@ -877,10 +877,10 @@ async fn drive(
     let request = client.post(&url).headers(headers).json(&payload);
     let response = match &options.request.signal {
         Some(signal) => tokio::select! {
-            result = request.send() => result,
+            result = crate::utils::http_client::send_http_request(request) => result,
             _ = signal.cancelled() => return Err(PiMessagesError::Message("Request was aborted".into())),
         },
-        None => request.send().await,
+        None => crate::utils::http_client::send_http_request(request).await,
     }
     .map_err(|error| PiMessagesError::Message(error.to_string()))?;
 

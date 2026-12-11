@@ -478,16 +478,31 @@ impl TerminalIo for ProcessIo {
     }
 
     fn is_raw(&self) -> bool {
-        crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crossterm::terminal::is_raw_mode_enabled().unwrap_or(false)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     fn set_raw_mode(&mut self, raw: bool) -> Result<(), TerminalError> {
-        let result = if raw {
-            crossterm::terminal::enable_raw_mode()
-        } else {
-            crossterm::terminal::disable_raw_mode()
-        };
-        result.map_err(TerminalError::from)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let result = if raw {
+                crossterm::terminal::enable_raw_mode()
+            } else {
+                crossterm::terminal::disable_raw_mode()
+            };
+            result.map_err(TerminalError::from)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = raw;
+            Ok(())
+        }
     }
 
     fn size(&self) -> Option<(u16, u16)> {
@@ -500,9 +515,13 @@ impl TerminalIo for ProcessIo {
             let size = rustix::termios::tcgetwinsize(rustix::stdio::stdout()).ok()?;
             Some((size.ws_col, size.ws_row))
         }
-        #[cfg(not(unix))]
+        #[cfg(all(not(unix), not(target_arch = "wasm32")))]
         {
             crossterm::terminal::size().ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
         }
     }
 

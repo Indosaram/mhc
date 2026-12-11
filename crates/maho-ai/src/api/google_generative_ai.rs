@@ -136,7 +136,7 @@ pub fn stream(
     let model = model.clone();
     let context = context.clone();
     let options = options.unwrap_or_default();
-    tokio::spawn(async move { run_stream(model, context, options, sink).await });
+    crate::wasm_rt::spawn_detached(async move { run_stream(model, context, options, sink).await });
     stream
 }
 

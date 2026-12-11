@@ -3,6 +3,7 @@
 use crate::auth::types::{AuthContext, Credential, CredentialStore};
 use crate::types::ProviderEnv;
 use async_trait::async_trait;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,11 +24,20 @@ impl AuthContext for DefaultAuthContext {
     }
 
     async fn file_exists(&self, path: &str) -> bool {
-        let resolved = resolve_home(path);
-        tokio::fs::metadata(&resolved).await.is_ok()
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let resolved = resolve_home(path);
+            tokio::fs::metadata(&resolved).await.is_ok()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = path;
+            false
+        }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn resolve_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix('~')
         && let Some(home) = dirs::home_dir()

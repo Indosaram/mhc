@@ -82,7 +82,7 @@ pub fn extract_web_socket_close_error(event: &WebSocketCloseEvent) -> WebSocketC
 
 pub struct WebSocketTransportFailure {
     fail: Arc<dyn Fn(WebSocketTransportError) + Send + Sync>,
-    grace: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    grace: Mutex<Option<crate::wasm_rt::TaskHandle<()>>>,
     reported: Arc<Mutex<bool>>,
     grace_ms: u64,
 }
@@ -122,12 +122,28 @@ impl WebSocketTransportFailure {
         let fail = self.fail.clone();
         let reported = self.reported.clone();
         let grace_ms = self.grace_ms;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
+        #[cfg(not(target_arch = "wasm32"))]
+        let handle = {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+            let Ok(rt) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            rt.spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let mut reported = reported
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *reported {
+                    return;
+                }
+                *reported = true;
+                drop(reported);
+                fail(WebSocketTransportError::Message(generic_web_socket_error()));
+            })
         };
-        let handle = handle.spawn(async move {
-            tokio::time::sleep_until(deadline).await;
+        #[cfg(target_arch = "wasm32")]
+        let handle = crate::wasm_rt::spawn(async move {
+            crate::wasm_rt::sleep(Duration::from_millis(grace_ms)).await;
             let mut reported = reported
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

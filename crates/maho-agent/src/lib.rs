@@ -30,6 +30,7 @@ pub mod tool_name_alias;
 pub mod transport;
 pub mod types;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use harness::env::nodejs::NodeExecutionEnv;
 pub use harness::env::windows_process_tree::{
     WINDOWS_PROCESS_TREE_ROWS, WindowsProcessRow, WindowsTreeKillPlan, WindowsTreeKillRefusal,
@@ -76,6 +77,7 @@ pub use execution::device_files::{
     DeviceRunResult, FILE_CHANNEL, FILE_CHANNEL_MAX_BYTES, RUN_CHANNEL, base64_length,
     decode_base64, decode_device_file_args, encode_base64, file_outcome_of, is_local_device_files,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use execution::device_files_node::local_device_files;
 pub use execution::grant_verify::{
     DEFAULT_WORKSPACE, GrantRefusal, GrantRow, GrantSnapshot, GrantVerdict, GrantVerifier,

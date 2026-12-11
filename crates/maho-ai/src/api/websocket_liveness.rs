@@ -1,7 +1,10 @@
 //! Port of senpi packages/ai/src/api/websocket-liveness.ts.
 
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 pub const WEBSOCKET_LIVENESS_PING_INTERVAL_MS: u64 = 30_000;
@@ -62,107 +65,118 @@ pub fn start_websocket_liveness(
     on_dead: impl Fn(WebSocketLivenessError) + Send + Sync + 'static,
     policy: WebSocketLivenessPolicy,
 ) -> WebSocketLivenessMonitor {
-    let stopped = Arc::new(AtomicBool::new(false));
-    let (activity, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-    if !socket.has_ping() {
-        return WebSocketLivenessMonitor { activity, stopped };
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (socket, on_dead, policy);
+        let stopped = Arc::new(AtomicBool::new(true));
+        let (activity, _receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
+        WebSocketLivenessMonitor { activity, stopped }
     }
-    let monitor_stopped = stopped.clone();
-    let initial_deadline =
-        tokio::time::Instant::now() + Duration::from_millis(policy.ping_interval_ms);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (activity, mut receiver) = tokio::sync::mpsc::unbounded_channel::<()>();
 
-    let silent_since = Arc::new(Mutex::new(tokio::time::Instant::now()));
-    let recorded_since = silent_since.clone();
-    let watch = stopped.clone();
-    tokio::spawn(async move {
-        let stopped = watch;
-        let mut unanswered_pings: u32 = 0;
-        let mut deadline = initial_deadline;
-        loop {
-            if stopped.load(Ordering::SeqCst) {
-                return;
-            }
-            let timer = tokio::time::sleep_until(deadline);
-            tokio::pin!(timer);
-
-            let mut saw_activity = false;
-            tokio::select! {
-                biased;
-                () = &mut timer => {}
-                event = receiver.recv() => {
-                    if event.is_none() {
-                        return;
-                    }
-                    saw_activity = true;
-                }
-            }
-
-            if !saw_activity {
-                saw_activity = receiver.try_recv().is_ok();
-            }
-
-            let activity_after_deadline = saw_activity && tokio::time::Instant::now() >= deadline;
-            if activity_after_deadline {
-                saw_activity = false;
-            }
-
-            if stopped.load(Ordering::SeqCst) {
-                return;
-            }
-
-            if saw_activity {
-                unanswered_pings = 0;
-                let now = tokio::time::Instant::now();
-                *recorded_since
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
-                deadline = now + Duration::from_millis(policy.ping_interval_ms);
-                continue;
-            }
-
-            if unanswered_pings >= policy.max_unanswered_pings {
-                let silent_ms = recorded_since
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .elapsed()
-                    .as_millis() as u64;
-                monitor_stopped.store(true, Ordering::SeqCst);
-                on_dead(WebSocketLivenessError {
-                    silent_ms,
-                    unanswered_pings,
-                });
-                return;
-            }
-
-            unanswered_pings += 1;
-            if socket.ping("liveness").is_err() {
-                let silent_ms = recorded_since
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .elapsed()
-                    .as_millis() as u64;
-                monitor_stopped.store(true, Ordering::SeqCst);
-                on_dead(WebSocketLivenessError {
-                    silent_ms,
-                    unanswered_pings,
-                });
-                return;
-            }
-            if activity_after_deadline {
-                unanswered_pings = 0;
-                let now = tokio::time::Instant::now();
-                *recorded_since
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
-                deadline = now + Duration::from_millis(policy.ping_interval_ms);
-                continue;
-            }
-            deadline += Duration::from_millis(policy.pong_timeout_ms);
+        if !socket.has_ping() {
+            return WebSocketLivenessMonitor { activity, stopped };
         }
-    });
+        let monitor_stopped = stopped.clone();
+        let initial_deadline =
+            tokio::time::Instant::now() + Duration::from_millis(policy.ping_interval_ms);
 
-    WebSocketLivenessMonitor { activity, stopped }
+        let silent_since = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        let recorded_since = silent_since.clone();
+        let watch = stopped.clone();
+        tokio::spawn(async move {
+            let stopped = watch;
+            let mut unanswered_pings: u32 = 0;
+            let mut deadline = initial_deadline;
+            loop {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+                let timer = tokio::time::sleep_until(deadline);
+                tokio::pin!(timer);
+
+                let mut saw_activity = false;
+                tokio::select! {
+                    biased;
+                    () = &mut timer => {}
+                    event = receiver.recv() => {
+                        if event.is_none() {
+                            return;
+                        }
+                        saw_activity = true;
+                    }
+                }
+
+                if !saw_activity {
+                    saw_activity = receiver.try_recv().is_ok();
+                }
+
+                let activity_after_deadline =
+                    saw_activity && tokio::time::Instant::now() >= deadline;
+                if activity_after_deadline {
+                    saw_activity = false;
+                }
+
+                if stopped.load(Ordering::SeqCst) {
+                    return;
+                }
+
+                if saw_activity {
+                    unanswered_pings = 0;
+                    let now = tokio::time::Instant::now();
+                    *recorded_since
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+                    deadline = now + Duration::from_millis(policy.ping_interval_ms);
+                    continue;
+                }
+
+                if unanswered_pings >= policy.max_unanswered_pings {
+                    let silent_ms = recorded_since
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .elapsed()
+                        .as_millis() as u64;
+                    monitor_stopped.store(true, Ordering::SeqCst);
+                    on_dead(WebSocketLivenessError {
+                        silent_ms,
+                        unanswered_pings,
+                    });
+                    return;
+                }
+
+                unanswered_pings += 1;
+                if socket.ping("liveness").is_err() {
+                    let silent_ms = recorded_since
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .elapsed()
+                        .as_millis() as u64;
+                    monitor_stopped.store(true, Ordering::SeqCst);
+                    on_dead(WebSocketLivenessError {
+                        silent_ms,
+                        unanswered_pings,
+                    });
+                    return;
+                }
+                if activity_after_deadline {
+                    unanswered_pings = 0;
+                    let now = tokio::time::Instant::now();
+                    *recorded_since
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+                    deadline = now + Duration::from_millis(policy.ping_interval_ms);
+                    continue;
+                }
+                deadline += Duration::from_millis(policy.pong_timeout_ms);
+            }
+        });
+
+        WebSocketLivenessMonitor { activity, stopped }
+    }
 }
 
 #[cfg(test)]

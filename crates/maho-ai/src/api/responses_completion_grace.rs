@@ -42,7 +42,7 @@ pub struct ResponsesCompletionGrace<S> {
     open_items: usize,
     saw_item_done: bool,
     finished: bool,
-    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    deadline: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
 }
 
 pub fn with_responses_completion_grace<S>(source: S, grace_ms: u64) -> ResponsesCompletionGrace<S> {
@@ -72,7 +72,7 @@ where
         let bounded = this.saw_item_done && this.open_items == 0 && this.grace_ms > 0;
         if bounded {
             this.deadline.get_or_insert_with(|| {
-                Box::pin(tokio::time::sleep(Duration::from_millis(this.grace_ms)))
+                Box::pin(crate::wasm_rt::sleep(Duration::from_millis(this.grace_ms)))
             });
         }
 

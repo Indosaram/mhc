@@ -15,15 +15,12 @@ pub trait PublisherClock: Send + Sync {
 /// Wall-clock clock backed by the system time and tokio timers.
 #[derive(Default)]
 pub struct SystemPublisherClock {
-    timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    timer: Mutex<Option<maho_ai::wasm_rt::TaskHandle<()>>>,
 }
 
 impl PublisherClock for SystemPublisherClock {
     fn now_ms(&self) -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_millis() as i64)
-            .unwrap_or(0)
+        maho_ai::wasm_rt::now_ms()
     }
 
     fn set_timeout(&self, wait_ms: u64, callback: Box<dyn FnOnce() + Send>) {
@@ -31,8 +28,8 @@ impl PublisherClock for SystemPublisherClock {
         if let Some(previous) = timer.take() {
             previous.abort();
         }
-        *timer = Some(tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+        *timer = Some(maho_ai::wasm_rt::spawn(async move {
+            maho_ai::wasm_rt::sleep(std::time::Duration::from_millis(wait_ms)).await;
             callback();
         }));
     }

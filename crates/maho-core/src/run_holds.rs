@@ -1,12 +1,8 @@
 //! Run fences and inherited holds on the shared session ledger.
 use crate::engine_turn_hold::{EngineTurnHold, HoldKind, HoldReleaseCause};
+pub use maho_rpc_proto::RunRef;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRef {
-    pub kind: String,
-    pub id: String,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InheritedData {
