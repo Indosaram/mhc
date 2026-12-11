@@ -10,6 +10,7 @@ use maho_skills::pointers::{
     steer_text,
 };
 use std::path::Path;
+use std::time::Duration;
 
 const STATE: &str = ".omo/ulw-loop/sess-1/";
 
@@ -191,4 +192,76 @@ fn a_pasted_back_pointer_triggers_nothing() {
         .remove(0)
         .text;
     assert!(types(&echoed, root.path()).is_empty());
+}
+
+async fn pointer_entries(extension: SkillPointerExtension, prompt: &str) -> Vec<serde_json::Value> {
+    use maho_test_support::faux::{FauxResponse, FauxScript};
+    use maho_test_support::faux_session::FauxSession;
+    let handle = FauxSession::new(FauxScript {
+        name: "skill-pointers".into(),
+        prompt: prompt.into(),
+        responses: vec![FauxResponse {
+            content: "Loaded.".into(),
+            stop_reason: "stop".into(),
+        }],
+    })
+    .with_native_extension(maho_ext_host::loader::NativeExtensionFactory {
+        path: "<builtin:skill-pointers>".into(),
+        source_info: SourceInfo::default(),
+        extension: Box::new(extension),
+    })
+    .run_native_handle()
+    .await
+    .expect("native faux session");
+    tokio::time::timeout(Duration::from_secs(20), handle.prompt(prompt.to_owned()))
+        .await
+        .expect("the prompt finishes in time")
+        .expect("prompt task")
+        .expect("prompt");
+    let entries = handle
+        .entries()
+        .into_iter()
+        .filter(|entry| entry["type"] == "custom_message")
+        .collect();
+    handle.close().await;
+    entries
+}
+
+#[tokio::test]
+async fn a_real_prompt_gets_the_loop_pointer_and_a_task_child_does_not() {
+    // Given the pointer hook mounted in a faux session with a root that ships ulw-loop.
+    let root = all_skills();
+    let with_root = |mut extension: SkillPointerExtension| {
+        extension.skills = maho_skills::SkillsExtension {
+            bundled_root: Some(root.path().to_path_buf()),
+            ..maho_skills::SkillsExtension::default()
+        };
+        extension
+    };
+    // When a top-level session and a maho-task child are each prompted "ulw loop the flaky test".
+    let top = pointer_entries(
+        with_root(SkillPointerExtension::default().with_environment(|_| None)),
+        "ulw loop the flaky test",
+    )
+    .await;
+    let child = pointer_entries(
+        with_root(
+            SkillPointerExtension::default().with_environment(|name| match name {
+                "MHC_TASK_ID" => Some("Child".to_owned()),
+                "MHC_TASK_DEPTH" => Some("1".to_owned()),
+                _ => None,
+            }),
+        ),
+        "ulw loop the flaky test",
+    )
+    .await;
+    // Then the top-level session records one hidden loop pointer and the child none.
+    let loops = |entries: &[serde_json::Value]| {
+        entries
+            .iter()
+            .filter(|entry| entry["customType"] == LOOP_POINTER_TYPE)
+            .count()
+    };
+    assert_eq!(loops(&top), 1, "{top:?}");
+    assert_eq!(loops(&child), 0, "{child:?}");
 }

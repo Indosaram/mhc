@@ -28,7 +28,11 @@ fn factory(
 }
 
 async fn boot(extension: NativeExtensionFactory, turns: usize) -> NativeSession {
-    FauxSession::new(FauxScript {
+    boot_with(vec![extension], turns).await
+}
+
+async fn boot_with(extensions: Vec<NativeExtensionFactory>, turns: usize) -> NativeSession {
+    let session = FauxSession::new(FauxScript {
         name: "ulw-session-hooks".into(),
         prompt: "work".into(),
         responses: (0..turns)
@@ -37,11 +41,32 @@ async fn boot(extension: NativeExtensionFactory, turns: usize) -> NativeSession 
                 stop_reason: "stop".into(),
             })
             .collect(),
-    })
-    .with_native_extension(extension)
-    .run_native_handle()
-    .await
-    .expect("native faux session")
+    });
+    extensions
+        .into_iter()
+        .fold(session, FauxSession::with_native_extension)
+        .run_native_handle()
+        .await
+        .expect("native faux session")
+}
+
+/// Sets a boolean flag on the shared extension runtime when the user's input arrives, the way the
+/// CLI applies flag values only after every extension has registered.
+struct FlagOnInput(&'static str);
+
+impl maho_ext_api::Extension for FlagOnInput {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        let (runtime, name) = (api.runtime.clone(), self.0);
+        let handler: maho_ext_api::ExtensionHandler = Arc::new(move |_event, _ctx| {
+            runtime.set_flag(name, maho_ext_api::FlagValue::Boolean(true));
+            Box::pin(async {
+                Ok(maho_ext_api::EventResult::Input(
+                    maho_ext_api::InputEventResult::Continue,
+                ))
+            })
+        });
+        api.on(maho_ext_api::EventKind::Input, handler);
+    }
 }
 
 /// Counts `agent_settled` events of `handle` from now on.
@@ -231,5 +256,35 @@ async fn an_open_ulw_execute_plan_is_continued_through_the_retry_budget() {
         3
     );
     assert_eq!(handle.provider_calls().len(), 4);
+    handle.close().await;
+}
+
+#[tokio::test]
+async fn a_disable_flag_applied_after_registration_stops_the_continuation() {
+    // Given the ulw-loop hook registered while its flag was off, an open plan, and the flag turned
+    // on only once the session runs (as the CLI applies flag values after loading).
+    let hook = UlwLoopExtension::default().with_fingerprint(Arc::new(|_| None));
+    let handle = boot_with(
+        vec![
+            factory("<test:flag>", FlagOnInput(session::DISABLE_FLAG)),
+            factory("<builtin:ulw-loop>", hook.clone()),
+        ],
+        2,
+    )
+    .await;
+    let session_id = handle.agent_session().session_id();
+    active_plan(handle.cwd(), &session_id);
+    let (mut settled, _subscription) = settles(&handle);
+    // When a prompt runs to its settle.
+    handle
+        .prompt("work on the plan".into())
+        .await
+        .expect("prompt task")
+        .expect("prompt");
+    wait_for_settles(&mut settled, 1).await;
+    // Then every handler checked the flag itself and stood down: the hook never took up the
+    // session (its handlers finish before the settle event is published), so nothing continues.
+    assert!(!hook.engine().tracks(&session_id));
+    assert_eq!(custom_messages(&handle, session::CONTINUATION_TYPE), 0);
     handle.close().await;
 }
