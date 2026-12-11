@@ -126,6 +126,10 @@ pub struct ChildProcessIdentity {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_group_id: Option<u32>,
+    /// The child's start instant, in the form `orphan_reaper::confirm_owner` compares with the OS's
+    /// own reading of the pid (`OWNER_START_TOLERANCE_MS`). `TerminalRuntimeSession::identity`
+    /// takes it from the OS where the platform reports one, not from a wall clock read after the
+    /// spawn.
     pub started_at_ms: f64,
     pub boot_at_ms: f64,
     pub argv: Vec<String>,

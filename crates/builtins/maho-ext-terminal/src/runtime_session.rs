@@ -377,12 +377,27 @@ enum TerminalSessionBackend {
     PipeFallback(PipeFallbackSession),
 }
 
+impl TerminalSessionBackend {
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Native(session) => session.pid(),
+            Self::PipeFallback(session) => Some(session.pid()),
+        }
+    }
+}
+
 type DisposeListener = Box<dyn FnOnce() + Send>;
 
 pub struct TerminalRuntimeSession {
     pub command: String,
     /// Upstream `startedAtMs`: wall-clock instant the child was spawned.
     pub started_at_ms: f64,
+    /// The child's start instant as the OS reports it (`manifest_lease::read_process_start_ms`),
+    /// read right after the spawn; `None` where the platform cannot say. The orphan reaper later
+    /// reads this same source for the pid, so `identity()` records it instead of the wall clock:
+    /// a wall clock taken after a slow spawn would put a live, unchanged child outside the
+    /// reaper's start tolerance.
+    os_started_at_ms: Option<f64>,
     /// Upstream `argv`: the spawned program and its arguments.
     argv: Vec<String>,
     session: TerminalSessionBackend,
@@ -467,6 +482,9 @@ impl TerminalRuntimeSession {
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
+        let os_started_at_ms = session
+            .pid()
+            .and_then(|pid| crate::manifest_lease::read_process_start_ms(f64::from(pid)));
         let kill_requested = Arc::new(AtomicBool::new(false));
         let exit_kill_requested = Arc::clone(&kill_requested);
         let final_screen = Arc::new(Mutex::new(None));
@@ -519,6 +537,7 @@ impl TerminalRuntimeSession {
         Ok(Self {
             command: command.to_owned(),
             started_at_ms,
+            os_started_at_ms,
             argv,
             session,
             kill_requested,
@@ -537,10 +556,7 @@ impl TerminalRuntimeSession {
 
     /// The pid of the PTY's process (the session's group leader on Unix).
     pub fn pid(&self) -> Option<u32> {
-        match &self.session {
-            TerminalSessionBackend::Native(session) => session.pid(),
-            TerminalSessionBackend::PipeFallback(session) => Some(session.pid()),
-        }
+        self.session.pid()
     }
 
     /// The process group the session's signals target: the PTY's group on the native backend,
@@ -556,12 +572,14 @@ impl TerminalRuntimeSession {
     }
 
     /// Upstream `identity()`: the spawned child as a later process can recognise it (pid, group,
-    /// start instant, boot instant, argv); `None` when the backend exposes no pid.
+    /// start instant, boot instant, argv); `None` when the backend exposes no pid. The start
+    /// instant is the OS's own where the platform reports one, else the wall clock read after the
+    /// spawn (see `os_started_at_ms`).
     pub fn identity(&self) -> Option<crate::process_identity::ChildProcessIdentity> {
         Some(crate::process_identity::ChildProcessIdentity {
             pid: self.pid()?,
             process_group_id: self.process_group(),
-            started_at_ms: self.started_at_ms,
+            started_at_ms: self.os_started_at_ms.unwrap_or(self.started_at_ms),
             boot_at_ms: crate::process_identity::process_boot_at_ms(None),
             argv: self.argv.clone(),
         })
@@ -850,6 +868,11 @@ impl Drop for TerminalRuntimeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::orphan_reaper::{
+        KillTreeOptions, OWNER_START_TOLERANCE_MS, OwnerProbes, OwnerVerdict, ReapAction,
+        ReapResult, Signal, confirm_owner, reap_before_respawn,
+    };
     #[tokio::test]
     async fn poisoned_exit_settles_both_notification_surfaces_once() {
         let mut runtime =
@@ -1196,12 +1219,106 @@ mod tests {
         let identity = runtime.identity().expect("a spawned child has a pid");
         assert_eq!(Some(identity.pid), runtime.pid());
         assert!(identity.process_group_id.is_some_and(|group| group > 0));
-        assert!(identity.started_at_ms >= before);
+        // The OS's own start instant where the platform reports one (floored to the second, so it
+        // may precede `before`), else the wall clock read after the spawn.
+        match crate::manifest_lease::read_process_start_ms(f64::from(identity.pid)) {
+            Some(os_started_at_ms) => assert_eq!(identity.started_at_ms, os_started_at_ms),
+            None => assert!(identity.started_at_ms >= before),
+        }
         assert_eq!(
             identity.boot_at_ms,
             crate::process_identity::process_boot_at_ms(None)
         );
         assert_eq!(identity.argv, expected_argv);
+        runtime.dispose()
+    }
+
+    /// A `sh -c` child that has printed `ready`: it is past exec, so the kernel reports its final
+    /// command line. The output is the event awaited; nothing polls or sleeps.
+    #[cfg(target_os = "linux")]
+    async fn running_child() -> Result<TerminalRuntimeSession, RuntimeError> {
+        let runtime = TerminalRuntimeSession::start(
+            "printf ready; read value",
+            crate::shared::test_sh_options("printf ready; read value"),
+        )?;
+        let (mut seen, mut output) = runtime.subscribe_output()?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !seen.contains("ready") {
+                let Some(text) = output.recv().await else {
+                    break;
+                };
+                seen.push_str(&text);
+            }
+        })
+        .await
+        .map_err(|_| RuntimeError::WaitTimeout)?;
+        assert!(seen.contains("ready"), "the child exited early: {seen:?}");
+        Ok(runtime)
+    }
+
+    /// A spawn that stalls (a machine under load) must not make a live, unchanged child look like
+    /// another process to the orphan reaper. The identity carries the OS's own start instant, so
+    /// the wall clock read after `spawn` returned does not matter; recorded from that wall clock,
+    /// the start landed outside the reaper's tolerance and the watcher was reported unverified
+    /// instead of stopped.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_spawn_does_not_move_the_identity_start_outside_the_reapers_tolerance()
+    -> Result<(), RuntimeError> {
+        let mut runtime = running_child().await?;
+        // The wall clock was read ten seconds after the child started.
+        runtime.started_at_ms += 10_000.0;
+        let identity = runtime.identity().expect("a spawned child has a pid");
+        assert_eq!(
+            confirm_owner(&identity, None, &OwnerProbes::default()).await,
+            OwnerVerdict::Confirmed
+        );
+        runtime.dispose()
+    }
+
+    /// The start instant still tells processes apart: a pid whose process started at another time
+    /// than the recorded one belongs to something else now, and the reaper signals nothing.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_pid_whose_process_started_at_another_time_is_never_signalled()
+    -> Result<(), RuntimeError> {
+        let runtime = running_child().await?;
+        let identity = runtime.identity().expect("a spawned child has a pid");
+        let signals = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&signals);
+        let kill = KillTreeOptions {
+            kill: Some(Box::new(move |target: i64, signal: Signal| {
+                log.lock().unwrap().push((target, signal));
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        // Just past the tolerance either way, and an hour off: the recorded process is not the
+        // one that wears this pid now.
+        for shift_ms in [
+            OWNER_START_TOLERANCE_MS + 1.0,
+            -(OWNER_START_TOLERANCE_MS + 1.0),
+            3_600_000.0,
+        ] {
+            let mut recorded = identity.clone();
+            recorded.started_at_ms += shift_ms;
+            let result =
+                reap_before_respawn(&recorded, "mon_REUSEDPID", &OwnerProbes::default(), &kill)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                result,
+                ReapResult {
+                    action: ReapAction::None,
+                    reason: Some(format!(
+                        "previous watcher pid {} unverifiable",
+                        identity.pid
+                    )),
+                },
+                "recorded start shifted by {shift_ms} ms"
+            );
+        }
+        assert!(signals.lock().unwrap().is_empty());
         runtime.dispose()
     }
 
