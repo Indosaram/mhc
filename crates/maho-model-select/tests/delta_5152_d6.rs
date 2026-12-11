@@ -69,7 +69,13 @@ fn every_builtin_rung_has_providers() {
 #[test]
 fn kimi_rung_does_not_match_through_unlisted_gateway() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(&profiles, "daily-normal", &list(&["acme-gateway/kimi-k3.1-pro"]), &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "daily-normal",
+        &list(&["acme-gateway/kimi-k3.1-pro"]),
+        &Exclusions::default(),
+        &[],
+    );
     assert_eq!(
         r,
         ProfileResolution::Unavailable {
@@ -88,7 +94,13 @@ fn kimi_rung_does_not_match_through_unlisted_gateway() {
 #[test]
 fn kimi_rung_matches_bare_kimi_coding_id() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(&profiles, "daily-normal", &list(&["kimi-coding/k3.1-pro"]), &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "daily-normal",
+        &list(&["kimi-coding/k3.1-pro"]),
+        &Exclusions::default(),
+        &[],
+    );
     assert_eq!(
         r,
         ProfileResolution::Resolved {

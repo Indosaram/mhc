@@ -492,7 +492,7 @@ pub fn match_rung(
         .iter()
         .filter(|d| !rung.providers.contains(&d.provider))
         .find(|d| {
-            d.models.iter().any(|id| *id == rung.model)
+            d.models.contains(&rung.model)
                 && available.contains(&format!("{}/{}", d.provider, rung.model))
         })
         .map(|d| (d.provider.clone(), rung.model.clone()))

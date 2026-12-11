@@ -57,7 +57,13 @@ fn flag_off_removes_the_gated_rung_everywhere() {
 
     let profiles = merge_profiles(None);
     let available = list(&["anthropic-subscription/claude-fable-5-5"]);
-    let r = resolve_profile(&profiles, "daily-heavy", &available, &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "daily-heavy",
+        &available,
+        &Exclusions::default(),
+        &[],
+    );
     match &r {
         ProfileResolution::Resolved {
             model_id, skipped, ..
@@ -140,7 +146,13 @@ fn user_profiles_naming_the_gated_id_are_not_filtered() {
     ));
     let mine = profiles.iter().find(|p| p.id == "mine").expect("mine");
     assert!(is_launch_gated(&mine.rungs[0].model));
-    let r = resolve_profile(&profiles, "mine", &list(&["anthropic/claude-fable-5-5"]), &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "mine",
+        &list(&["anthropic/claude-fable-5-5"]),
+        &Exclusions::default(),
+        &[],
+    );
     assert!(
         matches!(r, ProfileResolution::Resolved { ref model_id, .. } if model_id == "claude-fable-5-5")
     );

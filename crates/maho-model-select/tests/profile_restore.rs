@@ -81,7 +81,13 @@ fn given_a_listed_and_a_declared_provider_when_resolving_then_the_listed_provide
             &["gw/claude-opus-5-5", "anthropic/claude-opus-5-5"],
             &declared
         ),
-        resolved("daily-normal", "anthropic", "claude-opus-5-5", "medium", &[])
+        resolved(
+            "daily-normal",
+            "anthropic",
+            "claude-opus-5-5",
+            "medium",
+            &[]
+        )
     );
 }
 
@@ -149,7 +155,9 @@ fn given_an_unparsable_models_json_when_resolving_then_the_result_equals_no_file
 #[test]
 fn given_a_user_profile_when_only_a_declared_provider_serves_it_then_it_is_unavailable() {
     let (_dir, declared) = gateway_declaring(&["claude-opus-5-5"]);
-    let profiles = merge_profiles(Some(&json!({"p": {"models": ["anthropic/claude-opus-5-5"]}})));
+    let profiles = merge_profiles(Some(
+        &json!({"p": {"models": ["anthropic/claude-opus-5-5"]}}),
+    ));
     let result = resolve_profile(
         &profiles,
         "p",
@@ -166,7 +174,11 @@ fn given_a_user_profile_when_only_a_declared_provider_serves_it_then_it_is_unava
 #[test]
 fn given_a_pin_when_only_a_declared_provider_serves_it_then_it_is_unavailable() {
     let (_dir, declared) = gateway_declaring(&["claude-opus-5-5"]);
-    let result = resolve("anthropic/claude-opus-5-5", &["gw/claude-opus-5-5"], &declared);
+    let result = resolve(
+        "anthropic/claude-opus-5-5",
+        &["gw/claude-opus-5-5"],
+        &declared,
+    );
     assert!(
         matches!(result, ProfileResolution::Unavailable { .. }),
         "{result:?}"
@@ -446,7 +458,13 @@ fn given_a_resolved_obsessive_lane_then_the_applied_text_names_the_label_and_cau
     );
     assert_eq!(report.details["caution"], json!(OBSESSIVE_CAUTION));
 
-    let daily = resolved("daily-normal", "anthropic", "claude-opus-5-5", "medium", &[]);
+    let daily = resolved(
+        "daily-normal",
+        "anthropic",
+        "claude-opus-5-5",
+        "medium",
+        &[],
+    );
     let report = report_for(&daily, &profiles, &[], false, false);
     assert!(!report.text.contains(OBSESSIVE_CAUTION), "{}", report.text);
     assert_eq!(report.details["caution"], json!(null));

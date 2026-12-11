@@ -321,7 +321,13 @@ fn default_lanes_pick_the_first_resolving_profile() {
 #[test]
 fn pins_resolve_with_their_reasoning() {
     let profiles = merge_profiles(None);
-    let r = resolve_profile(&profiles, "p/m:high", &list(&["p/m"]), &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "p/m:high",
+        &list(&["p/m"]),
+        &Exclusions::default(),
+        &[],
+    );
     match r {
         ProfileResolution::Resolved {
             provider,
@@ -348,7 +354,13 @@ fn pins_resolve_with_their_reasoning() {
 fn user_entry_replaces_the_builtin_chain() {
     let profiles = merge_profiles(Some(&json!({"daily-normal": {"display_name": "Mine"}})));
     assert_eq!(profiles[0].display_name, "Mine");
-    let r = resolve_profile(&profiles, "daily-normal", &list(&["anthropic-subscription/claude-opus-5-5"]), &Exclusions::default(), &[]);
+    let r = resolve_profile(
+        &profiles,
+        "daily-normal",
+        &list(&["anthropic-subscription/claude-opus-5-5"]),
+        &Exclusions::default(),
+        &[],
+    );
     assert_eq!(
         r,
         ProfileResolution::Empty {
@@ -364,7 +376,7 @@ fn user_rungs_with_providers_match_exactly() {
     ));
     let available = list(&["p/m-2024"]);
     assert!(matches!(
-        resolve_profile(&profiles, "mine", &available, &Exclusions::default()),
+        resolve_profile(&profiles, "mine", &available, &Exclusions::default(), &[]),
         ProfileResolution::Unavailable { .. }
     ));
     let r = resolve_profile(&profiles, "bare", &available, &Exclusions::default(), &[]);
