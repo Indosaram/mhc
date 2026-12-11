@@ -217,7 +217,7 @@ async fn run_scan(shared: &Arc<Shared>, scan_id: &str, emit: &Emitter) {
     report_projects(emit, scan_id, started, &report);
     report_sessions(emit, scan_id, started, &report);
     if let Err(error) = write_digests(shared.tour.config.state.dir(), &report) {
-        maho_ext_api::diagnostic(&format!("onboarding scan {scan_id}: {error}"));
+        shared.report_failure("write_digests", &error.to_string());
     }
     shared.remember_scan(report);
     scan_event(emit, scan_id, started, "done", "all", json!({}));

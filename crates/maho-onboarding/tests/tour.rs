@@ -291,19 +291,18 @@ fn session_start_shows_the_welcome_only_before_any_tour() {
 async fn only_a_real_prompt_gets_the_first_launch_context_once_per_branch() {
     let dir = tempfile::tempdir().expect("tmp");
     let tour = tour(dir.path(), Vec::new());
-    let (sink, _rx) = sink();
     let widget = Widget::default();
     // given extension- and delivery-triggered turns, then nothing is added or claimed
     for trigger in ["extension", "delivery"] {
         assert!(
-            tour.before_agent_start(TUI, trigger, false, "s1", false, &widget, &sink)
+            tour.before_agent_start(TUI, trigger, false, "s1", false, &widget)
                 .is_none()
         );
     }
     assert!(!tour.config.state.claim_path().exists());
     // when the person prompts, then a hidden context opens with "Answer fully;"
     let message = tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &widget, &sink)
+        .before_agent_start(TUI, "prompt", false, "s1", false, &widget)
         .expect("context");
     assert_eq!(message.custom_type, CONTEXT_TYPE);
     assert!(!message.display);
@@ -311,7 +310,7 @@ async fn only_a_real_prompt_gets_the_first_launch_context_once_per_branch() {
     assert!(text_of(&message).contains(&format!("{SKILLS}/onboarding/SKILL.md")));
     // and a second prompt in the same branch gets nothing
     assert!(
-        tour.before_agent_start(TUI, "prompt", false, "s1", true, &widget, &sink)
+        tour.before_agent_start(TUI, "prompt", false, "s1", true, &widget)
             .is_none()
     );
 }
@@ -339,7 +338,7 @@ async fn onboard_sends_the_bootstrap_and_later_prompts_are_unforced() {
     assert_eq!(widget.last(), Some(None));
     // and a later prompt in the same process gets the unforced opening
     let context = tour
-        .before_agent_start(forced, "prompt", false, "s1", false, &widget, &sink)
+        .before_agent_start(forced, "prompt", false, "s1", false, &widget)
         .expect("context");
     assert!(text_of(&context).starts_with("Answer fully;"));
 }
@@ -362,19 +361,17 @@ async fn a_preview_matches_the_real_prompt_without_touching_state() {
         dir.path(),
         vec![(Source::ClaudeAgent, home.path().to_path_buf())],
     );
-    let (sink, mut rx) = sink();
     let widget = Widget::default();
     // when a preview runs
     let preview = tour
-        .before_agent_start(TUI, "prompt", true, "s1", false, &widget, &sink)
+        .before_agent_start(TUI, "prompt", true, "s1", false, &widget)
         .expect("preview");
-    // then nothing was claimed and no history scan started
+    // then nothing was claimed
     assert!(entries(tour.config.state.dir()).is_empty());
-    assert!(rx.try_recv().is_err());
     assert!(!tour.has_pending_run());
     // and the real prompt returns the same content
     let real = tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &widget, &sink)
+        .before_agent_start(TUI, "prompt", false, "s1", false, &widget)
         .expect("real");
     assert_eq!(text_of(&preview), text_of(&real));
 }
@@ -420,11 +417,10 @@ fn unusable_ends_are_recognised() {
 async fn an_unusable_run_is_released_and_a_good_one_completes() {
     let dir = tempfile::tempdir().expect("tmp");
     let tour = tour(dir.path(), Vec::new());
-    let (sink, _rx) = sink();
     let widget = Widget::default();
     let claim = tour.config.state.claim_path();
     let start = |session: &str| {
-        tour.before_agent_start(TUI, "prompt", false, session, false, &widget, &sink)
+        tour.before_agent_start(TUI, "prompt", false, session, false, &widget)
             .expect("context");
         tour.agent_start(session);
     };
@@ -456,14 +452,13 @@ async fn an_unusable_run_is_released_and_a_good_one_completes() {
 async fn abort_shutdown_and_rejected_input_release_so_the_next_prompt_claims_again() {
     let dir = tempfile::tempdir().expect("tmp");
     let tour = tour(dir.path(), Vec::new());
-    let (sink, _rx) = sink();
     let widget = Widget::default();
     let claim = tour.config.state.claim_path();
     for (index, release) in ["abort", "shutdown", "rejected"].into_iter().enumerate() {
         let session = format!("s{index}");
         // given a claimed prompt
         assert!(
-            tour.before_agent_start(TUI, "prompt", false, &session, false, &widget, &sink)
+            tour.before_agent_start(TUI, "prompt", false, &session, false, &widget)
                 .is_some(),
             "{release}"
         );
@@ -494,7 +489,7 @@ async fn the_disable_flag_turns_the_tour_off() {
     tour.session_start(off, "s1", &widget, &sink)
         .expect("start");
     assert!(
-        tour.before_agent_start(off, "prompt", false, "s1", false, &widget, &sink)
+        tour.before_agent_start(off, "prompt", false, "s1", false, &widget)
             .is_none()
     );
     assert_eq!(widget.last(), None);
@@ -503,7 +498,7 @@ async fn the_disable_flag_turns_the_tour_off() {
 }
 
 #[tokio::test]
-async fn the_first_claim_sends_the_history_for_the_next_turn() {
+async fn history_waits_for_consent_and_then_goes_to_the_next_turn() {
     // given two recent Claude Code transcripts
     let dir = tempfile::tempdir().expect("tmp");
     let home = tempfile::tempdir().expect("tmp");
@@ -514,9 +509,17 @@ async fn the_first_claim_sends_the_history_for_the_next_turn() {
     );
     let (sink, mut rx) = sink();
     let widget = Widget::default();
+    // given consent outside a claimed run of this session, then no history starts
+    assert!(!tour.history_consented("s1", &sink));
     // when the first prompt claims the tour
-    tour.before_agent_start(TUI, "prompt", false, "s1", false, &widget, &sink)
+    tour.before_agent_start(TUI, "prompt", false, "s1", false, &widget)
         .expect("context");
+    // then the claim alone starts nothing, and consent from another session starts nothing
+    assert!(!tour.history_consented("other", &sink));
+    assert!(rx.try_recv().is_err());
+    // when the person accepts the tour and consents, then the history scan starts once
+    assert!(tour.history_consented("s1", &sink));
+    assert!(!tour.history_consented("s1", &sink));
     // then the history arrives as a hidden next-turn message that does not trigger a turn
     let (message, options) = tokio::time::timeout(WAIT, rx.recv())
         .await
@@ -531,6 +534,50 @@ async fn the_first_claim_sends_the_history_for_the_next_turn() {
     assert!(line.contains("onboarding_session_history"));
     assert!(line.contains("/work/alpha"));
     assert!(line.contains("add a retry flag"));
+}
+
+/// Replaces every `sk-` key with at least 20 alphanumerics after it, like a real redactor that
+/// recognises a token only when it is whole.
+fn redact_keys(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("sk-") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + 3..];
+        let len = tail
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(tail.len());
+        if len >= 20 {
+            out.push_str("[redacted]");
+        } else {
+            out.push_str(&rest[at..at + 3 + len]);
+        }
+        rest = &tail[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[test]
+fn a_secret_cut_by_the_clip_is_still_redacted() {
+    // given a first request whose key straddles the 1000-character clip boundary
+    let home = tempfile::tempdir().expect("tmp");
+    let key = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123";
+    let request = format!("{} {key} tail", "a".repeat(990));
+    claude_transcript(home.path(), "/work/alpha", "s-key", &request, "Done.");
+    let mut options = ScanOptions::new(
+        vec![(Source::ClaudeAgent, home.path().to_path_buf())],
+        Arc::new(redact_keys),
+    );
+    options.excluded.clear();
+    // when the transcript is digested
+    let report = scan("redact-fixture", &options);
+    let first = report.digests[0]
+        .first_request
+        .clone()
+        .expect("first request");
+    // then no part of the key survives
+    assert!(!first.contains("sk-ABCDE"), "{first}");
 }
 
 #[test]
@@ -591,6 +638,66 @@ fn session_history_rejects_bad_parameters_and_lists_a_fixture_scan() {
     assert!(text.contains("- /work/alpha (claudeAgent) 2 thread(s)"));
     assert!(text.contains(&format!("Digests (2) in {}:", file.display())));
     assert_eq!(result.details["digestCount"], 2);
+}
+
+#[test]
+fn digest_files_are_private_and_old_scan_dirs_are_removed() {
+    use maho_onboarding::tour::scan::{KEPT_SCAN_DIRS, digests_path, write_digests};
+    let state = tempfile::tempdir().expect("tmp");
+    let home = tempfile::tempdir().expect("tmp");
+    two_sessions(home.path());
+    let options = scan_options(vec![(Source::ClaudeAgent, home.path().to_path_buf())]);
+    let base = SystemTime::now() - Duration::from_secs(3_600);
+    // given more scans than are kept, each older than the next
+    let total = KEPT_SCAN_DIRS + 3;
+    for index in 0..total {
+        let report = scan(&format!("scan-{index:02}"), &options);
+        let file = write_digests(state.path(), &report).expect("write");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(base + Duration::from_secs(index as u64))
+            .expect("mtime");
+    }
+    // then only the newest scan directories remain, the latest included
+    let kept = entries(&state.path().join("onboarding/scans"));
+    let expected: Vec<String> = (total - KEPT_SCAN_DIRS..total)
+        .map(|index| format!("scan-{index:02}"))
+        .collect();
+    assert_eq!(kept, expected);
+    // and the digests file is readable by its owner only
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let latest = digests_path(state.path(), &format!("scan-{:02}", total - 1));
+        let mode = std::fs::metadata(latest)
+            .expect("meta")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+#[test]
+fn the_desktop_scan_cache_keeps_only_the_newest_reports() {
+    use maho_onboarding::tour::extension::KEPT_SCANS;
+    let dir = tempfile::tempdir().expect("tmp");
+    let extension = extension(dir.path(), Vec::new());
+    let shared = extension.shared();
+    let options = scan_options(Vec::new());
+    // given more scans than the cache keeps
+    for index in 0..=KEPT_SCANS {
+        shared.remember_scan(scan(&format!("desktop-{index}"), &options));
+    }
+    // then the oldest one is forgotten and the newest are still answered
+    assert!(shared.scan_report("desktop-0").is_none());
+    assert!(shared.scan_report("desktop-1").is_some());
+    assert!(
+        shared
+            .scan_report(&format!("desktop-{KEPT_SCANS}"))
+            .is_some()
+    );
 }
 
 struct ScriptedModel {
@@ -796,6 +903,7 @@ fn extension(agent_dir: &Path, homes: Vec<(Source, PathBuf)>) -> TourExtension {
         models: None,
         history: HistorySettings::default(),
         limits: UnderstandLimits::default(),
+        log: None,
     })
 }
 
@@ -812,6 +920,49 @@ fn registered(extension: &TourExtension, cwd: &Path) -> ExtensionApi {
     );
     extension.register(&mut api);
     api
+}
+
+#[test]
+fn registration_failures_go_to_the_session_log() {
+    use maho_onboarding::tour::extension::{LOG_EVENT, TourLog};
+    let dir = tempfile::tempdir().expect("tmp");
+    let records: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let sink = Arc::clone(&records);
+    let log: TourLog = Arc::new(
+        move |event: &str, record: &serde_json::Map<String, Value>| {
+            sink.lock()
+                .expect("records")
+                .push((event.to_owned(), Value::Object(record.clone())));
+        },
+    );
+    let extension = TourExtension::new(TourSettings {
+        agent_dir: dir.path().to_path_buf(),
+        skills_root: PathBuf::from(SKILLS),
+        scan: scan_options(Vec::new()),
+        probe: ProcessProbe::default(),
+        applier: None,
+        models: None,
+        history: HistorySettings::default(),
+        limits: UnderstandLimits::default(),
+        log: Some(log),
+    });
+    // given the extension already registered on this api
+    let mut api = registered(&extension, dir.path());
+    assert!(records.lock().expect("records").is_empty());
+    // when it registers again, its RPC handlers are refused as duplicates
+    extension.register(&mut api);
+    // then each refusal is a session-log record, not a stderr line
+    let records = records.lock().expect("records");
+    assert!(!records.is_empty());
+    for (event, record) in records.iter() {
+        assert_eq!(event, LOG_EVENT);
+        assert_eq!(record["action"], "register");
+        assert!(
+            record["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty())
+        );
+    }
 }
 
 #[tokio::test]
@@ -853,11 +1004,10 @@ async fn registration_exposes_the_tools_flags_and_state_rpcs() {
         empty,
         json!({"completed": false, "completedAt": null, "inProgress": false})
     );
-    let (sink, _rx) = sink();
     extension
         .shared()
         .tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &Widget::default(), &sink)
+        .before_agent_start(TUI, "prompt", false, "s1", false, &Widget::default())
         .expect("claimed");
     let completed = rpc("omo.onboarding.state.complete")(json!({}))
         .await

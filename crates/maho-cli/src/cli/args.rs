@@ -564,7 +564,10 @@ pub fn extension_flags_text(flags: &[serde_json::Value]) -> String {
                 },
                 str::to_owned,
             );
-            format!("{:<30}{description}", format!("  --{name}{value}"))
+            // At least two spaces between flag and description, even for a flag longer than
+            // the column.
+            let flag = format!("  --{name}{value}");
+            format!("{flag:<28}  {description}")
         })
         .collect::<Vec<_>>()
         .join("\n");

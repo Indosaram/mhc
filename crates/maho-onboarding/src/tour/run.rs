@@ -210,17 +210,16 @@ impl Tour {
         Ok(())
     }
 
-    /// `before_agent_start` (§4.6); returns the context message to add.
-    #[allow(clippy::too_many_arguments)]
+    /// `before_agent_start` (§4.6); returns the context message to add. The history scan does
+    /// not start here: it waits for the person's consent ([`Tour::history_consented`]).
     pub fn before_agent_start(
-        self: &Arc<Self>,
+        &self,
         env: Environment,
         trigger: &str,
         preview: bool,
         session_id: &str,
         branch_has_context: bool,
         welcome: &dyn Welcome,
-        history_sink: &MessageSink,
     ) -> Option<CustomMessage> {
         if trigger != "prompt" || !env.eligible {
             return None;
@@ -255,7 +254,7 @@ impl Tour {
         if reused.is_none() {
             process.pending = Some(Pending {
                 session_id: session_id.to_owned(),
-                claim: claim.clone(),
+                claim,
                 active: false,
                 unusable: None,
             });
@@ -263,12 +262,26 @@ impl Tour {
         if env.tui {
             welcome.show(None);
         }
-        if claim.is_some() && !process.history_started {
-            process.history_started = true;
-            drop(process);
-            self.start_history(history_sink.clone());
-        }
         (!branch_has_context).then(|| self.context(forced))
+    }
+
+    /// The person accepted the tour and agreed that their session digests go to the model
+    /// provider (`onboarding_understand` with `consent: true`). Starts the background history
+    /// scan once, and only for a claimed tour run of `session_id`; returns whether it started.
+    /// Transcript excerpts never leave the machine before this point.
+    pub fn history_consented(self: &Arc<Self>, session_id: &str, sink: &MessageSink) -> bool {
+        let mut process = self.process();
+        let claimed_run = process
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == session_id && pending.claim.is_some());
+        if !claimed_run || process.history_started {
+            return false;
+        }
+        process.history_started = true;
+        drop(process);
+        self.start_history(sink.clone());
+        true
     }
 
     fn context(&self, forced: bool) -> CustomMessage {

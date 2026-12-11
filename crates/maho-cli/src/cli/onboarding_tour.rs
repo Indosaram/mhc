@@ -184,6 +184,18 @@ pub fn extension() -> OnboardingTour {
         models: Some(Arc::new(RegistryModels)),
         history: HistorySettings::default(),
         limits: UnderstandLimits::default(),
+        log: Some(Arc::new(
+            |event: &str, record: &serde_json::Map<String, Value>| {
+                maho_core::session_log::SessionLogger::create(
+                    Some(&maho_core::config::get_agent_dir()),
+                    maho_core::session_log::SessionLoggerOptions {
+                        mirror_to_stderr: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .warn(event, Some(record));
+            },
+        )),
     });
     OnboardingTour { tour, roles }
 }

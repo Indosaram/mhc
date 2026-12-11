@@ -97,6 +97,30 @@ fn given_a_profiles_subdirectory_or_a_project_dot_opencode_then_both_are_detecte
 }
 
 #[test]
+fn given_the_opencode_desktop_app_config_dirs_then_their_legacy_files_are_detected() {
+    let t = Tree::new();
+    let linux = t.write("home/.config/ai.opencode.desktop/oh-my-opencode.json", "{}");
+    let mac = t.write(
+        "home/Library/Application Support/ai.opencode.desktop/oh-my-openagent.jsonc",
+        "{}",
+    );
+    let roaming = t.mkdir("roaming");
+    let windows = t.write("roaming/ai.opencode.desktop/oh-my-openagent.json", "{}");
+    let mut env = t.env();
+    env.insert("APPDATA".into(), roaming.to_string_lossy().into_owned());
+    let start = notices(&t.home, env);
+    let warnings = legacy_warnings(&start);
+    assert_eq!(warnings.len(), 1, "{start:?}");
+    for file in [linux, mac, windows] {
+        assert!(
+            warnings[0].text.contains(&file.display().to_string()),
+            "{file:?} missing from {}",
+            warnings[0].text
+        );
+    }
+}
+
+#[test]
 fn given_no_legacy_files_then_nothing_is_reported_and_the_user_config_is_untouched() {
     let t = Tree::new();
     let start = notices(&t.home, t.env());

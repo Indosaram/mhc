@@ -8,8 +8,8 @@ use maho_ext_api::{
     InputDisposition, ModelRegistry, SessionKind, SessionReason, ToolDefinition, ToolError,
     ToolExecutionMode, ToolExposure, WidgetContent, WidgetPlacement,
 };
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -46,7 +46,14 @@ pub struct TourSettings {
     pub models: Option<Arc<dyn ModelSource>>,
     pub history: HistorySettings,
     pub limits: UnderstandLimits,
+    /// Where failures are reported (the session log); `None` falls back to stderr.
+    pub log: Option<TourLog>,
 }
+
+/// Writes one record to the session log.
+pub type TourLog = Arc<dyn Fn(&str, &Map<String, Value>) + Send + Sync>;
+/// Session-log event name of the tour's failure records.
+pub const LOG_EVENT: &str = "onboarding";
 
 /// Process-wide tour state shared by every registration.
 pub struct Shared {
@@ -55,7 +62,8 @@ pub struct Shared {
     pub applier: Option<Arc<dyn FactApplier>>,
     pub models: Option<Arc<dyn ModelSource>>,
     pub limits: UnderstandLimits,
-    scans: Mutex<HashMap<String, Arc<ScanReport>>>,
+    log: Option<TourLog>,
+    scans: Mutex<VecDeque<Arc<ScanReport>>>,
     runs: Mutex<HashMap<String, RunControl>>,
     tool_scan: Mutex<Option<Arc<ScanReport>>>,
     registry: Mutex<Option<(Arc<dyn ModelRegistry>, PathBuf)>>,
@@ -65,13 +73,37 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Most desktop scan reports kept in memory; a long-lived host keeps only the newest ones.
+pub const KEPT_SCANS: usize = 8;
+
 impl Shared {
+    /// Reports a failure that has no session context to the session log, so print and json
+    /// modes keep stderr clean; a host without a log gets stderr.
+    pub fn report_failure(&self, action: &str, error: &str) {
+        match &self.log {
+            Some(log) => {
+                let mut record = Map::new();
+                record.insert("action".to_owned(), Value::from(action));
+                record.insert("error".to_owned(), Value::from(error));
+                log(LOG_EVENT, &record);
+            }
+            None => maho_ext_api::diagnostic(&format!("onboarding {action}: {error}")),
+        }
+    }
+
     pub fn remember_scan(&self, report: ScanReport) {
-        locked(&self.scans).insert(report.scan_id.clone(), Arc::new(report));
+        let mut scans = locked(&self.scans);
+        scans.push_back(Arc::new(report));
+        while scans.len() > KEPT_SCANS {
+            scans.pop_front();
+        }
     }
 
     pub fn scan_report(&self, scan_id: &str) -> Option<Arc<ScanReport>> {
-        locked(&self.scans).get(scan_id).cloned()
+        locked(&self.scans)
+            .iter()
+            .find(|report| report.scan_id == scan_id)
+            .cloned()
     }
 
     pub fn track_run(&self, id: &str, control: RunControl) {
@@ -143,6 +175,7 @@ impl TourExtension {
                 applier: settings.applier,
                 models: settings.models,
                 limits: settings.limits,
+                log: settings.log,
                 scans: Mutex::default(),
                 runs: Mutex::default(),
                 tool_scan: Mutex::default(),
@@ -192,10 +225,10 @@ fn branch_has_context(ctx: &ExtensionContext) -> bool {
         .any(|entry| entry.data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE))
 }
 
-fn report(ctx: &ExtensionContext, message: &str) {
+fn report(shared: &Shared, ctx: &ExtensionContext, message: &str) {
     match &ctx.logger {
         Some(logger) => logger.warn(message, None),
-        None => maho_ext_api::diagnostic(&format!("onboarding: {message}")),
+        None => shared.report_failure("warning", message),
     }
 }
 
@@ -222,7 +255,7 @@ fn definition(name: &str, label: &str, description: &str, parameters: Value) -> 
     definition
 }
 
-fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
+fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>, sink: &MessageSink) {
     let history = Arc::clone(shared);
     let registered = api.register_tool_with_extension_context(
         definition(
@@ -256,9 +289,10 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
             })
         }),
     );
-    report_registration(registered);
+    report_registration(shared, registered);
 
     let understanding = Arc::clone(shared);
+    let history_sink = sink.clone();
     let registered = api.register_tool_with_extension_context(
         definition(
             UNDERSTAND_TOOL,
@@ -270,11 +304,16 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
         ),
         Arc::new(move |_id, params, signal, _update, ctx| {
             let shared = Arc::clone(&understanding);
+            let history_sink = history_sink.clone();
             Box::pin(async move {
                 let checked = match tools::understand_params(&params) {
                     Ok(checked) => checked,
                     Err(reason) => return Ok(error_result(reason, Value::Null)),
                 };
+                // Consent given inside a tour run: only now may the transcript history go out.
+                shared
+                    .tour
+                    .history_consented(ctx.session_manager.session_id(), &history_sink);
                 let Some(model) = checked.model.or_else(|| {
                     ctx.model
                         .as_ref()
@@ -330,7 +369,7 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
             })
         }),
     );
-    report_registration(registered);
+    report_registration(shared, registered);
 
     let applying = Arc::clone(shared);
     let registered = api.register_tool_with_extension_context(
@@ -362,12 +401,12 @@ fn register_tools(api: &mut ExtensionApi, shared: &Arc<Shared>) {
             })
         }),
     );
-    report_registration(registered);
+    report_registration(shared, registered);
 }
 
-fn report_registration(registered: Result<(), ExtensionFailure>) {
+fn report_registration(shared: &Shared, registered: Result<(), ExtensionFailure>) {
     if let Err(error) = registered {
-        maho_ext_api::diagnostic(&format!("onboarding: {}", error.message));
+        shared.report_failure("register", &error.message);
     }
 }
 
@@ -394,73 +433,106 @@ fn state_handler(
 }
 
 fn register_rpcs(api: &mut ExtensionApi, shared: &Arc<Shared>, emit: &Emitter) {
-    report_registration(api.rpc_handle(
-        STATE_GET_RPC,
-        state_handler(shared, |tour| Ok(tour.snapshot())),
-    ));
-    report_registration(api.rpc_handle(
-        STATE_COMPLETE_RPC,
-        state_handler(shared, Tour::mark_complete),
-    ));
-    report_registration(api.rpc_handle(STATE_RESET_RPC, state_handler(shared, Tour::reset)));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            STATE_GET_RPC,
+            state_handler(shared, |tour| Ok(tour.snapshot())),
+        ),
+    );
+    report_registration(
+        shared,
+        api.rpc_handle(
+            STATE_COMPLETE_RPC,
+            state_handler(shared, Tour::mark_complete),
+        ),
+    );
+    report_registration(
+        shared,
+        api.rpc_handle(STATE_RESET_RPC, state_handler(shared, Tour::reset)),
+    );
 
     let (scanning, scan_events) = (Arc::clone(shared), Arc::clone(emit));
-    report_registration(api.rpc_handle(
-        desktop::SCAN_RPC,
-        handler(move |input| {
-            let value = desktop::start_scan(&scanning, &input, Arc::clone(&scan_events));
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::SCAN_RPC,
+            handler(move |input| {
+                let value = desktop::start_scan(&scanning, &input, Arc::clone(&scan_events));
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
     let applying = Arc::clone(shared);
-    report_registration(api.rpc_handle(
-        desktop::APPLY_RPC,
-        handler(move |input| {
-            let value = desktop::apply(&applying, &input);
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::APPLY_RPC,
+            handler(move |input| {
+                let value = desktop::apply(&applying, &input);
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
     let (understanding, understand_events) = (Arc::clone(shared), Arc::clone(emit));
-    report_registration(api.rpc_handle(
-        desktop::UNDERSTAND_RPC,
-        handler(move |input| {
-            let value =
-                desktop::start_understand(&understanding, &input, Arc::clone(&understand_events));
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::UNDERSTAND_RPC,
+            handler(move |input| {
+                let value = desktop::start_understand(
+                    &understanding,
+                    &input,
+                    Arc::clone(&understand_events),
+                );
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
     let skipping = Arc::clone(shared);
-    report_registration(api.rpc_handle(
-        desktop::UNDERSTAND_SKIP_RPC,
-        handler(move |input| {
-            let value = desktop::control_understand(&skipping, &input, false);
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::UNDERSTAND_SKIP_RPC,
+            handler(move |input| {
+                let value = desktop::control_understand(&skipping, &input, false);
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
     let stopping = Arc::clone(shared);
-    report_registration(api.rpc_handle(
-        desktop::UNDERSTAND_STOP_RPC,
-        handler(move |input| {
-            let value = desktop::control_understand(&stopping, &input, true);
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::UNDERSTAND_STOP_RPC,
+            handler(move |input| {
+                let value = desktop::control_understand(&stopping, &input, true);
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
     let listing = Arc::clone(shared);
-    report_registration(api.rpc_handle(
-        desktop::PROJECTS_RPC,
-        handler(move |input| {
-            let shared = Arc::clone(&listing);
-            Box::pin(async move { Ok(desktop::projects(shared, input).await) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::PROJECTS_RPC,
+            handler(move |input| {
+                let shared = Arc::clone(&listing);
+                Box::pin(async move { Ok(desktop::projects(shared, input).await) })
+            }),
+        ),
+    );
     let (sessions, session_events) = (Arc::clone(shared), Arc::clone(emit));
-    report_registration(api.rpc_handle(
-        desktop::SESSIONS_RPC,
-        handler(move |input| {
-            let value = desktop::start_sessions(&sessions, &input, Arc::clone(&session_events));
-            Box::pin(async move { Ok(value) })
-        }),
-    ));
+    report_registration(
+        shared,
+        api.rpc_handle(
+            desktop::SESSIONS_RPC,
+            handler(move |input| {
+                let value = desktop::start_sessions(&sessions, &input, Arc::clone(&session_events));
+                Box::pin(async move { Ok(value) })
+            }),
+        ),
+    );
 }
 
 impl Extension for TourExtension {
@@ -496,15 +568,15 @@ impl Extension for TourExtension {
             })
         };
         let emit: Emitter = {
-            let handle = Arc::clone(&handle);
+            let (handle, reporter) = (Arc::clone(&handle), Arc::clone(&self.shared));
             Arc::new(move |name: &str, data: Value| {
                 if let Err(error) = handle.rpc_emit(name, &data) {
-                    maho_ext_api::diagnostic(&format!("onboarding {name}: {}", error.message));
+                    reporter.report_failure(name, &error.message);
                 }
             })
         };
         let shared = &self.shared;
-        register_tools(api, shared);
+        register_tools(api, shared, &sink);
         register_rpcs(api, shared, &emit);
 
         let (on_start, flags, start_sink) = (Arc::clone(shared), Arc::clone(&handle), sink.clone());
@@ -539,16 +611,11 @@ impl Extension for TourExtension {
             }),
         );
 
-        let (on_prompt, flags, history_sink) =
-            (Arc::clone(shared), Arc::clone(&handle), sink.clone());
+        let (on_prompt, flags) = (Arc::clone(shared), Arc::clone(&handle));
         api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
-                let (shared, flags, sink) = (
-                    Arc::clone(&on_prompt),
-                    Arc::clone(&flags),
-                    history_sink.clone(),
-                );
+                let (shared, flags) = (Arc::clone(&on_prompt), Arc::clone(&flags));
                 Box::pin(async move {
                     let ExtensionEvent::BeforeAgentStart(start) = event else {
                         return Ok(EventResult::None);
@@ -564,7 +631,6 @@ impl Extension for TourExtension {
                         ctx.session_manager.session_id(),
                         branch_has_context(ctx),
                         &UiWelcome(ctx.ui.as_ref()),
-                        &sink,
                     );
                     Ok(message.map_or(EventResult::None, |message| {
                         EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
@@ -645,7 +711,7 @@ impl Extension for TourExtension {
                         )
                         .map_err(ExtensionFailure::new)?;
                     if let Some(warning) = warning {
-                        report(ctx, &warning);
+                        report(&shared, ctx, &warning);
                     }
                     Ok(EventResult::None)
                 })

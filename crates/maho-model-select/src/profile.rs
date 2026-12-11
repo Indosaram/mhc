@@ -90,26 +90,12 @@ fn rung(providers: &[&str], model: &str, reasoning: &str) -> ProfileRung {
     }
 }
 
-/// Provider groups of the built-in lanes (interface data, spec profile-config-onboarding §2.2).
-const CLAUDE_GROUP: &[&str] = &[
-    "anthropic-subscription",
-    "anthropic",
-    "anthropic-api",
-    "github-copilot",
-    "opencode",
-];
-const KIMI_GROUP: &[&str] = &[
-    "kimi-coding",
-    "kimi-for-coding",
-    "moonshotai",
-    "opencode-go",
-];
-const GPT_GROUP: &[&str] = &[
-    "chatgpt-subscription",
-    "openai",
-    "github-copilot",
-    "opencode",
-];
+// Provider groups of the built-in lanes (interface data, spec profile-config-onboarding §2.2).
+// The Claude, Kimi and GPT groups are the recommended-models lists themselves, so the two can
+// never drift apart.
+use maho_ext_recommended_models::{
+    CLAUDE_PROVIDERS as CLAUDE_GROUP, GPT_PROVIDERS as GPT_GROUP, KIMI_PROVIDERS as KIMI_GROUP,
+};
 /// Copilot does not serve GPT-6.2 Astra.
 const ASTRA_62_GROUP: &[&str] = &["chatgpt-subscription", "openai", "opencode"];
 const SOL_GROUP: &[&str] = &["chatgpt-subscription", "openai"];

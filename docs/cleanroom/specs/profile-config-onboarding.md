@@ -402,7 +402,7 @@ delivery-triggered turns). The handler must be marked preview-safe
    message the real event would return, but only if no run is pending, no claim is in flight, and
    either forced or claimable (not completed and not in progress). Otherwise nothing.
 4. Real event: claim; if the claim fails and not forced → nothing. If forced, mark it consumed. In
-   TUI mode clear the welcome widget. Start the background history scan (§4.7).
+   TUI mode clear the welcome widget. The history scan does not start here (§4.7).
 5. If the current branch already contains an `omo-onboarding:context` custom message → nothing (one
    context per conversation branch).
 6. Return a hidden custom message `omo-onboarding:context` (display false) as the
@@ -444,7 +444,9 @@ values. HEAD has no importer behind `omo setup`; do not emit either part until o
 
 ### 4.7 Background history message
 
-Started once, on the first real claim (§4.6 step 4). Runs off the event loop with a hard budget
+Started once per claimed run, and only after the person accepted the tour and consented: the first
+`onboarding_understand` call with `consent: true` from the session that holds the claim (owner
+decision, 2026-12-11 review: transcript excerpts must not reach the provider before consent). Runs off the event loop with a hard budget
 (suggested 8 s; at the budget every pending read stops and nothing more is read). It reads the newest
 sessions (suggested ≤ 10, from the last 21 days) from the history sources of §4.8 and builds one
 line: that it comes from a background scan, how many sessions, a pointer to
@@ -452,7 +454,7 @@ line: that it comes from a background scan, how many sessions, a pointer to
 request (or title) clipped to roughly 140 characters, and an arrow plus the clipped outcome when
 known. If the scan produced something and a run is still pending, send it as hidden custom message
 `omo-onboarding:history` (display false) with `trigger_turn: false`, delivered on the next turn
-(`DeliverAs::NextTurn`). A failure or empty result sends nothing and allows a later claim to retry.
+(`DeliverAs::NextTurn`). A failure or empty result sends nothing and allows a later consent to retry.
 
 ### 4.8 Session-history scanner (shared)
 
@@ -610,7 +612,8 @@ Events are emitted on the existing extension-RPC event channel used by other ext
     `onboarding-completion`.
 11. Abort, shutdown, and a rejected input before start each release; afterwards the next prompt
     claims again.
-12. History: with fixture homes containing two recent Claude transcripts, the hidden
+12. History: a claim alone starts no history; after consent from the claiming session, with fixture
+    homes containing two recent Claude transcripts, the hidden
     `omo-onboarding:history` message is sent with `trigger_turn: false` and `NextTurn`; with empty
     homes nothing is sent. Await the send through the message-actions fake, not a sleep.
 13. `onboarding_session_history` param validation (empty root, 0, 366, 1.5, extra key, non-object
