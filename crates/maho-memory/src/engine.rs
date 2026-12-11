@@ -265,6 +265,14 @@ impl EngineConfig {
             .map(str::to_owned)
     }
 
+    /// The model references of category `name`, primary first: the configured models, then the
+    /// candidates of a built-in category's delegation lane (the built-in `quick` runs on the fast
+    /// lane even when nothing is configured).
+    pub fn category_candidates(&self, name: &str) -> Vec<String> {
+        let view = serde_json::json!({ "categories": self.categories });
+        maho_task::models::category_models(Some(&view), name)
+    }
+
     /// `categories.<name>.model`, or the first of `categories.<name>.models`.
     pub fn category_model(&self, name: &str) -> Option<String> {
         let category = self.categories.get(name)?;

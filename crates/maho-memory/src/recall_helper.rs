@@ -1175,7 +1175,9 @@ impl Advisor {
     }
 }
 
-/// The helper model: `categories.<memory.recall.category>.model`, else the session model.
+/// The helper model: the first model of category `memory.recall.category` the registry knows
+/// and has credentials for, else the session model. The category is the configured one layered on
+/// the built-in table, so the default `quick` resolves to a fast model without configuration.
 pub fn resolve_model(
     registry: &Arc<dyn ModelRegistry>,
     session_model: Option<&Model>,
@@ -1183,30 +1185,39 @@ pub fn resolve_model(
     settings: &Settings,
     cwd: &Path,
 ) -> Result<Arc<dyn HelperModel>, String> {
-    let configured = config.category_model(&settings.category);
-    let model = match configured
-        .as_deref()
-        .and_then(|reference| reference.split_once('/'))
-    {
-        Some((provider, id)) => registry.find(provider, id),
-        None => None,
-    }
-    .or_else(|| session_model.cloned())
-    .ok_or_else(|| match configured {
-        Some(reference) => format!(
-            "model {reference} of category {} is not available",
-            settings.category
-        ),
-        None => format!(
-            "category {} has no model and the session has none",
-            settings.category
-        ),
-    })?;
+    let model = pick_model(registry.as_ref(), session_model, config, &settings.category)?;
     Ok(Arc::new(RegistryHelperModel {
         registry: Arc::clone(registry),
         model,
         cwd: cwd.to_path_buf(),
     }))
+}
+
+fn pick_model(
+    registry: &dyn ModelRegistry,
+    session_model: Option<&Model>,
+    config: &EngineConfig,
+    category: &str,
+) -> Result<Model, String> {
+    let candidates = config.category_candidates(category);
+    candidates
+        .iter()
+        .filter_map(|reference| {
+            let (provider, id) = reference.split_once('/')?;
+            registry.find(provider, id)
+        })
+        .find(|model| registry.has_configured_auth(model))
+        .or_else(|| session_model.cloned())
+        .ok_or_else(|| {
+            if candidates.is_empty() {
+                format!("category {category} has no model and the session has none")
+            } else {
+                format!(
+                    "no model of category {category} is available ({})",
+                    candidates.join(", ")
+                )
+            }
+        })
 }
 
 /// A [`HelperModel`] backed by the session's model registry.
@@ -1868,5 +1879,85 @@ mod tests {
                 "{enabled}: {result}"
             );
         }
+    }
+    /// A registry that knows `known` models, all with credentials.
+    struct Catalog {
+        known: Vec<String>,
+    }
+
+    fn model(provider: &str, id: &str) -> Model {
+        serde_json::from_value(json!({
+            "id": id, "name": id, "api": "openai-responses", "provider": provider,
+            "baseUrl": "https://example.invalid", "reasoning": false, "input": ["text"],
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+            "contextWindow": 1000, "maxTokens": 100
+        }))
+        .expect("model")
+    }
+
+    impl ModelRegistry for Catalog {
+        fn get_all(&self) -> Vec<Model> {
+            Vec::new()
+        }
+
+        fn get_available(&self) -> Vec<Model> {
+            Vec::new()
+        }
+
+        fn find(&self, provider: &str, id: &str) -> Option<Model> {
+            let reference = format!("{provider}/{id}");
+            self.known.contains(&reference).then(|| model(provider, id))
+        }
+
+        fn has_configured_auth(&self, _model: &Model) -> bool {
+            true
+        }
+
+        fn get_api_key_for_provider<'a>(
+            &'a self,
+            _provider: &'a str,
+        ) -> maho_ext_api::ExtensionFuture<'a, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+    }
+
+    /// Given no category configuration, when the advisor resolves its model, then the built-in
+    /// `quick` category's fast lane is used instead of the (expensive) session model.
+    #[test]
+    fn the_unconfigured_quick_category_resolves_through_the_built_in_fast_lane() {
+        let config = EngineConfig::for_identity(&json!({"memory": {}}), "proj-12345678");
+        let candidates = config.category_candidates("quick");
+        let fast = candidates
+            .last()
+            .expect("the quick category has fast candidates");
+        let catalog = Catalog {
+            known: vec![fast.clone(), "big/opus".to_owned()],
+        };
+        let session = model("big", "opus");
+        let picked = pick_model(&catalog, Some(&session), &config, "quick").expect("model");
+        assert_eq!(format!("{}/{}", picked.provider, picked.id), *fast);
+    }
+
+    #[test]
+    fn a_configured_category_model_comes_before_the_built_in_lane() {
+        let view = json!({"categories": {"quick": {"model": "acme/small"}}});
+        let config = EngineConfig::for_identity(&view, "proj-12345678");
+        let mut known = config.category_candidates("quick");
+        assert_eq!(known.first().map(String::as_str), Some("acme/small"));
+        known.push("big/opus".to_owned());
+        let catalog = Catalog { known };
+        let picked =
+            pick_model(&catalog, Some(&model("big", "opus")), &config, "quick").expect("model");
+        assert_eq!(picked.id, "small");
+    }
+
+    #[test]
+    fn without_a_usable_category_model_the_session_model_is_used() {
+        let config = EngineConfig::for_identity(&json!({}), "proj-12345678");
+        let catalog = Catalog { known: Vec::new() };
+        let picked =
+            pick_model(&catalog, Some(&model("big", "opus")), &config, "quick").expect("model");
+        assert_eq!(picked.id, "opus");
+        assert!(pick_model(&catalog, None, &config, "quick").is_err());
     }
 }
