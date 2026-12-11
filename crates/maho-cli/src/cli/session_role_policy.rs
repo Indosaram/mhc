@@ -10,6 +10,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use maho_core::agent_session::ExtensionCommandGate;
+/// The role sets and their one matching rule live in `maho_memory::write_guard`, shared with the
+/// memory extension's own tool-call guard.
+pub use maho_memory::write_guard::{EFFECT_TOOLS, is_effect_tool, is_memory_write_tool};
+use maho_memory::write_guard::{
+    effect_exclusions, memory_command_is_read_only, memory_write_exclusions,
+};
 use maho_rpc::rpc_input_validation::{
     EFFECT_TOOLS_CONTEXT_KEY, EFFECT_TOOLS_DENY, MEMORY_WRITE_CONTEXT_KEY, MEMORY_WRITE_DENY,
     TOOLS_EXCLUDE_CONTEXT_KEY, parse_tools_exclude, session_policy_error,
@@ -21,39 +27,6 @@ use serde_json::{Value, json};
 pub const POLICY_ENTRY_TYPE: &str = "maho.session-policy";
 /// Custom entry types of a memory binding: the current one and the legacy one.
 pub const BINDING_ENTRY_TYPES: [&str; 2] = ["memory-binding", "senpi-memory.session-binding"];
-/// Tools that can change the machine or other sessions outside the `write`/`edit` filesystem
-/// policy. Withheld when memory writes or effect tools are denied.
-pub const EFFECT_TOOL_NAMES: &[&str] = &[
-    "bash",
-    "bash_input",
-    "bash_output",
-    "bash_resize",
-    "kill_bash",
-    "monitor",
-    "powershell",
-    "eval",
-    "apply_patch",
-    "lsp_rename",
-    "lsp_format",
-    "ast_grep_replace",
-    "generate_image",
-    "computer",
-    "task",
-    "dag",
-    "workflow",
-    "workpool",
-    "browser",
-    "git_bash",
-    "session_send",
-    "team",
-    "schedule_prompt",
-    "schedule_wakeup",
-];
-/// Prefix patterns of the effect set (the core withholds every name with the prefix).
-pub const EFFECT_TOOL_PREFIXES: &[&str] = &["task_*", "team_*"];
-/// Memory tools that write; withheld when memory writes are denied. `memory` is a legacy name.
-pub const MEMORY_WRITE_TOOL_NAMES: &[&str] =
-    &["retain", "memory_forget", "memory_apply_patch", "memory"];
 /// Refusal code of a memory-write-denied session.
 pub const MEMORY_WRITE_DENIED: &str = "memory_write_denied";
 /// Refusal code of an effect-tools-denied session.
@@ -120,16 +93,6 @@ pub fn newest_binding_identity(entries: &[Value]) -> Option<String> {
         .rev()
         .find_map(|data| data.get("identity").and_then(Value::as_str))
         .map(str::to_owned)
-}
-
-/// A tool name in the effect set, directly or through a prefix pattern.
-pub fn is_effect_tool(name: &str) -> bool {
-    EFFECT_TOOL_NAMES.contains(&name)
-        || EFFECT_TOOL_PREFIXES.iter().any(|pattern| {
-            pattern
-                .strip_suffix('*')
-                .is_some_and(|prefix| name.starts_with(prefix))
-        })
 }
 
 fn role_name(denied: bool, key: &str) -> String {
@@ -229,21 +192,20 @@ impl SessionRolePolicy {
         context
     }
 
-    /// The names the role itself withholds (memory write tools and the effect set).
-    fn role_exclusions(&self) -> Vec<&'static str> {
+    /// The exclusion entries the role itself adds (memory write tools and the effect set).
+    fn role_exclusions(&self) -> Vec<String> {
         let mut names = Vec::new();
         if self.memory_write_denied {
-            names.extend(MEMORY_WRITE_TOOL_NAMES);
+            names.extend(memory_write_exclusions());
         }
         if self.role_restricted() {
-            names.extend(EFFECT_TOOL_NAMES);
-            names.extend(EFFECT_TOOL_PREFIXES);
+            names.extend(effect_exclusions());
         }
         names
     }
 
     fn role_withholds(&self, name: &str) -> bool {
-        (self.memory_write_denied && MEMORY_WRITE_TOOL_NAMES.contains(&name))
+        (self.memory_write_denied && is_memory_write_tool(name))
             || (self.role_restricted() && is_effect_tool(name))
     }
 
@@ -256,11 +218,11 @@ impl SessionRolePolicy {
         for name in self
             .tools_exclude
             .iter()
-            .map(String::as_str)
+            .cloned()
             .chain(self.role_exclusions())
         {
-            if !names.iter().any(|existing| existing == name) {
-                names.push(name.to_owned());
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
         Some(names)
@@ -410,10 +372,7 @@ pub fn command_refusal(
         && match name {
             "tasks" | "history" | "rules" => true,
             "hooks" => matches!(first, None | Some("list" | "diagnostics")),
-            "memory" => {
-                !memory_write_denied
-                    || matches!(first, None | Some("status" | "stats" | "engine" | "search"))
-            }
+            "memory" => !memory_write_denied || memory_command_is_read_only(args),
             "reflect" | "dream" => !memory_write_denied,
             _ => false,
         };
@@ -537,6 +496,10 @@ mod tests {
             "workflow",
             "task_*",
             "team_*",
+            "thread_*",
+            "desktop_*",
+            "computer_actions",
+            "onboarding_memory_apply",
         ] {
             assert!(excluded.iter().any(|n| n == name), "{name} in {excluded:?}");
         }
@@ -569,10 +532,15 @@ mod tests {
     fn h6_effect_denial_withholds_the_effect_set_but_not_memory_writes() {
         let resolved = resolve(&context(&[("effect_tools", "deny")]), &[]).expect("valid context");
         let excluded = names(&resolved.policy);
-        for name in EFFECT_TOOL_NAMES.iter().chain(EFFECT_TOOL_PREFIXES) {
-            assert!(excluded.iter().any(|n| n == name), "{name} in {excluded:?}");
+        for name in effect_exclusions() {
+            assert!(excluded.contains(&name), "{name} in {excluded:?}");
         }
-        for name in ["retain", "memory_apply_patch", "memory_forget"] {
+        for name in [
+            "retain",
+            "memory_apply_patch",
+            "memory_forget",
+            "onboarding_memory_apply",
+        ] {
             assert!(!excluded.iter().any(|n| n == name), "{name} kept");
         }
         let record = resolved.record.expect("new policy");
@@ -649,6 +617,8 @@ mod tests {
                 "mcp_late",
                 "retain",
                 "task_send",
+                "thread_create",
+                "onboarding_memory_apply",
             ]
             .map(str::to_owned),
         );
@@ -785,6 +755,9 @@ mod tests {
             ("memory", "search x"),
             ("memory", ""),
             ("memory", "status"),
+            ("memory", "view"),
+            ("memory", "doctor"),
+            ("memory", "doctor --json"),
             ("tasks", "anything"),
             ("history", ""),
             ("rules", "x"),
@@ -796,6 +769,8 @@ mod tests {
         }
         for (name, args) in [
             ("memory", "prune"),
+            ("memory", "doctor --fix"),
+            ("memory", "forget m1"),
             ("reflect", ""),
             ("todo", "export /tmp/x"),
             ("unknown", ""),

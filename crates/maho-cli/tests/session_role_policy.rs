@@ -9,7 +9,7 @@ use maho_cli::cli::host_runtime::{
     CliRuntimeConfiguration, CliRuntimeRequest, MountedRuntime, mount_agent_session_runtime,
 };
 use maho_cli::cli::session_role_policy::{
-    EFFECT_TOOL_NAMES, MEMORY_WRITE_TOOL_NAMES, is_effect_tool,
+    EFFECT_TOOLS, SessionRolePolicy, is_effect_tool, is_memory_write_tool,
 };
 use maho_core::project_trust::AppMode;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -37,6 +37,18 @@ async fn mount_with_context(
     )
     .expect("valid model runtime");
     runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            maho_core::provider_composer::ProviderConfigInput {
+                config: maho_core::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("fixture-key".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("configured provider");
     let model = provider.get_model(Some("faux-1")).expect("fixture model");
     let project = project.to_string_lossy().into_owned();
     let config = CliRuntimeConfiguration {
@@ -112,6 +124,7 @@ const NOT_AN_EFFECT: &[&str] = &[
     "tool_search",
     "ask_user_question",
     "session_list",
+    "onboarding_session_history",
     "look_at",
     "read_video",
     "lsp_diagnostics",
@@ -140,33 +153,71 @@ const NOT_AN_EFFECT: &[&str] = &[
     "mcp_read_resource",
 ];
 
+/// Whether an exclusion list withholds `name`, with the core's rule (exact name or `prefix*`).
+fn withheld_by(excluded: &[String], name: &str) -> bool {
+    excluded.iter().any(|entry| match entry.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => entry == name,
+    })
+}
+
 #[tokio::test]
-async fn h14_every_registered_builtin_tool_is_classified() {
+async fn h14_every_tool_of_a_mount_without_eval_is_classified() {
+    // Given a mount that excludes eval, as a restricted role does: eval-only tools (the gateway's
+    // thread tools, the toolkit and bridge tools) are then direct tools, so the surface a restricted
+    // session would see is the whole registry minus eval
     let dir = tempfile::tempdir().expect("isolated mount");
-    let mounted = mount_with_context(&dir, &[])
+    let mounted = mount_with_context(&dir, &[("tools_exclude", "eval")])
         .await
-        .expect("the open succeeds");
-    let unclassified: Vec<String> = mounted
+        .expect("the open succeeds (eval is registered and excluded)");
+    // When the surface is listed
+    let names: Vec<String> = mounted
         .session()
         .get_all_tools()
         .into_iter()
         .map(|tool| tool.name)
+        .collect();
+    mounted.session().dispose().await;
+    // Then eval is gone and every other tool is classified
+    assert!(!names.iter().any(|name| name == "eval"), "{names:?}");
+    let unclassified: Vec<&String> = names
+        .iter()
         .filter(|name| {
             !is_effect_tool(name)
-                && !MEMORY_WRITE_TOOL_NAMES.contains(&name.as_str())
+                && !is_memory_write_tool(name)
                 && !NOT_AN_EFFECT.contains(&name.as_str())
                 // MCP tools are classified at call time by the read-only MCP allowlist.
                 && !name.starts_with("mcp_")
         })
         .collect();
-    mounted.session().dispose().await;
     assert!(
         unclassified.is_empty(),
-        "classify these tools as effects (session_role_policy::EFFECT_TOOL_NAMES) or list them in \
-         NOT_AN_EFFECT: {unclassified:?}"
+        "classify these tools as effects or memory writers (maho_memory::write_guard) or list \
+         them in NOT_AN_EFFECT: {unclassified:?}"
     );
+    // And the exclusion list each restricted role builds withholds every tool it classifies
+    for policy in [
+        SessionRolePolicy {
+            memory_write_denied: true,
+            ..Default::default()
+        },
+        SessionRolePolicy {
+            effect_tools_denied: true,
+            ..Default::default()
+        },
+    ] {
+        let excluded = policy.excluded_tools(None).unwrap_or_default();
+        let escaped: Vec<&String> = names
+            .iter()
+            .filter(|name| {
+                (is_effect_tool(name) || (policy.memory_write_denied && is_memory_write_tool(name)))
+                    && !withheld_by(&excluded, name)
+            })
+            .collect();
+        assert!(escaped.is_empty(), "{policy:?} leaves {escaped:?} visible");
+    }
     assert!(
-        EFFECT_TOOL_NAMES
+        EFFECT_TOOLS
             .iter()
             .all(|name| !NOT_AN_EFFECT.contains(name))
     );
