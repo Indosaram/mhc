@@ -508,20 +508,46 @@ impl Shared {
                 self.settings.completion_batch_limit,
             );
             let spend = Arc::clone(&self.spend);
-            manager.set_change_listener(
-                SPEND_LISTENER,
-                Some(Arc::new(move |_record: &TaskRecord| spend.publish())),
-            );
+            manager.set_change_listener(SPEND_LISTENER, Some(coalesced(move || spend.publish())));
             let (state, session) = (manager.state().clone(), session_id.to_owned());
             manager.set_change_listener(
                 &format!("{UPDATED_LISTENER}:{session_id}"),
-                Some(Arc::new(move |_record: &TaskRecord| {
+                Some(coalesced(move || {
                     crate::rpc::publish_updates(&state, &session);
                 })),
             );
         }
         manager
     }
+}
+
+/// A record listener that runs `work` (a read of every record) off the writing thread, which may be
+/// a runtime worker or a delivery callback. Writes that arrive while a run is waiting are folded
+/// into it and runs never overlap, so the last run always reads the latest records. Without a
+/// runtime the work runs in place.
+fn coalesced(work: impl Fn() + Send + Sync + 'static) -> crate::manager::RecordListener {
+    let work = Arc::new(work);
+    let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let running = Arc::new(Mutex::new(()));
+    Arc::new(move |_record: &TaskRecord| {
+        if scheduled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let (work, scheduled, running) = (
+            Arc::clone(&work),
+            Arc::clone(&scheduled),
+            Arc::clone(&running),
+        );
+        let run = move || {
+            let _running = lock(&running);
+            scheduled.store(false, std::sync::atomic::Ordering::SeqCst);
+            work();
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(run)),
+            Err(_) => run(),
+        }
+    })
 }
 
 fn text_result(text: String, details: Value) -> ToolResult {
@@ -2520,6 +2546,37 @@ mod tests {
         let sent = lock(&sink.sent);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.custom_type, "team-update");
+    }
+
+    /// RevTask #9: the `omo.task.updated` publisher (a read of every record) runs off the thread
+    /// that wrote the record.
+    #[tokio::test]
+    async fn record_updates_are_published_off_the_writing_thread() {
+        // Given a session manager whose update events are recorded with their thread.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let manager = shared.manager(SESSION);
+        let (tx, mut published) = mpsc::unbounded_channel();
+        crate::rpc::bind_updates(
+            &manager.state().root,
+            Arc::new(move |_name: &str, _payload: &Value| {
+                let _ = tx.send(std::thread::current().id());
+            }),
+        );
+        let mut record = sample("Written");
+        record.owner_session = Some(SESSION.to_owned());
+        manager.state().save(&record).expect("save");
+        // When a record is written on this thread.
+        manager
+            .update("Written", |record| record.description = "changed".into())
+            .expect("update");
+        // Then the event is published, from another thread.
+        let thread = tokio::time::timeout(LIMIT, published.recv())
+            .await
+            .expect("published in time")
+            .expect("open");
+        assert_ne!(thread, std::thread::current().id());
     }
 
     /// task-integration.md §8 test 1: a foreground run that outlasts the budget is promoted, and
