@@ -13,7 +13,7 @@ use crate::models::{
 };
 use crate::progress::{ProgressSink, wait_with_progress};
 use crate::record::{StateDir, TaskRecord, default_state_root, now_ms, sweep_expired};
-use crate::render::CATEGORY_UNAVAILABLE_TYPE;
+use crate::render::{CATEGORY_UNAVAILABLE_TYPE, TASK_NOTE_TYPE};
 use crate::runner::{CancelToken, TaskRunner};
 use crate::settings::{Lineage, TASK_ID_ENV, TaskSettings, can_spawn_at_depth};
 use crate::skills::{DirSkillResolver, skill_block, skill_roots};
@@ -199,7 +199,7 @@ impl TaskScope {
         let (mut request, notes) =
             spawn_request(&self.shared, item, context, Some(true), &self.info)?;
         for note in notes {
-            maho_ext_api::diagnostic(&format!("task: {note}"));
+            report_note(&self.shared, &self.info, &note);
         }
         request.background = true;
         Ok(request)
@@ -781,6 +781,36 @@ fn tool_allowlist(
         }
     }
     Ok(Some(tools))
+}
+
+/// Shows a warning about a task started for a feature (a workflow node, a team member, a pool
+/// worker) whose tool result does not carry it: a UI warning and a displayed message that does not
+/// start a turn, so the user and the model both see it. Once per session and text, since features
+/// build the same request again (retries, previews).
+fn report_note(shared: &Shared, info: &CallInfo, note: &str) {
+    maho_ext_api::diagnostic(&format!("task: {note}"));
+    if !first_warning(&info.session_id, &format!("note:{note}")) {
+        return;
+    }
+    if let Some(ui) = &info.ui {
+        ui.notify(note, NotificationType::Warning);
+    }
+    if let Some(sender) = &shared.sender
+        && let Err(error) = sender.send_message(
+            CustomMessage {
+                custom_type: TASK_NOTE_TYPE.to_owned(),
+                content: vec![ToolContent::text(note)],
+                display: true,
+                details: None,
+            },
+            SendMessageOptions {
+                trigger_turn: false,
+                deliver_as: None,
+            },
+        )
+    {
+        maho_ext_api::diagnostic(&format!("task: {error}"));
+    }
 }
 
 /// Tells the user once per session and category that a category fell back (§13).
@@ -2570,6 +2600,37 @@ mod tests {
         let sent = lock(&sink.sent);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.custom_type, "team-update");
+    }
+
+    /// RevTask #11: a warning about a task a feature starts reaches the parent as a displayed
+    /// message that starts no turn, once.
+    #[tokio::test]
+    async fn feature_task_warnings_reach_the_parent_once() {
+        // Given a feature scope with a message sender.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let scope = TaskScope {
+            shared: shared(dir.path(), &Arc::new(GateRunner::default()), &sink),
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let item = json!({"task": "go", "model": "p/m", "load_skills": ["rev-task-11-missing"]});
+        // When the same request with a missing skill is built twice.
+        scope.request(&item, None).expect("request");
+        scope.request(&item, None).expect("request");
+        // Then one warning message naming the skill was sent, without starting a turn.
+        let sent = lock(&sink.sent);
+        let notes: Vec<_> = sent
+            .iter()
+            .filter(|(message, _)| message.custom_type == TASK_NOTE_TYPE)
+            .collect();
+        assert_eq!(notes.len(), 1, "{} messages sent", sent.len());
+        assert!(!notes[0].1.trigger_turn);
+        match &notes[0].0.content[0] {
+            ToolContent::Text { text, .. } => {
+                assert!(text.contains("rev-task-11-missing"), "{text}")
+            }
+            _ => panic!("text content"),
+        }
     }
 
     /// RevTask #10: `/tasks` shows the tasks of a held session as held.

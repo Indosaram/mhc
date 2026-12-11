@@ -24,6 +24,8 @@ pub const LEGACY_WAKE_TYPE: &str = "omo-senpi:wake";
 /// Message types rendered here that later sections produce (§13, §14).
 pub const CATEGORY_UNAVAILABLE_TYPE: &str = "task-category-unavailable";
 pub const USAGE_TYPE: &str = "task-usage";
+/// A warning about a task a feature started (a missing skill, an ignored option).
+pub const TASK_NOTE_TYPE: &str = "task-note";
 /// Message types of the addons layered on the task machinery.
 pub const TEAM_UPDATE_TYPE: &str = "team-update";
 pub const WORKFLOW_UPDATE_TYPE: &str = "workflow-update";
@@ -328,7 +330,7 @@ pub fn message_rows(
                 None => text_row(theme, message, "warning", expanded),
             }
         }
-        LEGACY_LIVENESS_TYPE => text_row(theme, message, "warning", expanded),
+        LEGACY_LIVENESS_TYPE | TASK_NOTE_TYPE => text_row(theme, message, "warning", expanded),
         LEGACY_WAKE_TYPE => text_row(theme, message, "dim", expanded),
         USAGE_TYPE | LEGACY_USAGE_TYPE => Rows::default(),
         _ => return None,
@@ -343,6 +345,7 @@ pub const MESSAGE_TYPES: &[&str] = &[
     WORKPOOL_AGGREGATE_TYPE,
     CATEGORY_UNAVAILABLE_TYPE,
     USAGE_TYPE,
+    TASK_NOTE_TYPE,
     LEGACY_COMPLETION_TYPE,
     LEGACY_CATEGORY_TYPE,
     LEGACY_LIVENESS_TYPE,
