@@ -17,6 +17,11 @@ pub const COMPLETION_FILE: &str = "onboarding-completion";
 pub const STATE_VERSION: u64 = 2;
 /// A claim without an owner is abandoned after this long.
 pub const OWNERLESS_CLAIM_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// A takeover lock is held for a few file operations; one older than this was left by a
+/// claimant that died while holding it.
+pub const TAKEOVER_LOCK_STALE_AFTER: Duration = Duration::from_secs(2 * 60);
+/// How many stale takeover locks for the same observed marker are stepped over.
+const TAKEOVER_LOCK_GENERATIONS: u32 = 8;
 
 /// `<agent dir>/omo-senpi/omo-native`.
 pub fn state_dir(agent_dir: &Path) -> PathBuf {
@@ -292,7 +297,7 @@ impl TourState {
         let bytes = self.marker_bytes(&nonce);
         // A marker removed between the failed create and the read is retried once.
         for _ in 0..2 {
-            match create_exclusive(&self.claim_path(), &bytes) {
+            match publish_exclusive(&self.claim_path(), &bytes) {
                 Ok(()) => return Ok(Some(Claim { nonce })),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -308,30 +313,61 @@ impl TourState {
         Ok(None)
     }
 
-    /// Replaces a gone holder's marker so that exactly one concurrent claimant wins: the lock
-    /// named after the observed bytes admits one, which replaces the marker only if unchanged.
+    /// Replaces a gone holder's marker so that exactly one concurrent claimant wins: a lock named
+    /// after the observed bytes admits one, which replaces the marker only if unchanged. A lock
+    /// left behind by a claimant that died holding it goes stale after
+    /// [`TAKEOVER_LOCK_STALE_AFTER`]; contenders then compete for the next generation's lock, so
+    /// a crash never blocks takeovers for good.
     fn take_over(
         &self,
         observed: &[u8],
         bytes: &[u8],
         nonce: String,
     ) -> std::io::Result<Option<Claim>> {
+        let Some((lock, generation)) = self.acquire_takeover_lock(observed)? else {
+            return Ok(None);
+        };
+        let outcome = self.replace_if_unchanged(observed, bytes, nonce);
+        let removed = std::fs::remove_file(&lock);
+        for stale in 0..generation {
+            // Stale locks of earlier generations: best effort, a leftover only costs a step.
+            let _ = std::fs::remove_file(self.takeover_lock_path(observed, stale));
+        }
+        let claim = outcome?;
+        removed?;
+        Ok(claim)
+    }
+
+    fn takeover_lock_path(&self, observed: &[u8], generation: u32) -> PathBuf {
         let digest = Sha256::digest(observed);
         let hash = digest.iter().take(8).fold(String::new(), |mut hash, byte| {
             let _infallible = write!(hash, "{byte:02x}");
             hash
         });
-        let lock = self.dir.join(format!("{CLAIM_FILE}.{hash}.lock"));
-        match create_exclusive(&lock, b"") {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
-            Err(error) => return Err(error),
+        self.dir
+            .join(format!("{CLAIM_FILE}.{hash}.{generation}.lock"))
+    }
+
+    /// The takeover lock for `observed` and its generation, or `None` while a live claimant
+    /// holds one.
+    fn acquire_takeover_lock(&self, observed: &[u8]) -> std::io::Result<Option<(PathBuf, u32)>> {
+        for generation in 0..TAKEOVER_LOCK_GENERATIONS {
+            let lock = self.takeover_lock_path(observed, generation);
+            match create_exclusive(&lock, b"") {
+                Ok(()) => return Ok(Some((lock, generation))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let stale = modified(&lock).is_some_and(|at| {
+                SystemTime::now()
+                    .duration_since(at)
+                    .is_ok_and(|age| age >= TAKEOVER_LOCK_STALE_AFTER)
+            });
+            if !stale {
+                return Ok(None);
+            }
         }
-        let outcome = self.replace_if_unchanged(observed, bytes, nonce);
-        let removed = std::fs::remove_file(&lock);
-        let claim = outcome?;
-        removed?;
-        Ok(claim)
+        Ok(None)
     }
 
     fn replace_if_unchanged(
@@ -409,6 +445,16 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
 
 /// Creates `path` exclusively (mode 0600 on Unix) with `bytes`; a failed write removes it again.
 pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = open_new_private(path)?;
+    if let Err(error) = write_and_sync(&mut file, bytes) {
+        drop(file);
+        let _ignored = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -416,11 +462,104 @@ pub(crate) fn create_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()>
         use std::os::unix::fs::OpenOptionsExt as _;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ignored = std::fs::remove_file(path);
-        return Err(error);
+    options.open(path)
+}
+
+fn write_and_sync(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes).and_then(|()| file.sync_all())
+}
+
+/// Creates `path` exclusively with its full content in one step: the bytes go to a private
+/// staged file that is then hard-linked into place (the link fails if `path` exists). A process
+/// that dies mid-write leaves only the staged file, never a partial `path`, which would read as
+/// an older-format marker and mean "completed" forever.
+fn publish_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    publish_exclusive_with(path, bytes, write_and_sync)
+}
+
+fn publish_exclusive_with(
+    path: &Path,
+    bytes: &[u8],
+    write: fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let staged = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = open_new_private(&staged)?;
+    let written = write(&mut file, bytes);
+    drop(file);
+    let linked = written.and_then(|()| match std::fs::hard_link(&staged, path) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            // A filesystem without hard links: fall back to the exclusive create.
+            create_exclusive(path, bytes)
+        }
+        other => other,
+    });
+    // The staged name is private to this call; a leftover after a failed removal is inert.
+    let _ = std::fs::remove_file(&staged);
+    linked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dead_owner_state(dir: &Path) -> TourState {
+        TourState::new(
+            dir.to_path_buf(),
+            ProcessProbe {
+                alive: Arc::new(|pid| pid == 2),
+                start_identity: Arc::new(|_| None),
+                own_pid: 2,
+            },
+        )
     }
-    Ok(())
+
+    #[test]
+    fn a_claimant_dying_mid_write_leaves_no_marker() {
+        // given a write that dies after the file was created but before its content landed
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join(CLAIM_FILE);
+        fn die(_: &mut std::fs::File, _: &[u8]) -> std::io::Result<()> {
+            panic!("process died mid-write");
+        }
+        let crashed = std::panic::catch_unwind(|| publish_exclusive_with(&path, b"{}", die));
+        assert!(crashed.is_err());
+        // then no marker exists, so the tour is neither completed nor blocked
+        assert!(!path.exists());
+        let state = dead_owner_state(dir.path());
+        assert!(!state.is_completed());
+        // and a later claim writes a complete marker
+        let claim = state.claim().expect("claim").expect("claimed");
+        assert!(state.holds(&claim));
+    }
+
+    #[test]
+    fn a_lock_left_by_a_dead_claimant_goes_stale() {
+        // given a marker held by a dead owner and a takeover lock its claimant left behind
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = dead_owner_state(dir.path());
+        let marker = json!({"claimedAt": iso_time(SystemTime::now()), "version": STATE_VERSION,
+                            "owner": {"pid": 1, "processStart": null}, "nonce": "gone"});
+        let observed = serde_json::to_vec(&marker).expect("json");
+        std::fs::write(state.claim_path(), &observed).expect("marker");
+        let lock = state.takeover_lock_path(&observed, 0);
+        std::fs::write(&lock, b"").expect("lock");
+        // when the lock is fresh, then the takeover waits for its holder
+        assert_eq!(state.claim().expect("claim"), None);
+        // when the lock is older than the stale limit, then the takeover proceeds
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .expect("open")
+            .set_modified(SystemTime::now() - TAKEOVER_LOCK_STALE_AFTER - Duration::from_secs(1))
+            .expect("mtime");
+        let claim = state.claim().expect("claim").expect("taken over");
+        assert!(state.holds(&claim));
+        // and no lock file is left behind
+        assert!(!lock.exists());
+        assert!(!state.takeover_lock_path(&observed, 1).exists());
+    }
 }
