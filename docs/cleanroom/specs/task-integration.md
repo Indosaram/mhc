@@ -836,13 +836,14 @@ lines 234-250) but nothing reads them. Decision per key:
 | `task.warnings.unavailable_categories` | implement | §13. |
 | `task.ttl_ms` (default 86400000) | implement | Settled, delivered task records (and their `.md`, `.log`, `.prompt.md`, session files) older than `ttl_ms` since `finished_at_ms` are removed at session start for this session's state dir. Active or undelivered records are never removed. |
 | `task.default_execution_mode`, `task.process_runner`, `task.host_engine_policy`, `task.host_idle_exit_ms`, `task.host_shard_prewarm`, `task.residency_max_children`, `task.resident_idle_timeout_ms` | do not implement | They configure an in-process/host-daemon child runner and resident children, which the MIT design deliberately replaced by one child process per run (`task.md` §1). Keep them accepted (users' files must still load) but make the config loader emit one startup notice per key present, saying the key has no effect in this build and can be removed. Mark them deprecated in `config-keys.md` and the generated schema. |
-| `exclude_models` (top level, array of strings) | implement | See below. |
+| `exclude_models` (array of strings; top level, harness blocks and profiles) | implement | See below. |
 
-`exclude_models` (**interface fact**: top-level key name, array of model patterns):
+`exclude_models` (**interface fact**: key name, array of model patterns; accepted wherever the other
+sections are):
 
 - Not declared in `crates/maho-config/src/schema.rs` today, so users' files containing it get an
-  unknown-key notice and the value is ignored. Declare it (top level, array of strings, default
-  empty) and add it to `config-keys.md`.
+  unknown-key notice and the value is ignored. Declare it (array of strings, wherever the other
+  sections are accepted; absent means empty) and add it to `config-keys.md`.
 - Each entry is a `provider/model` pattern where `*` matches any run of characters (including
   `/`); matching is case-sensitive on the full `provider/model` string.
 - The list in the view is the union of every layer's `exclude_models` (config.md §9): a project

@@ -917,6 +917,10 @@ Union lists
     view holds the union in first-seen order without duplicates; given a project file sets
     `exclude_models: []` or other patterns, then the user's patterns stay in the view; given no
     layer sets it, then the view has no `exclude_models` key.
+62. Given `exclude_models` in a `[native]` block, in the active profile's body and in that body's
+    `[native]` block, then the schema accepts each without an unknown-key diagnostic and all of them
+    join the union with the base list, in layer order; given it in a `[codex]` block or in a profile
+    that is not active, then it does not.
 
 ---
 

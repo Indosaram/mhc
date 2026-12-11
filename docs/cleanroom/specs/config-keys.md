@@ -16,14 +16,15 @@ whole string must match.
 
 - Top level: every section below, plus `$schema`, the harness blocks `[native]`, `[senpi]`
   (legacy spelling of `[native]`), `[codex]`, `[opencode]`, and `profiles`, `_migrations`,
-  `legacy_migrations`, `exclude_models`. Unknown keys are removed with a diagnostic (config.md §4.4).
-- `exclude_models` : array of string (top level only; `provider/model` patterns where `*` matches any
-  run of characters, case-sensitive; delegated model choice never picks a match, task-integration.md
-  §16; the view holds the union of every layer's list, config.md §9)
+  `legacy_migrations`. Unknown keys are removed with a diagnostic (config.md §4.4).
+- `exclude_models` : array of string (a section key: accepted at the top level, in the typed harness
+  blocks and in the profile bodies; `provider/model` patterns where `*` matches any run of
+  characters, case-sensitive; delegated model choice never picks a match, task-integration.md §16;
+  the view holds the union of every layer's list, config.md §9)
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
-  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker` (same shapes as top level,
-  all optional, no defaults inside the block).
+  `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker`,
+  `exclude_models` (same shapes as top level, all optional, no defaults inside the block).
 - `[opencode]`: object with arbitrary content (never interpreted by mhc).
 - User-only keys: `computer.engine_path`, `git_master.git_env_prefix`, `memory.sync.remote`,
   `memory.reflection.sandbox`, `memory.reflection.merge`, `memory.write_notice.enabled`,

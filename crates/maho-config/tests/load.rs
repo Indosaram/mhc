@@ -453,6 +453,85 @@ fn the_view_has_no_exclude_models_when_no_layer_sets_it() {
 }
 
 #[test]
+fn exclude_models_in_harness_blocks_and_profiles_joins_the_union() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{
+            "exclude_models": ["a/*"],
+            "[native]": {"exclude_models": ["n/*"]},
+            "[codex]": {"exclude_models": ["c/*"]},
+            "profiles": {
+                "w": {"exclude_models": ["pw/*"], "[native]": {"exclude_models": ["pn/*"]}},
+                "other": {"exclude_models": ["po/*"]}
+            }
+        }"#,
+    );
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"[native]": {"exclude_models": ["s/*"]}}"#,
+    );
+    let cwd = t.mkdir("home/p");
+    let loaded = |profile: Option<&str>| {
+        load(
+            &LoadOptions::new(&cwd)
+                .with_env(t.env())
+                .with_account_home(None)
+                .with_profile(profile.map(str::to_owned)),
+        )
+    };
+    // The base list, the native block and the project's native block count; another harness's
+    // block and a profile that is not active do not.
+    let plain = loaded(None);
+    assert!(plain.diagnostics.is_empty(), "{:?}", plain.diagnostics);
+    assert_eq!(plain.view["exclude_models"], json!(["a/*", "n/*", "s/*"]));
+    // The active profile's body and its native block count too.
+    let with_profile = loaded(Some("w"));
+    assert!(
+        with_profile.diagnostics.is_empty(),
+        "{:?}",
+        with_profile.diagnostics
+    );
+    assert_eq!(
+        with_profile.view["exclude_models"],
+        json!(["a/*", "n/*", "pw/*", "pn/*", "s/*"])
+    );
+}
+
+#[test]
+fn schema_accepts_exclude_models_in_every_section_container() {
+    use maho_config::schema::{Field, Rule, document_rule};
+    fn field<'a>(rule: &'a Rule, name: &str) -> &'a Field {
+        match rule {
+            Rule::Object(fields) => fields
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("field {name}")),
+            other => panic!("not an object rule: {other:?}"),
+        }
+    }
+    let root = document_rule();
+    let profile = match &field(root, "profiles").rule {
+        Rule::Map(body) => body.as_ref(),
+        other => panic!("profiles is not a map: {other:?}"),
+    };
+    // The places the published schema lists it: the top level, the three typed harness blocks, a
+    // profile body and the three typed harness blocks inside it.
+    let mut containers = vec![root, profile];
+    for block in ["[native]", "[senpi]", "[codex]"] {
+        containers.push(&field(root, block).rule);
+        containers.push(&field(profile, block).rule);
+    }
+    assert_eq!(containers.len(), 8);
+    for container in containers {
+        match &field(container, "exclude_models").rule {
+            Rule::Array(item) => assert!(matches!(item.as_ref(), Rule::Str { .. })),
+            other => panic!("exclude_models is not a list of strings: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn env_profile_applies() {
     let t = Tree::new();
     t.write(

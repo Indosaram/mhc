@@ -731,6 +731,10 @@ fn sections(include_gateway: bool) -> Vec<Field> {
             "comment_checker",
             obj(vec![d("enabled", Rule::Bool, json!(true))]),
         ),
+        // Delegated model choice skips `provider/model` references matching these patterns
+        // (`*` = any run of characters; task-integration.md §16). Accepted wherever a section is;
+        // the view holds the union of every layer's list (spec §9).
+        f("exclude_models", array(s())),
     ];
     if include_gateway {
         out.push(f("gateway", map(Rule::Any)));
@@ -767,9 +771,6 @@ fn root() -> Rule {
         f("profiles", map(profile_body())),
         f("_migrations", array(s())),
         f("legacy_migrations", map(Rule::Any)),
-        // Delegated model choice skips `provider/model` references matching these patterns
-        // (`*` = any run of characters; task-integration.md §16).
-        f("exclude_models", array(s())),
     ]);
     obj(fields)
 }
