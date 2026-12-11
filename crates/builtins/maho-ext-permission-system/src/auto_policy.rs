@@ -11,7 +11,7 @@ use crate::{
     auto_shell_segments::split_shell_segments,
     parsers::PermissionRequest,
 };
-use maho_ext_gpt_apply_patch::{
+use maho_apply_patch::{
     params::normalize_apply_patch_arguments, parser::parse_patch, types::ParsedPatch,
     workspace::resolve_patch_path,
 };

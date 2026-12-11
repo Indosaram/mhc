@@ -104,7 +104,7 @@ async fn authorize_tool_call(
                     .get("input")
                     .or_else(|| metadata.get("patchText"))?
                     .as_str()?;
-                maho_ext_gpt_apply_patch::text::extract_patched_paths(patch)
+                maho_apply_patch::text::extract_patched_paths(patch)
                     .into_iter()
                     .next()
                     .map(serde_json::Value::String)
