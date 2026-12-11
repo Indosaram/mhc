@@ -47,6 +47,23 @@ fn serve(
         };
         let method = message["method"].as_str().unwrap_or_default().to_owned();
         let _ = requests.send((method.clone(), message["params"].clone()));
+        if method == "fake.chordThenCrash" {
+            // The user presses the chord, the engine reports it, then the engine dies.
+            suspended.store(true, Ordering::SeqCst);
+            let changed =
+                json!({"jsonrpc": "2.0", "method": "stopPath.changed", "params": status(true)});
+            let _ = writeln!(output, "{changed}").and_then(|()| output.flush());
+            break;
+        }
+        if failing.contains(&format!("chord:{method}").as_str()) {
+            // The user presses the chord while this request runs; the engine reports it.
+            suspended.store(true, Ordering::SeqCst);
+            let changed =
+                json!({"jsonrpc": "2.0", "method": "stopPath.changed", "params": status(true)});
+            if writeln!(output, "{changed}").is_err() {
+                break;
+            }
+        }
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
@@ -162,6 +179,71 @@ fn turn_on(fixture: &mut Fixture) {
     assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
 }
 
+/// The fixture's desktop behind a session lock, as the `computer_actions` tool sees it.
+struct Shared {
+    desktop: Arc<Mutex<NativeDesktop>>,
+    engine: FakeEngine,
+    _dirs: [tempfile::TempDir; 2],
+}
+
+impl Fixture {
+    fn share(self) -> Shared {
+        Shared {
+            desktop: Arc::new(Mutex::new(self.desktop)),
+            engine: self.engine,
+            _dirs: [self.session_dir, self._engine_file],
+        }
+    }
+}
+
+fn same(desktop: &mut NativeDesktop) -> &mut NativeDesktop {
+    desktop
+}
+
+type CuaOutcome = Result<ToolResult, ToolError>;
+
+/// Starts a `computer_actions` call on its own thread; the receiver yields its outcome.
+fn spawn_cua(shared: &Shared, params: Value, signal: &AbortSignal) -> mpsc::Receiver<CuaOutcome> {
+    let (sender, outcome) = mpsc::channel();
+    let desktop = Arc::clone(&shared.desktop);
+    let signal = signal.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let _ = sender.send(runtime.block_on(run_cua(desktop, same, params, signal)));
+    });
+    outcome
+}
+
+fn cua(shared: &Shared, params: Value) -> ToolResult {
+    spawn_cua(shared, params, &AbortSignal::default())
+        .recv_timeout(WAIT)
+        .expect("computer_actions settles")
+        .expect("computer_actions result")
+}
+
+/// Waits until the fake engine receives `method`.
+fn wait_for(engine: &FakeEngine, method: &str) {
+    loop {
+        let (seen, _) = engine
+            .requests
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|_| panic!("the engine never received {method}"));
+        if seen == method {
+            return;
+        }
+    }
+}
+
+fn failed_index(result: &ToolResult) -> Option<&Value> {
+    result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("failedIndex"))
+}
+
 #[test]
 fn disabled_computer_use_explains_the_key_and_starts_nothing() {
     // Given computer.enabled is false
@@ -264,21 +346,20 @@ fn only_the_user_resumes_a_latched_stop() {
     ] {
         let _ = fixture.desktop.run(action, &params);
     }
-    let _ = fixture
-        .desktop
-        .run_cua(&json!({"action": "click", "x": 1, "y": 1}));
+    let shared = fixture.share();
+    cua(&shared, json!({"action": "click", "x": 1, "y": 1}));
     // Then no resume is ever sent
     assert!(
-        !fixture
+        !shared
             .engine
             .methods()
             .contains(&"stopPath.resume".to_owned())
     );
     // When the user runs /computer resume
-    let reply = fixture.desktop.command("resume", None);
+    let reply = lock(&shared.desktop).command("resume", None);
     // Then exactly one resume carries the session's token
     assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
-    let resumes: Vec<Value> = fixture
+    let resumes: Vec<Value> = shared
         .engine
         .drain()
         .into_iter()
@@ -301,6 +382,72 @@ fn a_stop_survives_off_and_on() {
     // Then input is still refused
     let refused = fixture.desktop.run("click", &json!({"x": 1, "y": 1}));
     assert_eq!(refused.err().as_deref(), Some(USER_STOPPED));
+}
+
+#[test]
+fn a_chord_stop_keeps_the_engine_session_open() {
+    // Given computer use is on and the user pressed the stop chord, which mhc has not asked about
+    let mut fixture = fixture(json!({}), &[]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    fixture.engine.suspended.store(true, Ordering::SeqCst);
+    // When the agent closes the engine session
+    let refused = fixture.desktop.run("close", &json!({}));
+    // Then the close is refused, the engine session stays open and input stays refused
+    assert_eq!(refused.err().as_deref(), Some(CLOSE_WHILE_STOPPED));
+    let clicked = fixture.desktop.run("click", &json!({"x": 1, "y": 1}));
+    assert_eq!(clicked.err().as_deref(), Some(USER_STOPPED));
+    let methods = fixture.engine.methods();
+    assert!(
+        !methods.contains(&"session.close".to_owned()),
+        "{methods:?}"
+    );
+    assert!(!methods.contains(&"click".to_owned()), "{methods:?}");
+    assert_eq!(fixture.engine.launches.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_chord_stop_survives_off_and_on() {
+    // Given the user pressed the stop chord, which mhc has not asked about, then turned computer
+    // use off
+    let mut fixture = fixture(json!({}), &[]);
+    turn_on(&mut fixture);
+    fixture.engine.suspended.store(true, Ordering::SeqCst);
+    fixture.desktop.command("off", None);
+    // When computer use is turned on again with a fresh engine that knows nothing of the stop
+    fixture.engine.suspended.store(false, Ordering::SeqCst);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    // Then input is still refused and no click reaches the engine
+    let refused = fixture.desktop.run("click", &json!({"x": 1, "y": 1}));
+    assert_eq!(refused.err().as_deref(), Some(USER_STOPPED));
+    assert!(!fixture.engine.methods().contains(&"click".to_owned()));
+}
+
+#[test]
+fn a_chord_stop_survives_an_engine_crash() {
+    // Given computer use is on and the engine reports a chord stop, then dies
+    let mut fixture = fixture(json!({}), &[]);
+    turn_on(&mut fixture);
+    let crashed = fixture.desktop.engine.as_mut().expect("engine").call(
+        "fake.chordThenCrash",
+        json!({}),
+        WAIT,
+    );
+    assert!(crashed.is_err());
+    fixture
+        .engine
+        .exited
+        .recv_timeout(WAIT)
+        .expect("engine exit");
+    fixture.engine.drain();
+    // When the agent clicks, which starts a fresh engine that knows nothing of the stop
+    fixture.engine.suspended.store(false, Ordering::SeqCst);
+    let refused = fixture.desktop.run("click", &json!({"x": 1, "y": 1}));
+    // Then the click is refused and never sent
+    assert_eq!(refused.err().as_deref(), Some(USER_STOPPED));
+    assert_eq!(fixture.engine.launches.load(Ordering::SeqCst), 2);
+    assert!(!fixture.engine.methods().contains(&"click".to_owned()));
 }
 
 #[test]
@@ -337,10 +484,12 @@ fn computer_actions_refuses_unused_fields_before_any_input() {
     assert!(fixture.desktop.cua_adapter());
     turn_on(&mut fixture);
     fixture.engine.drain();
+    let shared = fixture.share();
     // When a click carries a text field
-    let result = fixture
-        .desktop
-        .run_cua(&json!({"action": "click", "x": 1, "y": 1, "text": "a"}));
+    let result = cua(
+        &shared,
+        json!({"action": "click", "x": 1, "y": 1, "text": "a"}),
+    );
     // Then it fails with the invalid-arguments code and nothing reaches the engine
     assert_eq!(result.is_error, Some(true));
     assert_eq!(
@@ -350,7 +499,110 @@ fn computer_actions_refuses_unused_fields_before_any_input() {
             .and_then(|details| details.get("code")),
         Some(&json!(INVALID_ARGUMENTS))
     );
-    assert!(fixture.engine.drain().is_empty());
+    assert!(shared.engine.drain().is_empty());
+}
+
+#[test]
+fn computer_actions_caps_waits_and_batches() {
+    // Given the longest wait and the largest batch
+    let wait = |ms: u64| json!({"action": "wait", "ms": ms});
+    let batch = |steps: usize| json!({"action": "batch", "actions": vec![json!({"action": "move", "x": 1, "y": 1}); steps]});
+    // Then they are accepted, and one more is refused before any input
+    assert_eq!(validate_cua(&wait(MAX_WAIT_MS), false), Ok(()));
+    assert!(validate_cua(&wait(MAX_WAIT_MS + 1), false).is_err());
+    assert_eq!(validate_cua(&batch(MAX_BATCH_STEPS), false), Ok(()));
+    assert!(validate_cua(&batch(MAX_BATCH_STEPS + 1), false).is_err());
+}
+
+#[test]
+fn an_aborted_batch_sends_no_more_input() {
+    // Given a batch that clicks, waits as long as allowed, then moves
+    let mut fixture = fixture(json!({"cua_adapter": true}), &[]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    let shared = fixture.share();
+    let signal = AbortSignal::default();
+    let outcome = spawn_cua(
+        &shared,
+        json!({"action": "batch", "actions": [
+            {"action": "click", "x": 1, "y": 1},
+            {"action": "wait", "ms": MAX_WAIT_MS},
+            {"action": "move", "x": 2, "y": 2},
+        ]}),
+        &signal,
+    );
+    wait_for(&shared.engine, "click");
+    // When the call is aborted
+    signal.abort();
+    // Then it ends as aborted without waiting out the pause, and the move is never sent
+    let outcome = outcome.recv_timeout(WAIT).expect("the batch ends");
+    assert!(matches!(outcome, Err(ToolError::Aborted)), "{outcome:?}");
+    assert!(!shared.engine.methods().contains(&"moveMouse".to_owned()));
+}
+
+#[test]
+fn a_waiting_batch_leaves_computer_stop_usable() {
+    // Given a batch that clicks, waits as long as allowed, then moves
+    let mut fixture = fixture(json!({"cua_adapter": true}), &[]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    let shared = fixture.share();
+    let signal = AbortSignal::default();
+    let outcome = spawn_cua(
+        &shared,
+        json!({"action": "batch", "actions": [
+            {"action": "click", "x": 1, "y": 1},
+            {"action": "wait", "ms": MAX_WAIT_MS},
+            {"action": "move", "x": 2, "y": 2},
+        ]}),
+        &signal,
+    );
+    wait_for(&shared.engine, "click");
+    // When the user runs /computer stop while the batch is running
+    let (sender, replies) = mpsc::channel();
+    let desktop = Arc::clone(&shared.desktop);
+    std::thread::spawn(move || {
+        let _ = sender.send(lock(&desktop).command("stop", None));
+    });
+    // Then the command answers without waiting for the batch
+    let reply = replies
+        .recv_timeout(WAIT)
+        .expect("/computer stop answers during the wait");
+    assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
+    // And the batch ends without sending the move (at the next step, or on abort while waiting)
+    signal.abort();
+    let outcome = outcome.recv_timeout(WAIT).expect("the batch ends");
+    match &outcome {
+        Err(ToolError::Aborted) => {}
+        Ok(result) => assert_eq!(failed_index(result), Some(&json!(1)), "{result:?}"),
+        Err(error) => panic!("unexpected error: {error}"),
+    }
+    assert!(!shared.engine.methods().contains(&"moveMouse".to_owned()));
+}
+
+#[test]
+fn a_stop_during_a_batch_ends_it_before_the_next_step() {
+    // Given an engine on which the user presses the stop chord while a click runs
+    let mut fixture = fixture(json!({"cua_adapter": true}), &["chord:click"]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    let shared = fixture.share();
+    // When a batch clicks and then takes a screenshot
+    let result = cua(
+        &shared,
+        json!({"action": "batch", "actions": [
+            {"action": "click", "x": 1, "y": 1},
+            {"action": "screenshot"},
+        ]}),
+    );
+    // Then the batch fails at index 1 with the user-stopped error and captures nothing
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(failed_index(&result), Some(&json!(1)));
+    assert!(
+        matches!(result.content.first(), Some(ToolContent::Text { text, .. }) if text.contains(USER_STOPPED)),
+        "{result:?}"
+    );
+    assert!(!shared.engine.methods().contains(&"capture".to_owned()));
 }
 
 #[test]
@@ -359,24 +611,20 @@ fn a_batch_stops_at_the_first_failure() {
     let mut fixture = fixture(json!({"cua_adapter": true}), &["typeText"]);
     turn_on(&mut fixture);
     fixture.engine.drain();
+    let shared = fixture.share();
     // When a batch clicks, types, then moves
-    let result = fixture
-        .desktop
-        .run_cua(&json!({"action": "batch", "actions": [
+    let result = cua(
+        &shared,
+        json!({"action": "batch", "actions": [
             {"action": "click", "x": 1, "y": 1},
             {"action": "type", "text": "a"},
             {"action": "move", "x": 2, "y": 2},
-        ]}));
+        ]}),
+    );
     // Then index 1 is reported and the move is never sent
     assert_eq!(result.is_error, Some(true));
-    assert_eq!(
-        result
-            .details
-            .as_ref()
-            .and_then(|details| details.get("failedIndex")),
-        Some(&json!(1))
-    );
-    let methods = fixture.engine.methods();
+    assert_eq!(failed_index(&result), Some(&json!(1)));
+    let methods = shared.engine.methods();
     assert!(methods.contains(&"click".to_owned()));
     assert!(!methods.contains(&"moveMouse".to_owned()));
 }

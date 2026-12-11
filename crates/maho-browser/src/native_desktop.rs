@@ -16,7 +16,7 @@
 //! `/computer resume`; no tool path can resume a latched stop.
 use crate::extension::{Output, clip, number_param, str_param, string_list};
 use base64::Engine as _;
-use maho_ext_api::{ToolContent, ToolPermissionRequest, ToolResult};
+use maho_ext_api::{AbortSignal, ToolContent, ToolError, ToolPermissionRequest, ToolResult};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
@@ -37,6 +37,10 @@ pub const SUBCOMMANDS: [&str; 5] = ["on", "off", "status", "stop", "resume"];
 pub const USAGE: &str = "Usage: /computer on|off|status|stop|resume";
 /// Error code of a `computer_actions` call refused before any input.
 pub const INVALID_ARGUMENTS: &str = "COMPUTER_INVALID_ARGUMENTS";
+/// Longest `wait` step of `computer_actions`, in milliseconds.
+pub const MAX_WAIT_MS: u64 = 30_000;
+/// Most steps in one `computer_actions` batch.
+pub const MAX_BATCH_STEPS: usize = 50;
 /// `native` actions that only read; every other action is input (`exec`).
 pub const READ_ACTIONS: &[&str] = &[
     "screenshot",
@@ -53,6 +57,7 @@ pub const READ_ACTIONS: &[&str] = &[
 pub const USER_STOPPED: &str = "The user stopped computer input. Only the user can lift the stop (with /computer resume); wait for them instead of retrying or working around it.";
 const NOT_ON: &str =
     "Native computer use is not on. Ask the user to run /computer on; tools cannot turn it on.";
+const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the desktop engine session stays open. Only the user can lift the stop (with /computer resume); wait for them.";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -389,6 +394,8 @@ pub struct EngineClient {
     next_id: u64,
     child: Option<Child>,
     reader: Option<JoinHandle<()>>,
+    /// Disconnects when the reader thread has seen the end of the engine's output.
+    output_ended: mpsc::Receiver<()>,
     resume_token: String,
     capabilities: Value,
 }
@@ -398,9 +405,13 @@ impl EngineClient {
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let reader_inbox = Arc::clone(&inbox);
         let output = io.output;
+        let (ended_sender, output_ended) = mpsc::channel::<()>();
         let reader = std::thread::Builder::new()
             .name("computer-engine".into())
-            .spawn(move || read_loop(output, &reader_inbox))
+            .spawn(move || {
+                read_loop(output, &reader_inbox);
+                drop(ended_sender);
+            })
             .ok();
         Self {
             input: Some(io.input),
@@ -408,6 +419,7 @@ impl EngineClient {
             next_id: 0,
             child: io.child,
             reader,
+            output_ended,
             resume_token: String::new(),
             capabilities: Value::Null,
         }
@@ -482,7 +494,10 @@ impl EngineClient {
     fn finish(&mut self) -> Option<String> {
         // End of input makes a stdio engine exit.
         self.input = None;
-        let exit = self.child.take().map(reap);
+        let exit = self.child.take().map(|child| {
+            let ended = self.reader.is_some() && output_ends(&self.output_ended);
+            reap(child, ended)
+        });
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
@@ -496,24 +511,24 @@ impl Drop for EngineClient {
     }
 }
 
-/// Waits for an engine whose input is closed, killing it after a grace period.
-fn reap(mut child: Child) -> String {
-    let deadline = std::time::Instant::now() + CLOSE_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return describe_exit(status),
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                return child
-                    .wait()
-                    .map(describe_exit)
-                    .unwrap_or_else(|error| format!("unknown ({error})"));
-            }
-        }
+/// Whether the engine's output ends within the grace period (a stdio engine closes it on exit).
+fn output_ends(output_ended: &mpsc::Receiver<()>) -> bool {
+    matches!(
+        output_ended.recv_timeout(CLOSE_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    )
+}
+
+/// Collects the exit status of an engine whose input is closed; one whose output did not end in
+/// the grace period is killed first.
+fn reap(mut child: Child, output_ended: bool) -> String {
+    if !output_ended {
+        let _ = child.kill();
     }
+    child
+        .wait()
+        .map(describe_exit)
+        .unwrap_or_else(|error| format!("unknown ({error})"))
 }
 
 fn describe_exit(status: std::process::ExitStatus) -> String {
@@ -737,7 +752,28 @@ impl NativeDesktop {
         CommandReply::Info(text)
     }
 
+    /// Whether a stop is latched. A stop the engine reports (now, or earlier in a notification)
+    /// is copied into `user_stop` so it outlives the engine; when the engine cannot answer, the
+    /// last status it reported decides.
+    fn stop_latched(&mut self) -> bool {
+        if let Some(engine) = self.engine.as_mut() {
+            if !engine.exited()
+                && let Ok(status) = engine.call("stopPath.status", json!({}), CLOSE_TIMEOUT)
+            {
+                engine.set_stop(status);
+            }
+            if self.user_stop.is_none()
+                && let Some(status) = engine.stop_status().filter(is_suspended)
+            {
+                self.user_stop = Some(stop_reason(&status));
+            }
+        }
+        self.user_stop.is_some()
+    }
+
+    /// Ends the engine session, first carrying a stop it latched over into `user_stop`.
     fn close_engine(&mut self) {
+        self.stop_latched();
         if let Some(engine) = self.engine.take() {
             self.last_exit = engine.shutdown().or(self.last_exit.take());
         }
@@ -971,6 +1007,9 @@ impl NativeDesktop {
             return Err(NOT_ON.into());
         }
         if action == "close" {
+            if self.stop_latched() {
+                return Err(CLOSE_WHILE_STOPPED.into());
+            }
             self.close_engine();
             return Ok(text_output(
                 "Closed the desktop engine session. Computer use stays on; the next native action starts a new session.",
@@ -1003,63 +1042,31 @@ impl NativeDesktop {
         }
     }
 
-    /// Runs a `computer_actions` call.
-    pub fn run_cua(&mut self, params: &Value) -> ToolResult {
-        if let Err(message) = validate_cua(params, false) {
-            return cua_error(INVALID_ARGUMENTS, &message, None);
+    /// Between `computer_actions` steps: computer use is still on and no stop is latched (as far
+    /// as the engine already reported; no request is made).
+    fn cua_gate(&mut self) -> Result<(), String> {
+        if let Some(reason) = self.unavailable() {
+            return Err(reason);
         }
-        let action = params
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let steps: Vec<Value> = if action == "batch" {
-            params
-                .get("actions")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            vec![params.clone()]
-        };
-        let mut texts = Vec::new();
-        let mut image = None;
-        for (index, step) in steps.iter().enumerate() {
-            match self.cua_step(step) {
-                Ok(output) => {
-                    texts.push(output.text);
-                    if output.image_png.is_some() {
-                        image = output.image_png;
-                    }
-                }
-                Err(message) => {
-                    let index = (action == "batch").then_some(index);
-                    let message = match index {
-                        Some(index) => format!("action {index} failed: {message}"),
-                        None => message,
-                    };
-                    return cua_error("COMPUTER_ACTION_FAILED", &message, index);
-                }
-            }
+        if !self.on {
+            return Err(NOT_ON.into());
         }
-        if action == "batch"
-            && params.get("include_screenshot").and_then(Value::as_bool) == Some(true)
+        if self.user_stop.is_none()
+            && let Some(status) = self
+                .engine
+                .as_ref()
+                .and_then(EngineClient::stop_status)
+                .filter(is_suspended)
         {
-            match self.run("screenshot", &json!({})) {
-                Ok(output) => {
-                    texts.push(output.text);
-                    image = output.image_png;
-                }
-                Err(message) => return cua_error("COMPUTER_ACTION_FAILED", &message, None),
-            }
+            self.user_stop = Some(stop_reason(&status));
         }
-        Output {
-            text: texts.join("\n"),
-            image_png: image,
-            details: json!({"actions": steps.len()}),
+        if self.user_stop.is_some() {
+            return Err(USER_STOPPED.into());
         }
-        .into_result()
+        Ok(())
     }
 
+    /// One `computer_actions` step other than `wait` (the driver waits without the lock).
     fn cua_step(&mut self, step: &Value) -> Result<Output, String> {
         let action = step
             .get("action")
@@ -1071,11 +1078,6 @@ impl NativeDesktop {
             native.insert("timeout".into(), timeout.clone());
         }
         let native_action = match action {
-            "wait" => {
-                let ms = step.get("ms").and_then(Value::as_u64).unwrap_or(0);
-                std::thread::sleep(Duration::from_millis(ms));
-                return self.after_cua(step, text_output(format!("Waited {ms} ms")));
-            }
             "click" | "double_click" | "move" => {
                 native.insert("x".into(), number("x"));
                 native.insert("y".into(), number("y"));
@@ -1116,7 +1118,8 @@ impl NativeDesktop {
                 native.insert("chord_keys".into(), json!(keys));
                 "key"
             }
-            _ => "screenshot",
+            "screenshot" => "screenshot",
+            other => return Err(format!("unknown computer_actions step {other:?}")),
         };
         let output = self.run(native_action, &Value::Object(native))?;
         self.after_cua(step, output)
@@ -1143,6 +1146,132 @@ impl NativeDesktop {
         self.close_engine();
         self.set_on(false);
     }
+}
+
+/// Runs `job` on the desktop inside `shared` on a blocking thread, holding the lock only for it.
+async fn with_desktop<T, R>(
+    shared: &Arc<Mutex<T>>,
+    desktop: fn(&mut T) -> &mut NativeDesktop,
+    job: impl FnOnce(&mut NativeDesktop) -> R + Send + 'static,
+) -> Result<R, ToolError>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+{
+    let shared = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || {
+        let mut guard = lock(&shared);
+        job(desktop(&mut *guard))
+    })
+    .await
+    .map_err(|error| ToolError::Message(format!("computer_actions task failed: {error}")))
+}
+
+/// Runs a `computer_actions` call on the desktop inside `shared` (`desktop` picks it out).
+///
+/// The lock is held for one step at a time and never while a `wait` sleeps, so `/computer stop`,
+/// `off` and `status` and session shutdown are not held up by a batch. Before every step the
+/// call ends when `signal` is aborted; from the second step on it also ends when computer use was
+/// turned off or the user latched a stop.
+pub async fn run_cua<T: Send + 'static>(
+    shared: Arc<Mutex<T>>,
+    desktop: fn(&mut T) -> &mut NativeDesktop,
+    params: Value,
+    signal: AbortSignal,
+) -> Result<ToolResult, ToolError> {
+    if let Err(message) = validate_cua(&params, false) {
+        return Ok(cua_error(INVALID_ARGUMENTS, &message, None));
+    }
+    let batch = params.get("action").and_then(Value::as_str) == Some("batch");
+    let steps: Vec<Value> = if batch {
+        params
+            .get("actions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        vec![params.clone()]
+    };
+    let failed = |index: usize, message: String| {
+        let index = batch.then_some(index);
+        let message = match index {
+            Some(index) => format!("action {index} failed: {message}"),
+            None => message,
+        };
+        cua_error("COMPUTER_ACTION_FAILED", &message, index)
+    };
+    let mut texts = Vec::new();
+    let mut image = None;
+    for (index, step) in steps.iter().enumerate() {
+        signal.check()?;
+        let wait = step.get("action").and_then(Value::as_str) == Some("wait");
+        let first = step.clone();
+        let started = with_desktop(
+            &shared,
+            desktop,
+            move |native: &mut NativeDesktop| -> Result<Option<Output>, String> {
+                if index > 0 {
+                    native.cua_gate()?;
+                }
+                if wait {
+                    Ok(None)
+                } else {
+                    native.cua_step(&first).map(Some)
+                }
+            },
+        )
+        .await?;
+        let outcome = match started {
+            Ok(Some(output)) => Ok(output),
+            Ok(None) => {
+                let ms = step.get("ms").and_then(Value::as_u64).unwrap_or(0);
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+                    () = signal.cancelled() => return Err(ToolError::Aborted),
+                }
+                let waited = text_output(format!("Waited {ms} ms"));
+                let step = step.clone();
+                with_desktop(&shared, desktop, move |native| {
+                    native.after_cua(&step, waited)
+                })
+                .await?
+            }
+            Err(message) => Err(message),
+        };
+        match outcome {
+            Ok(output) => {
+                texts.push(output.text);
+                if output.image_png.is_some() {
+                    image = output.image_png;
+                }
+            }
+            Err(message) => return Ok(failed(index, message)),
+        }
+    }
+    if batch && params.get("include_screenshot").and_then(Value::as_bool) == Some(true) {
+        signal.check()?;
+        let shot = with_desktop(&shared, desktop, |native| {
+            native.run("screenshot", &json!({}))
+        })
+        .await?;
+        match shot {
+            Ok(output) => {
+                texts.push(output.text);
+                image = output.image_png;
+            }
+            Err(message) => return Ok(cua_error("COMPUTER_ACTION_FAILED", &message, None)),
+        }
+    }
+    Ok(Output {
+        text: texts.join("\n"),
+        image_png: image,
+        details: json!({"actions": steps.len()}),
+    }
+    .into_result())
+}
+
+fn is_suspended(status: &Value) -> bool {
+    status.get("suspended").and_then(Value::as_bool) == Some(true)
 }
 
 fn stop_reason(status: &Value) -> String {
@@ -1625,6 +1754,20 @@ pub fn validate_cua(params: &Value, nested: bool) -> Result<(), String> {
     }
     if action == "scroll" && !object.contains_key("scroll_x") && !object.contains_key("scroll_y") {
         return Err("`scroll` needs `scroll_x` or `scroll_y`".into());
+    }
+    if object
+        .get("ms")
+        .and_then(Value::as_u64)
+        .is_some_and(|ms| ms > MAX_WAIT_MS)
+    {
+        return Err(format!("`ms` is at most {MAX_WAIT_MS} per wait"));
+    }
+    if object
+        .get("actions")
+        .and_then(Value::as_array)
+        .is_some_and(|actions| actions.len() > MAX_BATCH_STEPS)
+    {
+        return Err(format!("a batch holds at most {MAX_BATCH_STEPS} actions"));
     }
     if action == "batch"
         && let Some(actions) = object.get("actions").and_then(Value::as_array)
