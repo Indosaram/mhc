@@ -72,7 +72,7 @@ pub fn evaluate(root: &Path, now_ms: i64) -> Option<Proposal> {
     match read_snapshot(root) {
         Snapshot::Missing => {
             let coverage = coverage(root);
-            coverage.has_gap().then(|| Proposal {
+            coverage.has_gap().then_some(Proposal {
                 trigger: Trigger::CoverageGap,
                 coverage: Some(coverage),
                 drift: DriftReport::None,
