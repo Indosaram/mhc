@@ -1008,29 +1008,39 @@ impl TaskManager {
             () = released(self.hold.subscribe()) => {}
             () = cancel.cancelled() => {}
         }
-        let permit = match &self.slots {
-            Some(slots) => {
-                let slots = Arc::clone(slots);
-                tokio::select! {
-                    permit = slots.acquire_owned() => permit.ok(),
-                    () = cancel.cancelled() => None,
-                }
-            }
-            None => None,
-        };
-        // Process-wide, per-provider and per-model bounds (task-integration.md §16), always taken
-        // in the same order so two runs never wait on each other's pools.
+        // Provider and model bounds first, then this manager's slot and the process-wide bound
+        // (task-integration.md §16): a run waiting on a busy provider holds no slot or global
+        // permit another provider's run could use, and every run takes them in this one order.
         let mut pools = Vec::new();
         for pool in crate::limits::pools_for(&self.options.settings, record.model.as_deref()) {
             if cancel.is_cancelled() {
                 break;
             }
             tokio::select! {
-                permit = pool.acquire_owned() => pools.extend(permit.ok()),
+                permit = pool.acquire() => pools.extend(permit),
+                () = cancel.cancelled() => {}
+            }
+        }
+        let permit = match &self.slots {
+            Some(slots) if !cancel.is_cancelled() => {
+                let slots = Arc::clone(slots);
+                tokio::select! {
+                    permit = slots.acquire_owned() => permit.ok(),
+                    () = cancel.cancelled() => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(global) = crate::limits::global_pool(&self.options.settings)
+            && !cancel.is_cancelled()
+        {
+            tokio::select! {
+                permit = global.acquire() => pools.extend(permit),
                 () = cancel.cancelled() => {}
             }
         }
         if cancel.is_cancelled() {
+            drop(permit);
             drop(pools);
             let settled = self.finish(
                 record,
@@ -2046,6 +2056,62 @@ mod tests {
         let record = manager.get("Job").expect("record");
         assert_eq!(record.status, TaskStatus::Cancelled);
         assert_eq!(record.pid, Some(42));
+    }
+
+    /// RevTask #3: a run queued on a busy provider holds no manager slot, so a run of another
+    /// provider starts on the free slot.
+    #[tokio::test]
+    async fn provider_wait_does_not_hold_a_slot() {
+        // Given two slots and provider `order-x` bounded to one run, with one `order-x` run going.
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(FakeRunner::default());
+        let manager = TaskManager::new(TaskManagerOptions {
+            state: StateDir::new(dir.path().join("state")),
+            settings: TaskSettings {
+                concurrency: 2,
+                global_concurrency: 0,
+                provider_concurrency: [("order-x".to_owned(), 1)].into(),
+                ..TaskSettings::default()
+            },
+            runner: Arc::clone(&runner) as Arc<dyn TaskRunner>,
+            isolation: None,
+            observers: Vec::new(),
+            hooks: HookChain::default(),
+            depth: 0,
+        });
+        let job = |name: &str, model: &str| {
+            let mut req = request(dir.path(), "wait", true);
+            req.name = Some(name.to_owned());
+            req.choice.model = Some(model.to_owned());
+            req
+        };
+        manager.start(job("X1", "order-x/a")).expect("start");
+        let bounded = Duration::from_secs(10);
+        tokio::time::timeout(bounded, runner.started.acquire())
+            .await
+            .expect("first run starts")
+            .expect("permit")
+            .forget();
+        // When a second `order-x` run is queued before an `order-y` run.
+        manager.start(job("X2", "order-x/b")).expect("start");
+        manager.start(job("Y1", "order-y/a")).expect("start");
+        // Then the `order-y` run starts on the second slot.
+        tokio::time::timeout(bounded, runner.started.acquire())
+            .await
+            .expect("the other provider's run starts")
+            .expect("permit")
+            .forget();
+        let models: Vec<Option<String>> = lock(&runner.specs)
+            .iter()
+            .map(|spec| spec.model.clone())
+            .collect();
+        assert_eq!(
+            models,
+            [Some("order-x/a".to_owned()), Some("order-y/a".to_owned())]
+        );
+        for id in ["X1", "X2", "Y1"] {
+            manager.cancel(id);
+        }
     }
 
     /// RevTask #2: a re-attached foreground run counts as background work while it runs, and its
