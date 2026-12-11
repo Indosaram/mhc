@@ -59,6 +59,12 @@ else, including the instruction text of `agents.<name>.prompt`, `agents.<name>.p
 program, destination, credential or safety control. Model references (`model`, `models`) only pick
 among the providers you have already configured.
 
+A project's `.omo/codemode.json` follows the same rule for `environments` (where the eval kernel's
+managed packages live, which installer provisions them and whether it does so by itself) and
+`isolation` (how the kernel is isolated). Those come only from `~/.omo/agent/codemode.json`, also in
+a project whose own `codemode.json` replaces the rest of your settings, and a notice at session
+start names what was dropped.
+
 ## MCP servers declared by a skill
 
 In a skill's `mcp.json` sidecar or `SKILL.md` frontmatter, `timeout` sets the deadline

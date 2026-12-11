@@ -196,6 +196,16 @@ pub fn register_with_loop_remote(
                 )
                 .await
                 .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                extension::runtime_factory::report_settings_problems(
+                    context.has_ui,
+                    &|line| {
+                        context
+                            .ui
+                            .notify(line, maho_ext_api::NotificationType::Warning)
+                    },
+                    &maho_ext_api::diagnostic,
+                    &prepared.warnings,
+                );
                 prepared.settings.env_passthrough = options.env_passthrough.clone();
                 prepared.settings.foreground_window_seconds =
                     config::settings::resolve_foreground_window_seconds(

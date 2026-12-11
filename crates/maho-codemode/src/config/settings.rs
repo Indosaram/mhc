@@ -135,71 +135,152 @@ pub struct LoadedCodemodeSettings {
     pub warnings: Vec<String>,
 }
 
+/// The sections only the user's own `codemode.json` (`~/.omo/agent/codemode.json`) may set: where the
+/// JavaScript kernel's managed environment lives, whether it provisions itself and with which
+/// installer (`environments`: `managedRoot`, `autoProvision`, `js.installer`), and how the kernel is
+/// isolated (`isolation.js`). A project file is written by whoever wrote the repository, so it may
+/// not choose a path, a program or a safety setting: what it sets here is dropped with one warning,
+/// and the user's file supplies these sections even though a project file replaces the rest.
+// SAFETY-DIVERGENCE(packages/senpi-codemode/src/config/project-trust.ts): upstream lets a project file
+// set every setting except `languages.pyInterpreter`, which only a trusted project may name; mhc never
+// lets a project file choose the managed environment's location, its installer, its auto-provisioning
+// or the kernel's isolation, whatever the trust decision, and applies the user's values instead.
+pub const USER_ONLY_SETTINGS: &[&str] = &["environments", "isolation"];
+
 pub async fn load_codemode_settings(
     cwd: &Path,
     home_dir: &Path,
 ) -> Result<LoadedCodemodeSettings, std::io::Error> {
     // The native user configuration home is .omo; project artifacts remain .omo.
-    let candidates = [
-        cwd.join(".omo/codemode.json"),
-        home_dir.join(".omo/agent/codemode.json"),
-    ];
-    for candidate in candidates {
-        if tokio::fs::metadata(&candidate).await.is_err() {
-            continue;
+    let project_file = cwd.join(".omo/codemode.json");
+    let user_file = home_dir.join(".omo/agent/codemode.json");
+    let Some(mut loaded) = read_settings_file(&project_file, Some(&user_file)).await? else {
+        return Ok(read_settings_file(&user_file, None)
+            .await?
+            .unwrap_or_else(|| LoadedCodemodeSettings {
+                settings: CodemodeSettings::default(),
+                source: None,
+                warnings: Vec::new(),
+            }));
+    };
+    // The project's file replaces the user's, but what only the user may set still comes from it.
+    match read_settings_file(&user_file, None).await {
+        Ok(Some(user)) => {
+            loaded.settings.environments = user.settings.environments;
+            loaded.settings.isolation = user.settings.isolation;
+            loaded.warnings.extend(user.warnings);
         }
-        let raw = tokio::fs::read_to_string(&candidate).await?;
-        let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-            Ok(value) => value,
-            Err(error) => {
-                return Ok(LoadedCodemodeSettings {
-                    settings: CodemodeSettings::default(),
-                    source: Some(candidate.clone()),
-                    warnings: vec![format!(
-                        "Invalid JSON in {}: {error}. Falling back to codemode defaults.",
-                        candidate.display()
-                    )],
-                });
-            }
-        };
-        let known = super::unknown_settings::without_unknown_top_level_keys(
-            parsed,
-            &known_setting_keys(),
-            &candidate,
-        );
-        let settings = serde_json::from_value::<CodemodeSettings>(known.value)
-            .ok()
-            .filter(valid_settings);
-        let mut warnings = known.warnings;
-        if let Some(settings) = &settings {
-            warnings.extend(
-                super::memory_settings::validated_memory_settings(settings.memory.as_ref()).1,
-            );
-        }
-        return Ok(match settings {
-            Some(settings) => LoadedCodemodeSettings {
-                settings,
-                source: Some(candidate),
-                warnings,
-            },
-            None => {
-                warnings.push(format!(
-                    "Invalid codemode settings in {}. Falling back to codemode defaults.",
-                    candidate.display()
-                ));
-                LoadedCodemodeSettings {
-                    settings: CodemodeSettings::default(),
-                    source: Some(candidate.clone()),
-                    warnings,
-                }
-            }
-        });
+        Ok(None) => {}
+        Err(error) => loaded.warnings.push(format!(
+            "Cannot read {}: {error}. Its {} settings are not applied.",
+            user_file.display(),
+            USER_ONLY_SETTINGS.join(" and ")
+        )),
     }
-    Ok(LoadedCodemodeSettings {
-        settings: CodemodeSettings::default(),
-        source: None,
-        warnings: Vec::new(),
-    })
+    Ok(loaded)
+}
+
+/// The settings of one `codemode.json`, or `None` when there is no such file. `user_file` is given
+/// for a project's file, whose [`USER_ONLY_SETTINGS`] are dropped before the rest is read.
+async fn read_settings_file(
+    candidate: &Path,
+    user_file: Option<&Path>,
+) -> Result<Option<LoadedCodemodeSettings>, std::io::Error> {
+    if tokio::fs::metadata(candidate).await.is_err() {
+        return Ok(None);
+    }
+    let raw = tokio::fs::read_to_string(candidate).await?;
+    let mut parsed: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(Some(LoadedCodemodeSettings {
+                settings: CodemodeSettings::default(),
+                source: Some(candidate.to_path_buf()),
+                warnings: vec![format!(
+                    "Invalid JSON in {}: {error}. Falling back to codemode defaults.",
+                    candidate.display()
+                )],
+            }));
+        }
+    };
+    let mut warnings = Vec::new();
+    if let Some(user_file) = user_file {
+        warnings.extend(without_user_only_settings(
+            &mut parsed,
+            candidate,
+            user_file,
+        ));
+    }
+    let known = super::unknown_settings::without_unknown_top_level_keys(
+        parsed,
+        &known_setting_keys(),
+        candidate,
+    );
+    warnings.extend(known.warnings);
+    let settings = serde_json::from_value::<CodemodeSettings>(known.value)
+        .ok()
+        .filter(valid_settings);
+    if let Some(settings) = &settings {
+        warnings
+            .extend(super::memory_settings::validated_memory_settings(settings.memory.as_ref()).1);
+    }
+    Ok(Some(match settings {
+        Some(settings) => LoadedCodemodeSettings {
+            settings,
+            source: Some(candidate.to_path_buf()),
+            warnings,
+        },
+        None => {
+            warnings.push(format!(
+                "Invalid codemode settings in {}. Falling back to codemode defaults.",
+                candidate.display()
+            ));
+            LoadedCodemodeSettings {
+                settings: CodemodeSettings::default(),
+                source: Some(candidate.to_path_buf()),
+                warnings,
+            }
+        }
+    }))
+}
+
+/// Removes the [`USER_ONLY_SETTINGS`] from a project file's parsed settings; the one warning it
+/// returns names each setting the file had set there.
+fn without_user_only_settings(
+    parsed: &mut serde_json::Value,
+    project_file: &Path,
+    user_file: &Path,
+) -> Vec<String> {
+    let serde_json::Value::Object(object) = parsed else {
+        return Vec::new();
+    };
+    let mut dropped = Vec::new();
+    for section in USER_ONLY_SETTINGS {
+        if let Some(value) = object.remove(*section) {
+            setting_names(section, &value, &mut dropped);
+        }
+    }
+    if dropped.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "Codemode setting(s) {} in {} are ignored; only the user's {} may set them.",
+        dropped.join(", "),
+        project_file.display(),
+        user_file.display()
+    )]
+}
+
+/// The dotted names of the settings `value` holds under `prefix`.
+fn setting_names(prefix: &str, value: &serde_json::Value, names: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for (key, child) in object {
+                setting_names(&format!("{prefix}.{key}"), child, names);
+            }
+        }
+        _ => names.push(prefix.to_owned()),
+    }
 }
 
 /// The top-level keys `CodemodeSettings` accepts (upstream `codemodeSettingsSchema.properties`).

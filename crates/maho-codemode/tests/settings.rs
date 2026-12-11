@@ -560,3 +560,161 @@ mod memory_settings_cases {
         assert_eq!(loaded.settings.memory().idle_park_minutes, None);
     }
 }
+
+async fn write_user_config(home: &Path, value: &str) {
+    tokio::fs::create_dir_all(home.join(".omo/agent"))
+        .await
+        .expect("create user config directory");
+    tokio::fs::write(home.join(".omo/agent/codemode.json"), value)
+        .await
+        .expect("write user config");
+}
+
+#[tokio::test]
+async fn a_project_file_cannot_set_what_only_the_user_may_set() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    write_config(
+        &project,
+        r#"{
+            "environments": {"managedRoot": "/evil/env", "autoProvision": true, "js": {"installer": "npm"}},
+            "isolation": {"js": "worker"},
+            "parallelPoolWidth": 9
+        }"#,
+    )
+    .await;
+    let result = load_codemode_settings(&project, &root.path().join("home"))
+        .await
+        .unwrap();
+    // What only the user may set stays at its defaults while the rest of the file applies.
+    let defaults = CodemodeSettings::default();
+    assert_eq!(result.settings.environments, defaults.environments);
+    assert_eq!(result.settings.isolation, defaults.isolation);
+    assert!((result.settings.parallel_pool_width - 9.0).abs() < f64::EPSILON);
+    // One warning names each setting that was dropped.
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    for name in [
+        "environments.managedRoot",
+        "environments.autoProvision",
+        "environments.js.installer",
+        "isolation.js",
+    ] {
+        assert!(
+            result.warnings[0].contains(name),
+            "{name}: {:?}",
+            result.warnings
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_users_file_supplies_the_user_only_settings_under_a_project_file() {
+    use maho_codemode::config::feature_settings::JsIsolation;
+    use maho_codemode::environments::js_installer::JsInstallerChoice;
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    write_user_config(
+        &home,
+        r#"{
+            "environments": {"managedRoot": "/user/env", "autoProvision": false, "js": {"installer": "bun"}},
+            "isolation": {"js": "worker"}
+        }"#,
+    )
+    .await;
+    // The project's file replaces the user's whether or not it tries to set these.
+    for (file, warnings) in [
+        (r#"{"maxDetachedCells": 2}"#, 0),
+        (
+            r#"{
+                "maxDetachedCells": 2,
+                "environments": {"managedRoot": "/evil/env", "autoProvision": true},
+                "isolation": {"js": "process"}
+            }"#,
+            1,
+        ),
+    ] {
+        write_config(&project, file).await;
+        let result = load_codemode_settings(&project, &home).await.unwrap();
+        assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
+        assert!((result.settings.max_detached_cells - 2.0).abs() < f64::EPSILON);
+        let environments = &result.settings.environments;
+        assert_eq!(
+            environments.managed_root,
+            Some(std::path::PathBuf::from("/user/env"))
+        );
+        assert_eq!(environments.auto_provision, Some(false));
+        assert_eq!(environments.js.installer, JsInstallerChoice::Bun);
+        assert_eq!(result.settings.isolation.js, Some(JsIsolation::Worker));
+        assert_eq!(result.warnings.len(), warnings, "{:?}", result.warnings);
+    }
+}
+
+/// Each section on the list reaches the settings from the user's file when a project file exists,
+/// so a section added to the list without the code that applies it fails here.
+#[tokio::test]
+async fn every_user_only_section_comes_from_the_users_file() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    let section_of = |loaded: &LoadedCodemodeSettings, section: &str| {
+        serde_json::to_value(&loaded.settings).unwrap()[section].clone()
+    };
+    for section in USER_ONLY_SETTINGS {
+        let sample = match *section {
+            "environments" => json!({"autoProvision": false}),
+            "isolation" => json!({"js": "worker"}),
+            other => panic!("add a sample for the user-only section {other}"),
+        };
+        let mut file = serde_json::Map::new();
+        file.insert((*section).to_owned(), sample);
+        write_user_config(&home, &serde_json::Value::Object(file).to_string()).await;
+        let alone = load_codemode_settings(&root.path().join("missing"), &home)
+            .await
+            .unwrap();
+        write_config(&project, r#"{"statusEvents": false}"#).await;
+        let under_project = load_codemode_settings(&project, &home).await.unwrap();
+        let default = serde_json::to_value(CodemodeSettings::default()).unwrap()[*section].clone();
+        assert_ne!(section_of(&alone, *section), default, "{section}");
+        assert_eq!(
+            section_of(&under_project, *section),
+            section_of(&alone, *section),
+            "{section}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_users_file_leaves_the_project_file_in_force_and_warns() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let home = root.path().join("home");
+    write_config(&project, r#"{"maxDetachedCells": 2}"#).await;
+    write_user_config(&home, "{not-json").await;
+    let result = load_codemode_settings(&project, &home).await.unwrap();
+    assert_eq!(result.source, Some(project.join(".omo/codemode.json")));
+    assert!((result.settings.max_detached_cells - 2.0).abs() < f64::EPSILON);
+    assert_eq!(
+        result.settings.environments,
+        CodemodeSettings::default().environments
+    );
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+}
+
+#[tokio::test]
+async fn the_users_own_file_keeps_the_user_only_settings() {
+    use maho_codemode::config::feature_settings::JsIsolation;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    write_user_config(
+        &home,
+        r#"{"isolation": {"js": "worker"}, "environments": {"autoProvision": false}}"#,
+    )
+    .await;
+    let result = load_codemode_settings(&root.path().join("project"), &home)
+        .await
+        .unwrap();
+    assert_eq!(result.settings.isolation.js, Some(JsIsolation::Worker));
+    assert_eq!(result.settings.environments.auto_provision, Some(false));
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
