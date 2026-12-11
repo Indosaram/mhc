@@ -1,4 +1,4 @@
-//! Shared pool of started language servers keyed by workspace root + server id.
+//! Shared pool of started language servers keyed by workspace root, server id and project trust.
 use crate::client::{ClientTimings, LspClient};
 use crate::config::ResolvedServer;
 use crate::error::LspError;
@@ -68,6 +68,19 @@ impl Default for LspManagerOptions {
 
 type InitState = Option<Result<Arc<LspClient>, LspError>>;
 
+/// Workspace root, server id and the trusted project the server was resolved for. A server
+/// started for a trusted project (its PATH and project settings) is never handed to a caller
+/// resolving for an untrusted one, or for another trusted project.
+type PoolKey = (PathBuf, String, Option<PathBuf>);
+
+fn pool_key(root: &Path, server: &ResolvedServer) -> PoolKey {
+    (
+        root.to_path_buf(),
+        server.id.clone(),
+        server.trusted_project.clone(),
+    )
+}
+
 struct Slot {
     client: Arc<LspClient>,
     ready: watch::Receiver<InitState>,
@@ -83,6 +96,8 @@ struct Slot {
 pub struct ClientSnapshot {
     pub root: PathBuf,
     pub server_id: String,
+    /// The trusted project the server was resolved for (`None` = untrusted).
+    pub trusted_project: Option<PathBuf>,
     pub ref_count: usize,
     pub pending_waiters: usize,
     pub idle_for: Duration,
@@ -95,7 +110,7 @@ pub struct ClientSnapshot {
 /// Starts each (root, server) once, shares it between callers and stops it when idle.
 pub struct LspManager {
     options: LspManagerOptions,
-    slots: Mutex<HashMap<(PathBuf, String), Slot>>,
+    slots: Mutex<HashMap<PoolKey, Slot>>,
     reaper_started: Mutex<bool>,
     disposed: Mutex<bool>,
     me: Weak<LspManager>,
@@ -220,7 +235,7 @@ impl LspManager {
                 return Err(LspError::Other("LspManager has been disposed".to_owned()));
             }
             self.ensure_reaper();
-            let key = (root.to_path_buf(), server.id.clone());
+            let key = pool_key(root, server);
             let mut ready = {
                 let mut slots = lock(&self.slots);
                 let now = Instant::now();
@@ -300,8 +315,8 @@ impl LspManager {
         )))
     }
 
-    pub fn release_client(&self, root: &Path, server_id: &str) {
-        if let Some(slot) = lock(&self.slots).get_mut(&(root.to_path_buf(), server_id.to_owned()))
+    pub fn release_client(&self, root: &Path, server: &ResolvedServer) {
+        if let Some(slot) = lock(&self.slots).get_mut(&pool_key(root, server))
             && slot.ref_count > 0
         {
             slot.ref_count -= 1;
@@ -310,8 +325,13 @@ impl LspManager {
     }
 
     /// Drops the pooled client (only if it is still `client` when given) and stops it.
-    pub fn invalidate_client(&self, root: &Path, server_id: &str, client: Option<&Arc<LspClient>>) {
-        let key = (root.to_path_buf(), server_id.to_owned());
+    pub fn invalidate_client(
+        &self,
+        root: &Path,
+        server: &ResolvedServer,
+        client: Option<&Arc<LspClient>>,
+    ) {
+        let key = pool_key(root, server);
         let mut slots = lock(&self.slots);
         let matches = slots
             .get(&key)
@@ -327,7 +347,7 @@ impl LspManager {
             return;
         }
         self.ensure_reaper();
-        let key = (root.to_path_buf(), server.id.clone());
+        let key = pool_key(root, server);
         let mut slots = lock(&self.slots);
         if slots.contains_key(&key) {
             return;
@@ -376,9 +396,9 @@ impl LspManager {
         });
     }
 
-    pub fn is_server_initializing(&self, root: &Path, server_id: &str) -> bool {
+    pub fn is_server_initializing(&self, root: &Path, server: &ResolvedServer) -> bool {
         lock(&self.slots)
-            .get(&(root.to_path_buf(), server_id.to_owned()))
+            .get(&pool_key(root, server))
             .is_some_and(|slot| slot.init_started.is_some() && slot.ready.borrow().is_none())
     }
 
@@ -386,11 +406,12 @@ impl LspManager {
         let now = Instant::now();
         let mut rows: Vec<ClientSnapshot> = lock(&self.slots)
             .iter()
-            .map(|((root, server_id), slot)| {
+            .map(|((root, server_id, trusted_project), slot)| {
                 let initializing = slot.ready.borrow().is_none();
                 ClientSnapshot {
                     root: root.clone(),
                     server_id: server_id.clone(),
+                    trusted_project: trusted_project.clone(),
                     ref_count: slot.ref_count,
                     pending_waiters: slot.waiters,
                     idle_for: now.duration_since(slot.last_used),
