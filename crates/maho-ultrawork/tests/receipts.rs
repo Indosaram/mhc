@@ -109,22 +109,43 @@ fn required_claim_vectors_classify_as_specified() {
 
 #[test]
 fn absence_of_failure_and_korean_phrasing_are_claims() {
-    assert_eq!(classify_claims("There are no type errors.")[0].kind, ClaimKind::Typecheck);
-    assert_eq!(classify_claims("테스트 모두 통과했습니다.")[0].kind, ClaimKind::Test);
+    assert_eq!(
+        classify_claims("There are no type errors.")[0].kind,
+        ClaimKind::Typecheck
+    );
+    assert_eq!(
+        classify_claims("테스트 모두 통과했습니다.")[0].kind,
+        ClaimKind::Test
+    );
     let reported = classify_claims("142 passed, 0 failed in the test run.");
     assert!(reported[0].reported);
 }
 
 #[test]
 fn commands_map_to_check_kinds_through_wrappers() {
-    assert_eq!(classify_command("cargo nextest run -p x"), Some(CheckKind::Test));
-    assert_eq!(classify_command("env RUST_LOG=1 cargo clippy"), Some(CheckKind::Lint));
-    assert_eq!(classify_command("bash -c 'cargo check'"), Some(CheckKind::Typecheck));
-    assert_eq!(classify_command("cd crates && npm run build"), Some(CheckKind::Build));
+    assert_eq!(
+        classify_command("cargo nextest run -p x"),
+        Some(CheckKind::Test)
+    );
+    assert_eq!(
+        classify_command("env RUST_LOG=1 cargo clippy"),
+        Some(CheckKind::Lint)
+    );
+    assert_eq!(
+        classify_command("bash -c 'cargo check'"),
+        Some(CheckKind::Typecheck)
+    );
+    assert_eq!(
+        classify_command("cd crates && npm run build"),
+        Some(CheckKind::Build)
+    );
     assert_eq!(classify_command("uv run pytest -q"), Some(CheckKind::Test));
     assert_eq!(classify_command("ls -la"), Some(CheckKind::Run));
     assert_eq!(classify_outcome(Some(0), "12 passed"), Outcome::Passed);
-    assert_eq!(classify_outcome(Some(0), "3 failed, 9 passed"), Outcome::Failed);
+    assert_eq!(
+        classify_outcome(Some(0), "3 failed, 9 passed"),
+        Outcome::Failed
+    );
     assert_eq!(classify_outcome(None, "hello"), Outcome::Unknown);
 }
 
@@ -255,9 +276,18 @@ fn gate_reviewers_get_one_flag_block_and_others_none() {
         {"category": "quick", "task": "rename a file"}
     ]});
     assert!(add_gate_block(&mut batch, &block));
-    assert!(batch["tasks"][0]["task"].as_str().expect("task").contains("<claim-receipt-flags>"));
+    assert!(
+        batch["tasks"][0]["task"]
+            .as_str()
+            .expect("task")
+            .contains("<claim-receipt-flags>")
+    );
     assert_eq!(batch["tasks"][1]["task"], "rename a file");
-    assert!(is_gate_review_task(None, None, "Please run the Gate Review now"));
+    assert!(is_gate_review_task(
+        None,
+        None,
+        "Please run the Gate Review now"
+    ));
 }
 
 #[test]

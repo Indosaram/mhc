@@ -7,14 +7,14 @@ mod evidence;
 mod extension;
 mod matching;
 
-pub use classify::{classify_claims, mask_foreign_regions, Claim, ClaimKind, ClaimStrength};
+pub use classify::{Claim, ClaimKind, ClaimStrength, classify_claims, mask_foreign_regions};
 pub use evidence::{
-    build_timeline, classify_command, classify_outcome, is_relevant_path, Check, CheckKind, Edit,
-    Outcome, Timeline,
+    Check, CheckKind, Edit, Outcome, Timeline, build_timeline, classify_command, classify_outcome,
+    is_relevant_path,
 };
 pub use extension::{
-    add_gate_block, gate_block, is_gate_review_task, nudge_text, verdict_record,
-    ReceiptCheckExtension, DISABLE_FLAG, FLAGGED_KEEP, LEGACY_DISABLE_FLAG, LEGACY_NUDGE_FLAG,
-    NUDGE_FLAG, NUDGE_TYPE, VERDICT_TYPE,
+    DISABLE_FLAG, FLAGGED_KEEP, LEGACY_DISABLE_FLAG, LEGACY_NUDGE_FLAG, NUDGE_FLAG, NUDGE_TYPE,
+    ReceiptCheckExtension, VERDICT_TYPE, add_gate_block, gate_block, is_gate_review_task,
+    nudge_text, verdict_record,
 };
-pub use matching::{evaluate_claim, evaluate_claims, UnsupportedReason, Verdict, VerdictStatus};
+pub use matching::{UnsupportedReason, Verdict, VerdictStatus, evaluate_claim, evaluate_claims};

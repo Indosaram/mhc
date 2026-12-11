@@ -89,20 +89,28 @@ const LOOKUP_TOOLS: [&str; 8] = [
     "lsp_symbols",
 ];
 const EDIT_TOOLS: [&str; 3] = ["edit", "write", "apply_patch"];
-const NOTIFICATION_TYPES: [&str; 2] = ["senpi-terminal:notification", "senpi-codemode:notification"];
+const NOTIFICATION_TYPES: [&str; 2] =
+    ["senpi-terminal:notification", "senpi-codemode:notification"];
 
-static HEREDOC: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?s)<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n.*?\n\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\n|$)"#));
+static HEREDOC: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r#"(?s)<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?[^\n]*\n.*?\n\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\n|$)"#,
+    )
+});
 static SEGMENT_SPLIT: LazyLock<Regex> = LazyLock::new(|| re(r"&&|\|\||[;|\n]"));
 static EVAL_COMMAND: LazyLock<Regex> =
     LazyLock::new(|| re(r#"command\s*:\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|`([^`]*)`)"#));
 static EXIT_TEXT: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?i)(?:exited with code|exit code|exit status)[:\s]+(-?\d+)"));
 static FAIL_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?m)\b([1-9]\d*)\s+failed\b|\bFAIL(?:ED)?\b|\berror TS\d{4}\b|\bAssertionError\b|\bassertion failed\b|^error(?:\[[A-Z0-9]+\])?:|\bFound ([1-9]\d*) errors?\b")
+    re(
+        r"(?m)\b([1-9]\d*)\s+failed\b|\bFAIL(?:ED)?\b|\berror TS\d{4}\b|\bAssertionError\b|\bassertion failed\b|^error(?:\[[A-Z0-9]+\])?:|\bFound ([1-9]\d*) errors?\b",
+    )
 });
 static PASS_SIGNATURE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b0\s+failed\b|\b\d+\s+passed\b|\bFound 0 errors?\b|\bNo diagnostics found\b|\btest result: ok\b")
+    re(
+        r"(?i)\b0\s+failed\b|\b\d+\s+passed\b|\bFound 0 errors?\b|\bNo diagnostics found\b|\btest result: ok\b",
+    )
 });
 
 fn wrapper_skip(words: &[&str]) -> usize {

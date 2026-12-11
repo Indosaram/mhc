@@ -2,10 +2,9 @@
 
 use maho_agent::types::AgentMessage;
 use maho_ai::types::{
-    AssistantMessage, AssistantStopDetails, ContentBlock, Message, StopReason, TextContent,
-    ToolResultMessage,
+    AssistantMessage, AssistantStopDetails, ContentBlock, Message, TextContent, ToolResultMessage,
 };
-use maho_ultrawork::turn_outcome::{check_turn_outcome, TurnBlock, TurnPayload};
+use maho_ultrawork::turn_outcome::{TurnBlock, TurnPayload, check_turn_outcome};
 use serde_json::json;
 use std::sync::Arc;
 

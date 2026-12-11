@@ -81,7 +81,10 @@ fn verdict_line(verdict: &Verdict) -> String {
 
 /// The visible notice for flagged verdicts.
 pub fn nudge_text(flagged: &[&Verdict]) -> String {
-    let lines: Vec<String> = flagged.iter().map(|verdict| verdict_line(verdict)).collect();
+    let lines: Vec<String> = flagged
+        .iter()
+        .map(|verdict| verdict_line(verdict))
+        .collect();
     format!(
         "<claim-receipt>\nSome statements in your last answer have no check in this session behind them:\n{}\nFor each one, either run the check and report what it printed, or say plainly that it is unverified. This is advice; it appears at most once per user message.\n</claim-receipt>",
         lines.join("\n")
@@ -159,7 +162,12 @@ pub fn add_gate_block(input: &mut Value, block: &str) -> bool {
 }
 
 /// The persisted verdict record.
-pub fn verdict_record(answer_entry_id: &str, epoch: u64, nudged: bool, verdicts: &[Verdict]) -> Value {
+pub fn verdict_record(
+    answer_entry_id: &str,
+    epoch: u64,
+    nudged: bool,
+    verdicts: &[Verdict],
+) -> Value {
     json!({
         "version": 1,
         "answerEntryId": answer_entry_id,
@@ -247,9 +255,12 @@ impl ReceiptCheckExtension {
         let answer_entry_id = answer_index
             .map(|index| branch[index].id.clone())
             .unwrap_or_default();
-        let timeline = build_timeline(&branch, answer_index.unwrap_or(branch.len()));
+        let timeline = build_timeline(branch, answer_index.unwrap_or(branch.len()));
         let verdicts = evaluate_claims(&claims, &timeline);
-        let flagged: Vec<&Verdict> = verdicts.iter().filter(|verdict| verdict.flagged()).collect();
+        let flagged: Vec<&Verdict> = verdicts
+            .iter()
+            .filter(|verdict| verdict.flagged())
+            .collect();
         let (epoch, nudge) = self.with_state(session, |state| {
             for verdict in &flagged {
                 state.flagged.push_back((*verdict).clone());
@@ -257,9 +268,8 @@ impl ReceiptCheckExtension {
             while state.flagged.len() > FLAGGED_KEEP {
                 state.flagged.pop_front();
             }
-            let nudge = nudge_enabled
-                && !flagged.is_empty()
-                && state.nudged_epoch != Some(state.epoch);
+            let nudge =
+                nudge_enabled && !flagged.is_empty() && state.nudged_epoch != Some(state.epoch);
             if nudge {
                 state.nudged_epoch = Some(state.epoch);
             }
@@ -298,7 +308,9 @@ impl Extension for ReceiptCheckExtension {
             FlagType::Boolean {
                 default: Some(false),
             },
-            Some("Show a notice when an answer claims results no check in the session backs".into()),
+            Some(
+                "Show a notice when an answer claims results no check in the session backs".into(),
+            ),
         );
         api.register_flag_hidden(
             LEGACY_NUDGE_FLAG,
@@ -315,15 +327,13 @@ impl Extension for ReceiptCheckExtension {
             Some("Turn the claim-receipt check off".into()),
         );
         let runtime = api.runtime.clone();
-        let off = Arc::new(move || {
-            component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG])
-        });
+        let off =
+            Arc::new(move || component_disabled(&runtime, &[DISABLE_FLAG, LEGACY_DISABLE_FLAG]));
         if off() {
             return;
         }
         let runtime = api.runtime.clone();
-        let nudge_on =
-            Arc::new(move || any_flag_on(&runtime, &[NUDGE_FLAG, LEGACY_NUDGE_FLAG]));
+        let nudge_on = Arc::new(move || any_flag_on(&runtime, &[NUDGE_FLAG, LEGACY_NUDGE_FLAG]));
 
         let this = self.clone();
         let disabled = Arc::clone(&off);

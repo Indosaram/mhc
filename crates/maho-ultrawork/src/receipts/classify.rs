@@ -70,14 +70,18 @@ fn re(pattern: &str) -> Regex {
 
 const QUOTED_SPAN_LIMIT: usize = 240;
 
-static FENCE: LazyLock<Regex> = LazyLock::new(|| re(r"(?ms)^ {0,3}(```+|~~~+)[^\n]*\n.*?(?:^ {0,3}(?:```+|~~~+)[ \t]*$|\z)"));
+static FENCE: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?ms)^ {0,3}(```+|~~~+)[^\n]*\n.*?(?:^ {0,3}(?:```+|~~~+)[ \t]*$|\z)"));
 static INLINE_CODE: LazyLock<Regex> = LazyLock::new(|| re(r"`[^`\n]*`"));
 static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
-    re("\"[^\"\\n]{0,240}\"|\u{201C}[^\u{201D}\\n]{0,240}\u{201D}|\u{2018}[^\u{2019}\\n]{0,240}\u{2019}|\u{300C}[^\u{300D}\\n]{0,240}\u{300D}|\u{300E}[^\u{300F}\\n]{0,240}\u{300F}")
+    re(
+        "\"[^\"\\n]{0,240}\"|\u{201C}[^\u{201D}\\n]{0,240}\u{201D}|\u{2018}[^\u{2019}\\n]{0,240}\u{2019}|\u{300C}[^\u{300D}\\n]{0,240}\u{300D}|\u{300E}[^\u{300F}\\n]{0,240}\u{300F}",
+    )
 });
 static URL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s<>"'`]+"#));
 static BLOCK_QUOTE: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^ {0,3}>[^\n]*"));
-static INJECTED: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)<([a-z][a-z0-9_-]*)>.*?</([a-z][a-z0-9_-]*)>"));
+static INJECTED: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?s)<([a-z][a-z0-9_-]*)>.*?</([a-z][a-z0-9_-]*)>"));
 static RELAY_HEADER: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?m)^\s*\[[A-Za-z0-9_.-]+ -> [A-Za-z0-9_.-]+\][^\n]*"));
 
@@ -141,9 +145,9 @@ fn sentence_ranges(text: &str) -> Vec<(usize, usize)> {
         let end = index + character.len_utf8();
         let boundary = match character {
             '\n' => true,
-            '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}' => chars
-                .peek()
-                .is_none_or(|(_, next)| next.is_whitespace()),
+            '.' | '!' | '?' | '\u{3002}' | '\u{FF01}' | '\u{FF1F}' => {
+                chars.peek().is_none_or(|(_, next)| next.is_whitespace())
+            }
             _ => false,
         };
         if boundary {
@@ -168,47 +172,71 @@ static KIND_RULES: LazyLock<Vec<KindRule>> = LazyLock::new(|| {
         KindRule {
             kind: ClaimKind::Test,
             subject: re(r"(?i)\btests?\b|\btest suite\b|\bspecs?\b|\bunit tests?\b|테스트"),
-            result: re(r"(?i)\bpass(?:es|ed|ing)?\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\b(?:0|no|zero)\s+fail(?:s|ed|ures?|ing)?\b|통과|성공|실패\s*(?:없|0)"),
+            result: re(
+                r"(?i)\bpass(?:es|ed|ing)?\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\b(?:0|no|zero)\s+fail(?:s|ed|ures?|ing)?\b|통과|성공|실패\s*(?:없|0)",
+            ),
         },
         KindRule {
             kind: ClaimKind::Typecheck,
-            subject: re(r"(?i)\btype[- ]?check(?:s|er|ing)?\b|\btype errors?\b|\btsc\b|\bmypy\b|\bpyright\b|\bcargo check\b|타입\s*(?:검사|체크|에러|오류)"),
-            result: re(r"(?i)\bpass(?:es|ed|ing)?\b|\bclean\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\b(?:0|no|zero)\s+(?:type\s+)?errors?\b|통과|성공|없"),
+            subject: re(
+                r"(?i)\btype[- ]?check(?:s|er|ing)?\b|\btype errors?\b|\btsc\b|\bmypy\b|\bpyright\b|\bcargo check\b|타입\s*(?:검사|체크|에러|오류)",
+            ),
+            result: re(
+                r"(?i)\bpass(?:es|ed|ing)?\b|\bclean\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\b(?:0|no|zero)\s+(?:type\s+)?errors?\b|통과|성공|없",
+            ),
         },
         KindRule {
             kind: ClaimKind::Lint,
             subject: re(r"(?i)\blint(?:s|er|ing)?\b|\bclippy\b|\beslint\b|\bruff\b|린트"),
-            result: re(r"(?i)\bpass(?:es|ed|ing)?\b|\bclean\b|\bgreen\b|\b(?:0|no|zero)\s+(?:warnings?|errors?|issues?)\b|통과|깨끗|없"),
+            result: re(
+                r"(?i)\bpass(?:es|ed|ing)?\b|\bclean\b|\bgreen\b|\b(?:0|no|zero)\s+(?:warnings?|errors?|issues?)\b|통과|깨끗|없",
+            ),
         },
         KindRule {
             kind: ClaimKind::Build,
             subject: re(r"(?i)\bbuild(?:s)?\b|\bcompil(?:es|ed|ation)\b|빌드|컴파일"),
-            result: re(r"(?i)\bpass(?:es|ed|ing)?\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\bsuccessful(?:ly)?\b|\bfine\b|\bclean(?:ly)?\b|\bworks\b|\bcompiles\b|\b(?:0|no|zero)\s+errors?\b|성공|통과|됩니다|된다|돼요"),
+            result: re(
+                r"(?i)\bpass(?:es|ed|ing)?\b|\bgreen\b|\bsucceed(?:s|ed)?\b|\bsuccessful(?:ly)?\b|\bfine\b|\bclean(?:ly)?\b|\bworks\b|\bcompiles\b|\b(?:0|no|zero)\s+errors?\b|성공|통과|됩니다|된다|돼요",
+            ),
         },
         KindRule {
             kind: ClaimKind::Run,
-            subject: re(r"(?i)\b(?:it|this|that|everything|the (?:app|server|script|command|endpoint|feature|fix|cli))\b"),
-            result: re(r"(?i)\bworks?\b(?:\s+(?:now|fine|correctly|as expected))?|\bruns?\s+(?:fine|correctly|now|cleanly)\b|\bnow returns\b|\breturns\s+\d{3}\b|동작(?:한다|합니다|해요)|작동(?:한다|합니다|해요)|실행(?:된다|됩니다)"),
+            subject: re(
+                r"(?i)\b(?:it|this|that|everything|the (?:app|server|script|command|endpoint|feature|fix|cli))\b",
+            ),
+            result: re(
+                r"(?i)\bworks?\b(?:\s+(?:now|fine|correctly|as expected))?|\bruns?\s+(?:fine|correctly|now|cleanly)\b|\bnow returns\b|\breturns\s+\d{3}\b|동작(?:한다|합니다|해요)|작동(?:한다|합니다|해요)|실행(?:된다|됩니다)",
+            ),
         },
         KindRule {
             kind: ClaimKind::Exists,
             subject: re(r"(?i)\S"),
-            result: re(r"(?i)\b(?:already\s+)?exists\b|\bis (?:present|defined|in place)\b|존재(?:한다|합니다|해요)"),
+            result: re(
+                r"(?i)\b(?:already\s+)?exists\b|\bis (?:present|defined|in place)\b|존재(?:한다|합니다|해요)",
+            ),
         },
     ]
 });
 
 static DONE_CLAIM: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)^\s*(?:[-*]\s+)?(?:all\s+)?(?:done|fixed|finished|completed|implemented)\b|\b(?:is|are|now)\s+(?:done|complete|finished|fixed)\b|\ball set\b|완료(?:했|됐|되었|입니다|함)|끝났|구현했")
+    re(
+        r"(?i)^\s*(?:[-*]\s+)?(?:all\s+)?(?:done|fixed|finished|completed|implemented)\b|\b(?:is|are|now)\s+(?:done|complete|finished|fixed)\b|\ball set\b|완료(?:했|됐|되었|입니다|함)|끝났|구현했",
+    )
 });
 static HEDGE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\bshould\b|\bought to\b|\blikely\b|\bprobably\b|\bpresumably\b|\bi (?:think|believe|expect)\b|\bseems?\b|\bappears? to\b|\bmight\b|\bmay\b|\bexpected to\b|아마|것 같|듯|예상")
+    re(
+        r"(?i)\bshould\b|\bought to\b|\blikely\b|\bprobably\b|\bpresumably\b|\bi (?:think|believe|expect)\b|\bseems?\b|\bappears? to\b|\bmight\b|\bmay\b|\bexpected to\b|아마|것 같|듯|예상",
+    )
 });
 static ADMITTED: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(?:have|has|had)\s*n[o']t\s+(?:yet\s+)?(?:been\s+)?(?:run|ran|executed|tested|verified|checked)\b|\bhaven't\s+(?:yet\s+)?(?:run|executed|tested|verified|checked)\b|\b(?:did not|didn't|never)\s+(?:run|ran|execute|test|verify|check)\b|\bnot\s+(?:yet\s+)?(?:been\s+)?(?:verified|run|executed|tested|checked)\b|\bunverified\b|\bwithout\s+(?:running|executing|testing|verifying)\b|검증(?:하지|되지)\s*않|(?:실행|확인)하지\s*않|돌려보지\s*않|돌리지\s*않|안\s*돌렸|미검증")
+    re(
+        r"(?i)\b(?:have|has|had)\s*n[o']t\s+(?:yet\s+)?(?:been\s+)?(?:run|ran|executed|tested|verified|checked)\b|\bhaven't\s+(?:yet\s+)?(?:run|executed|tested|verified|checked)\b|\b(?:did not|didn't|never)\s+(?:run|ran|execute|test|verify|check)\b|\bnot\s+(?:yet\s+)?(?:been\s+)?(?:verified|run|executed|tested|checked)\b|\bunverified\b|\bwithout\s+(?:running|executing|testing|verifying)\b|검증(?:하지|되지)\s*않|(?:실행|확인)하지\s*않|돌려보지\s*않|돌리지\s*않|안\s*돌렸|미검증",
+    )
 });
 static REPORTED: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b\d+\s+(?:tests?\s+)?(?:passed|failed|passing|failing)\b|\b\d+\s*/\s*\d+\s+(?:tests?|passed|passing)\b|\d+\s*개\s*(?:통과|성공|실패)")
+    re(
+        r"(?i)\b\d+\s+(?:tests?\s+)?(?:passed|failed|passing|failing)\b|\b\d+\s*/\s*\d+\s+(?:tests?|passed|passing)\b|\d+\s*개\s*(?:통과|성공|실패)",
+    )
 });
 
 fn rule_name(kind: ClaimKind, admitted: bool, reported: bool) -> String {
