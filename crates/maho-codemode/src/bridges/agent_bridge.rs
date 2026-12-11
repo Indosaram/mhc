@@ -13,6 +13,10 @@ pub type AgentStatusEmitter = Arc<dyn Fn(Value) + Send + Sync>;
 /// `agent()` options forwarded to the task tool only when its live schema lists them.
 const OPTIONAL_TASK_KEYS: [&str; 4] = ["tools", "isolated", "apply", "merge"];
 
+/// Task tool parameter that keeps a foreground run waited for past the prompt-cache budget: the
+/// cell blocks on the answer anyway, so a promotion would only replace it with a notice.
+const PROMOTE_KEY: &str = "promote";
+
 #[derive(Default)]
 pub struct AgentBridge {
     /// Task tool name -> which of [`OPTIONAL_TASK_KEYS`] its schema lists (probed once).
@@ -31,6 +35,10 @@ pub enum AgentBridgeError {
     InvalidHandle,
     #[error("agent() isolated changes were not applied{0}")]
     IsolationNotApplied(String),
+    #[error(
+        "agent() task {0} outlasted the foreground wait and moved to the background; its result arrives later as a message (use handle: true to wait on it from the cell)"
+    )]
+    Promoted(String),
     #[error(transparent)]
     Tool(#[from] ExecuteToolError),
 }
@@ -40,6 +48,7 @@ impl AgentBridgeError {
         match self {
             Self::InvalidHandle => Some("invalid_task_handle"),
             Self::IsolationNotApplied(_) => Some("isolation_not_applied"),
+            Self::Promoted(_) => Some("task_promoted"),
             _ => None,
         }
     }
@@ -110,6 +119,7 @@ impl AgentBridge {
                         .and_then(|tool| tool.parameters.as_ref());
                     OPTIONAL_TASK_KEYS
                         .into_iter()
+                        .chain([PROMOTE_KEY])
                         .filter(|key| {
                             schema.is_some_and(|schema| schema["properties"].get(*key).is_some())
                         })
@@ -148,6 +158,9 @@ impl AgentBridge {
         };
         let handle = args["handle"] == true;
         let mut params = json!({"task":prompt,"background":handle});
+        if !handle && supported.contains(&PROMOTE_KEY) {
+            params[PROMOTE_KEY] = json!(false);
+        }
         for (source, target) in [("agent", "agent"), ("model", "model"), ("label", "name")] {
             if let Some(value) = object.get(source) {
                 params[target] = value.clone();
@@ -245,6 +258,16 @@ fn format_result(
             value["run_epoch"] = json!(epoch);
         }
     } else {
+        // A task tool without `promote` can still move the run to the background: its text is then
+        // a notice, not the answer, and must not be returned as one.
+        if let Some(id) = result.details["promoted"]
+            .as_array()
+            .and_then(|promoted| promoted.first())
+        {
+            return Err(AgentBridgeError::Promoted(
+                id.as_str().map_or_else(|| id.to_string(), str::to_owned),
+            ));
+        }
         if let Some(isolation) = isolation
             && isolation.get("changes_applied") == Some(&json!(false))
         {

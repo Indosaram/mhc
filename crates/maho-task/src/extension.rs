@@ -964,6 +964,12 @@ async fn run_task_tool(
     let params = canonical_args(&params, TASK_ALIASES).map_err(ToolError::Message)?;
     let context = str_param(&params, "context");
     let background = bool_param(&params, "background");
+    // `promote: false` (the eval `agent()` bridge): the caller blocks on the result anyway, so
+    // moving the run to the background would only hand back a notice instead of the answer.
+    let wait_budget = match bool_param(&params, "promote") {
+        Some(false) => None,
+        _ => info.wait_budget,
+    };
     let items: Vec<Value> = match params.get("tasks").and_then(Value::as_array) {
         Some(items) if !items.is_empty() => items
             .iter()
@@ -1004,14 +1010,14 @@ async fn run_task_tool(
     let promoted = wait_foreground(
         &manager,
         &foreground,
-        info.wait_budget,
+        wait_budget,
         info.on_update.as_ref(),
         &cancel,
     )
     .await?;
     for id in &foreground {
         if promoted.contains(id) {
-            sections.push(promotion_notice(id, info.wait_budget));
+            sections.push(promotion_notice(id, wait_budget));
         } else if let Some(text) = manager.result_text(id) {
             sections.push(text);
         }
@@ -1484,6 +1490,7 @@ fn definitions(shared: &Arc<Shared>) -> Vec<ToolDefinition> {
     if let Some(properties) = task_properties.as_object_mut() {
         properties.insert("context".into(), json!({"type": "string", "description": "Shared background for every task of a batch (goal, constraints, interfaces)"}));
         properties.insert("tasks".into(), json!({"type": "array", "description": "Batch of independent tasks run concurrently", "items": {"type": "object", "properties": task_item_properties()}}));
+        properties.insert("promote".into(), json!({"type": "boolean", "description": "Foreground tasks only: `false` keeps waiting for the result however long it takes instead of moving the task to the background once a longer wait would let the prompt cache expire (default true)"}));
     }
     let id_schema = |extra: Value| {
         let mut properties = json!({"id": {"type": "string", "description": "Task id"}});
@@ -2526,6 +2533,45 @@ mod tests {
             ToolContent::Text { text, .. } => assert!(text.contains("id=\"Slow\""), "{text}"),
             _ => panic!("text content"),
         }
+    }
+
+    /// RevTask #4: `promote: false` (sent by the eval `agent()` bridge) keeps waiting past the
+    /// budget and returns the run inline instead of a promotion notice.
+    #[tokio::test(start_paused = true)]
+    async fn promote_false_waits_past_the_budget() {
+        // Given a foreground run held past a one-second budget.
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let (sink, _rx) = Sink::new();
+        let shared = shared(dir.path(), &runner, &sink);
+        let mut params = item("Kept", "hold until the test releases it");
+        params["promote"] = json!(false);
+        let call = tokio::spawn(run_task_tool(
+            Arc::clone(&shared),
+            params,
+            info(dir.path(), Some(1.0)),
+            CancelToken::default(),
+        ));
+        // When the (paused, virtual) clock passes the budget before the run is released; the
+        // budget itself is the behavior under test.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        runner.gate.add_permits(1);
+        let result = tokio::time::timeout(LIMIT, call)
+            .await
+            .expect("bounded")
+            .expect("joined")
+            .expect("tool result");
+        // Then the run was not promoted and its answer is returned inline.
+        let details = result.details.clone().expect("details");
+        assert_eq!(details["promoted"], json!([]));
+        assert_eq!(details["result"], json!("done Kept"));
+        assert!(
+            !shared
+                .manager(SESSION)
+                .get("Kept")
+                .expect("record")
+                .background
+        );
     }
 
     /// task-integration.md §8 test 2: a run that finishes within the budget is returned inline.
