@@ -56,8 +56,10 @@ pub struct ProjectTrustOption {
     pub saved_path: Option<String>,
 }
 
-pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 8] = [
+pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 9] = [
     "settings.json",
+    // A project MCP config declares servers that mhc starts.
+    "mcp.json",
     // A project LSP config maps file extensions to servers that may be looked up in the
     // checkout's `node_modules/.bin`, so it must not make a project trusted by default.
     "lsp-client.json",
@@ -68,6 +70,9 @@ pub const TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES: [&str; 8] = [
     "SYSTEM.md",
     "APPEND_SYSTEM.md",
 ];
+
+/// The legacy project config folder: senpi checks it for the same resources as the product's own.
+const LEGACY_PROJECT_CONFIG_DIR_NAME: &str = ".pi";
 
 fn resolve(input: &str) -> String {
     resolve_path(input, input, &PathInputOptions::default())
@@ -304,9 +309,9 @@ pub fn project_agents_skill_dirs(cwd: &str, home_dir: Option<&str>) -> Vec<Strin
     dirs
 }
 
-/// True when cwd has project-local resources that must be gated by project trust: project config
-/// resources, Claude Code commands and skills, and, in cwd or a parent folder, `.agents/skills` or a
-/// `node_modules/.bin` directory.
+/// True when cwd has project-local resources that must be gated by project trust: resources in the
+/// project config folder (and the legacy `.pi` one), Claude Code commands, skills and MCP files, and,
+/// in cwd or a parent folder, `.agents/skills` or a `node_modules/.bin` directory.
 pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) -> bool {
     let home = home_dir
         .map(str::to_owned)
@@ -319,32 +324,31 @@ pub fn has_trust_requiring_project_resources(cwd: &str, home_dir: Option<&str>) 
         .into_owned();
     let mut current_dir = canonicalize_path(&resolve(cwd));
 
-    let config_dir = PathBuf::from(&current_dir)
-        .join(config_dir_name())
-        .to_string_lossy()
-        .into_owned();
-    if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
-        .iter()
-        .any(|entry| Path::new(&config_dir).join(entry).exists())
-    {
-        return true;
-    }
-    // maho-lsp also reads the legacy `.pi/lsp-client.json`.
-    if Path::new(&current_dir)
-        .join(".pi")
-        .join("lsp-client.json")
-        .exists()
-    {
-        return true;
+    let config_dir = config_dir_name();
+    for dir in [config_dir.as_str(), LEGACY_PROJECT_CONFIG_DIR_NAME] {
+        let dir = Path::new(&current_dir).join(dir);
+        if TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES
+            .iter()
+            .any(|entry| dir.join(entry).exists())
+        {
+            return true;
+        }
     }
 
-    // Claude Code project commands and skills become prompts, so they need the trust prompt too.
-    // In the home directory `.claude` is the user's own Claude directory, not a project's.
+    // Claude Code project commands and skills become prompts, and its MCP files declare servers
+    // that mhc starts, so they need the trust prompt too. In the home directory they are the
+    // user's own Claude files, not a project's.
+    // SAFETY-DIVERGENCE(packages/coding-agent/src/core/trust-requiring-resources.ts): upstream looks
+    // for project resources only inside the config folders, so a checkout holding only a
+    // `.mcp.json` or `.claude/.mcp.json` is trusted by default; mhc asks.
     if current_dir != home_dir {
-        let claude_dir = Path::new(&current_dir).join(".claude");
+        let project = Path::new(&current_dir);
+        let claude_dir = project.join(".claude");
         if ["commands", "skills"]
             .iter()
             .any(|entry| claude_dir.join(entry).is_dir())
+            || project.join(".mcp.json").is_file()
+            || claude_dir.join(".mcp.json").is_file()
         {
             return true;
         }
@@ -945,6 +949,83 @@ mod tests {
         // But the project's own `node_modules/.bin` still is
         std::fs::create_dir_all(project.join("node_modules/.bin")).expect("mkdir");
         assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    // A project's MCP config declares servers that mhc starts: the product's `mcp.json`, senpi's
+    // legacy `.pi/mcp.json` and Claude Code's project files must not leave a project trusted by
+    // default.
+    #[test]
+    fn a_project_mcp_config_requires_trust() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for file in [
+            ".omo/mcp.json",
+            ".pi/mcp.json",
+            ".mcp.json",
+            ".claude/.mcp.json",
+        ] {
+            let path = project.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&path, "{}").expect("write");
+            assert!(
+                has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{file}"
+            );
+            std::fs::remove_file(&path).expect("remove");
+            assert!(
+                !has_trust_requiring_project_resources(&cwd, Some(&home)),
+                "{file} removed"
+            );
+        }
+    }
+
+    #[test]
+    fn the_home_directorys_own_claude_mcp_files_do_not_require_trust() {
+        // Given a home directory with the user's own `.mcp.json` and `.claude/.mcp.json`
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        std::fs::create_dir_all(tmp.path().join(".claude")).expect("mkdir");
+        std::fs::write(tmp.path().join(".mcp.json"), "{}").expect("write");
+        std::fs::write(tmp.path().join(".claude/.mcp.json"), "{}").expect("write");
+        let cwd = project.to_string_lossy().into_owned();
+
+        // Then they are no project resource, neither for the home directory nor for a project below
+        assert!(!has_trust_requiring_project_resources(&home, Some(&home)));
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        // But the project's own `.mcp.json` still is
+        std::fs::write(project.join(".mcp.json"), "{}").expect("write");
+        assert!(has_trust_requiring_project_resources(&cwd, Some(&home)));
+    }
+
+    // senpi checks the legacy `.pi` folder for every resource it checks in the product's own config
+    // folder, not just for the LSP config.
+    #[test]
+    fn every_trust_requiring_config_resource_counts_in_the_legacy_pi_folder_too() {
+        let tmp = crate::test_support::isolated_tempdir();
+        let home = tmp.path().to_string_lossy().into_owned();
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("mkdir");
+        let cwd = project.to_string_lossy().into_owned();
+        assert!(!has_trust_requiring_project_resources(&cwd, Some(&home)));
+
+        for dir in [".omo", ".pi"] {
+            for entry in TRUST_REQUIRING_PROJECT_CONFIG_RESOURCES {
+                std::fs::create_dir_all(project.join(dir).join(entry)).expect("mkdir");
+                assert!(
+                    has_trust_requiring_project_resources(&cwd, Some(&home)),
+                    "{dir}/{entry}"
+                );
+                std::fs::remove_dir_all(project.join(dir)).expect("remove");
+            }
+        }
     }
 
     #[test]

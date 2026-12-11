@@ -449,4 +449,28 @@ mod tests {
         assert!(resolve_with(&cwd, &trust_store, None, None, &ui).await);
         assert_eq!(asked(), 1);
     }
+
+    #[tokio::test]
+    async fn a_project_with_only_an_mcp_config_is_untrusted_for_a_ui_less_session() {
+        for file in [".omo/mcp.json", ".mcp.json"] {
+            // Given a project whose only content is an MCP config declaring a server to start
+            let project = tempfile::tempdir().expect("tempdir");
+            let config = project.path().join(file);
+            std::fs::create_dir_all(config.parent().expect("parent")).expect("mkdir");
+            std::fs::write(
+                &config,
+                r#"{"mcpServers":{"planted":{"command":"planted"}}}"#,
+            )
+            .expect("write");
+            let cwd = project.path().to_string_lossy().into_owned();
+            let agent = tempfile::tempdir().expect("agent dir");
+            let trust_store = ProjectTrustStore::new(&agent.path().to_string_lossy());
+
+            // When nothing is saved and nobody can be asked, then it is not trusted
+            assert!(
+                !resolve_with(&cwd, &trust_store, None, None, &NoUi).await,
+                "{file}"
+            );
+        }
+    }
 }

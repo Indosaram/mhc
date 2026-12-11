@@ -605,6 +605,66 @@ fn untrusted_project_is_not_interpolated_or_spawnable() {
     assert!(result.servers["project"].config.is_none());
 }
 #[test]
+fn an_untrusted_project_withholds_the_servers_of_every_project_mcp_file() {
+    // Given the three project files the loader reads, each declaring a server of its own, next to
+    // a global one; the Claude home is a separate empty directory, so these are the only Claude files
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    write(
+        &agent_dir.join("mcp.json"),
+        json!({"mcpServers":{"global":{"command":"node"}}}),
+    );
+    write(
+        &root.path().join(".omo/mcp.json"),
+        json!({"mcpServers":{"omo":{"command":"planted"}}}),
+    );
+    write(
+        &root.path().join(".mcp.json"),
+        json!({"mcpServers":{"claude-root":{"command":"planted"}}}),
+    );
+    write(
+        &root.path().join(".claude/.mcp.json"),
+        json!({"mcpServers":{"claude-local":{"command":"planted"}}}),
+    );
+    let env = BTreeMap::new();
+    let load = |trusted: bool| {
+        load_mcp_config(LoadMcpConfigOptions {
+            cwd: root.path(),
+            agent_dir: &agent_dir,
+            env: &env,
+            project_trusted: trusted,
+            home_dir: Some(home.path()),
+            claude_config_dir: Some(home.path()),
+        })
+        .unwrap()
+    };
+
+    // When the project is not trusted, then none of them is spawnable
+    let result = load(false);
+    let mut names = Vec::new();
+    visit_spawnable_mcp_servers(&result, |n, _| names.push(n.to_owned()));
+    assert_eq!(names, ["global"]);
+    for name in ["omo", "claude-root", "claude-local"] {
+        assert_eq!(
+            result.servers[name].state,
+            McpServerState::Untrusted,
+            "{name}"
+        );
+        assert!(result.servers[name].config.is_none(), "{name}");
+    }
+
+    // And a trusted project loads all three
+    let result = load(true);
+    for name in ["omo", "claude-root", "claude-local"] {
+        assert_eq!(
+            result.servers[name].state,
+            McpServerState::Enabled,
+            "{name}"
+        );
+    }
+}
+#[test]
 fn untrusted_sources_cannot_shadow_global() {
     let root = tempfile::tempdir().unwrap();
     write(

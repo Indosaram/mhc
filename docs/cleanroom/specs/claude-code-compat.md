@@ -274,8 +274,10 @@ without any opt-in. Users with only Claude Code MCP configs therefore lost their
 
 Recommendation (restore): treat an **absent** `settings.importConfigs` as `["claude"]`. An explicit
 array is honoured as written, so `"importConfigs": []` turns the import (and plugin servers, §8)
-off. Project trust rules for `<cwd>/.mcp.json` and `<cwd>/.claude/.mcp.json` stay exactly as they
-are (untrusted → placeholder entries, `config.rs:736-763`). This changes a senpi-ported default, so
+off. Project trust gating of `<cwd>/.mcp.json` and `<cwd>/.claude/.mcp.json` stays exactly as it
+is (untrusted → placeholder entries, `config.rs:736-763`); since the 2026-12-11 review fix a
+project holding either file also makes mhc ask for a trust decision (§11). This changes a
+senpi-ported default, so
 add a row to `docs/divergences.md` and update any `maho-ext-mcp` test that asserts the old
 default-off behaviour (`crates/builtins/maho-ext-mcp/tests/config.rs`). See Open question 3.
 
@@ -304,6 +306,10 @@ dependency). Verify with T16.
 - `has_trust_requiring_project_resources` (`crates/maho-core/src/trust_manager.rs:305`) must also
   return true when `<cwd>/.claude/commands` or `<cwd>/.claude/skills` exists, so that a project
   containing only these gets the normal trust prompt instead of silently skipping them.
+- It also returns true when `<cwd>/.mcp.json` or `<cwd>/.claude/.mcp.json` exists (not in the home
+  directory, where they are the user's own Claude files), so a project holding only an MCP file
+  is asked about instead of being trusted by default and starting its servers. `maho-ext-mcp`
+  already keeps the servers of an untrusted project's files as name-only placeholders (§9).
 - When trust is granted during a session, the next `resources_discover` (trust grant reload or
   `/reload`) loads the project sources.
 - This is stricter than the pre-removal behaviour, which loaded project commands and skills
@@ -457,7 +463,8 @@ T15. Claude skill roots and trust.
 Given `<claude>/skills/a/SKILL.md` and `<cwd>/.claude/skills/b/SKILL.md`.
 Then `resources_discover` returns `<claude>/skills` always and `<cwd>/.claude/skills` only when
 trusted; `has_trust_requiring_project_resources(cwd)` is true when only `<cwd>/.claude/skills`
-(or only `.claude/commands`) exists.
+(or only `.claude/commands`) exists, and also when only `<cwd>/.mcp.json` or
+`<cwd>/.claude/.mcp.json` exists, but not for the home directory's own.
 
 T16. Plugin hooks in the binary (§10).
 Given a built `mhc` and a temp Claude dir with one enabled plugin whose `hooks/hooks.json` has a

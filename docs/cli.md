@@ -41,8 +41,15 @@ Every subcommand above accepts `--help` (or `-h`) and prints its own usage.
 This is not a drop-in replacement for the Codex app-server protocol; clients must use the mhc RPC protocol.
 
 Project trust: `--approve` / `-a` trusts project-local files (`.omo/`, project extensions, hooks,
-language servers and formatters in `node_modules/.bin`)
-for one run, `--no-approve` / `-na` ignores them. `/trust` in the TUI saves the decision.
+language servers and formatters in `node_modules/.bin`) for one run, `--no-approve` / `-na`
+ignores them. `/trust` in the TUI saves the decision.
+
+The TUI asks for a trust decision when the project holds settings, MCP or LSP config,
+extensions, skills, prompts, themes, `SYSTEM.md` or `APPEND_SYSTEM.md` in `.omo/` (or the legacy
+`.pi/`), an MCP file (`.mcp.json`, `.claude/.mcp.json`), Claude Code commands or skills
+(`.claude/commands`, `.claude/skills`), `.agents/skills`, or a `node_modules/.bin` directory in the
+project folder or a parent. Other runs treat such a project as untrusted until a decision is saved,
+`--approve` is passed or `defaultProjectTrust` allows it.
 
 ## Main options
 
