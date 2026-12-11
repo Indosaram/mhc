@@ -222,18 +222,35 @@ fn api(dir: &Path) -> ExtensionApi {
     maho_ext_terminal::extension::TerminalExtension.register(&mut api);
     api
 }
-async fn start(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
-    let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+fn session_start(reason: SessionReason) -> ExtensionEvent {
+    ExtensionEvent::SessionStart(SessionStartEvent {
         sizes_only: false,
         reason,
         initial_model_provenance: None,
         previous_session_file: None,
         attended: None,
-    });
+    })
+}
+async fn start(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
+    let mut event = session_start(reason);
     for handler in &api.registered.handlers[&EventKind::SessionStart] {
         handler(&mut event, ctx)
             .await
             .expect("session start handler");
+    }
+}
+/// [`start`] with a scheduler turn after every handler. The telemetry handler spawns a task that
+/// syncs the manifest from the live monitors the first time it runs and drops every recorded watch
+/// that has none. With no turn that first run lands wherever the runtime next yields, which can be
+/// after the lifecycle handler recorded a queued spec that has no live watch behind it. The turn
+/// right after the telemetry handler runs it while no lifecycle is installed, so it cannot.
+async fn start_settling(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
+    let mut event = session_start(reason);
+    for handler in &api.registered.handlers[&EventKind::SessionStart] {
+        handler(&mut event, ctx)
+            .await
+            .expect("session start handler");
+        tokio::task::yield_now().await;
     }
 }
 async fn shutdown(api: &ExtensionApi, ctx: &ExtensionContext, reason: SessionReason) {
@@ -546,7 +563,7 @@ async fn queued_spec_is_recorded_after_session_start(
         "no writer is bound yet, so the spec is queued"
     );
     let api = api(dir.path());
-    start(&api, &ctx, reason).await;
+    start_settling(&api, &ctx, reason).await;
     assert!(
         maho_ext_terminal::tools::monitor_manifest_binding::is_terminal_manifest_writer_bound(id)
     );
