@@ -374,6 +374,9 @@ exits. Today their records stay `running` until a lazy reconcile marks them `int
 4. Delivery uses the normal batch path (§4), one batch for everything found at start, with
    `trigger_turn: true`, so the resumed session processes the results.
 5. Never deliver a record twice: set `delivered_at_ms`; a record with the field set is skipped.
+   A background run that settles while a `task_output` call with `wait` is waiting on it is marked
+   delivered instead of sent: that call returns the result as its tool result, so a message would
+   show the parent the same result twice.
 
 ### 5.2 Tests
 

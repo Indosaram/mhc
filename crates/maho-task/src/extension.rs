@@ -1345,7 +1345,7 @@ async fn run_output_tool(
             .and_then(Value::as_u64)
             .map(Duration::from_millis);
         manager
-            .wait(id, Some(shared.settings.wait_for(requested)))
+            .wait_for_reader(id, Some(shared.settings.wait_for(requested)))
             .await
     } else {
         manager.get(id)
