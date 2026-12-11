@@ -100,13 +100,25 @@ pub struct LaunchSpec {
     pub session_file: Option<PathBuf>,
 }
 
+/// Stops a launched session again.
+pub type AbortLaunch = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// A session process started by a [`SessionLauncher`].
+pub struct Launched {
+    /// The multiplexer pane id when it opened in one.
+    pub pane: Option<String>,
+    /// Ends the process (or closes its pane); called when the session does not register within
+    /// the boot wait, so a failed start leaves nothing running.
+    pub abort: AbortLaunch,
+}
+
 /// Starts session processes for `thread_create` and `thread_handoff`.
 pub trait SessionLauncher: Send + Sync + std::fmt::Debug {
-    /// Starts the session; returns the multiplexer pane id when it opened in one.
+    /// Starts the session.
     ///
     /// # Errors
     /// The process could not be started.
-    fn launch(&self, spec: &LaunchSpec) -> Result<Option<String>, String>;
+    fn launch(&self, spec: &LaunchSpec) -> Result<Launched, String>;
 }
 
 /// Called after a control record was queued (target session id, record).
@@ -1328,17 +1340,23 @@ async fn launch(
         store_root: env.store.root().to_path_buf(),
         session_file,
     };
-    let pane = launcher.launch(&request).map_err(|error| {
+    let launched = launcher.launch(&request).map_err(|error| {
         let _ = take_boot(&env.store, &token);
         io(format!("cannot start the session: {error}"))
     })?;
-    match wait_for(env.boot_wait, || take_boot_done(&env.store, &token)).await {
-        Some(id) => Ok((id, pane)),
-        None => Err(io(format!(
-            "the session did not register within {} s",
-            env.boot_wait.as_secs()
-        ))),
+    if let Some(id) = wait_for(env.boot_wait, || take_boot_done(&env.store, &token)).await {
+        return Ok((id, launched.pane));
     }
+    let stopped = (launched.abort)();
+    let _ = take_boot(&env.store, &token);
+    let _ = take_boot_done(&env.store, &token);
+    let waited = env.boot_wait.as_secs();
+    Err(io(match stopped {
+        Ok(()) => format!("the session did not register within {waited} s and was stopped"),
+        Err(error) => format!(
+            "the session did not register within {waited} s, and stopping it failed: {error}"
+        ),
+    }))
 }
 
 fn create_worktree(cwd: &Path, branch: &str, base: Option<&str>) -> Outcome<PathBuf> {

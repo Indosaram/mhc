@@ -4,7 +4,7 @@
 use maho_gateway::control::{ControlHost, ReasoningScope, apply_controls};
 use maho_gateway::store::TurnState;
 use maho_gateway::threads::{
-    self, LaunchSpec, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
+    self, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
 };
 use maho_gateway::tools::ToolOutcome;
 use maho_gateway::{Endpoint, Mode, Sender, Store};
@@ -588,7 +588,7 @@ struct FakeLauncher {
 }
 
 impl SessionLauncher for FakeLauncher {
-    fn launch(&self, spec: &LaunchSpec) -> Result<Option<String>, String> {
+    fn launch(&self, spec: &LaunchSpec) -> Result<Launched, String> {
         self.launched
             .lock()
             .expect("launched lock")
@@ -612,8 +612,50 @@ impl SessionLauncher for FakeLauncher {
             .map_err(|error| error.to_string())?;
         finish_boot(&self.store, &spec.boot, &self.session_id)
             .map_err(|error| error.to_string())?;
-        Ok(None)
+        Ok(Launched {
+            pane: None,
+            abort: Box::new(|| Ok(())),
+        })
     }
+}
+
+/// Starts a process that never registers; records whether it was stopped again.
+#[derive(Debug, Default)]
+struct SilentLauncher {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionLauncher for SilentLauncher {
+    fn launch(&self, _spec: &LaunchSpec) -> Result<Launched, String> {
+        let stopped = Arc::clone(&self.stopped);
+        Ok(Launched {
+            pane: None,
+            abort: Box::new(move || {
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn given_a_session_that_never_registers_when_create_gives_up_then_the_process_is_stopped() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    let launcher = Arc::new(SilentLauncher::default());
+    let mut caller = env(&fx, CALLER);
+    caller.launcher = Some(launcher.clone());
+    caller.boot_wait = Duration::from_millis(50);
+    let created = call(&caller, "thread_create", json!({"message": "hi"})).await;
+    assert_eq!(code(&created), "io");
+    assert!(launcher.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !fx.store
+            .root()
+            .join("boot")
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+    );
 }
 
 #[tokio::test]
