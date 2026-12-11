@@ -38,6 +38,8 @@ pub mod deferred_commands;
 pub mod duration;
 #[path = "every_documented_read_tool_declares_read.rs"]
 pub mod every_documented_read_tool_declares_read;
+#[path = "extension_flag_argv.rs"]
+pub mod extension_flag_argv;
 #[path = "extension_registry.rs"]
 pub mod extension_registry;
 #[path = "fast_mode.rs"]
@@ -54,8 +56,6 @@ pub mod fs_watch;
 pub mod generated_parity;
 #[path = "git.rs"]
 pub mod git;
-#[path = "extension_flag_argv.rs"]
-pub mod extension_flag_argv;
 #[path = "help_fast_path.rs"]
 pub mod help_fast_path;
 #[path = "hook_sources.rs"]

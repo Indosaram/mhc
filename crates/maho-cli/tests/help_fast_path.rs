@@ -158,7 +158,14 @@ fn dispatched_command_words(main_rs: &str) -> Vec<String> {
 fn every_dispatched_command_is_in_the_command_table() {
     let main_rs = include_str!("../src/main.rs");
     let dispatched = dispatched_command_words(main_rs);
-    for expected in ["doctor", "host", "config", "home", "init-deep", "import-omo"] {
+    for expected in [
+        "doctor",
+        "host",
+        "config",
+        "home",
+        "init-deep",
+        "import-omo",
+    ] {
         assert!(
             dispatched.iter().any(|word| word == expected),
             "the dispatch scan missed `{expected}`: {dispatched:?}"
