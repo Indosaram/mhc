@@ -565,7 +565,20 @@ pub fn load_skills_with_provenance(
 }
 
 /// `loadSkills`: every configured location, with name collisions reported as diagnostics.
+///
+/// `include_defaults` reads the project's `<config dir>/skills` without asking whether the person
+/// trusts the project; a caller that knows the trust decision uses [`load_skills_for_trust`].
 pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
+    load_skills_for_trust(options, true)
+}
+
+/// [`load_skills`] for a session whose project may not be trusted: the default locations are the
+/// user's skills directory and, only when `project_trusted`, the project's. Explicit `skill_paths`
+/// load as given, since the person named them.
+pub fn load_skills_for_trust(
+    options: &LoadSkillsOptions,
+    project_trusted: bool,
+) -> LoadSkillsResult {
     let process_cwd = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -635,27 +648,29 @@ pub fn load_skills(options: &LoadSkillsOptions) -> LoadSkillsResult {
             &mut skill_map,
             &mut real_path_set,
         );
-        let project = load_skills_from_dir_internal(
-            &lexical_resolve(
-                &Path::new(&resolved_cwd)
-                    .join(config_dir_name())
-                    .join("skills")
-                    .to_string_lossy(),
-            ),
-            "project",
-            true,
-            (None, None),
-            None,
-            None,
-            &std::collections::BTreeSet::new(),
-        );
-        add_skills(
-            project,
-            &mut all_diagnostics,
-            &mut collision_diagnostics,
-            &mut skill_map,
-            &mut real_path_set,
-        );
+        if project_trusted {
+            let project = load_skills_from_dir_internal(
+                &lexical_resolve(
+                    &Path::new(&resolved_cwd)
+                        .join(config_dir_name())
+                        .join("skills")
+                        .to_string_lossy(),
+                ),
+                "project",
+                true,
+                (None, None),
+                None,
+                None,
+                &std::collections::BTreeSet::new(),
+            );
+            add_skills(
+                project,
+                &mut all_diagnostics,
+                &mut collision_diagnostics,
+                &mut skill_map,
+                &mut real_path_set,
+            );
+        }
     }
 
     let user_skills_dir = Path::new(&resolved_agent_dir)

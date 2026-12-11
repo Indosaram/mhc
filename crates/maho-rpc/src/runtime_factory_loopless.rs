@@ -15,7 +15,7 @@ use maho_core::execution::hand_wake_route::{late_loop_route, loop_wake_route};
 use maho_core::resource_loader::{ResourceLoaderInputs, load_project_context_files};
 use maho_core::runtime::bootstrap::{ToolDefinitionEntry, ToolRegistryBuild};
 use maho_core::settings_manager::SettingsManager;
-use maho_core::skills::{LoadSkillsOptions, Skill, load_skills};
+use maho_core::skills::{LoadSkillsOptions, Skill, load_skills_for_trust};
 use maho_core::system_prompt::ContextFile;
 use maho_core::tool_dispatch::tool_dispatcher::{
     ToolDispatcherOptions, ToolRuntimeKind, create_tool_dispatcher, dispatch_tool_call,
@@ -307,7 +307,7 @@ impl ExtensionUiFactories for NoOpUi {
     }
 }
 
-fn sessionless_context(cwd: &str, agent_dir: &str) -> ExtensionContext {
+fn sessionless_context(cwd: &str, agent_dir: &str, project_trusted: bool) -> ExtensionContext {
     let cwd_path = PathBuf::from(cwd);
     ExtensionContext {
         ui: Arc::new(NoOpUi),
@@ -328,7 +328,7 @@ fn sessionless_context(cwd: &str, agent_dir: &str) -> ExtensionContext {
         steering_signal: None,
         is_idle_fn: Arc::new(|| true),
         wait_for_idle_fn: Arc::new(|| Box::pin(async {})),
-        is_project_trusted_fn: Arc::new(|| true),
+        is_project_trusted_fn: Arc::new(move || project_trusted),
         is_compacting_fn: Arc::new(|| false),
         get_system_prompt_fn: Arc::new(String::new),
         get_system_prompt_options_fn: Arc::new(move || BuildSystemPromptOptions {
@@ -524,9 +524,13 @@ pub fn create_loopless_runtime_factory(
             .await
             .map_err(|e| e.to_string())?;
             diagnostics.extend(services.diagnostics.iter().cloned());
+            // The trust the looped runtime reads for the same launch: the resolved settings'. What loads
+            // from the project, and what the extensions are told, follows it.
+            let project_trusted = services.settings_manager.is_project_trusted();
 
             let session_profile = ExtensionSessionProfile::default();
-            let base_context = sessionless_context(&services.cwd, &services.agent_dir);
+            let base_context =
+                sessionless_context(&services.cwd, &services.agent_dir, project_trusted);
             let default_loader: Arc<dyn LooplessExtensionLoader> = Arc::new(EmptyExtensionLoader);
             let loader = local.extension_loader.as_ref().unwrap_or(&default_loader);
             let loaded_extensions = loader
@@ -669,12 +673,17 @@ pub fn create_loopless_runtime_factory(
             } else {
                 load_project_context_files(&services.cwd, &services.agent_dir, None).files
             };
-            let skills_res = load_skills(&LoadSkillsOptions {
-                cwd: services.cwd.clone(),
-                agent_dir: services.agent_dir.clone(),
-                skill_paths: resource_inputs.additional_skill_paths,
-                include_defaults: !resource_inputs.no_skills,
-            });
+            // The project's `<config dir>/skills` is a default location only for a trusted project, as
+            // `load_resources` has it for the looped runtime.
+            let skills_res = load_skills_for_trust(
+                &LoadSkillsOptions {
+                    cwd: services.cwd.clone(),
+                    agent_dir: services.agent_dir.clone(),
+                    skill_paths: resource_inputs.additional_skill_paths,
+                    include_defaults: !resource_inputs.no_skills,
+                },
+                project_trusted,
+            );
             let catalog_resources = Arc::new(LooplessCatalogResources {
                 context_files,
                 skills: skills_res.skills,
@@ -871,5 +880,118 @@ mod tests {
             .expect("describe_tools");
         assert!(catalog["tools"].as_array().is_some_and(|a| !a.is_empty()));
         granted.dispose().await.expect("dispose");
+    }
+
+    /// A project skill next to a user skill, with the launch configuration for that project: its trust
+    /// saved when `trusted`, undecided otherwise (a runtime without a loop has no one to ask, so
+    /// undecided is untrusted).
+    fn project_with_skills(trusted: bool) -> (tempfile::TempDir, LooplessCliConfiguration) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cwd = dir.path().join("project");
+        let agent_dir = dir.path().join("agent");
+        let user_skills = agent_dir.join("skills");
+        let project_skills = cwd
+            .join(maho_core::config::config_dir_name())
+            .join("skills");
+        for (root, name) in [
+            (user_skills, "user-skill"),
+            (project_skills, "project-skill"),
+        ] {
+            let skill = root.join(name);
+            std::fs::create_dir_all(&skill).expect("skill dir");
+            std::fs::write(
+                skill.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: fixture\n---\nbody"),
+            )
+            .expect("skill");
+        }
+        let cfg = LooplessCliConfiguration {
+            cwd: cwd.to_string_lossy().into_owned(),
+            agent_dir: agent_dir.to_string_lossy().into_owned(),
+            no_extensions: true,
+            ..Default::default()
+        };
+        if trusted {
+            maho_core::trust_manager::ProjectTrustStore::new(&cfg.agent_dir)
+                .set(&cfg.cwd, Some(true))
+                .expect("save trust");
+        }
+        (dir, cfg)
+    }
+
+    /// The names of the skills a runtime built from `cfg` lists in its `describe_tools` catalog.
+    async fn catalog_skill_names(cfg: &LooplessCliConfiguration) -> Vec<String> {
+        let factory =
+            create_loopless_runtime_factory(cfg.clone(), LooplessRuntimeFactoryOptions::default());
+        let runtime = factory(LooplessRuntimeProfile::new(&cfg.cwd))
+            .await
+            .expect("build");
+        let catalog = runtime
+            .run_loop_hooks("describe_tools", json!({"sessionId": "s", "idle": true}))
+            .await
+            .expect("describe_tools");
+        runtime.dispose().await.expect("dispose");
+        let mut names: Vec<String> = catalog["context"]["skills"]
+            .as_array()
+            .expect("skills")
+            .iter()
+            .filter_map(|skill| skill["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_project_keeps_its_skills_out_of_the_loopless_catalog() {
+        let (_dir, cfg) = project_with_skills(false);
+        assert_eq!(catalog_skill_names(&cfg).await, ["user-skill"]);
+    }
+
+    #[tokio::test]
+    async fn a_trusted_project_adds_its_skills_to_the_loopless_catalog() {
+        let (_dir, cfg) = project_with_skills(true);
+        assert_eq!(
+            catalog_skill_names(&cfg).await,
+            ["project-skill", "user-skill"]
+        );
+    }
+
+    /// Records the trust a loopless runtime hands its extensions' base context.
+    #[derive(Default)]
+    struct TrustProbeLoader(std::sync::Mutex<Vec<bool>>);
+
+    #[async_trait]
+    impl LooplessExtensionLoader for TrustProbeLoader {
+        async fn load(&self, req: LooplessExtensionLoadRequest<'_>) -> LoadedLooplessExtensions {
+            self.0
+                .lock()
+                .expect("probe")
+                .push(req.base_context.is_project_trusted());
+            LoadedLooplessExtensions {
+                runner: Arc::new(Mutex::new(EmptyExtensionRunner)),
+                errors: Vec::new(),
+                flag_diagnostics: Vec::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_extensions_of_a_loopless_runtime_are_told_whether_the_project_is_trusted() {
+        for trusted in [false, true] {
+            let (_dir, cfg) = project_with_skills(trusted);
+            let probe = Arc::new(TrustProbeLoader::default());
+            let factory = create_loopless_runtime_factory(
+                cfg.clone(),
+                LooplessRuntimeFactoryOptions {
+                    extension_loader: Some(probe.clone()),
+                    ..Default::default()
+                },
+            );
+            let runtime = factory(LooplessRuntimeProfile::new(&cfg.cwd))
+                .await
+                .expect("build");
+            runtime.dispose().await.expect("dispose");
+            assert_eq!(*probe.0.lock().expect("probe"), [trusted]);
+        }
     }
 }
