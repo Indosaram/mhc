@@ -8,6 +8,8 @@
 # Runs, in order, on the checkout as it stands (staged, unstaged and untracked files included):
 #   cargo fmt --all --check
 #   cargo clippy --workspace --all-targets -- -D warnings
+#   cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown -- -D warnings
+#       (prints "wasm32-clippy: skipped" instead when that rustup target is not installed)
 #   cargo nextest run --workspace   (unless --fast)
 #
 # Exits non-zero on the first failing step and prints that step's tail; preflight failures exit 3.
@@ -76,6 +78,8 @@ run_step "fmt" cargo fmt --all --check
 run_step "clippy" cargo clippy --workspace --all-targets --message-format short -- -D warnings
 if rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
   run_step "wasm32-clippy" cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown --message-format short -- -D warnings
+else
+  echo "wasm32-clippy: skipped (rustup target add wasm32-unknown-unknown)"
 fi
 
 if [[ $fast == false ]]; then
