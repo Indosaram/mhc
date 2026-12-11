@@ -29,17 +29,27 @@ fn env_dir(env: &Env, key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The OpenCode desktop app's identifier; its config dir is `<platform config dir>/<id>`.
+pub const OPENCODE_DESKTOP_ID: &str = "ai.opencode.desktop";
+
 /// OpenCode config roots: `OPENCODE_CONFIG_DIR`, `$XDG_CONFIG_HOME/opencode` (else
-/// `<home>/.config/opencode`), `%APPDATA%\opencode`, and `.opencode` in `cwd` and its parents.
+/// `<home>/.config/opencode`), `%APPDATA%\opencode`, the desktop app's config dirs
+/// (`$XDG_CONFIG_HOME` or `<home>/.config`, `<home>/Library/Application Support` and `%APPDATA%`,
+/// each joined with [`OPENCODE_DESKTOP_ID`]), and `.opencode` in `cwd` and its parents.
 pub fn opencode_roots(cwd: &Path, env: &Env, home: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     roots.extend(env_dir(env, "OPENCODE_CONFIG_DIR"));
+    let config = env_dir(env, "XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    let appdata = env_dir(env, "APPDATA");
+    roots.push(config.join("opencode"));
+    roots.extend(appdata.as_ref().map(|dir| dir.join("opencode")));
+    roots.push(config.join(OPENCODE_DESKTOP_ID));
     roots.push(
-        env_dir(env, "XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("opencode"),
+        home.join("Library")
+            .join("Application Support")
+            .join(OPENCODE_DESKTOP_ID),
     );
-    roots.extend(env_dir(env, "APPDATA").map(|dir| dir.join("opencode")));
+    roots.extend(appdata.map(|dir| dir.join(OPENCODE_DESKTOP_ID)));
     let cwd = maho_support::normalize_lexically(cwd);
     roots.extend(
         cwd.ancestors()
