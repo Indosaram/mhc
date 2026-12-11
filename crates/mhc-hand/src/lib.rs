@@ -1,31 +1,49 @@
-//! Loop-less sandbox executor (`mhc-hand`) speaking `machine_op_v1` JSONL.
+//! Loop-less filesystem and shell executor (`mhc-hand`) speaking `machine_op_v1` JSONL.
 //!
-//! Designed for cloud lane workers where `mhc-fx-wasm` runs the stateless/durable
-//! agent brain on an edge/WASM worker and delegates only workspace-confined filesystem
-//! and shell effects (`fs.read`, `fs.write`, `fs.edit`, `bash.exec`) to an isolated sandbox.
+//! Designed for cloud lane workers where `mhc-fx-wasm` runs the stateless/durable agent brain on
+//! an edge/WASM worker and delegates the effects `fs.read`, `fs.write`, `fs.edit` and `bash.exec`
+//! to a machine it can reach.
+//!
+//! # Not a sandbox
+//!
+//! `mhc-hand` only confines the `fs.*` paths to the workspace root and starts `bash.exec` with a
+//! working directory inside it. The shell command itself is not confined: it can read and write
+//! anything the hand's OS user can, use the network and start any program. Run the hand inside an
+//! OS-level sandbox or container (a VM, namespaces with seccomp, an unprivileged user on a
+//! locked-down filesystem) that provides the isolation, and treat anyone who can send it
+//! `machine_op` records as able to run code as that user.
+//!
+//! Commands start from an empty environment: only the hand's own `PATH`, `HOME`, `USER`, `LANG`,
+//! `LC_*`, `TERM`, `TMPDIR` and `SHELL`, the variables named in
+//! [`HandConfig::env_passthrough`] (`--allow-env`) and the request's `env_overlay` reach them, and
+//! secret-looking names are scrubbed unless they were named explicitly.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use maho_process_env::env_scrub::scrub_secrets;
 use maho_rpc_proto::machine_op::wire::{
-    MACHINE_OP_CAPABILITY, MachineOpCommand, MachineOpRequest, OpOutcome, OpState,
-    machine_op_answer, machine_op_conflict, machine_op_malformed, parse_machine_op,
-    parse_owned_op_lookup,
+    MACHINE_OP_CAPABILITY, MachineOpCommand, MachineOpRequest, OpOutcome, machine_op_answer,
+    machine_op_conflict, machine_op_malformed, parse_machine_op, parse_owned_op_lookup,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
-/// Maximum captured stdout/stderr bytes per `bash.exec` invocation (512 KiB).
+#[cfg(unix)]
+mod bash;
+
+/// Maximum captured stdout/stderr bytes per stream for one `bash.exec` invocation (512 KiB).
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 /// Default operation timeout when `deadline_ms` is omitted (30s).
 pub const DEFAULT_OP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest file `fs.read` returns (4 MiB); a bigger one is refused instead of read into memory.
+const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
+/// How many settled ops a hand remembers for retries and `machine_op_result` lookups; past it the
+/// oldest outcome is forgotten, and its op id would run again if a request repeated it.
+const MAX_SETTLED_OPS: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum HandError {
@@ -37,54 +55,73 @@ pub enum HandError {
 struct TrackedOp {
     sender: String,
     cancel_tx: watch::Sender<bool>,
-    outcome: Option<OpOutcome>,
+    /// `None` while the op runs, then its outcome. Requests that repeat the op id wait on it.
+    outcome: watch::Sender<Option<OpOutcome>>,
 }
 
-/// Ensures an aborted or timed-out `bash.exec` tears down its entire Unix process group
-/// (including grandchild processes holding stdout/stderr pipes) without `unsafe`.
-struct ProcessGroupGuard {
-    #[cfg(unix)]
-    pgid: Option<u32>,
-    disarmed: bool,
+/// Every op the hand has accepted and not yet forgotten, by op id.
+#[derive(Default)]
+struct OpTable {
+    entries: HashMap<String, TrackedOp>,
+    /// Op ids in the order they settled, oldest first. Running ops are not listed, so they are
+    /// never forgotten.
+    settled: VecDeque<String>,
 }
 
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
-        #[cfg(not(unix))]
-        let _ = pid;
-        Self {
-            #[cfg(unix)]
-            pgid: pid,
-            disarmed: false,
-        }
+/// What a `machine_op` request found when it claimed its op id.
+enum OpClaim {
+    /// A new op: this request runs it, and is cancelled through the receiver.
+    Run(watch::Receiver<bool>),
+    /// The op is running or already settled: this request returns its outcome.
+    Attach(watch::Receiver<Option<OpOutcome>>),
+    /// The op id belongs to another sender.
+    Conflict,
+}
+
+/// Settles a claimed op as abandoned if its request is dropped before it finishes, so requests
+/// attached to it are released instead of waiting for an outcome nobody will produce.
+struct OpRun<'a> {
+    hand: &'a HandExecutor,
+    op_id: &'a str,
+    settled: bool,
+}
+
+impl OpRun<'_> {
+    fn settle(mut self, outcome: OpOutcome) -> OpOutcome {
+        self.settled = true;
+        self.hand.finish_op(self.op_id, outcome.clone());
+        outcome
     }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
 }
 
-impl Drop for ProcessGroupGuard {
+impl Drop for OpRun<'_> {
     fn drop(&mut self) {
-        if self.disarmed {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pgid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if !self.settled {
+            self.hand.finish_op(self.op_id, abandoned());
         }
     }
+}
+
+fn abandoned() -> OpOutcome {
+    OpOutcome::cancelled("abandoned", "operation was dropped before it finished")
+}
+
+/// Waits for the op behind `settled` to settle and returns its outcome.
+async fn settled_outcome(settled: &mut watch::Receiver<Option<OpOutcome>>) -> OpOutcome {
+    settled
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|state| state.clone())
+        .unwrap_or_else(abandoned)
 }
 
 #[derive(Clone, Debug)]
 pub struct HandConfig {
     pub workspace_root: PathBuf,
     pub default_timeout: Duration,
+    /// Names of the hand's own environment variables that commands inherit on top of the built-in
+    /// allowlist, and that are kept even when they look like secrets (`--allow-env`).
     pub env_passthrough: Vec<String>,
 }
 
@@ -101,8 +138,9 @@ impl HandConfig {
 pub struct HandExecutor {
     canonical_root: PathBuf,
     default_timeout: Duration,
+    #[cfg_attr(not(unix), allow(dead_code))]
     env_passthrough: Vec<String>,
-    ops: Mutex<HashMap<String, TrackedOp>>,
+    ops: Mutex<OpTable>,
 }
 
 impl HandExecutor {
@@ -113,7 +151,7 @@ impl HandExecutor {
             canonical_root,
             default_timeout: config.default_timeout,
             env_passthrough: config.env_passthrough,
-            ops: Mutex::new(HashMap::new()),
+            ops: Mutex::new(OpTable::default()),
         })
     }
 
@@ -175,7 +213,7 @@ impl HandExecutor {
                     }
                 };
                 let guard = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(entry) = guard.get(&lookup.op_id) else {
+                let Some(entry) = guard.entries.get(&lookup.op_id) else {
                     return to_json_response(machine_op_answer(
                         id,
                         command,
@@ -185,7 +223,8 @@ impl HandExecutor {
                 if entry.sender != lookup.sender && !lookup.cross_owner {
                     return to_json_response(machine_op_conflict(id, command));
                 }
-                match &entry.outcome {
+                let settled = entry.outcome.borrow();
+                match &*settled {
                     Some(outcome) => to_json_response(machine_op_answer(
                         id,
                         command,
@@ -206,7 +245,7 @@ impl HandExecutor {
                     }
                 };
                 let guard = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
-                let Some(entry) = guard.get(&lookup.op_id) else {
+                let Some(entry) = guard.entries.get(&lookup.op_id) else {
                     return to_json_response(machine_op_answer(
                         id,
                         command,
@@ -244,37 +283,31 @@ impl HandExecutor {
 
     /// Executes a validated [`MachineOpRequest`] directly, enforcing sender idempotency,
     /// workspace path confinement, secret scrubbing, and bounded timeouts.
+    ///
+    /// A request that repeats the `op_id` of an op that is still running does not start it again:
+    /// it waits for that op and returns its outcome, as it does for an op that already settled.
     pub async fn execute_op(&self, req: MachineOpRequest) -> OpOutcome {
-        let cancel_rx = {
-            let mut guard = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = guard.get(&req.op_id) {
-                if existing.sender != req.sender && !req.cross_owner {
-                    return OpOutcome::refused(
-                        "machine_op_conflict",
-                        "op_id is bound to another sender",
-                    );
-                }
-                if let Some(done) = &existing.outcome {
-                    return done.clone();
-                }
+        let cancel_rx = match self.claim_op(&req) {
+            OpClaim::Run(cancel_rx) => cancel_rx,
+            OpClaim::Attach(mut settled) => return settled_outcome(&mut settled).await,
+            OpClaim::Conflict => {
+                return OpOutcome::refused(
+                    "machine_op_conflict",
+                    "op_id is bound to another sender",
+                );
             }
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            guard.insert(
-                req.op_id.clone(),
-                TrackedOp {
-                    sender: req.sender.clone(),
-                    cancel_tx,
-                    outcome: None,
-                },
-            );
-            cancel_rx
+        };
+        let run = OpRun {
+            hand: self,
+            op_id: &req.op_id,
+            settled: false,
         };
 
         let Some(timeout) = self.compute_timeout(req.deadline_ms) else {
-            let expired =
-                OpOutcome::timed_out("deadline_exceeded", "operation deadline already elapsed");
-            self.finish_op(&req.op_id, expired.clone());
-            return expired;
+            return run.settle(OpOutcome::timed_out(
+                "deadline_exceeded",
+                "operation deadline already elapsed",
+            ));
         };
 
         let mut cancel_wait = cancel_rx.clone();
@@ -294,14 +327,46 @@ impl HandExecutor {
             }
         };
 
-        self.finish_op(&req.op_id, outcome.clone());
-        outcome
+        run.settle(outcome)
     }
 
+    /// Registers `req.op_id` for the caller to run, unless it is already known (running or
+    /// settled) or belongs to another sender.
+    fn claim_op(&self, req: &MachineOpRequest) -> OpClaim {
+        let mut table = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(existing) = table.entries.get(&req.op_id) {
+            if existing.sender != req.sender && !req.cross_owner {
+                return OpClaim::Conflict;
+            }
+            return OpClaim::Attach(existing.outcome.subscribe());
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (outcome, _) = watch::channel(None);
+        table.entries.insert(
+            req.op_id.clone(),
+            TrackedOp {
+                sender: req.sender.clone(),
+                cancel_tx,
+                outcome,
+            },
+        );
+        OpClaim::Run(cancel_rx)
+    }
+
+    /// Records the outcome of a running op, which releases every request attached to it, and
+    /// forgets the oldest settled op beyond [`MAX_SETTLED_OPS`].
     fn finish_op(&self, op_id: &str, outcome: OpOutcome) {
         let mut guard = self.ops.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = guard.get_mut(op_id) {
-            entry.outcome = Some(outcome);
+        let table = &mut *guard;
+        let Some(entry) = table.entries.get(op_id) else {
+            return;
+        };
+        entry.outcome.send_replace(Some(outcome));
+        table.settled.push_back(op_id.to_owned());
+        if table.settled.len() > MAX_SETTLED_OPS
+            && let Some(oldest) = table.settled.pop_front()
+        {
+            table.entries.remove(&oldest);
         }
     }
 
@@ -321,6 +386,12 @@ impl HandExecutor {
     }
 
     async fn dispatch_inner(&self, req: &MachineOpRequest) -> OpOutcome {
+        if !req.scope.confined {
+            return OpOutcome::refused(
+                "scope_violation",
+                "mhc-hand has no unconfined mode; scope.confined must be true",
+            );
+        }
         let scope_root = match self.validate_scope_root(&req.scope.root) {
             Ok(root) => root,
             Err(outcome) => return outcome,
@@ -362,7 +433,7 @@ impl HandExecutor {
             return Err(OpOutcome::refused(
                 "scope_violation",
                 format!(
-                    "scope.root '{}' escapes sandbox root '{}'",
+                    "scope.root '{}' escapes workspace root '{}'",
                     canonical.display(),
                     self.canonical_root.display()
                 ),
@@ -478,7 +549,21 @@ impl HandExecutor {
             Ok(p) => p,
             Err(err) => return err,
         };
-        let content = match tokio::fs::read_to_string(&target).await {
+        let mut bytes = Vec::new();
+        let read = async {
+            let file = tokio::fs::File::open(&target).await?;
+            file.take(MAX_READ_BYTES + 1).read_to_end(&mut bytes).await
+        };
+        if let Err(err) = read.await {
+            return OpOutcome::failed("io_error", format!("failed reading '{raw_path}': {err}"));
+        }
+        if bytes.len() as u64 > MAX_READ_BYTES {
+            return OpOutcome::refused(
+                "file_too_large",
+                format!("'{raw_path}' is larger than the {MAX_READ_BYTES}-byte fs.read limit"),
+            );
+        }
+        let content = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(err) => {
                 return OpOutcome::failed(
@@ -669,6 +754,7 @@ impl HandExecutor {
         OpOutcome::applied(resp)
     }
 
+    #[cfg(unix)]
     async fn op_bash(
         &self,
         scope_root: &Path,
@@ -691,79 +777,21 @@ impl HandExecutor {
             None => scope_root.to_path_buf(),
         };
 
-        let mut scrubbed_env: BTreeMap<String, String> = std::env::vars().collect();
-        for (k, v) in env_overlay {
-            scrubbed_env.insert(k.clone(), v.clone());
-        }
-        scrub_secrets(&mut scrubbed_env, &self.env_passthrough);
-
-        let mut cmd = Command::new("bash");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.as_std_mut().process_group(0);
-        }
-        cmd.arg("-c")
-            .arg(command_str)
-            .current_dir(&cwd)
-            .env_clear()
-            .envs(&scrubbed_env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                return OpOutcome::failed(
-                    "spawn_failed",
-                    format!("failed spawning bash in sandbox: {err}"),
-                );
-            }
-        };
-        let mut pg_guard = ProcessGroupGuard::new(child.id());
-
-        let output = match child.wait_with_output().await {
-            Ok(output) => {
-                pg_guard.disarm();
-                output
-            }
-            Err(err) => {
-                return OpOutcome::failed(
-                    "spawn_failed",
-                    format!("failed waiting on bash in sandbox: {err}"),
-                );
-            }
-        };
-
-        let stdout = truncate_utf8(&output.stdout, MAX_OUTPUT_BYTES);
-        let stderr = truncate_utf8(&output.stderr, MAX_OUTPUT_BYTES);
-        let exit_code = output.status.code().unwrap_or(-1);
-
-        let mut resp = Map::new();
-        resp.insert("stdout".to_owned(), Value::String(stdout));
-        resp.insert("stderr".to_owned(), Value::String(stderr));
-        resp.insert("exitCode".to_owned(), json!(exit_code));
-        resp.insert(
-            "truncated".to_owned(),
-            json!(output.stdout.len() > MAX_OUTPUT_BYTES || output.stderr.len() > MAX_OUTPUT_BYTES),
-        );
-        OpOutcome {
-            state: OpState::Applied,
-            response: Some(resp),
-            error: None,
-        }
+        bash::run(command_str, &cwd, env_overlay, &self.env_passthrough).await
     }
-}
 
-fn truncate_utf8(bytes: &[u8], limit: usize) -> String {
-    let slice = if bytes.len() > limit {
-        &bytes[..limit]
-    } else {
-        bytes
-    };
-    String::from_utf8_lossy(slice).into_owned()
+    #[cfg(not(unix))]
+    async fn op_bash(
+        &self,
+        _scope_root: &Path,
+        _args: &Map<String, Value>,
+        _env_overlay: &BTreeMap<String, String>,
+    ) -> OpOutcome {
+        OpOutcome::refused(
+            "unsupported_op",
+            "bash.exec is only supported on unix hosts",
+        )
+    }
 }
 
 fn to_json_response(resp: maho_rpc_proto::delegation_wire::DelegationResponse) -> Value {
@@ -831,9 +859,97 @@ where
     writer_task.await.map_err(std::io::Error::other)?
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
+    use std::io::Read;
+
+    use maho_rpc_proto::machine_op::wire::{OpScope, OpState};
+    use tokio::sync::oneshot;
+
     use super::*;
+
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn make_fifo(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {} failed", path.display());
+        path
+    }
+
+    // A test command and the test meet in a named pipe, so the test awaits the exact moment the
+    // command has reached a point instead of sleeping or polling for it.
+
+    /// Fires once the command under test has written to the pipe `name` in `dir`.
+    fn fifo_written(dir: &Path, name: &str) -> oneshot::Receiver<()> {
+        let path = make_fifo(dir, name);
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            // Opening a pipe for reading blocks until the command opens it for writing.
+            let mut pipe = std::fs::File::open(&path).expect("open fifo");
+            let mut marker = [0u8; 1];
+            pipe.read_exact(&mut marker).expect("read marker");
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// Fires once every process that held the pipe `name` in `dir` open for writing has exited.
+    fn fifo_closed(dir: &Path, name: &str) -> oneshot::Receiver<()> {
+        let path = make_fifo(dir, name);
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let mut pipe = std::fs::File::open(&path).expect("open fifo");
+            pipe.read_to_end(&mut Vec::new()).expect("read to end");
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    /// Lets the command that is blocked reading the pipe at `path` continue.
+    fn open_gate(path: PathBuf) {
+        std::thread::spawn(move || std::fs::write(path, b"go\n").expect("open gate"));
+    }
+
+    async fn event(what: &str, signal: oneshot::Receiver<()>) {
+        tokio::time::timeout(EVENT_TIMEOUT, signal)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .unwrap_or_else(|_| panic!("the fifo reader ended before {what}"));
+    }
+
+    async fn is_known(hand: &HandExecutor, op_id: &str) -> bool {
+        let lookup = json!({
+            "id": "lookup",
+            "type": "machine_op_result",
+            "op_id": op_id,
+            "sender": "lane-1",
+        });
+        let reply = hand.handle_record(&lookup).await;
+        reply["data"]["known"].as_bool().expect("known flag")
+    }
+
+    fn op_request(op: &str, op_id: &str, args: Value) -> MachineOpRequest {
+        MachineOpRequest {
+            op: op.to_owned(),
+            args: args
+                .as_object()
+                .cloned()
+                .expect("args must be a JSON object"),
+            op_id: op_id.to_owned(),
+            deadline_ms: None,
+            scope: OpScope {
+                root: "/workspace".to_owned(),
+                confined: true,
+            },
+            sender: "lane-1".to_owned(),
+            env_overlay: BTreeMap::new(),
+            cross_owner: false,
+        }
+    }
 
     #[tokio::test]
     async fn confines_paths_scrubs_secrets_and_applies_edits() {
@@ -868,7 +984,6 @@ mod tests {
         assert_eq!(empty_resp["data"]["state"], "applied");
         assert_eq!(empty_resp["data"]["response"]["bytesWritten"], 0);
 
-        #[cfg(unix)]
         {
             let outside_dir = tempfile::tempdir().expect("outside tempdir");
             let link_path = dir.path().join("escaped_link");
@@ -947,9 +1062,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_repeated_in_flight_op_id_attaches_to_the_running_op() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig {
+            default_timeout: Duration::from_secs(10),
+            ..HandConfig::new(dir.path())
+        })
+        .expect("hand");
+        let started = fifo_written(dir.path(), "started.fifo");
+        let gate = make_fifo(dir.path(), "gate.fifo");
+
+        // Records each execution, announces itself, then waits at the gate before it finishes.
+        let request = op_request(
+            "bash.exec",
+            "op-repeat",
+            json!({ "command": "echo ran >> runs.txt; echo started > started.fifo; read -r _ < gate.fifo; echo finished" }),
+        );
+
+        let first = hand.execute_op(request.clone());
+        let second = async {
+            event("the command to start", started).await;
+            let mut duplicate = std::pin::pin!(hand.execute_op(request.clone()));
+            // Poll the duplicate once, so it has met the running op before the gate opens.
+            tokio::select! {
+                biased;
+                _ = &mut duplicate => panic!("a duplicate of a running op must wait for it"),
+                () = std::future::ready(()) => {}
+            }
+            open_gate(gate);
+            duplicate.await
+        };
+        let (first, second) = tokio::join!(first, second);
+
+        assert_eq!(first.state, OpState::Applied);
+        assert_eq!(
+            first.response.as_ref().expect("response")["stdout"],
+            "finished\n"
+        );
+        assert_eq!(
+            second, first,
+            "a repeated op id must return the outcome of the op it attached to"
+        );
+        let runs = std::fs::read_to_string(dir.path().join("runs.txt")).expect("runs.txt");
+        assert_eq!(runs.lines().count(), 1, "the command must run once");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_settled_op_id_returns_the_stored_outcome_without_running_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        let request = op_request(
+            "bash.exec",
+            "op-once",
+            json!({ "command": "echo ran >> runs.txt; echo done" }),
+        );
+
+        let first = hand.execute_op(request.clone()).await;
+        let second = hand.execute_op(request).await;
+
+        assert_eq!(first.state, OpState::Applied);
+        assert_eq!(second, first);
+        let runs = std::fs::read_to_string(dir.path().join("runs.txt")).expect("runs.txt");
+        assert_eq!(runs.lines().count(), 1, "the command must run once");
+    }
+
+    #[tokio::test]
+    async fn dropping_the_running_request_releases_the_requests_attached_to_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        let started = fifo_written(dir.path(), "started.fifo");
+        let request = op_request(
+            "bash.exec",
+            "op-abandoned",
+            json!({ "command": "echo started > started.fifo; sleep 30" }),
+        );
+
+        let mut owner = Box::pin(hand.execute_op(request.clone()));
+        tokio::select! {
+            biased;
+            _ = &mut owner => panic!("the command runs until it is cancelled"),
+            () = event("the command to start", started) => {}
+        }
+        let mut duplicate = std::pin::pin!(hand.execute_op(request));
+        // Poll the duplicate once, so it has met the running op before the owner goes away.
+        tokio::select! {
+            biased;
+            _ = &mut duplicate => panic!("a duplicate of a running op must wait for it"),
+            () = std::future::ready(()) => {}
+        }
+
+        drop(owner);
+
+        let released = tokio::time::timeout(EVENT_TIMEOUT, duplicate)
+            .await
+            .expect("the attached request must be released when the running one is dropped");
+        assert_eq!(released.state, OpState::Cancelled);
+        assert_eq!(released.error.expect("error").code, "abandoned");
+    }
+
+    #[tokio::test]
     async fn serve_jsonl_cancels_in_flight_bash_and_answers_health_concurrently() {
         let dir = tempfile::tempdir().expect("tempdir");
         let hand = Arc::new(HandExecutor::new(HandConfig::new(dir.path())).expect("hand"));
+        let started = fifo_written(dir.path(), "started.fifo");
+        let group_exited = fifo_closed(dir.path(), "group.fifo");
 
         let (mut client_write, server_read) = tokio::io::duplex(64 * 1024);
         let (server_write, client_read) = tokio::io::duplex(64 * 1024);
@@ -957,12 +1173,14 @@ mod tests {
         let server_task = tokio::spawn(serve_jsonl(hand, server_read, server_write));
         let mut reader = BufReader::new(client_read).lines();
 
-        // Start a slow bash command with a grandchild sleep holding stdout.
+        // Start a slow bash command. The shell and its backgrounded grandchild both hold
+        // `group.fifo` open, so that pipe only reaches end-of-file once the whole process group
+        // is gone.
         let started_line = json!({
             "id": "slow-1",
             "type": "machine_op",
             "op": "bash.exec",
-            "args": { "command": "echo ready; sleep 30" },
+            "args": { "command": "exec 3> group.fifo; sleep 30 & echo started > started.fifo; wait" },
             "op_id": "op-slow-bash",
             "scope": { "root": "/workspace", "confined": true },
             "sender": "lane-1",
@@ -974,32 +1192,30 @@ mod tests {
             .expect("write slow op");
         client_write.flush().await.expect("flush");
 
-        // Poll machine_op_result until the op is registered (`known == true`), proving it is in flight.
-        loop {
-            let probe = json!({
-                "id": "probe",
-                "type": "machine_op_result",
-                "op_id": "op-slow-bash",
-                "sender": "lane-1",
-            })
-            .to_string();
-            client_write
-                .write_all(format!("{probe}\n").as_bytes())
-                .await
-                .expect("write probe");
-            client_write.flush().await.expect("flush");
+        // The command announces itself once it runs, so the op is in flight and unsettled.
+        event("the command to start", started).await;
+        let probe = json!({
+            "id": "probe",
+            "type": "machine_op_result",
+            "op_id": "op-slow-bash",
+            "sender": "lane-1",
+        })
+        .to_string();
+        client_write
+            .write_all(format!("{probe}\n").as_bytes())
+            .await
+            .expect("write probe");
+        client_write.flush().await.expect("flush");
 
-            let line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
-                .await
-                .expect("probe response within 5s")
-                .expect("io")
-                .expect("line");
-            let val: Value = serde_json::from_str(&line).expect("json");
-            if val["id"] == "probe" && val["data"]["known"] == true {
-                assert_eq!(val["data"]["settled"], false);
-                break;
-            }
-        }
+        let probe_line = tokio::time::timeout(Duration::from_secs(5), reader.next_line())
+            .await
+            .expect("probe response within 5s")
+            .expect("io")
+            .expect("line");
+        let probe_val: Value = serde_json::from_str(&probe_line).expect("json");
+        assert_eq!(probe_val["id"], "probe");
+        assert_eq!(probe_val["data"]["known"], true);
+        assert_eq!(probe_val["data"]["settled"], false);
 
         // Health check must succeed immediately even while `sleep 30` is running.
         let health = json!({ "id": "health-1", "type": "machine_op_health" }).to_string();
@@ -1050,10 +1266,138 @@ mod tests {
             }
         }
 
+        // Cancelling kills the whole process group, grandchild included.
+        event("the process group to exit", group_exited).await;
+
         drop(client_write);
         server_task
             .await
             .expect("join")
             .expect("serve_jsonl clean exit");
+    }
+
+    #[tokio::test]
+    async fn bash_output_past_the_cap_is_drained_but_not_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+
+        // Far more than the cap on both streams. The command can only finish, and exit 0, if
+        // the hand keeps reading what it does not keep.
+        let outcome = hand
+            .execute_op(op_request(
+                "bash.exec",
+                "op-flood",
+                json!({ "command": "head -c 50000000 /dev/zero; head -c 3000000 /dev/zero >&2" }),
+            ))
+            .await;
+
+        assert_eq!(outcome.state, OpState::Applied);
+        let response = outcome.response.expect("response");
+        assert_eq!(response["exitCode"], 0);
+        assert_eq!(response["truncated"], true);
+        assert_eq!(
+            response["stdout"].as_str().map(str::len),
+            Some(MAX_OUTPUT_BYTES)
+        );
+        assert_eq!(
+            response["stderr"].as_str().map(str::len),
+            Some(MAX_OUTPUT_BYTES)
+        );
+    }
+
+    #[tokio::test]
+    async fn bash_starts_from_an_empty_environment_plus_the_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+
+        // `compgen -e` names the exported variables, whatever the hand's own environment holds.
+        let outcome = hand
+            .execute_op(op_request(
+                "bash.exec",
+                "op-env",
+                json!({ "command": "compgen -e" }),
+            ))
+            .await;
+
+        assert_eq!(outcome.state, OpState::Applied);
+        let response = outcome.response.expect("response");
+        let inherited = ["PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "SHELL"];
+        let exported_by_bash = ["PWD", "OLDPWD", "SHLVL", "_"];
+        let strays: Vec<&str> = response["stdout"]
+            .as_str()
+            .expect("stdout")
+            .lines()
+            .filter(|name| {
+                !inherited.contains(name)
+                    && !exported_by_bash.contains(name)
+                    && !name.starts_with("LC_")
+            })
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "variables outside the allowlist reached the command: {strays:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fs_read_refuses_a_file_over_the_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        let cap = usize::try_from(MAX_READ_BYTES).expect("cap fits in usize");
+        std::fs::write(dir.path().join("at_cap.txt"), vec![b'a'; cap]).expect("write");
+        std::fs::write(dir.path().join("over_cap.txt"), vec![b'a'; cap + 1]).expect("write");
+
+        let at_cap = hand
+            .execute_op(op_request(
+                "fs.read",
+                "op-at-cap",
+                json!({ "path": "at_cap.txt" }),
+            ))
+            .await;
+        assert_eq!(at_cap.state, OpState::Applied);
+
+        let over_cap = hand
+            .execute_op(op_request(
+                "fs.read",
+                "op-over-cap",
+                json!({ "path": "over_cap.txt" }),
+            ))
+            .await;
+        assert_eq!(over_cap.state, OpState::Refused);
+        assert_eq!(over_cap.error.expect("error").code, "file_too_large");
+    }
+
+    #[tokio::test]
+    async fn an_unconfined_scope_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        let mut request = op_request(
+            "fs.write",
+            "op-unconfined",
+            json!({ "path": "unconfined.txt", "content": "x" }),
+        );
+        request.scope.confined = false;
+
+        let outcome = hand.execute_op(request).await;
+
+        assert_eq!(outcome.state, OpState::Refused);
+        assert_eq!(outcome.error.expect("error").code, "scope_violation");
+        assert!(!dir.path().join("unconfined.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn only_the_most_recent_settled_ops_are_remembered() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hand = HandExecutor::new(HandConfig::new(dir.path())).expect("hand");
+        for n in 0..=MAX_SETTLED_OPS {
+            let outcome = hand
+                .execute_op(op_request("no.such.op", &format!("op-{n}"), json!({})))
+                .await;
+            assert_eq!(outcome.state, OpState::Refused);
+        }
+
+        assert!(!is_known(&hand, "op-0").await);
+        assert!(is_known(&hand, "op-1").await);
+        assert!(is_known(&hand, &format!("op-{MAX_SETTLED_OPS}")).await);
     }
 }

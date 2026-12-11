@@ -5333,6 +5333,7 @@ version = "0.0.0"
 dependencies = [
  "maho-process-env",
  "maho-rpc-proto",
+ "nix 0.28.0",
  "serde",
  "serde_json",
  "tempfile",

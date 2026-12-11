@@ -20,5 +20,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "=0.28.0", features = ["signal"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }

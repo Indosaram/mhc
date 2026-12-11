@@ -1,4 +1,8 @@
 //! Standalone `mhc-hand` binary serving `machine_op_v1` JSONL over stdin/stdout.
+//!
+//! This is not a sandbox: it only confines `fs.*` paths and the `bash.exec` working directory to
+//! `--root`, and the commands themselves are unconfined. Run it inside an OS-level sandbox or
+//! container.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -6,6 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mhc_hand::{HandConfig, HandExecutor, serve_jsonl};
+
+const USAGE: &str = "\
+usage: mhc-hand [--root <dir>] [--timeout-ms <ms>] [--allow-env <KEY>]...
+
+mhc-hand is not a sandbox: run it inside an OS-level sandbox or container.
+Commands start from an empty environment plus this process's PATH, HOME, USER, LANG, LC_*,
+TERM, TMPDIR and SHELL; each --allow-env passes one more variable of this process.";
 
 fn parse_args() -> Result<HandConfig, String> {
     let mut root: Option<PathBuf> = None;
@@ -40,10 +51,7 @@ fn parse_args() -> Result<HandConfig, String> {
                 passthrough.push(key);
             }
             "--help" | "-h" => {
-                return Err(
-                    "usage: mhc-hand [--root <dir>] [--timeout-ms <ms>] [--allow-env <KEY>]"
-                        .to_owned(),
-                );
+                return Err(USAGE.to_owned());
             }
             other => {
                 return Err(format!("unknown argument '{other}'"));
