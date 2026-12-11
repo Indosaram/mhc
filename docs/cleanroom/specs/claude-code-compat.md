@@ -155,7 +155,9 @@ full model ids; OpenCode-style files use `provider/model`.
 - Resolved, direct command (no §4): the session switches to the resolved model for the turn the
   command starts, and switches back to the model that was active before the command when that turn
   ends (agent settled / aborted / errored). If the user changes the model while that turn runs, do
-  not switch back. Use `ExtensionApi::set_model` (`types.rs:7224`) for both switches.
+  not switch back. Use `ExtensionApi::set_session_model` for both switches: it changes this
+  session only, so neither switch rewrites the saved default model in `settings.json` (an earlier
+  draft named the persisting `set_model`, which is wrong for a one-turn override).
 - Resolved, task-routed command: pass the canonical `provider/id` as the task's `model` parameter
   instead; the session model does not change.
 - Not resolvable: show one warning notification that names the command and the value, then run
@@ -379,7 +381,9 @@ discovery terminates.
 T4. Front matter listing fields.
 Given `deploy.md` with `description: Ship it` and `argument-hint: <env>`.
 Then `get_commands` lists `deploy` with a description containing `Ship it` and argument hint
-`<env>`.
+`<env>`. The hint is checked on the session's command catalog (`AgentSession::get_commands`, which
+autocomplete reads). The RPC `get_commands` reply has no argument-hint field (unchanged from
+senpi), so the hint is not observable over RPC; that is a known gap, not part of this test.
 
 T5. Project overrides user; trust gate.
 Given `<claude>/commands/review.md` (body `USER`) and `<cwd>/.claude/commands/review.md` (body

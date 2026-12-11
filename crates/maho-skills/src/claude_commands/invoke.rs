@@ -40,7 +40,8 @@ pub trait CommandHost: Send + Sync {
         params: Value,
         signal: AbortSignal,
     ) -> HostFuture<'_, Result<TaskOutcome, String>>;
-    /// Switches the session to `provider/id`; `Ok(false)` when the session refused it.
+    /// Switches this session to `provider/id` without saving it as the default model; `Ok(false)`
+    /// when the session refused it.
     fn switch_model<'a>(&'a self, model: &'a str) -> HostFuture<'a, Result<bool, String>>;
     fn wait_for_idle(&self) -> HostFuture<'_, ()>;
 }

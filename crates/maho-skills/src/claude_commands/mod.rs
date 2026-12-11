@@ -21,14 +21,18 @@ use maho_ext_hooks::claude_plugins::ClaudeLocations;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The `<builtin:claude-compat>` extension. `locations` overrides the Claude directory and home
-/// (tests); `None` resolves them from the process environment at registration.
+/// (tests); `None` resolves them from the process environment at registration. `debug_log`
+/// overrides the debug log that discovery and registration notes go to (tests); `None` is the
+/// brand debug log.
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeCompatExtension {
     pub locations: Option<ClaudeLocations>,
+    pub debug_log: Option<PathBuf>,
 }
 
 impl ClaudeCompatExtension {
@@ -147,8 +151,9 @@ impl CommandHost for ApiHost<'_> {
                 .model_registry
                 .find(provider, id)
                 .ok_or_else(|| format!("{model} is not in the model registry"))?;
+            // A session-only switch: the override and its revert never touch the saved default.
             self.api
-                .set_model(found)
+                .set_session_model(found)
                 .await
                 .map_err(|error| error.message)
         })
@@ -161,6 +166,8 @@ impl CommandHost for ApiHost<'_> {
 
 struct State {
     locations: ClaudeLocations,
+    /// `None` writes notes to the brand debug log.
+    debug_log: Option<PathBuf>,
     /// Registration handle: commands are (re)registered after every discovery pass.
     registrar: Mutex<ExtensionApi>,
     /// Action handle for messages, tools and model switches while a command runs.
@@ -186,6 +193,18 @@ fn retained(api: &ExtensionApi) -> ExtensionApi {
 }
 
 impl State {
+    /// Records a discovery or registration note in the debug log; these never reach stderr,
+    /// which print and RPC runs hand to the caller.
+    fn log(&self, line: &str) {
+        let text = format!("claude-compat: {line}");
+        match &self.debug_log {
+            Some(path) => {
+                maho_core::hidden_stdout_log::append_debug_log_entry_to(path, "debug", &text)
+            }
+            None => maho_core::hidden_stdout_log::append_debug_note(&text),
+        }
+    }
+
     /// Names Claude commands must not take: built-in interactive commands and every command the
     /// session already lists that is not one of ours (other extensions, prompt templates).
     fn taken_names(&self) -> BTreeSet<String> {
@@ -219,8 +238,8 @@ impl State {
         let mut current = BTreeMap::new();
         for command in commands {
             if taken.contains(&command.name) {
-                maho_ext_api::diagnostic(&format!(
-                    "claude-compat: /{} from {} not registered: the name belongs to another command",
+                self.log(&format!(
+                    "/{} from {} not registered: the name belongs to another command",
                     command.name,
                     command.file.display()
                 ));
@@ -262,10 +281,10 @@ impl State {
         };
         let controller = AbortController::new();
         lock(&self.running).push(controller.clone());
-        // The command context's signal (when it has a live one) cancels a routed task as well.
-        let live_signal = ctx.signal.as_ref().filter(|signal| !signal.is_aborted());
+        // The command context's signal fires on a user abort while the command runs; it cancels a
+        // routed task too.
         let watch = async {
-            if let Some(signal) = live_signal {
+            if let Some(signal) = ctx.signal.as_ref() {
                 signal.cancelled().await;
                 controller.abort(None);
             }
@@ -285,7 +304,7 @@ impl State {
     fn rediscover(self: &Arc<Self>, cwd: &std::path::Path, ctx: &ExtensionContext) -> EventResult {
         let discovery = discover(&self.locations, cwd, ctx.is_project_trusted());
         for line in &discovery.log {
-            maho_ext_api::diagnostic(&format!("claude-compat: {line}"));
+            self.log(line);
         }
         if !discovery.skipped_project_dirs.is_empty()
             && !self.untrusted_notified.swap(true, Ordering::SeqCst)
@@ -317,6 +336,7 @@ impl Extension for ClaudeCompatExtension {
                 .locations
                 .clone()
                 .unwrap_or_else(ClaudeLocations::from_process_env),
+            debug_log: self.debug_log.clone(),
             registrar: Mutex::new(retained(api)),
             actions: retained(api),
             current: Mutex::new(BTreeMap::new()),
