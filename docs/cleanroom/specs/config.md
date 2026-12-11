@@ -233,6 +233,31 @@ The raw, canonicalised layer (before merge, with control keys intact) is kept in
 `layers` together with its source record, so later consumers (§9, debugging) can inspect
 provenance.
 
+### 4.7 Keys only the user layer may set
+
+A project layer is written by whoever wrote the repository, so it may not choose a program mhc
+runs, a network destination that receives the user's data, or a credential. After §4.6, every
+layer that is not the user layer loses the keys below, wherever a section can sit: at the top
+level, in a typed harness block, in a `profiles.<name>` body and in a typed harness block inside
+one. The user layer keeps them. This is the rule the language-server config already follows: a
+project config can never choose a program.
+
+| Key | Names |
+| --- | --- |
+| `computer.engine_path` | the program launched for computer use |
+| `git_master.git_env_prefix` | environment variables put in front of the git-master skill's git commands (`GIT_PAGER`, `GIT_EDITOR` and `GIT_SSH` name programs) |
+| `memory.sync.remote`, `memory.agents.<name>.sync.remote` | the git remote the memory repository is pushed to |
+
+The schema has no credential key; a key added later that names a program, a destination or a
+credential joins this list. Instruction text (`prompt`, `prompt_append`) and model references are
+not on it: they steer the model the way `AGENTS.md` does, or pick among providers the user
+configured.
+
+Removing a key also removes the containers the removal emptied, as pruning does. One
+**user-only-keys** diagnostic per file lists the dotted paths removed (after §4.6, so a `[senpi]`
+block reads as `[native]`) and tells the user to set them in the user config. The `layers` of the
+result hold the stripped layer.
+
 ---
 
 ## 5. Merge precedence
@@ -388,9 +413,9 @@ dotted config path for profile/catalog kinds), a human message, and a list of do
 paths.
 
 Kinds (suggested neutral identifiers): `read`, `parse`, `validation`, `unknown-keys`,
-`invalid-value`, `deprecated-keys`, `profile`, `catalog-cycle`. Kind identifiers are internal;
-the hot-reload validator (§14) fingerprints on kind + path + message, so keep messages stable
-for the same input.
+`invalid-value`, `user-only-keys`, `deprecated-keys`, `profile`, `catalog-cycle`. Kind identifiers
+are internal; the hot-reload validator (§14) fingerprints on kind + path + message, so keep
+messages stable for the same input.
 
 ### 10.1 Display path
 A file path under the home directory renders as `~/…` with forward slashes after `~`
@@ -402,6 +427,7 @@ For a `doctor`-style report, produce one line per item, without severity prefix 
 `WARN`):
 - per issue path of an `invalid-value`: "<display path>: <key> ignored (invalid value)";
 - per issue path of an `unknown-keys`: "<display path>: <key> ignored (unknown key)";
+- per issue path of a `user-only-keys`: "<display path>: <key> ignored (only the user config may set it)";
 - per `read`/`parse`/`validation` diagnostic: "<display path>: not loaded (<reason>)", or for the
   merged-config marker "merged config: reset to defaults (<reason>)", where reason is "JSONC
   parse error", "unreadable", "invalid: <paths>" or "invalid config".
@@ -858,6 +884,17 @@ Hot reload
     `sessions` or `logs`.
 56. Given the host rejects four times in a row with an unchanged target set, then only three
     re-publishes happen.
+
+User-only keys
+57. Given a project file with `computer.engine_path`, `git_master.git_env_prefix`,
+    `memory.sync.remote` and `memory.agents.a.sync.remote` next to other valid keys, then the four
+    keys are absent from the layer and the view, the other keys load, and one user-only-keys
+    diagnostic lists the four dotted paths.
+58. Given the same keys in the user file, then they load and no diagnostic is produced; given the
+    user file sets `computer.engine_path` and a project file sets another, then the view holds the
+    user's.
+59. Given the keys inside a project's `[native]` block, its `profiles.<name>` body or a harness block
+    inside that body, then they are dropped too, and the user file's values apply in the view.
 
 ---
 

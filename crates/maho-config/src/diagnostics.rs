@@ -11,6 +11,8 @@ pub enum DiagnosticKind {
     Validation,
     UnknownKeys,
     InvalidValue,
+    /// A non-user layer set keys that only the user layer may set; they were dropped.
+    UserOnlyKeys,
     DeprecatedKeys,
     Profile,
     CatalogCycle,
@@ -24,6 +26,7 @@ impl DiagnosticKind {
             DiagnosticKind::Validation => "validation",
             DiagnosticKind::UnknownKeys => "unknown-keys",
             DiagnosticKind::InvalidValue => "invalid-value",
+            DiagnosticKind::UserOnlyKeys => "user-only-keys",
             DiagnosticKind::DeprecatedKeys => "deprecated-keys",
             DiagnosticKind::Profile => "profile",
             DiagnosticKind::CatalogCycle => "catalog-cycle",
@@ -144,6 +147,13 @@ pub fn doctor_lines(diagnostics: &[Diagnostic], home: &Path) -> Vec<String> {
                 for key in &diagnostic.issues {
                     lines.push(format!(
                         "{DOCTOR_PREFIX} {shown}: {key} ignored (unknown key)"
+                    ));
+                }
+            }
+            DiagnosticKind::UserOnlyKeys => {
+                for key in &diagnostic.issues {
+                    lines.push(format!(
+                        "{DOCTOR_PREFIX} {shown}: {key} ignored (only the user config may set it)"
                     ));
                 }
             }

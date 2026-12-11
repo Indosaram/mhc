@@ -175,7 +175,7 @@ fn read_layer(
         ));
         return (record, None);
     }
-    let outcome = validate_layer(parsed.value, target, &shown);
+    let outcome = validate_layer(parsed.value, target, &shown, scope);
     diagnostics.extend(outcome.diagnostics);
     record.loaded = outcome.value.is_some();
     (record, outcome.value)

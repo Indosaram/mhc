@@ -20,7 +20,7 @@ without copying anything. Only the environment-variable prefix stays mhc's own (
 | `~/.omo/omo.jsonc` (or `omo.json`) | OmO harness config: `agents`, `categories`, `task`, `memory`, `team_mode`, ... The JSON Schema ships as `omo.schema.json` beside the binary. |
 | `<project>/.omo/settings.json` | Project settings overrides (used only when the project is trusted). |
 | `<project>/.omo/` and the legacy `<project>/.pi/` | Project `skills/`, `prompts/`, `themes/`, `extensions/` and `hooks/` (loaded only when the project is trusted). |
-| `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. |
+| `<project>/.omo/omo.jsonc` | Project OmO config, merged over the user file; the nearest ancestor directories are searched. Keys that name a program, a network destination or a credential are ignored in it (see below). |
 | `<project>/AGENTS.md`, `CLAUDE.md` | Project instructions (disable with `--no-context-files`). |
 
 `mhc doctor` reports which omo config files were loaded, the active config profile, configuration
@@ -28,6 +28,28 @@ problems and the model the session-start model profile resolves to. In a session
 renders the same report without leaving the TUI.
 
 If you keep a separate agent directory (for example `MAHO_CODING_AGENT_DIR=~/.maho/agent`),
+
+## Keys only the user config may set
+
+A project `omo.jsonc` is written by whoever wrote the repository, so mhc never lets one choose a
+program to run, a network destination that receives your data, or a credential. These keys are read
+only from `~/.omo/omo.jsonc`. In a project file (any `.omo/omo.jsonc` in the working directory or a
+parent, at its top level, in its harness blocks such as `[native]` and in its `profiles`) they are
+dropped when the file loads, whatever the project-trust decision. A startup notice and `mhc doctor`
+name each dropped key, and the setting stays as the user config, or the default, has it.
+
+| Key | What it chooses |
+| --- | --- |
+| `computer.engine_path` | The program mhc launches for computer use |
+| `git_master.git_env_prefix` | Environment variables put in front of the git commands the git-master skill runs; `GIT_PAGER`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` or `GIT_SSH` name the program git runs |
+| `memory.sync.remote` | The git remote the memory repository is pushed to |
+| `memory.agents.<name>.sync.remote` | The same, for one memory agent |
+
+`omo.jsonc` has no credential key; credentials live in `~/.omo/agent/auth.json`. A project can still
+set everything else, including the instruction text of `agents.<name>.prompt`,
+`agents.<name>.prompt_append` and `categories.<name>.prompt_append`: that text steers the model the
+way `AGENTS.md` does and names no program, destination or credential. Model references (`model`,
+`models`) only pick among the providers you have already configured.
 
 ## MCP servers declared by a skill
 

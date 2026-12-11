@@ -24,6 +24,9 @@ whole string must match.
   `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker` (same shapes as top level,
   all optional, no defaults inside the block).
 - `[opencode]`: object with arbitrary content (never interpreted by mhc).
+- User-only keys: `computer.engine_path`, `git_master.git_env_prefix`, `memory.sync.remote` and
+  `memory.agents.<name>.sync.remote` are accepted in the user layer only; every other layer loses
+  them (config.md §4.7).
 - `profiles.<name>`: may contain the same keys as a typed harness block **except `gateway`**, plus
   the four harness blocks.
 - Inside layers (single files) every field is optional and no defaults apply; required markers

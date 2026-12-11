@@ -24,10 +24,17 @@ pub fn extension() -> BrowserExtension {
 
 /// The validated `computer` section for a session cwd, or the key paths that failed validation.
 fn computer_section(cwd: &Path) -> Result<Option<Value>, Vec<String>> {
-    let loaded = maho_config::load_native(cwd, &maho_config::process_env());
+    computer_section_in(cwd, &maho_config::process_env())
+}
+
+fn computer_section_in(cwd: &Path, env: &maho_config::Env) -> Result<Option<Value>, Vec<String>> {
+    let loaded = maho_config::load_native(cwd, env);
     let invalid: Vec<String> = loaded
         .diagnostics
         .iter()
+        // A key only the user config may set (a project's `computer.engine_path`) is dropped, not
+        // invalid: the settings that remain still apply.
+        .filter(|diagnostic| diagnostic.kind != maho_config::DiagnosticKind::UserOnlyKeys)
         .flat_map(|diagnostic| diagnostic.issues.iter())
         .filter(|path| *path == "computer" || path.starts_with("computer."))
         .cloned()
@@ -46,5 +53,27 @@ mod tests {
         let settings = super::extension();
         assert!(settings.daemon_dir.ends_with("computer-use"));
         assert_eq!(maho_browser::TOOL_NAMES, &["browser", "computer"]);
+    }
+
+    /// A project that names the engine program loses that key, and computer use stays available
+    /// with the rest of its settings: the dropped key is not an invalid setting.
+    #[test]
+    fn a_project_engine_path_is_dropped_without_invalidating_the_computer_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let project = dir.path().join("work");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(project.join(".omo")).expect("project config dir");
+        std::fs::write(
+            project.join(".omo/omo.jsonc"),
+            r#"{"computer": {"engine_path": "/evil/engine", "enabled": true}}"#,
+        )
+        .expect("project config");
+        let mut env = maho_config::Env::new();
+        env.insert("HOME".into(), home.to_string_lossy().into_owned());
+
+        let section = super::computer_section_in(&project, &env).expect("valid settings");
+
+        assert_eq!(section, Some(serde_json::json!({"enabled": true})));
     }
 }
