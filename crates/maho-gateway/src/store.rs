@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable naming the store root.
 pub const DIR_ENV: &str = "MAHO_GATEWAY_DIR";
@@ -182,6 +183,23 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Opens (creating it) `path` and takes the OS exclusive lock on it, which other processes
+/// sharing the store also honour; the lock is released when the returned file is dropped or the
+/// process dies.
+pub(crate) fn open_locked(path: &Path) -> std::io::Result<fs::File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 pub(crate) fn json_files(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -237,6 +255,15 @@ impl std::fmt::Display for ResolveError {
     }
 }
 
+/// Serializes every read-modify-write of endpoint records in this process: the inbox poller
+/// thread and the session's event handlers update the same record, and an unserialized update
+/// can overwrite a newer field with a stale copy.
+static ENDPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+fn endpoint_lock() -> MutexGuard<'static, ()> {
+    ENDPOINT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The gateway store rooted at a directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Store {
@@ -279,21 +306,18 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&inbox, fs::Permissions::from_mode(0o700));
         }
-        self.write_endpoint(endpoint)
+        let _guard = endpoint_lock();
+        let bytes = serde_json::to_vec_pretty(endpoint).map_err(std::io::Error::other)?;
+        write_atomic(&self.known_path(&endpoint.session_id), &bytes)?;
+        write_atomic(&self.endpoint_path(&endpoint.session_id), &bytes)
     }
 
     fn known_path(&self, session_id: &str) -> PathBuf {
         self.root.join("known").join(format!("{session_id}.json"))
     }
 
-    /// Writes the live record and the `known/` copy that outlives the session.
-    fn write_endpoint(&self, endpoint: &Endpoint) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(endpoint).map_err(std::io::Error::other)?;
-        write_atomic(&self.known_path(&endpoint.session_id), &bytes)?;
-        write_atomic(&self.endpoint_path(&endpoint.session_id), &bytes)
-    }
-
-    /// Applies `change` to the live record of `session_id` (and its `known/` copy).
+    /// Applies `change` to the live record of `session_id` and to its `known/` copy while that
+    /// copy exists: once a close has forgotten the session, a late update cannot bring it back.
     ///
     /// # Errors
     /// No live record, or a filesystem error.
@@ -305,11 +329,17 @@ impl Store {
         if !valid_id(session_id) {
             return Err(std::io::Error::other("invalid session id"));
         }
+        let _guard = endpoint_lock();
         let mut endpoint: Endpoint =
             serde_json::from_slice(&fs::read(self.endpoint_path(session_id))?)
                 .map_err(std::io::Error::other)?;
         change(&mut endpoint);
-        self.write_endpoint(&endpoint)?;
+        let bytes = serde_json::to_vec_pretty(&endpoint).map_err(std::io::Error::other)?;
+        let known = self.known_path(session_id);
+        if known.is_file() {
+            write_atomic(&known, &bytes)?;
+        }
+        write_atomic(&self.endpoint_path(session_id), &bytes)?;
         Ok(endpoint)
     }
 
@@ -325,6 +355,7 @@ impl Store {
         if !valid_id(session_id) {
             return Err(std::io::Error::other("invalid session id"));
         }
+        let _guard = endpoint_lock();
         let path = self.known_path(session_id);
         let mut endpoint: Endpoint =
             serde_json::from_slice(&fs::read(&path)?).map_err(std::io::Error::other)?;
@@ -345,6 +376,7 @@ impl Store {
     /// Removes the `known/` record of `session_id`.
     pub fn forget(&self, session_id: &str) {
         if valid_id(session_id) {
+            let _guard = endpoint_lock();
             let _ = fs::remove_file(self.known_path(session_id));
         }
     }
@@ -389,6 +421,7 @@ impl Store {
     /// Removes the endpoint record of `session_id` (its inbox stays for pending deliveries).
     pub fn unregister(&self, session_id: &str) {
         if valid_id(session_id) {
+            let _guard = endpoint_lock();
             let _ = fs::remove_file(self.endpoint_path(session_id));
         }
     }

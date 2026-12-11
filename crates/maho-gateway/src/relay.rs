@@ -2,7 +2,9 @@
 //! chat thread of an external connector, reports into a per-binding outbox the connector drains
 //! and acknowledges, and receives the answers to its questions as gateway deliveries.
 
-use crate::store::{Delivery, Mode, Sender, Store, json_files, now, valid_id, write_atomic};
+use crate::store::{
+    Delivery, Mode, Sender, Store, json_files, now, open_locked, valid_id, write_atomic,
+};
 use crate::threads::{Outcome, ThreadEnv, fail, message_param, success, text_param, u64_param};
 use crate::tools::ToolOutcome;
 use serde::{Deserialize, Serialize};
@@ -70,6 +72,21 @@ fn outbox_path(store: &Store, binding_id: &str) -> PathBuf {
         .root()
         .join("outbox")
         .join(format!("{binding_id}.jsonl"))
+}
+
+/// Holds the cross-process lock of one binding's outbox. The bound session (`thread_report`) and
+/// the connector (`thread_outbox_ack`, `thread_answer`) rewrite the same file, so every
+/// read-modify-write of it runs under this lock.
+fn lock_outbox(store: &Store, binding_id: &str) -> Outcome<std::fs::File> {
+    let mut path = outbox_path(store, binding_id).into_os_string();
+    path.push(".lock");
+    open_locked(std::path::Path::new(&path)).map_err(|error| {
+        fail(
+            "io",
+            format!("cannot lock the outbox: {error}"),
+            Value::Null,
+        )
+    })
 }
 
 fn all_bindings(store: &Store) -> Vec<Binding> {
@@ -252,6 +269,7 @@ pub(crate) fn report(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
             }
         }
     };
+    let _outbox = lock_outbox(&env.store, &binding.binding_id)?;
     let mut rows = read_outbox(&env.store, &binding.binding_id);
     let cursor = rows.last().map_or(1, |row| row.cursor + 1);
     let reply_token = (kind == "question").then(|| uuid::Uuid::new_v4().simple().to_string());
@@ -306,6 +324,7 @@ pub(crate) fn outbox_ack(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome
             Value::Null,
         ));
     }
+    let _outbox = lock_outbox(&env.store, &binding.binding_id)?;
     let mut rows = read_outbox(&env.store, &binding.binding_id);
     let posted_at = now();
     let mut acknowledged = 0_u64;
@@ -334,6 +353,7 @@ pub(crate) fn answer(env: &ThreadEnv, params: &Value) -> Outcome<ToolOutcome> {
     let binding = load_binding(&env.store, required(params, "binding_id")?)?;
     let token = required(params, "reply_token")?;
     let answer = message_param(params, "answer")?;
+    let _outbox = lock_outbox(&env.store, &binding.binding_id)?;
     let mut rows = read_outbox(&env.store, &binding.binding_id);
     let Some(row) = rows.iter_mut().find(|row| {
         row.kind == "question"

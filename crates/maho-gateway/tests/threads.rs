@@ -4,7 +4,7 @@
 use maho_gateway::control::{ControlHost, ReasoningScope, apply_controls};
 use maho_gateway::store::TurnState;
 use maho_gateway::threads::{
-    self, LaunchSpec, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
+    self, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
 };
 use maho_gateway::tools::ToolOutcome;
 use maho_gateway::{Endpoint, Mode, Sender, Store};
@@ -92,6 +92,8 @@ struct FakeHost {
     model: Mutex<Option<String>>,
     renamed: Mutex<Option<String>>,
     closed: Mutex<bool>,
+    /// Background jobs of the running turn; emptied by `stop_turn_jobs`.
+    turn_jobs: Mutex<Vec<maho_ext_api::BackgroundJob>>,
 }
 
 impl ControlHost for FakeHost {
@@ -103,6 +105,9 @@ impl ControlHost for FakeHost {
     }
     fn interrupt(&self) -> Result<(), String> {
         Ok(())
+    }
+    fn stop_turn_jobs(&self) -> Vec<maho_ext_api::BackgroundJob> {
+        std::mem::take(&mut *self.turn_jobs.lock().expect("turn jobs lock"))
     }
     fn close(&self) -> Result<(), String> {
         *self.closed.lock().expect("closed flag lock") = true;
@@ -392,6 +397,224 @@ async fn a7_a_repeated_idempotency_key_delivers_once() {
     assert_eq!(fx.store.pending(TARGET).len(), 1);
 }
 
+#[tokio::test]
+async fn given_a_call_still_running_with_a_key_when_the_same_key_arrives_then_it_does_not_act_again()
+ {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    register(&fx, TARGET, None, true);
+    let (queued, mut events) = mpsc::unbounded_channel::<String>();
+    let mut first_env = env(&fx, CALLER);
+    first_env.on_control = Some(Arc::new(
+        move |target: &str, _record: &maho_gateway::control::ControlRecord| {
+            let _ = queued.send(target.to_owned());
+        },
+    ));
+    let second_env = env(&fx, CALLER);
+    let params = json!({"thread": TARGET, "idempotency_key": "k-interrupt"});
+    let host = FakeHost {
+        running: Some(format!("turn-{TARGET}")),
+        ..FakeHost::default()
+    };
+    let other_side = async {
+        let target = events
+            .recv()
+            .await
+            .expect("the first call queued its request");
+        let second = threads::run(&second_env, "thread_interrupt", &params).await;
+        assert_eq!(fx.store.pending_controls(&target).len(), 1);
+        apply_controls(&fx.store, &target, &host);
+        second
+    };
+    let (first, second) = tokio::time::timeout(BOUND, async {
+        tokio::join!(
+            threads::run(&first_env, "thread_interrupt", &params),
+            other_side
+        )
+    })
+    .await
+    .expect("both calls finished");
+    assert_eq!(ok(&first)["interrupted"], true);
+    assert_eq!(code(&second), "in_progress");
+    let replayed = call(&second_env, "thread_interrupt", params.clone()).await;
+    assert_eq!(ok(&replayed)["interrupted"], true);
+    assert!(fx.store.pending_controls(TARGET).is_empty());
+}
+
+#[tokio::test]
+async fn given_a_ledger_record_older_than_the_window_when_a_keyed_call_runs_then_it_is_removed() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    register(&fx, TARGET, None, false);
+    let ledger = fx.store.root().join("ledger").join(CALLER);
+    std::fs::create_dir_all(&ledger).expect("ledger dir");
+    let stale = ledger.join("thread_send-0000000000000000.json");
+    let file = std::fs::File::create(&stale).expect("stale record");
+    file.set_modified(std::time::SystemTime::now() - Duration::from_secs(11 * 60))
+        .expect("age the record");
+    drop(file);
+    let params = json!({"thread": TARGET, "message": "hi", "idempotency_key": "k-2"});
+    ok(&call(&env(&fx, CALLER), "thread_send", params).await);
+    assert!(!stale.exists());
+}
+
+#[test]
+fn given_reports_and_acks_racing_on_one_outbox_then_no_row_is_lost() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    };
+    let bound = runtime().block_on(call(
+        &env(&fx, CALLER),
+        "thread_bind",
+        json!({"platform": "slack", "account_id": "T1", "chat_id": "C1"}),
+    ));
+    let binding = ok(&bound)["binding_id"].as_str().unwrap().to_owned();
+    let reporters = 6;
+    let reports = 10;
+    std::thread::scope(|scope| {
+        for _ in 0..reporters {
+            scope.spawn(|| {
+                let runtime = runtime();
+                let caller = env(&fx, CALLER);
+                for _ in 0..reports {
+                    ok(&runtime.block_on(call(
+                        &caller,
+                        "thread_report",
+                        json!({"kind": "report", "text": "progress"}),
+                    )));
+                }
+            });
+        }
+        scope.spawn(|| {
+            let runtime = runtime();
+            let connector = env(&fx, CALLER);
+            for cursor in 1..=reports {
+                ok(&runtime.block_on(call(
+                    &connector,
+                    "thread_outbox_ack",
+                    json!({"binding_id": binding, "cursor": cursor}),
+                )));
+            }
+        });
+    });
+    let outbox = std::fs::read_to_string(
+        fx.store
+            .root()
+            .join("outbox")
+            .join(format!("{binding}.jsonl")),
+    )
+    .expect("outbox");
+    let cursors: Vec<u64> = outbox
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(line).expect("row")["cursor"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    let expected: Vec<u64> = (1..=u64::try_from(reporters * reports).unwrap()).collect();
+    assert_eq!(cursors, expected);
+}
+
+#[test]
+fn given_two_answers_racing_for_one_question_then_one_is_delivered() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    };
+    let caller = env(&fx, CALLER);
+    let bound = runtime().block_on(call(
+        &caller,
+        "thread_bind",
+        json!({"platform": "slack", "account_id": "T1", "chat_id": "C1"}),
+    ));
+    let binding = ok(&bound)["binding_id"].as_str().unwrap().to_owned();
+    let asked = runtime().block_on(call(
+        &caller,
+        "thread_report",
+        json!({"kind": "question", "text": "ship it?"}),
+    ));
+    let token = ok(&asked)["reply_token"].as_str().unwrap().to_owned();
+    let answers: Vec<ToolOutcome> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    runtime().block_on(call(
+                        &env(&fx, CALLER),
+                        "thread_answer",
+                        json!({"binding_id": binding, "reply_token": token, "answer": "yes"}),
+                    ))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("answer thread"))
+            .collect()
+    });
+    assert_eq!(answers.iter().filter(|answer| !answer.is_error).count(), 1);
+    assert_eq!(fx.store.pending(CALLER).len(), 1);
+}
+
+#[test]
+fn given_an_entry_longer_than_max_bytes_when_reading_on_then_it_is_skipped_whole() {
+    let fx = fixture();
+    let file = fx.cwd.join("long.jsonl");
+    let long = session_line("user", &"x".repeat(4096));
+    append(&file, &session_line("user", "first"));
+    append(&file, &long);
+    append(&file, &session_line("assistant", "after"));
+    let first = threads::read_transcript(&file, Some(0), 200).expect("read");
+    assert_eq!(first.text, "user: first");
+    let skipped = threads::read_transcript(&file, Some(first.cursor), 200).expect("read");
+    assert!(skipped.truncated);
+    assert!(skipped.text.contains("skipped"), "{}", skipped.text);
+    assert_eq!(skipped.cursor, first.cursor + long.len() as u64);
+    let next = threads::read_transcript(&file, Some(skipped.cursor), 200).expect("read");
+    assert_eq!(next.text, "assistant: after");
+}
+
+#[tokio::test]
+async fn given_a_running_turn_with_background_jobs_when_interrupted_then_they_are_stopped_and_reported()
+ {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    register(&fx, TARGET, None, true);
+    let host = FakeHost {
+        running: Some(format!("turn-{TARGET}")),
+        turn_jobs: Mutex::new(vec![maho_ext_api::BackgroundJob {
+            id: "explore-1".into(),
+            description: "Look for callers".into(),
+            started_at_ms: 1,
+        }]),
+        ..FakeHost::default()
+    };
+    let interrupted = call_with_target(
+        env(&fx, CALLER),
+        "thread_interrupt",
+        json!({"thread": TARGET}),
+        &fx.store,
+        &host,
+    )
+    .await;
+    let details = ok(&interrupted);
+    assert_eq!(details["interrupted"], true);
+    assert_eq!(
+        details["background"],
+        json!([{"id": "explore-1", "description": "Look for callers"}])
+    );
+    assert!(host.turn_jobs.lock().expect("turn jobs lock").is_empty());
+}
+
 /// Simulates a launched session: it takes its boot record, registers and reports back.
 #[derive(Debug)]
 struct FakeLauncher {
@@ -402,7 +625,7 @@ struct FakeLauncher {
 }
 
 impl SessionLauncher for FakeLauncher {
-    fn launch(&self, spec: &LaunchSpec) -> Result<Option<String>, String> {
+    fn launch(&self, spec: &LaunchSpec) -> Result<Launched, String> {
         self.launched
             .lock()
             .expect("launched lock")
@@ -426,8 +649,50 @@ impl SessionLauncher for FakeLauncher {
             .map_err(|error| error.to_string())?;
         finish_boot(&self.store, &spec.boot, &self.session_id)
             .map_err(|error| error.to_string())?;
-        Ok(None)
+        Ok(Launched {
+            pane: None,
+            abort: Box::new(|| Ok(())),
+        })
     }
+}
+
+/// Starts a process that never registers; records whether it was stopped again.
+#[derive(Debug, Default)]
+struct SilentLauncher {
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionLauncher for SilentLauncher {
+    fn launch(&self, _spec: &LaunchSpec) -> Result<Launched, String> {
+        let stopped = Arc::clone(&self.stopped);
+        Ok(Launched {
+            pane: None,
+            abort: Box::new(move || {
+                stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn given_a_session_that_never_registers_when_create_gives_up_then_the_process_is_stopped() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    let launcher = Arc::new(SilentLauncher::default());
+    let mut caller = env(&fx, CALLER);
+    caller.launcher = Some(launcher.clone());
+    caller.boot_wait = Duration::from_millis(50);
+    let created = call(&caller, "thread_create", json!({"message": "hi"})).await;
+    assert_eq!(code(&created), "io");
+    assert!(launcher.stopped.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        !fx.store
+            .root()
+            .join("boot")
+            .read_dir()
+            .is_ok_and(|mut entries| entries.next().is_some())
+    );
 }
 
 #[tokio::test]

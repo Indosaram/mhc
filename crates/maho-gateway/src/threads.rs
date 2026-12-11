@@ -4,12 +4,12 @@
 
 use crate::control::{ControlAction, ControlRecord, ControlReply, ReasoningScope};
 use crate::relay;
-use crate::store::{Delivery, Endpoint, Mode, Sender, Store, valid_id, write_atomic};
+use crate::store::{Delivery, Endpoint, Mode, Sender, Store, open_locked, valid_id, write_atomic};
 use crate::tools::ToolOutcome;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -100,13 +100,25 @@ pub struct LaunchSpec {
     pub session_file: Option<PathBuf>,
 }
 
+/// Stops a launched session again.
+pub type AbortLaunch = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// A session process started by a [`SessionLauncher`].
+pub struct Launched {
+    /// The multiplexer pane id when it opened in one.
+    pub pane: Option<String>,
+    /// Ends the process (or closes its pane); called when the session does not register within
+    /// the boot wait, so a failed start leaves nothing running.
+    pub abort: AbortLaunch,
+}
+
 /// Starts session processes for `thread_create` and `thread_handoff`.
 pub trait SessionLauncher: Send + Sync + std::fmt::Debug {
-    /// Starts the session; returns the multiplexer pane id when it opened in one.
+    /// Starts the session.
     ///
     /// # Errors
     /// The process could not be started.
-    fn launch(&self, spec: &LaunchSpec) -> Result<Option<String>, String>;
+    fn launch(&self, spec: &LaunchSpec) -> Result<Launched, String>;
 }
 
 /// Called after a control record was queued (target session id, record).
@@ -474,15 +486,26 @@ fn ledger_path(env: &ThreadEnv, tool: &str, key: &str) -> Option<PathBuf> {
     })
 }
 
-fn ledger_lookup(env: &ThreadEnv, tool: &str, key: &str) -> Option<ToolOutcome> {
-    let record: Value =
-        serde_json::from_slice(&std::fs::read(ledger_path(env, tool, key)?).ok()?).ok()?;
+/// What the ledger says about a call carrying an idempotency key.
+enum LedgerClaim {
+    /// This call owns the key and must record its outcome in the ledger file (if any).
+    Run(Option<PathBuf>),
+    /// A call with this key already succeeded inside the window.
+    Replay(ToolOutcome),
+    /// A call with this key is still running.
+    Busy,
+}
+
+/// The record in `text` when it belongs to `key` and is still inside the window.
+fn live_record(text: &str, key: &str) -> Option<Value> {
+    let record: Value = serde_json::from_str(text).ok()?;
     let at = record.get("at_ms")?.as_i64()?;
-    if chrono::Utc::now().timestamp_millis() - at > IDEMPOTENCY_WINDOW_MS
-        || record.get("key")?.as_str()? != key
-    {
-        return None;
-    }
+    (chrono::Utc::now().timestamp_millis() - at <= IDEMPOTENCY_WINDOW_MS
+        && record.get("key")?.as_str()? == key)
+        .then_some(record)
+}
+
+fn replay(record: &Value) -> Option<ToolOutcome> {
     Some(ToolOutcome {
         text: record.get("text")?.as_str()?.to_owned(),
         details: record.get("details")?.clone(),
@@ -490,18 +513,84 @@ fn ledger_lookup(env: &ThreadEnv, tool: &str, key: &str) -> Option<ToolOutcome> 
     })
 }
 
-fn ledger_store(env: &ThreadEnv, tool: &str, key: &str, outcome: &ToolOutcome) {
-    let Some(path) = ledger_path(env, tool, key) else {
+fn rewrite(file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Removes ledger records not touched for longer than the window.
+fn prune_ledger(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let record = json!({
-        "key": key,
-        "at_ms": chrono::Utc::now().timestamp_millis(),
-        "text": outcome.text,
-        "details": outcome.details,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&record) {
-        let _ = write_atomic(&path, &bytes);
+    let window = Duration::from_millis(u64::try_from(IDEMPOTENCY_WINDOW_MS).unwrap_or(u64::MAX));
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > window);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Decides, under the OS lock of the key's ledger file, whether this call runs: a fresh claim is
+/// written before the lock is released, so a concurrent call with the same key (in this or
+/// another process) sees it and does not act a second time.
+fn ledger_claim(env: &ThreadEnv, tool: &str, key: &str) -> Outcome<LedgerClaim> {
+    let Some(path) = ledger_path(env, tool, key) else {
+        return Ok(LedgerClaim::Run(None));
+    };
+    if let Some(dir) = path.parent() {
+        prune_ledger(dir);
+    }
+    let claim = || -> std::io::Result<LedgerClaim> {
+        let mut file = open_locked(&path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        if let Some(record) = live_record(&text, key) {
+            if record.get("pending").and_then(Value::as_bool) == Some(true) {
+                return Ok(LedgerClaim::Busy);
+            }
+            if let Some(outcome) = replay(&record) {
+                return Ok(LedgerClaim::Replay(outcome));
+            }
+        }
+        let pending = json!({
+            "key": key,
+            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "pending": true,
+        });
+        rewrite(&mut file, pending.to_string().as_bytes())?;
+        Ok(LedgerClaim::Run(Some(path.clone())))
+    };
+    claim().map_err(|error| io(format!("cannot use the idempotency ledger: {error}")))
+}
+
+/// Records the outcome of a claimed call: a success is replayed to later calls with the key, a
+/// failure clears the claim so the key can be retried.
+fn ledger_finish(path: &Path, key: &str, outcome: &ToolOutcome) {
+    let record = if outcome.is_error {
+        String::new()
+    } else {
+        json!({
+            "key": key,
+            "at_ms": chrono::Utc::now().timestamp_millis(),
+            "text": outcome.text,
+            "details": outcome.details,
+        })
+        .to_string()
+    };
+    let written = open_locked(path).and_then(|mut file| rewrite(&mut file, record.as_bytes()));
+    if let Err(error) = written {
+        maho_ext_api::diagnostic(&format!(
+            "gateway: cannot record the idempotency key outcome: {error}"
+        ));
     }
 }
 
@@ -509,11 +598,21 @@ fn ledger_store(env: &ThreadEnv, tool: &str, key: &str, outcome: &ToolOutcome) {
 /// caller within ten minutes returns the first successful result without acting again.
 pub async fn run(env: &ThreadEnv, tool: &str, params: &Value) -> ToolOutcome {
     let key = text_param(params, "idempotency_key").map(str::to_owned);
-    if let Some(key) = &key
-        && let Some(previous) = ledger_lookup(env, tool, key)
-    {
-        return previous;
-    }
+    let ledger = match &key {
+        None => None,
+        Some(key) => match ledger_claim(env, tool, key) {
+            Ok(LedgerClaim::Run(path)) => path,
+            Ok(LedgerClaim::Replay(previous)) => return previous,
+            Ok(LedgerClaim::Busy) => {
+                return fail(
+                    "in_progress",
+                    "a call with this idempotency_key is still running; retry after it finishes",
+                    Value::Null,
+                );
+            }
+            Err(error) => return error,
+        },
+    };
     let outcome = match tool {
         "thread_list" => list(env, params),
         "thread_read" => read(env, params).await,
@@ -539,10 +638,8 @@ pub async fn run(env: &ThreadEnv, tool: &str, params: &Value) -> ToolOutcome {
         )),
     }
     .unwrap_or_else(|error| error);
-    if let Some(key) = &key
-        && !outcome.is_error
-    {
-        ledger_store(env, tool, key, &outcome);
+    if let (Some(path), Some(key)) = (&ledger, &key) {
+        ledger_finish(path, key, &outcome);
     }
     outcome
 }
@@ -681,6 +778,23 @@ fn last_assistant_text(bytes: &[u8]) -> Option<String> {
         .find_map(|(_, text)| text)
 }
 
+/// The offset just past the first newline at or after `from`, `None` when the file ends first.
+fn line_end(file: &mut std::fs::File, from: u64) -> std::io::Result<Option<u64>> {
+    file.seek(SeekFrom::Start(from))?;
+    let mut offset = from;
+    let mut chunk = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if let Some(newline) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+            return Ok(Some(offset + newline as u64 + 1));
+        }
+        offset += read as u64;
+    }
+}
+
 /// Reads the transcript of `path` from byte `cursor` (omitted = the tail of `max_bytes`, from
 /// the first complete entry), at most `max_bytes`, whole lines only.
 ///
@@ -700,6 +814,7 @@ pub fn read_transcript(
     file.seek(SeekFrom::Start(start))?;
     let mut buffer = vec![0_u8; usize::try_from(take).unwrap_or(usize::MAX)];
     file.read_exact(&mut buffer)?;
+    let read_end = start + take;
     if cursor.is_none() && start > 0 {
         match buffer.iter().position(|byte| *byte == b'\n') {
             Some(newline) => {
@@ -709,19 +824,30 @@ pub fn read_transcript(
             None => buffer.clear(),
         }
     }
-    let mut complete = buffer
+    let complete = buffer
         .iter()
         .rposition(|byte| *byte == b'\n')
         .map_or(0, |newline| newline + 1);
     let truncated = len - start > max_bytes;
-    if complete == 0 && truncated {
-        complete = buffer.len();
-    }
     buffer.truncate(complete);
-    let rendered: Vec<(String, Option<String>)> = String::from_utf8_lossy(&buffer)
-        .lines()
-        .filter_map(render_entry)
-        .collect();
+    let mut advance = complete as u64;
+    let mut rendered: Vec<(String, Option<String>)> = Vec::new();
+    if complete == 0 && truncated {
+        // The entry at `start` alone is longer than `max_bytes`: step over it whole so the next
+        // read starts on an entry boundary. An entry still being written is left for later.
+        if let Some(end) = line_end(&mut file, read_end)? {
+            advance = end - start;
+            rendered.push((
+                format!("[one entry of {advance} bytes is larger than max_bytes and was skipped]"),
+                None,
+            ));
+        }
+    }
+    rendered.extend(
+        String::from_utf8_lossy(&buffer)
+            .lines()
+            .filter_map(render_entry),
+    );
     let mut latest_output = rendered.iter().rev().find_map(|(_, text)| text.clone());
     if latest_output.is_none() {
         let from = len.saturating_sub(LATEST_OUTPUT_SCAN_BYTES);
@@ -736,7 +862,7 @@ pub fn read_transcript(
             .map(|(line, _)| line)
             .collect::<Vec<_>>()
             .join("\n"),
-        cursor: start + complete as u64,
+        cursor: start + advance,
         truncated,
         latest_output,
     })
@@ -1214,17 +1340,23 @@ async fn launch(
         store_root: env.store.root().to_path_buf(),
         session_file,
     };
-    let pane = launcher.launch(&request).map_err(|error| {
+    let launched = launcher.launch(&request).map_err(|error| {
         let _ = take_boot(&env.store, &token);
         io(format!("cannot start the session: {error}"))
     })?;
-    match wait_for(env.boot_wait, || take_boot_done(&env.store, &token)).await {
-        Some(id) => Ok((id, pane)),
-        None => Err(io(format!(
-            "the session did not register within {} s",
-            env.boot_wait.as_secs()
-        ))),
+    if let Some(id) = wait_for(env.boot_wait, || take_boot_done(&env.store, &token)).await {
+        return Ok((id, launched.pane));
     }
+    let stopped = (launched.abort)();
+    let _ = take_boot(&env.store, &token);
+    let _ = take_boot_done(&env.store, &token);
+    let waited = env.boot_wait.as_secs();
+    Err(io(match stopped {
+        Ok(()) => format!("the session did not register within {waited} s and was stopped"),
+        Err(error) => format!(
+            "the session did not register within {waited} s, and stopping it failed: {error}"
+        ),
+    }))
 }
 
 fn create_worktree(cwd: &Path, branch: &str, base: Option<&str>) -> Outcome<PathBuf> {

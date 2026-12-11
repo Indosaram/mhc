@@ -4,7 +4,9 @@
 use maho_ext_api::*;
 use maho_ext_pi_comment_checker::BuiltinCommentChecker;
 use maho_ext_pi_comment_checker::builtin::{HOOK_STATUS, Locate, LocateFuture, enabled_in};
-use maho_ext_pi_comment_checker::checker::provision::{FetchFuture, Locator, VERSION_MARKER};
+use maho_ext_pi_comment_checker::checker::provision::{
+    FetchFuture, Locator, PinnedAsset, VERSION_MARKER, hex_digest,
+};
 use serde_json::json;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -403,6 +405,7 @@ fn downloading_checker(
     archive: Vec<u8>,
     fetches: Arc<AtomicUsize>,
 ) -> (BuiltinCommentChecker, Locator) {
+    let sha256: &'static str = Box::leak(hex_digest(&archive).into_boxed_str());
     let locator = Locator {
         binary_env: None,
         legacy_env: None,
@@ -413,6 +416,10 @@ fn downloading_checker(
         platform: "linux".to_owned(),
         arch: "x64".to_owned(),
         offline: false,
+        pins: vec![PinnedAsset {
+            asset: "comment-checker_v0.8.0_linux_amd64.tar.gz",
+            sha256,
+        }],
         fetch: Arc::new(move |_url: String| -> FetchFuture {
             fetches.fetch_add(1, Ordering::SeqCst);
             let archive = archive.clone();

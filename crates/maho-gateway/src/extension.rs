@@ -16,7 +16,7 @@ use maho_ext_api::{
 };
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,6 +48,8 @@ struct State {
     sender: Arc<ExtensionApi>,
     launcher: Option<Arc<dyn SessionLauncher>>,
     turn: Arc<Mutex<Option<TurnState>>>,
+    /// When the current (or last) turn started, Unix ms.
+    turn_started_ms: Arc<AtomicU64>,
     /// Thinking level to restore after a `scope: turn` change, and whether that turn started.
     reasoning_restore: Arc<Mutex<Option<(ModelThinkingLevel, bool)>>>,
 }
@@ -58,6 +60,7 @@ struct SessionControl {
     sender: Arc<ExtensionApi>,
     handle: Option<tokio::runtime::Handle>,
     turn: Arc<Mutex<Option<TurnState>>>,
+    turn_started_ms: Arc<AtomicU64>,
     reasoning_restore: Arc<Mutex<Option<(ModelThinkingLevel, bool)>>>,
 }
 
@@ -79,6 +82,13 @@ impl ControlHost for SessionControl {
         self.ctx
             .abort(Some(AbortSource::User))
             .map_err(|error| error.to_string())
+    }
+
+    fn stop_turn_jobs(&self) -> Vec<maho_ext_api::BackgroundJob> {
+        maho_ext_api::stop_background_jobs(
+            self.ctx.session_manager.session_id(),
+            self.turn_started_ms.load(Ordering::SeqCst),
+        )
     }
 
     fn close(&self) -> Result<(), String> {
@@ -250,6 +260,7 @@ impl State {
             sender: Arc::clone(&self.sender),
             handle: handle.clone(),
             turn: Arc::clone(&self.turn),
+            turn_started_ms: Arc::clone(&self.turn_started_ms),
             reasoning_restore: Arc::clone(&self.reasoning_restore),
         };
         let spawned = std::thread::Builder::new()
@@ -309,6 +320,10 @@ impl State {
             id: uuid::Uuid::new_v4().simple().to_string(),
             running: true,
         };
+        self.turn_started_ms.store(
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default(),
+            Ordering::SeqCst,
+        );
         *lock(&self.turn) = Some(turn.clone());
         if let Some((_, started)) = lock(&self.reasoning_restore).as_mut() {
             *started = true;
@@ -447,6 +462,7 @@ impl Extension for GatewayExtension {
             )),
             launcher: self.launcher.clone(),
             turn: Arc::new(Mutex::new(None)),
+            turn_started_ms: Arc::new(AtomicU64::new(0)),
             reasoning_restore: Arc::new(Mutex::new(None)),
         });
 

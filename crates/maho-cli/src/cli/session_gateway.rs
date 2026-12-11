@@ -31,7 +31,10 @@ pub fn extension() -> maho_gateway::GatewayExtension {
 pub struct ProcessLauncher;
 
 impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
-    fn launch(&self, spec: &maho_gateway::threads::LaunchSpec) -> Result<Option<String>, String> {
+    fn launch(
+        &self,
+        spec: &maho_gateway::threads::LaunchSpec,
+    ) -> Result<maho_gateway::threads::Launched, String> {
         let exe = std::env::current_exe()
             .map_err(|error| format!("cannot locate the mhc executable: {error}"))?;
         let mut session_args: Vec<String> = Vec::new();
@@ -65,23 +68,80 @@ impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
                 first: true,
             };
             match backend.open(&request) {
-                Ok(handle) => return Ok(Some(handle.id)),
+                Ok(handle) => {
+                    return Ok(maho_gateway::threads::Launched {
+                        pane: Some(handle.id.clone()),
+                        abort: Box::new(move || backend.close(&handle)),
+                    });
+                }
                 Err(error) => maho_ext_api::diagnostic(&format!(
                     "gateway: cannot open a pane ({error}); starting the session headless"
                 )),
             }
         }
-        launch_headless(&exe, &session_args, spec, &env_pairs).map(|()| None)
+        let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+        args.extend(session_args);
+        let session = launch_headless(&exe, &args, &spec.cwd, &env_pairs)?;
+        Ok(maho_gateway::threads::Launched {
+            pane: None,
+            abort: Box::new(move || session.stop()),
+        })
+    }
+}
+
+/// A session started without a pane, in its own process group.
+#[cfg(unix)]
+struct Headless {
+    pid: u32,
+    /// Set by the reaper thread right after it has waited for the process.
+    exited: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(unix)]
+impl Headless {
+    /// Kills the session's process group unless the process has already been reaped. The reaper
+    /// marks the exit immediately after reaping, far too soon for the group id to be reused.
+    fn stop(&self) -> Result<(), String> {
+        let exited = self
+            .exited
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *exited {
+            return Ok(());
+        }
+        let group = i32::try_from(self.pid)
+            .map_err(|_| format!("process id {} is out of range", self.pid))?;
+        match nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group),
+            nix::sys::signal::Signal::SIGKILL,
+        ) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(error) => Err(format!("cannot stop the headless session: {error}")),
+        }
+    }
+
+    /// Whether the process exits within `limit`.
+    #[cfg(test)]
+    fn wait_exit(&self, limit: std::time::Duration) -> bool {
+        let (lock, signal) = &*self.exited;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (guard, _) = signal
+            .wait_timeout_while(guard, limit, |exited| !*exited)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard
     }
 }
 
 #[cfg(unix)]
 fn launch_headless(
-    exe: &std::path::Path,
-    session_args: &[String],
-    spec: &maho_gateway::threads::LaunchSpec,
+    program: &std::path::Path,
+    args: &[String],
+    cwd: &std::path::Path,
     env_pairs: &[(&str, String)],
-) -> Result<(), String> {
+) -> Result<Headless, String> {
     use std::os::unix::process::CommandExt;
     // The FIFO is opened read-write by the shell before it execs mhc, so mhc holds a writer of
     // its own stdin and never sees end of file; no helper process outlives the session.
@@ -90,10 +150,9 @@ fn launch_headless(
         .arg("-c")
         .arg(r#"p="$(mktemp -u)" && mkfifo "$p" && exec 3<>"$p" && rm -f "$p" && exec "$@" <&3"#)
         .arg("sh")
-        .arg(exe)
-        .args(["--mode", "rpc"])
-        .args(session_args)
-        .current_dir(&spec.cwd)
+        .arg(program)
+        .args(args)
+        .current_dir(cwd)
         .envs(env_pairs.iter().map(|(key, value)| (*key, value.as_str())))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -102,22 +161,48 @@ fn launch_headless(
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot start a headless session: {error}"))?;
-    std::thread::Builder::new()
+    let session = Headless {
+        pid: child.id(),
+        exited: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+    };
+    let marker = std::sync::Arc::clone(&session.exited);
+    let reaper = std::thread::Builder::new()
         .name("mhc-thread-reaper".into())
         .spawn(move || {
             let _ = child.wait();
-        })
-        .map_err(|error| format!("cannot watch the headless session: {error}"))?;
-    Ok(())
+            let (lock, signal) = &*marker;
+            *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            signal.notify_all();
+        });
+    if let Err(error) = reaper {
+        let stopped = session.stop();
+        return Err(match stopped {
+            Ok(()) => format!("cannot watch the headless session, so it was stopped: {error}"),
+            Err(stop) => format!("cannot watch the headless session ({error}); {stop}"),
+        });
+    }
+    Ok(session)
+}
+
+#[cfg(not(unix))]
+struct Headless;
+
+#[cfg(not(unix))]
+impl Headless {
+    fn stop(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[cfg(not(unix))]
 fn launch_headless(
-    _exe: &std::path::Path,
-    _session_args: &[String],
-    _spec: &maho_gateway::threads::LaunchSpec,
+    _program: &std::path::Path,
+    _args: &[String],
+    _cwd: &std::path::Path,
     _env_pairs: &[(&str, String)],
-) -> Result<(), String> {
+) -> Result<Headless, String> {
     Err("no terminal multiplexer pane is available, and headless sessions need a Unix host".into())
 }
 
@@ -140,5 +225,19 @@ mod tests {
         if std::env::var_os(maho_gateway::store::DIR_ENV).is_none() {
             assert!(super::store().root().ends_with("gateway"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn given_a_headless_session_when_it_is_stopped_then_its_process_exits() {
+        // `cat` reads the never-ending stdin the launcher gives it, like an idle session.
+        let session =
+            super::launch_headless(std::path::Path::new("cat"), &[], &std::env::temp_dir(), &[])
+                .expect("started");
+        session.stop().expect("stopped");
+        assert!(session.wait_exit(std::time::Duration::from_secs(10)));
+        session
+            .stop()
+            .expect("stopping an exited session is a no-op");
     }
 }

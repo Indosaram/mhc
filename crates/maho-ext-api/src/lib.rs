@@ -1,4 +1,9 @@
 //! Native, statically registered extension contracts. No host or interactive dependency.
+pub mod background_jobs;
+pub use background_jobs::{
+    BackgroundJob, BackgroundJobs, register_background_jobs, running_background_jobs,
+    stop_background_jobs,
+};
 pub mod goal_lifecycle;
 /// Per-call input identity the host scopes over a call's hooks and body (permission dispatch).
 pub use maho_agent::invocation_input;
