@@ -125,6 +125,8 @@ pub struct ProcessModel {
     pub model: Option<String>,
     pub work_dir: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
+    /// The memory root, which stays read-only for the child outside `work_dir`.
+    pub memory_root: std::path::PathBuf,
     /// `memory.reflection.sandbox`, which also covers this child (`memory-surface.md` §12.1).
     pub sandbox: crate::sandbox::SandboxMode,
 }
@@ -160,14 +162,14 @@ impl ProcessModel {
         args.push(format!("@{}", prompt.display()));
         args.push("Extract the facts from the conversation in the attached file.".to_owned());
         let mut env = vec![(crate::engine::LANE_ENV.to_owned(), "facts".to_owned())];
-        let mut writable = vec![self.work_dir.clone()];
-        writable.extend(crate::sandbox::agent_lock_files());
-        let wrapper = match crate::sandbox::plan(
-            self.sandbox,
-            &crate::sandbox::SystemSandboxHost,
-            &writable,
-            &self.work_dir,
-        ) {
+        let host = crate::sandbox::SystemSandboxHost;
+        let mut protected = vec![self.memory_root.clone()];
+        protected.extend(crate::sandbox::protected_agent_paths(&host));
+        let grants = crate::sandbox::Grants {
+            run: vec![self.work_dir.clone()],
+            protected,
+        };
+        let wrapper = match crate::sandbox::plan(self.sandbox, &host, &grants, &self.work_dir) {
             crate::sandbox::SandboxPlan::Plain => Vec::new(),
             crate::sandbox::SandboxPlan::Wrapped { prefix, temp } => {
                 env.push(("TMPDIR".to_owned(), temp.to_string_lossy().into_owned()));
@@ -1130,6 +1132,7 @@ mod tests {
             model: Some("provider/model".to_owned()),
             work_dir: dir.path().join("work"),
             cwd: dir.path().to_path_buf(),
+            memory_root: store.memory_root(),
             sandbox: crate::sandbox::SandboxMode::Off,
         };
         let outcome = run_detached(&store, &config, &snapshot, &model)

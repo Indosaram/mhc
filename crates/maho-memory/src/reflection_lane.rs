@@ -996,18 +996,23 @@ fn execute(
         (LANE_ENV.to_owned(), "reflection".to_owned()),
         ("MHC_TASK_DEPTH".to_owned(), (depth + 1).to_string()),
     ];
-    let writable = [
-        worktree.clone(),
-        store.paths.repo.join(".git"),
-        run_dir.clone(),
-    ];
+    let mut protected = vec![store.memory_root()];
+    protected.extend(crate::sandbox::protected_agent_paths(sandbox));
+    let grants = crate::sandbox::Grants {
+        run: vec![
+            worktree.clone(),
+            store.paths.repo.join(".git"),
+            run_dir.clone(),
+        ],
+        protected,
+    };
     let mut sandboxed = false;
     let mut detail = None;
     let mut wrapper = Vec::new();
     match crate::sandbox::plan(
         crate::sandbox::SandboxMode::from_config(config),
         sandbox,
-        &writable,
+        &grants,
         &run_dir,
     ) {
         crate::sandbox::SandboxPlan::Plain => {}
@@ -1898,7 +1903,8 @@ mod tests {
         }
     }
 
-    struct FakeHost(bool);
+    /// A Linux host with or without a working `bwrap`, whose home is a temp dir.
+    struct FakeHost(bool, PathBuf);
 
     impl crate::sandbox::SandboxHost for FakeHost {
         fn os(&self) -> &str {
@@ -1911,6 +1917,14 @@ mod tests {
 
         fn runs(&self, _argv: &[String]) -> bool {
             self.0
+        }
+
+        fn home(&self) -> PathBuf {
+            self.1.clone()
+        }
+
+        fn var(&self, _key: &str) -> Option<String> {
+            None
         }
     }
 
@@ -1930,7 +1944,7 @@ mod tests {
             config,
             child,
             &crate::stale_holder::SystemReflectionLockProbe,
-            &FakeHost(bwrap),
+            &FakeHost(bwrap, store.memory_root().join("home")),
         )
         .expect("run")
     }
@@ -1978,6 +1992,22 @@ mod tests {
             Some("/usr/bin/bwrap")
         );
         assert!(newest_record(&store).expect("record").sandboxed);
+        // The child is a whole session: its agent home stays writable, the store does not.
+        let home = store.memory_root().join("home");
+        let bound = |flag: &str, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            launches[0]
+                .windows(3)
+                .position(|w| w[0] == flag && w[1] == path && w[2] == path)
+        };
+        let agent_home = bound("--bind", &home.join(".omo")).expect("agent home");
+        let memory = bound("--ro-bind", &store.memory_root()).expect("memory root");
+        let worktree = bound("--bind", &store.paths.repo.join(".git")).expect("git dir");
+        assert!(
+            agent_home < memory && memory < worktree,
+            "{:?}",
+            launches[0]
+        );
     }
 
     #[test]

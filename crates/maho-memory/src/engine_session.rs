@@ -1362,6 +1362,7 @@ pub async fn run_lane_command(
                 .or_else(|| crate::reflection_lane::recorded_session_model(&store)),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
+            memory_root: store.memory_root(),
             sandbox: crate::sandbox::SandboxMode::from_config(&config),
         };
         let outcome = crate::facts_lane::run_detached(&store, &config, snapshot, &model).await?;
