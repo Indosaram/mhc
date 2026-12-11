@@ -290,7 +290,7 @@ fn usage_to(
     reason: &str,
     detail: &str,
 ) -> Result<i32, String> {
-    let help = USAGE.replace("{app}", &maho_core::config::app_name());
+    let help = USAGE.replace("{app}", &maho_core::config::app_command());
     writeln!(stderr, "{detail}\n{help}").map_err(|error| error.to_string())?;
     let payload = serde_json::json!({ "action": "error", "reason": reason, "detail": detail });
     writeln!(stdout, "{payload}").map_err(|error| error.to_string())?;
@@ -408,6 +408,13 @@ fn host_session_key_root_with(
 
 /// senpi `runHostSessionCommand`: one JSON line on stdout and the outcome's exit code.
 pub async fn run_host_session_command(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        let help = USAGE
+            .replacen("usage:", "Usage:", 1)
+            .replace("{app}", &maho_core::config::app_command());
+        writeln!(std::io::stdout().lock(), "{help}").map_err(|error| error.to_string())?;
+        return Ok(0);
+    }
     let parsed = match parse_host_session_args(args) {
         Ok(parsed) => parsed,
         Err(detail) => return usage("usage", &detail),
