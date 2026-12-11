@@ -18,7 +18,8 @@ whole string must match.
   (legacy spelling of `[native]`), `[codex]`, `[opencode]`, and `profiles`, `_migrations`,
   `legacy_migrations`, `exclude_models`. Unknown keys are removed with a diagnostic (config.md §4.4).
 - `exclude_models` : array of string (top level only; `provider/model` patterns where `*` matches any
-  run of characters, case-sensitive; delegated model choice never picks a match, task-integration.md §16)
+  run of characters, case-sensitive; delegated model choice never picks a match, task-integration.md
+  §16; the view holds the union of every layer's list, config.md §9)
 - `[native]` / `[senpi]` / `[codex]`: may contain `side_panel`, `formatOnMutation`, `gateway`,
   `categories`, `agents`, `git_master`, `task`, `teams`, `models`, `model_profiles`,
   `model_profile`, `memory`, `telemetry`, `computer`, `disabled_skills`, `mcp`, `comment_checker` (same shapes as top level,

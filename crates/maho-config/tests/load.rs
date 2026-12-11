@@ -403,6 +403,56 @@ fn disabled_skills_union_reads_harness_and_profile_scopes() {
 }
 
 #[test]
+fn exclude_models_is_the_union_of_every_layer_in_first_seen_order() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"exclude_models": ["a/*", "b/x"]}"#,
+    );
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"exclude_models": ["c/*", "a/*"]}"#,
+    );
+    t.write("home/p/q/.omo/omo.jsonc", r#"{"exclude_models": ["d/y"]}"#);
+    let r = t.load("home/p/q");
+    assert_eq!(
+        r.view["exclude_models"],
+        json!(["a/*", "b/x", "c/*", "d/y"])
+    );
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+}
+
+#[test]
+fn a_project_file_cannot_take_a_pattern_off_the_users_exclude_models() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"exclude_models": ["deepseek/*"]}"#,
+    );
+    // An empty list in the project leaves the user's pattern in force.
+    t.write("home/p/.omo/omo.jsonc", r#"{"exclude_models": []}"#);
+    assert_eq!(
+        t.load("home/p").view["exclude_models"],
+        json!(["deepseek/*"])
+    );
+    // Patterns the project names are added to it.
+    t.write("home/p/.omo/omo.jsonc", r#"{"exclude_models": ["x/y"]}"#);
+    assert_eq!(
+        t.load("home/p").view["exclude_models"],
+        json!(["deepseek/*", "x/y"])
+    );
+}
+
+#[test]
+fn the_view_has_no_exclude_models_when_no_layer_sets_it() {
+    let t = Tree::new();
+    t.write("home/.omo/omo.jsonc", r#"{"model_profile": "x"}"#);
+    t.write("home/p/.omo/omo.jsonc", r#"{"disabled_skills": ["y"]}"#);
+    let r = t.load("home/p");
+    assert!(r.view.get("exclude_models").is_none(), "{:?}", r.view);
+}
+
+#[test]
 fn env_profile_applies() {
     let t = Tree::new();
     t.write(

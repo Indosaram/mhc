@@ -65,6 +65,13 @@ managed packages live, which installer provisions them and whether it does so by
 a project whose own `codemode.json` replaces the rest of your settings, and a notice at session
 start names what was dropped.
 
+## Lists that add up across layers
+
+A value a project `omo.jsonc` sets replaces the same value from your user file, except for a few
+lists that add up: `disabled_skills`, `mcp.disabled_builtins` and `exclude_models` (the
+`provider/model` patterns delegated tasks never pick) hold the entries of every layer. A project
+can add to them and can never remove what your `~/.omo/omo.jsonc` lists.
+
 ## MCP servers declared by a skill
 
 In a skill's `mcp.json` sidecar or `SKILL.md` frontmatter, `timeout` sets the deadline

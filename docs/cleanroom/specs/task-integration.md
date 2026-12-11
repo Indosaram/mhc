@@ -845,6 +845,8 @@ lines 234-250) but nothing reads them. Decision per key:
   empty) and add it to `config-keys.md`.
 - Each entry is a `provider/model` pattern where `*` matches any run of characters (including
   `/`); matching is case-sensitive on the full `provider/model` string.
+- The list in the view is the union of every layer's `exclude_models` (config.md §9): a project
+  file can add patterns and can never remove one the user lists.
 - Every delegated model choice (`choose_model`: explicit `model`, category lists, agent models,
   fallbacks, and the appended parent model) drops candidates that match. If an explicit `model`
   matches, the task fails before spawning with an error naming the pattern. If every candidate is

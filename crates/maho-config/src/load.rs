@@ -7,6 +7,7 @@ use crate::fs::{ConfigFs, RealFs};
 use crate::merge::{deep_merge, native_overlay, without_control_keys};
 use crate::paths::{Scope, resolve_paths};
 use crate::schema::{Mode, base_defaults};
+use crate::skills::collect_exclude_models;
 use crate::validate::{prune_until_valid, validate_layer};
 use maho_support::parse_jsonc_lenient;
 use serde_json::{Map, Value};
@@ -241,6 +242,17 @@ pub fn load(options: &LoadOptions) -> LoadResult {
     let mut view = without_control_keys(&view);
     if let Value::Object(map) = &mut view {
         map.shift_remove("$schema");
+    }
+    // `exclude_models` is a union across layers (spec §9, docs/divergences.md CFG-EXCLUDE-UNION):
+    // a project file can add patterns, never remove the user's.
+    let excluded = collect_exclude_models(&layers, &options.harness, profile.as_deref());
+    if !excluded.is_empty()
+        && let Value::Object(map) = &mut view
+    {
+        map.insert(
+            "exclude_models".into(),
+            Value::Array(excluded.into_iter().map(Value::String).collect()),
+        );
     }
 
     let mut resolved = base_defaults();
