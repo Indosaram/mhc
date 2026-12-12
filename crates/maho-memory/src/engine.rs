@@ -1077,13 +1077,11 @@ pub fn blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
 /// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
 pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
     let deadline = Instant::now() + wait;
-    loop {
-        let record = create_lock_record(
-            &crate::host_identity::SystemLockHost,
-            purpose,
-            CreateLockRecordOptions::default(),
-        )
+    let host = crate::host_identity::SystemLockHost;
+    // The process identity in the record does not change between attempts; only its time does.
+    let mut record = create_lock_record(&host, purpose, CreateLockRecordOptions::default())
         .map_err(|error| error.to_string())?;
+    loop {
         match try_acquire(path, &record, &HostLiveness, &ThisHost, SystemTime::now()) {
             Ok(()) => {
                 return Ok(WriterGuard {
@@ -1096,8 +1094,10 @@ pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<Writer
                     return Err(format!("memory is busy: {contention}"));
                 }
                 // A cross-process file lock has no wake-up signal; a short bounded retry is the
-                // only way to wait for another process to release it.
-                std::thread::sleep(WRITER_LOCK_STEP);
+                // only way to wait for another process to release it. The wait hands the async
+                // worker's other tasks off when a caller waits from one.
+                blocking_in_place(|| std::thread::sleep(WRITER_LOCK_STEP));
+                record.created_at = host.now();
             }
             Err(AcquireError::Io(error)) => return Err(format!("memory lock: {error}")),
         }
