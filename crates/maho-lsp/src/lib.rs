@@ -44,6 +44,8 @@ pub mod limits {
     pub const MAX_SYMBOLS: usize = 200;
     pub const MAX_DIAGNOSTICS: usize = 200;
     pub const MAX_DIRECTORY_FILES: usize = 50;
+    /// Files whose diagnostics are requested at the same time (directory and post-edit reports).
+    pub const DIAGNOSTICS_CONCURRENCY: usize = 8;
     pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
     pub const INIT_TIMEOUT: Duration = Duration::from_secs(60);
     pub const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
