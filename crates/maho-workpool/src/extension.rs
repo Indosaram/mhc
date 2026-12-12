@@ -495,15 +495,21 @@ fn start_call_server(engine: &PoolEngine) {
         // Whether any pool grants extra tools is re-read every 50 checks (5 s), so a session
         // without such pools only lists its records occasionally.
         let mut granting = false;
+        let mut scan = bridge::GrantScan::default();
         let mut tick: u32 = 0;
         loop {
             if runtime().is_none() {
                 return;
             }
             if tick.is_multiple_of(50) {
-                let store = store.clone();
-                match bridge::blocking(move || Ok(bridge::has_granting_pools(&store))).await {
-                    Ok(now) => granting = now,
+                let (store, mut cached) = (store.clone(), std::mem::take(&mut scan));
+                let scanned = bridge::blocking(move || {
+                    let now = cached.has_granting_pools(&store);
+                    Ok((cached, now))
+                })
+                .await;
+                match scanned {
+                    Ok((cached, now)) => (scan, granting) = (cached, now),
                     Err(error) => maho_ext_api::diagnostic(&format!(
                         "workpool: cannot list pools granting tools: {error}"
                     )),

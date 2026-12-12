@@ -10,9 +10,10 @@ use crate::model::{PoolStatus, codes};
 use crate::store::PoolStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// How often the parent looks for calls, and a worker for its answer.
 pub const CALL_CHECK: Duration = Duration::from_millis(100);
@@ -207,10 +208,50 @@ pub async fn serve_once(store: &PoolStore, execute: &Executor) {
     }
 }
 
-/// Whether any pool in `store` grants extra tools and is not cancelled.
-pub fn has_granting_pools(store: &PoolStore) -> bool {
-    store.load_all().into_iter().any(|(_, loaded)| {
-        loaded
-            .is_ok_and(|record| record.status != PoolStatus::Cancelled && !record.tools.is_empty())
-    })
+/// A record modified this recently is re-read even when its modification time and length match
+/// the cached ones, since a rewrite within the file system's timestamp granularity keeps both.
+const SETTLED: Duration = Duration::from_secs(3);
+
+/// Whether any pool grants extra tools and is not cancelled, re-reading only changed records.
+// PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): every check re-reads and parses every pool
+// record ever kept; this port caches each record's answer under its modification time and length
+// and re-reads only records whose stamp changed or that were written in the last few seconds.
+#[derive(Debug, Default)]
+pub(crate) struct GrantScan {
+    /// Per pool id: the record's modification time, length, and whether it grants tools.
+    seen: HashMap<String, (SystemTime, u64, bool)>,
+}
+
+impl GrantScan {
+    pub(crate) fn has_granting_pools(&mut self, store: &PoolStore) -> bool {
+        let mut seen = HashMap::new();
+        let mut any = false;
+        for id in store.ids() {
+            // The stamp is taken before the read, so a rewrite in between only changes the next
+            // stamp and the record is read again then.
+            let now = SystemTime::now();
+            let stamp = std::fs::metadata(store.record_path(&id))
+                .ok()
+                .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+            let cached = stamp.and_then(|(modified, len)| {
+                let &(m, l, granting) = self.seen.get(&id)?;
+                (m == modified && l == len).then_some(granting)
+            });
+            let granting = cached.unwrap_or_else(|| {
+                store.load(&id).is_ok_and(|record| {
+                    record.is_some_and(|record| {
+                        record.status != PoolStatus::Cancelled && !record.tools.is_empty()
+                    })
+                })
+            });
+            if let Some((modified, len)) = stamp
+                && now.duration_since(modified).is_ok_and(|age| age >= SETTLED)
+            {
+                seen.insert(id, (modified, len, granting));
+            }
+            any |= granting;
+        }
+        self.seen = seen;
+        any
+    }
 }

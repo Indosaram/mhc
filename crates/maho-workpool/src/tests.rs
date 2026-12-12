@@ -1108,6 +1108,53 @@ async fn acceptance_25_extra_tool_checks() {
     assert_eq!(fake.s().started[0].1.tools, vec!["lookup".to_owned()]);
 }
 
+// ---- extra-tool bridge (§6) -------------------------------------------------------------------
+
+mod bridge_calls {
+    use super::*;
+    use crate::bridge::GrantScan;
+
+    fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
+        let fake = Fake::with(|s| {
+            s.catalog = ToolCatalog {
+                parent: vec!["lookup".into()],
+                worker: Vec::new(),
+                denied: Vec::new(),
+            }
+        });
+        let e = engine(dir, &fake);
+        let ok = call(
+            &e,
+            &parent(),
+            json!({"op": "create", "name": "t", "agent": {"category": "quick", "prompt": "go"}, "tools": ["lookup"]}),
+        );
+        assert!(!ok.is_error, "{}", ok.text);
+        let pool = ok.details["pool_id"].as_str().unwrap().to_owned();
+        e.push(S, &pool, items(&["a"])).unwrap();
+        (e, fake, pool)
+    }
+
+    #[tokio::test]
+    async fn grant_scan_rereads_a_rewritten_record_and_reuses_a_settled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, _fake, pool) = granting_pool(&dir);
+        let mut scan = GrantScan::default();
+        assert!(scan.has_granting_pools(e.store()));
+        // A record last written long ago is answered from the cache on the next scan.
+        let settled = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(e.store().record_path(&pool))
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        assert!(scan.has_granting_pools(e.store()));
+        assert!(scan.has_granting_pools(e.store()));
+        e.cancel(S, &pool).unwrap();
+        assert!(!scan.has_granting_pools(e.store()));
+    }
+}
+
 // ---- eval handles (delegation-defaults.md §2.5, tests 12-13) -----------------------------------
 
 mod eval_handles {
