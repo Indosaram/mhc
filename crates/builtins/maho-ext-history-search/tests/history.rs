@@ -87,6 +87,32 @@ fn cap_keeps_recent() {
     assert!(!r.iter().any(|e| e.text == "prompt 0"));
 }
 #[test]
+fn reopen_reuses_unchanged_files_and_rereads_changed_ones() {
+    let d = tempfile::tempdir().expect("dir");
+    write(d.path(), "a.jsonl", &[("alpha", 1)]);
+    write(d.path(), "b.jsonl", &[("beta", 2)]);
+    let first = index_sessions(d.path()).expect("index");
+    assert_eq!(index_sessions(d.path()).expect("index"), first);
+    write(d.path(), "b.jsonl", &[("beta", 2), ("gamma", 3)]);
+    assert_eq!(
+        index_sessions(d.path())
+            .expect("index")
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["gamma", "beta", "alpha"]
+    );
+    std::fs::remove_file(d.path().join("b.jsonl")).expect("remove");
+    assert_eq!(
+        index_sessions(d.path())
+            .expect("index")
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha"]
+    );
+}
+#[test]
 fn legacy_string() {
     let d = tempfile::tempdir().expect("dir");
     let text=[json!({"type":"session","id":"legacy"}).to_string(),json!({"type":"message","timestamp":"2026-05-20T00:00:00Z","message":{"role":"user","content":"legacy string prompt"}}).to_string()].join("\n");
