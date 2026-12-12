@@ -602,8 +602,14 @@ impl Engine {
         if !self.is_on() {
             return TurnAdditions::default();
         }
-        let entries = entries_of(ctx);
-        let state = match self.session(ctx, &entries, (!preview).then_some(sender)) {
+        // PERF-DIVERGENCE(memory engine §4, §6): the hook copies the whole session history up
+        // front; this port copies it only when a step reads it (binding, save reminder, recall).
+        let history = std::cell::OnceCell::new();
+        let entries = || history.get_or_init(|| entries_of(ctx)).as_slice();
+        let state = match self.cached(ctx.session_manager.session_id()).map_or_else(
+            || self.session(ctx, entries(), (!preview).then_some(sender)),
+            Ok,
+        ) {
             Ok(state) => state,
             Err(error) => {
                 ctx.ui
@@ -653,7 +659,7 @@ impl Engine {
                     .then(|| {
                         self.save_reminder.due_line(
                             ctx.session_manager.session_id(),
-                            &entries,
+                            entries(),
                             store,
                             &state.config,
                         )
@@ -719,7 +725,7 @@ impl Engine {
             ),
         }
         if !preview && trigger == "prompt" && state.config.flag("/recall/enabled", true) {
-            let input = crate::engine_recall::recall_input(&entries, prompt);
+            let input = crate::engine_recall::recall_input(entries(), prompt);
             let max_items = usize::try_from(
                 state
                     .config
