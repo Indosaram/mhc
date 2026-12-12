@@ -6,8 +6,8 @@ use maho_gateway::settings::Settings;
 use maho_gateway::store::process_alive;
 use maho_gateway::tools::{self, Caller};
 use maho_gateway::{
-    DELIVERY_SOURCE, DELIVERY_TYPE, Delivery, Endpoint, Mode, Receiver, ResolveError, Sender,
-    Store, receives_in, to_message,
+    DELIVERY_SOURCE, DELIVERY_TYPE, Delivery, Endpoint, InboxWake, Mode, Receiver, ResolveError,
+    Sender, Store, receives_in, to_message,
 };
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -266,6 +266,21 @@ fn the_receiver_delivers_each_id_once_and_keeps_failures() {
     assert_eq!(outcome.delivered, vec![(b.delivery_id.clone(), 2)]);
     assert_eq!(*sent.borrow(), vec![a.delivery_id, b.delivery_id]);
     assert!(store.pending("rcv00001").is_empty());
+}
+
+#[test]
+fn the_inbox_wake_returns_on_a_delivery_before_the_fallback() {
+    let (_dir, store) = store();
+    store.register(&endpoint("wake0001", None, "1")).expect("r");
+    let wake = InboxWake::watch(&store.inbox_dir("wake0001"));
+    let delivery = Delivery::new("hi", Sender::CommandLine { user: None }, Mode::Steer, 1);
+    store.deliver("wake0001", &delivery).expect("d");
+    let (done, woke) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        wake.wait(Duration::from_secs(3600));
+        let _ = done.send(());
+    });
+    woke.recv_timeout(Duration::from_secs(10)).expect("woken by the delivery, not the fallback");
 }
 
 fn caller(hop: u32) -> Caller {

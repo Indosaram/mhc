@@ -681,7 +681,8 @@ impl std::fmt::Debug for DelegatedInbox {
 }
 
 impl DelegatedInbox {
-    /// Registers `session_id` and drains its inbox every `poll` on a helper thread.
+    /// Registers `session_id` and drains its inbox on a helper thread when a delivery arrives, and
+    /// at least every `poll`.
     ///
     /// # Errors
     /// The endpoint cannot be written or the thread cannot start.
@@ -696,6 +697,7 @@ impl DelegatedInbox {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let session = session_id.to_owned();
+        let wake = maho_gateway::InboxWake::watch(&store.inbox_dir(session_id));
         let handle = tokio::runtime::Handle::try_current().ok();
         let _poller = std::thread::Builder::new()
             .name("mhc-task-inbox".into())
@@ -706,7 +708,7 @@ impl DelegatedInbox {
                     |message: CustomMessage, options: SendMessageOptions| deliver(message, options);
                 while !flag.load(Ordering::SeqCst) {
                     receiver.poll_once(&store, &session, &send);
-                    std::thread::sleep(poll);
+                    wake.wait(poll);
                 }
             })?;
         Ok(Self { endpoint, stop })
