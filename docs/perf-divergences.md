@@ -182,3 +182,5 @@ given. Revisit them only with a measured profile and a test that pins the behavi
 | tui/chord-1 | Not done: index structures for overlay deferred (medium risk, unverifiable without compiling). |
 | tui/chord-2 | Not done: diff/apply restructuring deferred (medium risk, unverifiable without compiling). |
 | tui/chord-3 | Dropped per instructions (low value). |
+| latency/task-git-snapshot | The pre-run `git status` snapshot in manager.rs must finish before the child can write, and the child may write as soon as it is spawned; running it concurrently with the spawn could attribute the child's own edits to "before" and drop them from changed_files, so it stays inline (only paid when task hooks are registered). |
+| latency/reattach-liveness | child_alive already uses kill(pid, 0) plus /proc reads on Linux (no process spawn); the `ps` spawn exists only on non-Linux unixes, where the command line is needed to rule out PID reuse and no syscall probe for it exists in the codebase. It runs off the async threads once per second, so it adds no user-visible latency. |
