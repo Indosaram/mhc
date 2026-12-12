@@ -595,6 +595,19 @@ fn walk_directory_with_fd(
     results
 }
 
+/// `name.to_lowercase().starts_with(lower_prefix)`, without lowering an ASCII name: ASCII lowers
+/// byte for byte, and a non-ASCII byte of `lower_prefix` never equals an ASCII byte of `name`.
+fn starts_with_lowercase(name: &str, lower_prefix: &str) -> bool {
+    // PERF-DIVERGENCE(senpi autocomplete.ts): upstream lowercases every directory entry name; an ASCII name is compared case-insensitively in place instead.
+    if name.is_ascii() {
+        return name
+            .as_bytes()
+            .get(..lower_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(lower_prefix.as_bytes()));
+    }
+    name.to_lowercase().starts_with(lower_prefix)
+}
+
 pub struct CombinedAutocompleteProvider {
     commands: Vec<CommandSpec>,
     known_skills: BTreeSet<String>,
@@ -752,7 +765,7 @@ impl CombinedAutocompleteProvider {
         let lower_prefix = search_prefix.to_lowercase();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.to_lowercase().starts_with(&lower_prefix) {
+            if !starts_with_lowercase(&name, &lower_prefix) {
                 continue;
             }
 

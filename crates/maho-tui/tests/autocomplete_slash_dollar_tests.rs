@@ -509,6 +509,24 @@ fn preserves_dot_slash_prefix_for_directory_completions() {
 }
 
 #[test]
+fn matches_path_prefixes_case_insensitively_for_ascii_and_unicode_names() {
+    let dir = temp_dir();
+    write_file(dir.path(), "README.md", "readme");
+    write_file(dir.path(), "Äpfel.txt", "apples");
+    let mut provider =
+        CombinedAutocompleteProvider::new(vec![], &dir.path().to_string_lossy(), None);
+
+    let (values, _prefix) =
+        force_suggestions(&mut provider, &["./rEa".to_string()], 0, 5).expect("suggestions");
+    assert_eq!(values, vec!["./README.md"]);
+
+    let line = "./äp";
+    let (values, _prefix) =
+        force_suggestions(&mut provider, &[line.to_string()], 0, line.len()).expect("suggestions");
+    assert_eq!(values, vec!["./Äpfel.txt"]);
+}
+
+#[test]
 fn quotes_paths_with_spaces_for_direct_completion() {
     let dir = temp_dir();
     write_file(dir.path(), "my folder/test.txt", "content");
