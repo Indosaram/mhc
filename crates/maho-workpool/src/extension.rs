@@ -501,7 +501,13 @@ fn start_call_server(engine: &PoolEngine) {
                 return;
             }
             if tick.is_multiple_of(50) {
-                granting = bridge::has_granting_pools(&store);
+                let store = store.clone();
+                match bridge::blocking(move || Ok(bridge::has_granting_pools(&store))).await {
+                    Ok(now) => granting = now,
+                    Err(error) => maho_ext_api::diagnostic(&format!(
+                        "workpool: cannot list pools granting tools: {error}"
+                    )),
+                }
             }
             tick = tick.wrapping_add(1);
             if granting {
