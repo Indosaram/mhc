@@ -37,7 +37,10 @@ omowright_commit() {
 commit=$(omowright_commit)
 
 export MHC_BUILD_VERSION="$version"
-cargo build --release --locked \
+# Release builds never go through a rustc wrapper: a shared sccache server has hung or failed
+# whole release builds, and a release must not depend on that service being healthy.
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
+cargo build --release --locked --config "build.rustc-wrapper=''" \
   -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
 rel="$target_dir/release"
 test "$("$rel/mhc" --version | tr -d '\r')" = "$MHC_BUILD_VERSION"

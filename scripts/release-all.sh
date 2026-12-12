@@ -60,6 +60,7 @@ win_host="${MHC_WIN_HOST:-}"
 mac_host="${MHC_MAC_HOST:-}"
 mac_sign_host="${MHC_MAC_SIGN_HOST:-}"
 mac_sign_env="${MHC_MAC_SIGN_ENV:-}"
+mac_socks_port="${MHC_MAC_SOCKS_PORT:-}"
 allow_unsigned_macos="${MHC_ALLOW_UNSIGNED_MACOS:-0}"
 win_protoc="${MHC_WIN_PROTOC:-}"
 win_base=""
@@ -331,6 +332,15 @@ win_ps "$win_scratch/build.ps1" || die "windows build failed"
 scp -o BatchMode=yes "$win_host:$win_out/*" "$win_dir/" || die "could not collect windows assets"
 
 step "macos-aarch64 ($mac_host)"
+# A mac builder without direct internet reaches GitHub, npm and crates.io through a SOCKS
+# proxy that ssh serves from this machine (-R <port> is a reverse dynamic forward).
+mac_ssh=(ssh -o BatchMode=yes)
+mac_proxy=""
+if [ -n "$mac_socks_port" ]; then
+  printf '%s' "$mac_socks_port" | grep -Eq '^[0-9]+$' || die "MHC_MAC_SOCKS_PORT must be a port number"
+  mac_ssh=(ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -R "127.0.0.1:$mac_socks_port")
+  mac_proxy="export ALL_PROXY=socks5h://127.0.0.1:$mac_socks_port HTTPS_PROXY=socks5h://127.0.0.1:$mac_socks_port HTTP_PROXY=socks5h://127.0.0.1:$mac_socks_port; "
+fi
 if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
   mac_base="${MHC_MAC_BASE:-}"
   if [ -z "$mac_base" ]; then
@@ -359,12 +369,12 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
     "  git -C \"\$src\" checkout -q --force FETCH_HEAD || exit 1" \
     "fi" \
     "git -C \"\$src\" clean -qdf")
-  ssh -o BatchMode=yes "$mac_host" "$mac_prepare" || die "could not prepare $mac_src on $mac_host"
+  "${mac_ssh[@]}" "$mac_host" "$mac_proxy$mac_prepare" || die "could not prepare $mac_src on $mac_host"
   ssh -o BatchMode=yes "$mac_host" "git -C $(sh_quote "$mac_src") rev-parse HEAD" | tr -d '\r' | grep -qx "$release_commit" \
     || die "$mac_host is not on $version_commit"
   mac_build="export CARGO_TARGET_DIR=$(sh_quote "$mac_target"); cd $(sh_quote "$mac_src") &&"
   mac_build="$mac_build bash scripts/release-macos.sh $(sh_quote "$version") $(sh_quote "$mac_out")"
-  ssh -o BatchMode=yes "$mac_host" "$mac_build" || die "macos build failed"
+  "${mac_ssh[@]}" "$mac_host" "$mac_proxy$mac_build" || die "macos build failed"
   scp -o BatchMode=yes "$mac_host:$mac_out/*" "$unix_dir/" || die "could not collect macos assets"
 else
   die "$mac_host is unreachable over ssh; host details and routing live in the private build-host note AGENTS.md names (docs/release.md)"

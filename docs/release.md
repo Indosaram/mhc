@@ -42,6 +42,7 @@ local directory, so the real values cannot be committed.
 | `MHC_ALLOW_UNSIGNED_MACOS` | set to `1` with `--build-only` to skip macOS signing/notarization during local diagnostics; rejected for published releases |
 | `MHC_WIN_BASE` | base directory on the Windows builder; default `%USERPROFILE%/build` |
 | `MHC_MAC_BASE` | base directory on the mac; default `$HOME/build` |
+| `MHC_MAC_SOCKS_PORT` | optional; for a mac builder without direct internet, serve a SOCKS proxy to it over ssh (`-R 127.0.0.1:<port>`) and export `ALL_PROXY`/`HTTPS_PROXY` for its fetch and build |
 | `MHC_WIN_TARGET_DIR` | cargo cache on the Windows builder; default `%USERPROFILE%/build/mhc-release-target` |
 | `MHC_MAC_TARGET_DIR` | cargo cache on the mac; default `$HOME/build/mhc-release-target` |
 | `MHC_WIN_PROTOC` | `protoc.exe` on the Windows builder; forwarded as `-ProtocPath` |

@@ -117,8 +117,11 @@ try {
         node assets/omo-latest/stage-omowright-runtime.mjs --source "$work/omowright" --target "$work/omowright-runtime"
     }
 
+    # Release builds never go through a rustc wrapper: sccache has frozen Windows release builds,
+    # and a release must not depend on that service being healthy.
+    Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
     Step "build" {
-        cargo build --release --locked -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
+        cargo build --release --locked --config "build.rustc-wrapper=''" -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
     }
     Assert-Version "$rel/mhc$exe"
 
