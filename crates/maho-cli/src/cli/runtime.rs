@@ -450,10 +450,11 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     );
     let trust_mode = trust_config.trust_prompt_mode();
     let startup_ui = {
-        let bootstrap = maho_core::settings_manager::SettingsManager::create(
-            &cwd_text,
-            &agent_dir,
-            &maho_core::config::home_dir(),
+        // PERF-DIVERGENCE(packages/coding-agent/src/main.ts): upstream loads an untrusted settings
+        // manager from disk again; the startup manager's global settings (already loaded after the
+        // migrations) seed an in-memory one, which likewise excludes project settings.
+        let bootstrap = maho_core::settings_manager::SettingsManager::in_memory(
+            startup_settings.get_global().clone(),
             false,
         );
         (
