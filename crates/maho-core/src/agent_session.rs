@@ -5412,8 +5412,18 @@ impl AgentSession {
             }
 
             let run_id = lock(&self.lifecycle).run_id.clone();
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream rebuilds the custody map on every
+            // message start; only a custom message carrying a lifecycle ticket during a run can
+            // consume custody, so the scan (a JSONL reload after compaction) is skipped otherwise.
+            let carries_ticket = run_id.is_some()
+                && value["role"] == "custom"
+                && crate::lifecycle_delivery::message_ticket(&value).is_some();
             let result = self.with_session_manager_mut(|manager| {
-                let entries = manager.entries_of_types(&["custom"]);
+                let entries = if carries_ticket {
+                    manager.entries_of_types(&["custom"])
+                } else {
+                    Vec::new()
+                };
                 let mut latest = indexmap::IndexMap::<String, Value>::new();
                 for entry in &entries {
                     if entry["type"] == "custom"
