@@ -10,6 +10,8 @@ license = "MIT"
 maho-config = { path = "../maho-config" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-task = { path = "../maho-task" }
+# Wakes the tool-call bridge on a request or answer instead of waiting for the next check.
+notify = "=8.2.0"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v4"] }

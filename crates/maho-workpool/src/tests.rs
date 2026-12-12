@@ -1112,7 +1112,7 @@ async fn acceptance_25_extra_tool_checks() {
 
 mod bridge_calls {
     use super::*;
-    use crate::bridge::GrantScan;
+    use crate::bridge::{self, CallRequest, CallResponse, DirWake, Executor, GrantScan};
 
     fn granting_pool(dir: &tempfile::TempDir) -> (PoolEngine, Arc<Fake>, String) {
         let fake = Fake::with(|s| {
@@ -1152,6 +1152,55 @@ mod bridge_calls {
         assert!(scan.has_granting_pools(e.store()));
         e.cancel(S, &pool).unwrap();
         assert!(!scan.has_granting_pools(e.store()));
+    }
+
+    #[tokio::test]
+    async fn a_worker_call_is_served_when_its_request_wakes_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, fake, pool) = granting_pool(&dir);
+        let store = e.store().clone();
+        let calls = bridge::calls_dir(&store);
+        std::fs::create_dir_all(&calls).unwrap();
+        let wake = DirWake::watch(&calls, false);
+        let execute: Executor = Arc::new(|name: String, params: Value| {
+            Box::pin(async move {
+                CallResponse {
+                    text: format!("{name} {params}"),
+                    is_error: false,
+                }
+            }) as BoxFuture<CallResponse>
+        });
+        let server = tokio::spawn({
+            let store = store.clone();
+            async move {
+                let mut seen = wake.subscribe();
+                loop {
+                    seen.mark_unchanged();
+                    bridge::serve_once(&store, &execute).await;
+                    wake.wait(&mut seen).await;
+                }
+            }
+        });
+        let request = CallRequest {
+            pool_id: pool,
+            task_id: fake.started_ids()[0].clone(),
+            tool: "lookup".into(),
+            params: json!({"q": 1}),
+        };
+        let response =
+            tokio::time::timeout(Duration::from_secs(10), bridge::call(&store, &request))
+                .await
+                .expect("the call is answered within the timeout");
+        server.abort();
+        assert_eq!(
+            response,
+            CallResponse {
+                text: r#"lookup {"q":1}"#.into(),
+                is_error: false,
+            }
+        );
+        let left: Vec<_> = std::fs::read_dir(&calls).unwrap().collect();
+        assert!(left.is_empty(), "request and answer files are removed");
     }
 }
 

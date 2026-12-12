@@ -4,8 +4,8 @@
 //! The worker writes `<call id>.req.json` (`{pool_id, task_id, tool, params}`); the parent's
 //! [`Bridge`] executes the call when the tool is granted to that pool and writes
 //! `<call id>.res.json` (`{ok, text, is_error}`). Both sides use temp-file + rename, so a reader
-//! never sees a partial file. The parent checks the directory on a short interval only while it
-//! owns pools that grant extra tools.
+//! never sees a partial file. The parent serves the directory only while it owns pools that grant
+//! extra tools; both sides wake on a change of the directory, with a check interval as fallback.
 use crate::model::{PoolStatus, codes};
 use crate::store::PoolStore;
 use serde::{Deserialize, Serialize};
@@ -13,10 +13,17 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
+use tokio::sync::watch;
 
-/// How often the parent looks for calls, and a worker for its answer.
+/// How often the parent looks for calls, and a worker for its answer, when no directory watcher
+/// could be started.
 pub const CALL_CHECK: Duration = Duration::from_millis(100);
+/// The fallback check interval while a directory watcher wakes both sides on each change.
+pub const CALL_FALLBACK: Duration = Duration::from_secs(1);
+/// How often the parent re-checks which pools grant tools when no record change woke it.
+pub const GRANT_RECHECK: Duration = Duration::from_secs(5);
 /// How long a worker waits for the parent to answer a call.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -65,23 +72,112 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .unwrap_or_else(|error| Err(std::io::Error::other(error)))
 }
 
+/// Wakes a waiter as soon as a directory changes instead of at its next check.
+// PERF-DIVERGENCE(docs/cleanroom/specs/workpool.md §6): the parent looks for calls and a worker for
+// its answer every 100 ms; this port also wakes both on a file-system event in the directory, keeping
+// a 1 s check as the fallback (100 ms when no watcher can be started).
+pub(crate) struct DirWake {
+    changes: watch::Receiver<u64>,
+    watcher: Option<notify::RecommendedWatcher>,
+}
+
+impl std::fmt::Debug for DirWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirWake")
+            .field("watching", &self.watcher.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirWake {
+    /// Watches `dir` (an existing directory, not its subdirectories). Reads never wake; removals
+    /// wake only when `removals` is set.
+    pub(crate) fn watch(dir: &Path, removals: bool) -> Self {
+        use notify::Watcher;
+        let (changed, changes) = watch::channel(0_u64);
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            if matches!(&event, Ok(event) if event.kind.is_access() || (!removals && event.kind.is_remove()))
+            {
+                return;
+            }
+            changed.send_modify(|n| *n = n.wrapping_add(1));
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        })
+        .ok();
+        Self { changes, watcher }
+    }
+
+    pub(crate) fn is_watching(&self) -> bool {
+        self.watcher.is_some()
+    }
+
+    /// A receiver that reports the changes after this call; take it before checking the directory.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        let mut seen = self.changes.clone();
+        seen.mark_unchanged();
+        seen
+    }
+
+    /// Waits until the directory changed since `seen` last returned, or the fallback interval.
+    pub(crate) async fn wait(&self, seen: &mut watch::Receiver<u64>) {
+        if !self.is_watching() {
+            tokio::time::sleep(CALL_CHECK).await;
+            return;
+        }
+        if let Ok(Err(_)) = tokio::time::timeout(CALL_FALLBACK, seen.changed()).await {
+            // The watcher stopped reporting: fall back to the plain check interval.
+            tokio::time::sleep(CALL_CHECK).await;
+        }
+    }
+}
+
+/// The wake of a worker's calls directory, shared by all its calls (one watcher per directory).
+fn answer_wake(dir: &Path) -> Arc<DirWake> {
+    static WAKES: OnceLock<Mutex<HashMap<PathBuf, Arc<DirWake>>>> = OnceLock::new();
+    let mut wakes = WAKES
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(wake) = wakes.get(dir) {
+        return Arc::clone(wake);
+    }
+    let wake = Arc::new(DirWake::watch(dir, false));
+    if wake.is_watching() {
+        wakes.insert(dir.to_path_buf(), Arc::clone(&wake));
+    }
+    wake
+}
+
 /// Worker side: sends one call and waits for the answer.
 pub async fn call(store: &PoolStore, request: &CallRequest) -> CallResponse {
     let dir = calls_dir(store);
     let id = uuid::Uuid::new_v4().simple().to_string();
     let sent = {
         let (dir, name, request) = (dir.clone(), format!("{id}.req.json"), request.clone());
-        blocking(move || write_atomic(&dir, &name, &request)).await
+        blocking(move || {
+            std::fs::create_dir_all(&dir)?;
+            // Watching starts before the request exists, so the answer's arrival cannot be missed.
+            let wake = answer_wake(&dir);
+            let seen = wake.subscribe();
+            write_atomic(&dir, &name, &request).map(|()| (wake, seen))
+        })
+        .await
     };
-    if let Err(error) = sent {
-        return CallResponse {
-            text: format!(
-                "{}: cannot reach the parent session: {error}",
-                codes::TOOLS_UNAVAILABLE
-            ),
-            is_error: true,
-        };
-    }
+    let (wake, mut seen) = match sent {
+        Ok(sent) => sent,
+        Err(error) => {
+            return CallResponse {
+                text: format!(
+                    "{}: cannot reach the parent session: {error}",
+                    codes::TOOLS_UNAVAILABLE
+                ),
+                is_error: true,
+            };
+        }
+    };
     let response_path = dir.join(format!("{id}.res.json"));
     let deadline = tokio::time::Instant::now() + CALL_TIMEOUT;
     while tokio::time::Instant::now() < deadline {
@@ -101,7 +197,7 @@ pub async fn call(store: &PoolStore, request: &CallRequest) -> CallResponse {
                 is_error: true,
             });
         }
-        tokio::time::sleep(CALL_CHECK).await;
+        wake.wait(&mut seen).await;
     }
     let request_path = dir.join(format!("{id}.req.json"));
     let _ = blocking(move || std::fs::remove_file(&request_path)).await;
@@ -162,6 +258,27 @@ fn take_call(store: &PoolStore, path: &Path) -> Result<CallRequest, CallResponse
             text: error.to_string(),
             is_error: true,
         }),
+    }
+}
+
+/// Parent side: waits for a call or a pool record change, at most the fallback interval; returns
+/// whether the records changed.
+pub(crate) async fn wait_for_work(
+    calls: &DirWake,
+    calls_seen: &mut watch::Receiver<u64>,
+    records: &DirWake,
+    records_seen: &mut watch::Receiver<u64>,
+) -> bool {
+    if !calls.is_watching() || !records.is_watching() {
+        tokio::time::sleep(CALL_CHECK).await;
+        let changed = records.is_watching() && records_seen.has_changed().unwrap_or(false);
+        records_seen.mark_unchanged();
+        return changed;
+    }
+    tokio::select! {
+        Ok(()) = calls_seen.changed() => false,
+        Ok(()) = records_seen.changed() => true,
+        () = tokio::time::sleep(CALL_FALLBACK) => false,
     }
 }
 
