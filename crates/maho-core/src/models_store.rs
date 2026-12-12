@@ -19,7 +19,7 @@ type StoredModels = BTreeMap<String, ModelsStoreEntry>;
 
 #[derive(Default)]
 struct ModelsFileReadState {
-    data: StoredModels,
+    data: Arc<StoredModels>,
     revision: Option<String>,
 }
 
@@ -69,10 +69,12 @@ impl FileModelsStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    // PERF-DIVERGENCE(packages/coding-agent/src/core/models-store.ts): the parsed snapshot is shared
+    // behind an Arc, so a provider read no longer copies every provider's catalog.
     async fn read_latest(
         &self,
         options: Option<&ModelsStoreOperationOptions>,
-    ) -> Result<StoredModels, AbortReason> {
+    ) -> Result<Arc<StoredModels>, AbortReason> {
         throw_if_aborted(options)?;
         let revision = get_file_revision(&self.path);
         {
@@ -81,16 +83,17 @@ impl FileModelsStore {
                 return Ok(state.data.clone());
             }
         }
-        let data = self
-            .storage
-            .with_lock_async(async |content| {
-                let parsed = Self::parse(content);
-                Ok((parsed, None))
-            })
-            .await
-            .map_err(|_| AbortReason::dom_default())?;
+        let data = Arc::new(
+            self.storage
+                .with_lock_async(async |content| {
+                    let parsed = Self::parse(content);
+                    Ok((parsed, None))
+                })
+                .await
+                .map_err(|_| AbortReason::dom_default())?,
+        );
         let mut state = self.read_state();
-        state.data = data.clone();
+        state.data = Arc::clone(&data);
         state.revision = revision;
         Ok(data)
     }
@@ -183,7 +186,7 @@ impl ModelsStore for FileModelsStore {
                 })
                 .await
                 .map_err(|_| AbortReason::dom_default())?;
-            self.read_state().data = latest;
+            self.read_state().data = Arc::new(latest);
             Ok(())
         })
     }
@@ -205,7 +208,7 @@ impl ModelsStore for FileModelsStore {
                 })
                 .await
                 .map_err(|_| AbortReason::dom_default())?;
-            self.read_state().data = latest;
+            self.read_state().data = Arc::new(latest);
             Ok(())
         })
     }
