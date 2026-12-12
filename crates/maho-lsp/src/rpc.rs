@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Largest accepted frame body.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -101,6 +101,15 @@ pub enum RequestError {
 
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
+/// Diagnostics a server published for one URI.
+struct Published {
+    /// Position of this publish in the connection's publish sequence (from 1).
+    seq: u64,
+    /// Document version the server tagged them with, when it did.
+    version: Option<i64>,
+    items: Vec<Diagnostic>,
+}
+
 /// A live JSON-RPC peer. Server-initiated requests get the minimal client answers; published
 /// diagnostics are stored per URI.
 pub struct Connection {
@@ -110,7 +119,9 @@ pub struct Connection {
     closed: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
     closed_signal: Arc<tokio::sync::Notify>,
-    diagnostics: Arc<Mutex<HashMap<String, Vec<Diagnostic>>>>,
+    diagnostics: Arc<Mutex<HashMap<String, Published>>>,
+    /// Sequence number of the latest `publishDiagnostics`; bumped after it is stored.
+    published: Arc<watch::Sender<u64>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -144,6 +155,7 @@ impl Connection {
             shutdown: Arc::new(tokio::sync::Notify::new()),
             closed_signal: Arc::new(tokio::sync::Notify::new()),
             diagnostics: Arc::default(),
+            published: Arc::new(watch::Sender::new(0)),
         });
         let closed = Arc::clone(&connection.closed);
         let closed_signal = Arc::clone(&connection.closed_signal);
@@ -170,13 +182,14 @@ impl Connection {
         let closed_signal = Arc::clone(&connection.closed_signal);
         let pending = Arc::clone(&connection.pending);
         let diagnostics = Arc::clone(&connection.diagnostics);
+        let published = Arc::clone(&connection.published);
         let shutdown = Arc::clone(&connection.shutdown);
         tokio::spawn(async move {
             while let Ok(Some(body)) = read_frame(&mut reader).await {
                 let Ok(message) = serde_json::from_slice::<Value>(&body) else {
                     continue;
                 };
-                dispatch(message, &pending, &diagnostics, &outgoing);
+                dispatch(message, &pending, &diagnostics, &published, &outgoing);
             }
             shutdown.notify_one();
             closed.store(true, Ordering::SeqCst);
@@ -262,8 +275,44 @@ impl Connection {
     pub fn stored_diagnostics(&self, uri: &str) -> Vec<Diagnostic> {
         lock(&self.diagnostics)
             .get(uri)
-            .cloned()
+            .map(|published| published.items.clone())
             .unwrap_or_default()
+    }
+
+    /// Sequence number of the latest `publishDiagnostics` (0 before the first).
+    pub fn diagnostics_generation(&self) -> u64 {
+        *self.published.borrow()
+    }
+
+    /// Waits until the server publishes diagnostics for `uri` after publish number `after`,
+    /// skipping ones tagged with a document version older than `min_version`. Gives up after
+    /// `timeout` or when the connection closes.
+    pub async fn wait_for_diagnostics(
+        &self,
+        uri: &str,
+        after: u64,
+        min_version: i64,
+        timeout: Duration,
+    ) {
+        // Subscribed before the first check, so a publish between check and park is not missed.
+        let mut changes = self.published.subscribe();
+        let arrived = async {
+            loop {
+                let fresh = lock(&self.diagnostics).get(uri).is_some_and(|published| {
+                    published.seq > after
+                        && published
+                            .version
+                            .is_none_or(|version| version >= min_version)
+                });
+                if fresh || changes.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::timeout(timeout, arrived) => {}
+            () = self.wait_closed() => {}
+        }
     }
 
     pub fn clear_diagnostics(&self) {
@@ -274,7 +323,8 @@ impl Connection {
 fn dispatch(
     message: Value,
     pending: &Pending,
-    diagnostics: &Mutex<HashMap<String, Vec<Diagnostic>>>,
+    diagnostics: &Mutex<HashMap<String, Published>>,
+    published: &watch::Sender<u64>,
     outgoing: &mpsc::UnboundedSender<Vec<u8>>,
 ) {
     let method = message.get("method").and_then(Value::as_str);
@@ -318,7 +368,17 @@ fn dispatch(
                 .get("diagnostics")
                 .and_then(|value| serde_json::from_value::<Vec<Diagnostic>>(value.clone()).ok())
                 .unwrap_or_default();
-            lock(diagnostics).insert(uri.to_owned(), items);
+            let version = params.get("version").and_then(Value::as_i64);
+            let seq = *published.borrow() + 1;
+            lock(diagnostics).insert(
+                uri.to_owned(),
+                Published {
+                    seq,
+                    version,
+                    items,
+                },
+            );
+            published.send_replace(seq);
         }
         _ => {}
     }

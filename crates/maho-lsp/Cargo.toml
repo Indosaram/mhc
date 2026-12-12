@@ -13,11 +13,12 @@ extension = ["dep:maho-ext-api"]
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api", optional = true }
+futures.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "time", "sync", "net", "io-std"] }
+tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "time", "sync", "net", "io-std", "fs"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "user"] }

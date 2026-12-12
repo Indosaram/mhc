@@ -4612,6 +4612,7 @@ dependencies = [
 name = "maho-lsp"
 version = "0.0.0"
 dependencies = [
+ "futures",
  "maho-ext-api",
  "nix 0.28.0",
  "serde",

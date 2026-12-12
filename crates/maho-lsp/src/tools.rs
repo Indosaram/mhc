@@ -7,10 +7,13 @@ use crate::format::{
     filter_by_severity, format_apply_result, format_diagnostic, format_document_symbol,
     format_location, format_prepare_rename, format_symbol_info,
 };
-use crate::limits::{MAX_DIAGNOSTICS, MAX_DIRECTORY_FILES, MAX_REFERENCES, MAX_SYMBOLS};
+use crate::limits::{
+    DIAGNOSTICS_CONCURRENCY, MAX_DIAGNOSTICS, MAX_DIRECTORY_FILES, MAX_REFERENCES, MAX_SYMBOLS,
+};
 use crate::manager::LspManager;
 use crate::servers::EXT_TO_LANG;
 use crate::types::{AnyLocation, AnySymbol, Diagnostic, SeverityFilter, SymbolInfo};
+use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -296,10 +299,18 @@ impl LspTools {
         }
         let root = find_workspace_root(directory);
         let client = self.manager.get_client(&root, &server).await?;
+        // PERF-DIVERGENCE(pi-lsp-client src/lsp/directory-diagnostics.ts): asks one file at a
+        // time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and reads the
+        // outcomes back in file order.
+        let outcomes: Vec<_> = stream::iter(&files)
+            .map(|file| client.diagnostics(file))
+            .buffered(DIAGNOSTICS_CONCURRENCY)
+            .collect()
+            .await;
         let mut found: Vec<(PathBuf, Diagnostic)> = Vec::new();
         let mut errors: Vec<(PathBuf, String)> = Vec::new();
-        for file in &files {
-            match client.diagnostics(file).await {
+        for (file, outcome) in files.iter().zip(outcomes) {
+            match outcome {
                 Ok(items) => found.extend(
                     filter_by_severity(items, filter)
                         .into_iter()
