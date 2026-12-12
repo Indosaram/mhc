@@ -3929,6 +3929,33 @@ impl SessionManager {
         )
     }
 
+    /// The entries of `branch(None)` after the one whose id is `after_id` (the whole path when
+    /// `None`) whose `type` is one of `kinds`, in branch order; `None` when `after_id` is not on
+    /// that path. Walks the resident path by reference and materializes only the returned entries.
+    pub fn latest_branch_after_of_types(
+        &self,
+        after_id: Option<&str>,
+        kinds: &[&str],
+    ) -> Option<Vec<Value>> {
+        let path = self.resident_path_refs(None);
+        let start = match after_id {
+            None => 0,
+            Some(id) => {
+                path.iter()
+                    .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?
+                    + 1
+            }
+        };
+        Some(
+            self.materialize_refs(
+                path[start..]
+                    .iter()
+                    .copied()
+                    .filter(|entry| kinds.contains(&entry_type(entry))),
+            ),
+        )
+    }
+
     /// `session_path_refs` over the resident mirror (header excluded), walked through `by_id`.
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream walks its byId map of entry objects; the port
     // used to materialize (and cache) every resident entry first. Walking the resident entries by
@@ -6527,6 +6554,48 @@ mod tests {
         );
         assert!(!manager.has_materialized_view());
         assert_eq!(manager.entries().len(), 5);
+    }
+
+    #[test]
+    fn latest_branch_after_of_types_matches_the_filtered_branch_suffix() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "old", "at": 1 })),
+        );
+        let start = manager.append_message(
+            json!({ "role": "user", "content": "go", "timestamp": 1 }),
+        );
+        let start = start["id"].as_str().expect("start id").to_owned();
+        manager.append_message(json!({ "role": "user", "content": "more", "timestamp": 2 }));
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "new", "at": 2 })),
+        );
+        let branch = manager.branch(None);
+        let customs = |entries: &[Value]| -> Vec<Value> {
+            entries
+                .iter()
+                .filter(|entry| entry["type"] == "custom")
+                .cloned()
+                .collect()
+        };
+        let position = branch
+            .iter()
+            .position(|entry| entry["id"] == start.as_str())
+            .expect("start on branch");
+        assert_eq!(
+            manager.latest_branch_after_of_types(Some(&start), &["custom"]),
+            Some(customs(&branch[position + 1..]))
+        );
+        assert_eq!(
+            manager.latest_branch_after_of_types(None, &["custom"]),
+            Some(customs(&branch[..]))
+        );
+        assert_eq!(
+            manager.latest_branch_after_of_types(Some("missing"), &["custom"]),
+            None
+        );
     }
 
     #[test]

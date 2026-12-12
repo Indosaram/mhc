@@ -209,12 +209,13 @@ impl ReceiptCheckExtension {
         });
     }
 
-    /// Evaluates the recorded turn of `session` against `branch` and returns the boundary entries
-    /// to append (the verdict record, then the nudge when one is due).
+    /// Evaluates the recorded turn of `session` against the session branch and returns the
+    /// boundary entries to append (the verdict record, then the nudge when one is due). `branch` is
+    /// called only when the answer makes a claim to check.
     pub fn on_settle(
         &self,
         session: &str,
-        branch: &[SessionEntry],
+        branch: impl FnOnce() -> Vec<SessionEntry>,
         context: &Value,
         nudge_enabled: bool,
     ) -> Vec<Value> {
@@ -243,6 +244,7 @@ impl ReceiptCheckExtension {
         if claims.is_empty() {
             return entries;
         }
+        let branch = branch();
         let answer_index = branch.iter().rposition(|entry| {
             entry.kind == "message"
                 && entry
@@ -255,7 +257,7 @@ impl ReceiptCheckExtension {
         let answer_entry_id = answer_index
             .map(|index| branch[index].id.clone())
             .unwrap_or_default();
-        let timeline = build_timeline(branch, answer_index.unwrap_or(branch.len()));
+        let timeline = build_timeline(&branch, answer_index.unwrap_or(branch.len()));
         let verdicts = evaluate_claims(&claims, &timeline);
         let flagged: Vec<&Verdict> = verdicts
             .iter()
@@ -380,8 +382,14 @@ impl Extension for ReceiptCheckExtension {
                 } = event
                     && !disabled()
                 {
-                    let branch = ctx.session_manager.get_branch();
-                    let added = this.on_settle(&session_of(ctx), &branch, context, nudge());
+                    // PERF-DIVERGENCE(omo claim-receipt): the branch copy is taken only when the
+                    // answer makes a claim; the verdicts are identical.
+                    let added = this.on_settle(
+                        &session_of(ctx),
+                        || ctx.session_manager.get_branch(),
+                        context,
+                        nudge(),
+                    );
                     entries.extend(added);
                 }
                 Ok(EventResult::None)

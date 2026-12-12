@@ -5659,11 +5659,13 @@ impl AgentSession {
             self.dispatch_agent_extension_event(&event, end_boundary.as_ref(), will_retry)
                 .await;
             if let Some((run_id, guard_start_leaf)) = bound_end {
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans a copy of the whole
+                // branch; only the `custom` entries after the bound leaf can hold the guard, so
+                // only those are materialized. The guard is identical.
                 let guard = self.with_session_manager(|manager| {
-                    crate::lifecycle_stop::goal_guard_after(
-                        &manager.branch(None),
-                        guard_start_leaf.as_deref(),
-                    )
+                    manager
+                        .latest_branch_after_of_types(guard_start_leaf.as_deref(), &["custom"])
+                        .and_then(|entries| crate::lifecycle_stop::goal_guard_after(&entries, None))
                 });
                 lock(&self.lifecycle_stop_facts).0 = Some(crate::lifecycle_stop::RunStopFacts {
                     run_id,

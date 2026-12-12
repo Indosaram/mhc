@@ -854,7 +854,10 @@ impl maho_ext_api::Extension for CompactionExtension {
                     }
                     // senpi: the reminder epoch is read back from the branch, so a reload inside the same epoch does not
                     // deliver the notice again.
-                    let persisted = token_budget_reminder::get_persisted_reminder_epoch(&context.session_manager.get_branch());
+                    // PERF-DIVERGENCE(senpi compaction): upstream scans the whole branch; the epoch only reads the newest
+                    // compaction and what follows it, so only that tail is materialized. The epoch is identical.
+                    let (_, epoch_tail) = context.session_manager.get_branch_tail(0, &mut |data| data.get("type").and_then(serde_json::Value::as_str) == Some("compaction"));
+                    let persisted = token_budget_reminder::get_persisted_reminder_epoch(&epoch_tail);
                     let computed = {
                         let mut previous=reminder.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let compaction_epoch=generation.load(std::sync::atomic::Ordering::SeqCst);

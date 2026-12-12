@@ -74,7 +74,12 @@ fn settle(
     nudge: bool,
 ) -> Vec<Value> {
     extension.record_turn("s", turn(text, false));
-    extension.on_settle("s", branch, &json!({"outcome": "completed"}), nudge)
+    extension.on_settle(
+        "s",
+        || branch.to_vec(),
+        &json!({"outcome": "completed"}),
+        nudge,
+    )
 }
 
 fn verdicts(entries: &[Value]) -> &Vec<Value> {
@@ -246,9 +251,27 @@ fn aborted_turn_records_nothing() {
     let branch = vec![user("u1", "go"), answer("a1", CLAIM)];
     assert!(
         extension
-            .on_settle("s", &branch, &json!({"outcome": "completed"}), true)
+            .on_settle(
+                "s",
+                || branch.clone(),
+                &json!({"outcome": "completed"}),
+                true
+            )
             .is_empty()
     );
+}
+
+#[test]
+fn an_answer_without_claims_never_reads_the_branch() {
+    let extension = ReceiptCheckExtension::default();
+    extension.record_turn("s", turn("Below is the table you requested.", false));
+    let entries = extension.on_settle(
+        "s",
+        || panic!("the branch is read only to check a claim"),
+        &json!({"outcome": "completed"}),
+        true,
+    );
+    assert!(entries.is_empty());
 }
 
 #[test]
