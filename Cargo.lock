@@ -4504,6 +4504,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-git",
+ "notify",
  "rusqlite",
  "serde",
  "serde_json",

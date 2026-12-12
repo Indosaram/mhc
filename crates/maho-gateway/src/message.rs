@@ -5,7 +5,9 @@ use crate::store::{Delivery, Mode, Store};
 use maho_ext_api::{CustomMessage, DeliverAs, SendMessageOptions, ToolContent};
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 /// `custom_type` of a delivered message (the senpi engine contract recognised by `maho-core`).
 pub const DELIVERY_TYPE: &str = "session_control_delivery";
@@ -100,5 +102,55 @@ impl Receiver {
             }
         }
         outcome
+    }
+}
+
+/// Wakes a receiver loop as soon as its inbox directory changes, so a delivery is drained at once
+/// instead of at the next poll; the poll interval stays as the fallback for missed events.
+// PERF-DIVERGENCE(gateway.md §5): the receiver loop sleeps the full poll interval between passes;
+// this port also wakes on a file-system event in the inbox, running the same pass sooner.
+pub struct InboxWake {
+    events: mpsc::Receiver<()>,
+    watcher: Option<notify::RecommendedWatcher>,
+}
+
+impl std::fmt::Debug for InboxWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InboxWake")
+            .field("watching", &self.watcher.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl InboxWake {
+    /// Watches `dir` (an existing inbox). Events after this returns wake [`InboxWake::wait`];
+    /// without a watcher every wait lasts the full fallback interval.
+    pub fn watch(dir: &Path) -> Self {
+        use notify::Watcher;
+        let (wake, events) = mpsc::channel();
+        let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+            // The pass's own reads and removals are not new deliveries.
+            if matches!(&event, Ok(event) if event.kind.is_access() || event.kind.is_remove()) {
+                return;
+            }
+            let _ = wake.send(());
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(dir, notify::RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        })
+        .ok();
+        Self { events, watcher }
+    }
+
+    /// Blocks until the inbox changes or `fallback` elapses; wakes queued meanwhile are coalesced.
+    pub fn wait(&self, fallback: Duration) {
+        if self.watcher.is_none() {
+            std::thread::sleep(fallback);
+            return;
+        }
+        if self.events.recv_timeout(fallback).is_ok() {
+            while self.events.try_recv().is_ok() {}
+        }
     }
 }

@@ -29,7 +29,7 @@ pub mod threads;
 pub mod tools;
 
 pub use extension::{GatewayExtension, receives_in};
-pub use message::{DELIVERY_SOURCE, DELIVERY_TYPE, Receiver, model_text, to_message};
+pub use message::{DELIVERY_SOURCE, DELIVERY_TYPE, InboxWake, Receiver, model_text, to_message};
 pub use settings::Settings;
 pub use store::{Delivery, Endpoint, Mode, ResolveError, Sender, Store, default_root};
 pub use tools::TOOL_NAMES;

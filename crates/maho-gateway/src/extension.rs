@@ -3,7 +3,7 @@
 //! `session_send` tools and the `thread_*` tools.
 
 use crate::control::{self, ControlHost, ReasoningScope};
-use crate::message::Receiver;
+use crate::message::{InboxWake, Receiver};
 use crate::rules::{RulesInjector, rules_db_path, scopes_from_view};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, TurnState, VERSION, now};
@@ -254,6 +254,7 @@ impl State {
         let sender = Arc::clone(&self.sender);
         let hop = Arc::clone(&self.hop);
         let interval = self.settings.poll;
+        let wake = InboxWake::watch(&store.inbox_dir(&session_id));
         let handle = tokio::runtime::Handle::try_current().ok();
         let host = SessionControl {
             ctx: ctx.clone(),
@@ -289,7 +290,7 @@ impl State {
                         hop.store(*last, Ordering::SeqCst);
                     }
                     control::apply_controls(&store, &session_id, &host);
-                    std::thread::sleep(interval);
+                    wake.wait(interval);
                 }
             });
         if let Err(error) = spawned {
