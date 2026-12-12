@@ -607,6 +607,7 @@ pub fn load_skills_for_trust(
                 continue;
             }
             match map.iter().find(|(name, _)| *name == skill.name) {
+                Some((_, existing)) if is_same_skill_document(&existing.file_path, &skill.file_path) => {}
                 Some((_, existing)) => collisions.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
@@ -753,6 +754,16 @@ pub fn load_skills_for_trust(
         skills: skill_map.into_iter().map(|(_, skill)| skill).collect(),
         diagnostics: all_diagnostics,
     }
+}
+
+/// Whether two `SKILL.md` paths are one document: the same file through a link, or byte-identical
+/// copies (the same skill installed into several roots). Such a pair is a duplicate, not a
+/// collision, so the later copy is dropped without a diagnostic.
+pub(crate) fn is_same_skill_document(a: &str, b: &str) -> bool {
+    if a == b || canonicalize_path(a) == canonicalize_path(b) {
+        return true;
+    }
+    matches!((std::fs::read(a), std::fs::read(b)), (Ok(left), Ok(right)) if left == right)
 }
 
 fn is_under_path(target: &str, root: &str) -> bool {
@@ -1047,6 +1058,23 @@ mod tests {
                 .replace('\\', "/")
                 .ends_with("b/SKILL.md")
         );
+    }
+
+    #[test]
+    fn identical_copies_of_one_skill_load_once_without_a_collision() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let document = "---\nname: same\ndescription: shared\n---\nbody";
+        write_skill(dir.path(), "a/same/SKILL.md", document);
+        write_skill(dir.path(), "b/same/SKILL.md", document);
+        let result = load_skills(&LoadSkillsOptions {
+            cwd: dir.path().to_string_lossy().into_owned(),
+            agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
+            skill_paths: vec![dir.path().join("a").to_string_lossy().into_owned(), dir.path().join("b").to_string_lossy().into_owned()],
+            include_defaults: false,
+        });
+        assert_eq!(result.skills.len(), 1);
+        assert!(result.skills[0].file_path.ends_with("a/same/SKILL.md"));
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
     }
 
     #[test]
