@@ -95,6 +95,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Starts the session's single locate attempt in the background unless it already ran; a tool
+/// result that needs the program meanwhile awaits that same attempt.
+fn prefetch(state: &Arc<SessionState>, locate: &Locate) {
+    // Outside a runtime nothing starts here; the first edit result then locates as before.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if state.binary.initialized() {
+        return;
+    }
+    let state = Arc::clone(state);
+    let locate = Arc::clone(locate);
+    runtime.spawn(async move {
+        state.binary.get_or_init(|| locate()).await;
+    });
+}
+
 fn normalize(message: &str) -> String {
     message
         .replace("\r\n", "\n")
@@ -126,11 +143,28 @@ impl Extension for BuiltinCommentChecker {
             return;
         }
         let state = Arc::new(SessionState::default());
+        // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream looks the program up when an
+        // edit result arrives; the builtin starts its one locate (and the first-use download) at
+        // session start and again at each turn start until it ran, so the first edit result
+        // usually finds it done. An edit result that arrives first awaits the same attempt.
+        let start_state = Arc::clone(&state);
+        let start_locate = Arc::clone(&self.locate);
+        api.on(
+            EventKind::SessionStart,
+            Arc::new(move |event, _ctx| {
+                if !matches!(&*event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
+                    prefetch(&start_state, &start_locate);
+                }
+                Box::pin(async { Ok(EventResult::None) })
+            }),
+        );
         let turn_state = Arc::clone(&state);
+        let turn_locate = Arc::clone(&self.locate);
         api.on(
             EventKind::TurnStart,
             Arc::new(move |_event, _ctx| {
                 lock(&turn_state.reported).clear();
+                prefetch(&turn_state, &turn_locate);
                 Box::pin(async { Ok(EventResult::None) })
             }),
         );

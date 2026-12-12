@@ -10,6 +10,7 @@ license = "MIT"
 maho-support = { path = "../maho-support", features = ["download"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 flate2.workspace = true

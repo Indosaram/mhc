@@ -543,6 +543,67 @@ async fn given_no_binary_when_the_first_edit_arrives_then_the_release_is_install
 }
 
 #[tokio::test]
+async fn given_a_session_start_then_the_program_is_located_before_any_edit_and_an_edit_awaits_that_attempt()
+ {
+    let dir = tempfile::tempdir().expect("dir");
+    let (binary, runs) = fake_checker(dir.path(), "exit 0");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let gate = Arc::new(Mutex::new(Some(gate_rx)));
+    let mut checker = BuiltinCommentChecker::from_env(false, Arc::new(|_: &Path| true));
+    let (counted, located) = (Arc::clone(&calls), binary.clone());
+    checker.locate = Arc::new(move || -> LocateFuture {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = started.lock().expect("started").take() {
+            started.send(()).expect("test awaits the start");
+        }
+        let gate = gate.lock().expect("gate").take();
+        let binary = located.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.await.expect("gate opened");
+            }
+            Some(binary)
+        })
+    });
+    let fixture = Fixture {
+        ui: Arc::new(Ui::default()),
+        statuses: Arc::new(Mutex::new(Vec::new())),
+        api: register(checker, dir.path()),
+        runs,
+        binary,
+        dir,
+    };
+    let ctx = context(
+        Arc::clone(&fixture.ui),
+        fixture.dir.path(),
+        Arc::clone(&fixture.statuses),
+    );
+    for handler in handlers(&fixture.api, EventKind::SessionStart) {
+        let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
+            sizes_only: false,
+            reason: SessionReason::Startup,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        });
+        handler(&mut event, &ctx).await.expect("session start");
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("locate started in the background")
+        .expect("start signal");
+    let (result, ()) = tokio::join!(fixture.emit(write_event("a.rs")), async {
+        gate_tx.send(()).expect("locate awaits the gate");
+    });
+    assert!(matches!(result, EventResult::None));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.run_count(), 1);
+}
+
+#[tokio::test]
 async fn given_two_concurrent_edits_with_no_binary_then_one_download_happens() {
     let dir = tempfile::tempdir().expect("dir");
     let fetches = Arc::new(AtomicUsize::new(0));

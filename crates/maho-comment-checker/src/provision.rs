@@ -215,7 +215,13 @@ impl Locator {
     /// The installed copy, else the downloaded one. `None` (after one diagnostic line) when the
     /// process is offline, the host is unsupported or the download fails.
     pub async fn locate(&self) -> Option<PathBuf> {
-        if let Some(found) = self.find_installed() {
+        // The lookup stats files along PATH; it runs on a blocking thread so the caller's (possibly
+        // single-threaded) runtime keeps serving the terminal meanwhile.
+        let locator = self.clone();
+        let installed = tokio::task::spawn_blocking(move || locator.find_installed())
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+        if let Some(found) = installed {
             return Some(found);
         }
         if self.offline {
@@ -259,7 +265,11 @@ impl Locator {
         } else {
             ArchiveKind::TarGz
         };
-        install(&bytes, kind, &target, self.binary_name())
+        // Extracting the ~50 MB archive runs on a blocking thread, as the lookup above does.
+        let binary_name = self.binary_name();
+        tokio::task::spawn_blocking(move || install(&bytes, kind, &target, binary_name))
+            .await
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
             .map_err(|error| format!("install from {url} failed: {error}"))
     }
 }
