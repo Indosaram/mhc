@@ -355,6 +355,16 @@ pub fn find_session_by_id_in_scopes(
             if !seen_paths.insert(file.clone()) {
                 continue;
             }
+            // PERF-DIVERGENCE(senpi session-manager.ts): upstream opens every session header; a
+            // file whose name carries an id (`<timestamp>_<id>.jsonl`, written with its header id)
+            // is opened only when that id can match the query, so a miss reads no headers.
+            let name_id = crate::session_manager::session_file_name_id(&file);
+            if let Some(name_id) = name_id.as_deref()
+                && name_id != query
+                && (exact_only || !name_id.starts_with(query))
+            {
+                continue;
+            }
             let Some(header) = crate::session_manager::read_session_header_streaming(&file) else {
                 continue;
             };
@@ -382,8 +392,7 @@ pub fn find_session_by_id_in_scopes(
             };
             if id == query {
                 exact_id_matches.push(candidate());
-            } else if crate::session_manager::session_file_name_id(&file).as_deref() == Some(query)
-            {
+            } else if name_id.as_deref() == Some(query) {
                 filename_id_matches.push(candidate());
             } else if !exact_only && id.starts_with(query) {
                 prefix_id_matches.push(candidate());
@@ -775,6 +784,42 @@ mod tests {
         assert_eq!(
             find_session_by_id_in_scopes(&scopes, "past-1mb-id", true),
             Some((past_1mb, "/proj/a".to_owned()))
+        );
+    }
+
+    #[test]
+    fn find_session_by_id_in_scopes_opens_only_files_whose_name_id_can_match() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let header =
+            |id: &str| json!({ "type": "session", "id": id, "cwd": "/proj/a" }).to_string();
+        let named = write(
+            tmp.path(),
+            "2026-01-02T03-04-05-678Z_alpha-1234.jsonl",
+            &header("alpha-1234"),
+        );
+        // The name carries another id, so the header (which would match exactly) is never read.
+        write(
+            tmp.path(),
+            "2026-01-02T03-04-05-679Z_other-1.jsonl",
+            &header("beta-5678"),
+        );
+        let unnamed = write(tmp.path(), "custom-name.jsonl", &header("gamma-9"));
+        let dirs = [tmp.path().to_path_buf()];
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-1234", true, None),
+            Some((named.clone(), "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "alpha-", false, None),
+            Some((named, "/proj/a".to_owned()))
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "beta-5678", false, None),
+            None
+        );
+        assert_eq!(
+            find_session_by_id_in_dirs(&dirs, "gamma-9", true, None),
+            Some((unnamed, "/proj/a".to_owned()))
         );
     }
 }
