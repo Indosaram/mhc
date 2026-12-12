@@ -117,11 +117,28 @@ try {
         node assets/omo-latest/stage-omowright-runtime.mjs --source "$work/omowright" --target "$work/omowright-runtime"
     }
 
-    # Release builds never go through a rustc wrapper: sccache has frozen Windows release builds,
-    # and a release must not depend on that service being healthy.
-    Remove-Item Env:RUSTC_WRAPPER, Env:CARGO_BUILD_RUSTC_WRAPPER -ErrorAction SilentlyContinue
+    # The release build gets its own sccache server: the shared one on the default port is
+    # also used by interactive sessions, and a hung instance of it froze a release for an hour.
+    # A fresh server on a private port keeps the cache hits without inheriting that state.
+    $env:SCCACHE_SERVER_PORT = if ($env:MHC_RELEASE_SCCACHE_PORT) { $env:MHC_RELEASE_SCCACHE_PORT } else { '4237' }
+    $env:SCCACHE_NO_DIST_COMPILE = '1'
+    $env:SCCACHE_ERROR_LOG = Join-Path (Split-Path -Parent $OutputDir) 'sccache.log'
+    # Drive the same sccache build that cargo's rustc-wrapper runs; a different version on
+    # PATH would start a server the wrapper cannot talk to.
+    $sccache = $null
+    $wrapperLine = Get-Content "$env:USERPROFILE\.cargo\config.toml" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s*rustc-wrapper\s*=' } | Select-Object -First 1
+    if ($wrapperLine -match '=\s*"([^"]+)"' -and (Split-Path -Leaf $Matches[1]) -like 'sccache*') { $sccache = $Matches[1] }
+    if ($sccache) {
+        & $sccache --stop-server 2>&1 | Out-Null
+        & $sccache --start-server 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sccache --start-server failed on port $env:SCCACHE_SERVER_PORT" }
+    }
     Step "build" {
-        cargo build --release --locked --config "build.rustc-wrapper=''" -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
+        cargo build --release --locked -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
+    }
+    if ($sccache) {
+        & $sccache --show-stats 2>&1 | Select-String -Pattern 'Compile requests executed|Cache hits|Cache misses' | ForEach-Object { Write-Log "    sccache: $($_.Line.Trim())" }
+        & $sccache --stop-server 2>&1 | Out-Null
     }
     Assert-Version "$rel/mhc$exe"
 

@@ -34,10 +34,10 @@ omowright_commit() {
 
 export MHC_BUILD_VERSION="$version"
 rustup target add x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
-# Release builds never go through a rustc wrapper: a shared sccache server has hung or failed
-# whole release builds, and a release must not depend on that service being healthy.
-unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
-cargo zigbuild --release --locked --config "build.rustc-wrapper=''" --target x86_64-unknown-linux-gnu.2.28 \
+# Keep the compiler cache, but compile every crate on this host: sccache-dist hands jobs to
+# remote workers, and one with a broken sandbox (bwrap) failed a whole release build.
+export SCCACHE_NO_DIST_COMPILE=1
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 \
   -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
 rel="$target_dir/x86_64-unknown-linux-gnu/release"
 test "$("$rel/mhc" --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
