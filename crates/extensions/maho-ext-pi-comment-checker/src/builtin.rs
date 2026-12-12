@@ -8,6 +8,7 @@ use crate::checker::HookInput;
 use crate::checker::provision::hex_digest;
 use crate::cli::{RunResult, RunStatus, run_checker};
 use crate::core::{extract_comment_check_requests, to_hook_input};
+use futures::stream::{self, StreamExt};
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType, ToolContent,
     ToolResultEventResult,
@@ -22,6 +23,8 @@ use std::sync::{Arc, Mutex};
 
 /// Tool-hook status shown while the checker runs.
 pub const HOOK_STATUS: &str = "Checking new comments";
+/// Checker runs one tool result keeps in flight at once.
+const CHECK_CONCURRENCY: usize = 4;
 
 pub type LocateFuture = Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>>;
 /// Finds (or downloads) the program; `None` leaves the checker inert for the session.
@@ -180,11 +183,21 @@ impl Extension for BuiltinCommentChecker {
                         return Ok(EventResult::None);
                     };
                     let mut blocks = Vec::new();
-                    for (path, input, digest) in pending {
+                    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream awaits one checker
+                    // run per file before starting the next; up to CHECK_CONCURRENCY runs are in
+                    // flight and their results are read in file order, so the same blocks, the same
+                    // failure notice and the same stop at the first failure come out. A run is
+                    // skipped when its file was reported before its result is read.
+                    let mut results = stream::iter(pending)
+                        .map(|(path, input, digest)| {
+                            let result = run(input, binary.clone());
+                            async move { (path, digest, result.await) }
+                        })
+                        .buffered(CHECK_CONCURRENCY);
+                    while let Some((path, digest, result)) = results.next().await {
                         if lock(&state.reported).contains(&path) {
                             continue;
                         }
-                        let result = run(input, binary.clone()).await;
                         if result.timed_out() {
                             continue;
                         }

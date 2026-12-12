@@ -396,6 +396,63 @@ async fn given_a_patch_that_adds_and_deletes_then_only_the_added_file_is_checked
 }
 
 #[tokio::test]
+async fn given_a_patch_of_two_files_then_both_checks_run_at_once_and_blocks_keep_file_order() {
+    let dir = tempfile::tempdir().expect("dir");
+    let fifo = dir.path().join("handoff");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    // The check of a.rs finishes only after the check of b.rs has started, so it can pass only
+    // when both run at once.
+    let binary = dir.path().join("fake-comment-checker");
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\npayload=$(cat)\ncase \"$payload\" in\n*'\"a.rs\"'*) read line < '{fifo}'; printf A >&2;;\n*) printf 'go\\n' > '{fifo}'; printf B >&2;;\nesac\nexit 2\n",
+            fifo = fifo.display()
+        ),
+    )
+    .expect("script");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut checker = BuiltinCommentChecker::from_env(false, Arc::new(|_: &Path| true));
+    checker.locate = fixed_locate(binary.clone());
+    let fixture = Fixture {
+        ui: Arc::new(Ui::default()),
+        statuses: Arc::new(Mutex::new(Vec::new())),
+        api: register(checker, dir.path()),
+        runs: dir.path().join("unused.log"),
+        binary,
+        dir,
+    };
+    let event = ToolResultEvent {
+        tool_call_id: "patch".into(),
+        tool_name: "apply_patch".into(),
+        input: json!({"input": "*** Begin Patch\n*** End Patch"}),
+        content: vec![ToolContent::text("Done")],
+        details: Some(json!({"files": [
+            {"filePath": "a.rs", "before": "", "after": "// a\n", "type": "add"},
+            {"filePath": "b.rs", "before": "", "after": "// b\n", "type": "add"}
+        ]})),
+        is_error: false,
+        usage: None,
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), fixture.emit(event))
+        .await
+        .expect("both checks ran at once");
+    let root = fixture.dir.path();
+    assert_eq!(
+        appended(&result),
+        [
+            format!("Comments added in {}:\nA", root.join("a.rs").display()),
+            format!("Comments added in {}:\nB", root.join("b.rs").display()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn given_an_error_result_then_the_program_never_starts() {
     let fixture = fixture("exit 2");
     let mut event = write_event("a.rs");

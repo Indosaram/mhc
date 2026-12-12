@@ -4088,6 +4088,7 @@ name = "maho-ext-pi-comment-checker"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "futures",
  "maho-comment-checker",
  "maho-ext-api",
  "maho-ext-host",
