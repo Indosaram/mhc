@@ -5,6 +5,7 @@
 //! `pi-comment-checker` port is active the builtin registers nothing, so no file is checked twice.
 
 use crate::checker::HookInput;
+use crate::checker::provision::hex_digest;
 use crate::cli::{RunResult, RunStatus, run_checker};
 use crate::core::{extract_comment_check_requests, to_hook_input};
 use maho_ext_api::{
@@ -74,6 +75,15 @@ struct SessionState {
     failed: AtomicBool,
     /// Files that received feedback in the current turn.
     reported: Mutex<HashSet<PathBuf>>,
+    /// SHA-256 of every stdin payload the checker passed this session.
+    passed: Mutex<HashSet<String>>,
+}
+
+/// SHA-256 of the exact bytes [`run_checker`] writes to the checker's stdin.
+fn payload_digest(input: &HookInput) -> Option<String> {
+    serde_json::to_vec(input)
+        .ok()
+        .map(|payload| hex_digest(&payload))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -136,12 +146,28 @@ impl Extension for BuiltinCommentChecker {
                     if state.failed.load(Ordering::SeqCst) {
                         return Ok(EventResult::None);
                     }
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    let cwd = ctx.cwd.to_string_lossy().into_owned();
+                    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream starts the checker
+                    // for every edited file on every tool result; a payload the checker already
+                    // passed this session is skipped. The checker reads only its argv and stdin and
+                    // the program is fixed for the session, so the same bytes pass again.
                     let pending: Vec<_> = {
                         let reported = lock(&state.reported);
+                        let passed = lock(&state.passed);
                         extract_comment_check_requests(event)
                             .into_iter()
-                            .map(|request| (ctx.cwd.join(&request.file_path), request))
-                            .filter(|(path, _)| !reported.contains(path))
+                            .map(|request| {
+                                let input = to_hook_input(&request, &session_id, &cwd);
+                                let digest = payload_digest(&input);
+                                (ctx.cwd.join(&request.file_path), input, digest)
+                            })
+                            .filter(|(path, _, digest)| {
+                                !reported.contains(path)
+                                    && !digest
+                                        .as_ref()
+                                        .is_some_and(|digest| passed.contains(digest))
+                            })
                             .collect()
                     };
                     if pending.is_empty() {
@@ -153,20 +179,21 @@ impl Extension for BuiltinCommentChecker {
                     let Some(binary) = state.binary.get_or_init(|| locate()).await.clone() else {
                         return Ok(EventResult::None);
                     };
-                    let session_id = ctx.session_manager.session_id().to_owned();
-                    let cwd = ctx.cwd.to_string_lossy().into_owned();
                     let mut blocks = Vec::new();
-                    for (path, request) in pending {
+                    for (path, input, digest) in pending {
                         if lock(&state.reported).contains(&path) {
                             continue;
                         }
-                        let result =
-                            run(to_hook_input(&request, &session_id, &cwd), binary.clone()).await;
+                        let result = run(input, binary.clone()).await;
                         if result.timed_out() {
                             continue;
                         }
                         match result.status {
-                            RunStatus::Pass => {}
+                            RunStatus::Pass => {
+                                if let Some(digest) = digest {
+                                    lock(&state.passed).insert(digest);
+                                }
+                            }
                             RunStatus::Warning => {
                                 let message = normalize(&result.message);
                                 if !message.is_empty() {

@@ -327,6 +327,26 @@ async fn given_a_clean_check_when_a_write_succeeds_then_the_result_is_unchanged(
 }
 
 #[tokio::test]
+async fn given_a_passed_payload_when_it_is_written_again_then_the_checker_does_not_rerun() {
+    let fixture = fixture("exit 0");
+    assert!(matches!(
+        fixture.emit(write_event("a.rs")).await,
+        EventResult::None
+    ));
+    fixture.turn_start().await;
+    assert!(matches!(
+        fixture.emit(write_event("a.rs")).await,
+        EventResult::None
+    ));
+    assert_eq!(fixture.run_count(), 1);
+    let mut changed = write_event("a.rs");
+    changed.input = json!({"path": "a.rs", "content": "fn main() {}\n"});
+    fixture.emit(changed).await;
+    fixture.emit(write_event("b.rs")).await;
+    assert_eq!(fixture.run_count(), 3);
+}
+
+#[tokio::test]
 async fn given_a_checker_failure_then_one_warning_and_the_checker_stays_off() {
     let fixture = fixture("printf 'boom\\nsecond-stderr-line' >&2\nexit 7");
     assert!(matches!(
