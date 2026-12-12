@@ -7896,12 +7896,17 @@ impl InteractiveMode {
                     None => session.reload().await,
                 };
                 let followup = if matches!(&reload, Ok(decision) if !decision.cancelled) {
-                    let effective = maho_core::keybindings::KeybindingsManager::create(Some(
-                        &session.agent_dir(),
-                    ))
-                    .get_effective_config();
-                    let shortcuts = session.extension_shortcuts(&effective).await;
-                    Some((shortcuts, session.tool_renderers_snapshot().await))
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream collects the extension shortcuts and the tool renderers one after the other; both are read-only snapshots of the reloaded runner, so they are gathered concurrently.
+                    let shortcuts = async {
+                        let effective = maho_core::keybindings::KeybindingsManager::create(Some(
+                            &session.agent_dir(),
+                        ))
+                        .get_effective_config();
+                        session.extension_shortcuts(&effective).await
+                    };
+                    let (shortcuts, renderers) =
+                        tokio::join!(shortcuts, session.tool_renderers_snapshot());
+                    Some((shortcuts, renderers))
                 } else {
                     None
                 };
