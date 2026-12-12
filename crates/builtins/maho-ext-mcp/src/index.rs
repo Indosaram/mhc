@@ -405,7 +405,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
     }
 
     // BeforeAgentStart: prompt preparation reuses the in-flight attach (or attaches lazily on real turns),
-    // then reads skill declarations before composing the known MCP instructions.
+    // then reads skill declarations before composing the known MCP instructions. Like upstream, it does
+    // not wait for connects the startup race backgrounded: their deferred registration publishes the
+    // tools for the next provider request and their instructions join the next turn's prompt.
     {
         let before = service.clone();
         let before_events = publish_events.clone();
@@ -501,7 +503,6 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         attach_flag.store(false, Ordering::SeqCst);
                         return Err(error);
                     }
-                    wait_for_startup_registration(&service).await;
                     if !event.preview {
                         let mut service_guard = service.lock().await;
                         service_guard.set_elicitation_ui(if ctx.has_ui {

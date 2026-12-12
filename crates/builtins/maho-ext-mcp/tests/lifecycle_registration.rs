@@ -826,3 +826,202 @@ async fn wire_status_published_by_the_pre_reload_runtime_is_dropped_without_pani
     session.dispose().await;
     registry.dispose().await.unwrap();
 }
+
+/// A first turn does not wait for a server still connecting after the startup race (upstream index.ts
+/// before_agent_start): the late connect registers its tools afterwards and its instructions join the next turn.
+#[tokio::test]
+async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions_land_later() {
+    use axum::response::IntoResponse;
+    let (release, released) = tokio::sync::watch::channel(false);
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let mut released = released.clone();
+            async move {
+                let method = request.get("method").and_then(serde_json::Value::as_str);
+                if method == Some("server/discover") {
+                    return axum::Json(json!({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}))
+                    .into_response();
+                }
+                if request.get("id").is_none() {
+                    return axum::http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match method {
+                    Some("initialize") => {
+                        // The slow server answers only once the test releases it.
+                        let _ = released.wait_for(|ready| *ready).await;
+                        json!({"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "slow", "version": "1"},
+                                "instructions": "late slow instructions"})
+                    }
+                    Some("tools/list") => {
+                        json!({"tools": [{"name": "probe", "inputSchema": {"type": "object"}}]})
+                    }
+                    Some("prompts/list") => json!({"prompts": []}),
+                    Some("resources/list") => json!({"resources": []}),
+                    Some("resources/templates/list") => json!({"resourceTemplates": []}),
+                    _ => json!({}),
+                };
+                axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let cwd: PathBuf = temp.path().to_path_buf();
+    std::fs::write(
+        cwd.join("mcp.json"),
+        json!({"mcpServers": {"slow": {"type": "http", "url": url, "auth": false,
+            "exposure": "direct", "connectTimeoutMs": 10000}}})
+        .to_string(),
+    )
+    .unwrap();
+    use maho_ai::providers::faux::{
+        FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,
+        faux_provider, faux_streams,
+    };
+    use maho_core::agent_session::{
+        AgentSession, AgentSessionConfig, ExtensionBindings, PromptOptions,
+    };
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        api: Some("faux".into()),
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let model = provider.get_model(Some("faux-1")).expect("faux-1 model");
+    provider.set_responses(vec![
+        faux_assistant_message(
+            vec![ContentBlock::text("ok")],
+            FauxAssistantMessageOptions {
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let stream_fn: maho_agent::types::StreamFn = Arc::new(move |model, context, options| {
+        streams.stream_simple(model, context, options.map(|options| options.simple))
+    });
+    let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
+        maho_core::model_runtime::CreateModelRuntimeOptions {
+            models_path: Some(cwd.join("models.json")),
+            auth_path: Some(cwd.join("auth.json")),
+            providers: Some(vec![provider.provider.clone()]),
+            ..Default::default()
+        },
+    )
+    .expect("valid model runtime");
+    let cwd_string = cwd.to_string_lossy().into_owned();
+    let session = AgentSession::new(AgentSessionConfig {
+        agent: maho_agent::Agent::new(maho_agent::AgentOptions {
+            initial_state: Some(maho_agent::agent::PartialAgentState {
+                model: Some(model),
+                ..Default::default()
+            }),
+            stream_fn: Some(stream_fn),
+            ..Default::default()
+        }),
+        session_manager: maho_core::session_manager::SessionManager::in_memory(
+            &cwd_string,
+            None,
+            None,
+        ),
+        settings_manager: maho_core::settings_manager::SettingsManager::from_storage(
+            Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        ),
+        cwd: cwd_string.clone(),
+        agent_dir: Some(cwd_string),
+        fallback_now: Some(Arc::new(|| 0.0)),
+        retry_random: Some(Arc::new(|| 0.5)),
+        scoped_models: Vec::new(),
+        favorite_models: Vec::new(),
+        flag_values: Default::default(),
+        custom_tools: Vec::new(),
+        model_runtime: Some(runtime),
+        model_registry: None,
+        uses_default_stream_function: Some(false),
+        initial_active_tool_names: None,
+        default_tool_names: None,
+        eval_only_tool_names: None,
+        allowed_tool_names: None,
+        excluded_tool_names: None,
+        base_tools_override: None,
+        session_start_event: None,
+        auto_title_sessions: Some(false),
+    })
+    .unwrap();
+    let registry = Arc::new(HostMcpRegistry::default());
+    let recorded = Arc::new(std::sync::Mutex::new(None));
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::from_static(
+            vec![Box::new(RecordingMcpExtension {
+                registry: registry.clone(),
+                service: recorded.clone(),
+            })],
+            context(),
+        ))
+        .await;
+    session.bind_extensions(ExtensionBindings::default()).await;
+    let service = recorded
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("lifecycle registered");
+    let has_probe = |session: &AgentSession| {
+        session
+            .get_active_tool_names()
+            .iter()
+            .any(|name| name == "mcp_slow_probe")
+    };
+
+    // Bounded well below MCP_ATTACH_SETTLE_TIMEOUT_MS, which the first turn used to wait out.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        session.prompt("hi", PromptOptions::default()),
+    )
+    .await
+    .expect("the first turn must not wait for the slow connect")
+    .unwrap();
+    assert!(!has_probe(&session));
+
+    let mut registrations = service.lock().await.on_registration_changed();
+    release.send_replace(true);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !has_probe(&session) {
+            registrations.changed().await.expect("service stays alive");
+        }
+    })
+    .await
+    .expect("the late connect registers its tools for the next request");
+    // The next turn's BeforeAgentStart composes this block into its system prompt.
+    let instructions =
+        maho_ext_mcp::instructions::refresh_mcp_instructions_for_session(&*service.lock().await)
+            .await;
+    assert!(
+        instructions.contains("late slow instructions"),
+        "{instructions}"
+    );
+
+    session.dispose().await;
+    registry.dispose().await.unwrap();
+    let _ = stop.send(());
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("stub stops in time")
+        .unwrap();
+}
