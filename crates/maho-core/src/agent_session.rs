@@ -21886,7 +21886,22 @@ impl AgentSession {
 
     /// User messages available for forking, in session order.
     pub fn get_user_messages_for_forking(&self) -> Vec<(String, String)> {
-        let entries = self.with_session_manager(|manager| manager.entries());
+        // PERF-DIVERGENCE(agent-session.ts): upstream scans every entry of `getEntries()`; we
+        // materialize only user message entries (`for_each_entry`), the rest stay resident.
+        let mut entries = Vec::new();
+        self.with_session_manager(|manager| {
+            manager.for_each_entry(
+                &|entry| {
+                    entry.get("type").and_then(Value::as_str) == Some("message")
+                        && entry
+                            .get("message")
+                            .and_then(|message| message.get("role"))
+                            .and_then(Value::as_str)
+                            == Some("user")
+                },
+                &mut |entry| entries.push(entry),
+            );
+        });
         let mut result = Vec::new();
         for entry in entries {
             if entry.get("type").and_then(Value::as_str) != Some("message") {
