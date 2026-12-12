@@ -914,13 +914,18 @@ impl MemoryExtension {
             let shutdown_engine = Arc::clone(&engine);
             api.on(
                 EventKind::SessionShutdown,
-                Arc::new(move |_, ctx| {
+                Arc::new(move |event, ctx| {
                     let engine = Arc::clone(&shutdown_engine);
+                    let quit = matches!(
+                        &event,
+                        ExtensionEvent::SessionShutdown(shutdown)
+                            if shutdown.reason == maho_ext_api::SessionReason::Quit
+                    );
                     Box::pin(async move {
                         engine
                             .advisor()
                             .on_shutdown(ctx.session_manager.session_id());
-                        engine.on_shutdown(ctx);
+                        engine.on_shutdown(ctx, quit);
                         Ok(EventResult::None)
                     })
                 }),

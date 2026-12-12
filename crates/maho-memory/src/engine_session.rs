@@ -213,6 +213,27 @@ fn launch_detached(launch: &LaneLaunch) {
     }
 }
 
+/// The newest session-replacement hand-off still running on its own thread. Each one joins the
+/// one before it, so hand-offs stay in order, and quit joins the newest so none is cut off when
+/// the process exits.
+static PENDING_HANDOFF: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn join_pending_handoff() {
+    let pending = PENDING_HANDOFF
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(handle) = pending {
+        join_handoff(handle);
+    }
+}
+
+fn join_handoff(handle: std::thread::JoinHandle<()>) {
+    if handle.join().is_err() {
+        crate::engine::warn("memory hand-off: the background hand-off panicked");
+    }
+}
+
 /// The shutdown work, without touching a model: write the facts hand-off and reserve a shutdown
 /// dream, then return the one detached launch that carries both (§7.1, §8.3).
 pub fn shutdown_handoff(
@@ -871,7 +892,15 @@ impl Engine {
     }
 
     /// `session_shutdown`: one last extraction and, when configured, a detached dream (§7.1, §8.3).
-    pub fn on_shutdown(&self, ctx: &ExtensionContext) {
+    ///
+    /// The hand-off serializes the whole transcript and may reserve a dream over other
+    /// conversations, so on a session replacement (`/new`, `/resume`, fork) it runs on its own
+    /// thread over the owned entries taken here, off the replacement's path. Quit joins that
+    /// thread before its own hand-off, because the process exits next.
+    pub fn on_shutdown(&self, ctx: &ExtensionContext, quit: bool) {
+        if quit {
+            join_pending_handoff();
+        }
         if !self.lanes_allowed() {
             return;
         }
@@ -881,17 +910,38 @@ impl Engine {
         if ctx.session_manager.is_child_session() {
             return;
         }
+        let session = ctx.session_manager.session_id().to_owned();
+        let entries = entries_of(ctx);
         let sessions_dir = ctx.session_manager.get_session_dir();
-        if let Some(launch) = shutdown_handoff(
-            &state.store,
-            &state.config,
-            &self.cwd,
-            ctx.session_manager.session_id(),
-            &entries_of(ctx),
-            sessions_dir.as_deref(),
-        ) {
-            launch_detached(&launch);
+        let cwd = self.cwd.clone();
+        let handoff = move || {
+            if let Some(launch) = shutdown_handoff(
+                &state.store,
+                &state.config,
+                &cwd,
+                &session,
+                &entries,
+                sessions_dir.as_deref(),
+            ) {
+                launch_detached(&launch);
+            }
+        };
+        if quit {
+            handoff();
+            return;
         }
+        // PERF-DIVERGENCE(memory-engine.md §7.1): the spec runs the hand-off inside the
+        // shutdown handler; a replacement runs it on a chained thread over the entries above.
+        let mut pending = PENDING_HANDOFF
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = pending.take();
+        *pending = Some(std::thread::spawn(move || {
+            if let Some(previous) = previous {
+                join_handoff(previous);
+            }
+            handoff();
+        }));
     }
 
     /// `/reflect [--recent N | --conversation <ids>] [focus]` and `/dream [--auto | --recent N |
