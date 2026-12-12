@@ -142,9 +142,9 @@ fn filter_empty_and_case() {
         entry("Deploy production", 2),
         entry("older", 1),
     ];
-    assert_eq!(filter_history(&entries, ""), entries);
+    assert_eq!(filter_history(&entries, ""), vec![0, 1, 2]);
     assert_eq!(
-        filter_history(&entries, "DProd")[0].text,
+        entries[filter_history(&entries, "DProd")[0]].text,
         "Deploy production"
     );
 }
@@ -152,7 +152,7 @@ fn filter_empty_and_case() {
 fn filter_tighter() {
     let entries = vec![entry("deploy dev prod", 2), entry("deploy production", 1)];
     assert_eq!(
-        filter_history(&entries, "dprod")[0].text,
+        entries[filter_history(&entries, "dprod")[0]].text,
         "deploy production"
     );
 }

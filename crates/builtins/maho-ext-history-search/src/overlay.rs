@@ -36,7 +36,7 @@ pub fn relative_time(timestamp: i64, now: i64) -> String {
 pub struct HistorySearchOverlay {
     input: Input,
     entries: Rc<Vec<HistoryEntry>>,
-    filtered: Rc<Vec<HistoryEntry>>,
+    filtered: Rc<Vec<usize>>,
     list: SelectList,
     theme: Theme,
     render_request: Rc<dyn Fn()>,
@@ -51,10 +51,11 @@ impl HistorySearchOverlay {
         done: Rc<dyn Fn(Option<HistoryEntry>)>,
     ) -> Self {
         let entries = Rc::new(entries);
-        let list = Self::build_list(&entries, &theme, Rc::clone(&done));
+        let filtered = Rc::new((0..entries.len()).collect::<Vec<_>>());
+        let list = Self::build_list(&entries, &filtered, &theme, Rc::clone(&done));
         Self {
             input: Input::new(InputOptions::default()),
-            filtered: Rc::clone(&entries),
+            filtered,
             entries,
             list,
             theme,
@@ -65,15 +66,17 @@ impl HistorySearchOverlay {
     }
     fn build_list(
         entries: &Rc<Vec<HistoryEntry>>,
+        filtered: &Rc<Vec<usize>>,
         theme: &Theme,
         done: Rc<dyn Fn(Option<HistoryEntry>)>,
     ) -> SelectList {
         let now = chrono::Utc::now().timestamp_millis();
-        let items = entries
+        let items = filtered
             .iter()
             .take(250)
             .enumerate()
-            .map(|(index, entry)| {
+            .map(|(index, &entry_index)| {
+                let entry = &entries[entry_index];
                 let short: String = entry.session_id.chars().take(8).collect();
                 let cwd = Path::new(&entry.cwd)
                     .file_name()
@@ -108,7 +111,7 @@ impl HistorySearchOverlay {
         let warning = theme.clone();
         let mut list = SelectList::new(
             items,
-            entries.len().clamp(1, 15),
+            filtered.len().clamp(1, 15),
             SelectListTheme {
                 selected_prefix: Rc::new(move |text| accent.fg(ThemeColor::Accent, text)),
                 selected_text: Rc::new(str::to_owned),
@@ -122,13 +125,15 @@ impl HistorySearchOverlay {
             SelectListLayoutOptions::default(),
         );
         let selected = Rc::clone(entries);
+        let selected_indices = Rc::clone(filtered);
         let on_select = Rc::clone(&done);
         list.on_select = Some(Box::new(move |item| {
             on_select(
                 item.value
                     .parse::<usize>()
                     .ok()
-                    .and_then(|index| selected.get(index))
+                    .and_then(|index| selected_indices.get(index))
+                    .and_then(|&entry_index| selected.get(entry_index))
                     .cloned(),
             )
         }));
@@ -138,8 +143,11 @@ impl HistorySearchOverlay {
     pub fn search_value(&self) -> &str {
         self.input.get_value()
     }
-    pub fn filtered_entries(&self) -> &[HistoryEntry] {
-        &self.filtered
+    pub fn filtered_entries(&self) -> Vec<&HistoryEntry> {
+        self.filtered
+            .iter()
+            .map(|&index| &self.entries[index])
+            .collect()
     }
 }
 impl Focusable for HistorySearchOverlay {
@@ -195,7 +203,12 @@ impl Component for HistorySearchOverlay {
         self.input.handle_input(data);
         if before != self.input.get_value() {
             self.filtered = Rc::new(filter_history(&self.entries, self.input.get_value()));
-            self.list = Self::build_list(&self.filtered, &self.theme, Rc::clone(&self.done));
+            self.list = Self::build_list(
+                &self.entries,
+                &self.filtered,
+                &self.theme,
+                Rc::clone(&self.done),
+            );
             (self.render_request)();
         }
     }
