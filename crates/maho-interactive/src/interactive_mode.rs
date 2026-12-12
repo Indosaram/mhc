@@ -7001,14 +7001,18 @@ impl InteractiveMode {
         if text.trim() == "/compact" || text.trim().starts_with("/compact ") {
             // senpi `handleCompactCommand`: fewer than two message entries is "no messages yet" - a
             // warning with no core call, not the core "session too small" error.
+            // PERF-DIVERGENCE(interactive-mode.ts): upstream filters `getEntries()` and counts every
+            // message; we visit the history unmaterialized and stop counting at two.
             let message_count = self.session.with_session_manager(|manager| {
-                manager
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
-                    })
-                    .count()
+                let mut count = 0_usize;
+                manager.visit_history_unmaterialized(&mut |entry| {
+                    if count < 2
+                        && entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    {
+                        count += 1;
+                    }
+                });
+                count
             });
             if message_count < 2 {
                 self.show_warning("Nothing to compact (no messages yet)");
