@@ -2992,6 +2992,12 @@ impl Editor {
             self.run_autocomplete_request(&in_flight.request, suggestions);
         }
 
+        self.has_pending_autocomplete()
+    }
+
+    /// Whether a debounced or in-flight autocomplete request is outstanding, without polling it.
+    /// Hosts use this to keep a short input wait until [`Editor::poll_autocomplete`] resolves it.
+    pub fn has_pending_autocomplete(&self) -> bool {
         self.autocomplete_debounce.is_some() || self.autocomplete_in_flight.is_some()
     }
 

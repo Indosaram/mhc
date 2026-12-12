@@ -106,6 +106,11 @@ pub trait EditorComponent: Component {
         false
     }
 
+    /// Whether a debounced or in-flight autocomplete request is outstanding, without polling it.
+    fn has_pending_autocomplete(&self) -> bool {
+        false
+    }
+
     /// Set horizontal padding.
     fn set_padding_x(&mut self, _padding: usize) {}
 
