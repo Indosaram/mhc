@@ -128,7 +128,15 @@ try {
         bun tools/package-native.mjs --binary "$rel/mhc$exe" --launcher-binary "$rel/mhc-launcher$exe" --output $stageDir --mhc-lsp-binary "$rel/mhc-lsp$exe" --ast-grep-binary "$rel/mhc-ast-grep$exe" --git-bash-binary "$rel/mhc-git-bash$exe" --desktop-engine-binary "$rel/senpi-desktop-engine$exe" --omowright-runtime "$work/omowright-runtime"
         bun tools/package-native.mjs --verify-only $stageDir
     }
-    Compress-Archive -Path "$stageDir/*" -DestinationPath (Join-Path $OutputDir "mhc-windows-x86_64.zip") -Force
+    # The updater and install.ps1 require one top-level package directory, and the zip
+    # format requires '/' separators. Compress-Archive on Windows PowerShell 5.1 gives
+    # neither for "$stageDir/*", so archive the directory itself with the system bsdtar.
+    $zip = Join-Path $OutputDir "mhc-windows-x86_64.zip"
+    if (Test-Path $zip) { Remove-Item -Force $zip }
+    & "$env:SystemRoot\System32\tar.exe" -a -cf $zip -C (Split-Path -Parent $stageDir) "mhc-windows-x86_64"
+    if ($LASTEXITCODE -ne 0) { throw "tar failed to write $zip (exit $LASTEXITCODE)" }
+    $stray = & "$env:SystemRoot\System32\tar.exe" -tf $zip | Where-Object { $_ -notlike "mhc-windows-x86_64/*" }
+    if ($stray) { throw "$zip has entries outside mhc-windows-x86_64/: $($stray | Select-Object -First 3)" }
     Write-Log "    wrote mhc-windows-x86_64.zip"
 }
 finally {
