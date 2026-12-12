@@ -59,7 +59,8 @@ pub struct AutocompleteSignal {
 #[derive(Default)]
 struct AutocompleteSignalState {
     aborted: AtomicBool,
-    child: Mutex<Option<Child>>,
+    /// The request's running `fd` children; the `@` search runs its two walks at once.
+    children: Mutex<Vec<Child>>,
 }
 
 impl AutocompleteSignal {
@@ -69,12 +70,12 @@ impl AutocompleteSignal {
 
     pub fn abort(&self) {
         self.state.aborted.store(true, Ordering::SeqCst);
-        if let Some(child) = self
+        for child in self
             .state
-            .child
+            .children
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .as_mut()
+            .iter_mut()
         {
             // Upstream kills only a still-running child; killing an exited one is a harmless error.
             let _ = child.kill();
@@ -532,12 +533,13 @@ fn walk_directory_with_fd(
         return Vec::new();
     };
     let child_stdout = child.stdout.take();
+    let child_id = child.id();
     {
         // Publish the child under the lock that `abort` takes, so an abort racing the spawn either
         // sees the child (and kills it) or is seen here.
-        let mut slot = signal
+        let mut children = signal
             .state
-            .child
+            .children
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if signal.is_aborted() {
@@ -545,17 +547,22 @@ fn walk_directory_with_fd(
             let _ = child.wait();
             return Vec::new();
         }
-        *slot = Some(child);
+        children.push(child);
     }
     let mut bytes = Vec::new();
     let read = child_stdout.map(|mut stdout| stdout.read_to_end(&mut bytes));
-    // Take the child out before waiting so a concurrent `abort` never blocks on the wait.
-    let child = signal
-        .state
-        .child
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
+    // Take this walk's child out before waiting so a concurrent `abort` never blocks on the wait.
+    let child = {
+        let mut children = signal
+            .state
+            .children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        children
+            .iter()
+            .position(|child| child.id() == child_id)
+            .map(|index| children.swap_remove(index))
+    };
     let status = child.map(|mut child| child.wait());
     let succeeded =
         matches!(read, Some(Ok(_))) && matches!(status, Some(Ok(status)) if status.success());
@@ -586,6 +593,19 @@ fn walk_directory_with_fd(
         results.push((display_line, has_trailing_separator));
     }
     results
+}
+
+/// `name.to_lowercase().starts_with(lower_prefix)`, without lowering an ASCII name: ASCII lowers
+/// byte for byte, and a non-ASCII byte of `lower_prefix` never equals an ASCII byte of `name`.
+fn starts_with_lowercase(name: &str, lower_prefix: &str) -> bool {
+    // PERF-DIVERGENCE(senpi autocomplete.ts): upstream lowercases every directory entry name; an ASCII name is compared case-insensitively in place instead.
+    if name.is_ascii() {
+        return name
+            .as_bytes()
+            .get(..lower_prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(lower_prefix.as_bytes()));
+    }
+    name.to_lowercase().starts_with(lower_prefix)
 }
 
 pub struct CombinedAutocompleteProvider {
@@ -745,7 +765,7 @@ impl CombinedAutocompleteProvider {
         let lower_prefix = search_prefix.to_lowercase();
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.to_lowercase().starts_with(&lower_prefix) {
+            if !starts_with_lowercase(&name, &lower_prefix) {
                 continue;
             }
 
@@ -883,10 +903,18 @@ impl CombinedAutocompleteProvider {
             None => (base_path.to_string(), query.to_string()),
         };
 
-        let base_dir_entries =
-            Self::get_base_dir_suggestions(fd_path, &fd_base_dir, &fd_query, signal);
-        let recursive_entries =
-            walk_directory_with_fd(&fd_base_dir, fd_path, &fd_query, 100, signal, None);
+        // PERF-DIVERGENCE(senpi autocomplete.ts): upstream awaits the depth-1 walk before starting the recursive walk; both fd walks run at once here and are merged in the same order afterwards.
+        let (base_dir_entries, recursive_entries) = std::thread::scope(|scope| {
+            let base_dir_walk = scope
+                .spawn(|| Self::get_base_dir_suggestions(fd_path, &fd_base_dir, &fd_query, signal));
+            let recursive_entries =
+                walk_directory_with_fd(&fd_base_dir, fd_path, &fd_query, 100, signal, None);
+            // A panicking walk unwinds the worker like before, so the editor still resolves it.
+            let base_dir_entries = base_dir_walk
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            (base_dir_entries, recursive_entries)
+        });
         if signal.is_aborted() {
             return Vec::new();
         }

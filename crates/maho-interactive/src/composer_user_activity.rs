@@ -183,6 +183,9 @@ impl<E: EditorComponent> EditorComponent for ObservedComposer<E> {
     fn poll_autocomplete(&mut self) -> bool {
         self.editor.poll_autocomplete()
     }
+    fn has_pending_autocomplete(&self) -> bool {
+        self.editor.has_pending_autocomplete()
+    }
     fn set_padding_x(&mut self, padding: usize) {
         self.editor.set_padding_x(padding);
     }

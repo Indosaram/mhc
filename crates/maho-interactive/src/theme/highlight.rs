@@ -68,6 +68,14 @@ fn syntax_set() -> &'static SyntaxSet {
     static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
     SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
 }
+/// Loads the grammar set on a background thread, so the first highlighted code block does not
+/// stall the render thread on it. A render that needs it earlier waits on the same `OnceLock`.
+pub fn warm_syntax_set() {
+    // PERF-DIVERGENCE(utils/syntax-highlight.ts): upstream registers its languages while the module loads on the main thread; the port loads the grammar set on a background thread after startup.
+    std::thread::spawn(|| {
+        syntax_set();
+    });
+}
 const PRIMITIVE_TYPES: &[&str] = &[
     "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32",
     "f64", "bool", "char", "str", "int", "long", "short", "float", "double", "void", "unsigned",

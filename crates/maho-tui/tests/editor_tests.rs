@@ -1708,6 +1708,37 @@ fn debounces_an_at_trigger_until_the_host_polls_past_the_deadline() {
 }
 
 #[test]
+fn reports_a_pending_autocomplete_from_the_keystroke_until_the_answer_lands() {
+    let (mut editor, _host) = create_editor(30);
+    let state = Rc::new(RefCell::new(DeferredRequests::default()));
+    editor.set_autocomplete_provider(deferred_provider(state.clone()));
+    assert!(!editor.has_pending_autocomplete());
+
+    editor.handle_editor_input("@");
+    assert!(
+        editor.has_pending_autocomplete(),
+        "the debounce is pending before the host polls"
+    );
+
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(
+        editor.has_pending_autocomplete(),
+        "the request is in flight"
+    );
+
+    state.borrow().requests[0]
+        .1
+        .send(file_page("@"))
+        .expect("resolve request");
+    assert!(
+        editor.has_pending_autocomplete(),
+        "an unpolled answer is still pending"
+    );
+    editor.poll_autocomplete_at(after_debounce());
+    assert!(!editor.has_pending_autocomplete());
+}
+
+#[test]
 fn aborts_the_in_flight_request_and_ignores_its_stale_answer_after_another_keystroke() {
     let (mut editor, _host) = create_editor(30);
     let state = Rc::new(RefCell::new(DeferredRequests::default()));

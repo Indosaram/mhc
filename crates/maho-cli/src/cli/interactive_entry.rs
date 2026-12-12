@@ -392,6 +392,8 @@ pub async fn run(
             return Ok(());
         }
         let progress_active = &mut progress_active;
+        // The first code block would otherwise load the syntax grammars on the render thread.
+        maho_interactive::theme::highlight::warm_syntax_set();
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
@@ -623,9 +625,12 @@ pub async fn run(
             // While something on screen animates, keep the frame cadence. When nothing does, the
             // per-frame bookkeeping above (mode event drains, control-surface publishing, footer
             // polls, settings reads) is pure waste: wait for input up to a coarse idle interval
-            // instead. Input and the terminal's own timers still cut the wait short.
+            // instead. Input and the terminal's own timers still cut the wait short. A pending
+            // editor autocomplete (the `@` debounce or its fd walk) is polled by `drain_events`,
+            // so it keeps the frame cadence too or its popup would trail the keystroke by up to
+            // two idle intervals.
             let frame_ms = screen.base().min_render_interval_ms();
-            let wait_ms = if mode.frame_is_animating() || mode.has_parked_actions() {
+            let wait_ms = if mode.frame_is_animating() || mode.has_parked_actions() || mode.has_pending_autocomplete() {
                 frame_ms
             } else {
                 frame_ms.max(IDLE_POLL_INTERVAL_MS)

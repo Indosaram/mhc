@@ -1445,6 +1445,17 @@ impl InteractiveMode {
         self.frame_animating()
     }
 
+    /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
+    /// the frame cadence meanwhile so the popup lands when [`InteractiveMode::drain_events`] polls
+    /// it, instead of after an idle-length input wait.
+    pub fn has_pending_autocomplete(&self) -> bool {
+        self.editor.editor.has_pending_autocomplete()
+            || self
+                .custom_editor
+                .as_ref()
+                .is_some_and(|editor| editor.has_pending_autocomplete())
+    }
+
     /// Whether the host must rebuild the mode's lines this frame. senpi repaints only when
     /// something calls `requestRender`: here a state change the frame reads sets `frame_dirty`,
     /// footer sources and UI intervals are polled, and a running time-driven element (working row,

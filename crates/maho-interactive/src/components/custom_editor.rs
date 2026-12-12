@@ -332,6 +332,9 @@ impl EditorComponent for CustomEditor {
     fn poll_autocomplete(&mut self) -> bool {
         self.editor.poll_autocomplete()
     }
+    fn has_pending_autocomplete(&self) -> bool {
+        self.editor.has_pending_autocomplete()
+    }
 }
 
 struct BoxedAutocomplete(Box<dyn maho_tui::autocomplete::AutocompleteProvider>);
