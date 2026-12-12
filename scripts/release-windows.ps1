@@ -121,7 +121,6 @@ try {
     # also used by interactive sessions, and a hung instance of it froze a release for an hour.
     # A fresh server on a private port keeps the cache hits without inheriting that state.
     $env:SCCACHE_SERVER_PORT = if ($env:MHC_RELEASE_SCCACHE_PORT) { $env:MHC_RELEASE_SCCACHE_PORT } else { '4237' }
-    $env:SCCACHE_NO_DIST_COMPILE = '1'
     $env:SCCACHE_ERROR_LOG = Join-Path (Split-Path -Parent $OutputDir) 'sccache.log'
     # Drive the same sccache build that cargo's rustc-wrapper runs; a different version on
     # PATH would start a server the wrapper cannot talk to.
