@@ -950,6 +950,8 @@ pub type FetchModels = Arc<
         + Sync,
 >;
 pub type RestoreModels = Arc<dyn Fn(Vec<Model>) -> Result<Vec<Model>, ModelsError> + Send + Sync>;
+/// Each queried provider's id with its auth check, in provider order.
+pub type ProviderAuthChecks = Vec<(String, Option<crate::auth::types::AuthCheck>)>;
 pub type FilterModels = Arc<dyn Fn(Vec<Model>, Option<&Credential>) -> Vec<Model> + Send + Sync>;
 
 /// `ProviderStreams | Partial<Record<TApi, ProviderStreams>>`.
@@ -1831,6 +1833,18 @@ impl Models {
         provider_id: Option<&str>,
         signal: Option<AbortSignal>,
     ) -> Result<Vec<Model>, ModelsError> {
+        self.get_available_with_auth(provider_id, signal)
+            .await
+            .map(|(models, _)| models)
+    }
+
+    /// `get_available` together with the auth check of every queried provider (in provider
+    /// order) from the same pass, so a caller that needs both checks each provider once.
+    pub async fn get_available_with_auth(
+        &self,
+        provider_id: Option<&str>,
+        signal: Option<AbortSignal>,
+    ) -> Result<(Vec<Model>, ProviderAuthChecks), ModelsError> {
         let providers: Vec<Arc<dyn Provider>> = match provider_id {
             Some(id) => self.get_provider(id).into_iter().collect(),
             None => self.get_providers(),
@@ -1850,13 +1864,16 @@ impl Models {
                 }
             });
             let authenticated = futures::future::try_join_all(checks).await?;
-            Ok(authenticated
-                .into_iter()
-                .filter(|(_, _, auth)| auth.is_some())
-                .flat_map(|(provider, credential, _)| {
-                    provider.filter_models(provider.get_models(), credential.as_ref())
-                })
-                .collect())
+            let mut models = Vec::new();
+            let mut auth = Vec::with_capacity(authenticated.len());
+            for (provider, credential, check) in authenticated {
+                if check.is_some() {
+                    models
+                        .extend(provider.filter_models(provider.get_models(), credential.as_ref()));
+                }
+                auth.push((provider.id().to_owned(), check));
+            }
+            Ok((models, auth))
         };
         race_with_abort_signal(available, &signal)
             .await

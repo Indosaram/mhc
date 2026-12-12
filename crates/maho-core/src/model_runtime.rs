@@ -1052,22 +1052,12 @@ impl ModelRuntime {
         error_seq: u64,
         signal: AbortSignal,
     ) -> Result<(), ModelsError> {
-        let providers = self.models.get_providers();
-        let available = self
+        // PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): upstream runs `checkAuth`
+        // for every provider after `getAvailable`; the checks come from the same pass instead.
+        let (available, checks) = self
             .models
-            .get_available(None, Some(signal.clone()))
+            .get_available_with_auth(None, Some(signal.clone()))
             .await?;
-        let checks = futures::future::join_all(providers.iter().map(|provider| {
-            let id = provider.id().to_owned();
-            let options = AuthOperationOptions {
-                signal: Some(signal.clone()),
-            };
-            async move {
-                let check = self.check_auth(&id, Some(options)).await;
-                (id, check)
-            }
-        }))
-        .await;
         let credentials = self
             .list_credentials(Some(AuthOperationOptions {
                 signal: Some(signal.clone()),
@@ -1075,7 +1065,7 @@ impl ModelRuntime {
             .await?;
         let mut auth = HashMap::new();
         for (id, check) in checks {
-            if let Some(check) = check? {
+            if let Some(check) = check {
                 auth.insert(id, check);
             }
         }
@@ -4967,15 +4957,15 @@ mod tests {
         assert_eq!(runtime.availability_state().error.as_ref(), Some(&error));
     }
     #[tokio::test]
-    async fn available_propagates_auth_check_errors_after_registry_success() {
-        let (runtime, calls) = failing_availability_runtime(2).await;
-        let error = runtime
+    async fn available_full_pass_checks_each_provider_auth_once() {
+        let (runtime, calls) = failing_availability_runtime(0).await;
+        runtime
             .get_available(None)
             .await
-            .expect_err("auth check error");
-        assert_eq!(error.code, ModelsErrorCode::OAuth);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert_eq!(runtime.availability_state().error.as_ref(), Some(&error));
+            .expect("full availability pass");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(runtime.has_configured_auth("filtering"));
+        assert!(runtime.has_fresh_availability_snapshot());
     }
     #[tokio::test]
     async fn session_restore_propagates_availability_failure() {
