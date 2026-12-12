@@ -649,10 +649,15 @@ impl MemoryStore {
 
     /// Every committed content file at `HEAD`, read with `ls-tree` and `cat-file --batch` (§4.1).
     pub fn committed_files(&self) -> Result<Vec<CommittedFile>, String> {
-        if self.head().is_none() {
-            return Ok(Vec::new());
+        match self.head() {
+            Some(head) => self.committed_files_at(&head),
+            None => Ok(Vec::new()),
         }
-        let listing = self.git_ok(&self.paths.repo, &["ls-tree", "-r", "-z", "-l", "HEAD"])?;
+    }
+
+    /// [`MemoryStore::committed_files`] of the commit `sha`.
+    pub fn committed_files_at(&self, sha: &str) -> Result<Vec<CommittedFile>, String> {
+        let listing = self.git_ok(&self.paths.repo, &["ls-tree", "-r", "-z", "-l", sha])?;
         let sizes: BTreeMap<String, u64> = crate::git_tree::parse_ls_tree_sized(&listing)
             .into_iter()
             .map(|entry| (entry.path, entry.bytes))

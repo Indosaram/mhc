@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::bm25::RecallDocument;
-use crate::engine::{MemoryStore, now_iso, write_atomic};
+use crate::engine::{CommittedFile, MemoryStore, now_iso, write_atomic};
 use crate::ledger::{SessionLedger, sanitize_session_filename};
 use crate::recall_planner::plan_recall_queries;
 
@@ -69,35 +69,36 @@ pub fn recall_input(entries: &[Value], prompt: &str) -> RecallInput {
     }
 }
 
-fn documents(store: &MemoryStore) -> Result<Vec<RecallDocument>, String> {
-    Ok(store
-        .committed_files()?
-        .into_iter()
+fn documents(files: &[CommittedFile]) -> Vec<RecallDocument> {
+    files
+        .iter()
         .filter(|file| !file.path.starts_with("system/"))
         .filter_map(|file| {
-            let content = file.content?;
-            let block = crate::agreements::Block::parse(file.path.clone(), &content);
+            let content = file.content.as_ref()?;
+            let block = crate::agreements::Block::parse(file.path.clone(), content);
             Some(RecallDocument {
-                path: file.path,
+                path: file.path.clone(),
                 description: block.description.unwrap_or_default(),
                 body: block.body,
             })
         })
-        .collect())
+        .collect()
 }
 
-/// Run one recall pass for `session` and render the hits, or `None` when nothing new matched.
+/// Run one recall pass for `session` over the store's committed `files` (read by the caller for
+/// this turn's projection) and render the hits, or `None` when nothing new matched.
 pub fn recall_notes(
     store: &MemoryStore,
     session: &str,
     input: &RecallInput,
+    files: Result<&[CommittedFile], String>,
     max_items: usize,
 ) -> Result<Option<String>, String> {
     let queries = plan_recall_queries(&input.user_texts, Some(&input.tool_texts));
     if queries.is_empty() || max_items == 0 {
         return Ok(None);
     }
-    let documents = documents(store)?;
+    let documents = documents(files?);
     let suppressions = match crate::owner_requests::Suppressions::load(store) {
         Ok(suppressions) => suppressions,
         Err(error) => {
@@ -171,6 +172,11 @@ mod tests {
             .expect("commit");
     }
 
+    fn recall(store: &MemoryStore, input: &RecallInput) -> Option<String> {
+        let files = store.committed_files().expect("files");
+        recall_notes(store, "s1", input, Ok(files.as_slice()), 2).expect("recall")
+    }
+
     #[test]
     fn a_matching_note_is_recalled_once_until_it_changes() {
         let dir = tempfile::tempdir().expect("dir");
@@ -180,14 +186,14 @@ mod tests {
             "The kubernetes deploy pipeline runs through argocd.",
         );
         let input = recall_input(&[], "how does the kubernetes deploy pipeline work");
-        let first = recall_notes(&store, "s1", &input, 2).expect("recall");
+        let first = recall(&store, &input);
         assert!(first.expect("hit").contains("notes/deploy.md"));
-        assert_eq!(recall_notes(&store, "s1", &input, 2).expect("recall"), None);
+        assert_eq!(recall(&store, &input), None);
         commit_note(
             &store,
             "The kubernetes deploy pipeline now runs through flux.",
         );
-        let again = recall_notes(&store, "s1", &input, 2).expect("recall");
+        let again = recall(&store, &input);
         assert!(again.expect("hit").contains("notes/deploy.md"));
     }
 
