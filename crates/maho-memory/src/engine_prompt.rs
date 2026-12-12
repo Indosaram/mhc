@@ -304,7 +304,12 @@ pub fn repo_snapshot(store: &MemoryStore) -> Result<RepoStatusSnapshot, String> 
 /// The reminder due this turn, if any.
 pub fn due_reminder(store: &MemoryStore, state: &mut RemindersState) -> Option<String> {
     let snapshot = repo_snapshot(store).ok()?;
-    crate::reminders::generate_reminders(state, &snapshot)
+    reminder_for(&snapshot, state)
+}
+
+/// [`due_reminder`] from a `snapshot` the caller already took.
+pub fn reminder_for(snapshot: &RepoStatusSnapshot, state: &mut RemindersState) -> Option<String> {
+    crate::reminders::generate_reminders(state, snapshot)
         .into_iter()
         .next()
         .map(|reminder| reminder.text)

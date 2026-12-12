@@ -629,16 +629,23 @@ impl Engine {
                 );
             }
         }
+        // PERF-DIVERGENCE(memory engine §4.4, memory-surface §1): the reminder and the footer each
+        // run `git status`; this port reads it once per turn and gives the footer its dirty flag.
+        let snapshot = if preview {
+            None
+        } else {
+            crate::engine_prompt::repo_snapshot(store).ok()
+        };
         let reminder = if preview {
             None
         } else {
-            let repo_reminder = {
+            let repo_reminder = snapshot.as_ref().and_then(|snapshot| {
                 let mut reminders = state
                     .reminders
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                crate::engine_prompt::due_reminder(store, &mut reminders)
-            };
+                crate::engine_prompt::reminder_for(snapshot, &mut reminders)
+            });
             // The save reminder ranks below the repository reminders: it waits until none of
             // those is due, and keeps its place in the meantime.
             repo_reminder.or_else(|| {
@@ -732,7 +739,8 @@ impl Engine {
         }
         if !preview {
             self.notice_runs(ctx, sender, &state);
-            publish_status(ctx, &state.store);
+            let dirty = snapshot.map(|snapshot| !snapshot.dirty_paths.is_empty());
+            publish_status_with(ctx, &state.store, dirty);
         }
         additions
     }
@@ -1367,6 +1375,12 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
 /// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
 /// commit call this afterwards so the footer follows the change.
 pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
+    publish_status_with(ctx, store, None);
+}
+
+/// [`publish_status`] with whether the repository has uncommitted changes, when the caller just
+/// read its status.
+fn publish_status_with(ctx: &ExtensionContext, store: &MemoryStore, dirty: Option<bool>) {
     // The value needs git calls, so it is computed on the blocking pool when a runtime is there;
     // the ticket keeps a slow, older computation from replacing a newer value.
     let ticket = crate::footer_status::ticket();
@@ -1375,7 +1389,7 @@ pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
     let session = ctx.session_manager.session_id().to_owned();
     let publish = move || {
         let now = chrono::Utc::now().timestamp_millis();
-        match crate::footer_status::status_value(&store, &session, now) {
+        match crate::footer_status::status_value(&store, &session, now, dirty) {
             Ok(value) => {
                 crate::footer_status::apply_in_order(&session, ticket, || {
                     ui.set_status(crate::footer_status::STATUS_KEY, value.as_deref());
