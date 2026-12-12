@@ -143,6 +143,28 @@ fn help_cache_keeps_the_file_when_the_scope_entry_is_unchanged() {
     assert_eq!(read_help_flags_cache(&scope, "1.0"), Some(changed));
 }
 #[test]
+fn help_cache_keeps_more_than_eight_scopes() {
+    use maho_cli::cli::help_flags_cache::*;
+    let home = tempfile::tempdir().unwrap();
+    let scope = |index: usize| HelpFlagsScope {
+        cwd: home.path().join(format!("project-{index}")),
+        agent_dir: home.path().join("agent"),
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
+    for index in 0..12 {
+        write_help_flags_cache(&scope(index), &flags, &[], "1.0");
+    }
+    for index in 0..12 {
+        assert_eq!(
+            read_help_flags_cache(&scope(index), "1.0"),
+            Some(flags.clone())
+        );
+    }
+}
+#[test]
 fn ansi_strips_color_and_osc_sequences() {
     assert_eq!(
         maho_cli::utils::ansi::strip_ansi("\x1b[31mred\x1b[0m\x1b]52;c;data\x07"),
