@@ -1,6 +1,7 @@
 use maho_ext_nested_agents_md::core::{
-    containment::resolve_and_contain, inject_directory_context::inject_directory_context,
-    injection_cache::InjectionCache, truncate::truncate_bytes, types::InjectionConfig,
+    containment::resolve_and_contain, find_agents_md_up::find_agents_md_up_skipping,
+    inject_directory_context::inject_directory_context, injection_cache::InjectionCache,
+    truncate::truncate_bytes, types::InjectionConfig,
 };
 use std::path::Path;
 #[test]
@@ -166,4 +167,19 @@ fn symlink_target_outside_project_is_not_injected() {
     std::os::unix::fs::symlink(target.path(), root.path().join("link")).unwrap();
     let result = resolve_and_contain(Path::new("link"), root.path());
     assert!(result.is_none());
+}
+#[test]
+fn skipped_directories_are_not_collected() {
+    let root = tempfile::tempdir().unwrap();
+    let leaf = root.path().join("a/b/c");
+    std::fs::create_dir_all(&leaf).unwrap();
+    for dir in ["a", "a/b", "a/b/c"] {
+        std::fs::write(root.path().join(dir).join("AGENTS.md"), "rules").unwrap();
+    }
+    let names = ["AGENTS.md".to_owned()];
+    let skipped = root.path().join("a/b");
+    assert_eq!(
+        find_agents_md_up_skipping(&leaf, root.path(), &names, |dir| dir == skipped),
+        vec![root.path().join("a/AGENTS.md"), leaf.join("AGENTS.md")]
+    );
 }

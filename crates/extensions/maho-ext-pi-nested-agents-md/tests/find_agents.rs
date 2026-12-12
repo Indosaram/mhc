@@ -1,4 +1,6 @@
-use maho_ext_pi_nested_agents_md::find_agents_md_up::find_agents_md_up;
+use maho_ext_pi_nested_agents_md::find_agents_md_up::{
+    find_agents_md_up, find_agents_md_up_skipping,
+};
 fn fixture(files: &[&str]) -> tempfile::TempDir {
     let root = tempfile::tempdir().expect("create discovery fixture");
     std::fs::create_dir_all(root.path().join("a/b/c/d")).expect("create nested directories");
@@ -107,5 +109,22 @@ fn excludes_shared_prefix_sibling() {
             &["AGENTS.md"]
         )
         .is_empty()
+    );
+}
+#[test]
+fn skipped_directories_are_not_collected() {
+    let root = fixture(&["a/AGENTS.md", "a/b/AGENTS.md", "a/b/c/AGENTS.md"]);
+    let skipped = root.path().join("a/b");
+    assert_eq!(
+        find_agents_md_up_skipping(
+            &root.path().join("a/b/c"),
+            root.path(),
+            &["AGENTS.md"],
+            |dir| dir == skipped
+        ),
+        vec![
+            root.path().join("a/AGENTS.md"),
+            root.path().join("a/b/c/AGENTS.md")
+        ]
     );
 }

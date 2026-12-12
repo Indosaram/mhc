@@ -1,7 +1,7 @@
 use super::{
     containment::resolve_and_contain,
     errors::InjectionFileReadError,
-    find_agents_md_up::find_agents_md_up,
+    find_agents_md_up::find_agents_md_up_skipping,
     format::format_directory_context,
     injection_cache::InjectionCache,
     truncate::truncate_bytes,
@@ -22,15 +22,18 @@ pub fn inject_directory_context(
     let Some(start) = contained.canonical_path.parent() else {
         return result;
     };
-    let candidates = find_agents_md_up(start, &contained.canonical_root, &config.file_names);
+    // PERF-DIVERGENCE(core/inject-directory-context.ts): upstream stats every candidate name in every ancestor directory, then skips the directories already injected; the walk skips those directories before probing them, so a repeated read of an injected tree stats nothing.
+    let candidates = find_agents_md_up_skipping(
+        start,
+        &contained.canonical_root,
+        &config.file_names,
+        |directory| cache.has_injected(session_key, directory),
+    );
     let mut budget = config.max_bytes_per_read;
     for path in candidates {
         let Some(directory) = path.parent() else {
             continue;
         };
-        if cache.has_injected(session_key, directory) {
-            continue;
-        }
         if budget == 0 {
             break;
         }

@@ -1,6 +1,6 @@
 pub use crate::types::{InjectedFileInfo, InjectionConfig, InjectionResult};
 use crate::{
-    containment::resolve_and_contain, find_agents_md_up::find_agents_md_up,
+    containment::resolve_and_contain, find_agents_md_up::find_agents_md_up_skipping,
     format::format_directory_context, injection_cache::InjectionCache, truncate::truncate_bytes,
 };
 use std::path::Path;
@@ -19,16 +19,17 @@ pub fn inject_directory_context(
     let Some(parent) = canonical_path.parent() else {
         return result;
     };
-    let candidates = find_agents_md_up(parent, &canonical_root, config.file_names);
+    // PERF-DIVERGENCE(core/inject-directory-context.ts): upstream stats every candidate name in every ancestor directory, then skips the directories already injected; the walk skips those directories before probing them, so a repeated read of an injected tree stats nothing.
+    let candidates =
+        find_agents_md_up_skipping(parent, &canonical_root, config.file_names, |directory| {
+            cache.has_injected(session, &directory.to_string_lossy())
+        });
     let mut budget = config.max_bytes_per_read;
     for agents_path in candidates {
         let Some(directory) = agents_path.parent() else {
             continue;
         };
         let key = directory.to_string_lossy();
-        if cache.has_injected(session, &key) {
-            continue;
-        }
         if budget == 0 {
             break;
         }
