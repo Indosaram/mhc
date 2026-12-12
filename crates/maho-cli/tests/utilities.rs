@@ -115,6 +115,56 @@ fn help_cache_invalidates_when_discovery_inputs_appear() {
     assert!(read_help_flags_cache(&scope, "1.0").is_none());
 }
 #[test]
+fn help_cache_keeps_the_file_when_the_scope_entry_is_unchanged() {
+    use maho_cli::cli::help_flags_cache::*;
+    let home = tempfile::tempdir().unwrap();
+    let scope = HelpFlagsScope {
+        cwd: home.path().join("project"),
+        agent_dir: home.path().join("agent"),
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
+    write_help_flags_cache(&scope, &flags, &[], "1.0");
+    let path = scope.agent_dir.join("cache/help-flags.json");
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["marker"] = serde_json::json!(true);
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    write_help_flags_cache(&scope, &flags, &[], "1.0");
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(kept["marker"], true);
+    let changed = vec![serde_json::json!({"name":"other","type":"boolean"})];
+    write_help_flags_cache(&scope, &changed, &[], "1.0");
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(rewritten.get("marker").is_none());
+    assert_eq!(read_help_flags_cache(&scope, "1.0"), Some(changed));
+}
+#[test]
+fn help_cache_keeps_more_than_eight_scopes() {
+    use maho_cli::cli::help_flags_cache::*;
+    let home = tempfile::tempdir().unwrap();
+    let scope = |index: usize| HelpFlagsScope {
+        cwd: home.path().join(format!("project-{index}")),
+        agent_dir: home.path().join("agent"),
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
+    for index in 0..12 {
+        write_help_flags_cache(&scope(index), &flags, &[], "1.0");
+    }
+    for index in 0..12 {
+        assert_eq!(
+            read_help_flags_cache(&scope(index), "1.0"),
+            Some(flags.clone())
+        );
+    }
+}
+#[test]
 fn ansi_strips_color_and_osc_sequences() {
     assert_eq!(
         maho_cli::utils::ansi::strip_ansi("\x1b[31mred\x1b[0m\x1b]52;c;data\x07"),

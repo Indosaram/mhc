@@ -6,6 +6,9 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+// PERF-DIVERGENCE(packages/coding-agent/src/cli/help-flags-cache.ts): upstream keeps 8 scopes;
+// concurrent sessions across more worktrees evicted each other and `--help` fell to a full load.
+const MAX_CACHED_SCOPES: usize = 32;
 pub struct HelpFlagsScope {
     pub cwd: PathBuf,
     pub agent_dir: PathBuf,
@@ -103,11 +106,25 @@ pub fn write_help_flags_cache(
         let mut scopes: BTreeMap<String, Value> = read_file(scope)
             .and_then(|value| serde_json::from_value(value["scopes"].clone()).ok())
             .unwrap_or_default();
-        scopes.insert(scope_key(scope), json!({"writtenAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64, "appVersion": version, "inputs": paths.iter().map(|path| json!({"path": path, "state": stamp(path)})).collect::<Vec<_>>(), "flags": flags}));
+        let key = scope_key(scope);
+        let inputs: Vec<Value> = paths
+            .iter()
+            .map(|path| json!({"path": path, "state": stamp(path)}))
+            .collect();
+        // PERF-DIVERGENCE(packages/coding-agent/src/cli/help-flags-cache.ts): upstream rewrites the
+        // file on every launch; an entry whose version, input stamps and flags are unchanged is kept.
+        if scopes.get(&key).is_some_and(|cached| {
+            cached["appVersion"].as_str() == Some(version)
+                && cached["inputs"].as_array() == Some(&inputs)
+                && cached["flags"].as_array().map(Vec::as_slice) == Some(flags)
+        }) {
+            return Ok(());
+        }
+        scopes.insert(key, json!({"writtenAt": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64, "appVersion": version, "inputs": inputs, "flags": flags}));
         let mut sorted: Vec<_> = scopes.into_iter().collect();
         sorted
             .sort_by_key(|(_, value)| std::cmp::Reverse(value["writtenAt"].as_u64().unwrap_or(0)));
-        let scopes: BTreeMap<_, _> = sorted.into_iter().take(8).collect();
+        let scopes: BTreeMap<_, _> = sorted.into_iter().take(MAX_CACHED_SCOPES).collect();
         let path = cache_path(scope);
         fs::create_dir_all(path.parent().expect("cache parent"))?;
         let temporary = path.with_file_name(format!("help-flags.json.{}.tmp", std::process::id()));

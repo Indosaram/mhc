@@ -450,10 +450,11 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     );
     let trust_mode = trust_config.trust_prompt_mode();
     let startup_ui = {
-        let bootstrap = maho_core::settings_manager::SettingsManager::create(
-            &cwd_text,
-            &agent_dir,
-            &maho_core::config::home_dir(),
+        // PERF-DIVERGENCE(packages/coding-agent/src/main.ts): upstream loads an untrusted settings
+        // manager from disk again; the startup manager's global settings (already loaded after the
+        // migrations) seed an in-memory one, which likewise excludes project settings.
+        let bootstrap = maho_core::settings_manager::SettingsManager::in_memory(
+            startup_settings.get_global().clone(),
             false,
         );
         (
@@ -550,11 +551,15 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         maho_process_env::apply(&current, &next);
     }
     // senpi `ModelRuntime.create`: restores the stored dynamic catalogs (offline) before use.
+    // PERF-DIVERGENCE(packages/coding-agent/src/main.ts): upstream also refreshes at create; nothing
+    // reads the catalogs or availability before the offline refresh that follows the extension
+    // provider registration below, which reloads the same state, so only that refresh runs.
     let models = maho_core::model_runtime::ModelRuntime::create(
         maho_core::model_runtime::CreateModelRuntimeOptions {
             models_path: Some(std::path::Path::new(&agent_dir).join("models.json")),
             auth_path: Some(std::path::Path::new(&agent_dir).join("auth.json")),
             agent_dir: Some(std::path::PathBuf::from(&agent_dir)),
+            refresh_on_create: Some(false),
             ..Default::default()
         },
     )
