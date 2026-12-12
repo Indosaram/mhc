@@ -550,11 +550,15 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         maho_process_env::apply(&current, &next);
     }
     // senpi `ModelRuntime.create`: restores the stored dynamic catalogs (offline) before use.
+    // PERF-DIVERGENCE(packages/coding-agent/src/main.ts): upstream also refreshes at create; nothing
+    // reads the catalogs or availability before the offline refresh that follows the extension
+    // provider registration below, which reloads the same state, so only that refresh runs.
     let models = maho_core::model_runtime::ModelRuntime::create(
         maho_core::model_runtime::CreateModelRuntimeOptions {
             models_path: Some(std::path::Path::new(&agent_dir).join("models.json")),
             auth_path: Some(std::path::Path::new(&agent_dir).join("auth.json")),
             agent_dir: Some(std::path::PathBuf::from(&agent_dir)),
+            refresh_on_create: Some(false),
             ..Default::default()
         },
     )
