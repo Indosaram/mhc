@@ -77,13 +77,51 @@ pub fn consent_recorded(settings: &SettingsManager, provider: &str) -> bool {
     consent_in(settings.get_global(), provider)
 }
 
-/// Same check against the global settings file under `agent_dir`, read fresh from disk.
-pub fn consent_recorded_in_agent_dir(agent_dir: &str, provider: &str) -> bool {
+/// Parsed global settings per settings path with the file stamp they were read at.
+static GLOBAL_SETTINGS: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<String, (std::time::SystemTime, u64, Option<Settings>)>,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Runs `check` against the global settings file under `agent_dir`. The file is read and parsed
+/// again only when its modification time or length changed since the last read.
+// PERF-DIVERGENCE(packages/coding-agent/src/core/model-runtime.ts): the consent gate (mhc-only)
+// read and parsed settings.json on every provider request; it now reuses the parse per file stamp.
+fn check_global_settings(agent_dir: &str, check: impl FnOnce(&Settings) -> bool) -> bool {
     let path = get_settings_path("", agent_dir, SettingsScope::Global, "");
-    std::fs::read_to_string(path)
+    let read = || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| parse_settings_json(&content).ok())
+    };
+    let Some((modified, len)) = std::fs::metadata(&path)
         .ok()
-        .and_then(|content| parse_settings_json(&content).ok())
-        .is_some_and(|settings| consent_in(&settings, provider))
+        .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())))
+    else {
+        return read().is_some_and(|settings| check(&settings));
+    };
+    let mut cache = GLOBAL_SETTINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cache
+        .get(&path)
+        .is_some_and(|(cached_modified, cached_len, _)| {
+            *cached_modified == modified && *cached_len == len
+        })
+    {
+        let settings = read();
+        cache.insert(path.clone(), (modified, len, settings));
+    }
+    cache
+        .get(&path)
+        .and_then(|(_, _, settings)| settings.as_ref())
+        .is_some_and(check)
+}
+
+/// Same check against the global settings file under `agent_dir`, current with the file on disk.
+pub fn consent_recorded_in_agent_dir(agent_dir: &str, provider: &str) -> bool {
+    check_global_settings(agent_dir, |settings| consent_in(settings, provider))
 }
 
 pub fn record_consent(settings: &mut SettingsManager, provider: &str) -> Result<(), String> {
@@ -116,13 +154,11 @@ pub fn rotation_consent_recorded(settings: &SettingsManager, provider: &str) -> 
     rotation_consent_in(settings.get_global(), provider)
 }
 
-/// Same check against the global settings file under `agent_dir`, read fresh from disk.
+/// Same check against the global settings file under `agent_dir`, current with the file on disk.
 pub fn rotation_consented_in_agent_dir(agent_dir: &str, provider: &str) -> bool {
-    let path = get_settings_path("", agent_dir, SettingsScope::Global, "");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|content| parse_settings_json(&content).ok())
-        .is_some_and(|settings| rotation_consent_in(&settings, provider))
+    check_global_settings(agent_dir, |settings| {
+        rotation_consent_in(settings, provider)
+    })
 }
 
 /// Reads `providerRiskConsent.<provider>:rotation` using the active agent dir.
@@ -282,6 +318,25 @@ mod tests {
         assert!(!needs_consent("openai", true));
         assert!(is_oauth_token("sk-ant-oat01-abc"));
         assert!(!is_oauth_token("sk-ant-api03-abc"));
+    }
+
+    #[test]
+    fn consent_read_from_disk_follows_each_settings_rewrite() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let agent_dir = agent.path().to_string_lossy().into_owned();
+        let path = agent.path().join("settings.json");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        std::fs::write(&path, "{}").expect("write");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        std::fs::write(
+            &path,
+            r#"{"providerRiskConsent":{"devin":"2026-12-12T00:00:00.000Z"}}"#,
+        )
+        .expect("write");
+        assert!(consent_recorded_in_agent_dir(&agent_dir, "devin"));
+        assert!(!rotation_consented_in_agent_dir(&agent_dir, "devin"));
+        std::fs::write(&path, r#"{"providerRiskConsent":{}}"#).expect("write");
+        assert!(!consent_recorded_in_agent_dir(&agent_dir, "devin"));
     }
 
     #[test]
