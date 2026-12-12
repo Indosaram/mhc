@@ -145,19 +145,9 @@ impl Extension for BuiltinCommentChecker {
         let state = Arc::new(SessionState::default());
         // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream looks the program up when an
         // edit result arrives; the builtin starts its one locate (and the first-use download) at
-        // session start and again at each turn start until it ran, so the first edit result
-        // usually finds it done. An edit result that arrives first awaits the same attempt.
-        let start_state = Arc::clone(&state);
-        let start_locate = Arc::clone(&self.locate);
-        api.on(
-            EventKind::SessionStart,
-            Arc::new(move |event, _ctx| {
-                if !matches!(&*event, ExtensionEvent::SessionStart(start) if start.sizes_only) {
-                    prefetch(&start_state, &start_locate);
-                }
-                Box::pin(async { Ok(EventResult::None) })
-            }),
-        );
+        // the first turn start, since edits only happen inside turns, so the first edit result
+        // usually finds it done. A session that never starts a turn downloads nothing. An edit
+        // result that arrives first awaits the same attempt.
         let turn_state = Arc::clone(&state);
         let turn_locate = Arc::clone(&self.locate);
         api.on(

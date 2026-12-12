@@ -543,7 +543,7 @@ async fn given_no_binary_when_the_first_edit_arrives_then_the_release_is_install
 }
 
 #[tokio::test]
-async fn given_a_session_start_then_the_program_is_located_before_any_edit_and_an_edit_awaits_that_attempt()
+async fn given_a_turn_start_then_the_program_is_located_before_any_edit_and_an_edit_awaits_that_attempt()
  {
     let dir = tempfile::tempdir().expect("dir");
     let (binary, runs) = fake_checker(dir.path(), "exit 0");
@@ -576,21 +576,9 @@ async fn given_a_session_start_then_the_program_is_located_before_any_edit_and_a
         binary,
         dir,
     };
-    let ctx = context(
-        Arc::clone(&fixture.ui),
-        fixture.dir.path(),
-        Arc::clone(&fixture.statuses),
-    );
-    for handler in handlers(&fixture.api, EventKind::SessionStart) {
-        let mut event = ExtensionEvent::SessionStart(SessionStartEvent {
-            sizes_only: false,
-            reason: SessionReason::Startup,
-            initial_model_provenance: None,
-            previous_session_file: None,
-            attended: None,
-        });
-        handler(&mut event, &ctx).await.expect("session start");
-    }
+    assert!(handlers(&fixture.api, EventKind::SessionStart).is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fixture.turn_start().await;
     tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
         .await
         .expect("locate started in the background")
