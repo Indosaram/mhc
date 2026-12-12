@@ -392,6 +392,8 @@ pub async fn run(
             return Ok(());
         }
         let progress_active = &mut progress_active;
+        // The first code block would otherwise load the syntax grammars on the render thread.
+        maho_interactive::theme::highlight::warm_syntax_set();
         if let Some(text) = initial.initial_message { mode.enqueue_initial_message(&text, initial.initial_images); }
         for text in &parsed.messages { mode.enqueue_submission(text, None); }
         let clock = std::time::Instant::now();
