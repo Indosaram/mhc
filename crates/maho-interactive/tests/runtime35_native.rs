@@ -6657,6 +6657,75 @@ async fn queued_writes_to_one_key_commit_in_queue_order() {
 }
 
 #[tokio::test]
+async fn a_session_switch_waits_for_writes_queued_in_the_same_batch() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let before = session.session_id();
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let seen_by_write = seen.clone();
+    let session_in_write = session.clone();
+    // Queued like a /resume picker rename, then /new in the same input batch, before any paint
+    // drains the write.
+    mode.queue_write_for_test(move || {
+        gate.recv().map_err(|error| error.to_string())?;
+        *seen_by_write.lock().expect("seen") = Some(session_in_write.session_id());
+        Ok(())
+    });
+    mode.enqueue_submission("/new", None);
+    assert!(poll_dispatch(&mut mode).is_ready(), "/new parks the switch");
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    mode.poll_after_paint(&waker);
+    assert_eq!(
+        session.session_id(),
+        before,
+        "the switch must wait for the write queued before it"
+    );
+    release.send(()).expect("release the write");
+    let mut wakes = 0usize;
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        wakes += 1;
+        assert!(wakes < 16, "the parked switch did not settle");
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("the parked switch must wake the frame within 10s")
+            .expect("the parked switch wakes the frame");
+    }
+    assert_eq!(
+        seen.lock().expect("seen").as_deref(),
+        Some(before.as_str()),
+        "the queued write commits against the session it was queued in"
+    );
+    assert_ne!(session.session_id(), before, "/new replaced the session");
+}
+
+#[tokio::test]
+async fn quit_commits_writes_still_queued() {
+    let (mut mode, _directory) = native_mode();
+    let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let committed_by_write = committed.clone();
+    mode.queue_write_for_test(move || {
+        committed_by_write.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    });
+    mode.finish_queued_writes();
+    assert!(
+        committed.load(std::sync::atomic::Ordering::SeqCst),
+        "a write queued before quit is committed once quit returns"
+    );
+}
+
+#[tokio::test]
 async fn r1_matching_renderer_revision_does_not_await_the_snapshot() {
     let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
         None,

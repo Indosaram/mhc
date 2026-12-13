@@ -660,6 +660,8 @@ pub async fn run(
     // senpi `shutdown`: `sessionControlHost.disposeActive()` before the runtime is disposed, so the
     // endpoint's header-only rule and unregistration run while the session is still live.
     mode.dispose_session_control().await;
+    // Settings and session-rename writes still queued for the serial writer commit before exit.
+    mode.finish_queued_writes();
     // senpi `shutdown`: drain in-flight Kitty key release events before stopping, so escape
     // sequences cannot leak to the parent shell over slow SSH (signal and interactive quit alike).
     terminal.drain_input(1000, 50);

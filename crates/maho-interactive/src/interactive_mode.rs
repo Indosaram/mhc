@@ -338,7 +338,7 @@ enum CopyOutcome {
     Empty,
 }
 
-/// The blocking half of a [`PendingWrite`]; runs in `spawn_blocking`.
+/// The blocking half of a [`PendingWrite`]; runs on the serial writer thread.
 type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// The UI half of a [`PendingWrite`]; receives the write's outcome on the UI task.
 type PendingWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
@@ -347,6 +347,12 @@ type SerialWrite = (
     PendingWriteWork,
     tokio::sync::oneshot::Sender<Result<(), String>>,
 );
+
+/// The serial writer thread: its queue, and its handle so quit can wait for queued writes.
+struct SerialWriter {
+    jobs: std::sync::mpsc::Sender<SerialWrite>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
 /// A write a user interaction queued instead of running inline. `SettingsManager::set` can
 /// `thread::sleep` on the file lock, so after paint `work` is handed to one serial writer thread,
@@ -358,17 +364,30 @@ struct PendingWrite {
 }
 
 impl PendingWrite {
-    /// `SettingsManager::set(Global, values)`, then `settle` with its result.
+    /// `SettingsManager::set(Global, values)`, then `settle` with its result. The disk half runs
+    /// without the session's settings mutex: the file lock can wait for another process, and the UI
+    /// thread takes that mutex on every streaming delta. Only preparing the write and installing the
+    /// written values hold it.
     fn global_settings(
         session: Arc<AgentSession>,
         values: maho_core::settings_manager::Settings,
         settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
     ) -> Self {
+        use maho_core::settings_manager::SettingsScope;
         Self {
-            work: Box::new(move || {
+            work: Box::new(move || -> Result<(), String> {
+                let Some(write) = session.with_settings_manager(|settings| {
+                    settings.prepare_set(SettingsScope::Global, &values)
+                }) else {
+                    return session.with_settings_manager_mut(|settings| {
+                        settings.set(SettingsScope::Global, &values)
+                    });
+                };
+                write.persist()?;
                 session.with_settings_manager_mut(|settings| {
-                    settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
-                })
+                    settings.apply_set(SettingsScope::Global, &values)
+                });
+                Ok(())
             }),
             settle: Box::new(settle),
         }
@@ -1311,8 +1330,8 @@ pub struct InteractiveMode {
     model_search_term: Option<String>,
     /// User-interaction writes deferred off the UI thread. See [`PendingWrite`].
     pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
-    /// The serial writer thread's queue, started on the first drained write.
-    write_worker: Option<std::sync::mpsc::Sender<SerialWrite>>,
+    /// The serial writer thread, started on the first drained write and joined on quit.
+    write_worker: Option<SerialWriter>,
     /// Test gate for the renderer snapshot. `AgentSession`'s runner mutex is private, and no public
     /// method holds it across an await, so a test in this crate cannot make `tool_renderers_snapshot`
     /// itself pend. Production leaves this empty.
@@ -6658,6 +6677,19 @@ impl InteractiveMode {
         !self.parked_actions.is_empty()
     }
 
+    /// Test seam: queue `work` as a user-interaction write, drained after the next paint like the
+    /// settings writes. Its outcome is not reported.
+    #[doc(hidden)]
+    pub fn queue_write_for_test(
+        &mut self,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        self.pending_writes.borrow_mut().push_back(PendingWrite {
+            work: Box::new(work),
+            settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
+        });
+    }
+
     /// Whether parked work (`/new`, `/resume`, `/fork`, reload tails) is still in flight. The
     /// production loop keeps polling it within a frame while its waker fires.
     pub fn has_parked_actions(&self) -> bool {
@@ -7526,8 +7558,13 @@ impl InteractiveMode {
             .retain(|action| action.prompt_enqueue_text.is_none());
         let host = self.session_host.clone();
         let session = self.session.clone();
+        let committed = self.queued_writes_committed();
         self.park_action(
             async move {
+                if let Some(committed) = committed {
+                    // A failed write already reports through its own settle.
+                    let _ = committed.await;
+                }
                 match host {
                     Some(host) => match host.new_session(None).await {
                         Ok(crate::interactive_session::ReplacementOutcome::Replaced) => {
@@ -7613,8 +7650,13 @@ impl InteractiveMode {
         let session = self.session.clone();
         let fallback_cwd = self.host_cwd();
         let prompt_path = path.clone();
+        let committed = self.queued_writes_committed();
         self.park_action(
             async move {
+                if let Some(committed) = committed {
+                    // A failed write already reports through its own settle.
+                    let _ = committed.await;
+                }
                 let issue = if cwd_override.is_none() {
                     let path = path.clone();
                     let joined = tokio::task::spawn_blocking(move || {
@@ -7820,8 +7862,13 @@ impl InteractiveMode {
     fn park_fork(&mut self, entry_id: String, include_entry: bool, cloned: bool) {
         let host = self.session_host.clone();
         let session = self.session.clone();
+        let committed = self.queued_writes_committed();
         self.park_action(
             async move {
+                if let Some(committed) = committed {
+                    // A failed write already reports through its own settle.
+                    let _ = committed.await;
+                }
                 match &host {
                     Some(host) => match host.fork(entry_id.clone(), include_entry).await {
                         Ok(crate::interactive_session::ForkOutcome {
@@ -9026,20 +9073,59 @@ impl InteractiveMode {
 
     /// The serial writer: one thread that runs queued writes one at a time, in arrival order.
     fn write_worker(&mut self) -> &std::sync::mpsc::Sender<SerialWrite> {
-        self.write_worker.get_or_insert_with(|| {
-            let (sender, jobs) = std::sync::mpsc::channel::<SerialWrite>();
-            // A failed spawn drops `jobs`, so every send fails and its write reports an error.
-            let _ = std::thread::Builder::new()
-                .name("mhc-ui-writes".to_owned())
-                .spawn(move || {
-                    for (work, done) in jobs {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-                            .unwrap_or_else(|_| Err("The settings write panicked".to_owned()));
-                        let _ = done.send(result);
-                    }
-                });
-            sender
-        })
+        &self
+            .write_worker
+            .get_or_insert_with(|| {
+                let (jobs, queue) = std::sync::mpsc::channel::<SerialWrite>();
+                // A failed spawn drops `queue`, so every send fails and its write reports an error.
+                let thread = std::thread::Builder::new()
+                    .name("mhc-ui-writes".to_owned())
+                    .spawn(move || {
+                        for (work, done) in queue {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                                    .unwrap_or_else(|_| {
+                                        Err("The settings write panicked".to_owned())
+                                    });
+                            let _ = done.send(result);
+                        }
+                    })
+                    .ok();
+                SerialWriter { jobs, thread }
+            })
+            .jobs
+    }
+
+    /// Hands every queued write to the serial writer, then resolves once the writer has run them
+    /// all: it runs jobs in arrival order, so a no-op sent after them finishes last. A session
+    /// switch awaits this so a `/resume` picker rename or settings write queued earlier (even in the
+    /// same input batch) commits before the session is replaced. `None` when no writer exists.
+    fn queued_writes_committed(
+        &mut self,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<(), String>>> {
+        self.drain_queued_writes();
+        let (done, committed) = tokio::sync::oneshot::channel();
+        let barrier: PendingWriteWork = Box::new(|| -> Result<(), String> { Ok(()) });
+        self.write_worker
+            .as_ref()?
+            .jobs
+            .send((barrier, done))
+            .ok()?;
+        Some(committed)
+    }
+
+    /// Quit path: hands every queued write to the serial writer, closes its queue and waits for
+    /// the thread to commit them (the runtime drop used to wait for `spawn_blocking` writes the
+    /// same way). Their settles never run; the terminal is going away.
+    pub fn finish_queued_writes(&mut self) {
+        self.drain_queued_writes();
+        if let Some(SerialWriter { jobs, thread }) = self.write_worker.take() {
+            drop(jobs);
+            if let Some(thread) = thread {
+                // Every job runs under `catch_unwind`, so the thread itself does not panic.
+                let _ = thread.join();
+            }
+        }
     }
 
     /// Queue a global settings write from a user interaction; see [`PendingWrite`].
