@@ -12249,6 +12249,21 @@ impl AgentSession {
         self.state().pending_model_switch.clone()
     }
 
+    /// The system prompt and tool definitions as a message-free estimator context, read under one
+    /// agent-state lock.
+    // PERF-DIVERGENCE(senpi agent-session.ts _getModelBudget, _getDownswitchLiveContextTokens):
+    // upstream reads `agent.state.tools` in place; the port deep-cloned the whole `AgentState`,
+    // transcript included, for every budget and live-token estimate of a model switch. Only the
+    // prompt and the tool definitions the estimator reads are cloned now.
+    fn prompt_and_tools_context(&self) -> maho_ai::types::Context {
+        self.agent.with_state(|state| maho_ai::types::Context {
+            active_tool_names: None,
+            system_prompt: Some(state.system_prompt.clone()),
+            messages: Vec::new(),
+            tools: Some(state.tools().iter().map(|tool| tool.tool.clone()).collect()),
+        })
+    }
+
     fn model_budget(
         &self,
         model: &Model,
@@ -12276,21 +12291,10 @@ impl AgentSession {
             128_001..=512_000 => 0.7,
             _ => 0.8,
         };
-        let mut context = maho_ai::types::Context {
-            active_tool_names: None,
-            system_prompt: Some(self.system_prompt()),
-            messages: Vec::new(),
-            tools: None,
-        };
+        let mut context = self.prompt_and_tools_context();
+        let tool_definitions = context.tools.take();
         let prompt_tokens = maho_ai::utils::estimate::estimate_context_tokens(&context).tokens;
-        context.tools = Some(
-            self.agent
-                .state()
-                .tools()
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect(),
-        );
+        context.tools = tool_definitions;
         let tools = maho_ai::utils::estimate::estimate_context_tokens(&context)
             .tokens
             .saturating_sub(prompt_tokens);
@@ -12592,20 +12596,8 @@ impl AgentSession {
                 .saturating_sub(current_budget.required_tokens)
         {
             let prefix =
-                maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(self.system_prompt()),
-                    messages: Vec::new(),
-                    tools: Some(
-                        self.agent
-                            .state()
-                            .tools()
-                            .iter()
-                            .map(|tool| tool.tool.clone())
-                            .collect(),
-                    ),
-                })
-                .tokens;
+                maho_ai::utils::estimate::estimate_context_tokens(&self.prompt_and_tools_context())
+                    .tokens;
             self.get_context_usage()
                 .and_then(|usage| usage.tokens)
                 .unwrap_or(0)
@@ -12613,7 +12605,8 @@ impl AgentSession {
         } else {
             0
         };
-        let (budget, repairable) = self.model_budget(&model, live, self.messages().is_empty())?;
+        let (budget, repairable) =
+            self.model_budget(&model, live, self.runtime_messages_are_empty())?;
         let admission = if model.context_window > 0 && budget.shortfall_tokens > 0 && !repairable {
             self.assert_model_usable(&model, live)
         } else {
@@ -12757,7 +12750,7 @@ impl AgentSession {
                     });
                 }
                 let (post_hook_budget, post_hook_repairable) =
-                    self.model_budget(&model, live, self.messages().is_empty())?;
+                    self.model_budget(&model, live, self.runtime_messages_are_empty())?;
                 if allow_deferral && post_hook_budget.shortfall_tokens > 0 && post_hook_repairable {
                     restore(self, previous, old_prompt);
                     let notice = format!(
@@ -12879,20 +12872,8 @@ impl AgentSession {
                 return Ok(0);
             }
             let prefix =
-                maho_ai::utils::estimate::estimate_context_tokens(&maho_ai::types::Context {
-                    active_tool_names: None,
-                    system_prompt: Some(self.system_prompt()),
-                    messages: Vec::new(),
-                    tools: Some(
-                        self.agent
-                            .state()
-                            .tools()
-                            .iter()
-                            .map(|tool| tool.tool.clone())
-                            .collect(),
-                    ),
-                })
-                .tokens;
+                maho_ai::utils::estimate::estimate_context_tokens(&self.prompt_and_tools_context())
+                    .tokens;
             Ok(self
                 .get_context_usage()
                 .and_then(|usage| usage.tokens)
@@ -16181,6 +16162,19 @@ impl AgentSession {
     /// Transcript length; materialization never changes the count, so no copy is needed.
     pub fn message_count(&self) -> usize {
         self.agent.message_count()
+    }
+
+    /// `messages().is_empty()` without copying the transcript. Hydration maps messages one to one,
+    /// so a non-empty agent transcript reads non-empty. An empty one reads empty unless it is
+    /// tokenized: a parked child's transcript is empty and `messages()` rebuilds it from the
+    /// session context, so that case still asks `messages()` itself.
+    // PERF-DIVERGENCE(senpi agent-session.ts _switchModel): upstream tests the live array's length;
+    // the port copied the transcript, hydrating every spilled string after the idle release.
+    fn runtime_messages_are_empty(&self) -> bool {
+        if self.agent.has_messages() {
+            return false;
+        }
+        !self.runtime_messages_tokenized.load(Ordering::SeqCst) || self.messages().is_empty()
     }
 
     pub fn state_snapshot(&self) -> AgentState {
