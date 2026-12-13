@@ -885,7 +885,7 @@ impl MemoryExtension {
                     let engine = Arc::clone(&settle_engine);
                     let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
-                        engine.on_settled(ctx, &sender);
+                        engine.on_settled(ctx, &sender).await;
                         let advisor = engine.advisor();
                         if let Some(delivery) = advisor.on_settled(ctx.session_manager.session_id())
                         {

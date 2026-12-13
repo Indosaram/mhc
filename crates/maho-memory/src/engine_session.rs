@@ -105,6 +105,59 @@ pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
         .collect()
 }
 
+/// The session history of one `agent_settled`: read on first use, then shared by the facts,
+/// reflection and idle-dream steps of that settle instead of each reading it again.
+struct SettleHistory<R: FnMut() -> Vec<Value>> {
+    read: R,
+    entries: Option<Vec<Value>>,
+}
+
+impl<R: FnMut() -> Vec<Value>> SettleHistory<R> {
+    fn new(read: R) -> Self {
+        Self {
+            read,
+            entries: None,
+        }
+    }
+
+    /// A copy of the history, kept for the later steps.
+    fn snapshot(&mut self) -> Vec<Value> {
+        let Self { read, entries } = self;
+        entries.get_or_insert_with(read).clone()
+    }
+
+    /// The history itself; the next step reads it again unless it is [`Self::restore`]d.
+    fn take(&mut self) -> Vec<Value> {
+        self.entries.take().unwrap_or_else(&mut self.read)
+    }
+
+    fn restore(&mut self, entries: Vec<Value>) {
+        self.entries = Some(entries);
+    }
+}
+
+/// `reflection_lane::on_settled` on tokio's blocking pool, awaited: its journal rewrite and the
+/// scheduler lock (whose contended wait sleeps up to five seconds) stay off the runtime thread.
+/// A panic is raised again here; the entries come back for the settle's later steps.
+async fn settle_reflection(
+    state: Arc<SessionState>,
+    session: String,
+    entries: Vec<Value>,
+    sessions_dir: Option<PathBuf>,
+) -> (Result<Option<ReservationResult>, String>, Vec<Value>) {
+    crate::facts_lane::off_runtime(move || {
+        let settled = crate::reflection_lane::on_settled(
+            &state.store,
+            &state.config,
+            &session,
+            &entries,
+            sessions_dir.as_deref(),
+        );
+        (settled, entries)
+    })
+    .await
+}
+
 fn model_ref(model: &Model) -> String {
     format!("{}/{}", model.provider, model.id)
 }
@@ -771,6 +824,7 @@ impl Engine {
         ctx: &ExtensionContext,
         state: &Arc<SessionState>,
         trigger: &'static str,
+        entries: impl FnOnce() -> Vec<Value>,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
         // An extraction writes facts and agreements, so a recall-only session never starts one
         // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
@@ -782,7 +836,7 @@ impl Engine {
         }
         let model = self.facts_model(ctx, &state.config)?;
         let guard = RunningGuard::try_start(&state.store.identity)?;
-        let entries = entries_of(ctx);
+        let entries = entries();
         let session = ctx.session_manager.session_id().to_owned();
         let state = Arc::clone(state);
         let sender = self
@@ -812,7 +866,14 @@ impl Engine {
         }))
     }
 
-    fn idle_dream(&self, ctx: &ExtensionContext, state: &Arc<SessionState>) {
+    /// `generation` is the turn count when the settle began; `entries` the settle's history.
+    fn idle_dream(
+        &self,
+        ctx: &ExtensionContext,
+        state: &Arc<SessionState>,
+        generation: u64,
+        entries: impl FnOnce() -> Vec<Value>,
+    ) {
         let minutes = state.config.number("/dream/idle_minutes", 30);
         if minutes == 0
             || !state.config.flag("/reflection/enabled", true)
@@ -820,11 +881,10 @@ impl Engine {
         {
             return;
         }
-        let generation = state.turn_generation.load(Ordering::Relaxed);
         let state = Arc::clone(state);
         let session = ctx.session_manager.session_id().to_owned();
         let sessions_dir = ctx.session_manager.get_session_dir();
-        let entries = entries_of(ctx);
+        let entries = entries();
         let cwd = self.cwd.clone();
         let sender = self
             .sender
@@ -873,13 +933,20 @@ impl Engine {
     /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1);
     /// then the run cards and the footer status (`memory-surface.md` §1, §11). A recall-only session
     /// runs none of it (`session-policy.md` §4.6).
-    pub fn on_settled(&self, ctx: &ExtensionContext, sender: &maho_ext_api::ExtensionApi) {
+    ///
+    /// The three steps share one read of the session history, and the reflection step's journal
+    /// and scheduler-lock work runs on tokio's blocking pool while the settle awaits it.
+    pub async fn on_settled(&self, ctx: &ExtensionContext, sender: &maho_ext_api::ExtensionApi) {
         if !self.lanes_allowed() {
             return;
         }
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
             return;
         };
+        // Taken before the reflection await, so a turn started while it runs still cancels the
+        // idle dream this settle schedules.
+        let generation = state.turn_generation.load(Ordering::Relaxed);
+        let mut history = SettleHistory::new(|| entries_of(ctx));
         let debounce = state
             .config
             .number(
@@ -889,18 +956,22 @@ impl Engine {
             .max(1);
         if state.settles.fetch_add(1, Ordering::Relaxed) + 1 >= debounce {
             state.settles.store(0, Ordering::Relaxed);
-            let _detached = self.start_facts(ctx, &state, "settle");
+            let _detached = self.start_facts(ctx, &state, "settle", || history.snapshot());
         }
         if state.config.flag("/reflection/enabled", true) {
-            let entries = entries_of(ctx);
-            let sessions_dir = ctx.session_manager.get_session_dir();
-            match crate::reflection_lane::on_settled(
-                &state.store,
-                &state.config,
-                ctx.session_manager.session_id(),
-                &entries,
-                sessions_dir.as_deref(),
-            ) {
+            let (settled, entries) = settle_reflection(
+                Arc::clone(&state),
+                ctx.session_manager.session_id().to_owned(),
+                history.take(),
+                ctx.session_manager.get_session_dir(),
+            )
+            .await;
+            // An active run's launch card is appended to the session below; the idle dream then
+            // reads the history again so it sees that card, as before.
+            if !matches!(&settled, Ok(Some(result)) if result.status == "active") {
+                history.restore(entries);
+            }
+            match settled {
                 Ok(Some(result)) => {
                     self.note_launch(ctx, sender, &state, &result);
                     if result.status == "active" {
@@ -924,7 +995,7 @@ impl Engine {
                 facts_session: None,
             });
         }
-        self.idle_dream(ctx, &state);
+        self.idle_dream(ctx, &state, generation, || history.take());
         self.notice_runs(ctx, sender, &state);
         publish_status(ctx, &state.store);
     }
@@ -1080,7 +1151,7 @@ impl Engine {
     /// Start one facts extraction for the current session now; whether one started.
     pub fn start_facts_now(&self, ctx: &ExtensionContext) -> bool {
         self.cached(ctx.session_manager.session_id())
-            .and_then(|state| self.start_facts(ctx, &state, "retry"))
+            .and_then(|state| self.start_facts(ctx, &state, "retry", || entries_of(ctx)))
             .is_some()
     }
 
@@ -1816,5 +1887,86 @@ mod tests {
         assert_eq!(skills, store.paths.repo.join("skills"));
         assert!(skills.join("memory-discipline").join("SKILL.md").is_file());
         assert_eq!(skills_dir_of(dir.path(), "other-00000000"), None);
+    }
+
+    fn settle_state(dir: &Path, view: &Value) -> Arc<SessionState> {
+        let store = MemoryStore::new(dir, "proj-12345678");
+        store.open().expect("open");
+        Arc::new(SessionState {
+            config: EngineConfig::for_identity(view, &store.identity),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        })
+    }
+
+    /// Given two identical stores, when one settles inline and the other through the blocking
+    /// pool, then each settle reserves the same run (or none) and the entries come back as given.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reflection_settle_on_the_blocking_pool_matches_the_inline_one() {
+        let view = serde_json::json!({"memory": {"reflection": {"trigger": {"step_count": 1}}}});
+        let (inline_dir, pooled_dir) = (
+            tempfile::tempdir().expect("dir"),
+            tempfile::tempdir().expect("dir"),
+        );
+        let inline = settle_state(inline_dir.path(), &view);
+        let pooled = settle_state(pooled_dir.path(), &view);
+        let outline = |settled: Result<Option<ReservationResult>, String>| {
+            settled
+                .map(|reserved| reserved.map(|result| (result.status, result.run.request.trigger)))
+        };
+        let mut reserved = Vec::new();
+        for _ in 0..2 {
+            let expected = crate::reflection_lane::on_settled(
+                &inline.store,
+                &inline.config,
+                "s1",
+                &entries(),
+                None,
+            );
+            let (settled, returned) =
+                settle_reflection(Arc::clone(&pooled), "s1".to_owned(), entries(), None).await;
+            assert_eq!(returned, entries());
+            let settled = outline(settled);
+            assert_eq!(settled, outline(expected));
+            reserved.push(matches!(settled, Ok(Some(_))));
+        }
+        assert_eq!(
+            reserved,
+            [true, false],
+            "the first settle reserves, the second does not"
+        );
+    }
+
+    /// Given a step that panics on the blocking pool, when the settle awaits it, then the panic
+    /// reaches the settle as it would have inline.
+    #[tokio::test(flavor = "current_thread")]
+    #[should_panic(expected = "settle step failed")]
+    async fn a_panic_on_the_blocking_pool_is_raised_again_in_the_settle() {
+        crate::facts_lane::off_runtime::<()>(|| panic!("settle step failed")).await;
+    }
+
+    /// Given one settle's history, when its steps use it, then the session is read once, and read
+    /// again only after a step took it without handing it back.
+    #[test]
+    fn a_settle_reads_the_history_once_unless_a_step_kept_it() {
+        let mut reads = 0;
+        let mut history = SettleHistory::new(|| {
+            reads += 1;
+            entries()
+        });
+        assert_eq!(history.snapshot(), entries());
+        let taken = history.take();
+        assert_eq!(taken, entries());
+        history.restore(taken);
+        assert_eq!(history.take(), entries());
+        assert_eq!(history.take(), entries());
+        drop(history);
+        assert_eq!(reads, 2);
     }
 }
