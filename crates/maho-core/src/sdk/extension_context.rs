@@ -56,6 +56,14 @@ impl SessionManager for SessionView {
             })
         })
     }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut maho_ext_api::CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        (self.session)()?
+            .with_session_manager(|manager| manager.find_latest_custom_data(custom_type, pick))
+    }
     fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
         (self.session)().map(|session| {
             session.with_session_manager(|manager| manager.current_context().messages)

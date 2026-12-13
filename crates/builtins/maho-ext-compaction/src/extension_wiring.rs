@@ -1,4 +1,3 @@
-use crate::checkpoint_state::get_latest_checkpoint;
 use serde_json::{Value, json};
 pub fn resolved_settings(
     legacy: &maho_ext_api::CompactionSettings,
@@ -94,8 +93,9 @@ pub fn is_aborted_assistant_message(message: &Value) -> bool {
 pub fn is_required_compaction_fallback_reason(reason: &str) -> bool {
     matches!(reason, "manual" | "threshold" | "overflow")
 }
-pub fn recent_checkpoint(entries: &[Value], now: f64) -> Option<Value> {
-    let checkpoint = get_latest_checkpoint(entries)?;
+/// `checkpoint` (the `get_latest_checkpoint` pick) when it was taken within the last minute.
+pub fn recent_checkpoint(checkpoint: Option<Value>, now: f64) -> Option<Value> {
+    let checkpoint = checkpoint?;
     let timestamp = checkpoint.get("timestamp").and_then(Value::as_f64)?;
     if timestamp != 0.0 && now - timestamp <= 60000.0 {
         Some(checkpoint)
