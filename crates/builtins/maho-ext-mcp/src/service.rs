@@ -13,6 +13,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+/// Upstream `setMcpElicitationUiProvider`: the UI mid-call forms use, shared so a turn can point it
+/// at its session without the service lock.
+pub type McpElicitationUiCell = Arc<std::sync::Mutex<Option<Arc<dyn maho_ext_api::ExtensionUi>>>>;
 /// Upstream `getAuthTarget` result.
 pub struct McpAuthTarget {
     pub config: crate::config_schema::McpServerConfig,
@@ -157,7 +160,9 @@ pub struct McpService {
     interactive_auth_servers: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     policy_notices: Arc<crate::policy_notices::PolicyNotices>,
     policy_notice_event: Option<Arc<dyn Fn(serde_json::Value) + Send + Sync>>,
-    elicitation_ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
+    elicitation_ui: McpElicitationUiCell,
+    /// Upstream `#mcpInstructions`: the block the last refresh built.
+    mcp_instructions: crate::instructions::McpInstructionsHandle,
     /// service.ts: `declarer.context.mode !== "print" && declarer.context.mode !== "json"`.
     elicitation_enabled: bool,
     output_artifacts: Arc<crate::guard::output_guard::McpOutputArtifacts>,
@@ -521,7 +526,8 @@ impl McpService {
             interactive_auth_servers: Arc::default(),
             policy_notices: Default::default(),
             policy_notice_event: None,
-            elicitation_ui: None,
+            elicitation_ui: Arc::default(),
+            mcp_instructions: Arc::default(),
             elicitation_enabled: true,
             output_artifacts: Arc::new(Default::default()),
             registration: None,
@@ -574,8 +580,41 @@ impl McpService {
     pub fn set_policy_notice_event(&mut self, emit: Arc<dyn Fn(serde_json::Value) + Send + Sync>) {
         self.policy_notice_event = Some(emit);
     }
-    pub fn set_elicitation_ui(&mut self, ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>) {
-        self.elicitation_ui = ui;
+    pub fn set_elicitation_ui(&self, ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>) {
+        *self
+            .elicitation_ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = ui;
+    }
+    fn elicitation_ui(&self) -> Option<Arc<dyn maho_ext_api::ExtensionUi>> {
+        self.elicitation_ui
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+    /// The elicitation UI cell, for a turn that repoints it without taking the service lock.
+    pub fn elicitation_ui_cell(&self) -> McpElicitationUiCell {
+        self.elicitation_ui.clone()
+    }
+    /// Upstream `refreshMcpInstructionsForSession`: rebuild the session's instructions block and keep it
+    /// for a turn that finds the service lock held.
+    pub async fn refresh_mcp_instructions(&self) -> String {
+        let block = crate::instructions::refresh_mcp_instructions_for_session(self).await;
+        let credentials = self
+            .connections
+            .values()
+            .map(|connection| connection.credentials_current.clone())
+            .collect();
+        *self
+            .mcp_instructions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            crate::instructions::McpInstructionsCache::new(block.clone(), credentials);
+        block
+    }
+    /// The instructions block cell, readable without the service lock.
+    pub fn mcp_instructions_handle(&self) -> crate::instructions::McpInstructionsHandle {
+        self.mcp_instructions.clone()
     }
     /// Upstream `elicitationEnabled` from the declaring session's mode: print and json sessions withhold the
     /// elicitation capability entirely.
@@ -796,6 +835,8 @@ impl McpService {
         declarations: &[maho_ext_api::RegisteredMcpServerDeclaration],
     ) -> Result<(), McpServiceError> {
         let session_id = self.binding.session_id();
+        let ui = self.elicitation_ui();
+        let has_ui = ui.is_some();
         self.attach_session_with_options(McpAttachOptions {
             cwd,
             agent_dir,
@@ -804,8 +845,8 @@ impl McpService {
             declarations,
             mode: self.session_mode,
             session_id: session_id.as_deref(),
-            ui: self.elicitation_ui.clone(),
-            has_ui: self.elicitation_ui.is_some(),
+            ui,
+            has_ui,
             extension_connects_mcp_servers: false,
         })
         .await
@@ -1054,7 +1095,7 @@ impl McpService {
                     declared: server.config.as_ref(),
                     agent_dir,
                     env: Some(env.clone()),
-                    elicitation_ui: self.elicitation_ui.clone(),
+                    elicitation_ui: self.elicitation_ui(),
                     elicitation_enabled: self.elicitation_enabled,
                 },
                 &cwd.to_string_lossy(),
@@ -1089,9 +1130,7 @@ impl McpService {
             }
             {
                 let mut entry = connection.entry.lock().await;
-                entry
-                    .connection
-                    .set_elicitation_ui(self.elicitation_ui.clone());
+                entry.connection.set_elicitation_ui(self.elicitation_ui());
                 entry.artifacts = Some(self.output_artifacts.clone());
                 // A server that declares references re-reads them for every transport; a changed snapshot
                 // re-keys the whole sync (service.ts generationChanged), never reusing the stale identity.
@@ -1414,7 +1453,7 @@ impl McpService {
                     self.project_trusted,
                     &self.session_env,
                     (
-                        self.elicitation_ui.clone(),
+                        self.elicitation_ui(),
                         self.policy_notices.clone(),
                         self.policy_notice_event.clone(),
                     ),
@@ -1649,6 +1688,9 @@ impl McpService {
             let session_id = self.binding.session_id();
             let _ = self.capture_wire_status(session_id.as_deref(), None).await;
         }
+        // service.ts: the block was captured before a raced server connected; rebuild it so the next
+        // turn carries that server's instructions.
+        self.refresh_mcp_instructions().await;
         // Upstream `for (const listener of this.#registrationListeners) listener()`.
         self.registration_events
             .send_modify(|generation| *generation += 1);

@@ -310,6 +310,51 @@ async fn direct_before_agent_start_retries_after_attach_failure() {
 }
 
 #[tokio::test]
+async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().into();
+    ctx.agent_dir = root.path().into();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+        prompt: "hello".into(),
+        trigger: "prompt".into(),
+        preview: false,
+        images: None,
+        system_prompt: "base".into(),
+        system_prompt_options: BuildSystemPromptOptions::default(),
+    });
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn attaches");
+
+    // A deferred registration or tools-changed refresh holds the service lock across its awaits; the
+    // next turn composes the known instructions instead of waiting for it (upstream index.ts).
+    let held = service.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        handler(&mut before, &ctx),
+    )
+    .await
+    .expect("the turn must not wait for the held service lock")
+    .expect("the turn composes its prompt");
+    drop(held);
+}
+
+#[tokio::test]
 async fn session_start_registers_direct_mode_mcp_tools_into_the_real_session() {
     use maho_ai::providers::faux::{
         FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,

@@ -38,6 +38,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
         service.restrict_to_builtin_servers();
     }
     let subscriptions = service.wire_status_subscriptions();
+    let elicitation_ui = service.elicitation_ui_cell();
+    let mcp_instructions = service.mcp_instructions_handle();
+    let session_binding = service.session_binding();
     let service = Arc::new(tokio::sync::Mutex::new(service));
     let publish_events = api.events.clone();
     let attached_session_ids: Arc<Mutex<BTreeSet<String>>> = Arc::default();
@@ -419,6 +422,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let before_search = tool_search;
         let before_binding = binding;
         let before_reveal = skill_reveal;
+        let before_elicitation = elicitation_ui;
+        let before_instructions = mcp_instructions;
+        let before_session_binding = session_binding;
         api.on_with_options(
             EventKind::BeforeAgentStart,
             Arc::new(move |event, ctx| {
@@ -432,6 +438,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let tool_search = before_search.clone();
                 let binding = before_binding.clone();
                 let reveal = before_reveal.clone();
+                let elicitation_ui = before_elicitation.clone();
+                let instructions = before_instructions.clone();
+                let session_binding = before_session_binding.clone();
                 Box::pin(async move {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
@@ -504,13 +513,16 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         return Err(error);
                     }
                     if !event.preview {
-                        let mut service_guard = service.lock().await;
-                        service_guard.set_elicitation_ui(if ctx.has_ui {
+                        // Upstream `setMcpElicitationUiProvider` and `bindMcpMrtrPresentation` are plain
+                        // setters: neither waits behind a registration holding the service lock.
+                        *elicitation_ui
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = if ctx.has_ui {
                             Some(ctx.ui.clone())
                         } else {
                             None
-                        });
-                        service_guard.bind_mcp_mrtr_presentation_for(&ctx.ui, Some(&session_id));
+                        };
+                        session_binding.bind_presentation_for(&ctx.ui, Some(&session_id));
                         if !event.system_prompt_options.skills.is_empty() {
                             let skills = event
                                 .system_prompt_options
@@ -558,7 +570,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             let mut warnings = declarations.warnings.clone();
                             if !declarations.servers.is_empty() {
                                 warnings.extend(
-                                    service_guard
+                                    service
+                                        .lock()
+                                        .await
                                         .attach_skill_mcp_servers(&declarations)
                                         .await
                                         .map_err(|error| {
@@ -569,10 +583,23 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             publish_skill_warnings(&events, &warnings);
                         }
                     }
-                    let service_guard = service.lock().await;
-                    let block =
-                        crate::instructions::refresh_mcp_instructions_for_session(&service_guard)
-                            .await;
+                    // Upstream composes the known instructions: a registration or tools-changed refresh
+                    // holding the service lock updates the block for the next turn instead of gating
+                    // this request.
+                    // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port
+                    // rebuilds it per turn, so it still does when the lock is free and reads the kept block
+                    // only while a registration holds the lock.
+                    let known = match service.try_lock() {
+                        Ok(service) => Some(service.refresh_mcp_instructions().await),
+                        Err(_) => instructions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .current(),
+                    };
+                    let block = match known {
+                        Some(block) => block,
+                        None => service.lock().await.refresh_mcp_instructions().await,
+                    };
                     Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                         system_prompt_parts: None,
                         message: None,
@@ -653,6 +680,8 @@ async fn attach_context(
     *binding
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service.session_binding());
+    // index.ts `attach`: `refreshMcpInstructionsForSession(service)` once the attach settles.
+    service.refresh_mcp_instructions().await;
     Ok(())
 }
 

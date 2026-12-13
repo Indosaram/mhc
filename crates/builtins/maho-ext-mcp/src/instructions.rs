@@ -1,3 +1,26 @@
+/// Upstream `McpService#mcpInstructions` with the credential checks `getMcpInstructions` runs on read.
+#[derive(Default)]
+pub struct McpInstructionsCache {
+    block: String,
+    credentials: Vec<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+pub type McpInstructionsHandle = std::sync::Arc<std::sync::Mutex<McpInstructionsCache>>;
+impl McpInstructionsCache {
+    pub fn new(
+        block: String,
+        credentials: Vec<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Self {
+        Self { block, credentials }
+    }
+    /// Upstream `getMcpInstructions`: the known block, or `None` when a connection's credentials
+    /// went stale and the block must be rebuilt first.
+    pub fn current(&self) -> Option<String> {
+        self.credentials
+            .iter()
+            .all(|current| current())
+            .then(|| self.block.clone())
+    }
+}
 pub fn inject_mcp_instructions(instructions: &str, system_prompt: &str) -> Option<String> {
     if instructions.is_empty() || system_prompt.contains(instructions) {
         None
