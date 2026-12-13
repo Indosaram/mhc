@@ -20,6 +20,8 @@ pub struct SettingsSnapshot {
     global: Settings,
     project: Settings,
     merged: Settings,
+    global_load_error: Option<String>,
+    project_load_error: Option<String>,
 }
 
 impl SettingsSnapshot {
@@ -33,6 +35,16 @@ impl SettingsSnapshot {
 
     pub fn get_project(&self) -> &Settings {
         &self.project
+    }
+
+    /// Same as `SettingsManager::global_settings_load_error`.
+    pub fn global_settings_load_error(&self) -> Option<&str> {
+        self.global_load_error.as_deref()
+    }
+
+    /// Same as `SettingsManager::project_settings_load_error`.
+    pub fn project_settings_load_error(&self) -> Option<&str> {
+        self.project_load_error.as_deref()
     }
 
     /// Same as `SettingsManager::get_todo_first_turn_plan`.
@@ -144,9 +156,13 @@ pub fn load_settings_snapshot(
         global: manager.get_global().clone(),
         project: manager.get_project().clone(),
         merged: manager.get().clone(),
+        global_load_error: manager.global_settings_load_error().map(str::to_owned),
+        project_load_error: manager.project_settings_load_error().map(str::to_owned),
     });
+    // A failed load is never kept: a lock or read error need not recur with unchanged stamps.
+    let loaded = snapshot.global_load_error.is_none() && snapshot.project_load_error.is_none();
     let mut cache = SNAPSHOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    match stamps.filter(|stamps| settled(stamps, started)) {
+    match stamps.filter(|stamps| loaded && settled(stamps, started)) {
         Some(stamps) => {
             cache.insert(key, (stamps, Arc::clone(&snapshot)));
         }
@@ -207,6 +223,27 @@ mod tests {
         let untrusted = load_settings_snapshot(&cwd, &agent, &home, false);
         assert!(untrusted.get_project().is_empty());
         assert_eq!(untrusted.get_todo_first_turn_plan(), "force");
+    }
+
+    #[test]
+    fn a_failed_load_reports_its_error_and_is_not_kept() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().to_string_lossy().into_owned();
+        write_aged(&tmp.path().join("settings.json"), "{ not json }", 60);
+        let first = load_settings_snapshot(&agent, &agent, &agent, false);
+        let fresh = SettingsManager::create(&agent, &agent, &agent, false);
+        assert!(first.global_settings_load_error().is_some());
+        assert_eq!(
+            first.global_settings_load_error(),
+            fresh.global_settings_load_error()
+        );
+        assert_eq!(
+            first.project_settings_load_error(),
+            fresh.project_settings_load_error()
+        );
+        assert_eq!(first.get(), fresh.get());
+        let second = load_settings_snapshot(&agent, &agent, &agent, false);
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     #[test]
