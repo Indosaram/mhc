@@ -41,6 +41,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     let elicitation_ui = service.elicitation_ui_cell();
     let mcp_instructions = service.mcp_instructions_handle();
     let session_binding = service.session_binding();
+    let background_cancel = service.background_cancel();
     let service = Arc::new(tokio::sync::Mutex::new(service));
     let publish_events = api.events.clone();
     let attached_session_ids: Arc<Mutex<BTreeSet<String>>> = Arc::default();
@@ -393,6 +394,9 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 ) {
                     task.abort();
                 }
+                // A late connect's catalog refresh or registration holds the service lock across a
+                // server round trip; the dispose below would otherwise queue behind it.
+                background_cancel.cancel_all();
                 let service = shutdown.clone();
                 Box::pin(async move {
                     service

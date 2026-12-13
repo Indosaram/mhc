@@ -121,3 +121,33 @@ async fn disabled_and_superseded_attempts_are_not_current() {
         connection.generation()
     ));
 }
+#[tokio::test]
+async fn shutdown_cancel_releases_a_refresh_waiting_on_the_service_lock() {
+    let cancel = McpBackgroundCancel::default();
+    let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let (locked_send, locked) = tokio::sync::oneshot::channel();
+    let held = lock.clone();
+    let refresh = tokio::spawn(cancel.cancellable(async move {
+        let _guard = held.lock().await;
+        locked_send.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    locked.await.unwrap();
+    // Created before the shutdown, first polled after it: must not run.
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let late = {
+        let ran = ran.clone();
+        cancel.cancellable(async move { ran.store(true, std::sync::atomic::Ordering::SeqCst) })
+    };
+    cancel.cancel_all();
+    assert_eq!(refresh.await.unwrap(), None);
+    assert_eq!(late.await, None);
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("the cancelled refresh released the service lock"),
+    );
+    // Work created after the shutdown still runs (a later session re-attaches the service).
+    assert_eq!(cancel.cancellable(async { 7 }).await, Some(7));
+}

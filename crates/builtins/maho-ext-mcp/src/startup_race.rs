@@ -316,6 +316,38 @@ impl McpDeferredAttach {
             .clear();
     }
 }
+/// Session-shutdown cancel for the background catalog refreshes and late registrations. Each holds
+/// the service lock across a server round trip, and the shutdown's dispose queued behind that lock,
+/// so a `/new` right after a late connect waited for the whole refresh. Upstream disposes without
+/// waiting for them (its service has no lock); the shutdown cancels them before it takes the lock.
+#[derive(Clone)]
+pub struct McpBackgroundCancel(std::sync::Arc<tokio::sync::watch::Sender<u64>>);
+impl Default for McpBackgroundCancel {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(tokio::sync::watch::channel(0).0))
+    }
+}
+impl McpBackgroundCancel {
+    /// Cancels every `cancellable` future created before this call.
+    pub fn cancel_all(&self) {
+        self.0.send_modify(|generation| *generation += 1);
+    }
+    /// `work`, or `None` when `cancel_all` runs before it finishes. The cancel point is fixed
+    /// here, at creation, so a future first polled after a shutdown does not run.
+    pub fn cancellable<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        let mut generation = self.0.subscribe();
+        async move {
+            tokio::select! {
+                biased;
+                _ = generation.changed() => None,
+                output = work => Some(output),
+            }
+        }
+    }
+}
 pub fn resolve_mcp_startup_timeout_ms(configured: Option<f64>, environment: Option<&str>) -> f64 {
     if let Some(raw) = environment.map(str::trim).filter(|raw| !raw.is_empty()) {
         let parsed = if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
