@@ -19693,3 +19693,129 @@ async fn prompt_size_prefix_request_does_not_hold_extension_runner_lock_across_a
         .expect("prefix task completes");
     session.dispose().await;
 }
+
+/// `resume_parked_engine_wakes` counts the parked engine wakes before reading the pause and reads it
+/// from the branch tail back to the entry that decides it. It drains exactly when the old check over
+/// the whole `current_branch()` did, with and without a parked wake, on a plain and a trimmed mirror.
+#[test]
+fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
+    fn apply(manager: &mut SessionManager, markers: &str) {
+        for marker in markers.chars() {
+            match marker {
+                'P' => {
+                    manager.append_custom(
+                        crate::engine_paused::ENGINE_PAUSED_ENTRY_TYPE,
+                        Some(json!({ "at": 1 })),
+                    );
+                }
+                'S' => {
+                    manager.append_custom(
+                        crate::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE,
+                        Some(json!({ "customType": "goal-continuation" })),
+                    );
+                }
+                'U' => {
+                    manager
+                        .append_message(json!({ "role": "user", "content": "go", "timestamp": 1 }));
+                }
+                'A' => {
+                    manager.append_message(
+                        json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                    );
+                }
+                'R' => {
+                    manager.append_custom_message("session-resumed", json!("resume"), false, None);
+                }
+                'W' => {
+                    manager.append_custom_message("goal-continuation", json!("wake"), false, None);
+                }
+                'O' => {
+                    manager.append_custom("todo-state", Some(json!({})));
+                }
+                other => unreachable!("marker {other}"),
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let cases = [
+        "", "P", "PS", "PU", "PR", "PW", "POA", "SPWO", "UPSA", "PUP", "RP", "PSP", "WOA",
+    ];
+    let mut outcomes = std::collections::BTreeSet::new();
+    for trimmed in [false, true] {
+        for markers in cases {
+            // None: nothing parked; a user-directed wake is not counted as parked; an engine wake is.
+            for (queued, parked) in [
+                (None, 0),
+                (Some("session-resumed"), 0),
+                (Some("goal-continuation"), 1),
+            ] {
+                let mut manager = if trimmed {
+                    let mut manager = SessionManager::create(&dir, Some(&dir), None);
+                    let old = manager.append_message(
+                        json!({ "role": "user", "content": "old", "timestamp": 1 }),
+                    );
+                    manager.append_message(
+                        json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+                    );
+                    let kept = manager.append_message(
+                        json!({ "role": "user", "content": "kept", "timestamp": 2 }),
+                    );
+                    manager.append_compaction(
+                        "digest",
+                        kept["id"].as_str().expect("kept id"),
+                        10,
+                        None,
+                        None,
+                        None,
+                    );
+                    assert!(
+                        !manager.contains_entry(old["id"].as_str().expect("old id")),
+                        "the compaction trims the mirror"
+                    );
+                    manager
+                } else {
+                    let mut manager = SessionManager::in_memory("/tmp", None, None);
+                    manager
+                        .append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+                    manager
+                };
+                apply(&mut manager, markers);
+                let session = test_session_with_manager(manager);
+                if let Some(custom_type) = queued {
+                    session.agent.follow_up(AgentMessage::Custom(
+                        maho_agent::types::CustomAgentMessage::Custom(
+                            maho_agent::harness::messages::CustomMessage {
+                                role: "custom".into(),
+                                custom_type: custom_type.into(),
+                                content: maho_agent::harness::messages::CustomMessageContent::Text(
+                                    "wake".into(),
+                                ),
+                                display: false,
+                                details: None,
+                                timestamp: 0,
+                            },
+                        ),
+                    ));
+                }
+                // The check as it was: the whole materialized branch, before the parked count.
+                let old = !(session.is_streaming()
+                    || session.requires_human_continuation()
+                    || session.agent_run_active.load(Ordering::SeqCst)
+                    || lock(&session.engine_turn_hold).held()
+                    || crate::engine_paused::engine_pause_since_last_turn(
+                        &session.with_session_manager(|manager| manager.current_branch()),
+                    ))
+                    && parked != 0;
+                assert_eq!(
+                    session.parked_engine_wakes_due(),
+                    old,
+                    "trimmed {trimmed}, markers {markers:?}, queued {queued:?}"
+                );
+                outcomes.insert((parked, old));
+            }
+        }
+    }
+    // Both answers occur with a parked wake, so the comparison is not vacuous.
+    assert!(outcomes.contains(&(1, true)) && outcomes.contains(&(1, false)));
+}

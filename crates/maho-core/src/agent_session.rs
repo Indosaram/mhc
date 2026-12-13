@@ -18426,16 +18426,39 @@ impl AgentSession {
     /// until some later turn ended. The replacement is live now: drain it through the ordinary
     /// continuation, which is also what a completed compaction does for its own queued work.
     fn resume_parked_engine_wakes(&self) {
+        if !self.parked_engine_wakes_due() {
+            return;
+        }
+        let session = self.clone();
+        let generation = self.user_abort_generation.load(Ordering::SeqCst);
+        let guard = self.work_barrier.begin();
+        self.spawn_session_task(async move {
+            if let Err(error) = session.continue_session_internal(Some(generation)).await {
+                session.emit(AgentSessionEvent::ContinuationError {
+                    error_message: error,
+                });
+            }
+            drop(guard);
+        });
+    }
+
+    /// Whether `resume_parked_engine_wakes` drains: the session is idle and unheld, an engine wake is
+    /// parked, and no pause stands since the latest turn.
+    // PERF-DIVERGENCE(senpi engine-paused.ts engineHasPausedSinceLastTurn): the pause check used to
+    // materialize the whole branch under the session lock before the parked count, on every /new,
+    // /resume and /reload, although nothing is usually parked. It now runs only when a wake is parked
+    // and reads the branch tail back to the entry that decides the scan (`ends_engine_pause_scan`).
+    fn parked_engine_wakes_due(&self) -> bool {
         if self.is_streaming()
             || self.requires_human_continuation()
             || self.agent_run_active.load(Ordering::SeqCst)
             || lock(&self.engine_turn_hold).held()
-            || crate::engine_paused::engine_pause_since_last_turn(
-                &self.with_session_manager(|manager| manager.current_branch()),
-            )
         {
-            return;
+            return false;
         }
+        // The pause read used to run here through `with_session_manager`, which flushes the session
+        // recoveries an append queued; keep that flush here so skipping the read emits the same events.
+        self.emit_pending_session_recoveries();
         // Only engine wakes parked by a refused admission are drained here. A queued person message
         // keeps its own delivery path, and a wake its source still holds belongs in notice custody.
         let parked = self
@@ -18456,19 +18479,11 @@ impl AgentSession {
             })
             .count();
         if parked == 0 {
-            return;
+            return false;
         }
-        let session = self.clone();
-        let generation = self.user_abort_generation.load(Ordering::SeqCst);
-        let guard = self.work_barrier.begin();
-        self.spawn_session_task(async move {
-            if let Err(error) = session.continue_session_internal(Some(generation)).await {
-                session.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error,
-                });
-            }
-            drop(guard);
-        });
+        let (_, tail) = lock(&self.session_manager)
+            .current_branch_tail(0, &mut crate::engine_paused::ends_engine_pause_scan);
+        !crate::engine_paused::engine_pause_since_last_turn(&tail)
     }
 
     /// Rebinds how `reload`/session replacement recreate the bound extension runner (the CLI
