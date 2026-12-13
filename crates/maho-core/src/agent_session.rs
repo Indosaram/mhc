@@ -1186,6 +1186,13 @@ fn assistant_context_tokens(message: &AgentMessage) -> Option<u64> {
     Some(crate::compaction::calculate_context_tokens(&usage))
 }
 
+/// What an idle release read when it began: the park generation and the open session. The park
+/// and spill run only while both still hold.
+struct IdleReleaseStart {
+    park_generation: u64,
+    session_id: String,
+}
+
 /// A tokenized copy of the runtime transcript, valid only while the agent transcript is still at
 /// `revision`. The fingerprints are those of its newest message before and after tokenizing.
 struct IdleRelease {
@@ -15966,18 +15973,22 @@ impl AgentSession {
     /// re-materialization. senpi also drops the session manager's memoized materialized views here;
     /// the native `SessionManager` keeps none (every view re-materializes from the store).
     fn release_idle_runtime_messages(&self) {
-        let park_generation = self.begin_idle_release();
-        if let Some(release) = self.prepare_idle_release() {
-            self.commit_idle_release(park_generation, release);
+        let start = self.begin_idle_release();
+        if let Some(release) = self.prepare_idle_release(&start, false) {
+            self.commit_idle_release(start.park_generation, release);
         }
         maho_tool_child::allocator::reclaim_unused_heap();
     }
 
     /// The first step of every idle release: forget the settled run's abort provenance and read the
-    /// park generation the commit is checked against.
-    fn begin_idle_release(&self) -> u64 {
+    /// park generation and the session the release is checked against.
+    fn begin_idle_release(&self) -> IdleReleaseStart {
         self.state().abort_provenance = Default::default();
-        *lock(&self.idle_park_generation)
+        let park_generation = *lock(&self.idle_park_generation);
+        IdleReleaseStart {
+            park_generation,
+            session_id: self.with_session_manager(|manager| manager.session_id().to_owned()),
+        }
     }
 
     /// The rest of `release_idle_runtime_messages` after `begin_idle_release`, with the park, spill
@@ -15987,17 +15998,20 @@ impl AgentSession {
     /// on the run-settlement path they used to hold the interactive thread. The commit stays on the
     /// caller's thread, and is dropped when `still_idle` no longer holds once the blocking task is
     /// back: a run that started meanwhile owns the transcript. The park generation and the
-    /// transcript revision guard the commit exactly as in the inline release.
+    /// transcript revision guard the commit exactly as in the inline release. The walk itself is
+    /// skipped once a run started, a park moved the generation, or another session opened.
     // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream releases
     // inline before emitting agent_idle; the port does the walk off the interactive thread and
     // commits it only if the transcript is still the one it read.
     async fn release_idle_runtime_messages_offloaded(
         &self,
-        park_generation: u64,
+        start: IdleReleaseStart,
         still_idle: impl Fn() -> bool,
     ) {
         let session = self.clone();
-        let prepared = tokio::task::spawn_blocking(move || session.prepare_idle_release()).await;
+        let park_generation = start.park_generation;
+        let prepared =
+            tokio::task::spawn_blocking(move || session.prepare_idle_release(&start, true)).await;
         match prepared {
             Ok(Some(release)) if still_idle() => self.commit_idle_release(park_generation, release),
             Ok(_) => {}
@@ -16016,21 +16030,40 @@ impl AgentSession {
     /// runtime transcript. `None` when nothing was ever spilled, so tokenizing would free nothing,
     /// or when the session closed or moved to another one while the copy was tokenized.
     ///
+    /// Nothing is parked or spilled unless the session `start` read is still open and no park
+    /// moved its generation since; with `after_run`, also only while no agent run is active. Run
+    /// on the blocking pool after `agent_idle`, the walk can start after the next prompt, a
+    /// `/new` or a `/resume`, and parking then would tokenize the live run's mirror or the newly
+    /// opened session under the lock the UI reads every frame. The inline callers (child park,
+    /// session rebuild) pass `after_run = false`: a rebuild may run inside a run.
+    ///
     /// The copy is tokenized into a private staging store, and its strings reach the session's
     /// store and blob directory under the session manager lock, only while the session that was
     /// read is still the open one. Run on the blocking pool, the walk can overlap a dispose or a
     /// session switch, which clear that store and remove its directory; writing into either
     /// afterwards would leave another session's strings behind. Inline, the checks always pass.
-    fn prepare_idle_release(&self) -> Option<IdleRelease> {
-        let (session_id, store) = self.with_session_manager_mut(|manager| {
-            if self.lifecycle_disposed.load(Ordering::SeqCst) {
-                return None;
-            }
-            let _ = manager.park_idle_memory();
-            let store = manager.resident_store().clone();
-            store.spill_resident();
-            (store.stats().evicted_count > 0).then(|| (manager.session_id().to_owned(), store))
-        })?;
+    fn prepare_idle_release(
+        &self,
+        start: &IdleReleaseStart,
+        after_run: bool,
+    ) -> Option<IdleRelease> {
+        let store = {
+            // The lock order of `park_idle_child_memory`: the park generation, then the manager.
+            let generation = lock(&self.idle_park_generation);
+            self.with_session_manager_mut(|manager| {
+                if self.lifecycle_disposed.load(Ordering::SeqCst)
+                    || manager.session_id() != start.session_id
+                    || *generation != start.park_generation
+                    || (after_run && self.agent_run_active.load(Ordering::SeqCst))
+                {
+                    return None;
+                }
+                let _ = manager.park_idle_memory();
+                let store = manager.resident_store().clone();
+                store.spill_resident();
+                (store.stats().evicted_count > 0).then_some(store)
+            })
+        }?;
         let (revision, snapshot) = self
             .agent
             .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
@@ -16046,7 +16079,8 @@ impl AgentSession {
             .map(|message| externalize_idle_message(&staging, message))
             .collect();
         let installed = self.with_session_manager(|manager| {
-            if self.lifecycle_disposed.load(Ordering::SeqCst) || manager.session_id() != session_id
+            if self.lifecycle_disposed.load(Ordering::SeqCst)
+                || manager.session_id() != start.session_id
             {
                 return false;
             }
@@ -19130,7 +19164,7 @@ impl AgentSession {
                 session.audit_queued_custom_receipts(
                     "custom message left pending queue without being appended",
                 );
-                let park_generation = session.begin_idle_release();
+                let start = session.begin_idle_release();
                 // senpi `_emitAgentIdleAfterDeferredTurns`: the run settled idle; its deadline is over.
                 if let Some(tracker) = session.deadline_tracker.get() {
                     tracker.disarm();
@@ -19140,7 +19174,7 @@ impl AgentSession {
                 // pool, so agent_idle goes first: listeners see the same event order whatever starts
                 // while the release runs, and a run that does start makes it discard its result.
                 session
-                    .release_idle_runtime_messages_offloaded(park_generation, || {
+                    .release_idle_runtime_messages_offloaded(start, || {
                         session.settled_idle(runtime_generation, epoch)
                     })
                     .await;

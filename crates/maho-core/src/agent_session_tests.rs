@@ -3555,9 +3555,9 @@ async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
     let large = "o".repeat(40 * 1024);
     let session = session_with_a_spilled_transcript(&dir, &large);
 
-    let park_generation = session.begin_idle_release();
+    let start = session.begin_idle_release();
     session
-        .release_idle_runtime_messages_offloaded(park_generation, || true)
+        .release_idle_runtime_messages_offloaded(start, || true)
         .await;
 
     assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
@@ -3575,9 +3575,9 @@ async fn offloaded_idle_release_is_discarded_once_the_session_is_no_longer_idle(
     let large = "r".repeat(40 * 1024);
     let session = session_with_a_spilled_transcript(&dir, &large);
 
-    let park_generation = session.begin_idle_release();
+    let start = session.begin_idle_release();
     session
-        .release_idle_runtime_messages_offloaded(park_generation, || false)
+        .release_idle_runtime_messages_offloaded(start, || false)
         .await;
 
     assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
@@ -3600,13 +3600,65 @@ async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanw
         }));
     });
 
-    let park_generation = session.begin_idle_release();
+    let start = session.begin_idle_release();
     session
-        .release_idle_runtime_messages_offloaded(park_generation, || true)
+        .release_idle_runtime_messages_offloaded(start, || true)
         .await;
 
     assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
     assert_eq!(raw_first_user_text(&session), "moved on");
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_parks_nothing_once_a_run_started_or_a_park_moved_the_generation() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "p".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    // A resident string only a spill would move to the blob directory.
+    store.externalize_string(&"f".repeat(40 * 1024));
+    let resident = store.stats();
+    assert!(resident.blob_bytes > 0);
+
+    // The next prompt starts a run between the release's begin and its walk.
+    let start = session.begin_idle_release();
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(
+        store.stats().blob_bytes,
+        resident.blob_bytes,
+        "a release after a run started must not spill"
+    );
+    assert_eq!(store.stats().evicted_count, resident.evicted_count);
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+    session.agent_run_active.store(false, Ordering::SeqCst);
+
+    // A park moves the generation between the release's begin and its walk.
+    let start = session.begin_idle_release();
+    *lock(&session.idle_park_generation) += 1;
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(
+        store.stats().blob_bytes,
+        resident.blob_bytes,
+        "a release after a park must not spill"
+    );
+    assert_eq!(store.stats().evicted_count, resident.evicted_count);
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+
+    // Control: with both guards holding, the same release spills and tokenizes.
+    let start = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(start, || true)
+        .await;
+    assert_eq!(store.stats().blob_bytes, 0);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
 }
 
 #[test]
