@@ -885,10 +885,14 @@ impl MemoryExtension {
                     let engine = Arc::clone(&settle_engine);
                     let sender = Arc::clone(&settle_sender);
                     Box::pin(async move {
+                        let session = ctx.session_manager.session_id().to_owned();
                         engine.on_settled(ctx, &sender).await;
+                        // A session replaced while the settle awaited gets no advisor delivery.
+                        if !crate::engine_session::context_live(ctx) {
+                            return Ok(EventResult::None);
+                        }
                         let advisor = engine.advisor();
-                        if let Some(delivery) = advisor.on_settled(ctx.session_manager.session_id())
-                        {
+                        if let Some(delivery) = advisor.on_settled(&session) {
                             send_delivery(&advisor, &sender, &delivery);
                         }
                         Ok(EventResult::None)

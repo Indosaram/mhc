@@ -158,6 +158,14 @@ async fn settle_reflection(
     .await
 }
 
+/// Whether `ctx` still belongs to the active extension runtime. Checking does not panic, unlike
+/// the session calls on a retired context; a context without bound actions is always live.
+pub(crate) fn context_live(ctx: &ExtensionContext) -> bool {
+    ctx.session_manager
+        .extension_context_actions()
+        .is_none_or(|actions| actions.assert_active().is_ok())
+}
+
 fn model_ref(model: &Model) -> String {
     format!("{}/{}", model.provider, model.id)
 }
@@ -946,6 +954,10 @@ impl Engine {
         // Taken before the reflection await, so a turn started while it runs still cancels the
         // idle dream this settle schedules.
         let generation = state.turn_generation.load(Ordering::Relaxed);
+        let session = ctx.session_manager.session_id().to_owned();
+        // A session replacement or reload during the reflection await retires `ctx`, after which
+        // its session calls panic; until then it is live.
+        let mut live = true;
         let mut history = SettleHistory::new(|| entries_of(ctx));
         let debounce = state
             .config
@@ -961,11 +973,12 @@ impl Engine {
         if state.config.flag("/reflection/enabled", true) {
             let (settled, entries) = settle_reflection(
                 Arc::clone(&state),
-                ctx.session_manager.session_id().to_owned(),
+                session.clone(),
                 history.take(),
                 ctx.session_manager.get_session_dir(),
             )
             .await;
+            live = context_live(ctx);
             // An active run's launch card is appended to the session below; the idle dream then
             // reads the history again so it sees that card, as before.
             if !matches!(&settled, Ok(Some(result)) if result.status == "active") {
@@ -973,7 +986,9 @@ impl Engine {
             }
             match settled {
                 Ok(Some(result)) => {
-                    self.note_launch(ctx, sender, &state, &result);
+                    // The reservation is on disk either way, so its runner starts even when the
+                    // session is gone; only the launch card needs the live session.
+                    self.note_launch(live.then_some(sender), &session, &state, &result);
                     if result.status == "active" {
                         launch_detached(&LaneLaunch {
                             identity: state.store.identity.clone(),
@@ -994,6 +1009,10 @@ impl Engine {
                 cwd: self.cwd.clone(),
                 facts_session: None,
             });
+        }
+        // The idle dream, run cards and footer belong to a session that was replaced meanwhile.
+        if !live {
+            return;
         }
         self.idle_dream(ctx, &state, generation, || history.take());
         self.notice_runs(ctx, sender, &state);
@@ -1264,7 +1283,7 @@ impl Engine {
         };
         let kind = if dream { "Dream" } else { "Reflection" };
         let result = reserved.map_err(|error| format!("Memory: {error}"))?;
-        self.note_launch(ctx, sender, &state, &result);
+        self.note_launch(Some(sender), session, &state, &result);
         let described = crate::run_scope::describe(&selection);
         let scope_text = if described.is_empty() {
             String::new()
@@ -1289,11 +1308,12 @@ impl Engine {
         }
     }
 
-    /// Track a reserved run for its completion card; an active run also gets its launch card.
+    /// Track a reserved run for its completion card; an active run also gets its launch card in
+    /// `session`, unless `sender` is `None` because that session was replaced.
     fn note_launch(
         &self,
-        ctx: &ExtensionContext,
-        sender: &maho_ext_api::ExtensionApi,
+        sender: Option<&maho_ext_api::ExtensionApi>,
+        session: &str,
         state: &Arc<SessionState>,
         result: &ReservationResult,
     ) {
@@ -1302,8 +1322,10 @@ impl Engine {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .launched(&result.run.run_id);
-        if result.status == "active" {
-            let (kind, data) = launch_card(state, ctx.session_manager.session_id(), result);
+        if let Some(sender) = sender
+            && result.status == "active"
+        {
+            let (kind, data) = launch_card(state, session, result);
             append_card(sender, kind, data);
         }
     }
