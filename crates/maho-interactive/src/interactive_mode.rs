@@ -384,9 +384,7 @@ impl PendingWrite {
                     });
                 };
                 write.persist()?;
-                session.with_settings_manager_mut(|settings| {
-                    settings.apply_set(SettingsScope::Global, &values)
-                });
+                session.with_settings_manager_mut(|settings| settings.apply_write(&write));
                 Ok(())
             }),
             settle: Box::new(settle),
