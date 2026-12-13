@@ -121,6 +121,12 @@ impl maho_ext_api::Extension for CompactionExtension {
                                 job.cancel().await;
                             }
                         }
+                        // Outside the post-compaction window the result is None whatever the lane says;
+                        // only the lane's cwd error can still surface, so skip the settings read.
+                        if degradation.lock().await.post_compaction_turns_remaining == 0 {
+                            lane_policy::live_lane_session_cwd_check(context)?;
+                            return Ok(maho_ext_api::EventResult::None);
+                        }
                         if lane_policy::live_disables_senpi_compaction(&lane, context)? {
                             return Ok(maho_ext_api::EventResult::None);
                         }
@@ -484,10 +490,8 @@ impl maho_ext_api::Extension for CompactionExtension {
                         extension_wiring::request_tools(&request_tools_api)
                     }),
                     get_policy: std::sync::Arc::new(move |context| {
-                        let lane_owns_compaction =
-                            lane_policy::live_disables_senpi_compaction(&policy_lane, context)?;
-                        let append_only_transcript =
-                            lane_policy::live_has_append_only_transcript(context)?;
+                        let (lane_owns_compaction, append_only_transcript) =
+                            lane_policy::live_context_lane_flags(&policy_lane, context)?;
                         let state = policy_state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
