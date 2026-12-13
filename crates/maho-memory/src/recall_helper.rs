@@ -718,6 +718,41 @@ pub fn activity_lines(entries: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// The session entries whose `activity_lines` are the newest `ACTIVITY_MAX` lines of the whole
+/// history (every branch, append order), oldest first: all the `recent_activity` tool can return.
+/// `activity_lines` maps each entry on its own (no state carried between entries), and only a
+/// `message` entry of the user or the assistant with non-blank text makes a line, exactly one; so
+/// the newest `ACTIVITY_MAX` such entries, in history order, make the last lines of every entry.
+// PERF-DIVERGENCE(memory-surface.md §6.3): the wake copied the whole history (`get_entries`);
+// this walks it newest first and materializes user and assistant messages only until it has the
+// newest `ACTIVITY_MAX` that make a line.
+pub fn activity_entries(session: &dyn maho_ext_api::SessionManager) -> Vec<Value> {
+    let mut newest = Vec::with_capacity(ACTIVITY_MAX);
+    session.for_each_entry_rev_where(&is_activity_message, &mut |entry| {
+        let entry = crate::engine_session::entry_value(entry);
+        if !crate::engine::conversation_turns(std::slice::from_ref(&entry)).is_empty() {
+            newest.push(entry);
+        }
+        if newest.len() == ACTIVITY_MAX {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    newest.reverse();
+    newest
+}
+
+/// Whether an entry, in its resident form, may make an activity line. It reads only the short
+/// `type` and `message.role` fields, which are never resident tokens.
+fn is_activity_message(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("message")
+        && matches!(
+            entry.pointer("/message/role").and_then(Value::as_str),
+            Some("user" | "assistant")
+        )
+}
+
 /// The hidden message carrying delivered nudges.
 pub fn recall_text(nudges: &[Nudge]) -> String {
     let items: Vec<String> = nudges
@@ -812,7 +847,6 @@ pub struct WakeRequest {
     pub store: MemoryStore,
     pub config: EngineConfig,
     pub model: Arc<dyn HelperModel>,
-    pub entries: Vec<Value>,
 }
 
 /// What a finished wake asks the extension to do.
@@ -1027,11 +1061,14 @@ impl Advisor {
     }
 
     /// Start a wake when the session's state allows one; `None` when it does not. The returned
-    /// future runs the helper and must be spawned by the caller.
+    /// future runs the helper and must be spawned by the caller. `read_entries` gives the session
+    /// entries of the `recent_activity` tool (`activity_entries`); it is called only once the wake
+    /// is admitted.
     pub fn begin_wake(
         self: &Arc<Self>,
         request: WakeRequest,
         child_session: bool,
+        read_entries: impl FnOnce() -> Vec<Value>,
     ) -> Option<Pin<Box<dyn Future<Output = WakeReport> + Send>>> {
         let settings = Settings::from_config(&request.config);
         if child_session || !settings.enabled {
@@ -1063,6 +1100,9 @@ impl Advisor {
             ))
         });
         let (events, texts, mut surfaced, mut conversation) = ready?;
+        // PERF-DIVERGENCE(memory-surface.md §6.3): the entries were read before admission, so a
+        // refused wake paid for them too; they are read only for an admitted wake.
+        let entries = read_entries();
         let advisor = Arc::clone(self);
         let projects = if settings.project_recall {
             self.recent_projects(&request.session)
@@ -1099,7 +1139,7 @@ impl Advisor {
             let mut texts = texts;
             texts.retain(|text| !text.trim().is_empty());
             let candidates = candidates(&notes, &texts, &surfaced);
-            let activity = activity_lines(&request.entries);
+            let activity = activity_lines(&entries);
             let result = tokio::time::timeout(
                 WAKE_TIMEOUT,
                 run_wake(
@@ -1666,7 +1706,6 @@ mod tests {
             store,
             config,
             model,
-            entries: Vec::new(),
         }
     }
 
@@ -1682,7 +1721,7 @@ mod tests {
         let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(Vec::new()));
         assert!(
             advisor
-                .begin_wake(request(dir.path(), model, config), false)
+                .begin_wake(request(dir.path(), model, config), false, Vec::new)
                 .is_none()
         );
     }
@@ -1696,14 +1735,19 @@ mod tests {
             advisor
                 .begin_wake(
                     request(dir.path(), Arc::clone(&model), EngineConfig::default()),
-                    false
+                    false,
+                    Vec::new
                 )
                 .is_none()
         );
         advisor.on_prompt("s1", "run the tests", &settings());
         assert!(
             advisor
-                .begin_wake(request(dir.path(), model, EngineConfig::default()), true)
+                .begin_wake(
+                    request(dir.path(), model, EngineConfig::default()),
+                    true,
+                    Vec::new
+                )
                 .is_none()
         );
     }
@@ -1736,7 +1780,11 @@ mod tests {
             )]),
         ]));
         let wake = advisor
-            .begin_wake(request(dir.path(), model, EngineConfig::default()), false)
+            .begin_wake(
+                request(dir.path(), model, EngineConfig::default()),
+                false,
+                Vec::new,
+            )
             .expect("a wake");
         let report = wake.await;
         let delivery = report.delivery.expect("wake delivery");
@@ -1764,6 +1812,108 @@ mod tests {
         assert_eq!(lines, vec!["[user] run the tests".to_owned()]);
     }
 
+    /// A history of `turns` rounds: a user prompt, an assistant reply that is only a tool call (no
+    /// line), a tool result, a hidden recall message and a custom record; every fourth round the
+    /// assistant also answers in text, and every fifth prompt is blank. Long strings become
+    /// resident tokens in the form `keep` sees.
+    fn activity_history(turns: usize) -> crate::engine_session::ResidentHistory {
+        let long = "x".repeat(100);
+        let hidden = crate::cards::KIBITZER_RECALL;
+        let mut history = Vec::new();
+        for turn in 0..turns {
+            let prompt = if turn % 5 == 4 {
+                "  ".to_owned()
+            } else {
+                format!("step {turn} {long}")
+            };
+            history.push(json!({"type": "message", "id": format!("u{turn}"),
+                "message": {"role": "user", "content": prompt}}));
+            history.push(json!({"type": "message", "id": format!("a{turn}"),
+                "message": {"role": "assistant", "content": [
+                    {"type": "toolCall", "id": "c", "name": "bash", "arguments": {"command": long}}]}}));
+            history.push(json!({"type": "message", "id": format!("r{turn}"),
+                "message": {"role": "toolResult", "content": [{"type": "text", "text": long}]}}));
+            history.push(json!({"type": "custom_message", "customType": hidden,
+                "id": format!("k{turn}"), "message": {"role": "user", "content": "hidden"}}));
+            history.push(json!({"type": "custom", "customType": "other",
+                "id": format!("c{turn}"), "data": {"text": long}}));
+            if turn % 4 == 0 {
+                history.push(json!({"type": "message", "id": format!("t{turn}"),
+                    "message": {"role": "assistant", "content": [
+                        {"type": "text", "text": format!("done {turn} {long}")}]}}));
+            }
+        }
+        crate::engine_session::ResidentHistory::new(history)
+    }
+
+    #[test]
+    fn activity_entries_give_the_newest_lines_of_the_whole_history() {
+        use maho_ext_api::SessionManager;
+        use std::sync::atomic::Ordering;
+        for turns in [0, 3, 24, 60, 200] {
+            let session = activity_history(turns);
+            let all: Vec<Value> = session
+                .get_entries()
+                .into_iter()
+                .map(crate::engine_session::entry_value)
+                .collect();
+            let old = activity_lines(&all);
+            let new = activity_lines(&activity_entries(&session));
+            assert_eq!(new, old[old.len().saturating_sub(ACTIVITY_MAX)..].to_vec());
+            // The walk stops at the oldest of the newest `ACTIVITY_MAX` entries that make a line.
+            let makes_line =
+                |entry: &Value| !activity_lines(std::slice::from_ref(entry)).is_empty();
+            let mut lines = 0;
+            let candidates = all.iter().filter(|entry| is_activity_message(entry));
+            let walked = all
+                .iter()
+                .rev()
+                .filter(|entry| is_activity_message(entry))
+                .take_while(|entry| {
+                    let more = lines < ACTIVITY_MAX;
+                    lines += usize::from(makes_line(*entry));
+                    more
+                })
+                .count();
+            assert_eq!(session.materialized.load(Ordering::Relaxed), walked);
+            if turns >= 60 {
+                assert!(old.len() > ACTIVITY_MAX);
+                assert_eq!(new.len(), ACTIVITY_MAX);
+                assert!(walked < candidates.count());
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_wake_reads_no_entries_and_an_admitted_one_reads_them_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let advisor = advisor(dir.path());
+        let view = json!({"memory": {"recall": {"max_concurrent_wakes": 1}}});
+        let config = EngineConfig::for_identity(&view, "proj-12345678");
+        advisor.on_prompt("s1", "run the tests", &settings());
+        let model: Arc<dyn HelperModel> = Arc::new(Scripted::new(Vec::new()));
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Vec::new()
+        };
+        let wake = |child| {
+            advisor.begin_wake(
+                request(dir.path(), Arc::clone(&model), config.clone()),
+                child,
+                read,
+            )
+        };
+        assert!(wake(true).is_none());
+        let held =
+            crate::engine::take_slot(&advisor.slots_dir(), 1, "other-session").expect("slot");
+        assert!(wake(false).is_none());
+        assert_eq!(reads.get(), 0);
+        drop(held);
+        assert!(wake(false).is_some());
+        assert_eq!(reads.get(), 1);
+    }
+
     #[test]
     fn a_wake_skipped_for_want_of_a_slot_keeps_the_turns_allowance() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1780,14 +1930,15 @@ mod tests {
             advisor
                 .begin_wake(
                     request(dir.path(), Arc::clone(&model), config.clone()),
-                    false
+                    false,
+                    Vec::new
                 )
                 .is_none()
         );
         drop(held);
         assert!(
             advisor
-                .begin_wake(request(dir.path(), model, config), false)
+                .begin_wake(request(dir.path(), model, config), false, Vec::new)
                 .is_some()
         );
     }
@@ -1819,7 +1970,11 @@ mod tests {
             )]),
         ]));
         let wake = advisor
-            .begin_wake(request(dir.path(), model, EngineConfig::default()), false)
+            .begin_wake(
+                request(dir.path(), model, EngineConfig::default()),
+                false,
+                Vec::new,
+            )
             .expect("a wake");
         let report = wake.await;
         assert!(report.gate.is_none());

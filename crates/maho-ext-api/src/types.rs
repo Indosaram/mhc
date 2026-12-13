@@ -1466,6 +1466,9 @@ pub fn contains_resident_token(value: &JsonValue) -> bool {
 /// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
 pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
 
+/// A newest-first visit (`SessionManager::for_each_entry_rev_where`): `Break` ends the walk.
+pub type SessionEntryRevVisit<'a> = dyn FnMut(SessionEntry) -> std::ops::ControlFlow<()> + 'a;
+
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1516,6 +1519,22 @@ pub trait SessionManager: ToolSessionManager {
                 visit(entry);
             }
         });
+    }
+    /// Visits the entries of `for_each_entry_where(keep, ..)` newest first, until `visit` returns
+    /// `Break`. Hosts walk their history backwards and materialize only the entries visited, so a
+    /// reader of the newest few entries does not copy the rest; `keep` follows the same rules.
+    fn for_each_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut SessionEntryRevVisit<'_>,
+    ) {
+        let mut kept = Vec::new();
+        self.for_each_entry_where(keep, &mut |entry| kept.push(entry));
+        for entry in kept.into_iter().rev() {
+            if visit(entry).is_break() {
+                return;
+            }
+        }
     }
     /// senpi `buildSessionContext().messages`: the LLM-facing messages from the current leaf, or
     /// `None` when the host cannot build them and the caller should project `get_entries()` itself.
@@ -8076,5 +8095,72 @@ mod boundary_draft_tests {
             serde_json::to_value(annotations).expect("wire"),
             serde_json::json!({ "readOnlyHint": true, "openWorldHint": false })
         );
+    }
+}
+
+#[cfg(test)]
+mod rev_visit_tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    /// A host that implements only the required methods, so every visitor is the default.
+    struct Plain(Vec<SessionEntry>);
+
+    impl ToolSessionManager for Plain {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+
+    impl SessionManager for Plain {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn the_default_rev_visit_is_the_reversed_filtered_scan() {
+        let session = Plain(
+            (0..7)
+                .map(|n| {
+                    let kind = if n % 3 == 0 { "custom" } else { "message" };
+                    SessionEntry {
+                        id: n.to_string(),
+                        parent_id: None,
+                        timestamp: String::new(),
+                        kind: kind.to_owned(),
+                        data: serde_json::json!({ "n": n, "type": kind }),
+                    }
+                })
+                .collect(),
+        );
+        let keep = |data: &JsonValue| data["type"] == "message";
+        let mut forward = Vec::new();
+        session.for_each_entry_where(&keep, &mut |entry| forward.push(entry));
+        forward.reverse();
+        for stop in [1, 3, usize::MAX] {
+            let mut visited = Vec::new();
+            session.for_each_entry_rev_where(&keep, &mut |entry| {
+                visited.push(entry);
+                if visited.len() == stop {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            assert_eq!(visited, forward[..stop.min(forward.len())].to_vec());
+        }
     }
 }

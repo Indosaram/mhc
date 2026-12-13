@@ -1715,9 +1715,10 @@ fn start_wake(engine: &Arc<Engine>, sender: &Arc<ExtensionApi>, ctx: &ExtensionC
         store,
         config,
         model,
-        entries: crate::engine_session::entries_of(ctx),
     };
-    let Some(wake) = advisor.begin_wake(request, false) else {
+    let Some(wake) = advisor.begin_wake(request, false, || {
+        crate::recall_helper::activity_entries(ctx.session_manager.as_ref())
+    }) else {
         return;
     };
     let task_advisor = Arc::clone(&advisor);
