@@ -5,8 +5,10 @@ use crate::{
 };
 use maho_core::agent_abort_provenance::AgentEndEvent;
 use maho_ext_api::{ExtensionApi, ExtensionContext, ExtensionFailure};
-pub fn deadline_stop_pending(ctx: &ExtensionContext) -> bool {
-    for entry in ctx.session_manager.get_branch().iter().rev() {
+// PERF-DIVERGENCE(goal/turn-end-liveness-report.ts): upstream reads the branch once per check;
+// this port scans the branch the agent_end handler already read.
+pub fn deadline_stop_pending(branch: &[maho_ext_api::SessionEntry]) -> bool {
+    for entry in branch.iter().rev() {
         if entry.kind == "message" && entry.data["message"]["role"] == "user" {
             return false;
         }
@@ -25,15 +27,16 @@ pub fn deadline_stop_pending(ctx: &ExtensionContext) -> bool {
 }
 pub fn collect_turn_end_liveness_input(
     ctx: &ExtensionContext,
-    event: &AgentEndEvent,
+    end: (&AgentEndEvent, &[maho_ext_api::SessionEntry]),
     goal: Option<&Goal>,
     todo_outcome: Option<&str>,
     stop_and_pending: (bool, bool),
     monitor: &MonitorAwareGoalContinuation,
     now: i64,
 ) -> Result<TurnEndLivenessInput, ExtensionFailure> {
+    let (event, branch) = end;
     let (deadline_stop, pending) = stop_and_pending;
-    let count = crate::todo_gate::open_todo_task_contents(&ctx.session_manager.get_branch()).len();
+    let count = crate::todo_gate::open_todo_task_contents(branch).len();
     let open_work = if let Some(goal) = goal.filter(|goal| goal.status == GoalStatus::Active) {
         OpenWork::ActiveGoal {
             goal_id: goal.id.clone(),
@@ -111,20 +114,24 @@ pub fn report_turn_end_liveness(
     pi: &ExtensionApi,
     ctx: &ExtensionContext,
     input: &TurnEndLivenessInput,
+    branch: &[maho_ext_api::SessionEntry],
 ) {
     let goal = crate::store::read_goal(&crate::store_ref::context_goal_store_ref(ctx))
         .unwrap_or_else(|error| {
             maho_ext_api::diagnostic(&format!("goal lifecycle read failed: {error}"));
             None
         });
-    report_with_goal(pi, ctx, input, goal.as_ref());
+    report_with_goal(pi, ctx, input, goal.as_ref(), Some(branch));
 }
 
+/// `branch` is the branch the caller already read, or `None` to read it only when the verdict is
+/// stalled.
 fn report_with_goal(
     pi: &ExtensionApi,
     ctx: &ExtensionContext,
     input: &TurnEndLivenessInput,
     goal: Option<&Goal>,
+    branch: Option<&[maho_ext_api::SessionEntry]>,
 ) {
     let verdict = evaluate_turn_end_liveness(input);
     pi.events.emit(
@@ -136,7 +143,10 @@ fn report_with_goal(
             "expectations":effective_wakes(input),"budgetSpent":input.budget_spent,"providerRetryAtMs":input.provider_retry_at_ms}}),
     );
     if matches!(verdict, TurnEndLivenessVerdict::Stalled { .. })
-        && !repeats_last_stall(&ctx.session_manager.get_branch(), &verdict)
+        && !match branch {
+            Some(branch) => repeats_last_stall(branch, &verdict),
+            None => repeats_last_stall(&ctx.session_manager.get_branch(), &verdict),
+        }
         && let Err(error) = pi.append_entry(
             TURN_END_LIVENESS_ENTRY_TYPE,
             Some(serde_json::json!({"verdict":verdict,"openWork":input.open_work})),
@@ -152,7 +162,7 @@ pub fn report_turn_end_liveness_facts(
     facts: &crate::lifecycle_facts::GoalLifecycleFacts,
 ) -> Option<TurnEndLivenessVerdict> {
     if let Some(input) = &facts.input {
-        report_with_goal(pi, ctx, input, facts.goal.as_ref());
+        report_with_goal(pi, ctx, input, facts.goal.as_ref(), None);
         Some(evaluate_turn_end_liveness(input))
     } else {
         None
@@ -178,7 +188,7 @@ mod tests {
     use maho_ext_api::LoadedExtension;
     use std::sync::{Arc, Mutex};
 
-    struct TestCapture(Mutex<Vec<maho_ext_api::CustomMessage>>);
+    struct TestCapture(Mutex<Vec<maho_ext_api::CustomMessage>>, Mutex<Vec<String>>);
     impl maho_ext_api::ExtensionActions for TestCapture {
         fn send_message(
             &self,
@@ -197,9 +207,10 @@ mod tests {
         }
         fn append_entry(
             &self,
-            _: &str,
+            custom_type: &str,
             _: Option<serde_json::Value>,
         ) -> Result<(), ExtensionFailure> {
+            self.1.lock().unwrap().push(custom_type.into());
             Ok(())
         }
         fn get_all_tools(&self) -> Result<Vec<maho_ext_api::ToolInfo>, ExtensionFailure> {
@@ -208,15 +219,61 @@ mod tests {
     }
 
     fn test_api() -> ExtensionApi {
-        let capture = Arc::new(TestCapture(Mutex::new(Vec::new())));
+        test_api_with_capture().0
+    }
+
+    fn test_api_with_capture() -> (ExtensionApi, Arc<TestCapture>) {
+        let capture = Arc::new(TestCapture(Mutex::new(Vec::new()), Mutex::new(Vec::new())));
         let transport = maho_ext_api::ExtensionRuntime::default();
-        transport.bind(capture);
-        ExtensionApi::new(
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
             LoadedExtension::new("goal", "/tmp".into(), Default::default()),
             Default::default(),
             Default::default(),
             transport,
+        );
+        (api, capture)
+    }
+
+    fn session_entry(kind: &str, data: serde_json::Value) -> maho_ext_api::SessionEntry {
+        maho_ext_api::SessionEntry {
+            id: String::new(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: kind.into(),
+            data,
+        }
+    }
+
+    fn user_entry() -> maho_ext_api::SessionEntry {
+        session_entry(
+            "message",
+            serde_json::json!({"type":"message","message":{"role":"user"}}),
         )
+    }
+
+    struct FixedBranch(Vec<maho_ext_api::SessionEntry>);
+    impl maho_ext_api::ToolSessionManager for FixedBranch {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for FixedBranch {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
     }
 
     fn faux_end_event(text: &str, will_retry: bool) -> AgentEndEvent {
@@ -249,7 +306,7 @@ mod tests {
         let monitor = MonitorAwareGoalContinuation::default();
         let input = collect_turn_end_liveness_input(
             &ctx,
-            &event,
+            (&event, &[]),
             Some(&goal),
             Some("delivered"),
             (false, false),
@@ -289,7 +346,7 @@ mod tests {
         let monitor = MonitorAwareGoalContinuation::default();
         let input = collect_turn_end_liveness_input(
             &ctx,
-            &event,
+            (&event, &[]),
             None,
             None,
             (true, false),
@@ -333,7 +390,7 @@ mod tests {
             budget_spent: false,
             provider_retry_at_ms: None,
         };
-        report_turn_end_liveness(&api, &ctx, &input);
+        report_turn_end_liveness(&api, &ctx, &input, &[]);
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["sessionId"], "s");
@@ -388,5 +445,94 @@ mod tests {
         let events = seen.lock().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["verdict"]["kind"], "done");
+    }
+
+    #[test]
+    fn deadline_stop_pending_scans_the_passed_branch_back_to_the_newest_user_message() {
+        let stop = session_entry(
+            "custom",
+            serde_json::json!({"type":"custom","customType":"deadline-stop",
+                "data":{"kind":"inactivity","limitMs":1,"elapsedMs":2,"at":3}}),
+        );
+        let malformed = session_entry(
+            "custom",
+            serde_json::json!({"type":"custom","customType":"deadline-stop",
+                "data":{"kind":"inactivity","limitMs":1}}),
+        );
+        assert!(!deadline_stop_pending(&[]));
+        assert!(deadline_stop_pending(std::slice::from_ref(&stop)));
+        assert!(deadline_stop_pending(&[user_entry(), stop.clone()]));
+        assert!(!deadline_stop_pending(&[stop.clone(), user_entry()]));
+        assert!(!deadline_stop_pending(&[malformed]));
+    }
+
+    #[test]
+    fn collect_turn_end_liveness_input_counts_open_todos_of_the_passed_branch() {
+        let dir = tempfile::tempdir().expect("fixture");
+        let mut ctx = crate::test_context::context();
+        ctx.cwd = dir.path().into();
+        ctx.agent_dir = dir.path().join("agent");
+        let _session = crate::test_context::bind_session(&mut ctx);
+        // The payload carries no "type": the entry kind alone marks it a message, as before.
+        let todo = session_entry(
+            "message",
+            serde_json::json!({"message":{"role":"toolResult","toolName":"todo","details":{
+                "op":"init","storage":"memory","phases":[{"name":"Build","tasks":[
+                    {"content":"Write parser","status":"in_progress"},
+                    {"content":"Wire parser","status":"pending"},
+                    {"content":"Plan","status":"completed"}]}]}}}),
+        );
+        let input = collect_turn_end_liveness_input(
+            &ctx,
+            (&faux_end_event("done", false), std::slice::from_ref(&todo)),
+            None,
+            None,
+            (false, false),
+            &MonitorAwareGoalContinuation::default(),
+            1000,
+        )
+        .unwrap();
+        assert_eq!(input.open_work, OpenWork::OpenTodos { count: 2 });
+    }
+
+    #[test]
+    fn stalled_report_with_the_passed_branch_matches_reading_the_branch() {
+        let input = TurnEndLivenessInput {
+            is_child_session: false,
+            mode: maho_ext_api::ExtensionMode::Tui,
+            ended_by: "clean".into(),
+            ledger_hold: None,
+            will_retry: false,
+            deadline_stop: false,
+            goal_stopped: false,
+            open_work: OpenWork::OpenTodos { count: 1 },
+            continuation_queued: None,
+            expectations: Vec::new(),
+            budget_spent: false,
+            provider_retry_at_ms: None,
+        };
+        let verdict = evaluate_turn_end_liveness(&input);
+        assert!(matches!(verdict, TurnEndLivenessVerdict::Stalled { .. }));
+        let stall = session_entry(
+            "custom",
+            serde_json::json!({"type":"custom","customType":TURN_END_LIVENESS_ENTRY_TYPE,
+                "data":{"verdict":verdict}}),
+        );
+        for (branch, appends) in [
+            (Vec::new(), 1),
+            (vec![stall.clone()], 0),
+            (vec![stall.clone(), user_entry()], 1),
+            (vec![user_entry(), stall.clone()], 0),
+        ] {
+            let mut ctx = crate::test_context::context();
+            ctx.session_manager = Arc::new(FixedBranch(branch.clone()));
+            let (passed_api, passed) = test_api_with_capture();
+            report_with_goal(&passed_api, &ctx, &input, None, Some(branch.as_slice()));
+            let (read_api, read) = test_api_with_capture();
+            report_with_goal(&read_api, &ctx, &input, None, None);
+            let passed = passed.1.lock().unwrap().clone();
+            assert_eq!(passed, *read.1.lock().unwrap());
+            assert_eq!(passed.len(), appends);
+        }
     }
 }

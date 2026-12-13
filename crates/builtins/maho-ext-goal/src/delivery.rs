@@ -483,15 +483,14 @@ impl GoalDelivery {
                             let monitor = monitor
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let branch = context.session_manager.get_branch();
                             match crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                                 &context,
-                                end_event,
+                                (end_event, &branch),
                                 goal.as_ref(),
                                 todo_outcome.as_deref(),
                                 (
-                                    crate::turn_end_liveness_report::deadline_stop_pending(
-                                        &context,
-                                    ),
+                                    crate::turn_end_liveness_report::deadline_stop_pending(&branch),
                                     pending.load(Ordering::Acquire),
                                 ),
                                 &monitor,
@@ -666,6 +665,13 @@ impl GoalDelivery {
                     .lock()
                     .map_err(failure)?
                     .live_wake_sources();
+                // PERF-DIVERGENCE(goal/todo-owed-backstop.ts, goal/turn-end-liveness-report.ts):
+                // upstream reads the branch separately for the backstop, the deadline-stop check,
+                // the open-todo count and the repeated-stall check; this port reads it once here.
+                // Nothing between those reads appends to the session synchronously: the backstop
+                // reminder is a trigger-turn follow-up that is queued or spawned, never appended
+                // inline, and entries the liveness event may add are skipped by the stall scan.
+                let branch = ctx.session_manager.get_branch();
                 let outcome = self
                     .todo_backstop
                     .lock()
@@ -673,24 +679,26 @@ impl GoalDelivery {
                     .after_agent_end(
                         &self.api,
                         ctx,
-                        &ended,
+                        (&ended, &branch),
                         goal,
                         (self.pending.load(Ordering::Acquire), &sources),
                         ctx.todo_turn_end_backstop_enabled()?,
                     )?;
                 let input = crate::turn_end_liveness_report::collect_turn_end_liveness_input(
                     ctx,
-                    &ended,
+                    (&ended, &branch),
                     goal,
                     Some(&outcome),
                     (
-                        crate::turn_end_liveness_report::deadline_stop_pending(ctx),
+                        crate::turn_end_liveness_report::deadline_stop_pending(&branch),
                         self.pending.load(Ordering::Acquire),
                     ),
                     &*self.runtime.monitor.lock().map_err(failure)?,
                     (self.now)() as i64,
                 )?;
-                crate::turn_end_liveness_report::report_turn_end_liveness(&self.api, ctx, &input);
+                crate::turn_end_liveness_report::report_turn_end_liveness(
+                    &self.api, ctx, &input, &branch,
+                );
                 if let Some(service) = self.neutral_lifecycle.lock().map_err(failure)?.as_ref() {
                     service.turn_end(serde_json::to_value(&input).map_err(failure)?);
                 }
@@ -893,7 +901,14 @@ mod tests {
         let mut backstop = crate::todo_owed_backstop::TodoOwedBackstop::default();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &["child".into()]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &["child".into()]),
+                    true
+                )
                 .unwrap(),
             "waiting"
         );
@@ -901,7 +916,14 @@ mod tests {
         for expected in ["delivered", "delivered", "capped", "cap"] {
             assert_eq!(
                 backstop
-                    .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                    .after_agent_end(
+                        &api,
+                        &ctx,
+                        (&event, &ctx.session_manager.get_branch()),
+                        None,
+                        (false, &[]),
+                        true
+                    )
                     .unwrap(),
                 expected
             );
@@ -910,7 +932,14 @@ mod tests {
         branch.entries.lock().unwrap()[0] = entry(false);
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    true
+                )
                 .unwrap(),
             "delivered"
         );
@@ -918,7 +947,14 @@ mod tests {
         backstop.reset_chain();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), false)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    false
+                )
                 .unwrap(),
             "disabled"
         );
@@ -926,7 +962,14 @@ mod tests {
         aborted.aborted = true;
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &aborted, None, (false, &[]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&aborted, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    true
+                )
                 .unwrap(),
             "not-clean"
         );
@@ -941,14 +984,28 @@ mod tests {
         )];
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &question, None, (false, &[]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&question, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    true
+                )
                 .unwrap(),
             "question"
         );
         ctx.mode = ExtensionMode::Print;
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    true
+                )
                 .unwrap(),
             "non-interactive"
         );
@@ -956,7 +1013,14 @@ mod tests {
         branch.entries.lock().unwrap().clear();
         assert_eq!(
             backstop
-                .after_agent_end(&api, &ctx, &event, None, (false, &[]), true)
+                .after_agent_end(
+                    &api,
+                    &ctx,
+                    (&event, &ctx.session_manager.get_branch()),
+                    None,
+                    (false, &[]),
+                    true
+                )
                 .unwrap(),
             "no-open-tasks"
         );

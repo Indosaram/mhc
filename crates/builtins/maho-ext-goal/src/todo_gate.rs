@@ -1,24 +1,35 @@
 use crate::types::{Goal, GoalStatus};
 const MAX_LISTED_TASKS: usize = 5;
+// PERF-DIVERGENCE(goal/todo-gate.ts): upstream maps every branch entry to a copy carrying its type;
+// this port reads each entry's type and payload in place.
+pub fn branch_todo_state(
+    entries: &[maho_ext_api::SessionEntry],
+) -> maho_ext_todotools::todo_types::TodoState {
+    maho_ext_todotools::todo_storage::get_latest_state_from_typed_entries(
+        entries
+            .iter()
+            .map(|entry| (entry.kind.as_str(), &entry.data)),
+    )
+}
 pub fn branch_todos(
     entries: &[maho_ext_api::SessionEntry],
 ) -> Vec<maho_ext_todotools::todo_types::TodoItem> {
-    let values = entries
+    branch_todo_state(entries)
+        .phases
+        .into_iter()
+        .flat_map(|phase| phase.tasks)
+        .collect()
+}
+pub fn open_task_contents(phases: &[maho_ext_todotools::todo_types::TodoPhase]) -> Vec<String> {
+    phases
         .iter()
-        .map(|entry| {
-            let mut value = entry.data.clone();
-            value["type"] = entry.kind.clone().into();
-            value
-        })
-        .collect::<Vec<_>>();
-    maho_ext_todotools::todo_storage::get_latest_todos_from_branch_entries(&values)
+        .flat_map(|phase| &phase.tasks)
+        .filter(|task| maho_ext_todotools::todo_format::is_incomplete_todo(task))
+        .map(|task| task.content.clone())
+        .collect()
 }
 pub fn open_todo_task_contents(entries: &[maho_ext_api::SessionEntry]) -> Vec<String> {
-    branch_todos(entries)
-        .into_iter()
-        .filter(maho_ext_todotools::todo_format::is_incomplete_todo)
-        .map(|task| task.content)
-        .collect()
+    open_task_contents(&branch_todo_state(entries).phases)
 }
 pub fn todo_result_adds_open_tasks(details: Option<&serde_json::Value>) -> bool {
     let Some(details) = details else {
