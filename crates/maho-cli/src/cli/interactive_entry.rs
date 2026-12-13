@@ -140,6 +140,8 @@ pub async fn run(
         interactive_mode::{InteractiveMode, InteractiveModeOptions},
         tui_renderer::TuiMode,
     };
+    // The first prompt's echo would otherwise compile the markdown rules on the render thread.
+    maho_tui::components::markdown::warm_lexer();
     let (notice_sender, mut notices) = tokio::sync::mpsc::unbounded_channel::<StartupNotice>();
     let version_sender = notice_sender.clone();
     let auto_update = session

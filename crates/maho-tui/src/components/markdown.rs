@@ -102,6 +102,18 @@ fn lex_markdown(source: &str) -> Vec<Token> {
     tokens
 }
 
+/// Compiles the lexer's rules on a background thread. They compile on first use, and the first
+/// markdown frame (the echo of the first prompt) otherwise paid for the whole set on the render
+/// thread. A render that needs a rule first waits for its one compile, so tokens are unchanged.
+pub fn warm_lexer() {
+    // PERF-DIVERGENCE(marked): upstream builds its rule regexes when the module loads; the port compiles them on a background thread at startup.
+    std::thread::spawn(|| {
+        lex_markdown(
+            "say **this**, _that_ and `code` [a](https://b.c) <i>x</i> ~~y~~\n\n# h\n\n- [ ] item\n1. two\n\n> q\n\n```rs\nlet a = 1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        );
+    });
+}
+
 fn cache_set<T>(cache: &mut IndexMap<String, T>, key: String, value: T, max_size: usize) {
     cache.shift_remove(&key);
     cache.insert(key, value);
