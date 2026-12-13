@@ -13283,16 +13283,36 @@ impl AgentSession {
         }
         // senpi opens the target for its stored (or overridden) cwd and refuses one that is gone
         // before tearing anything down.
-        let session_dir = Path::new(path)
-            .parent()
-            .map(|parent| parent.to_string_lossy().into_owned());
-        let target = crate::session_manager::SessionManager::open(
-            path,
-            session_dir.as_deref(),
-            cwd_override,
-            None,
-        )?;
-        crate::session_cwd::assert_session_cwd_exists(&target, &self.cwd())?;
+        // PERF-DIVERGENCE(core/agent-session.ts): upstream `SessionManager.open` reads and parses the whole
+        // target file inline; the open and the stored-cwd check run on the blocking pool here, so the
+        // runtime that also draws the TUI keeps painting while a large session loads.
+        let open_path = path.to_owned();
+        let open_cwd_override = cwd_override.map(str::to_owned);
+        let fallback_cwd = self.cwd();
+        let opened =
+            tokio::task::spawn_blocking(move || -> Result<SessionManager, SessionSwitchFailure> {
+                let session_dir = Path::new(&open_path)
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned());
+                let target = SessionManager::open(
+                    &open_path,
+                    session_dir.as_deref(),
+                    open_cwd_override.as_deref(),
+                    None,
+                )?;
+                crate::session_cwd::assert_session_cwd_exists(&target, &fallback_cwd)?;
+                Ok(target)
+            })
+            .await;
+        let target = match opened {
+            Ok(opened) => opened?,
+            // The inline open would have panicked on this thread; keep that. A cancelled task only
+            // happens while the runtime shuts down.
+            Err(error) => match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => return Err(error.to_string().into()),
+            },
+        };
         self.ensure_extension_recreation().await?;
         self.abort().await;
         let previous = self.session_file();
