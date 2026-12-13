@@ -4347,6 +4347,69 @@ async fn cycling_the_model_on_an_idle_session_keeps_the_resident_tokens() {
     );
 }
 
+#[tokio::test]
+async fn cycling_the_model_deferring_the_default_installs_it_and_hands_the_write_back() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let session = keyed_test_session();
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        models: Some(
+            ["cycle-1", "cycle-2"]
+                .into_iter()
+                .map(|id| FauxModelDefinition {
+                    id: id.to_owned(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(1_024),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    let models = provider.models.clone();
+    session.agent.set_model(models[0].clone());
+    session.set_favorite_models(
+        models
+            .iter()
+            .map(|model| SessionModelEntry {
+                model: model.clone(),
+                thinking_level: None,
+                thinking_selection: None,
+                service_tier: None,
+            })
+            .collect(),
+    );
+    let default_model =
+        || session.with_settings_manager(|manager| manager.get_string("defaultModel"));
+
+    let (result, write) = session
+        .cycle_model_deferring_default(true)
+        .await
+        .expect("cycle");
+
+    assert_eq!(result.expect("a model to cycle to").model.id, "cycle-2");
+    let write = write.expect("the default-model write is handed back");
+    assert_eq!(
+        write.values().get("defaultModel"),
+        Some(&Value::from("cycle-2"))
+    );
+    assert_eq!(
+        default_model().as_deref(),
+        Some("cycle-2"),
+        "the new default is read at once, before its write"
+    );
+    session.with_settings_manager_mut(|manager| manager.roll_back(write));
+    assert_eq!(
+        default_model(),
+        None,
+        "a failed write leaves the default a failed inline write left"
+    );
+}
+
 /// [`GatedSettingsStorage`]'s gate: once armed, the next settings-file write signals the sender
 /// and waits on the receiver.
 type SettingsWriteGate = Arc<

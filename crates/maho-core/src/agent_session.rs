@@ -532,6 +532,40 @@ pub struct PendingModelSwitch {
     pub notice: String,
 }
 
+/// [`AgentSession::cycle_model_deferring_default`]: the cycle's result, and the
+/// `defaultProvider`/`defaultModel` write it installed in memory for the caller to queue.
+pub type DeferredModelCycle = (
+    Option<ModelCycleResult>,
+    Option<crate::settings_manager::SetAhead>,
+);
+
+/// How a model switch persists `defaultProvider`/`defaultModel`.
+enum DefaultModelPersist<'a> {
+    No,
+    /// Off the runtime thread, awaited where the inline write ran, so a failure still fails the
+    /// switch.
+    Await,
+    /// Installed in memory at once (`SettingsManager::apply_set_ahead`); the write is handed back
+    /// for the caller's serial writer.
+    Defer(&'a mut Option<crate::settings_manager::SetAhead>),
+}
+
+impl DefaultModelPersist<'_> {
+    fn persists(&self) -> bool {
+        !matches!(self, Self::No)
+    }
+}
+
+fn default_model_settings(model: &Model) -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "defaultProvider".to_owned(),
+            Value::String(model.provider.clone()),
+        ),
+        ("defaultModel".to_owned(), Value::String(model.id.clone())),
+    ])
+}
+
 /// A thinking level [`AgentSession::select_thinking_level`] set on the agent, carried to the rest
 /// of the change.
 struct ThinkingLevelChange {
@@ -4577,7 +4611,7 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
             session
                 .switch_model_with_thinking(
                     model,
-                    false,
+                    DefaultModelPersist::No,
                     if revert {
                         maho_ext_api::ModelSelectSource::FallbackRevert
                     } else {
@@ -12582,6 +12616,11 @@ impl AgentSession {
         source: maho_ext_api::ModelSelectSource,
         allow_deferral: bool,
     ) -> Result<Option<SystemPromptChangeEvent>, String> {
+        let persist_default = if persist_default {
+            DefaultModelPersist::Await
+        } else {
+            DefaultModelPersist::No
+        };
         self.switch_model_with_thinking(model, persist_default, source, allow_deferral, None, None)
             .await
     }
@@ -12591,7 +12630,7 @@ impl AgentSession {
     async fn switch_model_with_thinking(
         &self,
         model: Model,
-        persist_default: bool,
+        persist_default: DefaultModelPersist<'_>,
         source: maho_ext_api::ModelSelectSource,
         allow_deferral: bool,
         thinking: Option<ModelThinkingLevel>,
@@ -12648,7 +12687,7 @@ impl AgentSession {
             self.state().pending_model_switch = Some(PendingModelSwitch {
                 model: model.clone(),
                 budget: budget.clone(),
-                persist_default,
+                persist_default: persist_default.persists(),
                 notice: notice.clone(),
             });
             self.emit(AgentSessionEvent::ModelChangePending {
@@ -12775,7 +12814,7 @@ impl AgentSession {
                     self.state().pending_model_switch = Some(PendingModelSwitch {
                         model: model.clone(),
                         budget: post_hook_budget.clone(),
-                        persist_default,
+                        persist_default: persist_default.persists(),
                         notice: notice.clone(),
                     });
                     self.emit(AgentSessionEvent::ModelChangePending {
@@ -12825,19 +12864,20 @@ impl AgentSession {
                 reason.map(|_| (previous.provider.as_str(), previous.id.as_str())),
             )
         });
-        if persist_default {
-            self.with_settings_manager_mut(|manager| {
-                manager.set(
-                    crate::settings_manager::SettingsScope::Global,
-                    &Map::from_iter([
-                        (
-                            "defaultProvider".to_owned(),
-                            Value::String(model.provider.clone()),
-                        ),
-                        ("defaultModel".to_owned(), Value::String(model.id.clone())),
-                    ]),
-                )
-            })?;
+        match persist_default {
+            DefaultModelPersist::No => {}
+            DefaultModelPersist::Await => {
+                self.persist_global_settings(default_model_settings(&model))
+                    .await?;
+            }
+            DefaultModelPersist::Defer(write) => {
+                *write = Some(self.with_settings_manager_mut(|manager| {
+                    manager.apply_set_ahead(
+                        crate::settings_manager::SettingsScope::Global,
+                        &default_model_settings(&model),
+                    )
+                }));
+            }
         }
         self.state().pending_model_switch = None;
         self.state().current_service_tier = resolve_service_tier(
@@ -12863,6 +12903,30 @@ impl AgentSession {
     }
 
     pub async fn cycle_model(&self, forward: bool) -> Result<Option<ModelCycleResult>, String> {
+        self.cycle_model_with(forward, DefaultModelPersist::Await)
+            .await
+    }
+
+    /// [`Self::cycle_model`] for a caller that queues the `defaultProvider`/`defaultModel` write
+    /// on its own serial writer. The switch installs those values in memory at once
+    /// (`SettingsManager::apply_set_ahead`) and hands the write back; the caller persists
+    /// `values()` and rolls them back with `SettingsManager::roll_back` if that fails.
+    pub async fn cycle_model_deferring_default(
+        &self,
+        forward: bool,
+    ) -> Result<DeferredModelCycle, String> {
+        let mut default_model = None;
+        let result = self
+            .cycle_model_with(forward, DefaultModelPersist::Defer(&mut default_model))
+            .await?;
+        Ok((result, default_model))
+    }
+
+    async fn cycle_model_with(
+        &self,
+        forward: bool,
+        persist_default: DefaultModelPersist<'_>,
+    ) -> Result<Option<ModelCycleResult>, String> {
         self.cancel_probe_back();
         let models = self.get_current_favorite_models();
         if models.len() <= 1 {
@@ -12937,7 +13001,7 @@ impl AgentSession {
             let system_prompt_change = self
                 .switch_model_with_thinking(
                     model.clone(),
-                    true,
+                    persist_default,
                     maho_ext_api::ModelSelectSource::Cycle,
                     true,
                     None,

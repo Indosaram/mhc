@@ -6199,22 +6199,42 @@ impl InteractiveMode {
             self.park_action(
                 async move {
                     match host {
-                        Some(host) => host.cycle_model(forward).await,
-                        None => session
-                            .cycle_model(forward)
-                            .await
-                            .map(|result| result.map(|result| result.model.name)),
+                        Some(host) => host.cycle_model(forward).await.map(|name| (name, None)),
+                        None => session.cycle_model_deferring_default(forward).await.map(
+                            |(result, default_model)| {
+                                (result.map(|result| result.model.name), default_model)
+                            },
+                        ),
                     }
                 },
-                |mode, result| match result {
-                    Ok(Some(name)) => {
-                        mode.show_status(format!("Switched to {name}"));
-                        let model = mode.host_model();
-                        mode.show_risky_main_model_warning(&model);
-                        mode.maybe_warn_about_anthropic_subscription_auth(model);
+                |mode, result| {
+                    let (name, default_model) = match result {
+                        Ok(cycled) => cycled,
+                        Err(error) => {
+                            mode.show_error(&error);
+                            return;
+                        }
+                    };
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
+                    // `cycleModel` saves `defaultProvider`/`defaultModel` synchronously;
+                    // `SettingsManager::set` can sleep on the settings lock, so the switch installs
+                    // them in memory and the write is queued for the serial settings writer after
+                    // paint, like the `/model` default-model change. A failure rolls them back and
+                    // is shown then.
+                    if let Some(default_model) = default_model {
+                        mode.queue_set_ahead_write(default_model, |mode, _, error| {
+                            mode.show_error(&error)
+                        });
                     }
-                    Ok(None) => mode.show_status("No other models available for cycling".into()),
-                    Err(error) => mode.show_error(&error),
+                    match name {
+                        Some(name) => {
+                            mode.show_status(format!("Switched to {name}"));
+                            let model = mode.host_model();
+                            mode.show_risky_main_model_warning(&model);
+                            mode.maybe_warn_about_anthropic_subscription_auth(model);
+                        }
+                        None => mode.show_status("No other models available for cycling".into()),
+                    }
                 },
             );
             return Ok(());
