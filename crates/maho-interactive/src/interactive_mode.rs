@@ -1341,6 +1341,10 @@ pub struct InteractiveMode {
     model_search_term: Option<String>,
     /// User-interaction writes deferred off the UI thread. See [`PendingWrite`].
     pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
+    /// The newest `tipsHistory` record queued for the serial settings writer, read by tip
+    /// resolution until that write settles, and the count of those writes queued so far.
+    queued_tips_history: Option<std::collections::HashMap<String, u64>>,
+    tips_history_writes: u64,
     /// The serial writer thread, started on the first drained write and joined on quit.
     write_worker: Option<SerialWriter>,
     /// Test gate for the renderer snapshot. `AgentSession`'s runner mutex is private, and no public
@@ -2178,7 +2182,19 @@ impl InteractiveMode {
     }
     /// senpi `getTipsHistory`: the recorded `tipId -> timestamp` map (the tip persistence seam).
     pub fn tips_history(&self) -> std::collections::HashMap<String, u64> {
-        self.session.with_settings_manager(tips_history)
+        self.session
+            .with_settings_manager(|settings| self.current_tips_history(settings))
+    }
+
+    /// The `tipsHistory` tips resolve against: the newest record still queued for the serial
+    /// settings writer, else the settings value. An inline `set` installed the record at once.
+    fn current_tips_history(
+        &self,
+        settings: &maho_core::settings_manager::SettingsManager,
+    ) -> std::collections::HashMap<String, u64> {
+        self.queued_tips_history
+            .clone()
+            .unwrap_or_else(|| tips_history(settings))
     }
 
     /// senpi's `getChangelogSeen(source)`: the per-source record, or the legacy engine key.
@@ -2366,7 +2382,7 @@ impl InteractiveMode {
         let (tips_enabled, history) = self.session.with_settings_manager(|settings| {
             (
                 settings.get_bool("tips").unwrap_or(true),
-                tips_history(settings),
+                self.current_tips_history(settings),
             )
         });
         let shown = self.session_shown_tip_ids.clone();
@@ -2400,17 +2416,31 @@ impl InteractiveMode {
     }
 
     /// senpi's `recordShownTip`: merge `tipId -> now` into the global `tipsHistory` record.
+    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream saves `tipsHistory`
+    // synchronously; `SettingsManager::set` can sleep on the settings lock, so the write is queued
+    // for the serial settings writer after paint, and tip resolution reads the queued record until
+    // the write settles.
     fn set_tip_shown(&mut self, tip_id: &str, now_ms: u64) {
-        let history = self.session.with_settings_manager(tips_history);
+        let history = self
+            .session
+            .with_settings_manager(|settings| self.current_tips_history(settings));
         let next = crate::tips::history_writer::record_tip_shown(&history, tip_id, now_ms);
         let values: maho_core::settings_manager::Settings = [(
             "tipsHistory".to_owned(),
-            serde_json::to_value(next).unwrap_or_else(|_| serde_json::json!({})),
+            serde_json::to_value(&next).unwrap_or_else(|_| serde_json::json!({})),
         )]
         .into_iter()
         .collect();
-        let _ = self.session.with_settings_manager_mut(|settings| {
-            settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
+        self.tips_history_writes += 1;
+        let write = self.tips_history_writes;
+        self.queued_tips_history = Some(next);
+        // The error is dropped as the inline `set`'s was. Once the newest write settled, the
+        // settings value is what that `set` left in memory: the record, or after a failure the
+        // value from before it.
+        self.queue_global_settings_write(values, move |mode, _| {
+            if mode.tips_history_writes == write {
+                mode.queued_tips_history = None;
+            }
         });
     }
 
@@ -2421,7 +2451,7 @@ impl InteractiveMode {
             (
                 settings.get_bool("tips").unwrap_or(true),
                 settings.get_bool("quietStartup").unwrap_or(false),
-                tips_history(settings),
+                self.current_tips_history(settings),
             )
         });
         crate::tips::startup_tip::resolve_startup_tip_line(
@@ -3338,6 +3368,8 @@ impl InteractiveMode {
             refused_unknown_command_text: None,
             model_search_term: None,
             pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            queued_tips_history: None,
+            tips_history_writes: 0,
             write_worker: None,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
@@ -6741,6 +6773,12 @@ impl InteractiveMode {
             work: Box::new(work),
             settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
         });
+    }
+
+    /// Test seam: record `tip_id` as shown at `now_ms`, as tip resolution does.
+    #[doc(hidden)]
+    pub fn record_shown_tip_for_test(&mut self, tip_id: &str, now_ms: u64) {
+        self.set_tip_shown(tip_id, now_ms);
     }
 
     /// Whether parked work (`/new`, `/resume`, `/fork`, reload tails) is still in flight. The
