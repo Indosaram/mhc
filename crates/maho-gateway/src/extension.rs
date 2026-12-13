@@ -413,7 +413,7 @@ fn register_rules(api: &mut ExtensionApi) {
                 let ExtensionEvent::BeforeAgentStart(event) = event else {
                     return Ok(EventResult::None);
                 };
-                let loaded = maho_config::load_native(&ctx.cwd, &maho_config::process_env());
+                let loaded = maho_config::load_native_cached(&ctx.cwd, &maho_config::process_env());
                 let scopes = scopes_from_view(Some(&loaded.view));
                 if scopes.is_empty() {
                     return Ok(EventResult::None);

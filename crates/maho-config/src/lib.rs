@@ -31,7 +31,9 @@ pub use env::{
     user_config_path,
 };
 pub use fs::{ConfigFs, RealFs};
-pub use load::{Harness, Layer, LoadOptions, LoadResult, SourceRecord, load, load_native};
+pub use load::{
+    Harness, Layer, LoadOptions, LoadResult, SourceRecord, load, load_native, load_native_cached,
+};
 pub use migrate::plans::{StartupMigration, run_startup_migration, startup_migration_plans};
 pub use migrate::{
     BatchOptions, BatchResult, BatchStatus, Plan, PlanMode, PlanResult, PlanStatus, run_migrations,
