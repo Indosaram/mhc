@@ -5,7 +5,7 @@ use maho_core::compaction::{
 };
 use maho_ext_api::{
     ApplyCompactionOptions, ApplyCompactionResult, CompactionReason, CompactionResult,
-    ExtensionContext, ExtensionFailure,
+    ExtensionContext, ExtensionFailure, SessionEntry,
 };
 use serde_json::{Value, json};
 
@@ -45,16 +45,31 @@ pub fn branch_values(context: &ExtensionContext) -> Vec<Value> {
         .session_manager
         .get_branch()
         .into_iter()
-        .map(|entry| {
-            let mut data = entry.data;
-            // PERF-DIVERGENCE(senpi compaction): upstream copies entry fields into the JSON view; we move the owned strings instead of cloning them via json!. Resulting values are identical.
-            data["id"] = Value::String(entry.id);
-            data["parentId"] = entry.parent_id.map_or(Value::Null, Value::String);
-            data["timestamp"] = Value::String(entry.timestamp);
-            data["type"] = Value::String(entry.kind);
-            data
-        })
+        .map(branch_entry_value)
         .collect()
+}
+
+/// The JSON view [`branch_values`] gives one branch entry.
+pub(crate) fn branch_entry_value(entry: SessionEntry) -> Value {
+    let mut data = entry.data;
+    // PERF-DIVERGENCE(senpi compaction): upstream copies entry fields into the JSON view; we move the owned strings instead of cloning them via json!. Resulting values are identical.
+    data["id"] = Value::String(entry.id);
+    data["parentId"] = entry.parent_id.map_or(Value::Null, Value::String);
+    data["timestamp"] = Value::String(entry.timestamp);
+    data["type"] = Value::String(entry.kind);
+    data
+}
+
+/// `has_remote_compaction_checkpoint(&branch_values(context))` from the branch's newest compaction
+/// entry alone, the only entry that check reads.
+// PERF-DIVERGENCE(senpi compaction openai-remote.ts): upstream reads the session branch it already holds; the port copied (and rehydrated) the whole branch on every OpenAI remote request to find its newest compaction, and now asks the host for that one entry.
+pub fn has_remote_compaction_checkpoint_on_branch(context: &ExtensionContext) -> bool {
+    context
+        .session_manager
+        .get_latest_branch_entry_of_kind("compaction")
+        .is_some_and(|entry| {
+            crate::openai_remote::has_remote_compaction_checkpoint(&[branch_entry_value(entry)])
+        })
 }
 
 pub fn create_speculative_compaction_snapshot(

@@ -542,6 +542,11 @@ impl maho_ext_api::Extension for CompactionExtension {
                         }
                         // With no remote checkpoint on the branch the rewrite returns before it
                         // reads the origin, so skip the auth lookup (an optimisation over senpi).
+                        // Only the newest compaction entry decides that; the branch is copied
+                        // only when it is a checkpoint.
+                        if !speculative::has_remote_compaction_checkpoint_on_branch(context) {
+                            return Ok(maho_ext_api::EventResult::None);
+                        }
                         let branch = speculative::branch_values(context);
                         if !openai_remote::has_remote_compaction_checkpoint(&branch) {
                             return Ok(maho_ext_api::EventResult::None);

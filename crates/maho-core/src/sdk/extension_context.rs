@@ -90,6 +90,11 @@ impl SessionManager for SessionView {
             },
         )
     }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
+        (self.session)()?
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(entry)
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
         if let Some(session) = (self.session)() {
             session.with_session_manager(|manager| manager.visit_branch_unmaterialized(visit));
