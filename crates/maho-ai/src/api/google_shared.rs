@@ -355,14 +355,14 @@ pub fn convert_messages(
             Message::User(user) => match user.content {
                 UserContent::Text(text) => contents.push(GoogleContent {
                     role: "user".into(),
-                    parts: vec![text_part(sanitize_surrogates(&text))],
+                    parts: vec![text_part(sanitize_surrogates(&text).into_owned())],
                 }),
                 UserContent::Blocks(blocks) => {
                     let parts: Vec<GooglePart> = blocks
                         .iter()
                         .map(|item| match item {
                             crate::types::ContentBlock::Text(text) => {
-                                text_part(sanitize_surrogates(&text.text))
+                                text_part(sanitize_surrogates(&text.text).into_owned())
                             }
                             crate::types::ContentBlock::Image(image) => image_part(image),
                             // The TS union is `(TextContent | ImageContent)[]`; the else branch reads
@@ -415,7 +415,7 @@ pub fn convert_messages(
                                 continue;
                             }
                             parts.push(thinking_signature_text_part(
-                                sanitize_surrogates(&text.text),
+                                sanitize_surrogates(&text.text).into_owned(),
                                 thought_signature,
                             ));
                         }
@@ -435,7 +435,7 @@ pub fn convert_messages(
                                     continue;
                                 }
                                 parts.push(thinking_part(
-                                    sanitize_surrogates(&thinking.thinking),
+                                    sanitize_surrogates(&thinking.thinking).into_owned(),
                                     thought_signature,
                                 ));
                             } else {
@@ -443,7 +443,9 @@ pub fn convert_messages(
                                 if thinking.thinking.trim().is_empty() {
                                     continue;
                                 }
-                                parts.push(text_part(sanitize_surrogates(&thinking.thinking)));
+                                parts.push(text_part(
+                                    sanitize_surrogates(&thinking.thinking).into_owned(),
+                                ));
                             }
                         }
                         crate::types::ContentBlock::ToolCall(tool_call) => {
@@ -452,10 +454,13 @@ pub fn convert_messages(
                                 let arguments = crate::utils::js::json_stringify_pretty(
                                     &Value::Object(tool_call.arguments.clone()),
                                 );
-                                parts.push(text_part(sanitize_surrogates(&format!(
-                                    "[Tool Call: {} (id: {})]\nArguments: {}",
-                                    tool_call.name, tool_call.id, arguments,
-                                ))));
+                                parts.push(text_part(
+                                    sanitize_surrogates(&format!(
+                                        "[Tool Call: {} (id: {})]\nArguments: {}",
+                                        tool_call.name, tool_call.id, arguments,
+                                    ))
+                                    .into_owned(),
+                                ));
                                 continue;
                             }
                             let thought_signature = resolve_thought_signature(
@@ -555,7 +560,7 @@ pub fn convert_messages(
 
                 // Use "output" key for success, "error" key for errors as per SDK documentation
                 let response_value = if has_text {
-                    sanitize_surrogates(&text_result)
+                    sanitize_surrogates(&text_result).into_owned()
                 } else if has_images {
                     "(see attached image)".to_owned()
                 } else {

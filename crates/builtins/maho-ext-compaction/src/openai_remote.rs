@@ -761,7 +761,7 @@ pub fn mark_openai_remote_replay_boundary(
     // reaches a Responses input item is sealed with that message's fingerprint, and the ordinals
     // of the sealed items become the expected replay set.
     let (typed, provenance): (Vec<Message>, Vec<Option<ContextProvenance>>) =
-        convert_to_llm(&mark(&[], &std::collections::BTreeMap::new()))
+        convert_to_llm(mark(&[], &std::collections::BTreeMap::new()))
             .into_iter()
             .filter_map(|message| {
                 let provenance = get_context_provenance(&message).cloned();
@@ -1189,7 +1189,7 @@ mod replay_boundary_tests {
         let tools = vec![apply_patch_tool()];
         let (messages, entry_ids) = context(&branch);
         // The provider request: the same messages, converted with the declared tools.
-        let typed: Vec<Message> = convert_to_llm(&messages)
+        let typed: Vec<Message> = convert_to_llm(messages.to_vec())
             .into_iter()
             .map(|message| serde_json::from_value(message).expect("llm message"))
             .collect();

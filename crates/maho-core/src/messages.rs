@@ -143,9 +143,10 @@ fn with_context_provenance(source: &Value, target: Value) -> Value {
     }
 }
 
-pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
+// PERF-DIVERGENCE(senpi coding-agent messages.ts): convertToLlm maps the input array, sharing passthrough message objects; we take the history by value and move passthrough messages and custom content blocks into the output instead of deep-copying them.
+pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
     let mut converted: Vec<Value> = Vec::with_capacity(messages.len());
-    for message in messages {
+    for mut message in messages {
         let role = message
             .get("role")
             .and_then(Value::as_str)
@@ -157,8 +158,11 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     continue;
                 }
                 converted.push(with_context_provenance(
-                    message,
-                    user_message(vec![text_block(bash_execution_to_text(message))], timestamp),
+                    &message,
+                    user_message(
+                        vec![text_block(bash_execution_to_text(&message))],
+                        timestamp,
+                    ),
                 ));
             }
             "custom" => {
@@ -169,13 +173,13 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                 if is_context_excluded_custom_message(custom_type) {
                     continue;
                 }
-                let content = match message.get("content") {
-                    Some(Value::String(text)) => vec![text_block(text.clone())],
-                    Some(Value::Array(blocks)) => blocks.clone(),
+                let content = match message.get_mut("content").map(Value::take) {
+                    Some(Value::String(text)) => vec![text_block(text)],
+                    Some(Value::Array(blocks)) => blocks,
                     _ => Vec::new(),
                 };
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(content, timestamp),
                 ));
             }
@@ -185,7 +189,7 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(
                         vec![text_block(format!(
                             "{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}"
@@ -200,7 +204,7 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 converted.push(with_context_provenance(
-                    message,
+                    &message,
                     user_message(
                         vec![text_block(format!(
                             "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
@@ -209,7 +213,7 @@ pub fn convert_to_llm(messages: &[Value]) -> Vec<Value> {
                     ),
                 ));
             }
-            _ => converted.push(message.clone()),
+            _ => converted.push(message),
         }
     }
     drop_failed_assistant_turns(converted)
@@ -341,7 +345,8 @@ fn block_data_len(block: &Value) -> usize {
         .unwrap_or(0)
 }
 
-pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> Vec<Value> {
+// PERF-DIVERGENCE(senpi coding-agent messages.ts): elideOldImages returns the input array when nothing is elided and maps the rest; we take the history by value, return that same vector when nothing is elided and move every message that keeps its content instead of deep-copying it.
+pub fn elide_old_images(messages: Vec<Value>, options: &ElideOldImagesOptions) -> Vec<Value> {
     let budget_bytes = options.budget_bytes.unwrap_or(TRANSPORT_IMAGE_BUDGET_BYTES);
     let always_keep_newest = options.always_keep_newest.unwrap_or(1);
     let max_historical_images = options.max_historical_images;
@@ -407,31 +412,31 @@ pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> 
     }
 
     if to_elide.is_empty() {
-        return messages.to_vec();
+        return messages;
     }
 
     messages
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(message_index, message)| {
             let role = message.get("role").and_then(Value::as_str);
             if role != Some("user") && role != Some("toolResult") {
-                return message.clone();
+                return message;
             }
             let Some(Value::Array(content)) = message.get("content") else {
-                return message.clone();
+                return message;
             };
             if !content
                 .iter()
                 .enumerate()
                 .any(|(block_index, _)| to_elide.contains(&(message_index, block_index)))
             {
-                return message.clone();
+                return message;
             }
             let replaced = replace_elided_images(content, |block_index| {
                 to_elide.contains(&(message_index, block_index))
             });
-            let mut updated = message.clone();
+            let mut updated = message;
             updated["content"] = Value::Array(dedupe_consecutive_placeholder(
                 &replaced,
                 IMAGE_ELISION_PLACEHOLDER,
@@ -442,12 +447,12 @@ pub fn elide_old_images(messages: &[Value], options: &ElideOldImagesOptions) -> 
 }
 
 pub fn convert_to_llm_for_transport(
-    messages: &[Value],
+    messages: Vec<Value>,
     options: &TransportConvertOptions,
 ) -> Vec<Value> {
     let converted = convert_to_llm(messages);
     if !options.block_images {
-        return elide_old_images(&converted, &options.elide);
+        return elide_old_images(converted, &options.elide);
     }
     converted
         .into_iter()
@@ -472,7 +477,7 @@ pub fn convert_to_llm_for_transport(
                     }
                 })
                 .collect();
-            let mut updated = message.clone();
+            let mut updated = message;
             updated["content"] = Value::Array(dedupe_consecutive_placeholder(
                 &replaced,
                 BLOCKED_IMAGE_PLACEHOLDER,
@@ -539,7 +544,7 @@ mod tests {
             json!({ "role": "branchSummary", "summary": "s", "fromId": "a", "timestamp": 4 }),
             json!({ "role": "compactionSummary", "summary": "c", "tokensBefore": 5, "timestamp": 6 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 5);
         assert_eq!(converted[0]["role"], "user");
         assert_eq!(converted[1]["role"], "user");
@@ -568,7 +573,7 @@ mod tests {
             json!({ "role": "compactionSummary", "summary": "c", "tokensBefore": 5, "timestamp": 4, "__piContextProvenance": provenance }),
             json!({ "role": "custom", "customType": "t", "content": "plain", "display": false, "timestamp": 5 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         for message in &converted[..4] {
             assert_eq!(
                 message[maho_ai::context_provenance::CONTEXT_PROVENANCE_FIELD],
@@ -587,7 +592,7 @@ mod tests {
         let messages = vec![
             json!({ "role": "bashExecution", "command": "x", "output": "", "excludeFromContext": true, "timestamp": 1 }),
         ];
-        assert!(convert_to_llm(&messages).is_empty());
+        assert!(convert_to_llm(messages).is_empty());
         assert!(!is_context_excluded_custom_message(
             GOAL_CONTINUATION_MESSAGE_TYPE
         ));
@@ -630,7 +635,7 @@ mod tests {
             json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t2" }], "stopReason": "error", "timestamp": 3 }),
             json!({ "role": "toolResult", "toolCallId": "t2", "toolName": "x", "content": [], "isError": false, "timestamp": 4 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[0]["stopReason"], "toolUse");
         assert_eq!(converted[1]["toolCallId"], "t1");
@@ -643,7 +648,7 @@ mod tests {
             json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t1" }], "stopReason": "toolUse", "timestamp": 2 }),
             json!({ "role": "toolResult", "toolCallId": "t1", "content": [], "timestamp": 3 }),
         ];
-        let converted = convert_to_llm(&messages);
+        let converted = convert_to_llm(messages);
         assert_eq!(converted.len(), 2);
         assert_eq!(converted[1]["role"], "toolResult");
     }
@@ -715,7 +720,7 @@ mod tests {
             always_keep_newest: Some(1),
             ..Default::default()
         };
-        let elided = elide_old_images(&messages, &options);
+        let elided = elide_old_images(messages, &options);
         assert_eq!(elided[2]["content"][0]["type"], "image");
         assert_eq!(elided[1]["content"][0]["type"], "image");
         assert_eq!(elided[0]["content"][0]["type"], "text");
@@ -731,7 +736,7 @@ mod tests {
     #[test]
     fn elide_old_images_returns_the_input_when_everything_fits() {
         let messages = vec![image_message(1, 1)];
-        let elided = elide_old_images(&messages, &ElideOldImagesOptions::default());
+        let elided = elide_old_images(messages.clone(), &ElideOldImagesOptions::default());
         assert_eq!(elided, messages);
     }
 
@@ -742,11 +747,38 @@ mod tests {
             block_images: true,
             ..Default::default()
         };
-        let converted = convert_to_llm_for_transport(&messages, &options);
+        let converted = convert_to_llm_for_transport(messages, &options);
         assert_eq!(converted[0]["content"][0]["type"], "text");
         assert_eq!(
             converted[0]["content"][0]["text"],
             BLOCKED_IMAGE_PLACEHOLDER
+        );
+    }
+    #[test]
+    fn transport_conversion_keeps_untouched_messages_byte_identical() {
+        let user = json!({ "role": "user", "content": [{ "type": "text", "text": "hi" }, { "type": "image", "data": "aa", "mimeType": "image/png" }], "timestamp": 1 });
+        let assistant = json!({ "role": "assistant", "content": [{ "type": "toolCall", "id": "t1", "name": "read", "arguments": { "path": "a" } }], "stopReason": "toolUse", "timestamp": 2 });
+        let tool_result = json!({ "role": "toolResult", "toolCallId": "t1", "toolName": "read", "content": [{ "type": "text", "text": "body" }], "isError": false, "timestamp": 3 });
+        let custom = json!({ "role": "custom", "customType": "t", "content": [{ "type": "text", "text": "wake" }], "display": false, "timestamp": 4, "__piContextProvenance": { "origin": "extension" } });
+        let messages = vec![user.clone(), assistant.clone(), tool_result.clone(), custom];
+        let options = TransportConvertOptions {
+            elide: ElideOldImagesOptions {
+                budget_bytes: Some(TRANSPORT_IMAGE_BUDGET_BYTES),
+                always_keep_newest: Some(1),
+                max_historical_images: None,
+            },
+            block_images: false,
+        };
+        let converted = convert_to_llm_for_transport(messages, &options);
+        let expected = vec![
+            user,
+            assistant,
+            tool_result,
+            json!({ "role": "user", "content": [{ "type": "text", "text": "wake" }], "timestamp": 4, "__piContextProvenance": { "origin": "extension" } }),
+        ];
+        assert_eq!(
+            serde_json::to_string(&converted).expect("serialize"),
+            serde_json::to_string(&expected).expect("serialize")
         );
     }
 }

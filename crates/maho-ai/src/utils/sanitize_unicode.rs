@@ -2,6 +2,8 @@
 //!
 //! Rust `str` cannot hold unpaired surrogates, so the TS sanitizer operates on UTF-16 input here.
 
+use std::borrow::Cow;
+
 /// Removes unpaired UTF-16 surrogates and decodes the rest.
 pub fn sanitize_surrogates_utf16(units: &[u16]) -> String {
     char::decode_utf16(units.iter().copied())
@@ -10,8 +12,9 @@ pub fn sanitize_surrogates_utf16(units: &[u16]) -> String {
 }
 
 /// A `str` is already surrogate-free; returned unchanged for call-site parity.
-pub fn sanitize_surrogates(text: &str) -> String {
-    text.to_owned()
+// PERF-DIVERGENCE(senpi packages/ai/src/utils/sanitize-unicode.ts): sanitizeSurrogates returns a new string; ours borrows the input, since a Rust `str` has no unpaired surrogates to strip.
+pub fn sanitize_surrogates(text: &str) -> Cow<'_, str> {
+    Cow::Borrowed(text)
 }
 
 #[cfg(test)]
@@ -30,6 +33,6 @@ mod tests {
         assert_eq!(sanitize_surrogates_utf16(&units), "Text  here");
         units = vec![0xDC00, 0x61];
         assert_eq!(sanitize_surrogates_utf16(&units), "a");
-        assert_eq!(sanitize_surrogates("ok"), "ok");
+        assert!(matches!(sanitize_surrogates("ok"), Cow::Borrowed("ok")));
     }
 }

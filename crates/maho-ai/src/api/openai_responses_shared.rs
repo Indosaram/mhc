@@ -200,7 +200,7 @@ fn convert_tool_result_output(model: &Model, content: &[ContentBlock]) -> Value 
         } else {
             "(see attached image)".to_owned()
         };
-        return Value::String(sanitize_surrogates(&text));
+        return Value::from(sanitize_surrogates(&text));
     }
 
     let mut output: Vec<Value> = Vec::new();
@@ -669,7 +669,7 @@ pub fn convert_responses_messages_with_provenance(
                                     &tool_call.arguments,
                                     &property,
                                 )
-                                .map(|input| sanitize_surrogates(&input))
+                                .map(|input| sanitize_surrogates(&input).into_owned())
                                 .unwrap_or_default();
                                 let mut item = Map::new();
                                 item.insert("type".into(), json!("custom_tool_call"));

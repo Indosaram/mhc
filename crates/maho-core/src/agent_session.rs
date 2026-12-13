@@ -13812,8 +13812,9 @@ impl AgentSession {
             ),
             None => branch_summarization::BRANCH_SUMMARY_PROMPT.to_owned(),
         };
-        let transcript =
-            utils::serialize_conversation(&crate::messages::convert_to_llm(&preparation.messages));
+        let transcript = utils::serialize_conversation(&crate::messages::convert_to_llm(
+            preparation.messages.to_vec(),
+        ));
         let prompt = format!("<conversation>\n{transcript}\n</conversation>\n\n{instructions}");
         let auth = self.get_summarization_request_auth(&model).await?;
         let AgentMessage::Llm(message) = make_user_message(&prompt, None) else {

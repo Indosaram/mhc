@@ -180,7 +180,7 @@ pub fn build_params(
     context: &ImagesContext,
     options: Option<&ImagesOptions>,
 ) -> Result<Map<String, Value>, String> {
-    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut prompt_parts = Vec::new();
     for item in &context.input {
         if let crate::types::ContentBlock::Text(text) = item {
             let text = crate::utils::sanitize_unicode::sanitize_surrogates(&text.text);

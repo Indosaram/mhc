@@ -220,7 +220,7 @@ pub fn admit_cursor_history(
     };
     let (capped, capped_changed) =
         cap_tool_result_bodies(messages, max_chars.unwrap_or(CURSOR_TOOL_RESULT_MAX_CHARS));
-    let measure_candidate = |candidate: &[Value]| measure(&convert_to_llm(candidate));
+    let measure_candidate = |candidate: &[Value]| measure(&convert_to_llm(candidate.to_vec()));
 
     let bytes_before = measure_candidate(&capped);
     if bytes_before <= budget_bytes {
