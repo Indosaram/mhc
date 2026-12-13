@@ -4,7 +4,8 @@ use crate::{
     settings::{PromptPresetName, load_prompt_preset_settings},
 };
 use maho_core::{
-    dynamic_prompt::build::BuildDynamicSystemPromptOptions, settings_manager::SettingsManager,
+    dynamic_prompt::build::BuildDynamicSystemPromptOptions,
+    settings_snapshot::load_settings_snapshot,
 };
 use maho_ext_api::{
     BeforeAgentStartEventResult, BuildSystemPromptOptions, Component, EventKind, EventResult,
@@ -132,7 +133,7 @@ pub fn resolve_home() -> String {
 
 pub(crate) fn settings(ctx: &ExtensionContext) -> PromptPresetName {
     let home = resolve_home();
-    let settings = SettingsManager::create(
+    let settings = load_settings_snapshot(
         &ctx.cwd.to_string_lossy(),
         &ctx.agent_dir.to_string_lossy(),
         &home,

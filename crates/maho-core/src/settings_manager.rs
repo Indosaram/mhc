@@ -1069,16 +1069,7 @@ impl SettingsManager {
 
     /// senpi `getTodoFirstTurnPlan`: `remind` and `off` are honored; anything else is `force`.
     pub fn get_todo_first_turn_plan(&self) -> &'static str {
-        match self
-            .settings
-            .get("todo")
-            .and_then(|todo| todo.get("firstTurnPlan"))
-            .and_then(Value::as_str)
-        {
-            Some("remind") => "remind",
-            Some("off") => "off",
-            _ => "force",
-        }
+        todo_first_turn_plan(&self.settings)
     }
 
     /// senpi `getAskUserSettings`.
@@ -2257,6 +2248,20 @@ impl SettingsManager {
 }
 
 /// senpi `SettingsManager.migrateSettings`: rewrite old settings shapes to the current ones.
+/// senpi `getTodoFirstTurnPlan` over merged settings: `remind` and `off` are honored; anything
+/// else is `force`.
+pub(crate) fn todo_first_turn_plan(settings: &Settings) -> &'static str {
+    match settings
+        .get("todo")
+        .and_then(|todo| todo.get("firstTurnPlan"))
+        .and_then(Value::as_str)
+    {
+        Some("remind") => "remind",
+        Some("off") => "off",
+        _ => "force",
+    }
+}
+
 pub fn migrate_settings(mut settings: Settings) -> Settings {
     // queueMode -> steeringMode
     if settings.contains_key("queueMode")
