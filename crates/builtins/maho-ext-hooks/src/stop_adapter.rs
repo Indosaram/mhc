@@ -12,31 +12,7 @@ pub async fn apply_stop_hook_result(
     use crate::dispatcher::HookDispatchDecision;
     use maho_ext_api::types::*;
     let session_id = ctx.session_manager.session_id();
-    let previous = ctx
-        .session_manager
-        .reduce_history(json!(0), &mut |acc, entry| {
-            if entry.kind != "custom"
-                || entry.data.get("customType").and_then(Value::as_str)
-                    != Some(STOP_STATE_CUSTOM_TYPE)
-            {
-                return acc;
-            }
-            let Some(state) = entry.data.get("data") else {
-                return acc;
-            };
-            if state.get("sessionId").and_then(Value::as_str) != Some(session_id)
-                || state.get("turnKey").and_then(Value::as_str) != Some(turn_key)
-            {
-                return acc;
-            }
-            state
-                .get("count")
-                .filter(|count| count.is_u64())
-                .cloned()
-                .unwrap_or(acc)
-        })
-        .as_u64()
-        .unwrap_or(0);
+    let previous = previous_stop_count(ctx.session_manager.as_ref(), session_id, turn_key);
     if previous >= STOP_REENTRY_LIMIT as u64 {
         api.append_entry(
             STOP_STATE_CUSTOM_TYPE,
@@ -154,6 +130,53 @@ pub async fn apply_stop_hook_result(
         )?;
     }
     Ok(())
+}
+/// The `count` of the newest stop-state entry recorded for `session_id` and `turn_key`, or 0.
+///
+/// PERF-DIVERGENCE(senpi hooks stop adapter): upstream folds every session entry oldest first,
+/// letting each accepted stop-state entry replace the running count; this walks the stop-state
+/// entries newest first and stops at the first accepted one. Entries the fold does not accept
+/// leave its count unchanged, so the newest accepted entry decides both results.
+fn previous_stop_count(
+    session: &dyn maho_ext_api::types::SessionManager,
+    session_id: &str,
+    turn_key: &str,
+) -> u64 {
+    let mut previous = 0;
+    session.for_each_entry_rev_where(
+        &|data| {
+            data.get("type").and_then(Value::as_str) == Some("custom")
+                && data.get("customType").and_then(Value::as_str) == Some(STOP_STATE_CUSTOM_TYPE)
+        },
+        &mut |entry| match stop_state_count(&entry, session_id, turn_key) {
+            Some(count) => {
+                previous = count;
+                std::ops::ControlFlow::Break(())
+            }
+            None => std::ops::ControlFlow::Continue(()),
+        },
+    );
+    previous
+}
+/// The `count` a stop-state `entry` records for `session_id` and `turn_key`, when it records an
+/// unsigned integer one.
+fn stop_state_count(
+    entry: &maho_ext_api::types::SessionEntry,
+    session_id: &str,
+    turn_key: &str,
+) -> Option<u64> {
+    if entry.kind != "custom"
+        || entry.data.get("customType").and_then(Value::as_str) != Some(STOP_STATE_CUSTOM_TYPE)
+    {
+        return None;
+    }
+    let state = entry.data.get("data")?;
+    if state.get("sessionId").and_then(Value::as_str) != Some(session_id)
+        || state.get("turnKey").and_then(Value::as_str) != Some(turn_key)
+    {
+        return None;
+    }
+    state.get("count").and_then(Value::as_u64)
 }
 fn stop_diagnostic(
     source: &crate::types::HookSourceMetadata,
@@ -355,5 +378,128 @@ mod tests {
         assert_eq!(input["hook_event_name"], "Stop");
         assert_eq!(input["cwd"], "/repo");
         assert_eq!(input["transcript_path"], "/t.jsonl");
+    }
+
+    struct History(Vec<maho_ext_api::types::SessionEntry>);
+    impl maho_ext_api::types::ToolSessionManager for History {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::types::SessionManager for History {
+        fn get_entries(&self) -> Vec<maho_ext_api::types::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::types::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn entry(index: usize, kind: &str, mut data: Value) -> maho_ext_api::types::SessionEntry {
+        data["type"] = json!(kind);
+        maho_ext_api::types::SessionEntry {
+            id: index.to_string(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: kind.to_owned(),
+            data,
+        }
+    }
+
+    fn stop_state(index: usize, state: Value) -> maho_ext_api::types::SessionEntry {
+        entry(
+            index,
+            "custom",
+            json!({"customType": STOP_STATE_CUSTOM_TYPE, "data": state}),
+        )
+    }
+
+    /// The oldest-first fold `apply_stop_hook_result` used before the newest-first walk.
+    fn folded_count(
+        session: &dyn maho_ext_api::types::SessionManager,
+        session_id: &str,
+        turn_key: &str,
+    ) -> u64 {
+        session
+            .reduce_history(json!(0), &mut |acc, entry| {
+                if entry.kind != "custom"
+                    || entry.data.get("customType").and_then(Value::as_str)
+                        != Some(STOP_STATE_CUSTOM_TYPE)
+                {
+                    return acc;
+                }
+                let Some(state) = entry.data.get("data") else {
+                    return acc;
+                };
+                if state.get("sessionId").and_then(Value::as_str) != Some(session_id)
+                    || state.get("turnKey").and_then(Value::as_str) != Some(turn_key)
+                {
+                    return acc;
+                }
+                state
+                    .get("count")
+                    .filter(|count| count.is_u64())
+                    .cloned()
+                    .unwrap_or(acc)
+            })
+            .as_u64()
+            .unwrap_or(0)
+    }
+
+    /// Every entry the fold skips leaves the count of the newest accepted one standing, so the
+    /// newest-first walk agrees with the fold on every prefix of a mixed history.
+    #[test]
+    fn previous_stop_count_matches_the_history_fold() {
+        let entries = vec![
+            entry(0, "message", json!({"message": {"role": "user"}})),
+            stop_state(1, json!({"count": 1, "sessionId": "s", "turnKey": "t"})),
+            stop_state(2, json!({"count": 5, "sessionId": "other", "turnKey": "t"})),
+            stop_state(3, json!({"count": 3, "sessionId": "s", "turnKey": "t"})),
+            stop_state(4, json!({"count": 6, "sessionId": "s", "turnKey": "u"})),
+            stop_state(5, json!({"count": "7", "sessionId": "s", "turnKey": "t"})),
+            stop_state(6, json!({"count": -1, "sessionId": "s", "turnKey": "t"})),
+            stop_state(7, json!({"count": 2.5, "sessionId": "s", "turnKey": "t"})),
+            stop_state(8, json!({"sessionId": "s", "turnKey": "t"})),
+            entry(9, "custom", json!({"customType": STOP_STATE_CUSTOM_TYPE})),
+            entry(
+                10,
+                "custom",
+                json!({"customType": STOP_DIAGNOSTICS_CUSTOM_TYPE, "data": {"count": 4, "sessionId": "s", "turnKey": "t"}}),
+            ),
+            entry(
+                11,
+                "custom_message",
+                json!({"customType": STOP_STATE_CUSTOM_TYPE, "data": {"count": 4, "sessionId": "s", "turnKey": "t"}}),
+            ),
+            stop_state(12, json!({"count": 0, "sessionId": "s", "turnKey": "t"})),
+            entry(13, "message", json!({"message": {"role": "assistant"}})),
+        ];
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for len in 0..=entries.len() {
+            let history = History(entries[..len].to_vec());
+            for (session_id, turn_key) in [("s", "t"), ("s", "u"), ("other", "t"), ("s", "x")] {
+                expected.push(folded_count(&history, session_id, turn_key));
+                actual.push(previous_stop_count(&history, session_id, turn_key));
+            }
+        }
+        assert_eq!(actual, expected);
+        let full = History(entries);
+        assert_eq!(previous_stop_count(&full, "s", "t"), 0);
+        assert_eq!(
+            previous_stop_count(&History(full.0[..12].to_vec()), "s", "t"),
+            3
+        );
+        assert_eq!(previous_stop_count(&full, "s", "u"), 6);
+        assert_eq!(previous_stop_count(&full, "s", "x"), 0);
     }
 }
