@@ -4035,6 +4035,27 @@ impl SessionManager {
         build_session_path(&self.compact_entries(), leaf_id)
     }
 
+    /// senpi `getFullBranch(leafId)`: the root-to-`leaf_id` path over the whole persisted history,
+    /// following each entry's own `parentId`. `branch` walks the resident mirror, which a
+    /// compaction trim cuts to the latest window with `parentId` rewritten, so a fork read there
+    /// would drop every earlier entry. Empty when `leaf_id` is in neither.
+    pub fn full_branch(&self, leaf_id: &str) -> Vec<Value> {
+        if !(self.mirror_trimmed && self.session_file.is_some()) {
+            if !self.by_id.contains_key(leaf_id) {
+                return Vec::new();
+            }
+            return self.branch(Some(leaf_id));
+        }
+        let entries = self.entries();
+        if !entries
+            .iter()
+            .any(|entry| entry.get("id").and_then(Value::as_str) == Some(leaf_id))
+        {
+            return Vec::new();
+        }
+        build_session_path(&entries, Some(leaf_id))
+    }
+
     /// The entries of `current_branch()` whose `type` is one of `kinds`, in branch order, materializing
     /// only those: the same result as filtering `current_branch()`, without building the shared
     /// materialized view of the whole history.
@@ -4318,10 +4339,10 @@ impl SessionManager {
     /// resolved labels are re-appended at the tail. Returns the new session file when persisting.
     pub fn create_branched_session(&mut self, leaf_id: &str) -> Result<Option<String>, String> {
         let previous_session_file = self.session_file.clone();
-        if !self.by_id.contains_key(leaf_id) {
+        let path = self.full_branch(leaf_id);
+        if path.is_empty() {
             return Err(format!("Entry {leaf_id} not found"));
         }
-        let path = self.branch(Some(leaf_id));
         self.transcript_file.reset();
         let mut path_without_labels: Vec<Value> = Vec::new();
         let mut replacement_by_label_id: HashMap<String, String> = HashMap::new();
@@ -4440,6 +4461,12 @@ impl SessionManager {
             self.check_session_hold()?;
             self.file_entries = file_entries;
             self.invalidate_entries_cache();
+            // The new mirror holds the whole branch (senpi resets `mirrorTrimmed`/`trimmedIds`); a
+            // trimmed flag would send whole-history readers to a file not written yet. With it
+            // cleared, `build_index` also resets `verbatim_from_count`, `full_entry_count` and the
+            // usage/settled/archived caches the trim had kept.
+            self.mirror_trimmed = false;
+            self.trimmed_entry_count = 0;
             self.build_index();
             // Defer the write to the first assistant response when the branch has none, matching
             // the new_session contract.
@@ -4464,6 +4491,8 @@ impl SessionManager {
         self.file_entries = file_entries;
         self.invalidate_entries_cache();
         self.session_id = new_session_id;
+        self.mirror_trimmed = false;
+        self.trimmed_entry_count = 0;
         self.build_index();
         self.journal_replace();
         Ok(None)
@@ -6345,6 +6374,92 @@ mod tests {
         );
         assert_eq!(memory.entries().len(), 1);
         assert_eq!(memory.header().expect("header").get("parentSession"), None);
+    }
+
+    #[test]
+    fn branched_sessions_of_a_trimmed_mirror_match_an_untrimmed_copy() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let copies = tempfile::tempdir().expect("copies");
+        let copies_dir = copies.path().to_string_lossy().into_owned();
+        let id = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+        let without_header = |entries: Vec<Value>| -> Vec<Value> {
+            entries
+                .into_iter()
+                .filter(|entry| entry_type(entry) != "session")
+                .collect()
+        };
+        // 0: a message the trim drops, 1: `firstKeptEntryId`, 2: an entry after the compaction.
+        for case in 0..3 {
+            let mut manager = SessionManager::create(&dir, Some(&dir), None);
+            let old =
+                manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+            manager.append_message(
+                json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+            );
+            let kept = manager
+                .append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+            manager.append_compaction("digest", &id(&kept), 10, None, None, None);
+            let after = manager
+                .append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
+            assert!(manager.mirror_trimmed, "case {case}: the compaction trims");
+            assert!(
+                !manager.contains_entry(&id(&old)),
+                "case {case}: old is trimmed"
+            );
+            let leaf = id(&[old, kept, after][case]);
+
+            let copy = copies.path().join(format!("copy-{case}.jsonl"));
+            std::fs::copy(manager.session_file().expect("session file"), &copy).expect("copy");
+            let mut untrimmed =
+                SessionManager::open(&copy.to_string_lossy(), Some(&copies_dir), None, None)
+                    .expect("open copy");
+            assert!(!untrimmed.mirror_trimmed);
+
+            let file = manager.create_branched_session(&leaf).expect("fork");
+            let expected_file = untrimmed.create_branched_session(&leaf).expect("fork copy");
+            assert!(
+                !manager.mirror_trimmed,
+                "case {case}: the fork is untrimmed"
+            );
+            assert_eq!(manager.trimmed_entry_count, 0);
+            assert_eq!(manager.full_entry_count, untrimmed.full_entry_count);
+            assert_eq!(manager.verbatim_from_count, untrimmed.verbatim_from_count);
+            assert_eq!(manager.is_flushed(), untrimmed.is_flushed());
+            // Whole-history readers, before any flush in the case that defers it.
+            assert_eq!(manager.entries(), untrimmed.entries(), "case {case}");
+            assert_eq!(manager.entries().len(), 2 * case + 1, "case {case}");
+            assert_eq!(manager.current_context(), untrimmed.current_context());
+            assert_eq!(
+                manager.entries_of_types(&["message"]),
+                untrimmed.entries_of_types(&["message"])
+            );
+            if manager.is_flushed() {
+                assert_eq!(
+                    without_header(load_entries_from_file(&file.expect("file"))),
+                    without_header(load_entries_from_file(&expected_file.expect("file"))),
+                    "case {case}"
+                );
+            } else {
+                assert_eq!(
+                    case, 0,
+                    "only the fork before any assistant defers its write"
+                );
+            }
+        }
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 }));
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 2 }));
+        manager.append_compaction("digest", &id(&kept), 10, None, None, None);
+        assert!(manager.mirror_trimmed);
+        assert_eq!(
+            manager.create_branched_session("missing"),
+            Err("Entry missing not found".to_owned())
+        );
     }
 
     #[test]
