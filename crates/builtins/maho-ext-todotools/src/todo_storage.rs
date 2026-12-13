@@ -85,12 +85,27 @@ pub fn get_latest_phases_from_branch_entries(entries: &[Value]) -> Vec<TodoPhase
     get_latest_state_from_branch_entries(entries).phases
 }
 pub fn get_latest_state_from_branch_entries(entries: &[Value]) -> TodoState {
+    get_latest_state_from_typed_entries(entries.iter().map(|entry| {
+        (
+            entry
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            entry,
+        )
+    }))
+}
+/// [`get_latest_state_from_branch_entries`] over `(type, entry)` pairs, so a caller holding
+/// session entries whose type is stored beside the payload need not copy each payload to insert it.
+pub fn get_latest_state_from_typed_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a Value)>,
+) -> TodoState {
     let mut state = TodoState {
         phases: Vec::new(),
         ask: None,
     };
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) == Some("custom")
+    for (kind, entry) in entries {
+        if kind == "custom"
             && entry.get("customType").and_then(Value::as_str) == Some(TODO_STATE_ENTRY_TYPE)
         {
             if let Some(parsed) = entry.get("data").and_then(read_todo_state_payload) {
@@ -98,7 +113,7 @@ pub fn get_latest_state_from_branch_entries(entries: &[Value]) -> TodoState {
             }
             continue;
         }
-        if entry.get("type").and_then(Value::as_str) != Some("message") {
+        if kind != "message" {
             continue;
         }
         let Some(message) = entry.get("message") else {
@@ -131,6 +146,36 @@ mod ask_state_tests {
         let state = get_latest_state_from_branch_entries(&entries);
         assert_eq!(state.ask, None);
         assert_eq!(state.phases[0].name, "Build");
+    }
+    #[test]
+    fn typed_entries_match_branch_entries_with_inline_type() {
+        let entries = [
+            json!({"type":"custom","customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[{"name":"Plan","tasks":[{"content":"a","status":"pending"}]}],"ask":{"entryId":"m1","text":"Ship","capturedAt":1}}}),
+            json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[{"name":"Build","tasks":[{"content":"b","status":"in_progress"}]}]}}}),
+            json!({"type":"message","message":{"role":"toolResult","toolName":"read","details":{"schema":"v2","phases":[]}}}),
+            json!({"type":"custom_message","customType":TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[]}}),
+            json!({"message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[]}}}),
+        ];
+        for end in 0..=entries.len() {
+            let slice = &entries[..end];
+            let typed = get_latest_state_from_typed_entries(slice.iter().map(|entry| {
+                (
+                    entry
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    entry,
+                )
+            }));
+            assert_eq!(typed, get_latest_state_from_branch_entries(slice));
+        }
+        // The type comes from the pair, not the payload: a payload without "type" still counts.
+        let untyped = json!({"message":{"role":"toolResult","toolName":"todo","details":{"schema":"v2","phases":[{"name":"Ship","tasks":[]}]}}});
+        let typed = get_latest_state_from_typed_entries([("message", &untyped)]);
+        let mut inline = untyped.clone();
+        inline["type"] = "message".into();
+        assert_eq!(typed, get_latest_state_from_branch_entries(&[inline]));
+        assert_eq!(typed.phases[0].name, "Ship");
     }
     #[test]
     fn invalid_ask_is_ignored_without_dropping_phases() {
