@@ -44,7 +44,7 @@ pub use tool::{
 /// The `disabled_skills` denylist for `cwd`: the union over every `omo.jsonc` layer
 /// (`maho_config::collect_disabled_skills`, harness `native`, active profile).
 pub fn disabled_skills(cwd: &std::path::Path) -> Vec<String> {
-    let loaded = maho_config::load_native(cwd, &maho_config::process_env());
+    let loaded = maho_config::load_native_cached(cwd, &maho_config::process_env());
     maho_config::collect_disabled_skills(
         &loaded.layers,
         &maho_config::Harness::Native,
