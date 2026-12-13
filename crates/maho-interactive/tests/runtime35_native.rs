@@ -6710,6 +6710,62 @@ async fn a_session_switch_waits_for_writes_queued_in_the_same_batch() {
 }
 
 #[tokio::test]
+async fn shown_tips_are_read_at_once_and_committed_by_the_serial_writer() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    // Holds the writer, so the tip writes queued after it stay unwritten until released.
+    mode.queue_write_for_test(move || gate.recv().map_err(|error| error.to_string()));
+    let mut expected = mode.tips_history();
+    mode.record_shown_tip_for_test("queued-tip-a", 10);
+    mode.record_shown_tip_for_test("queued-tip-b", 20);
+    expected.insert("queued-tip-a".to_owned(), 10);
+    expected.insert("queued-tip-b".to_owned(), 20);
+    assert_eq!(
+        mode.tips_history(),
+        expected,
+        "the second record builds on the first before either is written"
+    );
+    let expected_value = serde_json::to_value(&expected).expect("tipsHistory value");
+    let stored =
+        || session.with_settings_manager(|settings| settings.get_value("tipsHistory").cloned());
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    mode.poll_after_paint(&waker);
+    assert_ne!(
+        stored(),
+        Some(expected_value.clone()),
+        "the tip writes wait behind the held writer"
+    );
+    assert_eq!(mode.tips_history(), expected);
+    release.send(()).expect("release the writer");
+    let mut wakes = 0usize;
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        wakes += 1;
+        assert!(wakes < 8, "the parked tip writes did not settle");
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("a parked tip write must wake the frame within 10s")
+            .expect("a parked tip write wakes the frame");
+    }
+    assert_eq!(
+        stored(),
+        Some(expected_value),
+        "the settings hold what the inline writes left"
+    );
+    assert_eq!(mode.tips_history(), expected);
+}
+
+#[tokio::test]
 async fn quit_commits_writes_still_queued() {
     let (mut mode, _directory) = native_mode();
     let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

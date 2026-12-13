@@ -16211,7 +16211,7 @@ impl AgentSession {
     // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans the live array; the port used to
     // deep-clone the whole agent state and then the transcript for each of these reads. Resident
     // tokens are hydrated on the one message returned, so the value is identical.
-    fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
+    pub fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
         let (latest, empty) = self.agent.with_messages(|messages| {
             (
                 messages
