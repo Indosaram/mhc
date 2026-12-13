@@ -207,6 +207,16 @@ async fn at07_wrong_extension_or_no_markers_formats_nothing() {
 }
 
 #[cfg(unix)]
+fn git_init(dir: &Path) {
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn at08_large_and_git_ignored_files_are_skipped() {
     let project = Project::new();
@@ -215,12 +225,7 @@ async fn at08_large_and_git_ignored_files_are_skipped() {
     project.file("big.go", &"x".repeat(64));
     project.file(".gitignore", "gen.go\n");
     project.file("gen.go", "package m\n");
-    let status = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(project.cwd())
-        .status()
-        .expect("git init");
-    assert!(status.success());
+    git_init(project.cwd());
     let host = project.host();
     let mut config = settings(Mode::Required);
     config.max_file_bytes = 16;
@@ -649,4 +654,57 @@ fn given_a_config_file_rewritten_within_one_timestamp_when_loading_settings_then
         Settings::load(dir.path()).timeout,
         Duration::from_millis(2222)
     );
+}
+
+/// One `git check-ignore` process answers for every file of the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_several_files_when_formatting_then_one_git_process_checks_them_all() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    for name in ["a.go", "gen.go", "b.go"] {
+        project.file(name, "package m\n");
+    }
+    git_init(project.cwd());
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", "b.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(host.processes(), 3, "one git process, two formatter runs");
+}
+
+/// Git refuses a batch holding a file it cannot place; each file is then asked about alone, so
+/// the ignored file next to it is still skipped.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_outside_the_repository_when_formatting_then_ignored_files_are_still_skipped()
+{
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    project.file("a.go", "package m\n");
+    project.file("gen.go", "package m\n");
+    git_init(project.cwd());
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = elsewhere.path().join("o.go");
+    write(&outside, "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", outside.to_string_lossy()]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| !block.contains("gen.go")),
+        "{report:?}"
+    );
+    assert_eq!(host.formatter_runs(), 2);
 }
