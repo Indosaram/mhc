@@ -58,6 +58,11 @@ impl TransformedMarkdown {
     pub fn markdown(&self) -> &maho_tui::components::markdown::Markdown {
         &self.markdown
     }
+    /// Marks this text as a streaming intermediate state (see `Markdown::set_streaming`).
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.markdown.set_streaming(streaming);
+        self
+    }
 }
 impl maho_tui::tui::Component for TransformedMarkdown {
     fn render(&mut self, width: usize) -> Vec<String> {

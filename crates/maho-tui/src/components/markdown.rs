@@ -89,6 +89,19 @@ struct CacheEntry<T> {
     value: T,
 }
 
+/// Shared-cache keys for one non-streaming render, plus the source both entries hold.
+struct CacheKeys {
+    content_key: String,
+    render_key: String,
+    source: Arc<str>,
+}
+
+fn lex_markdown(source: &str) -> Vec<Token> {
+    let mut tokens = Lexer::new().lex(source);
+    trim_partial_closing_fences(&mut tokens);
+    tokens
+}
+
 fn cache_set<T>(cache: &mut IndexMap<String, T>, key: String, value: T, max_size: usize) {
     cache.shift_remove(&key);
     cache.insert(key, value);
@@ -165,6 +178,7 @@ pub struct Markdown {
     cached_text: Option<String>,
     cached_width: Option<usize>,
     cached_lines: Option<Vec<String>>,
+    streaming: bool,
 }
 
 impl Markdown {
@@ -188,7 +202,14 @@ impl Markdown {
             cached_text: None,
             cached_width: None,
             cached_lines: None,
+            streaming: false,
         }
+    }
+
+    /// Marks the text as a streaming intermediate state: renders skip the shared parse and
+    /// render caches, whose entries would never be hit again once the next delta arrives.
+    pub fn set_streaming(&mut self, streaming: bool) {
+        self.streaming = streaming;
     }
 
     pub fn set_text(&mut self, text: &str) {
@@ -223,9 +244,8 @@ impl Markdown {
         }
 
         let content_width = 1.max(width.saturating_sub(self.padding_x * 2));
-        let text = self.text.clone();
 
-        if text.trim().is_empty() {
+        if self.text.trim().is_empty() {
             let result: Vec<String> = Vec::new();
             self.cached_text = Some(self.text.clone());
             self.cached_width = Some(width);
@@ -233,82 +253,50 @@ impl Markdown {
             return result;
         }
 
-        let normalized_text = text.replace('\t', "   ");
-        let normalized_content_key = content_key(&normalized_text);
-        let capabilities = get_capabilities();
-        let images_key = match capabilities.images {
-            Some(crate::terminal_capabilities::ImageProtocol::Kitty) => "kitty",
-            Some(crate::terminal_capabilities::ImageProtocol::Iterm2) => "iterm2",
-            None => "",
-        };
-        let flags = u8::from(self.options.preserve_ordered_list_markers)
-            | (u8::from(self.options.preserve_backslash_escapes) << 1)
-            | (u8::from(self.options.render_latex == Some(false)) << 2);
-        let render_key = [
-            normalized_content_key.clone(),
-            width.to_string(),
-            content_width.to_string(),
-            self.padding_x.to_string(),
-            self.padding_y.to_string(),
-            self.theme
-                .code_block_indent
-                .clone()
-                .unwrap_or_else(|| "  ".to_string()),
-            flags.to_string(),
-            self.theme_id().to_string(),
-            self.style_id().to_string(),
-            images_key.to_string(),
-            u8::from(capabilities.hyperlinks).to_string(),
-        ]
-        .join("\u{0}");
-
-        {
-            let cache = RENDER_CACHE
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = cache.get(&render_key)
-                && *entry.source == *normalized_text
-            {
-                let lines = entry.value.to_vec();
-                drop(cache);
-                self.cached_text = Some(self.text.clone());
-                self.cached_width = Some(width);
-                self.cached_lines = Some(lines.clone());
-                return lines;
+        let normalized_text = self.text.replace('\t', "   ");
+        // PERF-DIVERGENCE(senpi markdown.ts): upstream looks up and inserts every rendered text in
+        // renderCache/parseCache; a streaming intermediate state is never rendered again once the
+        // next delta lands, so it skips the content hash, both lookups and both inserts (and the
+        // source and line copies they hold). The lexed tokens and rendered lines are the same.
+        let cache_keys = if self.streaming {
+            None
+        } else {
+            match self.cached_render(&normalized_text, width, content_width) {
+                Ok(keys) => Some(keys),
+                Err(lines) => return lines,
             }
-        }
+        };
 
-        let normalized_source: Arc<str> = Arc::from(normalized_text.as_str());
-        let tokens = {
-            let cached = {
-                let cache = PARSE_CACHE
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache
-                    .get(&normalized_content_key)
-                    .filter(|entry| *entry.source == *normalized_text)
-                    .map(|entry| Arc::clone(&entry.value))
-            };
-            match cached {
-                Some(tokens) => tokens,
-                None => {
-                    let mut lexer = Lexer::new();
-                    let mut tokens = lexer.lex(&normalized_text);
-                    trim_partial_closing_fences(&mut tokens);
-                    let tokens = Arc::new(tokens);
-                    let mut cache = PARSE_CACHE
+        let tokens: Arc<Vec<Token>> = match &cache_keys {
+            None => Arc::new(lex_markdown(&normalized_text)),
+            Some(keys) => {
+                let cached = {
+                    let cache = PARSE_CACHE
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    cache_set(
-                        &mut cache,
-                        normalized_content_key.clone(),
-                        CacheEntry {
-                            source: Arc::clone(&normalized_source),
-                            value: Arc::clone(&tokens),
-                        },
-                        PARSE_CACHE_MAX,
-                    );
-                    tokens
+                    cache
+                        .get(&keys.content_key)
+                        .filter(|entry| *entry.source == *normalized_text)
+                        .map(|entry| Arc::clone(&entry.value))
+                };
+                match cached {
+                    Some(tokens) => tokens,
+                    None => {
+                        let tokens = Arc::new(lex_markdown(&normalized_text));
+                        let mut cache = PARSE_CACHE
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        cache_set(
+                            &mut cache,
+                            keys.content_key.clone(),
+                            CacheEntry {
+                                source: Arc::clone(&keys.source),
+                                value: Arc::clone(&tokens),
+                            },
+                            PARSE_CACHE_MAX,
+                        );
+                        tokens
+                    }
                 }
             }
         };
@@ -377,15 +365,15 @@ impl Markdown {
         self.cached_text = Some(self.text.clone());
         self.cached_width = Some(width);
         self.cached_lines = Some(result.clone());
-        {
+        if let Some(keys) = cache_keys {
             let mut cache = RENDER_CACHE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache_set(
                 &mut cache,
-                render_key,
+                keys.render_key,
                 CacheEntry {
-                    source: normalized_source,
+                    source: keys.source,
                     value: Arc::new(result.clone()),
                 },
                 RENDER_CACHE_MAX,
@@ -397,6 +385,65 @@ impl Markdown {
         } else {
             result
         }
+    }
+
+    /// Looks the normalized text up in the shared render cache. A hit fills this component's
+    /// cache and comes back as `Err(lines)`; a miss returns the keys the caller stores under.
+    fn cached_render(
+        &mut self,
+        normalized_text: &str,
+        width: usize,
+        content_width: usize,
+    ) -> Result<CacheKeys, Vec<String>> {
+        let normalized_content_key = content_key(normalized_text);
+        let capabilities = get_capabilities();
+        let images_key = match capabilities.images {
+            Some(crate::terminal_capabilities::ImageProtocol::Kitty) => "kitty",
+            Some(crate::terminal_capabilities::ImageProtocol::Iterm2) => "iterm2",
+            None => "",
+        };
+        let flags = u8::from(self.options.preserve_ordered_list_markers)
+            | (u8::from(self.options.preserve_backslash_escapes) << 1)
+            | (u8::from(self.options.render_latex == Some(false)) << 2);
+        let render_key = [
+            normalized_content_key.clone(),
+            width.to_string(),
+            content_width.to_string(),
+            self.padding_x.to_string(),
+            self.padding_y.to_string(),
+            self.theme
+                .code_block_indent
+                .clone()
+                .unwrap_or_else(|| "  ".to_string()),
+            flags.to_string(),
+            self.theme_id().to_string(),
+            self.style_id().to_string(),
+            images_key.to_string(),
+            u8::from(capabilities.hyperlinks).to_string(),
+        ]
+        .join("\u{0}");
+
+        {
+            let cache = RENDER_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = cache.get(&render_key)
+                && *entry.source == *normalized_text
+            {
+                let lines = entry.value.to_vec();
+                drop(cache);
+                self.cached_text = Some(self.text.clone());
+                self.cached_width = Some(width);
+                self.cached_lines = Some(lines.clone());
+                return Err(lines);
+            }
+        }
+
+        Ok(CacheKeys {
+            content_key: normalized_content_key,
+            render_key,
+            source: Arc::from(normalized_text),
+        })
     }
 
     fn apply_default_style(&self, text: &str) -> String {

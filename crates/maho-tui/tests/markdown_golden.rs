@@ -128,3 +128,45 @@ fn renders_every_case_document_byte_for_byte_at_every_width() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn streaming_renders_match_cached_renders_for_every_prefix() {
+    let case = case();
+    let width = usize::try_from(case["widths"][0].as_u64().expect("width")).expect("fits usize");
+    let docs = case["docs"].as_array().expect("docs");
+    assert!(!docs.is_empty(), "case has no documents");
+    for doc in docs {
+        let id = doc["id"].as_str().expect("doc id");
+        let text = doc["text"].as_str().expect("doc text");
+        let padding_x = usize::try_from(doc["paddingX"].as_u64().unwrap_or(0)).expect("paddingX");
+        let padding_y = usize::try_from(doc["paddingY"].as_u64().unwrap_or(0)).expect("paddingY");
+        let new_markdown = || {
+            Markdown::new(
+                "",
+                padding_x,
+                padding_y,
+                chalk_theme(),
+                None,
+                MarkdownOptions::default(),
+            )
+        };
+        let mut streaming = new_markdown();
+        streaming.set_streaming(true);
+        let mut cached = new_markdown();
+        let ends = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .skip(1)
+            .chain(std::iter::once(text.len()));
+        for end in ends {
+            let prefix = &text[..end];
+            streaming.set_text(prefix);
+            cached.set_text(prefix);
+            assert_eq!(
+                streaming.render(width),
+                cached.render(width),
+                "{id}: prefix of {end} bytes"
+            );
+        }
+    }
+}
