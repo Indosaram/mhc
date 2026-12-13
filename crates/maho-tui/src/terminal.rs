@@ -567,6 +567,19 @@ impl TerminalIo for ProcessIo {
     }
 }
 
+/// Whether stdin has bytes (or a hangup) to read right now: a zero-timeout `poll(2)`.
+#[cfg(unix)]
+pub fn stdin_has_input() -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let stdin = rustix::stdio::stdin();
+    let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    poll(&mut fds, Some(&now)).is_ok_and(|ready| ready > 0)
+}
+
 /// Windows has no pollable stdin: wait on the console input buffer and turn its key events back
 /// into the byte stream Node's raw-mode stdin delivers. With `ENABLE_VIRTUAL_TERMINAL_INPUT`
 /// (set in `start`) special keys arrive as VT sequences, one key event per UTF-16 unit.
@@ -1320,13 +1333,17 @@ impl ProcessTerminal {
         self.progress_due.take().is_some()
     }
 
+    /// The stdin wait `pump(max_wait_ms)` uses: `max_wait_ms`, cut short by the next due timer.
+    pub fn input_wait_ms(&self, max_wait_ms: u64) -> u64 {
+        let now = self.now();
+        self.next_timer_deadline()
+            .map_or(max_wait_ms, |due| due.saturating_sub(now).min(max_wait_ms))
+    }
+
     /// Reads stdin for up to \`max_wait_ms\` (bounded by the next timer), feeds it, fires due
     /// timers and reports resizes: one turn of senpi's event loop.
     pub fn pump(&mut self, max_wait_ms: u64) -> Result<(), TerminalError> {
-        let now = self.now();
-        let wait = self
-            .next_timer_deadline()
-            .map_or(max_wait_ms, |due| due.saturating_sub(now).min(max_wait_ms));
+        let wait = self.input_wait_ms(max_wait_ms);
         match self.io.read_input(wait) {
             Ok(Some(bytes)) => self.feed(bytes.as_slice()),
             Ok(None) => {}

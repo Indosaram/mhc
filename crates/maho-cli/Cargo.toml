@@ -149,7 +149,7 @@ photon-rs = { version = "=0.3.3", default-features = false }
 tempfile.workspace = true
 notify = "=8.2.0"
 nix = { version = "=0.28.0", features = ["signal", "process", "resource"] }
-tokio = { workspace = true, features = ["time", "macros", "rt", "process", "io-util", "io-std", "fs", "signal", "sync"] }
+tokio = { workspace = true, features = ["time", "macros", "rt", "process", "io-util", "io-std", "fs", "signal", "sync", "net"] }
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }

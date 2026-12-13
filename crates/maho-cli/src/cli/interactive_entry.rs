@@ -40,11 +40,13 @@ impl Component for RenderedMode {
     fn invalidate(&mut self) {}
 }
 
-/// Waker for parked actions: records that a parked future made progress so the main loop keeps
-/// polling it within the frame instead of waiting a full frame per await.
+/// Waker for the turn and parked actions: records that one made progress so the main loop keeps
+/// polling it within the frame instead of waiting a full frame per await, and ends the loop's
+/// input wait so the progress is polled at once.
 #[derive(Default)]
 struct ParkedWake {
     woken: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
 }
 impl std::task::Wake for ParkedWake {
     fn wake(self: Arc<Self>) {
@@ -52,6 +54,40 @@ impl std::task::Wake for ParkedWake {
     }
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
+/// The frame loop's stdin wait as a runtime await. A blocking `poll(2)` on stdin parks the
+/// current-thread runtime for the whole wait, so a turn's await on a blocking-pool job, a spawned
+/// task or a timer only resumed at the next frame, one frame (or one idle interval) per await.
+/// Awaiting stdin readiness instead lets those complete during the wait, and the caller ends the
+/// wait as soon as the work it polls is woken: senpi's event loop runs a settled promise at once.
+#[cfg(unix)]
+struct InputWait(tokio::io::unix::AsyncFd<std::os::fd::RawFd>);
+#[cfg(unix)]
+impl InputWait {
+    /// `None` when stdin cannot join the runtime's reactor; the loop then blocks in `pump`.
+    fn new() -> Option<Self> {
+        tokio::io::unix::AsyncFd::with_interest(0, tokio::io::Interest::READABLE)
+            .ok()
+            .map(Self)
+    }
+
+    /// Waits up to `wait_ms` for stdin. Readiness is edge-triggered, so bytes a read left behind
+    /// end the wait before it starts.
+    async fn wait(&self, wait_ms: u64) {
+        if wait_ms == 0 || maho_tui::terminal::stdin_has_input() {
+            return;
+        }
+        tokio::select! {
+            ready = self.0.readable() => {
+                if let Ok(mut guard) = ready {
+                    guard.clear_ready();
+                }
+            }
+            () = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => {}
+        }
     }
 }
 
@@ -278,6 +314,8 @@ pub async fn run(
     // An input or terminal error here is deferred to the main loop's result, so the terminal is
     // still restored on the way out (a hangup shuts down like the main loop does).
     let mut binding_error: Option<String> = None;
+    #[cfg(unix)]
+    let input_wait = InputWait::new();
     {
         let binding = mode.start_extension_binding();
         tokio::pin!(binding);
@@ -342,7 +380,23 @@ pub async fn run(
             if screen.base_mut().take_due_render(now) {
                 screen.do_render(&mut terminal);
             }
-            match terminal.pump(screen.base().min_render_interval_ms()) {
+            // The binding's session_start handlers progress during the input wait and end it.
+            #[cfg(unix)]
+            let pumped = match &input_wait {
+                Some(input) => {
+                    let wait_ms = terminal.input_wait_ms(screen.base().min_render_interval_ms());
+                    tokio::select! {
+                        biased;
+                        () = &mut binding => break,
+                        () = input.wait(wait_ms) => {}
+                    }
+                    terminal.pump(0)
+                }
+                None => terminal.pump(screen.base().min_render_interval_ms()),
+            };
+            #[cfg(not(unix))]
+            let pumped = terminal.pump(screen.base().min_render_interval_ms());
+            match pumped {
                 Ok(()) => {}
                 Err(error) if error.is_hangup() => {
                     #[cfg(unix)]
@@ -569,7 +623,7 @@ pub async fn run(
             // senpi `createInteractiveTui`'s `wheelScrollLines` option.
             screen.set_fullscreen_wheel_scroll_lines(mode.fullscreen_wheel_scroll_lines());
             mode.poll_terminal_theme(&mut screen, &mut terminal);
-            mode.pump_turn().await;
+            mode.pump_turn_with(&parked_waker).await;
             // senpi `showHardwareCursor` / `clearOnShrink` (re-applied on settings changes), the
             // OSC 9;4 progress indicator and the window title.
             let (show_hardware_cursor, clear_on_shrink, _) = mode.terminal_settings();
@@ -641,7 +695,34 @@ pub async fn run(
                 if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
                 mode.poll_turn_with(&parked_waker);
             }
-            match terminal.pump(wait_ms) {
+            #[cfg(unix)]
+            let pumped = match &input_wait {
+                Some(input) => {
+                    let (terminate, hangup) = &mut signals;
+                    let signalled = tokio::select! {
+                        biased;
+                        () = parked_wake.notify.notified() => false,
+                        signalled = std::future::poll_fn(|context| {
+                            if terminate.poll_recv(context).is_ready() || hangup.poll_recv(context).is_ready() {
+                                std::task::Poll::Ready(true)
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        }) => signalled,
+                        () = input.wait(terminal.input_wait_ms(wait_ms)) => false,
+                    };
+                    if signalled {
+                        crate::utils::shell::kill_tracked_detached_children();
+                        mode.shutdown_requested = true;
+                        break;
+                    }
+                    terminal.pump(0)
+                }
+                None => terminal.pump(wait_ms),
+            };
+            #[cfg(not(unix))]
+            let pumped = terminal.pump(wait_ms);
+            match pumped {
                 Ok(()) => {}
                 // The terminal closed without a SIGHUP reaching this process (the PTY master went
                 // away): shut down like the hangup signal instead of polling a dead stdin forever.
