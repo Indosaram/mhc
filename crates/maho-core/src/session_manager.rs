@@ -3929,6 +3929,49 @@ impl SessionManager {
         )
     }
 
+    /// The entries of `branch(None)` after the one whose id is `after_id` (the whole path when
+    /// `None`) whose `type` is one of `kinds`, in branch order; `None` when `after_id` is not on
+    /// that path. Walks the resident path by reference and materializes only the returned entries.
+    pub fn latest_branch_after_of_types(
+        &self,
+        after_id: Option<&str>,
+        kinds: &[&str],
+    ) -> Option<Vec<Value>> {
+        let path = self.resident_path_refs(None);
+        let position = |path: &[&Value], id: &str| {
+            path.iter()
+                .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        };
+        let start = match after_id {
+            None => 0,
+            Some(id) => match position(&path[..], id) {
+                Some(index) => index + 1,
+                // Not on the walked path: answer from `branch(None)` itself, so a trimmed mirror
+                // or an index that disagrees with it can never hide an entry it would return.
+                None => {
+                    let branch = self.branch(None);
+                    let refs: Vec<&Value> = branch.iter().collect();
+                    let start = position(&refs[..], id)? + 1;
+                    return Some(
+                        branch
+                            .into_iter()
+                            .skip(start)
+                            .filter(|entry| kinds.contains(&entry_type(entry)))
+                            .collect(),
+                    );
+                }
+            },
+        };
+        Some(
+            self.materialize_refs(
+                path[start..]
+                    .iter()
+                    .copied()
+                    .filter(|entry| kinds.contains(&entry_type(entry))),
+            ),
+        )
+    }
+
     /// `session_path_refs` over the resident mirror (header excluded), walked through `by_id`.
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream walks its byId map of entry objects; the port
     // used to materialize (and cache) every resident entry first. Walking the resident entries by
@@ -6530,6 +6573,48 @@ mod tests {
     }
 
     #[test]
+    fn latest_branch_after_of_types_matches_the_filtered_branch_suffix() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "old", "at": 1 })),
+        );
+        let start = manager.append_message(
+            json!({ "role": "user", "content": "go", "timestamp": 1 }),
+        );
+        let start = start["id"].as_str().expect("start id").to_owned();
+        manager.append_message(json!({ "role": "user", "content": "more", "timestamp": 2 }));
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "new", "at": 2 })),
+        );
+        let branch = manager.branch(None);
+        let customs = |entries: &[Value]| -> Vec<Value> {
+            entries
+                .iter()
+                .filter(|entry| entry["type"] == "custom")
+                .cloned()
+                .collect()
+        };
+        let position = branch
+            .iter()
+            .position(|entry| entry["id"] == start.as_str())
+            .expect("start on branch");
+        assert_eq!(
+            manager.latest_branch_after_of_types(Some(&start), &["custom"]),
+            Some(customs(&branch[position + 1..]))
+        );
+        assert_eq!(
+            manager.latest_branch_after_of_types(None, &["custom"]),
+            Some(customs(&branch[..]))
+        );
+        assert_eq!(
+            manager.latest_branch_after_of_types(Some("missing"), &["custom"]),
+            None
+        );
+    }
+
+    #[test]
     fn typed_scans_on_a_large_session_match_entries_without_materializing_the_history() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().to_string_lossy().into_owned();
@@ -6609,6 +6694,53 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    #[test]
+    fn latest_branch_after_of_types_matches_the_branch_on_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let old_id = old["id"].as_str().expect("old id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "stopped", "at": 3 })),
+        );
+        assert!(manager.mirror_trimmed, "compaction trims the resident mirror");
+        // The reference: filter `branch(None)` after the start id, `None` when it is not on it.
+        let expected = |after: &str| -> Option<Vec<Value>> {
+            let branch = manager.branch(None);
+            let start = branch.iter().position(|entry| entry["id"] == after)? + 1;
+            Some(
+                branch[start..]
+                    .iter()
+                    .filter(|entry| entry["type"] == "custom")
+                    .cloned()
+                    .collect(),
+            )
+        };
+        for after in [old_id.as_str(), kept_id.as_str()] {
+            assert_eq!(
+                manager.latest_branch_after_of_types(Some(after), &["custom"]),
+                expected(after),
+                "start {after}"
+            );
+        }
+        assert_eq!(
+            manager
+                .latest_branch_after_of_types(Some(&kept_id), &["custom"])
+                .map(|entries| entries.len()),
+            Some(1)
+        );
     }
 
     #[test]

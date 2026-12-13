@@ -12122,6 +12122,84 @@ async fn title_generation_holds_the_prompt_until_it_settles() {
 }
 
 #[tokio::test]
+async fn title_request_overlaps_the_turn_it_titles() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    let session = test_session_with_stream_function(false);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session.state().auto_title_sessions = true;
+
+    // The turn's response is held until the title request has started: a title requested only
+    // after the turn's last response would never start, and the prompt would not settle.
+    let (title_started_tx, title_started_rx) = tokio::sync::watch::channel(false);
+    let title_started_tx = Arc::new(title_started_tx);
+    session
+        .agent
+        .set_stream_function(Arc::new(move |_, context, _| {
+            let stream = maho_ai::utils::event_stream::create_assistant_message_event_stream();
+            let is_title = context.system_prompt.as_deref()
+                == Some(crate::session_title_generator::TITLE_SYSTEM_PROMPT);
+            if is_title {
+                title_started_tx.send_replace(true);
+                stream.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message: maho_ai::providers::faux::faux_assistant_message(
+                        "<title>Overlapped Title</title>",
+                        Default::default(),
+                    ),
+                });
+                stream.end(None);
+                return stream;
+            }
+            let output = stream.clone();
+            let mut title_started = title_started_rx.clone();
+            tokio::spawn(async move {
+                title_started
+                    .wait_for(|started| *started)
+                    .await
+                    .expect("title signal");
+                let message =
+                    maho_ai::providers::faux::faux_assistant_message("done", Default::default());
+                output.push(maho_ai::types::AssistantMessageEvent::Start {
+                    partial: message.clone(),
+                });
+                output.push(maho_ai::types::AssistantMessageEvent::Done {
+                    reason: maho_ai::types::DoneReason::Stop,
+                    message,
+                });
+                output.end(None);
+            });
+            stream
+        }));
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("Port the session title generator", PromptOptions::default()),
+    )
+    .await
+    .expect("the turn settles once its title request has started")
+    .expect("prompt result");
+    assert_eq!(session.session_name().as_deref(), Some("Overlapped Title"));
+}
+
+#[tokio::test]
 async fn title_failure_is_reported_as_runtime_extension_error() {
     let session = test_session_with_stream_function(false);
     session.agent.set_model(test_model());

@@ -715,6 +715,13 @@ pub fn provider_retry_watchdog_abort_message(
 pub type ExtensionCommandGate =
     Arc<dyn Fn(&str, &str, &maho_ext_api::SourceInfo) -> Option<String> + Send + Sync>;
 
+/// A session title request started with the turn it titles; that run's `agent_end` applies it.
+struct SessionTitleJob {
+    controller: maho_ai::utils::abort::AbortController,
+    session_id: String,
+    generation: tokio::task::JoinHandle<Result<Option<String>, String>>,
+}
+
 // Staged for slices S2..S8: each field is populated by construction and consumed by the slice that
 // owns the corresponding TS member; the attribute is dropped once every slice lands.
 #[allow(dead_code)]
@@ -890,6 +897,8 @@ struct AgentSessionState {
     /// The prompt whose `agent_end` owes the session a title. Set before the run starts and taken by
     /// the settle, so the title lands in that run's stream (after `agent_end`, before the settle).
     session_title_pending: Option<String>,
+    /// The title request started with that prompt's turn, awaited by the same settle.
+    session_title_job: Option<SessionTitleJob>,
     active_compaction_log_attempt: Option<CompactionLogAttempt>,
     superseded_compaction_log_attempt_ids: BTreeSet<String>,
     resume_compaction_requirement: Option<(serde_json::Value, String)>,
@@ -4963,6 +4972,7 @@ impl AgentSession {
             branch_summary_abort_controller: None,
             session_title_abort_controller: None,
             session_title_pending: None,
+            session_title_job: None,
             active_compaction_log_attempt: None,
             superseded_compaction_log_attempt_ids: BTreeSet::new(),
             resume_compaction_requirement: None,
@@ -5412,8 +5422,18 @@ impl AgentSession {
             }
 
             let run_id = lock(&self.lifecycle).run_id.clone();
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream rebuilds the custody map on every
+            // message start; only a custom message carrying a lifecycle ticket during a run can
+            // consume custody, so the scan (a JSONL reload after compaction) is skipped otherwise.
+            let carries_ticket = run_id.is_some()
+                && value["role"] == "custom"
+                && crate::lifecycle_delivery::message_ticket(&value).is_some();
             let result = self.with_session_manager_mut(|manager| {
-                let entries = manager.entries_of_types(&["custom"]);
+                let entries = if carries_ticket {
+                    manager.entries_of_types(&["custom"])
+                } else {
+                    Vec::new()
+                };
                 let mut latest = indexmap::IndexMap::<String, Value>::new();
                 for entry in &entries {
                     if entry["type"] == "custom"
@@ -5649,11 +5669,13 @@ impl AgentSession {
             self.dispatch_agent_extension_event(&event, end_boundary.as_ref(), will_retry)
                 .await;
             if let Some((run_id, guard_start_leaf)) = bound_end {
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans a copy of the whole
+                // branch; only the `custom` entries after the bound leaf can hold the guard, so
+                // only those are materialized. The guard is identical.
                 let guard = self.with_session_manager(|manager| {
-                    crate::lifecycle_stop::goal_guard_after(
-                        &manager.branch(None),
-                        guard_start_leaf.as_deref(),
-                    )
+                    manager
+                        .latest_branch_after_of_types(guard_start_leaf.as_deref(), &["custom"])
+                        .and_then(|entries| crate::lifecycle_stop::goal_guard_after(&entries, None))
                 });
                 lock(&self.lifecycle_stop_facts).0 = Some(crate::lifecycle_stop::RunStopFacts {
                     run_id,
@@ -6035,10 +6057,20 @@ impl AgentSession {
     }
 
     async fn emit_boundary(&self, event: maho_ext_api::ExtensionEvent) -> Result<bool, String> {
-        let Some(mut runner) = self.extension_runner_for(event.kind()).await else {
+        self.emit_boundary_with(event.kind(), || event).await
+    }
+
+    /// `emit_boundary` for an event whose payload is costly to build: `build` runs only when a
+    /// runner would receive the event.
+    async fn emit_boundary_with(
+        &self,
+        kind: maho_ext_api::EventKind,
+        build: impl FnOnce() -> maho_ext_api::ExtensionEvent,
+    ) -> Result<bool, String> {
+        let Some(mut runner) = self.extension_runner_for(kind).await else {
             return Ok(false);
         };
-        let result = Box::pin(runner.emit(event))
+        let result = Box::pin(runner.emit(build()))
             .await
             .map_err(|error| error.to_string())?;
         let maho_ext_api::EventResult::Boundary(result) = result else {
@@ -8308,6 +8340,11 @@ impl AgentSession {
         } else {
             None
         };
+        // The request overlaps the turn; `settle_session_title` still applies it at `agent_end`.
+        self.cancel_session_title_job();
+        let title_prompt = self.state().session_title_pending.clone();
+        let title_job = title_prompt.and_then(|prompt| self.start_session_title(&prompt));
+        self.state().session_title_job = title_job;
         // Every large callee future in this function is built on the heap (`heap_future`): built
         // inline, each one takes its own slot in this frame in unoptimized builds, and the frames of
         // the prompt -> agent run -> retry recovery chain then overflow a 2 MiB thread stack.
@@ -8320,6 +8357,7 @@ impl AgentSession {
             // A turn the engine refused never ran, so it releases the barrier it armed (senpi#4106).
             // It also owes no title: senpi clears the pending prompt in its `catch` (senpi#5382).
             self.state().session_title_pending = None;
+            self.cancel_session_title_job();
             if let Some(spec) = &options.tool_barrier
                 && self.agent.signal().is_none()
             {
@@ -10517,13 +10555,7 @@ impl AgentSession {
     /// (`_enforceCompactionBeforeProvider`): the latest assistant still overflowed, so compact once
     /// before admitting the prompt. Returns whether the overflow route handled admission.
     async fn check_pre_prompt_overflow(&self) -> Result<bool, String> {
-        let Some(message) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .cloned()
-        else {
+        let Some(message) = self.last_runtime_assistant() else {
             return Ok(false);
         };
         let model = self.model();
@@ -10632,33 +10664,35 @@ impl AgentSession {
             self.end_unhandled_retry();
             outcome?;
             if self.agent.signal().is_none() {
-                let messages = self.messages();
                 let outcome = if self.state().user_aborted {
                     "aborted"
-                } else if messages
-                    .iter()
-                    .rev()
-                    .find_map(AgentMessage::as_assistant)
-                    .is_some_and(|message| {
-                        matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
-                    })
-                {
+                } else if self.last_runtime_assistant().is_some_and(|message| {
+                    matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
+                }) {
                     "error"
                 } else {
                     "completed"
                 };
                 let can_continue = outcome == "completed";
-                let should_continue = self.emit_boundary(maho_ext_api::ExtensionEvent::AgentBeforeSettle {
-                    entries: Vec::new(),
-                    should_continue: false,
-                    context: json!({
-                        "outcome": outcome,
-                        "canContinue": can_continue,
-                        "contextEntries": self.with_session_manager(|manager| manager.branch(None)),
-                        "contextMessages": messages,
-                        "pendingMessages": [],
-                    }),
-                }).await?;
+                // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds the settle payload
+                // before emitting; it copies the branch and the transcript, so it is built only
+                // when an `agent_before_settle` handler will receive it.
+                let should_continue = self
+                    .emit_boundary_with(maho_ext_api::EventKind::AgentBeforeSettle, || {
+                        maho_ext_api::ExtensionEvent::AgentBeforeSettle {
+                            entries: Vec::new(),
+                            should_continue: false,
+                            context: json!({
+                                "outcome": outcome,
+                                "canContinue": can_continue,
+                                "contextEntries": self
+                                    .with_session_manager(|manager| manager.branch(None)),
+                                "contextMessages": self.messages(),
+                                "pendingMessages": [],
+                            }),
+                        }
+                    })
+                    .await?;
                 if should_continue && can_continue && !self.state().user_aborted {
                     if let Err(error) = heap_future(|| self.agent.continue_boundary()).await {
                         self.settle_refused_continuation(error);
@@ -10706,11 +10740,8 @@ impl AgentSession {
             return;
         }
         let Some(final_error) = self
-            .messages()
-            .iter()
-            .rev()
-            .find_map(AgentMessage::as_assistant)
-            .and_then(|message| message.error_message.clone())
+            .last_runtime_assistant()
+            .and_then(|message| message.error_message)
         else {
             return;
         };
@@ -10737,13 +10768,7 @@ impl AgentSession {
         loop {
             self.agent.wait_for_idle().await;
             *retry_owned_deferred_queue = std::mem::take(&mut deferred_by_retry);
-            let Some(message) = self
-                .messages()
-                .iter()
-                .rev()
-                .find_map(AgentMessage::as_assistant)
-                .cloned()
-            else {
+            let Some(message) = self.last_runtime_assistant() else {
                 return Ok(());
             };
             let assistant_pending_persistence = {
@@ -13985,43 +14010,82 @@ impl AgentSession {
         self.state().prompt_templates.clone()
     }
 
-    /// senpi `_settleSessionTitle`: take the prompt this run owed a title and generate it now. The
+    /// senpi `_settleSessionTitle`: take the prompt this run owed a title and apply it now. The
     /// auto-title belongs to the `agent_end` of the run that asked for it — its
-    /// `session_info_changed` must land after `agent_end` and before the settle. Started at
+    /// `session_info_changed` must land after `agent_end` and before the settle. Applied at
     /// network-reply time instead, it raced the inputs a host sends once the session is idle
     /// (senpi#5382). An abort drops the pending prompt before this runs.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream sends the title request here, after the
+    // turn's last response, so its round trip delays the settle. The port starts it with the turn
+    // (`start_session_title`) and only awaits and applies it here, so the round trip overlaps the
+    // turn while the `session_info_changed` keeps its place in the stream.
     async fn settle_session_title(&self) {
-        let Some(first_prompt) = self.state().session_title_pending.take() else {
+        let (first_prompt, job) = {
+            let mut state = self.state();
+            (
+                state.session_title_pending.take(),
+                state.session_title_job.take(),
+            )
+        };
+        let Some(first_prompt) = first_prompt else {
+            // A dropped title (an abort) already cancelled its request.
             return;
         };
-        self.generate_session_title_if_needed(&first_prompt).await;
+        match job {
+            Some(job) => self.finish_session_title(job).await,
+            None => self.generate_session_title_if_needed(&first_prompt).await,
+        }
+    }
+
+    /// Cancels the title request a turn started when that turn no longer owes a title: it was
+    /// refused, or a newer turn starts before it reached its `agent_end`.
+    fn cancel_session_title_job(&self) {
+        let mut state = self.state();
+        // An aborted controller was already taken from the state by the abort that fired it.
+        if let Some(job) = state.session_title_job.take()
+            && !job.controller.signal().aborted()
+        {
+            job.controller.abort(None);
+            state.session_title_abort_controller = None;
+        }
     }
 
     pub async fn generate_session_title_if_needed(&self, prompt: &str) {
+        if let Some(job) = self.start_session_title(prompt) {
+            self.finish_session_title(job).await;
+        }
+    }
+
+    /// The request half of `generate_session_title_if_needed`, on its own task so it can overlap
+    /// the turn it titles. `None` when no title is owed or another request is in flight.
+    fn start_session_title(&self, prompt: &str) -> Option<SessionTitleJob> {
         if self.session_name().is_some()
             || crate::session_title_generator::should_skip_session_title(prompt)
         {
-            return;
+            return None;
         }
         let controller = maho_ai::utils::abort::AbortController::new();
         {
             let mut state = self.state();
             if state.disposed || state.session_title_abort_controller.is_some() {
-                return;
+                return None;
             }
             state.session_title_abort_controller = Some(controller.clone());
         }
         let signal = controller.signal();
         let session_id = self.session_id();
-        let generation = async {
-            let model = self.model();
+        let session = self.clone();
+        let first_prompt = prompt.to_owned();
+        let request_session_id = session_id.clone();
+        let generation = tokio::spawn(async move {
+            let model = session.model();
             // senpi `_generateSessionTitle`: `_getSummarizationRequestAuth`, not the compaction
             // wrapper — the title request carries no compatibility `extraBody`.
-            let auth = self.get_summarization_request_auth(&model).await?;
+            let auth = session.get_summarization_request_auth(&model).await?;
             // senpi passes `this.agent.streamFunction` (the SDK's settings-aware stream function).
             // Going through it keeps the runtime's consent gate, request transforms, and retry
             // settings instead of calling a provider directly.
-            let agent_stream_fn = self.agent.stream_function();
+            let agent_stream_fn = session.agent.stream_function();
             let stream_fn: crate::session_title_generator::TitleStreamFn = Arc::new(
                 move |model: &Model,
                       context: &maho_ai::types::Context,
@@ -14037,7 +14101,7 @@ impl AgentSession {
                 },
             );
             let options = crate::session_title_generator::GenerateSessionTitleOptions {
-                first_prompt: prompt.to_owned(),
+                first_prompt,
                 model: auth.model.clone(),
                 auth: crate::session_title_generator::SessionTitleAuth {
                     api_key: auth.api_key,
@@ -14050,18 +14114,32 @@ impl AgentSession {
                     extra_body: None,
                     env: auth.env,
                 },
-                session_id: session_id.clone(),
-                base_options: Some(self.session_title_base_options()),
-                retry: Some(self.session_title_retry_policy()),
-                signal: Some(signal.clone()),
+                session_id: request_session_id,
+                base_options: Some(session.session_title_base_options()),
+                retry: Some(session.session_title_retry_policy()),
+                signal: Some(signal),
                 stream_fn,
             };
             crate::session_title_generator::generate_session_title(&options).await
-        }
-        .await;
-        if signal.aborted() {
+        });
+        Some(SessionTitleJob {
+            controller,
+            session_id,
+            generation,
+        })
+    }
+
+    /// Awaits a started title request and names the session with its result.
+    async fn finish_session_title(&self, job: SessionTitleJob) {
+        let generation = match job.generation.await {
+            Ok(generation) => generation,
+            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+            Err(error) => Err(error.to_string()),
+        };
+        if job.controller.signal().aborted() {
             return;
         }
+        let session_id = job.session_id;
         self.state().session_title_abort_controller = None;
         match generation {
             Ok(Some(title)) if self.session_id() == session_id && self.session_name().is_none() => {
@@ -15644,7 +15722,8 @@ impl AgentSession {
     /// post-Enter freeze, which is why prompt paths await `hydrate_runtime_messages_for_run_offloaded`
     /// instead of calling this inline.
     fn rehydrate_parked_transcript(&self) {
-        let messages = self.materialize_resident_messages(self.agent.state().messages().to_vec());
+        let messages =
+            self.materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
         self.agent.set_messages(messages);
     }
 
@@ -15662,7 +15741,7 @@ impl AgentSession {
         }
         let session = self.clone();
         let rehydrated = tokio::task::spawn_blocking(move || {
-            let messages = session.agent.state().messages().to_vec();
+            let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
             session.materialize_resident_messages(messages)
         })
         .await;
@@ -15680,20 +15759,58 @@ impl AgentSession {
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
             if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
-                return self.materialize_resident_messages(self.agent.state().messages().to_vec());
+                return self.materialize_resident_messages(
+                    self.agent.with_messages(<[AgentMessage]>::to_vec),
+                );
             }
-            return self.agent.state().messages().to_vec();
+            return self.agent.with_messages(<[AgentMessage]>::to_vec);
         }
         if self
             .runtime_messages_tokenized
             .swap(false, Ordering::SeqCst)
         {
-            let messages =
-                self.materialize_resident_messages(self.agent.state().messages().to_vec());
+            let messages = self
+                .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
             self.agent.set_messages(messages.clone());
             return messages;
         }
-        self.agent.state().messages().to_vec()
+        self.agent.with_messages(<[AgentMessage]>::to_vec)
+    }
+
+    /// The newest assistant of `runtime_messages()`, copying only that message.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans the live array; the port used to
+    // deep-clone the whole agent state and then the transcript for each of these reads. Resident
+    // tokens are hydrated on the one message returned, so the value is identical.
+    fn last_runtime_assistant(&self) -> Option<AssistantMessage> {
+        let (latest, empty) = self.agent.with_messages(|messages| {
+            (
+                messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.as_assistant().is_some())
+                    .cloned(),
+                messages.is_empty(),
+            )
+        });
+        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            return latest
+                .as_ref()
+                .and_then(AgentMessage::as_assistant)
+                .cloned();
+        }
+        // A parked child transcript is empty and rebuilt from the session context.
+        if empty {
+            return self
+                .runtime_messages()
+                .iter()
+                .rev()
+                .find_map(AgentMessage::as_assistant)
+                .cloned();
+        }
+        self.materialize_resident_messages(vec![latest?])
+            .first()
+            .and_then(AgentMessage::as_assistant)
+            .cloned()
     }
 
     fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {

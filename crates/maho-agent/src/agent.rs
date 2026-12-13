@@ -587,6 +587,15 @@ impl Agent {
         read(state.messages().last())
     }
 
+    /// Read the transcript under the lock without cloning the rest of the state.
+    ///
+    /// `state()` deep-clones the whole `AgentState`; a reader that needs one message, or only the
+    /// message list, borrows it here instead.
+    pub fn with_messages<T>(&self, read: impl FnOnce(&[AgentMessage]) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.messages())
+    }
+
     /// `state.messages.length > 0` without cloning the transcript.
     pub fn has_messages(&self) -> bool {
         !lock(&self.inner.state).messages().is_empty()
