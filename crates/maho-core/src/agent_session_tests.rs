@@ -3419,6 +3419,101 @@ fn park_idle_child_memory_spills_resident_store_and_rehydrates_on_read() {
     assert_eq!(user_message_text(&rehydrated[0]), large_user);
 }
 
+/// Print mode's exit reads `last_runtime_assistant` instead of scanning `messages()`: both pick
+/// the same message, aborted and errored ones included, after an idle spill and in a parked child.
+#[test]
+fn last_runtime_assistant_matches_the_messages_scan() {
+    let scan = |session: &AgentSession| {
+        session
+            .messages()
+            .iter()
+            .rev()
+            .find_map(AgentMessage::as_assistant)
+            .cloned()
+    };
+    let assistant_value = |text: &str, stop_reason: &str, timestamp: u64| {
+        json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "api": "faux",
+            "provider": "faux",
+            "model": "faux-1",
+            "usage": maho_ai::types::Usage::default(),
+            "stopReason": stop_reason,
+            "errorMessage": (stop_reason != "stop").then_some("boom"),
+            "timestamp": timestamp
+        })
+    };
+    let assistant = |text: &str, stop_reason: &str, timestamp: u64| {
+        session_message_from_value(assistant_value(text, stop_reason, timestamp))
+            .expect("assistant message")
+    };
+    let failed = |message: &maho_ai::types::AssistantMessage| {
+        matches!(
+            message.stop_reason,
+            maho_ai::types::StopReason::Error | maho_ai::types::StopReason::Aborted
+        )
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    session
+        .agent
+        .set_messages(vec![make_user_message("only", None)]);
+    assert_eq!(session.last_runtime_assistant(), None);
+    assert_eq!(scan(&session), None);
+
+    for stop_reason in ["stop", "aborted", "error"] {
+        session.agent.set_messages(vec![
+            make_user_message("q", None),
+            assistant("first", "stop", 1),
+            assistant("last", stop_reason, 2),
+            make_user_message("tail", None),
+        ]);
+        let latest = session.last_runtime_assistant().expect("an assistant");
+        assert_eq!(Some(&latest), scan(&session).as_ref(), "{stop_reason}");
+        assert_eq!(failed(&latest), stop_reason != "stop", "{stop_reason}");
+    }
+
+    let large = "r".repeat(40 * 1024);
+    let spilled = assistant(&large, "error", 3);
+    session.agent.set_messages(vec![
+        make_user_message("q", None),
+        spilled.clone(),
+        make_user_message("tail", None),
+    ]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let latest = session.last_runtime_assistant();
+    assert_eq!(latest, scan(&session));
+    assert_eq!(
+        latest.as_ref(),
+        spilled.as_assistant(),
+        "hydrated like the scan"
+    );
+
+    let parked_dir = tempfile::tempdir().expect("tempdir");
+    let parked_path = parked_dir.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&parked_path), None);
+    manager.append_message(json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "u".repeat(48 * 1024) }],
+        "timestamp": 1
+    }));
+    manager.append_message(assistant_value(&"a".repeat(24 * 1024), "aborted", 2));
+    let parked = test_session_with_manager(manager);
+    parked.rebuild_session_context().expect("rebuild context");
+    parked.park_idle_child_memory();
+    assert!(parked.agent.state().messages().is_empty());
+    let latest = parked.last_runtime_assistant().expect("an assistant");
+    assert_eq!(Some(&latest), scan(&parked).as_ref());
+    assert!(failed(&latest));
+}
+
 #[test]
 fn idle_release_never_restores_messages_into_a_child_parked_mid_release() {
     let temp = tempfile::tempdir().expect("tempdir");

@@ -181,26 +181,20 @@ pub async fn run_print_session(
                 .await?;
             1
         }
+        // PERF-DIVERGENCE(modes/print-mode.ts): upstream scans the live message array for the last
+        // assistant; `messages()` would copy and hydrate the whole transcript, so only the newest
+        // assistant is copied (and hydrated) here. It is the same message.
         Ok(()) if !json_mode => {
-            let messages = session.messages();
-            let assistant = messages
-                .iter()
-                .rev()
-                .find_map(|message| message.as_assistant());
-            let rendered = format_print_result(assistant).map_err(std::io::Error::other)?;
+            let assistant = session.last_runtime_assistant();
+            let rendered =
+                format_print_result(assistant.as_ref()).map_err(std::io::Error::other)?;
             output.write_all(rendered.stdout.as_bytes()).await?;
             diagnostics.write_all(rendered.stderr.as_bytes()).await?;
             rendered.exit_code
         }
         // senpi v2026.10.27-2: JSON mode shares text mode's exit status, so a parent that only checks
         // the code never takes an errored or aborted run for success.
-        Ok(()) => i32::from(json_run_failed(
-            session
-                .messages()
-                .iter()
-                .rev()
-                .find_map(|message| message.as_assistant()),
-        )),
+        Ok(()) => i32::from(json_run_failed(session.last_runtime_assistant().as_ref())),
     };
     output.flush().await?;
     diagnostics.flush().await?;
