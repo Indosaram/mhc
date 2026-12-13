@@ -3932,10 +3932,10 @@ fn sanitize_shell_exec_result(exec_result: ShellResult) -> ShellResult {
         shell_result::Result::Success(value) => {
             let mut value = value.clone();
             if !value.stdout.is_empty() {
-                value.stdout = sanitize_surrogates(&value.stdout);
+                value.stdout = sanitize_surrogates(&value.stdout).into_owned();
             }
             if !value.stderr.is_empty() {
-                value.stderr = sanitize_surrogates(&value.stderr);
+                value.stderr = sanitize_surrogates(&value.stderr).into_owned();
             }
             ShellResult {
                 result: Some(shell_result::Result::Success(value)),
@@ -3945,10 +3945,10 @@ fn sanitize_shell_exec_result(exec_result: ShellResult) -> ShellResult {
         shell_result::Result::Failure(value) => {
             let mut value = value.clone();
             if !value.stdout.is_empty() {
-                value.stdout = sanitize_surrogates(&value.stdout);
+                value.stdout = sanitize_surrogates(&value.stdout).into_owned();
             }
             if !value.stderr.is_empty() {
-                value.stderr = sanitize_surrogates(&value.stderr);
+                value.stderr = sanitize_surrogates(&value.stderr).into_owned();
             }
             ShellResult {
                 result: Some(shell_result::Result::Failure(value)),
@@ -4156,7 +4156,7 @@ impl ShellStreamBuffer {
         if to_send.is_empty() {
             return;
         }
-        let data = sanitize_surrogates(&to_send);
+        let data = sanitize_surrogates(&to_send).into_owned();
         let event = if stdout {
             shell_stream::Event::Stdout(ShellStreamStdout { data })
         } else {
@@ -4211,7 +4211,7 @@ async fn send_shell_stream_exit_from_result(
                         transport,
                         exec_msg,
                         shell_stream::Event::Stdout(ShellStreamStdout {
-                            data: sanitize_surrogates(&value.stdout),
+                            data: sanitize_surrogates(&value.stdout).into_owned(),
                         }),
                     )
                     .await;
@@ -4221,7 +4221,7 @@ async fn send_shell_stream_exit_from_result(
                         transport,
                         exec_msg,
                         shell_stream::Event::Stderr(ShellStreamStderr {
-                            data: sanitize_surrogates(&value.stderr),
+                            data: sanitize_surrogates(&value.stderr).into_owned(),
                         }),
                     )
                     .await;
@@ -4246,7 +4246,7 @@ async fn send_shell_stream_exit_from_result(
                         transport,
                         exec_msg,
                         shell_stream::Event::Stdout(ShellStreamStdout {
-                            data: sanitize_surrogates(&value.stdout),
+                            data: sanitize_surrogates(&value.stdout).into_owned(),
                         }),
                     )
                     .await;
@@ -4256,7 +4256,7 @@ async fn send_shell_stream_exit_from_result(
                         transport,
                         exec_msg,
                         shell_stream::Event::Stderr(ShellStreamStderr {
-                            data: sanitize_surrogates(&value.stderr),
+                            data: sanitize_surrogates(&value.stderr).into_owned(),
                         }),
                     )
                     .await;

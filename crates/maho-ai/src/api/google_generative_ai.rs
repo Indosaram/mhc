@@ -311,7 +311,7 @@ pub fn build_params(
     if let Some(system_prompt) = &context.system_prompt {
         config.insert(
             "systemInstruction".into(),
-            Value::String(sanitize_surrogates(system_prompt)),
+            Value::from(sanitize_surrogates(system_prompt)),
         );
     }
     if let Some(tools) = context.tools.as_ref().filter(|tools| !tools.is_empty()) {

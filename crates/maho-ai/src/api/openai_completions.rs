@@ -1089,7 +1089,7 @@ pub fn convert_messages(
         );
         message.insert(
             "content".to_owned(),
-            Value::String(sanitize_surrogates(system_prompt)),
+            Value::from(sanitize_surrogates(system_prompt)),
         );
         params.push(Value::Object(message));
     }
@@ -1333,7 +1333,7 @@ pub fn convert_messages(
                     tool_result_message.insert("role".to_owned(), Value::String("tool".to_owned()));
                     tool_result_message.insert(
                         "content".to_owned(),
-                        Value::String(sanitize_surrogates(&tool_result_text)),
+                        Value::from(sanitize_surrogates(&tool_result_text)),
                     );
                     tool_result_message.insert(
                         "tool_call_id".to_owned(),

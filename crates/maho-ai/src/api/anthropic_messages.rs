@@ -865,7 +865,7 @@ fn convert_content_blocks(content: &[ContentBlock]) -> Value {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        return Value::String(sanitize_surrogates(&text));
+        return Value::from(sanitize_surrogates(&text));
     }
 
     let mut blocks: Vec<Value> = content
