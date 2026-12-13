@@ -748,6 +748,90 @@ mod tests {
         );
     }
 
+    /// The runtime hands the switch guard only the target's `custom` entries; the refusal (or its
+    /// absence) is the same as over the whole entry list, for every role and identity.
+    #[test]
+    fn switch_refusal_over_custom_entries_matches_the_whole_history() {
+        let message = json!({"type": "message", "message": {"role": "user", "content": "hi"}});
+        let lookalike = json!({
+            "type": "custom_message",
+            "customType": "memory-binding",
+            "data": {"identity": "c", "memoryWrite": "deny"},
+        });
+        let policy_lookalike = json!({
+            "type": "custom_message",
+            "customType": POLICY_ENTRY_TYPE,
+            "data": {"effectTools": "deny"},
+        });
+        let targets = [
+            vec![message.clone(), lookalike.clone()],
+            vec![
+                message.clone(),
+                custom(
+                    "memory-binding",
+                    json!({"identity": "a", "memoryWrite": "deny"}),
+                ),
+                lookalike.clone(),
+            ],
+            vec![
+                custom(
+                    POLICY_ENTRY_TYPE,
+                    json!({"memoryWrite": "deny", "toolsExclude": []}),
+                ),
+                message.clone(),
+                custom(
+                    "senpi-memory.session-binding",
+                    json!({"identity": "b", "memoryWrite": "deny"}),
+                ),
+                policy_lookalike.clone(),
+                custom("memory-binding", json!({"identity": "a"})),
+            ],
+            vec![
+                custom(POLICY_ENTRY_TYPE, json!({"effectTools": "deny"})),
+                lookalike,
+                custom("other", json!({"memoryWrite": "deny"})),
+                message,
+                policy_lookalike,
+            ],
+        ];
+        let policies = [
+            SessionRolePolicy::default(),
+            SessionRolePolicy {
+                memory_write_denied: true,
+                ..Default::default()
+            },
+            SessionRolePolicy {
+                effect_tools_denied: true,
+                ..Default::default()
+            },
+            SessionRolePolicy {
+                memory_write_denied: true,
+                effect_tools_denied: true,
+                ..Default::default()
+            },
+            SessionRolePolicy {
+                tools_exclude: BTreeSet::from(["bash".to_owned()]),
+                ..Default::default()
+            },
+        ];
+        let mut refusals = 0;
+        for target in &targets {
+            let custom_only: Vec<Value> = target
+                .iter()
+                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
+                .cloned()
+                .collect();
+            for policy in &policies {
+                for identity in [None, Some("a"), Some("b")] {
+                    let whole = policy.switch_refusal(identity, target);
+                    refusals += usize::from(whole.is_err());
+                    assert_eq!(policy.switch_refusal(identity, &custom_only), whole);
+                }
+            }
+        }
+        assert!(refusals > 0, "some combination is refused");
+    }
+
     #[test]
     fn g1_memory_denial_allows_only_read_only_commands() {
         let gate = |name: &str, args: &str| command_refusal(true, false, name, args, &builtin());
