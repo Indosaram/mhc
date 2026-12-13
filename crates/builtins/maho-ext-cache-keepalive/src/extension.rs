@@ -164,9 +164,115 @@ struct State {
     last: Option<i64>,
     messages: Vec<AgentMessage>,
     usage: Option<Usage>,
+    /// Set while `messages`, `usage` and `last` still wait for the transcript a `session_start`
+    /// skipped because the keep-alive was off; `arm` reads it once the keep-alive is on.
+    restore: Option<PendingRestore>,
     work: Option<tokio::task::JoinHandle<()>>,
     retired: Vec<tokio::task::JoinHandle<()>>,
     entries: Vec<serde_json::Value>,
+}
+/// The session leaf at a `session_start` that did not read the transcript.
+#[derive(Clone, PartialEq)]
+struct PendingRestore(String);
+impl PendingRestore {
+    /// The messages `session_start` would have restored at this leaf. When the branch only grew by
+    /// `custom` entries since then (they never reach the context), the current context is that
+    /// context and is read the way `session_start` reads it; otherwise the context is rebuilt at the
+    /// remembered leaf.
+    fn read(&self, session: &dyn SessionManager) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+        let mut unchanged = false;
+        let _tail = session.get_branch_tail(0, &mut |entry| {
+            if entry.get("id").and_then(serde_json::Value::as_str) == Some(self.0.as_str()) {
+                unchanged = true;
+                return true;
+            }
+            entry.get("type").and_then(serde_json::Value::as_str) != Some("custom")
+        });
+        if unchanged {
+            context_messages(session)
+        } else {
+            messages_at_leaf(session, Some(self.0.as_str()))
+        }
+    }
+}
+enum Restored {
+    Loaded(Result<Vec<AgentMessage>, ExtensionFailure>),
+    Pending(PendingRestore),
+}
+/// The `session_start` restoration. PERF-DIVERGENCE(senpi cache-keepalive): upstream builds the
+/// session context on every `session_start`; with the keep-alive off (the default) this port only
+/// remembers the leaf, since nothing reads the messages until an enabled `arm`. A settings read that
+/// fails keeps the eager read.
+fn restore_at_start(ctx: &ExtensionContext) -> Restored {
+    if ctx
+        .get_prompt_cache_keep_alive_settings()
+        .is_ok_and(|settings| !settings.enabled)
+        && let Some(leaf) = ctx.session_manager.get_leaf_id()
+    {
+        return Restored::Pending(PendingRestore(leaf));
+    }
+    Restored::Loaded(context_messages(ctx.session_manager.as_ref()))
+}
+fn context_messages(session: &dyn SessionManager) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    if let Some(messages) = session.get_context_agent_messages() {
+        return Ok(messages);
+    }
+    // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
+    match session.build_context_messages() {
+        Some(messages) => decode_messages(messages),
+        None => messages_at_leaf(session, session.get_leaf_id().as_deref()),
+    }
+}
+fn messages_at_leaf(
+    session: &dyn SessionManager,
+    leaf: Option<&str>,
+) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    let entries = session
+        .get_entries()
+        .into_iter()
+        .map(|entry| entry.data)
+        .collect::<Vec<_>>();
+    decode_messages(maho_core::session_manager::build_session_context(&entries, leaf).messages)
+}
+fn decode_messages(
+    messages: Vec<serde_json::Value>,
+) -> Result<Vec<AgentMessage>, ExtensionFailure> {
+    messages
+        .into_iter()
+        .map(|value| {
+            serde_json::from_value::<AgentMessage>(value)
+                .map_err(|error| ExtensionFailure::new(error.to_string()))
+        })
+        .collect()
+}
+fn restore_messages(state: &mut State, messages: Vec<AgentMessage>) {
+    state.restore = None;
+    state.usage = last_assistant_usage(&messages).map(|(usage, _)| *usage);
+    state.last = last_assistant_timestamp(&messages);
+    state.messages = messages;
+}
+/// Reads the transcript a disabled `session_start` skipped, unless a newer start or a completed
+/// turn replaced the pending restore meanwhile.
+fn resolve_restore(
+    state: &Mutex<State>,
+    session: &dyn SessionManager,
+) -> Result<(), ExtensionFailure> {
+    let Some(pending) = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .restore
+        .clone()
+    else {
+        return Ok(());
+    };
+    let messages = pending.read(session)?;
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.restore.as_ref() == Some(&pending) {
+        restore_messages(&mut state, messages);
+    }
+    Ok(())
 }
 async fn retire(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
@@ -221,6 +327,7 @@ fn arm(
     if !settings.enabled || !is_warm_supported_model(&model) {
         return Ok(());
     }
+    resolve_restore(&state, ctx.session_manager.as_ref())?;
     let idle = ctx.is_idle();
     let pending = ctx.has_pending_messages()?;
     let Some(wait) = ctx
@@ -458,6 +565,7 @@ impl Extension for CacheKeepalive {
             last: None,
             messages: vec![],
             usage: None,
+            restore: None,
             work: None,
             retired: vec![],
             entries: vec![],
@@ -570,42 +678,8 @@ impl Extension for CacheKeepalive {
                             }
                             _ => {}
                         }
-                        let restored = if kind == EventKind::SessionStart {
-                            if let Some(messages) = ctx.session_manager.get_context_agent_messages()
-                            {
-                                Some(Ok(messages))
-                            } else {
-                                // PERF-DIVERGENCE(senpi cache-keepalive): same `buildSessionContext().messages`, but built by the host from its own view instead of from a copy of every session entry.
-                                let messages = ctx
-                                    .session_manager
-                                    .build_context_messages()
-                                    .unwrap_or_else(|| {
-                                        let entries = ctx
-                                            .session_manager
-                                            .get_entries()
-                                            .into_iter()
-                                            .map(|entry| entry.data)
-                                            .collect::<Vec<_>>();
-                                        maho_core::session_manager::build_session_context(
-                                            &entries,
-                                            ctx.session_manager.get_leaf_id().as_deref(),
-                                        )
-                                        .messages
-                                    });
-                                Some(
-                                    messages
-                                        .into_iter()
-                                        .map(|value| {
-                                            serde_json::from_value::<AgentMessage>(value).map_err(
-                                                |error| ExtensionFailure::new(error.to_string()),
-                                            )
-                                        })
-                                        .collect::<Result<Vec<_>, _>>(),
-                                )
-                            }
-                        } else {
-                            None
-                        };
+                        let restored =
+                            (kind == EventKind::SessionStart).then(|| restore_at_start(ctx));
                         let retirement;
                         let mut rearm = matches!(
                             kind,
@@ -626,11 +700,20 @@ impl Extension for CacheKeepalive {
                                         state.ctx = Some(ctx.clone());
                                         state.attempts = 0;
                                         state.cost = 0.0;
-                                        state.messages =
-                                            restored.expect("session-start restoration")?;
-                                        state.usage = last_assistant_usage(&state.messages)
-                                            .map(|(usage, _)| *usage);
-                                        state.last = last_assistant_timestamp(&state.messages);
+                                        match restored.expect("session-start restoration") {
+                                            Restored::Loaded(messages) => {
+                                                // A failed read keeps the previous messages, as
+                                                // before, but not a previous session's leaf.
+                                                state.restore = None;
+                                                restore_messages(&mut state, messages?);
+                                            }
+                                            Restored::Pending(pending) => {
+                                                state.restore = Some(pending);
+                                                state.messages.clear();
+                                                state.usage = None;
+                                                state.last = None;
+                                            }
+                                        }
                                     }
                                     ExtensionEvent::AgentEnd { messages, .. } => {
                                         state.ctx = Some(ctx.clone());
@@ -645,6 +728,7 @@ impl Extension for CacheKeepalive {
                                         } else {
                                             state.startup.release();
                                             state.arm_on_settle = true;
+                                            state.restore = None;
                                             state.messages = messages.clone();
                                             state.usage = last_assistant_usage(messages)
                                                 .map(|(usage, _)| *usage);
@@ -779,6 +863,7 @@ mod tests {
             last: None,
             messages: vec![],
             usage: None,
+            restore: None,
             work: Some(task),
             retired: vec![],
             entries: vec![],

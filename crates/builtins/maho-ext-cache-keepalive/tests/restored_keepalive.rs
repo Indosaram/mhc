@@ -5,17 +5,36 @@
 use maho_ext_api::*;
 use maho_ext_cache_keepalive::CacheKeepalive;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const SAFE_WAIT_SECONDS: f64 = 300.0;
 
 struct Host {
     model: Model,
-    entries: Vec<SessionEntry>,
+    entries: Mutex<Vec<SessionEntry>>,
+    /// `promptCache.keepAlive.enabled`, read live like the settings manager.
+    keep_alive: AtomicBool,
+    /// Whole-history reads (`get_entries`), the transcript read `session_start` restores from.
+    entry_reads: AtomicUsize,
     activity: Arc<Mutex<Vec<(u64, UserActivityListener)>>>,
     next_listener: std::sync::atomic::AtomicU64,
 }
 impl Host {
+    fn new(keep_alive: bool) -> Arc<Self> {
+        let model = model();
+        Arc::new(Self {
+            entries: Mutex::new(restored_entries(&model)),
+            model,
+            keep_alive: keep_alive.into(),
+            entry_reads: AtomicUsize::new(0),
+            activity: Arc::default(),
+            next_listener: Default::default(),
+        })
+    }
+    fn push(&self, entry: SessionEntry) {
+        self.entries.lock().expect("entries").push(entry);
+    }
     fn record_user_activity(&self, kind: UserActivityKind) {
         let listeners: Vec<_> = self
             .activity
@@ -39,13 +58,18 @@ impl ToolSessionManager for Host {
 }
 impl SessionManager for Host {
     fn get_entries(&self) -> Vec<SessionEntry> {
-        self.entries.clone()
+        self.entry_reads.fetch_add(1, Ordering::SeqCst);
+        self.entries.lock().expect("entries").clone()
     }
     fn get_branch(&self) -> Vec<SessionEntry> {
-        self.entries.clone()
+        self.entries.lock().expect("entries").clone()
     }
     fn get_leaf_id(&self) -> Option<String> {
-        self.entries.last().map(|entry| entry.id.clone())
+        self.entries
+            .lock()
+            .expect("entries")
+            .last()
+            .map(|entry| entry.id.clone())
     }
     fn get_session_name(&self) -> Option<String> {
         None
@@ -123,7 +147,7 @@ impl ExtensionContextActions for Host {
     }
     fn get_prompt_cache_keep_alive_settings(&self) -> PromptCacheKeepAliveSettings {
         PromptCacheKeepAliveSettings {
-            enabled: true,
+            enabled: self.keep_alive.load(Ordering::SeqCst),
             max_requests_per_session: 1,
             max_cost_usd_per_session: 0.05,
             margin_seconds: 0.0,
@@ -272,6 +296,15 @@ fn model() -> Model {
 /// fire without delay (upstream advances fake timers past the wait).
 fn restored_entries(model: &Model) -> Vec<SessionEntry> {
     let completed_at = maho_ai::utils::diagnostics::now_ms() - (SAFE_WAIT_SECONDS as i64) * 1000;
+    vec![assistant_entry(model, "cached", None, completed_at)]
+}
+
+fn assistant_entry(
+    model: &Model,
+    id: &str,
+    parent: Option<&str>,
+    completed_at: i64,
+) -> SessionEntry {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message(
         "cached response",
         maho_ai::providers::faux::FauxAssistantMessageOptions {
@@ -284,14 +317,25 @@ fn restored_entries(model: &Model) -> Vec<SessionEntry> {
     assistant.model = model.id.clone();
     assistant.usage.cache_read = 45_000;
     let message = serde_json::to_value(&assistant).expect("assistant message");
-    let data = serde_json::json!({"type":"message","id":"cached","parentId":null,"timestamp":"2026-10-31T00:00:00.000Z","message":message});
-    vec![SessionEntry {
-        id: "cached".into(),
-        parent_id: None,
+    let data = serde_json::json!({"type":"message","id":id,"parentId":parent,"timestamp":"2026-10-31T00:00:00.000Z","message":message});
+    SessionEntry {
+        id: id.into(),
+        parent_id: parent.map(str::to_owned),
         timestamp: "2026-10-31T00:00:00.000Z".into(),
         kind: "message".into(),
         data,
-    }]
+    }
+}
+
+/// A `custom` entry: extension state that never reaches the LLM context.
+fn custom_entry(id: &str, parent: &str) -> SessionEntry {
+    SessionEntry {
+        id: id.into(),
+        parent_id: Some(parent.into()),
+        timestamp: "2026-10-31T00:00:01.000Z".into(),
+        kind: "custom".into(),
+        data: serde_json::json!({"type":"custom","id":id,"parentId":parent,"timestamp":"2026-10-31T00:00:01.000Z","customType":"other","data":{}}),
+    }
 }
 
 fn context(host: &Arc<Host>) -> ExtensionContext {
@@ -335,13 +379,7 @@ async fn restored_keepalive_waits_for_first_activity_after_every_session_start_r
         SessionReason::Fork,
         SessionReason::Reload,
     ] {
-        let model = model();
-        let host = Arc::new(Host {
-            entries: restored_entries(&model),
-            model,
-            activity: Arc::default(),
-            next_listener: Default::default(),
-        });
+        let host = Host::new(true);
         let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
         let keepalive = CacheKeepalive {
             warm: Arc::new(move |_, messages, _, _| {
@@ -408,13 +446,7 @@ async fn restored_keepalive_waits_for_first_activity_after_every_session_start_r
 /// cannot trigger a warm. A normal start on the same runner then subscribes, proving the probe.
 #[tokio::test]
 async fn sizes_only_session_start_neither_prewarms_nor_arms() {
-    let model = model();
-    let host = Arc::new(Host {
-        entries: restored_entries(&model),
-        model,
-        activity: Arc::default(),
-        next_listener: Default::default(),
-    });
+    let host = Host::new(true);
     let (warmed, mut warms) = tokio::sync::mpsc::unbounded_channel();
     let keepalive = CacheKeepalive {
         warm: Arc::new(move |_, messages, _, _| {
@@ -461,4 +493,138 @@ async fn sizes_only_session_start_neither_prewarms_nor_arms() {
         !host.activity.lock().expect("activity listeners").is_empty(),
         "a normal startup subscribes to user activity"
     );
+}
+
+type Warms = tokio::sync::mpsc::UnboundedReceiver<usize>;
+
+/// A keep-alive behind a real runner whose warm reports how many messages it was given.
+fn keepalive_runner(host: &Arc<Host>) -> (maho_ext_host::ExtensionRunner, Warms) {
+    let (warmed, warms) = tokio::sync::mpsc::unbounded_channel();
+    let keepalive = CacheKeepalive {
+        warm: Arc::new(move |_, messages, _, _| {
+            let warmed = warmed.clone();
+            Box::pin(async move {
+                let _receiver_alive = warmed.send(messages.len());
+                Ok::<_, ExtensionFailure>(
+                    maho_ai::api::warm_prompt_cache::WarmPromptCacheResult::Unsupported,
+                )
+            })
+        }),
+        prewarm: Arc::new(|_, _, _| {
+            Box::pin(async { panic!("anthropic sessions are not prewarmed") })
+        }),
+    };
+    let mut runner =
+        maho_ext_host::ExtensionRunner::from_static(vec![Box::new(keepalive)], context(host));
+    runner.bind_core(host.clone(), context(host));
+    runner
+        .bind_context_actions(host.clone())
+        .expect("bind context actions");
+    (runner, warms)
+}
+
+fn session_start() -> ExtensionEvent {
+    ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Resume,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    })
+}
+
+/// With the keep-alive off (the default) `session_start` does not read the transcript, and
+/// activity does not reach it either; with it on, the read stays at `session_start`.
+#[tokio::test]
+async fn session_start_reads_the_transcript_only_with_the_keepalive_on() {
+    for keep_alive in [false, true] {
+        let host = Host::new(keep_alive);
+        let (mut runner, mut warms) = keepalive_runner(&host);
+        runner.emit(session_start()).await.expect("session start");
+        assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+        assert_eq!(
+            host.entry_reads.load(Ordering::SeqCst) > 0,
+            keep_alive,
+            "keep-alive {keep_alive}"
+        );
+        if !keep_alive {
+            host.record_user_activity(UserActivityKind::Draft);
+            assert!(warms.try_recv().is_err(), "a disabled keep-alive warmed");
+            assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// Turning the keep-alive on after a disabled `session_start` warms with exactly the messages that
+/// start restored before (one cached turn, whose elapsed wait fires the ping at once), whether the
+/// branch since grew only by `custom` entries or by a later message that a read at the current
+/// leaf would include.
+#[tokio::test]
+async fn keepalive_enabled_mid_session_warms_with_the_session_start_messages() {
+    for later_message in [false, true] {
+        let host = Host::new(false);
+        let (mut runner, mut warms) = keepalive_runner(&host);
+        runner.emit(session_start()).await.expect("session start");
+        assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+        assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
+
+        host.push(custom_entry("note", "cached"));
+        if later_message {
+            host.push(assistant_entry(
+                &host.model,
+                "later",
+                Some("note"),
+                maho_ai::utils::diagnostics::now_ms(),
+            ));
+        }
+        host.keep_alive.store(true, Ordering::SeqCst);
+        host.record_user_activity(UserActivityKind::Draft);
+        let warmed = tokio::time::timeout(std::time::Duration::from_secs(5), warms.recv())
+            .await
+            .expect("activity arms the enabled keep-alive at the restored timestamp")
+            .expect("warm request");
+        assert_eq!(warmed, 1, "later message {later_message}");
+        assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    }
+}
+
+/// A completed turn replaces a pending restore: once enabled, the keep-alive warms with the turn's
+/// messages, not the `session_start` ones, and never reads the transcript.
+#[tokio::test(start_paused = true)]
+async fn completed_turn_replaces_the_pending_restore() {
+    let host = Host::new(false);
+    let (mut runner, mut warms) = keepalive_runner(&host);
+    runner.emit(session_start()).await.expect("session start");
+    let now = maho_ai::utils::diagnostics::now_ms();
+    let message = |id: &str, parent: Option<&str>| {
+        let entry = assistant_entry(&host.model, id, parent, now);
+        serde_json::from_value::<AgentMessage>(entry.data["message"].clone())
+            .expect("agent message")
+    };
+    let messages = vec![message("first", None), message("second", Some("first"))];
+    runner
+        .emit(ExtensionEvent::AgentEnd {
+            messages,
+            aborted: None,
+            will_retry: None,
+            abort_source: None,
+        })
+        .await
+        .expect("agent end");
+    host.keep_alive.store(true, Ordering::SeqCst);
+    runner
+        .emit(ExtensionEvent::AgentSettled)
+        .await
+        .expect("agent settled");
+    assert!(runner.errors.is_empty(), "{:?}", runner.errors);
+    // The turn completed now, so the ping waits out the safe wait on the paused clock.
+    let warmed = tokio::time::timeout(
+        std::time::Duration::from_secs(2 * SAFE_WAIT_SECONDS as u64),
+        warms.recv(),
+    )
+    .await
+    .expect("the settled turn arms the keep-alive")
+    .expect("warm request");
+    assert_eq!(warmed, 2);
+    assert_eq!(host.entry_reads.load(Ordering::SeqCst), 0);
 }
