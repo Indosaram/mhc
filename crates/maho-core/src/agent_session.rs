@@ -2083,11 +2083,16 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
         })
     }
     fn for_each_entry(&self, visit: &mut dyn FnMut(maho_ext_api::SessionEntry)) {
+        maho_ext_api::SessionManager::for_each_entry_where(self, &|_| true, visit);
+    }
+    fn for_each_entry_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(maho_ext_api::SessionEntry),
+    ) {
         if let Some(inner) = self.session.upgrade() {
             AgentSession { inner }.with_session_manager(|manager| {
-                manager.for_each_entry(&|_| true, &mut |entry| {
-                    visit(session_entry_from_value(entry))
-                });
+                manager.for_each_entry(keep, &mut |entry| visit(session_entry_from_value(entry)));
             });
         }
     }

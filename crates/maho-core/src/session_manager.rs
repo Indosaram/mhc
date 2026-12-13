@@ -7020,6 +7020,84 @@ mod tests {
     }
 
     #[test]
+    fn resident_keep_predicates_select_the_same_entries_as_filtering_the_materialized_history() {
+        const MARKER: &str = "[tool_search:activated";
+        let marker_or_token = |entry: &Value| {
+            entry.to_string().contains(MARKER)
+                || crate::session_resident_store::contains_resident_token(entry)
+        };
+        let user = |entry: &Value| entry["type"] == "message" && entry["message"]["role"] == "user";
+        let restored = |entry: &Value| {
+            entry["type"] == "custom"
+                || (entry["type"] == "message" && entry["message"]["role"] == "assistant")
+        };
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "a".repeat(64 * 1024) }],
+            "provider": "p",
+            "model": "m"
+        }));
+        // Markers inside strings the store tokenizes: 64 KiB always, 2 KiB once reloaded.
+        manager.append_message(json!({
+            "role": "user",
+            "content": format!("{MARKER}]{}", "m".repeat(64 * 1024)),
+            "timestamp": 2
+        }));
+        manager.append_custom("rule-activation", Some(json!({ "note": "r".repeat(2048) })));
+        manager.append_custom(
+            "tool-search-note",
+            Some(json!({ "note": format!("{MARKER}]{}", "k".repeat(2048)) })),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        let path = manager.session_file().expect("session file").to_owned();
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        let predicates: [&dyn Fn(&Value) -> bool; 3] = [&marker_or_token, &user, &restored];
+        for manager in [&manager, &reopened] {
+            let all = manager.entries();
+            for (index, &keep) in predicates.iter().enumerate() {
+                let mut visited = Vec::new();
+                manager.for_each_entry(keep, &mut |entry| visited.push(entry));
+                // The scan filters the materialized entries again, as the tool-search scan does.
+                let marker_kept = |entries: Vec<Value>| -> Vec<Value> {
+                    if index == 0 {
+                        entries
+                            .into_iter()
+                            .filter(|entry| entry.to_string().contains(MARKER))
+                            .collect()
+                    } else {
+                        entries
+                    }
+                };
+                let expected = all.iter().filter(|&entry| keep(entry)).cloned().collect();
+                assert_eq!(
+                    marker_kept(visited),
+                    marker_kept(expected),
+                    "predicate {index}"
+                );
+            }
+            let markers = all
+                .iter()
+                .filter(|entry| entry.to_string().contains(MARKER))
+                .count();
+            assert_eq!(markers, 2);
+        }
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
+    }
+
+    #[test]
     fn loaded_entries_keep_their_values_after_capacity_is_trimmed() {
         let mut value = json!({ "b": [1, { "c": "d" }], "a": { "z": null, "y": 2.5 } });
         let original = value.clone();

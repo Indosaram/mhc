@@ -1402,3 +1402,83 @@ fn context_entry_ids_realign_the_same_before_and_after_the_first_read() {
             .all(Option::is_none)
     );
 }
+
+struct HistorySession(Vec<SessionEntry>);
+impl ToolSessionManager for HistorySession {
+    fn session_id(&self) -> &str {
+        "history"
+    }
+    fn session_file(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+impl SessionManager for HistorySession {
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        self.0.clone()
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        self.0.clone()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
+}
+
+#[test]
+fn for_each_entry_where_visits_the_kept_entries_of_for_each_entry_in_order() {
+    let entry = |id: &str, data: JsonValue| SessionEntry {
+        id: id.into(),
+        parent_id: None,
+        timestamp: String::new(),
+        kind: data["type"].as_str().unwrap_or_default().into(),
+        data,
+    };
+    let session = HistorySession(vec![
+        entry(
+            "a",
+            serde_json::json!({"type": "message", "message": {"role": "user"}}),
+        ),
+        entry(
+            "b",
+            serde_json::json!({"type": "custom", "customType": "x"}),
+        ),
+        entry(
+            "c",
+            serde_json::json!({"type": "message", "message": {"role": "assistant"}}),
+        ),
+        entry(
+            "d",
+            serde_json::json!({"type": "message", "message": {"role": "user"}}),
+        ),
+    ]);
+    let keep = |data: &JsonValue| data["message"]["role"] == "user";
+    let mut kept = Vec::new();
+    session.for_each_entry_where(&keep, &mut |entry| kept.push(entry));
+    let mut all = Vec::new();
+    session.for_each_entry(&mut |entry| all.push(entry));
+    let expected = all
+        .into_iter()
+        .filter(|entry| keep(&entry.data))
+        .collect::<Vec<_>>();
+    assert_eq!(kept, expected);
+    assert_eq!(
+        kept.iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "d"]
+    );
+}
+
+#[test]
+fn contains_resident_token_finds_a_token_at_any_depth() {
+    let token = format!("{RESIDENT_STRING_PREFIX}abc");
+    assert!(contains_resident_token(
+        &serde_json::json!({"a": [1, {"b": token}]})
+    ));
+    assert!(!contains_resident_token(
+        &serde_json::json!({"a": [1, {"b": "senpi-resident-string:v1:abc"}], RESIDENT_STRING_PREFIX: 1})
+    ));
+}

@@ -10,8 +10,15 @@ use serde_json::Value;
 
 /// A persisted session is written to disk with its first assistant message, so one that has an assistant
 /// message and no file was moved away after it was read (senpi `wasFlushed`).
+// PERF-DIVERGENCE(senpi core/session-holders.ts): upstream scans a copy of every entry; this visits
+// the same entries unmaterialized (`type` and `message.role` are never tokenized), so `/resume`
+// does not copy the history to find one assistant message.
 pub fn was_flushed(session_manager: &SessionManager) -> bool {
-    session_manager.entries().iter().any(is_assistant_message)
+    let mut found = false;
+    session_manager.visit_history_unmaterialized(&mut |entry| {
+        found = found || is_assistant_message(entry);
+    });
+    found
 }
 
 fn is_assistant_message(entry: &Value) -> bool {
@@ -63,6 +70,38 @@ mod tests {
         assert!(!is_assistant_message(
             &json!({"type":"custom","customType":"x"})
         ));
+    }
+
+    #[test]
+    fn was_flushed_matches_the_entries_scan_on_a_tokenized_trimmed_session() {
+        let reference =
+            |manager: &SessionManager| manager.entries().iter().any(is_assistant_message);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        assert!(!was_flushed(&manager));
+        assert_eq!(was_flushed(&manager), reference(&manager));
+        // The only assistant message, with a tokenized text, predates the compaction that trims it
+        // out of the resident mirror.
+        manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "y".repeat(64 * 1024) }],
+            "provider": "p",
+            "model": "m"
+        }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        let path = manager.session_file().expect("session file").to_owned();
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        for manager in [&manager, &reopened] {
+            assert!(was_flushed(manager));
+            assert_eq!(was_flushed(manager), reference(manager));
+        }
     }
 
     #[test]

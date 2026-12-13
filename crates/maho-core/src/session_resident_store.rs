@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 
 const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-pub const RESIDENT_STRING_PREFIX: &str = "\u{0}senpi-resident-string:v1:";
+/// Shared with extensions, whose resident-form keep predicates must recognize a token.
+pub use maho_ext_api::RESIDENT_STRING_PREFIX;
+pub(crate) use maho_ext_api::contains_resident_token;
 
 pub type BlobsDirProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 pub type MissingStringCallback<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -528,10 +530,6 @@ fn content_hash(text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(text.as_bytes());
     hex::encode(hasher.finalize())
-}
-
-pub(crate) fn contains_resident_token(value: &Value) -> bool {
-    contains_string(value, &|text| text.starts_with(RESIDENT_STRING_PREFIX))
 }
 
 fn contains_string(value: &Value, predicate: &dyn Fn(&str) -> bool) -> bool {
