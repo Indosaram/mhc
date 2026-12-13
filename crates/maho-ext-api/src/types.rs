@@ -3319,11 +3319,17 @@ pub type ContextEntryIdSource = Arc<dyn Fn(&[AgentMessage]) -> Vec<Option<String
 /// until a read, the superseded message lists are kept, and the first read replays those steps
 /// over the stamps of the original messages. A read therefore sees the stamps an eager stamp
 /// would have at that point.
+///
+/// The original messages are the ones pinned by [`ContextEntryIds::set_original`] at dispatch.
+/// A handler may also edit the messages in place, which records no replacement; without a pin
+/// the first superseded list (or, with no replacement, the current messages) stands in for the
+/// original, so the dispatcher pins it whenever a handler may mutate the messages.
 // PERF-DIVERGENCE(senpi agent-session.ts): upstream stamps each message in O(1) through a WeakMap;
 // the native stamp rebuilds the session context, so it is computed only when a handler reads it.
 #[derive(Clone, Default)]
 pub struct ContextEntryIds {
     source: Option<ContextEntryIdSource>,
+    original: Option<Arc<Vec<AgentMessage>>>,
     superseded: Vec<Vec<AgentMessage>>,
     resolved: std::sync::OnceLock<Vec<Option<String>>>,
 }
@@ -3343,10 +3349,20 @@ impl ContextEntryIds {
         Self::lazy(Arc::new(move |_: &[AgentMessage]| entry_ids.clone()))
     }
 
+    /// Pins the messages the event was dispatched with, so the stamps are computed over them even
+    /// after a handler edited the messages in place.
+    pub fn set_original(&mut self, original: Arc<Vec<AgentMessage>>) {
+        self.original = Some(original);
+    }
+
     /// The stamps aligned with `messages`, which must be the event's current messages.
     pub fn get(&self, messages: &[AgentMessage]) -> &[Option<String>] {
         self.resolved.get_or_init(|| {
-            let original = self.superseded.first().map_or(messages, Vec::as_slice);
+            let original = self
+                .original
+                .as_deref()
+                .or_else(|| self.superseded.first())
+                .map_or(messages, Vec::as_slice);
             let mut entry_ids = self
                 .source
                 .as_ref()
@@ -3376,6 +3392,7 @@ impl fmt::Debug for ContextEntryIds {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ContextEntryIds")
             .field("has_source", &self.source.is_some())
+            .field("has_original", &self.original.is_some())
             .field("superseded", &self.superseded.len())
             .field("resolved", &self.resolved.get())
             .finish()

@@ -1644,6 +1644,111 @@ async fn lazy_context_entry_ids_match_eager_stamps_and_run_only_when_read() {
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert_eq!(*seen.lock().unwrap(), vec![eager.clone(), eager]);
 }
+/// The old dispatch stamped the messages before the first handler, so a handler that edits them
+/// in place (no replacement) kept every stamp; the lazy source must see those dispatch-time
+/// messages, not the edited ones.
+#[tokio::test]
+async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
+    let user = |text: &str, timestamp: i64| {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.into()),
+            timestamp,
+        }))
+    };
+    let original = vec![user("one", 1), user("two", 2), user("three", 3)];
+    let stamps = vec![
+        Some("e1".to_owned()),
+        Some("e2".to_owned()),
+        Some("e3".to_owned()),
+    ];
+    // Like the session stamp: a position is stamped only where its message is the session's.
+    let source = || {
+        let (original, stamps) = (original.clone(), stamps.clone());
+        ContextEntryIds::lazy(Arc::new(move |messages: &[AgentMessage]| {
+            stamps
+                .iter()
+                .enumerate()
+                .map(|(index, stamp)| {
+                    stamp
+                        .clone()
+                        .filter(|_| messages.get(index) == original.get(index))
+                })
+                .collect()
+        }))
+    };
+    let edit_in_place: ExtensionHandler = Arc::new(move |event, _| {
+        let ExtensionEvent::Context { messages, .. } = event else {
+            panic!()
+        };
+        messages[1] = user("edited", 2);
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    let replaced = vec![user("one", 1), user("edited", 2), user("changed", 3)];
+    let replace: ExtensionHandler = {
+        let replaced = replaced.clone();
+        Arc::new(move |_, _| {
+            let next = replaced.clone();
+            Box::pin(async move {
+                Ok(EventResult::Context {
+                    messages: Some(next),
+                })
+            })
+        })
+    };
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let observe: ExtensionHandler = Arc::new(move |event, _| {
+        let ExtensionEvent::Context {
+            messages,
+            entry_ids,
+            ..
+        } = event
+        else {
+            panic!()
+        };
+        captured
+            .lock()
+            .unwrap()
+            .push(entry_ids.get(messages).to_vec());
+        Box::pin(async { Ok(EventResult::None) })
+    });
+    // Eager: the dispatch stamps survive the in-place edit unchanged; the replacement then keeps
+    // the stamps of the positions equal in the edited list and the replacement.
+    let eager_after_edit = stamps.clone();
+    let edited = vec![user("one", 1), user("edited", 2), user("three", 3)];
+    let eager_after_replace: Vec<Option<String>> = replaced
+        .iter()
+        .enumerate()
+        .map(|(index, message)| {
+            eager_after_edit[index]
+                .clone()
+                .filter(|_| edited.get(index) == Some(message))
+        })
+        .collect();
+    assert_eq!(
+        eager_after_replace,
+        [Some("e1".to_owned()), Some("e2".to_owned()), None]
+    );
+    runner(vec![
+        extension("a", EventKind::Context, edit_in_place.clone()),
+        extension("b", EventKind::Context, observe.clone()),
+    ])
+    .emit_context(&original, source(), None)
+    .await
+    .unwrap();
+    runner(vec![
+        extension("a", EventKind::Context, edit_in_place),
+        extension("b", EventKind::Context, replace),
+        extension("c", EventKind::Context, observe),
+    ])
+    .emit_context(&original, source(), None)
+    .await
+    .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![eager_after_edit, eager_after_replace]
+    );
+}
 #[tokio::test]
 async fn context_excludes_originating_extension() {
     let mut runner = runner(vec![extension("a", EventKind::Context, failure())]);
