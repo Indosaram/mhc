@@ -13,8 +13,8 @@ use maho_ext_api::{ExtensionContext, ExtensionEvent, Model, ModelRegistry, Notif
 use serde_json::Value;
 
 use crate::engine::{
-    BINDING_ENTRY_TYPE, CommittedFile, EngineConfig, MemoryStore, binding_data, bound_identity,
-    git_available, identity_for, lane_child,
+    BINDING_ENTRY_TYPE, CommittedFile, EngineConfig, LEGACY_BINDING_ENTRY_TYPE, MemoryStore,
+    binding_data, bound_identity, git_available, identity_for, lane_child,
 };
 use crate::facts_lane::{FactsOutcome, ModelFuture, RunningGuard, TextModel};
 use crate::reflection_lane::{ProcessChild, RunReport, RunSelection};
@@ -106,6 +106,43 @@ pub fn entry_value(entry: maho_ext_api::SessionEntry) -> Value {
             .or_insert_with(|| Value::String(entry.id.clone()));
     }
     data
+}
+
+/// `bound_identity(entries_of(ctx).iter(), root)` for the session `session`, reading only its
+/// newest binding entry.
+///
+/// PERF-DIVERGENCE(senpi-memory session binding): upstream scans every session entry for the newest
+/// binding; this walks the history newest first through `for_each_entry_rev_where`, whose `keep`
+/// reads only `type` and `customType`, and stops at the first entry `bound_identity` would take.
+/// `bound_identity` decides on the newest `custom` binding entry alone, so it gives the same
+/// answer on that one entry as on the whole history.
+fn session_bound_identity(
+    session: &dyn maho_ext_api::SessionManager,
+    root: &Path,
+) -> Option<String> {
+    let mut latest = None;
+    session.for_each_entry_rev_where(
+        // A missing `type` is accepted because `entry_value` fills it from the entry's kind.
+        &|data| {
+            matches!(
+                data.get("type").and_then(Value::as_str),
+                None | Some("custom")
+            ) && matches!(
+                data.get("customType").and_then(Value::as_str),
+                Some(BINDING_ENTRY_TYPE | LEGACY_BINDING_ENTRY_TYPE)
+            )
+        },
+        &mut |entry| {
+            let value = entry_value(entry);
+            if value.get("type").and_then(Value::as_str) == Some("custom") {
+                latest = Some(value);
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        },
+    );
+    bound_identity(latest.iter(), root)
 }
 
 /// A test session whose `for_each_entry_where` and `for_each_entry_rev_where` give `keep` each
@@ -1222,10 +1259,15 @@ impl Engine {
 
     /// The identity this session uses: its binding, else this directory's identity.
     pub fn session_identity(&self, ctx: &ExtensionContext) -> String {
-        if let Some(state) = self.cached(ctx.session_manager.session_id()) {
+        self.identity_of(ctx.session_manager.as_ref())
+    }
+
+    /// `session_identity` of the session `session`.
+    fn identity_of(&self, session: &dyn maho_ext_api::SessionManager) -> String {
+        if let Some(state) = self.cached(session.session_id()) {
             return state.store.identity.clone();
         }
-        bound_identity(entries_of(ctx).iter(), &self.root)
+        session_bound_identity(session, &self.root)
             .unwrap_or_else(|| identity_for(&self.view, &self.cwd))
     }
 
@@ -1499,10 +1541,7 @@ impl Engine {
         if !self.is_on() {
             return None;
         }
-        let entries = entries_of(ctx);
-        let identity = bound_identity(entries.iter(), &self.root)
-            .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
-        skills_dir_of(&self.root, &identity)
+        skills_dir_of(&self.root, &self.session_identity(ctx))
     }
 
     /// The store a tool call in `session` writes to: its binding, else this directory's identity.
@@ -1763,6 +1802,109 @@ mod tests {
         let (store, _) = engine.doctor_store(&first, &view);
         assert_eq!(store.identity, identity_for(&view, &first));
         assert_ne!(store.identity, identity_for(&view, &second));
+    }
+
+    /// Given histories whose newest binding is usable, unusable, legacy, missing its identity or
+    /// shadowed by look-alike entries, when the session's identity is read, then the newest-first
+    /// read of the binding entries agrees with `bound_identity` over every entry, and hands out
+    /// only the one binding entry it decides on.
+    #[test]
+    fn the_session_binding_is_read_from_its_newest_binding_entry_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        for identity in ["usable-1", "legacy-2"] {
+            std::fs::create_dir_all(MemoryStore::new(dir.path(), identity).paths.repo)
+                .expect("repo");
+        }
+        let binding = |kind: &str, data: Value| serde_json::json!({"type": "custom", "customType": kind, "data": data});
+        let long = "x".repeat(200);
+        let history = vec![
+            serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": long}}),
+            binding(
+                BINDING_ENTRY_TYPE,
+                serde_json::json!({"identity": "usable-1"}),
+            ),
+            binding(
+                LEGACY_BINDING_ENTRY_TYPE,
+                serde_json::json!({"identity": "legacy-2"}),
+            ),
+            binding(
+                BINDING_ENTRY_TYPE,
+                serde_json::json!({"identity": "no-repo-3"}),
+            ),
+            binding(BINDING_ENTRY_TYPE, serde_json::json!({"boundAt": 1})),
+            binding(
+                BINDING_ENTRY_TYPE,
+                serde_json::json!({"identity": "usable-1"}),
+            ),
+            serde_json::json!({"type": "custom_message", "customType": BINDING_ENTRY_TYPE, "data": {"identity": "legacy-2"}}),
+            binding("memory-card", serde_json::json!({"identity": "legacy-2"})),
+            serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": long}}),
+        ];
+        let expected = [
+            None,
+            None,
+            Some("usable-1"),
+            Some("legacy-2"),
+            None,
+            None,
+            Some("usable-1"),
+            Some("usable-1"),
+            Some("usable-1"),
+            Some("usable-1"),
+        ];
+        for (len, expected) in expected.into_iter().enumerate() {
+            let session = ResidentHistory::new(history[..len].to_vec());
+            let entries = maho_ext_api::SessionManager::get_entries(&session)
+                .into_iter()
+                .map(entry_value)
+                .collect::<Vec<_>>();
+            let full = bound_identity(entries.iter(), dir.path());
+            assert_eq!(full.as_deref(), expected, "history of {len}");
+            assert_eq!(session_bound_identity(&session, dir.path()), full);
+            let binds = history[..len].iter().any(|entry| {
+                entry["type"] == "custom"
+                    && (entry["customType"] == BINDING_ENTRY_TYPE
+                        || entry["customType"] == LEGACY_BINDING_ENTRY_TYPE)
+            });
+            assert_eq!(
+                session.materialized.load(Ordering::Relaxed),
+                usize::from(binds),
+                "history of {len}"
+            );
+        }
+    }
+
+    /// Given a cached session, when its identity is read, then the cached store's identity is used
+    /// and no session entry is read.
+    #[test]
+    fn a_cached_session_identity_reads_no_entries() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let engine = Engine::new(dir.path(), &view);
+        let bound = MemoryStore::new(dir.path(), "cached-identity-1");
+        let state = Arc::new(SessionState {
+            config: EngineConfig::for_identity(&view, &bound.identity),
+            store: bound,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        });
+        engine
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert("s1".to_owned(), state);
+        let session = ResidentHistory::new(vec![serde_json::json!({
+            "type": "custom",
+            "customType": BINDING_ENTRY_TYPE,
+            "data": {"identity": "other-2"},
+        })]);
+        assert_eq!(engine.identity_of(&session), "cached-identity-1");
+        assert_eq!(session.materialized.load(Ordering::Relaxed), 0);
     }
 
     /// Given a session bound to an identity other than its directory's, when it runs `/doctor`,
