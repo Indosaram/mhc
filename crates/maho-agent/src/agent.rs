@@ -712,6 +712,13 @@ impl Agent {
         lock(&self.inner.state).set_messages(messages);
     }
 
+    /// `state.messages.push(...messages)` under one lock: the transcript already held is neither
+    /// copied nor replaced, and the revision moves once, exactly as for `set_messages` of the
+    /// extended copy.
+    pub fn append_messages(&self, messages: Vec<AgentMessage>) {
+        lock(&self.inner.state).append_messages(messages);
+    }
+
     /// Assign `state.messages` only when nothing assigned or appended a message since `revision`
     /// (from `with_messages_at_revision`); returns whether it did.
     pub fn set_messages_if_unchanged(&self, revision: u64, messages: Vec<AgentMessage>) -> bool {
@@ -2212,6 +2219,33 @@ mod queue_ownership_tests {
         assert_eq!(model_id, snapshot.model.id);
         assert_eq!(message_count, 1);
         assert_eq!(message_count, snapshot.messages().len());
+    }
+
+    #[test]
+    fn appending_equals_assigning_the_extended_copy_and_moves_the_revision_once() {
+        let first = Agent::new(options());
+        let second = Agent::new(options());
+        let held = first.normalize_prompt_input(AgentPromptInput::text("held"));
+        let added = first.normalize_prompt_input(AgentPromptInput::text("added"));
+        first.set_messages(held.clone());
+        second.set_messages(held.clone());
+
+        let mut extended = second.with_messages(<[AgentMessage]>::to_vec);
+        extended.extend(added.clone());
+        second.set_messages(extended);
+        let before = first.with_messages_at_revision(|_, revision| revision);
+        first.append_messages(added);
+
+        let (messages, revision) =
+            first.with_messages_at_revision(|messages, revision| (messages.to_vec(), revision));
+        assert_eq!(messages, second.with_messages(<[AgentMessage]>::to_vec));
+        assert_eq!(revision, before.wrapping_add(1));
+        assert_eq!(
+            revision,
+            second.with_messages_at_revision(|_, revision| revision)
+        );
+        // A commit read before the append is refused, as after `set_messages`.
+        assert!(!first.set_messages_if_unchanged(before, held));
     }
 
     #[test]
