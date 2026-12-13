@@ -9871,6 +9871,35 @@ fn all_tools_includes_inactive_definitions_and_preserves_labels() {
 }
 
 #[test]
+fn active_agent_tool_is_the_first_live_tool_of_that_name() {
+    let session = test_session();
+    assert!(session.active_agent_tool("read").is_none());
+    let mut first = test_tool("read");
+    first.label = "first".into();
+    let mut second = test_tool("read");
+    second.label = "second".into();
+    session
+        .agent
+        .set_tools(vec![test_tool("write"), first, second]);
+    let state = session.agent.state();
+    for name in ["read", "write", "missing"] {
+        let expected = state.tools().iter().find(|tool| tool.name() == name);
+        let found = session.active_agent_tool(name);
+        assert_eq!(
+            found
+                .as_ref()
+                .map(|tool| (tool.name(), tool.label.as_str())),
+            expected.map(|tool| (tool.name(), tool.label.as_str())),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        session.active_agent_tool("read").map(|tool| tool.label),
+        Some("first".to_owned())
+    );
+}
+
+#[test]
 fn all_tools_adds_agent_only_tools_from_the_borrowed_tool_list() {
     let session = test_session();
     let mut definition = test_definition("read");

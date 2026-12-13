@@ -50,6 +50,14 @@ fn is_restored_entry(entry: &serde_json::Value) -> bool {
     entry["type"] == "custom"
         || (entry["type"] == "message" && entry["message"]["role"] == "assistant")
 }
+/// The entries `rule_already_corrected` and `engine_pause_since_last_turn` can decide on: a user
+/// message or a TTSR nudge for the first, any entry ending the pause scan for the second. Every
+/// other entry is skipped by both newest-first scans, so dropping it keeps both answers. Reads only
+/// `type`, `customType` and `message.role`, which a resident token never replaces.
+fn is_correction_loop_entry(entry: &serde_json::Value) -> bool {
+    maho_core::engine_paused::ends_engine_pause_scan(entry)
+        || (entry["type"] == "custom_message" && entry["customType"] == TTSR_INJECTION_CUSTOM_TYPE)
+}
 fn owner_name(owner: DetectionOwner) -> &'static str {
     match owner {
         DetectionOwner::CollapseRepetition => "collapse-repetition",
@@ -372,12 +380,14 @@ fn handle(
                 return Ok(EventResult::None);
             };
             if let Some(rule) = nudge.details.rules.first() {
-                let entries = ctx
-                    .session_manager
-                    .get_entries()
-                    .into_iter()
-                    .map(|entry| entry.data)
-                    .collect::<Vec<_>>();
+                // PERF-DIVERGENCE(senpi ttsr follow-up-limit.ts): upstream scans a copy of every
+                // entry; this asks the host for only the entries the two scans below can decide on
+                // (`is_correction_loop_entry`), so the rest of the history is never materialized.
+                let mut entries = Vec::new();
+                ctx.session_manager
+                    .for_each_entry_where(&is_correction_loop_entry, &mut |entry| {
+                        entries.push(entry.data);
+                    });
                 if rule_already_corrected(&entries, rule) {
                     stop_correction_loop(api, ctx, &entries, rule, &nudge.details.rules)?;
                     return Ok(EventResult::None);
@@ -866,6 +876,62 @@ mod tests {
                 Some("engine-paused")
             )
         );
+    }
+    /// Both scans answer the same over the kept entries as over the whole history, for every
+    /// sequence of up to four sample entries.
+    #[test]
+    fn correction_loop_scans_match_over_the_kept_entries() {
+        use maho_core::engine_paused::{ENGINE_PAUSED_ENTRY_TYPE, engine_pause_since_last_turn};
+        use maho_core::engine_turn_limit::ENGINE_TURN_START_ENTRY_TYPE;
+        use serde_json::json;
+        let samples = [
+            json!({"type": "message", "message": {"role": "user", "content": "go"}}),
+            json!({"type": "message", "message": {"role": "assistant", "content": []}}),
+            json!({"type": "custom_message", "customType": TTSR_INJECTION_CUSTOM_TYPE, "details": {"rules": ["r"]}}),
+            json!({"type": "custom_message", "customType": TTSR_INJECTION_CUSTOM_TYPE, "details": {"rules": ["other"]}}),
+            json!({"type": "custom_message", "customType": "session-resumed", "details": {"rules": ["r"]}}),
+            json!({"type": "custom_message", "customType": "foreign", "details": {"rules": ["r"]}}),
+            json!({"type": "custom", "customType": TTSR_INJECTION_CUSTOM_TYPE, "data": {"rules": ["r"]}}),
+            json!({"type": "custom", "customType": ENGINE_PAUSED_ENTRY_TYPE, "data": {}}),
+            json!({"type": "custom", "customType": ENGINE_TURN_START_ENTRY_TYPE, "data": {}}),
+            json!({"type": "custom", "customType": "foreign", "data": {}}),
+            json!({"type": "compaction", "summary": "s"}),
+        ];
+        let mut sequences: Vec<Vec<serde_json::Value>> = vec![Vec::new()];
+        let mut frontier = sequences.clone();
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    samples.iter().map(move |sample| {
+                        let mut next = prefix.clone();
+                        next.push(sample.clone());
+                        next
+                    })
+                })
+                .collect();
+            sequences.extend(frontier.iter().cloned());
+        }
+        assert_eq!(sequences.len(), 1 + 11 + 121 + 1331 + 14641);
+        for entries in &sequences {
+            let kept: Vec<serde_json::Value> = entries
+                .iter()
+                .filter(|entry| is_correction_loop_entry(entry))
+                .cloned()
+                .collect();
+            for rule in ["r", "other"] {
+                assert_eq!(
+                    rule_already_corrected(&kept, rule),
+                    rule_already_corrected(entries, rule),
+                    "{entries:?} {rule}"
+                );
+            }
+            assert_eq!(
+                engine_pause_since_last_turn(&kept),
+                engine_pause_since_last_turn(entries),
+                "{entries:?}"
+            );
+        }
     }
     #[test]
     fn native_registration_exposes_flags_command_and_nine_hooks() {

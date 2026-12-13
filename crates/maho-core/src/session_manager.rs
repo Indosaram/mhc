@@ -3933,6 +3933,25 @@ impl SessionManager {
         true
     }
 
+    /// Whether `current_branch()` holds an entry whose `id` (read as a string, `""` when absent)
+    /// is `id`: the ext-api `has_entry` default, which compares `get_branch()` ids, without
+    /// materializing the branch. Walks from the leaf by reference (`id` is never externalized)
+    /// and falls back to the materialized branch when the leaf is not indexed.
+    // PERF-DIVERGENCE(senpi session-manager.ts getBranch): upstream filters its in-memory branch;
+    // the default `has_entry` copied and materialized the whole branch on each pending-reduction
+    // `message_end`.
+    pub fn current_branch_has_entry(&self, id: &str) -> bool {
+        let matches = |entry: &Value| entry["id"].as_str().unwrap_or_default() == id;
+        let mut found = false;
+        if self.walk_current_branch_from_leaf(&mut |entry| {
+            found = matches(entry);
+            found
+        }) {
+            return found;
+        }
+        self.current_branch().iter().any(matches)
+    }
+
     /// A resident entry visited by `walk_current_branch_from_leaf`, materialized exactly as
     /// `current_branch_tail` materializes it (recovered from the JSONL when a string is gone).
     pub fn materialize_branch_entry(&self, entry: &Value) -> Value {
@@ -7626,6 +7645,106 @@ mod tests {
                 .map(|entries| entries.len()),
             Some(1)
         );
+    }
+
+    #[test]
+    fn current_branch_has_entry_matches_the_default_over_get_branch() {
+        // The ext-api `has_entry` default over `get_branch()` (`SessionEntry.id` is `""` when
+        // the entry has no string id).
+        let default = |manager: &SessionManager, id: &str| {
+            manager
+                .current_branch()
+                .iter()
+                .any(|entry| entry["id"].as_str().unwrap_or_default() == id)
+        };
+        let id = |entry: &Value| entry["id"].as_str().expect("id").to_owned();
+        let check = |manager: &SessionManager, ids: &[&str], label: &str| {
+            for &candidate in ids {
+                assert_eq!(
+                    manager.current_branch_has_entry(candidate),
+                    default(manager, candidate),
+                    "{label}: {candidate}"
+                );
+            }
+        };
+
+        let mut plain = SessionManager::in_memory("/tmp", None, None);
+        assert!(!plain.current_branch_has_entry(""));
+        let root =
+            id(&plain.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 })));
+        let off =
+            id(&plain.append_message(json!({ "role": "user", "content": "b", "timestamp": 2 })));
+        plain
+            .set_leaf(Some(root.as_str()))
+            .expect("branch from root");
+        let leaf =
+            id(&plain.append_message(json!({ "role": "user", "content": "c", "timestamp": 3 })));
+        assert!(
+            plain.contains_entry(&off),
+            "off is present but off the branch"
+        );
+        assert!(plain.current_branch_has_entry(&root));
+        assert!(plain.current_branch_has_entry(&leaf));
+        assert!(!plain.current_branch_has_entry(&off));
+        check(
+            &plain,
+            &[root.as_str(), off.as_str(), leaf.as_str(), "missing", ""],
+            "plain",
+        );
+        plain.reset_leaf();
+        assert!(!plain.current_branch_has_entry(&root));
+        check(&plain, &[root.as_str(), leaf.as_str(), ""], "null leaf");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut trimmed = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "old", "timestamp": 1 })));
+        let assistant = id(&trimmed.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        ));
+        let kept =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 })));
+        trimmed.append_compaction("digest", &kept, 10, None, None, None);
+        let off =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "off", "timestamp": 3 })));
+        trimmed
+            .set_leaf(Some(kept.as_str()))
+            .expect("branch from kept");
+        let after =
+            id(&trimmed
+                .append_message(json!({ "role": "user", "content": "after", "timestamp": 4 })));
+        assert!(
+            trimmed.mirror_trimmed,
+            "the compaction trims the resident mirror"
+        );
+        assert!(!trimmed.contains_entry(&old), "old is trimmed");
+        assert!(
+            trimmed.contains_entry(&off),
+            "off is present but off the branch"
+        );
+        let ids = [
+            old.as_str(),
+            assistant.as_str(),
+            kept.as_str(),
+            off.as_str(),
+            after.as_str(),
+            "missing",
+            "",
+        ];
+        // An indexed leaf: the trimmed, re-linked branch, which no longer reaches `old`.
+        assert!(!trimmed.current_branch_has_entry(&old));
+        assert!(!trimmed.current_branch_has_entry(&off));
+        assert!(trimmed.current_branch_has_entry(&kept));
+        check(&trimmed, &ids, "trimmed, indexed leaf");
+        // A leaf the mirror does not index: the branch comes from the full on-disk history.
+        trimmed.leaf_id = Some(old.clone());
+        assert!(trimmed.current_branch_has_entry(&old));
+        assert!(!trimmed.current_branch_has_entry(&kept));
+        check(&trimmed, &ids, "trimmed, unindexed leaf");
     }
 
     #[test]
