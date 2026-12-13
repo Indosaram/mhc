@@ -327,6 +327,26 @@ async fn given_a_clean_check_when_a_write_succeeds_then_the_result_is_unchanged(
 }
 
 #[tokio::test]
+async fn given_a_passed_payload_when_it_is_written_again_then_the_checker_does_not_rerun() {
+    let fixture = fixture("exit 0");
+    assert!(matches!(
+        fixture.emit(write_event("a.rs")).await,
+        EventResult::None
+    ));
+    fixture.turn_start().await;
+    assert!(matches!(
+        fixture.emit(write_event("a.rs")).await,
+        EventResult::None
+    ));
+    assert_eq!(fixture.run_count(), 1);
+    let mut changed = write_event("a.rs");
+    changed.input = json!({"path": "a.rs", "content": "fn main() {}\n"});
+    fixture.emit(changed).await;
+    fixture.emit(write_event("b.rs")).await;
+    assert_eq!(fixture.run_count(), 3);
+}
+
+#[tokio::test]
 async fn given_a_checker_failure_then_one_warning_and_the_checker_stays_off() {
     let fixture = fixture("printf 'boom\\nsecond-stderr-line' >&2\nexit 7");
     assert!(matches!(
@@ -373,6 +393,63 @@ async fn given_a_patch_that_adds_and_deletes_then_only_the_added_file_is_checked
     let runs = std::fs::read_to_string(&fixture.runs).expect("runs");
     assert_eq!(fixture.run_count(), 1);
     assert!(runs.contains("x.ts") && !runs.contains("y.ts"), "{runs}");
+}
+
+#[tokio::test]
+async fn given_a_patch_of_two_files_then_both_checks_run_at_once_and_blocks_keep_file_order() {
+    let dir = tempfile::tempdir().expect("dir");
+    let fifo = dir.path().join("handoff");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    // The check of a.rs finishes only after the check of b.rs has started, so it can pass only
+    // when both run at once.
+    let binary = dir.path().join("fake-comment-checker");
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\npayload=$(cat)\ncase \"$payload\" in\n*'\"a.rs\"'*) read line < '{fifo}'; printf A >&2;;\n*) printf 'go\\n' > '{fifo}'; printf B >&2;;\nesac\nexit 2\n",
+            fifo = fifo.display()
+        ),
+    )
+    .expect("script");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut checker = BuiltinCommentChecker::from_env(false, Arc::new(|_: &Path| true));
+    checker.locate = fixed_locate(binary.clone());
+    let fixture = Fixture {
+        ui: Arc::new(Ui::default()),
+        statuses: Arc::new(Mutex::new(Vec::new())),
+        api: register(checker, dir.path()),
+        runs: dir.path().join("unused.log"),
+        binary,
+        dir,
+    };
+    let event = ToolResultEvent {
+        tool_call_id: "patch".into(),
+        tool_name: "apply_patch".into(),
+        input: json!({"input": "*** Begin Patch\n*** End Patch"}),
+        content: vec![ToolContent::text("Done")],
+        details: Some(json!({"files": [
+            {"filePath": "a.rs", "before": "", "after": "// a\n", "type": "add"},
+            {"filePath": "b.rs", "before": "", "after": "// b\n", "type": "add"}
+        ]})),
+        is_error: false,
+        usage: None,
+    };
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), fixture.emit(event))
+        .await
+        .expect("both checks ran at once");
+    let root = fixture.dir.path();
+    assert_eq!(
+        appended(&result),
+        [
+            format!("Comments added in {}:\nA", root.join("a.rs").display()),
+            format!("Comments added in {}:\nB", root.join("b.rs").display()),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -463,6 +540,55 @@ async fn given_no_binary_when_the_first_edit_arrives_then_the_release_is_install
         "0.8.0\n"
     );
     assert_eq!(fetches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn given_a_turn_start_then_the_program_is_located_before_any_edit_and_an_edit_awaits_that_attempt()
+ {
+    let dir = tempfile::tempdir().expect("dir");
+    let (binary, runs) = fake_checker(dir.path(), "exit 0");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let started = Arc::new(Mutex::new(Some(started_tx)));
+    let gate = Arc::new(Mutex::new(Some(gate_rx)));
+    let mut checker = BuiltinCommentChecker::from_env(false, Arc::new(|_: &Path| true));
+    let (counted, located) = (Arc::clone(&calls), binary.clone());
+    checker.locate = Arc::new(move || -> LocateFuture {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = started.lock().expect("started").take() {
+            started.send(()).expect("test awaits the start");
+        }
+        let gate = gate.lock().expect("gate").take();
+        let binary = located.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.await.expect("gate opened");
+            }
+            Some(binary)
+        })
+    });
+    let fixture = Fixture {
+        ui: Arc::new(Ui::default()),
+        statuses: Arc::new(Mutex::new(Vec::new())),
+        api: register(checker, dir.path()),
+        runs,
+        binary,
+        dir,
+    };
+    assert!(handlers(&fixture.api, EventKind::SessionStart).is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fixture.turn_start().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("locate started in the background")
+        .expect("start signal");
+    let (result, ()) = tokio::join!(fixture.emit(write_event("a.rs")), async {
+        gate_tx.send(()).expect("locate awaits the gate");
+    });
+    assert!(matches!(result, EventResult::None));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.run_count(), 1);
 }
 
 #[tokio::test]

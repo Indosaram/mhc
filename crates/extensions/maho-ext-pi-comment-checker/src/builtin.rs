@@ -5,8 +5,10 @@
 //! `pi-comment-checker` port is active the builtin registers nothing, so no file is checked twice.
 
 use crate::checker::HookInput;
+use crate::checker::provision::hex_digest;
 use crate::cli::{RunResult, RunStatus, run_checker};
 use crate::core::{extract_comment_check_requests, to_hook_input};
+use futures::stream::{self, StreamExt};
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionEvent, NotificationType, ToolContent,
     ToolResultEventResult,
@@ -21,6 +23,8 @@ use std::sync::{Arc, Mutex};
 
 /// Tool-hook status shown while the checker runs.
 pub const HOOK_STATUS: &str = "Checking new comments";
+/// Checker runs one tool result keeps in flight at once.
+const CHECK_CONCURRENCY: usize = 4;
 
 pub type LocateFuture = Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>>;
 /// Finds (or downloads) the program; `None` leaves the checker inert for the session.
@@ -74,12 +78,38 @@ struct SessionState {
     failed: AtomicBool,
     /// Files that received feedback in the current turn.
     reported: Mutex<HashSet<PathBuf>>,
+    /// SHA-256 of every stdin payload the checker passed this session.
+    passed: Mutex<HashSet<String>>,
+}
+
+/// SHA-256 of the exact bytes [`run_checker`] writes to the checker's stdin.
+fn payload_digest(input: &HookInput) -> Option<String> {
+    serde_json::to_vec(input)
+        .ok()
+        .map(|payload| hex_digest(&payload))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Starts the session's single locate attempt in the background unless it already ran; a tool
+/// result that needs the program meanwhile awaits that same attempt.
+fn prefetch(state: &Arc<SessionState>, locate: &Locate) {
+    // Outside a runtime nothing starts here; the first edit result then locates as before.
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if state.binary.initialized() {
+        return;
+    }
+    let state = Arc::clone(state);
+    let locate = Arc::clone(locate);
+    runtime.spawn(async move {
+        state.binary.get_or_init(|| locate()).await;
+    });
 }
 
 fn normalize(message: &str) -> String {
@@ -113,11 +143,18 @@ impl Extension for BuiltinCommentChecker {
             return;
         }
         let state = Arc::new(SessionState::default());
+        // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream looks the program up when an
+        // edit result arrives; the builtin starts its one locate (and the first-use download) at
+        // the first turn start, since edits only happen inside turns, so the first edit result
+        // usually finds it done. A session that never starts a turn downloads nothing. An edit
+        // result that arrives first awaits the same attempt.
         let turn_state = Arc::clone(&state);
+        let turn_locate = Arc::clone(&self.locate);
         api.on(
             EventKind::TurnStart,
             Arc::new(move |_event, _ctx| {
                 lock(&turn_state.reported).clear();
+                prefetch(&turn_state, &turn_locate);
                 Box::pin(async { Ok(EventResult::None) })
             }),
         );
@@ -136,12 +173,28 @@ impl Extension for BuiltinCommentChecker {
                     if state.failed.load(Ordering::SeqCst) {
                         return Ok(EventResult::None);
                     }
+                    let session_id = ctx.session_manager.session_id().to_owned();
+                    let cwd = ctx.cwd.to_string_lossy().into_owned();
+                    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream starts the checker
+                    // for every edited file on every tool result; a payload the checker already
+                    // passed this session is skipped. The checker reads only its argv and stdin and
+                    // the program is fixed for the session, so the same bytes pass again.
                     let pending: Vec<_> = {
                         let reported = lock(&state.reported);
+                        let passed = lock(&state.passed);
                         extract_comment_check_requests(event)
                             .into_iter()
-                            .map(|request| (ctx.cwd.join(&request.file_path), request))
-                            .filter(|(path, _)| !reported.contains(path))
+                            .map(|request| {
+                                let input = to_hook_input(&request, &session_id, &cwd);
+                                let digest = payload_digest(&input);
+                                (ctx.cwd.join(&request.file_path), input, digest)
+                            })
+                            .filter(|(path, _, digest)| {
+                                !reported.contains(path)
+                                    && !digest
+                                        .as_ref()
+                                        .is_some_and(|digest| passed.contains(digest))
+                            })
                             .collect()
                     };
                     if pending.is_empty() {
@@ -153,20 +206,31 @@ impl Extension for BuiltinCommentChecker {
                     let Some(binary) = state.binary.get_or_init(|| locate()).await.clone() else {
                         return Ok(EventResult::None);
                     };
-                    let session_id = ctx.session_manager.session_id().to_owned();
-                    let cwd = ctx.cwd.to_string_lossy().into_owned();
                     let mut blocks = Vec::new();
-                    for (path, request) in pending {
+                    // PERF-DIVERGENCE(pi-comment-checker src/index.ts): upstream awaits one checker
+                    // run per file before starting the next; up to CHECK_CONCURRENCY runs are in
+                    // flight and their results are read in file order, so the same blocks, the same
+                    // failure notice and the same stop at the first failure come out. A run is
+                    // skipped when its file was reported before its result is read.
+                    let mut results = stream::iter(pending)
+                        .map(|(path, input, digest)| {
+                            let result = run(input, binary.clone());
+                            async move { (path, digest, result.await) }
+                        })
+                        .buffered(CHECK_CONCURRENCY);
+                    while let Some((path, digest, result)) = results.next().await {
                         if lock(&state.reported).contains(&path) {
                             continue;
                         }
-                        let result =
-                            run(to_hook_input(&request, &session_id, &cwd), binary.clone()).await;
                         if result.timed_out() {
                             continue;
                         }
                         match result.status {
-                            RunStatus::Pass => {}
+                            RunStatus::Pass => {
+                                if let Some(digest) = digest {
+                                    lock(&state.passed).insert(digest);
+                                }
+                            }
                             RunStatus::Warning => {
                                 let message = normalize(&result.message);
                                 if !message.is_empty() {
