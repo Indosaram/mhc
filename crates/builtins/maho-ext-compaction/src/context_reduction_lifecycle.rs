@@ -223,7 +223,7 @@ fn context_handler(
     };
     let output = build_compaction_context(CompactionContextInput {
         messages: &raw,
-        entry_ids,
+        entry_ids: &|| entry_ids.get(messages).to_vec(),
         model: context.model.as_ref(),
         branch_entries: &branch_entries,
         tools: &request_tools,

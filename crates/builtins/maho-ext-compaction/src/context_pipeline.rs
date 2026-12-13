@@ -12,8 +12,9 @@ use serde_json::Value;
 
 pub struct CompactionContextInput<'a> {
     pub messages: &'a [Value],
-    /// Session entry stamp per message (senpi `SESSION_CONTEXT_ENTRY_ID`), index-aligned with `messages`.
-    pub entry_ids: &'a [Option<String>],
+    /// Session entry stamp per message (senpi `SESSION_CONTEXT_ENTRY_ID`), index-aligned with
+    /// `messages`. Called only when the replay boundary reads the stamps.
+    pub entry_ids: &'a dyn Fn() -> Vec<Option<String>>,
     pub model: Option<&'a maho_ai::types::Model>,
     pub branch_entries: &'a [Value],
     /// The tool declarations the provider request carries; see `mark_openai_remote_replay_boundary`.
@@ -133,7 +134,6 @@ pub fn build_compaction_context(
     } else {
         admitted
     };
-    let source_entry_ids = realign_entry_ids(input.messages, input.entry_ids, &source);
     // A released latch leaves `source` as-is: no token report and the same entry stamps.
     let reduction_engaged = managed
         && reduction_state
@@ -147,10 +147,10 @@ pub fn build_compaction_context(
     } else {
         input.prompt_context_window
     };
-    let (pruned, entry_ids, emergency_prune_tokens, aggressive, pruned_changed) =
+    let (pruned, emergency_prune_tokens, aggressive, pruned_changed) =
         match engaged_emergency_prune(&source, emergency_window, Some(input.emergency_prune_latch))
         {
-            None => (source.clone(), source_entry_ids, None, false, false),
+            None => (source.clone(), None, false, false),
             Some(emergency) => {
                 let tokens = (emergency.needs_aggressive_compaction
                     || emergency.messages != source)
@@ -160,19 +160,28 @@ pub fn build_compaction_context(
                             estimate_total_tokens(&emergency.messages),
                         )
                     });
-                let entry_ids = realign_entry_ids(&source, &source_entry_ids, &emergency.messages);
                 (
                     emergency.messages,
-                    entry_ids,
                     tokens,
                     emergency.needs_aggressive_compaction,
                     true,
                 )
             }
         };
+    // PERF-DIVERGENCE(senpi context-pipeline.ts): the stamps ride on the message objects upstream;
+    // here they are carried through the reduction and the prune only when the boundary reads them.
+    let (original, original_entry_ids) = (input.messages, input.entry_ids);
+    let entry_ids = |pruned: &[Value]| {
+        let source_entry_ids = realign_entry_ids(original, &original_entry_ids(), &source);
+        if pruned_changed {
+            realign_entry_ids(&source, &source_entry_ids, pruned)
+        } else {
+            source_entry_ids
+        }
+    };
     let (marked, replay_boundary) = mark_openai_remote_replay_boundary(
         pruned,
-        &entry_ids,
+        entry_ids,
         input.model,
         input.branch_entries,
         input.tools,
@@ -249,7 +258,7 @@ mod tests {
         };
         let output = build_compaction_context(CompactionContextInput {
             messages: &messages,
-            entry_ids: &[None, None, None],
+            entry_ids: &Vec::<Option<String>>::new,
             model: None,
             branch_entries: &[],
             tools: &[],
@@ -282,7 +291,7 @@ mod tests {
         let mut latch = EmergencyPruneLatch::default();
         let output = build_compaction_context(CompactionContextInput {
             messages: &messages,
-            entry_ids: &[None],
+            entry_ids: &Vec::<Option<String>>::new,
             model: None,
             branch_entries: &[],
             tools: &[],

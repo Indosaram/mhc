@@ -700,9 +700,10 @@ pub struct OpenAiRemoteReplayBoundary {
 }
 
 /// senpi `markOpenAiRemoteReplayBoundary`: mark the exact checkpoint-owned messages before later
-/// context hooks run. `entry_ids` is the typed session-entry stamp aligned with `messages` (senpi's
-/// `SESSION_CONTEXT_ENTRY_ID`). The markers carry entry identity, not payload values; they are
-/// sealed by the Responses converter (`seal_context_provenance`), as upstream.
+/// context hooks run. `entry_ids` gives the typed session-entry stamp aligned with `messages`
+/// (senpi's `SESSION_CONTEXT_ENTRY_ID`); it is called only once a checkpoint could match. The
+/// markers carry entry identity, not payload values; they are sealed by the Responses converter
+/// (`seal_context_provenance`), as upstream.
 ///
 /// `tools` are the tool declarations the real request carries. The sealed items are compared with
 /// the final payload items, so the baseline must convert freeform and grammar tool calls the way the
@@ -710,7 +711,7 @@ pub struct OpenAiRemoteReplayBoundary {
 /// does not need them.
 pub fn mark_openai_remote_replay_boundary(
     messages: Vec<Value>,
-    entry_ids: &[Option<String>],
+    entry_ids: impl FnOnce(&[Value]) -> Vec<Option<String>>,
     model: Option<&Model>,
     branch_entries: &[Value],
     tools: &[Tool],
@@ -735,12 +736,14 @@ pub fn mark_openai_remote_replay_boundary(
         .filter(|entry| !session_entry_to_context_messages(entry).is_empty())
         .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
-    if checkpoint_ids.is_empty()
-        || messages.len() < checkpoint_ids.len()
-        || !checkpoint_ids
-            .iter()
-            .enumerate()
-            .all(|(index, id)| entry_ids.get(index).and_then(Option::as_deref) == Some(id.as_str()))
+    if checkpoint_ids.is_empty() || messages.len() < checkpoint_ids.len() {
+        return (messages, None);
+    }
+    let entry_ids = entry_ids(&messages);
+    if !checkpoint_ids
+        .iter()
+        .enumerate()
+        .all(|(index, id)| entry_ids.get(index).and_then(Option::as_deref) == Some(id.as_str()))
     {
         return (messages, None);
     }
@@ -1002,8 +1005,13 @@ mod replay_boundary_tests {
     fn marks_checkpoint_owned_prefix_with_entry_identity() {
         let branch = branch();
         let (messages, entry_ids) = context(&branch);
-        let (marked, boundary) =
-            mark_openai_remote_replay_boundary(messages, &entry_ids, Some(&model()), &branch, &[]);
+        let (marked, boundary) = mark_openai_remote_replay_boundary(
+            messages,
+            |_| entry_ids,
+            Some(&model()),
+            &branch,
+            &[],
+        );
         assert_eq!(
             boundary,
             Some(OpenAiRemoteReplayBoundary {
@@ -1061,7 +1069,7 @@ mod replay_boundary_tests {
     fn sealed_boundary() -> OpenAiRemoteReplayBoundary {
         let branch = branch();
         let (messages, entry_ids) = context(&branch);
-        mark_openai_remote_replay_boundary(messages, &entry_ids, Some(&model()), &branch, &[])
+        mark_openai_remote_replay_boundary(messages, |_| entry_ids, Some(&model()), &branch, &[])
             .1
             .expect("sealed boundary")
     }
@@ -1215,7 +1223,7 @@ mod replay_boundary_tests {
 
         let boundary = mark_openai_remote_replay_boundary(
             messages.clone(),
-            &entry_ids,
+            |_| entry_ids.clone(),
             Some(&model()),
             &branch,
             &tools,
@@ -1243,10 +1251,15 @@ mod replay_boundary_tests {
         assert_eq!(events.into_inner()[0]["action"], "remote_payload_rewritten");
 
         // A baseline converted without the declarations seals `function_call` and never matches.
-        let undeclared =
-            mark_openai_remote_replay_boundary(messages, &entry_ids, Some(&model()), &branch, &[])
-                .1
-                .expect("sealed boundary");
+        let undeclared = mark_openai_remote_replay_boundary(
+            messages,
+            |_| entry_ids,
+            Some(&model()),
+            &branch,
+            &[],
+        )
+        .1
+        .expect("sealed boundary");
         let events = std::cell::RefCell::new(Vec::new());
         assert_eq!(
             rewrite_openai_payload_with_remote_compaction(
@@ -1282,13 +1295,63 @@ mod replay_boundary_tests {
         assert_eq!(
             mark_openai_remote_replay_boundary(
                 messages.clone(),
-                &entry_ids,
+                |_| entry_ids,
                 Some(&model()),
                 &branch,
                 &[]
             ),
             (messages, None)
         );
+    }
+
+    #[test]
+    fn entry_ids_are_read_only_once_a_remote_checkpoint_can_match() {
+        let branch = branch();
+        let (messages, entry_ids) = context(&branch);
+        let unread = |_: &[Value]| -> Vec<Option<String>> { panic!("entry ids read") };
+        let mut local = model();
+        local.provider = "anthropic".into();
+        local.api = "anthropic-messages".into();
+        assert_eq!(
+            mark_openai_remote_replay_boundary(
+                messages.clone(),
+                unread,
+                Some(&local),
+                &branch,
+                &[]
+            ),
+            (messages.clone(), None)
+        );
+        assert_eq!(
+            mark_openai_remote_replay_boundary(messages.clone(), unread, None, &branch, &[]),
+            (messages.clone(), None)
+        );
+        let local_branch = &branch[..2];
+        assert_eq!(
+            mark_openai_remote_replay_boundary(
+                messages.clone(),
+                unread,
+                Some(&model()),
+                local_branch,
+                &[]
+            ),
+            (messages.clone(), None)
+        );
+        let reads = std::cell::Cell::new(0);
+        let boundary = mark_openai_remote_replay_boundary(
+            messages,
+            |seen: &[Value]| {
+                reads.set(reads.get() + 1);
+                assert_eq!(seen.len(), entry_ids.len());
+                entry_ids
+            },
+            Some(&model()),
+            &branch,
+            &[],
+        )
+        .1;
+        assert_eq!(reads.get(), 1);
+        assert_eq!(boundary, Some(sealed_boundary()));
     }
 }
 

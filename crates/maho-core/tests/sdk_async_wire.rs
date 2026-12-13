@@ -338,7 +338,7 @@ async fn native_sdk_payload_failure_is_reported_without_transmission() {
                     let calls = calls.clone();
                     *event = maho_ext_api::ExtensionEvent::Context {
                         messages: Vec::new(),
-                        entry_ids: Vec::new(),
+                        entry_ids: maho_ext_api::ContextEntryIds::default(),
                         source: maho_ext_api::ContextEventSource::Agent,
                     };
                     Box::pin(async move {

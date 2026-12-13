@@ -721,6 +721,84 @@ async fn native_provider_tool_calls_dispatch_call_and_result_hooks() {
 }
 
 #[tokio::test]
+async fn lazy_context_entry_ids_match_the_eager_session_stamp() {
+    let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
+    assistant.stop_reason = StopReason::ToolUse;
+    assistant.content = vec![maho_ai::types::ContentBlock::ToolCall(
+        maho_ai::types::ToolCall {
+            id: "call".to_owned(),
+            name: "echo".to_owned(),
+            arguments: Map::new(),
+            ..Default::default()
+        },
+    )];
+    let session = retry_session(
+        vec![
+            assistant,
+            maho_ai::providers::faux::faux_assistant_message("done", Default::default()),
+        ],
+        0,
+    );
+    session.register_tool_definition(
+        test_definition("echo"),
+        empty_source_info(),
+        test_tool("echo"),
+    );
+    session.set_active_tools_by_name(vec!["echo".to_owned()]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:stamps>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    {
+        let seen = seen.clone();
+        let session = Arc::downgrade(&session.inner);
+        extension.handlers.insert(
+            maho_ext_api::EventKind::Context,
+            vec![Arc::new(move |event, _| {
+                if let maho_ext_api::ExtensionEvent::Context {
+                    messages,
+                    entry_ids,
+                    ..
+                } = event
+                {
+                    let session = AgentSession {
+                        inner: session.upgrade().expect("live callback session"),
+                    };
+                    lock(&seen).push((
+                        entry_ids.get(messages).to_vec(),
+                        session.session_context_entry_ids(messages),
+                    ));
+                }
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            })],
+        );
+    }
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+    let prompt = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("input", Default::default()),
+    )
+    .await;
+    session.dispose().await;
+    prompt.expect("bounded stamped turn").expect("prompt");
+    let seen = lock(&seen);
+    assert_eq!(seen.len(), 2);
+    for (lazy, eager) in seen.iter() {
+        assert_eq!(lazy, eager);
+    }
+    assert!(seen[1].0.iter().any(Option::is_some));
+}
+
+#[tokio::test]
 async fn agent_loop_resolves_registered_search_tool_on_first_call() {
     let mut assistant = maho_ai::providers::faux::faux_assistant_message("", Default::default());
     assistant.stop_reason = StopReason::ToolUse;

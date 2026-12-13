@@ -1367,3 +1367,38 @@ fn extension_side_filters_handlers_and_tools_by_profile_side() {
         .collect();
     assert_eq!(tool_names, vec!["hand_ok"]);
 }
+
+#[test]
+fn context_entry_ids_realign_the_same_before_and_after_the_first_read() {
+    let user = |text: &str| {
+        AgentMessage::Llm(Message::User(UserMessage {
+            content: UserContent::Text(text.into()),
+            timestamp: 1,
+        }))
+    };
+    let original = vec![user("a"), user("b"), user("c")];
+    let first = vec![user("a"), user("x"), user("c"), user("d")];
+    let second = vec![user("a"), user("x")];
+    let stamps = vec![Some("e1".to_owned()), Some("e2".to_owned())];
+
+    let mut deferred = ContextEntryIds::new(stamps.clone());
+    deferred.replace(original.clone(), &first);
+    deferred.replace(first.clone(), &second);
+
+    let mut early = ContextEntryIds::new(stamps);
+    assert_eq!(
+        early.get(&original),
+        [Some("e1".to_owned()), Some("e2".to_owned()), None]
+    );
+    early.replace(original, &first);
+    early.replace(first, &second);
+
+    assert_eq!(deferred.get(&second), [Some("e1".to_owned()), None]);
+    assert_eq!(early.get(&second), deferred.get(&second));
+    assert!(
+        ContextEntryIds::default()
+            .get(&second)
+            .iter()
+            .all(Option::is_none)
+    );
+}
