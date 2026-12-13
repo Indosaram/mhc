@@ -368,15 +368,18 @@ impl AssistantMessageComponent {
                     self.is_streaming,
                     self.markdown_transformers.clone(),
                 ));
-                let markdown = Rc::new(RefCell::new(TransformedMarkdown::new(
-                    &descriptor.text,
-                    self.output_pad,
-                    0,
-                    self.markdown_theme.clone(),
-                    None,
-                    MarkdownOptions::default(),
-                    transform,
-                )));
+                let markdown = Rc::new(RefCell::new(
+                    TransformedMarkdown::new(
+                        &descriptor.text,
+                        self.output_pad,
+                        0,
+                        self.markdown_theme.clone(),
+                        None,
+                        MarkdownOptions::default(),
+                        transform,
+                    )
+                    .with_streaming(self.is_streaming),
+                ));
                 self.markdown_slots.push(Some(Rc::clone(&markdown)));
                 self.wrap_thinking_toggle(markdown, descriptor)
             }
@@ -387,21 +390,24 @@ impl AssistantMessageComponent {
                     self.is_streaming,
                     self.markdown_transformers.clone(),
                 ));
-                let markdown = Rc::new(RefCell::new(TransformedMarkdown::new(
-                    &descriptor.text,
-                    self.output_pad,
-                    0,
-                    self.markdown_theme.clone(),
-                    Some(maho_tui::components::markdown::DefaultTextStyle {
-                        color: Some(std::sync::Arc::new(move |text| {
-                            theme.fg(ThemeColor::ThinkingText, text)
-                        })),
-                        italic: true,
-                        ..Default::default()
-                    }),
-                    MarkdownOptions::default(),
-                    transform,
-                )));
+                let markdown = Rc::new(RefCell::new(
+                    TransformedMarkdown::new(
+                        &descriptor.text,
+                        self.output_pad,
+                        0,
+                        self.markdown_theme.clone(),
+                        Some(maho_tui::components::markdown::DefaultTextStyle {
+                            color: Some(std::sync::Arc::new(move |text| {
+                                theme.fg(ThemeColor::ThinkingText, text)
+                            })),
+                            italic: true,
+                            ..Default::default()
+                        }),
+                        MarkdownOptions::default(),
+                        transform,
+                    )
+                    .with_streaming(self.is_streaming),
+                ));
                 self.markdown_slots.push(Some(Rc::clone(&markdown)));
                 self.wrap_thinking_toggle(markdown, descriptor)
             }
