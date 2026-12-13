@@ -338,6 +338,19 @@ enum CopyOutcome {
     Empty,
 }
 
+/// What a transcript replay (`render_session_entries`) reads from one context entry.
+#[derive(Debug, PartialEq)]
+enum ReplayEntry {
+    /// A `custom` entry, materialized: it renders as a whole in its transcript position.
+    Custom(serde_json::Value),
+    /// An entry projecting one context message. `compaction` is a `compaction` entry;
+    /// `cost_notice` is (is a compaction, usage) for a compaction or branch summary with a usage.
+    Message {
+        compaction: bool,
+        cost_notice: Option<(bool, serde_json::Value)>,
+    },
+}
+
 /// The blocking half of a [`PendingWrite`]; runs on the serial writer thread.
 type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// The UI half of a [`PendingWrite`]; receives the write's outcome on the UI task.
@@ -4832,24 +4845,25 @@ impl InteractiveMode {
         self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
-            if entry["type"] == "custom" {
-                self.add_custom_entry_to_chat(entry);
-                continue;
-            }
-            if !Self::entry_projects_message(entry) {
-                continue;
-            }
+            let (compaction, cost_notice) = match entry {
+                ReplayEntry::Custom(entry) => {
+                    self.add_custom_entry_to_chat(entry);
+                    continue;
+                }
+                ReplayEntry::Message {
+                    compaction,
+                    cost_notice,
+                } => (*compaction, cost_notice),
+            };
             let message = messages.next();
-            if skip_compaction && entry["type"] == "compaction" {
+            if skip_compaction && compaction {
                 continue;
             }
             if let Some(message) = message {
                 self.add_history_message(&message);
             }
-            if let (Some(kind @ ("compaction" | "branch_summary")), Some(usage)) =
-                (entry["type"].as_str(), entry.get("usage"))
-            {
-                self.add_compaction_cost_notice(kind == "compaction", usage);
+            if let Some((is_compaction, usage)) = cost_notice {
+                self.add_compaction_cost_notice(*is_compaction, usage);
             }
         }
         for message in messages {
@@ -4858,18 +4872,47 @@ impl InteractiveMode {
         self.history_cache_misses.clear();
     }
 
+    /// What `render_session_entries` reads from each replayed context entry, in order. The walk
+    /// selects the same entries as the materialized `current_context_entries()` (or, once the
+    /// mirror is trimmed, `build_context_entries(&entries(), leaf_id())`) and materializes only
+    /// custom entries and the compaction/branch-summary entries that carry a usage.
     fn local_replay_context_entries(
         manager: &maho_core::session_manager::SessionManager,
-    ) -> Vec<serde_json::Value> {
-        // A fork to a pre-compaction leaf can discard the compaction without clearing the
-        // trimmed flag; only when the in-memory mirror is trimmed do we need the full disk
-        // history. Freshly opened/resumed sessions are untrimmed and materialize only the active
-        // context entries.
-        if manager.entries_after(0).is_none() {
-            let all = manager.entries();
-            return maho_core::session_manager::build_context_entries(&all, manager.leaf_id());
+    ) -> Vec<ReplayEntry> {
+        let mut entries = Vec::new();
+        manager.visit_replay_context_entries(&mut |entry, materialize| {
+            entries.extend(Self::replay_entry(entry, materialize));
+        });
+        entries
+    }
+
+    /// The `ReplayEntry` of one context entry, `None` when it renders nothing. Reads `type`, the
+    /// presence of `message` and whether `summary` is a non-empty string from `entry`, which a
+    /// resident token cannot change (it only stands in for a string of 1 KiB or more), and takes
+    /// everything else from `materialize(entry)`.
+    fn replay_entry(
+        entry: &serde_json::Value,
+        materialize: &dyn Fn(&serde_json::Value) -> serde_json::Value,
+    ) -> Option<ReplayEntry> {
+        let kind = entry["type"].as_str();
+        if kind == Some("custom") {
+            return Some(ReplayEntry::Custom(materialize(entry)));
         }
-        manager.current_context_entries()
+        if !Self::entry_projects_message(entry) {
+            return None;
+        }
+        let cost_notice = match kind {
+            Some(kind @ ("compaction" | "branch_summary")) if entry.get("usage").is_some() => {
+                materialize(entry)
+                    .get("usage")
+                    .map(|usage| (kind == "compaction", usage.clone()))
+            }
+            _ => None,
+        };
+        Some(ReplayEntry::Message {
+            compaction: kind == Some("compaction"),
+            cost_notice,
+        })
     }
 
     /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
@@ -16912,7 +16955,91 @@ mod tests {
 
         let replay = InteractiveMode::local_replay_context_entries(&manager);
 
-        assert_eq!(replay, expected);
+        assert_eq!(replay, replay_of_materialized(&expected));
+        assert!(!replay.is_empty());
+    }
+
+    /// `InteractiveMode::replay_entry` over already materialized context entries.
+    fn replay_of_materialized(entries: &[serde_json::Value]) -> Vec<ReplayEntry> {
+        entries
+            .iter()
+            .filter_map(|entry| {
+                InteractiveMode::replay_entry(entry, &|entry: &serde_json::Value| entry.clone())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn local_replay_projects_the_materialized_context_entries() {
+        use maho_core::session_manager::{SessionManager, build_context_entries};
+        use serde_json::json;
+
+        let big = "x".repeat(64 * 1024);
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let check = |manager: &SessionManager, label: &str| {
+            // The selection `local_replay_context_entries` made before it walked unmaterialized.
+            let materialized = if manager.entries_after(0).is_none() {
+                build_context_entries(&manager.entries(), manager.leaf_id())
+            } else {
+                manager.current_context_entries()
+            };
+            let replay = InteractiveMode::local_replay_context_entries(manager);
+            assert_eq!(replay, replay_of_materialized(&materialized), "{label}");
+            replay
+        };
+        assert!(check(&manager, "empty").is_empty());
+
+        let root = manager.append_message(json!({"role": "user", "content": big, "timestamp": 0}));
+        manager.append_custom("note", Some(json!({"text": big})));
+        let kept = manager.append_message(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": big}],
+            "timestamp": 1,
+        }));
+        manager.append_compaction(
+            &big,
+            kept["id"].as_str().expect("kept"),
+            10,
+            None,
+            Some(json!({"input": 1, "output": 2})),
+            None,
+        );
+        manager.append_custom("after", None);
+        manager.append_message(json!({"role": "user", "content": "after", "timestamp": 2}));
+        let replay = check(&manager, "compacted");
+        assert!(
+            replay
+                .iter()
+                .any(|entry| matches!(entry, ReplayEntry::Custom(_)))
+        );
+        assert!(replay.iter().any(|entry| matches!(
+            entry,
+            ReplayEntry::Message {
+                compaction: true,
+                cost_notice: Some((true, _)),
+            }
+        )));
+
+        manager
+            .branch_with_summary(
+                root["id"].as_str(),
+                &big,
+                None,
+                Some(json!({"input": 3})),
+                None,
+            )
+            .expect("branch summary");
+        manager.append_message(json!({"role": "user", "content": "branched", "timestamp": 3}));
+        let replay = check(&manager, "branch summary");
+        assert!(replay.iter().any(|entry| matches!(
+            entry,
+            ReplayEntry::Message {
+                compaction: false,
+                cost_notice: Some((false, _)),
+            }
+        )));
+        manager.drop_materialized_cache();
+        check(&manager, "branch summary, no materialized view");
     }
 
     // The three renderers paint distinct styles: `show_error` (`:11668`) paints

@@ -13140,6 +13140,92 @@ async fn context_usage_ignores_compaction_on_an_abandoned_branch() {
     );
 }
 
+fn assert_compacted_walk(manager: &SessionManager, expected: bool, label: &str) {
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage_materialized(manager),
+        expected,
+        "materialized: {label}"
+    );
+    assert_eq!(
+        branch_compacted_without_post_compaction_usage(manager),
+        expected,
+        "walk: {label}"
+    );
+}
+
+#[test]
+fn compacted_without_usage_walk_matches_the_materialized_branch_tail() {
+    use maho_ai::providers::faux::{FauxAssistantMessageOptions, faux_assistant_message};
+    let assistant = |content: &str, stop_reason: StopReason, input: u64| {
+        let mut message = faux_assistant_message(
+            content,
+            FauxAssistantMessageOptions {
+                stop_reason: Some(stop_reason),
+                ..Default::default()
+            },
+        );
+        message.usage.input = input;
+        serde_json::to_value(&message).expect("assistant")
+    };
+    let big = "x".repeat(64 * 1024);
+    let mut manager = SessionManager::in_memory("/tmp", None, None);
+    assert_compacted_walk(&manager, false, "empty");
+
+    let root = manager.append_message(json!({"role": "user", "content": "first", "timestamp": 0}));
+    let before = manager.append_message(assistant("answer", StopReason::Stop, 1000));
+    assert_compacted_walk(&manager, false, "no compaction");
+
+    manager.append_compaction(
+        "digest",
+        root["id"].as_str().expect("root"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the compaction");
+
+    manager.append_message(json!({"role": "user", "content": big.clone(), "timestamp": 1}));
+    manager.append_message(assistant(&big, StopReason::Aborted, 1000));
+    manager.append_message(assistant("failed", StopReason::Error, 1000));
+    manager.append_message(assistant("empty usage", StopReason::Stop, 0));
+    // Valid stop reason and usage, but no `AssistantMessage`: the full parse rejects it.
+    let mut unparsable = assistant("no timestamp", StopReason::Stop, 1000);
+    unparsable
+        .as_object_mut()
+        .expect("object")
+        .remove("timestamp");
+    manager.append_message(unparsable);
+    assert_compacted_walk(&manager, true, "no usable usage after the compaction");
+
+    let usable = manager.append_message(assistant(&big, StopReason::Stop, 1000));
+    manager.append_message(assistant("aborted", StopReason::Aborted, 1000));
+    assert_compacted_walk(&manager, false, "usable usage after the compaction");
+    manager.drop_materialized_cache();
+    assert_compacted_walk(&manager, false, "usable usage, no materialized view");
+
+    manager.append_compaction(
+        "second digest",
+        usable["id"].as_str().expect("usable"),
+        10,
+        None,
+        None,
+        None,
+    );
+    assert_compacted_walk(&manager, true, "usage only before the second compaction");
+
+    manager
+        .set_leaf(usable["id"].as_str())
+        .expect("usable leaf");
+    assert_compacted_walk(&manager, false, "leaf before the second compaction");
+    manager
+        .set_leaf(before["id"].as_str())
+        .expect("pre-compaction leaf");
+    assert_compacted_walk(&manager, false, "leaf before any compaction");
+    manager.reset_leaf();
+    assert_compacted_walk(&manager, false, "null leaf");
+}
+
 #[tokio::test]
 async fn continuation_uses_post_compaction_usage_by_persistence_order() {
     for post_boundary in [false, true] {
