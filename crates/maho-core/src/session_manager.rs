@@ -19,6 +19,10 @@ use crate::paths::{PathInputOptions, normalize_path, resolve_path};
 
 pub const CURRENT_SESSION_VERSION: i64 = 3;
 
+/// Visitor for [`SessionManager::visit_replay_context_entries`]: receives each selected entry and
+/// a function that materializes an entry on demand.
+pub type ReplayEntryVisitor<'v> = dyn FnMut(&Value, &dyn Fn(&Value) -> Value) + 'v;
+
 const SESSION_READ_BUFFER_SIZE: usize = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE: usize = 4096;
 const MAX_SESSION_HEADER_SCAN_BYTES: usize = 1024 * 1024;
@@ -4147,7 +4151,7 @@ impl SessionManager {
     // materialize the whole resident history only to test `entries_after(0)`.
     pub fn visit_replay_context_entries(
         &self,
-        visit: &mut dyn FnMut(&Value, &dyn Fn(&Value) -> Value),
+        visit: &mut ReplayEntryVisitor<'_>,
     ) {
         if self.resident_entries_after(0).is_some() {
             let materialize =
