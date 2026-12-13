@@ -16,6 +16,7 @@ globset = "=0.4.20"
 fancy-regex = "=0.16.2"
 icu_collator = { version = "=2.3.1", features = ["unstable"] }
 sha2.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
