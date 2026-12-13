@@ -792,6 +792,9 @@ pub struct SettingsManager {
     trust_from_full_access: bool,
     /// senpi `trustEpoch`: counts project-trust changes; a reload compares it before installing what it loaded (#3420).
     trust_epoch: u64,
+    /// Counts in-memory writes (`set`, `set_nested`, `apply_set`); a [`SettingsWrite`] compares it
+    /// at apply time to see whether another write landed after it was prepared.
+    writes: u64,
     global_settings_load_error: Option<String>,
     project_settings_load_error: Option<String>,
     errors: Vec<SettingsError>,
@@ -848,6 +851,7 @@ impl SettingsManager {
             project_trust_locked: false,
             trust_from_full_access: false,
             trust_epoch: 0,
+            writes: 0,
             global_settings_load_error: global_load.1,
             project_settings_load_error: project_load.1,
             errors,
@@ -2143,6 +2147,7 @@ impl SettingsManager {
                 return Err(error);
             }
         }
+        self.writes += 1;
         for key in nested.keys() {
             self.overrides = without_override(&self.overrides, field, Some(key));
         }
@@ -2170,20 +2175,55 @@ impl SettingsManager {
 
     /// [`Self::set`] split for a caller that must not hold this manager while the settings file
     /// lock waits: the returned write runs the disk half on a detached handle of this manager's
-    /// storage, and [`Self::apply_set`] with the same scope and values then installs them in memory
-    /// once [`SettingsWrite::persist`] succeeded. `None` when the storage has no detached handle;
-    /// call `set` instead.
+    /// storage, and [`Self::apply_write`] then installs it in memory once
+    /// [`SettingsWrite::persist`] succeeded. `None` when the storage has no detached handle; call
+    /// `set` instead.
     pub fn prepare_set(&self, scope: SettingsScope, values: &Settings) -> Option<SettingsWrite> {
         Some(SettingsWrite {
             storage: self.storage.detached()?,
             scope,
             values: values.clone(),
+            writes: self.writes,
         })
+    }
+
+    /// The in-memory half of a persisted [`SettingsWrite`]. Unless another write changed this
+    /// manager since `prepare_set`, that is [`Self::apply_set`]. Otherwise a later write (an inline
+    /// `set` can persist between this write's persist and now) may already be on disk, so the written
+    /// scope is reloaded from storage instead of overwriting memory with this write's older values.
+    pub fn apply_write(&mut self, write: &SettingsWrite) {
+        if write.writes == self.writes {
+            self.apply_set(write.scope, &write.values);
+            return;
+        }
+        self.writes += 1;
+        for key in write.values.keys() {
+            self.overrides = without_override(&self.overrides, key, None);
+        }
+        let trusted = write.scope == SettingsScope::Global || self.project_trusted;
+        let (loaded, error) =
+            Self::try_load_from_storage(self.storage.as_ref(), write.scope, trusted);
+        match write.scope {
+            SettingsScope::Global => {
+                self.global_settings = loaded;
+                self.global_settings_load_error = error;
+            }
+            SettingsScope::Project => {
+                self.project_settings = loaded;
+                self.project_settings_load_error = error;
+            }
+        }
+        self.settings = deep_merge_settings(
+            &deep_merge_settings(&self.global_settings, &self.project_settings),
+            &self.overrides,
+        );
+        self.notify_provider_settings();
     }
 
     /// The in-memory half of [`Self::set`]: installs values already written to disk and recomputes
     /// the merged view.
     pub fn apply_set(&mut self, scope: SettingsScope, values: &Settings) {
+        self.writes += 1;
         for key in values.keys() {
             self.overrides = without_override(&self.overrides, key, None);
         }
@@ -2245,6 +2285,8 @@ pub struct SettingsWrite {
     storage: Box<dyn SettingsStorage>,
     scope: SettingsScope,
     values: Settings,
+    /// The manager's write count when this write was prepared.
+    writes: u64,
 }
 
 impl SettingsWrite {
@@ -3311,12 +3353,45 @@ mod tests {
             "persisting leaves the manager's view alone"
         );
 
-        manager.apply_set(SettingsScope::Global, &values);
+        manager.apply_write(&write);
         assert_eq!(
             manager.get_string("defaultThinkingLevel").as_deref(),
             Some("low")
         );
         assert_eq!(manager.get()["modelThinkingLevels"]["p/m"], "low");
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn an_inline_set_between_persist_and_apply_wins_in_memory_as_on_disk() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        let settings_path = format!("{agent}/settings.json");
+        std::fs::write(&settings_path, r#"{"theme":"dark"}"#).expect("write");
+        let on_disk = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("read"))
+                .expect("json")
+        };
+        let model = |id: &str| -> Settings {
+            Settings::from_iter([("defaultModel".to_owned(), Value::from(id))])
+        };
+
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        let queued = manager
+            .prepare_set(SettingsScope::Global, &model("x"))
+            .expect("file storage has a detached handle");
+        queued.persist().expect("persist x");
+        manager
+            .set(SettingsScope::Global, &model("y"))
+            .expect("inline set y");
+        manager.apply_write(&queued);
+
+        assert_eq!(on_disk()["defaultModel"], "y");
+        assert_eq!(manager.get_string("defaultModel").as_deref(), Some("y"));
+        assert_eq!(manager.get_global()["defaultModel"], "y");
+        assert_eq!(manager.get_string("theme").as_deref(), Some("dark"));
         reset_self_write_tracker_for_tests();
     }
 
