@@ -193,35 +193,48 @@ impl Extension for KillGuardExtension {
             EventKind::ToolCall,
             Arc::new(move |event, _| {
                 let state = Arc::clone(&tool_state);
-                let result = (|| -> Result<EventResult, ExtensionFailure> {
+                // The command to judge, or `None` when the call is not judged.
+                let pending = (|| -> Result<Option<String>, ExtensionFailure> {
                     let enabled = state
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?
                         .enabled;
                     if !enabled {
-                        return Ok(EventResult::None);
+                        return Ok(None);
                     }
                     let ExtensionEvent::ToolCall(call) = event else {
-                        return Ok(EventResult::None);
+                        return Ok(None);
                     };
                     if call.tool_name == "bash_input" {
                         let Some(lines) = plain_submitted_lines(&call.input) else {
-                            return Ok(EventResult::None);
+                            return Ok(None);
                         };
                         if lines.is_empty() {
-                            return Ok(EventResult::None);
+                            return Ok(None);
                         }
-                        let joined = lines.join("\n");
-                        return Ok(
-                            refusal(&joined).map_or(EventResult::None, EventResult::ToolCall)
-                        );
+                        return Ok(Some(lines.join("\n")));
                     }
-                    let Some(command) = command_of(&call.tool_name, &call.input) else {
+                    Ok(command_of(&call.tool_name, &call.input).map(str::to_owned))
+                })();
+                Box::pin(async move {
+                    let Some(command) = pending? else {
                         return Ok(EventResult::None);
                     };
-                    Ok(refusal(command).map_or(EventResult::None, EventResult::ToolCall))
-                })();
-                Box::pin(async move { result })
+                    let refused = if command.contains("kill") {
+                        // PERF-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/kill-guard/index.ts): upstream judges the command inline on the event loop; the judgement (a /proc scan or `ps -A`, plus `pgrep` runs with a 2 s deadline each) runs on tokio's blocking pool and is awaited, so the single runtime thread keeps drawing the TUI. The verdict still comes from a fresh read of the table.
+                        match tokio::task::spawn_blocking(move || refusal(&command)).await {
+                            Ok(refused) => refused,
+                            Err(error) if error.is_panic() => {
+                                std::panic::resume_unwind(error.into_panic())
+                            }
+                            Err(error) => return Err(ExtensionFailure::new(error.to_string())),
+                        }
+                    } else {
+                        // `judge_command` allows a command without "kill" before it reads anything.
+                        refusal(&command)
+                    };
+                    Ok(refused.map_or(EventResult::None, EventResult::ToolCall))
+                })
             }),
         );
     }
