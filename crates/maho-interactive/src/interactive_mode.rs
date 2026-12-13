@@ -342,11 +342,16 @@ enum CopyOutcome {
 type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// The UI half of a [`PendingWrite`]; receives the write's outcome on the UI task.
 type PendingWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
+/// A write handed to the serial writer thread, with the channel its outcome returns on.
+type SerialWrite = (
+    PendingWriteWork,
+    tokio::sync::oneshot::Sender<Result<(), String>>,
+);
 
 /// A write a user interaction queued instead of running inline. `SettingsManager::set` can
-/// `thread::sleep` on the file lock, so `work` runs in `spawn_blocking` only after paint, then
-/// `settle` reports the outcome. Writes are parked in queue order and parked actions settle in
-/// park order, so they land (and settle) in the order they were queued.
+/// `thread::sleep` on the file lock, so after paint `work` is handed to one serial writer thread,
+/// which runs the writes one at a time in the order they were queued (two quick toggles of one
+/// key must not commit out of order). `settle` reports the outcome on the UI task, in park order.
 struct PendingWrite {
     work: PendingWriteWork,
     settle: PendingWriteSettle,
@@ -1306,6 +1311,8 @@ pub struct InteractiveMode {
     model_search_term: Option<String>,
     /// User-interaction writes deferred off the UI thread. See [`PendingWrite`].
     pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
+    /// The serial writer thread's queue, started on the first drained write.
+    write_worker: Option<std::sync::mpsc::Sender<SerialWrite>>,
     /// Test gate for the renderer snapshot. `AgentSession`'s runner mutex is private, and no public
     /// method holds it across an await, so a test in this crate cannot make `tool_renderers_snapshot`
     /// itself pend. Production leaves this empty.
@@ -3295,6 +3302,7 @@ impl InteractiveMode {
             refused_unknown_command_text: None,
             model_search_term: None,
             pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            write_worker: None,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
             parked_clipboard_text: None,
@@ -5394,7 +5402,7 @@ impl InteractiveMode {
                             // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
                             // `applyThinkingLevel` saves `defaultThinkingLevel` synchronously;
                             // `SettingsManager::set` can sleep on the settings lock, so the write is
-                            // queued for `spawn_blocking` after paint and a failure is shown then.
+                            // queued for the serial settings writer after paint and a failure is shown then.
                             self.queue_global_settings_write(values, |mode, result| {
                                 if let Err(error) = result {
                                     mode.show_error(&error);
@@ -5825,7 +5833,7 @@ impl InteractiveMode {
             }
             // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream saves
             // `hideThinkingBlock` synchronously in the toggle; `SettingsManager::set` can sleep on
-            // the settings lock, so the write is queued for `spawn_blocking` after paint and a
+            // the settings lock, so the write is queued for the serial settings writer after paint and a
             // failure is shown then.
             self.queue_global_settings_write(
                 [("hideThinkingBlock".into(), serde_json::json!(hidden))]
@@ -9001,16 +9009,37 @@ impl InteractiveMode {
     fn drain_queued_writes(&mut self) {
         let writes = std::mem::take(&mut *self.pending_writes.borrow_mut());
         for PendingWrite { work, settle } in writes {
+            let (done, outcome) = tokio::sync::oneshot::channel();
+            // Sent now, in queue order, so the order holds even if this parked action is dropped
+            // or polled late. A writer that could not start drops `done`, reported below.
+            let _ = self.write_worker().send((work, done));
             self.park_action(
                 async move {
-                    match tokio::task::spawn_blocking(work).await {
-                        Ok(result) => result,
-                        Err(error) => Err(error.to_string()),
-                    }
+                    outcome
+                        .await
+                        .unwrap_or_else(|_| Err("The settings writer stopped".to_owned()))
                 },
                 move |mode, result| settle(mode, result),
             );
         }
+    }
+
+    /// The serial writer: one thread that runs queued writes one at a time, in arrival order.
+    fn write_worker(&mut self) -> &std::sync::mpsc::Sender<SerialWrite> {
+        self.write_worker.get_or_insert_with(|| {
+            let (sender, jobs) = std::sync::mpsc::channel::<SerialWrite>();
+            // A failed spawn drops `jobs`, so every send fails and its write reports an error.
+            let _ = std::thread::Builder::new()
+                .name("mhc-ui-writes".to_owned())
+                .spawn(move || {
+                    for (work, done) in jobs {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                            .unwrap_or_else(|_| Err("The settings write panicked".to_owned()));
+                        let _ = done.send(result);
+                    }
+                });
+            sender
+        })
     }
 
     /// Queue a global settings write from a user interaction; see [`PendingWrite`].
@@ -9888,7 +9917,7 @@ impl InteractiveMode {
                     let name = name.map(str::to_owned);
                     // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream renames inline
                     // (`SessionManager.open` reads the session file, then `appendSessionInfo`); the
-                    // same open and append run in `spawn_blocking` after the frame paints, queued
+                    // same open and append run on the serial settings writer after the frame paints, queued
                     // in order with the other UI writes. Failures stay silent, as before.
                     rename_writes.borrow_mut().push_back(PendingWrite {
                         work: Box::new(move || -> Result<(), String> {
@@ -10903,7 +10932,7 @@ impl InteractiveMode {
                     let target = target.clone();
                     // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream writes
                     // `favoriteModels` synchronously in the favorite toggle; `SettingsManager::set`
-                    // can sleep on the settings lock, so the write is queued for `spawn_blocking`
+                    // can sleep on the settings lock, so the write is queued for the serial settings writer
                     // after paint and the session favorites are set once it succeeded.
                     pending_favorites
                         .borrow_mut()
@@ -10977,7 +11006,7 @@ impl InteractiveMode {
                 .into_iter()
                 .collect();
                 // `SettingsManager::set` can sleep on the settings lock. Queue the same keys; the
-                // write runs in `spawn_blocking` after this frame paints. Errors still notify.
+                // write runs on the serial settings writer after this frame paints. Errors still notify.
                 pending_settings
                     .borrow_mut()
                     .push_back(PendingWrite::global_settings(
