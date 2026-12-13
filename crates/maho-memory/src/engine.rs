@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -43,15 +44,23 @@ pub fn lane_child(env: &BTreeMap<String, String>) -> bool {
         .is_some_and(|value| !value.trim().is_empty())
 }
 
-/// Whether a `git` executable runs here.
+// PERF-DIVERGENCE(memory-engine spec §1): the spec only asks whether `git` runs; this port spawned `git --version` for every engine, status line and MCP server, on the runtime thread during extension registration. A `git` that ran is now remembered for the rest of the process.
+/// Whether a `git` executable runs here. A `git` that runs is remembered; a missing one is looked
+/// for again, because it can be installed while mhc is up. The lock is held across the probe, so
+/// concurrent first callers share one run.
 pub fn git_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    static RUNS: Mutex<bool> = Mutex::new(false);
+    let mut runs = RUNS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !*runs {
+        *runs = Command::new("git")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+    }
+    *runs
 }
 
 /// The filesystem-safe form of an identity (§2.2).

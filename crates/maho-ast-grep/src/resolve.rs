@@ -2,6 +2,7 @@
 
 use crate::error::{BINARY_NOT_FOUND, Phase, ToolError};
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -178,11 +179,24 @@ fn cache_put(key: CacheKey, path: PathBuf) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, path));
 }
 
-/// A candidate passes when it is a non-empty file whose `--version` output names ast-grep.
+// PERF-DIVERGENCE(omo ast-grep resolver): the resolver cached only the path `resolve` returned, so the session-start provisioner and every other caller ran `--version` on the same program again; a candidate that passed is now remembered for the rest of the process. The answer for a file that still exists is identical.
+/// Candidates whose `--version` output named ast-grep.
+static PASSED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// A candidate passes when it is a non-empty file whose `--version` output names ast-grep. A pass
+/// is remembered, so the session-start provisioner and the resolver run each program once between
+/// them; a candidate that failed is probed again, because it can be replaced while mhc is up.
 pub async fn probe(candidate: &Path) -> bool {
     let non_empty = std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
     if !non_empty {
         return false;
+    }
+    if PASSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(candidate)
+    {
+        return true;
     }
     let mut command = tokio::process::Command::new(candidate);
     command
@@ -196,7 +210,7 @@ pub async fn probe(candidate: &Path) -> bool {
     let Ok(child) = command.spawn() else {
         return false;
     };
-    match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
+    let passed = match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(output)) => {
             let text = format!(
                 "{}{}",
@@ -206,7 +220,14 @@ pub async fn probe(candidate: &Path) -> bool {
             text.to_ascii_lowercase().contains("ast-grep")
         }
         _ => false,
+    };
+    if passed {
+        PASSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(candidate.to_path_buf());
     }
+    passed
 }
 
 /// Resolve the program for one call. A success is cached per (platform, arch, candidates).
