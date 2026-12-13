@@ -22,7 +22,8 @@ case "$target_dir" in /*) ;; *) target_dir="$repo/$target_dir" ;; esac
 export CARGO_TARGET_DIR="$target_dir"
 name=mhc-macos-aarch64
 work="$(mktemp -d "${TMPDIR:-/tmp}/mhc-rel-XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+. "$repo/scripts/release-sccache.sh"
+trap 'release_sccache_stop; rm -rf "$work"' EXIT
 
 omowright_commit() {
   local commit
@@ -37,7 +38,6 @@ omowright_commit() {
 commit=$(omowright_commit)
 
 export MHC_BUILD_VERSION="$version"
-. "$repo/scripts/release-sccache.sh"
 release_sccache_start
 cargo build --release --locked \
   -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins

@@ -87,6 +87,11 @@ export TMPDIR="${MHC_RELEASE_TMPDIR:-${TMPDIR:-/var/tmp}}"
 mkdir -p "$TMPDIR"
 
 linux_cache="${MHC_RELEASE_CACHE:-$HOME/.cache/mhc-release-build}"
+mkdir -p "$linux_cache"
+# The source checkouts and cargo caches below are shared by every release, on every host,
+# so two concurrent runs would overwrite each other's trees mid-build.
+exec 9>"$linux_cache/release.lock"
+flock -n 9 || die "another release-all.sh run holds $linux_cache/release.lock"
 
 release_target="${MHC_RELEASE_TARGET_DIR:-$linux_cache/target}"
 case "$release_target" in
@@ -112,7 +117,11 @@ else
   out_run="$(mktemp -d "$out_base/$version-XXXXXXXX")"
 fi
 run_name="rel-${out_run##*/}"
-linux_src="$out_run/linux-src"
+# Each platform builds from one checkout path reused by every release. Cargo keys a
+# workspace crate's artifacts by its absolute path, so a fresh path per run recompiled
+# every workspace crate even with the cargo cache warm. The checkouts are reset to the
+# release commit and `git clean -qdf`-ed before each build.
+linux_src="$linux_cache/src"
 unix_dir="$out_run/unix"
 win_dir="$out_run/windows"
 mac_archive="$unix_dir/mhc-macos-aarch64.tar.gz"
@@ -246,9 +255,10 @@ if [ -n "$reuse_run" ]; then
 else
 
 step "linux-x86_64 (local)"
-git init -q "$linux_src"
+[ -d "$linux_src/.git" ] || git init -q "$linux_src"
 git -C "$linux_src" fetch -q --depth 1 "$repo" "$release_commit"
-git -C "$linux_src" checkout -q --detach FETCH_HEAD
+git -C "$linux_src" checkout -q --force --detach FETCH_HEAD
+git -C "$linux_src" clean -qdf
 [ "$(git -C "$linux_src" rev-parse HEAD)" = "$release_commit" ] \
   || die "the clean checkout is not on $version_commit"
 bash "$linux_src/scripts/release-linux.sh" "$version" "$unix_dir"
@@ -278,12 +288,11 @@ if [ -z "$win_base" ]; then
   win_base="$win_base/build"
 fi
 win_base=$(printf '%s' "$win_base" | tr '\\' '/' | sed 's#/*$##')
-win_src="$win_base/$run_name/src"
+win_src="$win_base/mhc-release-src"
 win_out="$win_base/$run_name/out"
 
-# One cargo cache for every Windows release, not one per run: `$win_src/target` is fresh on
-# each run because $run_name changes, so a per-run cache means a full cold rebuild (and a
-# full disk) every time. The version check in release-windows.ps1 still fails loudly if this
+# One cargo cache for every Windows release, outside the checkout so `git clean` and a
+# re-created checkout leave it alone. The version check in release-windows.ps1 still fails loudly if this
 # cache ever feeds back a binary built for another version.
 win_target="${MHC_WIN_TARGET_DIR:-$win_base/mhc-release-target}"
 win_target=$(printf '%s' "$win_target" | tr '\\' '/' | sed 's#/*$##')
@@ -368,10 +377,9 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
     mac_base="$mac_home/build"
   fi
   mac_base=$(printf '%s' "$mac_base" | sed 's#/*$##')
-  mac_src="$mac_base/$run_name/src"
+  mac_src="$mac_base/mhc-release-src"
   mac_out="$mac_base/$run_name/out"
-  # Same reason as the Windows cache above: the source tree is new on every run, so its own
-  # target/ would be a cold rebuild each time. release-macos.sh already honors this variable
+  # One cargo cache for every mac release, as on Windows. release-macos.sh already honors this variable
   # and re-checks the built binary's version, so a stale cache cannot ship silently.
   mac_target="${MHC_MAC_TARGET_DIR:-$mac_base/mhc-release-target}"
   mac_target=$(printf '%s' "$mac_target" | sed 's#/*$##')

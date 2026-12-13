@@ -119,8 +119,12 @@ try {
 
     # The release build gets its own sccache server: the shared one on the default port is
     # also used by interactive sessions, and a hung instance of it froze a release for an hour.
-    # A fresh server on a private port keeps the cache hits without inheriting that state.
+    # A fresh server on a private port keeps the cache hits without inheriting that state. It
+    # never idles out (the idle timer only counts request arrivals) and is stopped in finally.
     $env:SCCACHE_SERVER_PORT = if ($env:MHC_RELEASE_SCCACHE_PORT) { $env:MHC_RELEASE_SCCACHE_PORT } else { '4237' }
+    $env:SCCACHE_IDLE_TIMEOUT = '0'
+    # Cache keys hold source paths; stripping the checkout root lets hosts and checkouts share them.
+    $env:SCCACHE_BASEDIRS = (@($repo, $env:CARGO_HOME, "$env:USERPROFILE\.cargo", $env:USERPROFILE) | Where-Object { $_ }) -join ';'
     $env:SCCACHE_ERROR_LOG = Join-Path (Split-Path -Parent $OutputDir) 'sccache.log'
     # Drive the same sccache build that cargo's rustc-wrapper runs; a different version on
     # PATH would start a server the wrapper cannot talk to.
@@ -137,7 +141,6 @@ try {
     }
     if ($sccache) {
         & $sccache --show-stats 2>&1 | Select-String -Pattern 'Compile requests executed|Cache hits|Cache misses' | ForEach-Object { Write-Log "    sccache: $($_.Line.Trim())" }
-        & $sccache --stop-server 2>&1 | Out-Null
     }
     Assert-Version "$rel/mhc$exe"
 
@@ -159,6 +162,7 @@ try {
     Write-Log "    wrote mhc-windows-x86_64.zip"
 }
 finally {
+    if ($sccache) { & $sccache --stop-server 2>&1 | Out-Null }
     if (Test-Path $work) { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
 }
 
