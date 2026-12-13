@@ -584,6 +584,12 @@ impl AgentState {
         self.messages_revision = self.messages_revision.wrapping_add(1);
     }
 
+    /// Append `messages` as one change: the revision moves once, as for `set_messages`.
+    pub fn append_messages(&mut self, messages: Vec<AgentMessage>) {
+        self.messages.extend(messages);
+        self.messages_revision = self.messages_revision.wrapping_add(1);
+    }
+
     pub fn messages(&self) -> &[AgentMessage] {
         &self.messages
     }

@@ -1335,6 +1335,15 @@ struct IdleRelease {
     fingerprint_after: String,
 }
 
+/// Where `AgentSession::commit_runtime_append` lands the appended messages.
+enum RuntimeAppend {
+    /// On the agent transcript as it stands, resident tokens included.
+    InPlace,
+    /// On this copy, a parked child's transcript rebuilt from the session context, which then
+    /// replaces the empty agent transcript.
+    Rebuilt(Vec<AgentMessage>),
+}
+
 /// One message of `materialize_resident_messages`: its resident tokens hydrated through a JSON
 /// round trip, or the message unchanged when that round trip fails.
 fn materialize_resident_message(
@@ -14848,7 +14857,8 @@ impl AgentSession {
         if pending.is_empty() {
             return;
         }
-        let mut messages = self.messages();
+        let append = self.prepare_runtime_append();
+        let mut appended = Vec::with_capacity(pending.len());
         for message in pending {
             match serde_json::to_value(&message) {
                 Ok(value) => {
@@ -14859,11 +14869,11 @@ impl AgentSession {
                     error_message: error.to_string(),
                 }),
             }
-            messages.push(AgentMessage::Custom(
+            appended.push(AgentMessage::Custom(
                 maho_agent::types::CustomAgentMessage::BashExecution(message),
             ));
         }
-        self.agent.set_messages(messages);
+        self.commit_runtime_append(append, appended);
     }
 
     pub fn is_bash_running(&self) -> bool {
@@ -16241,6 +16251,42 @@ impl AgentSession {
             .first()
             .and_then(AgentMessage::as_assistant)
             .cloned()
+    }
+
+    /// The read half of `messages()` + push + `set_messages`, for a caller appending to the runtime
+    /// transcript; `commit_runtime_append` is the write half.
+    ///
+    /// Inside a run, `messages()` hydrates the transcript in place, and that happens here too. A
+    /// parked child's transcript is empty and `messages()` rebuilds it from the session context;
+    /// the rebuilt copy is taken here, at the point the caller used to read `messages()`. Every
+    /// other transcript is appended to as it stands.
+    // PERF-DIVERGENCE(senpi agent-session.ts sendCustomMessage, _flushPendingBashMessages):
+    // upstream pushes onto the live array; the port copied the whole transcript through
+    // `messages()`, which after the idle release hydrates every spilled string from its blob on
+    // the interactive thread, and installed the hydrated copy, undoing the release. An idle
+    // transcript now keeps its resident tokens and gets the messages appended in place; the next
+    // run's off-thread hydrate resolves the tokens, and every reader in between hydrates as before.
+    fn prepare_runtime_append(&self) -> RuntimeAppend {
+        if self.agent_run_active.load(Ordering::SeqCst) {
+            self.hydrate_runtime_messages_for_run();
+            return RuntimeAppend::InPlace;
+        }
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) && !self.agent.has_messages() {
+            return RuntimeAppend::Rebuilt(self.runtime_messages_read_only());
+        }
+        RuntimeAppend::InPlace
+    }
+
+    /// Append `appended` as `set_messages` of the extended transcript did: one revision bump, the
+    /// tokenized flag left as it was.
+    fn commit_runtime_append(&self, append: RuntimeAppend, appended: Vec<AgentMessage>) {
+        match append {
+            RuntimeAppend::InPlace => self.agent.append_messages(appended),
+            RuntimeAppend::Rebuilt(mut messages) => {
+                messages.extend(appended);
+                self.agent.set_messages(messages);
+            }
+        }
     }
 
     fn materialize_resident_messages(&self, messages: Vec<AgentMessage>) -> Vec<AgentMessage> {
@@ -22466,9 +22512,8 @@ impl AgentSession {
         }
         self.settle_queued_custom_receipt(&message, Ok(()));
         let message = AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(message));
-        let mut messages = self.messages();
-        messages.push(message.clone());
-        self.agent.set_messages(messages);
+        let append = self.prepare_runtime_append();
+        self.commit_runtime_append(append, vec![message.clone()]);
         self.state().message_revision += 1;
         self.emit_carried(AgentSessionEvent::Agent(start), recovery);
         self.emit(AgentSessionEvent::Agent(
