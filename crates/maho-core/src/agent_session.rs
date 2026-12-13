@@ -4653,6 +4653,11 @@ impl crate::pending_input_journal::JournalSession for SessionJournal {
             .map(|session| session.with_session_manager(|manager| manager.entries()))
             .unwrap_or_default()
     }
+    fn has_custom_entry(&self, custom_type: &str) -> bool {
+        self.session().is_some_and(|session| {
+            session.with_session_manager(|manager| manager.has_custom_entry(custom_type))
+        })
+    }
     fn session_file(&self) -> Option<String> {
         self.session().and_then(|session| {
             session.with_session_manager(|manager| manager.session_file().map(str::to_owned))
@@ -5921,9 +5926,11 @@ impl AgentSession {
             // A committed lifecycle delivery can predate its terminal record.
             if let Some(ticket) = message_ticket(message) {
                 let durable = self.with_session_manager(|manager| {
-                    crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
-                        .get(&ticket)
-                        .cloned()
+                    crate::lifecycle_delivery::lifecycle_delivery_entries(
+                        &manager.entries_of_types(&["custom_message"]),
+                    )
+                    .get(&ticket)
+                    .cloned()
                 });
                 recovery = crate::session_recovery_identity::hint(recovery, durable.as_deref());
             }
@@ -12826,20 +12833,15 @@ impl AgentSession {
         self.state().message_revision += 1;
         Ok(())
     }
-    pub fn admit_sdk_model(&self, resumed: bool) -> Result<(), String> {
+    /// `resumed_tokens` is `Some` for a resumed session: the `estimate_tokens` sum over its current
+    /// context messages, which the caller already holds.
+    pub fn admit_sdk_model(&self, resumed_tokens: Option<u64>) -> Result<(), String> {
         let model = self.model();
         if model.context_window == 0 {
             return Ok(());
         }
-        let live = if resumed {
-            self.with_session_manager(|manager| manager.current_context())
-                .messages
-                .iter()
-                .map(crate::compaction::compaction::estimate_tokens)
-                .sum()
-        } else {
-            0
-        };
+        let resumed = resumed_tokens.is_some();
+        let live = resumed_tokens.unwrap_or(0);
         let (budget, reducible) = self.model_budget(&model, live, !resumed)?;
         let admission = if resumed { "resume" } else { "start" };
         if budget.required_tokens <= budget.context_window {
@@ -23835,9 +23837,13 @@ impl AgentSession {
     /// senpi `LifecycleSessionBinding` constructor (senpi#11209): a crashed receiver may hold durable custody but no
     /// transcript entry yet. Recovery owns that delivery already, so it is reserved before session_start can let the
     /// gateway enqueue a second carrier; consumed work marks the ledger interrupted first.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream scans `getEntries()`; only custom_message entries can
+    // be deliveries, so just those are materialized.
     fn restore_queued_external_deliveries(&self) {
         let deliveries = self.with_session_manager(|manager| {
-            crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
+            crate::lifecycle_delivery::lifecycle_delivery_entries(
+                &manager.entries_of_types(&["custom_message"]),
+            )
         });
         let active: Vec<crate::work_custody_record::WorkCustodyRecord> =
             lock(&self.work_obligations)
@@ -23877,8 +23883,10 @@ impl AgentSession {
                     let session = AgentSession { inner };
                     // Consumption writes the entry before message_end observes it in external admission.
                     session.with_session_manager(|manager| {
-                        crate::lifecycle_delivery::lifecycle_delivery_entries(&manager.entries())
-                            .contains_key(&ticket)
+                        crate::lifecycle_delivery::lifecycle_delivery_entries(
+                            &manager.entries_of_types(&["custom_message"]),
+                        )
+                        .contains_key(&ticket)
                     }) || lock(&session.work_obligations)
                         .as_ref()
                         .is_some_and(|registry| {
