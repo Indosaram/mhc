@@ -607,7 +607,8 @@ pub fn load_skills_for_trust(
                 continue;
             }
             match map.iter().find(|(name, _)| *name == skill.name) {
-                Some((_, existing)) if is_same_skill_document(&existing.file_path, &skill.file_path) => {}
+                Some((_, existing))
+                    if is_same_skill_document(&existing.file_path, &skill.file_path) => {}
                 Some((_, existing)) => collisions.push(ResourceDiagnostic {
                     category: None,
                     diagnostic_type: ResourceDiagnosticType::Collision,
@@ -1069,7 +1070,10 @@ mod tests {
         let result = load_skills(&LoadSkillsOptions {
             cwd: dir.path().to_string_lossy().into_owned(),
             agent_dir: dir.path().join("agent").to_string_lossy().into_owned(),
-            skill_paths: vec![dir.path().join("a").to_string_lossy().into_owned(), dir.path().join("b").to_string_lossy().into_owned()],
+            skill_paths: vec![
+                dir.path().join("a").to_string_lossy().into_owned(),
+                dir.path().join("b").to_string_lossy().into_owned(),
+            ],
             include_defaults: false,
         });
         assert_eq!(result.skills.len(), 1);
