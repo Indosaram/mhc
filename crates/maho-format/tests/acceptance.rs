@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
@@ -207,6 +207,16 @@ async fn at07_wrong_extension_or_no_markers_formats_nothing() {
 }
 
 #[cfg(unix)]
+fn git_init(dir: &Path) {
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .expect("git init");
+    assert!(status.success());
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn at08_large_and_git_ignored_files_are_skipped() {
     let project = Project::new();
@@ -215,12 +225,7 @@ async fn at08_large_and_git_ignored_files_are_skipped() {
     project.file("big.go", &"x".repeat(64));
     project.file(".gitignore", "gen.go\n");
     project.file("gen.go", "package m\n");
-    let status = std::process::Command::new("git")
-        .args(["init", "-q"])
-        .current_dir(project.cwd())
-        .status()
-        .expect("git init");
-    assert!(status.success());
+    git_init(project.cwd());
     let host = project.host();
     let mut config = settings(Mode::Required);
     config.max_file_bytes = 16;
@@ -597,4 +602,208 @@ async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_
             assert!(report.blocks.is_empty(), "{report:?}");
         }
     }
+}
+
+/// Writes `text` to `path` and gives the file `modified` as its modification time.
+fn write_dated(path: &Path, text: &str, modified: SystemTime) {
+    write(path, text);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(modified)
+        .expect("set the modification time");
+}
+
+/// A config file seen unchanged for a while is served from the cache; a rewrite is still read.
+#[test]
+fn given_a_config_file_that_is_rewritten_when_loading_settings_then_the_new_values_apply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join(".omo/omo.json");
+    let long_ago = SystemTime::now() - Duration::from_secs(3600);
+    write_dated(
+        &config,
+        r#"{"formatOnMutation":{"mode":"required"}}"#,
+        long_ago,
+    );
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Required);
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Required);
+    write_dated(
+        &config,
+        r#"{"formatOnMutation":{"mode":"off"}}"#,
+        long_ago + Duration::from_secs(60),
+    );
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Off);
+}
+
+/// A file written moments ago can change again without its stamp changing, so it is never served
+/// from the cache.
+#[test]
+fn given_a_config_file_rewritten_within_one_timestamp_when_loading_settings_then_the_new_values_apply()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join(".omo/omo.json");
+    let now = SystemTime::now();
+    write_dated(&config, r#"{"formatOnMutation":{"timeoutMs":1111}}"#, now);
+    assert_eq!(
+        Settings::load(dir.path()).timeout,
+        Duration::from_millis(1111)
+    );
+    write_dated(&config, r#"{"formatOnMutation":{"timeoutMs":2222}}"#, now);
+    assert_eq!(
+        Settings::load(dir.path()).timeout,
+        Duration::from_millis(2222)
+    );
+}
+
+/// One `git check-ignore` process answers for every file of the call.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_several_files_when_formatting_then_one_git_process_checks_them_all() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    for name in ["a.go", "gen.go", "b.go"] {
+        project.file(name, "package m\n");
+    }
+    git_init(project.cwd());
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", "b.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(host.processes(), 3, "one git process, two formatter runs");
+}
+
+/// Git refuses a batch holding a file it cannot place; each file is then asked about alone, so
+/// the ignored file next to it is still skipped.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_outside_the_repository_when_formatting_then_ignored_files_are_still_skipped()
+{
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file(".gitignore", "gen.go\n");
+    project.file("a.go", "package m\n");
+    project.file("gen.go", "package m\n");
+    git_init(project.cwd());
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let outside = elsewhere.path().join("o.go");
+    write(&outside, "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["a.go", "gen.go", outside.to_string_lossy()]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| !block.contains("gen.go")),
+        "{report:?}"
+    );
+    assert_eq!(host.formatter_runs(), 2);
+}
+
+/// Makes `path` a named pipe.
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+}
+
+/// A formatter whose run on `a.<ext>` ends only after another run has written the gate (a named
+/// pipe), which the run on `b.<ext>` does: both runs end only when they are alive together.
+#[cfg(unix)]
+fn gate_formatter(gate: &Path, ext: &str) -> String {
+    let gate = gate.display();
+    format!(
+        "for f; do last=$f; done\n\
+         case \"$last\" in */a.{ext}) read -r _ < '{gate}';; esac\n\
+         printf 'one\\ntwo\\n' >> \"$last\"\n\
+         case \"$last\" in */b.{ext}) echo go > '{gate}';; esac"
+    )
+}
+
+/// Files on different lanes are formatted at the same time and reported in file order, although
+/// the formatter of the first one can only end after the second one has run.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_files_when_one_formatter_waits_for_the_other_then_both_run_at_once() {
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("gofmt", &gate_formatter(&gate, "go"));
+    project.file("go.mod", "module m\n");
+    project.file("a.go", "package m\n");
+    project.file("b.go", "package m\n");
+    let config = Settings {
+        timeout: Duration::from_secs(10),
+        ..Settings::default()
+    };
+    let paths = json!({"paths": ["a.go", "b.go"]});
+    let request = project.request("write", paths, config);
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine(project.host()).process(&request),
+    )
+    .await
+    .expect("finished");
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+}
+
+/// rustfmt also formats the modules a file declares, so its runs never overlap: formatters that
+/// wait for each other cannot both end, and each is killed at its timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_rust_files_when_one_formatter_waits_for_the_other_then_the_runs_do_not_overlap()
+{
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("rustfmt", &gate_formatter(&gate, "rs"));
+    project.file("Cargo.toml", "[package]\n");
+    project.file("a.rs", "fn a() {}\n");
+    project.file("b.rs", "fn b() {}\n");
+    let config = Settings {
+        timeout: Duration::from_millis(300),
+        ..Settings::default()
+    };
+    let host = project.host();
+    let paths = json!({"paths": ["a.rs", "b.rs"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, config))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report, FormatReport::default());
+}
+
+/// A file reported under two spellings is formatted twice, one run after the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_reported_twice_when_formatting_then_its_runs_follow_one_another() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file("m.go", "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["m.go", "./m.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| block.contains("+2/-0")),
+        "{report:?}"
+    );
 }

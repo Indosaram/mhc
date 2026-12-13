@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::OnceCell;
 
 /// Result of formatting one file.
@@ -159,6 +160,49 @@ impl Host {
             Err(_) => {
                 let _ = child.kill().await;
                 Exit::TimedOut
+            }
+        }
+    }
+
+    /// Runs `program args` in `cwd` with `input` on stdin and stderr discarded; killed after
+    /// `timeout`. The exit code and stdout of a process that ended by itself; `None` when it could
+    /// not be spawned, ended on a signal or timed out.
+    pub async fn run_with_input(
+        &self,
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        input: Vec<u8>,
+        timeout: Duration,
+    ) -> Option<(i32, Vec<u8>)> {
+        let mut command = command_for(program, args);
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        self.processes.fetch_add(1, Ordering::SeqCst);
+        let mut child = command.spawn().ok()?;
+        let mut stdin = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        // Feeding stdin from its own task keeps a child that answers before it has read all of it
+        // from stalling on a full pipe; closing stdin at the end of the task is the end of input.
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+        let exchange = async {
+            let mut output = Vec::new();
+            stdout.read_to_end(&mut output).await.ok()?;
+            let status = child.wait().await.ok()?;
+            Some((status, output))
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Some((status, output))) => status.code().map(|code| (code, output)),
+            Ok(None) => None,
+            Err(_) => {
+                let _ = child.kill().await;
+                None
             }
         }
     }
