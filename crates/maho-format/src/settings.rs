@@ -1,8 +1,9 @@
 //! Spec §4: the `formatOnMutation` keys.
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
 
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 1_048_576;
 pub const DEFAULT_TIMEOUT_MS: u64 = 3000;
@@ -80,6 +81,56 @@ fn parse_section(value: &Value) -> Result<Settings, ()> {
     Ok(settings)
 }
 
+/// Modification time and length of a config file, `None` when it is absent. A file whose time the
+/// platform cannot give counts as modified now, which keeps it out of the cache.
+type FileStamp = Option<(SystemTime, u64)>;
+
+/// A config file younger than this can change again without its stamp changing (coarse file times).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// What [`Settings::load`] reads for one `cwd`: the config files the loader considers, in its
+/// order, with their stamps, and the profile that picks the overlay.
+#[derive(PartialEq, Eq)]
+struct ConfigStamp {
+    files: Vec<(PathBuf, FileStamp)>,
+    profile: Option<String>,
+}
+
+impl ConfigStamp {
+    fn of(cwd: &Path, env: &maho_config::Env) -> Self {
+        let account = maho_config::account_home();
+        let files = maho_config::resolve_paths(cwd, env, &maho_config::RealFs, account.as_deref())
+            .into_iter()
+            .map(|candidate| {
+                let stamp = std::fs::metadata(&candidate.path).ok().map(|meta| {
+                    let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
+                    (modified, meta.len())
+                });
+                (candidate.path, stamp)
+            })
+            .collect();
+        Self {
+            files,
+            profile: maho_config::resolve_profile_name(env, None),
+        }
+    }
+
+    /// Whether every file is old enough that a later change shows in its stamp.
+    fn settled(&self, now: SystemTime) -> bool {
+        self.files.iter().all(|(_, stamp)| {
+            stamp.as_ref().is_none_or(|(modified, _)| {
+                now.duration_since(*modified)
+                    .is_ok_and(|age| age >= RACY_WINDOW)
+            })
+        })
+    }
+}
+
+/// The settings last loaded for each `cwd`, with the stamp of the config they came from.
+type Loaded = Mutex<HashMap<PathBuf, (ConfigStamp, Settings)>>;
+
+static LOADED: LazyLock<Loaded> = LazyLock::new(Default::default);
+
 impl Settings {
     /// From a `formatOnMutation` value; absent or invalid values give the defaults.
     pub fn from_section(value: Option<&Value>) -> Self {
@@ -94,9 +145,31 @@ impl Settings {
     }
 
     /// The merged native-harness config of `cwd` (top level, `[native]` block, active profile).
+    /// The previous load of `cwd` is reused while no config file, profile or file time differs.
+    // PERF-DIVERGENCE(docs/cleanroom/specs/post-edit-format.md §4): the spec reads the merged
+    // config of the session cwd for every tool result; this port reuses the previous read of a cwd
+    // until the stamps of its config files change (never for a file written in the last 2 s).
     pub fn load(cwd: &Path) -> Self {
         let env = maho_config::process_env();
-        Self::from_view(&maho_config::load_native(cwd, &env).view)
+        // Stamped before the read: a file that changes meanwhile only costs one more load.
+        let stamp = ConfigStamp::of(cwd, &env);
+        let cached = LOADED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(cwd)
+            .filter(|(seen, _)| *seen == stamp)
+            .map(|(_, settings)| settings.clone());
+        if let Some(settings) = cached {
+            return settings;
+        }
+        let settings = Self::from_view(&maho_config::load_native(cwd, &env).view);
+        if stamp.settled(SystemTime::now()) {
+            LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(cwd.to_path_buf(), (stamp, settings.clone()));
+        }
+        settings
     }
 
     /// The effective mode for `language`.

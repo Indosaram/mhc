@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 fn write(path: &Path, text: &str) {
     if let Some(parent) = path.parent() {
@@ -597,4 +597,56 @@ async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_
             assert!(report.blocks.is_empty(), "{report:?}");
         }
     }
+}
+
+/// Writes `text` to `path` and gives the file `modified` as its modification time.
+fn write_dated(path: &Path, text: &str, modified: SystemTime) {
+    write(path, text);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open")
+        .set_modified(modified)
+        .expect("set the modification time");
+}
+
+/// A config file seen unchanged for a while is served from the cache; a rewrite is still read.
+#[test]
+fn given_a_config_file_that_is_rewritten_when_loading_settings_then_the_new_values_apply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join(".omo/omo.json");
+    let long_ago = SystemTime::now() - Duration::from_secs(3600);
+    write_dated(
+        &config,
+        r#"{"formatOnMutation":{"mode":"required"}}"#,
+        long_ago,
+    );
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Required);
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Required);
+    write_dated(
+        &config,
+        r#"{"formatOnMutation":{"mode":"off"}}"#,
+        long_ago + Duration::from_secs(60),
+    );
+    assert_eq!(Settings::load(dir.path()).mode, Mode::Off);
+}
+
+/// A file written moments ago can change again without its stamp changing, so it is never served
+/// from the cache.
+#[test]
+fn given_a_config_file_rewritten_within_one_timestamp_when_loading_settings_then_the_new_values_apply()
+ {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = dir.path().join(".omo/omo.json");
+    let now = SystemTime::now();
+    write_dated(&config, r#"{"formatOnMutation":{"timeoutMs":1111}}"#, now);
+    assert_eq!(
+        Settings::load(dir.path()).timeout,
+        Duration::from_millis(1111)
+    );
+    write_dated(&config, r#"{"formatOnMutation":{"timeoutMs":2222}}"#, now);
+    assert_eq!(
+        Settings::load(dir.path()).timeout,
+        Duration::from_millis(2222)
+    );
 }
