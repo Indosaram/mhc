@@ -1459,6 +1459,42 @@ fn load_native_cached_reloads_an_edited_layer() {
     assert!(Arc::ptr_eq(&edited, &load_native_cached(&cwd, &env)));
 }
 
+/// A layer replaced by one of the same length with the old modification time put back (`cp -p`,
+/// `rsync -a`, a restore) still reloads: its status-change time moved.
+#[cfg(unix)]
+#[test]
+fn load_native_cached_reloads_a_same_length_layer_with_its_old_time_restored() {
+    let t = Tree::new();
+    let cwd = t.mkdir("home/p");
+    let env = t.env();
+    let path = write_aged(
+        &t,
+        "home/p/.omo/omo.jsonc",
+        r#"{"disabled_skills": ["x"]}"#,
+        60,
+    );
+    let modified = std::fs::metadata(&path)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let first = load_native_cached(&cwd, &env);
+    assert_eq!(first.view["disabled_skills"], json!(["x"]));
+    t.write("home/p/.omo/omo.jsonc", r#"{"disabled_skills": ["y"]}"#);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("open")
+        .set_modified(modified)
+        .expect("restore the modification time");
+    let replaced = std::fs::metadata(&path).expect("stat");
+    assert_eq!(replaced.modified().expect("mtime"), modified);
+    assert_eq!(replaced.len(), r#"{"disabled_skills": ["x"]}"#.len() as u64);
+    let reloaded = load_native_cached(&cwd, &env);
+    assert!(!Arc::ptr_eq(&first, &reloaded));
+    assert_fresh(&reloaded, &cwd, &env);
+    assert_eq!(reloaded.view["disabled_skills"], json!(["y"]));
+}
+
 #[test]
 fn load_native_cached_reloads_a_created_layer() {
     let t = Tree::new();

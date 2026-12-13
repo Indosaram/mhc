@@ -135,9 +135,26 @@ pub fn load_native(cwd: &Path, env: &Env) -> LoadResult {
     )
 }
 
-/// Modification time, length and permissions of a config file, `None` when it is absent. A file
-/// whose time the platform cannot give counts as modified now, which keeps it out of the cache.
-type FileStamp = Option<(SystemTime, u64, Permissions)>;
+/// Modification time, length, permissions and [identity](file_identity) of a config file, `None`
+/// when it is absent. A file whose time the platform cannot give counts as modified now, which
+/// keeps it out of the cache.
+type FileStamp = Option<(SystemTime, u64, Permissions, FileIdentity)>;
+
+/// On unix the device, inode and status-change time of a config file: a replacement that keeps the
+/// old length and modification time (`cp -p`, `rsync -a`, a restore, a re-pointed symlink) still
+/// changes one of them.
+#[cfg(unix)]
+type FileIdentity = (u64, u64, i64, i64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[cfg(unix)]
+fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+}
+#[cfg(not(unix))]
+fn file_identity(_meta: &std::fs::Metadata) -> FileIdentity {}
 
 /// A config file younger than this can change again without its stamp changing (coarse file times).
 const RACY_WINDOW: Duration = Duration::from_secs(2);
@@ -160,7 +177,12 @@ impl LoadStamp {
             .map(|candidate| {
                 let stamp = std::fs::metadata(&candidate.path).ok().map(|meta| {
                     let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
-                    (modified, meta.len(), meta.permissions())
+                    (
+                        modified,
+                        meta.len(),
+                        meta.permissions(),
+                        file_identity(&meta),
+                    )
                 });
                 (candidate.path, stamp)
             })
@@ -175,7 +197,7 @@ impl LoadStamp {
     /// Whether every file is old enough that a later change shows in its stamp.
     fn settled(&self, now: SystemTime) -> bool {
         self.files.iter().all(|(_, stamp)| {
-            stamp.as_ref().is_none_or(|(modified, _, _)| {
+            stamp.as_ref().is_none_or(|(modified, _, _, _)| {
                 now.duration_since(*modified)
                     .is_ok_and(|age| age >= RACY_WINDOW)
             })
