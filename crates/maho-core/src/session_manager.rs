@@ -3587,6 +3587,35 @@ impl SessionManager {
         }
     }
 
+    /// `for_each_entry` newest first, until `visit` returns `Break`: the same source (the session
+    /// file when the mirror is trimmed, else the mirror) walked backwards, materializing only the
+    /// entries visited.
+    pub fn for_each_entry_rev(
+        &self,
+        keep: &dyn Fn(&Value) -> bool,
+        visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+    ) {
+        if self.mirror_trimmed && self.session_file.is_some() {
+            for entry in self.load_full_history_entries().iter().rev() {
+                if entry_type(entry) != "session"
+                    && keep(entry)
+                    && visit(self.resident_store.materialize(entry)).is_break()
+                {
+                    return;
+                }
+            }
+            return;
+        }
+        for entry in self.file_entries.iter().rev() {
+            if entry_type(entry) != "session"
+                && keep(entry)
+                && visit(self.materialize_entry(entry)).is_break()
+            {
+                return;
+            }
+        }
+    }
+
     /// The entries of `entries()` whose `type` is one of `kinds`, in order. Bookkeeping readers
     /// (custom records, delivered notices) get them without materializing the rest of the history.
     pub fn entries_of_types(&self, kinds: &[&str]) -> Vec<Value> {
@@ -7377,6 +7406,83 @@ mod tests {
         );
         check(&reopened);
         reopened.append_custom(kind, Some(json!({ "n": 1 })));
+        check(&reopened);
+    }
+
+    #[test]
+    fn for_each_entry_rev_is_the_reversed_forward_scan() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        // The reference is `for_each_entry` reversed, cut where `visit` breaks.
+        let check = |manager: &SessionManager| {
+            let keeps: [&dyn Fn(&Value) -> bool; 3] = [
+                &|_: &Value| true,
+                &|entry: &Value| entry_type(entry) == "message",
+                &|entry: &Value| entry_type(entry) == "custom",
+            ];
+            for (index, keep) in keeps.into_iter().enumerate() {
+                let mut forward = Vec::new();
+                manager.for_each_entry(keep, &mut |entry| forward.push(entry));
+                forward.reverse();
+                for stop in [1, 2, 5, usize::MAX] {
+                    let mut visited = Vec::new();
+                    manager.for_each_entry_rev(keep, &mut |entry| {
+                        visited.push(entry);
+                        if visited.len() == stop {
+                            std::ops::ControlFlow::Break(())
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    });
+                    assert_eq!(
+                        visited,
+                        forward[..stop.min(forward.len())].to_vec(),
+                        "keep {index} stop {stop}"
+                    );
+                }
+            }
+        };
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        check(&manager);
+        let user =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let user_id = user["id"].as_str().expect("user id").to_owned();
+        manager.append_message(json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "a".repeat(64 * 1024) }],
+            "provider": "p",
+            "model": "m"
+        }));
+        manager.append_custom("note", Some(json!({ "big": "x".repeat(64 * 1024) })));
+        check(&manager);
+        // A branch off an older entry: the walk spans the whole history, not the current branch.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        manager.append_custom("note", Some(json!({ "n": 2 })));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
+        check(&manager);
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 3 }));
+        manager.resident_store.spill_resident();
+        check(&manager);
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        assert!(!reopened.mirror_trimmed);
+        check(&reopened);
+        let kept =
+            reopened.append_message(json!({ "role": "user", "content": "again", "timestamp": 4 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        reopened.append_compaction("digest", &kept_id, 10, None, None, None);
+        assert!(
+            reopened.mirror_trimmed,
+            "compaction trims the reopened mirror"
+        );
         check(&reopened);
     }
 

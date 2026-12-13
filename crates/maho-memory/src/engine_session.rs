@@ -108,14 +108,29 @@ pub fn entry_value(entry: maho_ext_api::SessionEntry) -> Value {
     data
 }
 
-/// A test session whose `for_each_entry_where` gives `keep` each entry's resident form, in which
-/// every string of 64 bytes or more is a resident token, so a filter that reads more than the short
-/// identifying fields changes the result. `get_entries` is the whole history (every branch).
+/// A test session whose `for_each_entry_where` and `for_each_entry_rev_where` give `keep` each
+/// entry's resident form, in which every string of 64 bytes or more is a resident token, so a filter
+/// that reads more than the short identifying fields changes the result. `get_entries` is the whole
+/// history (every branch); `materialized` counts the entries the two visitors handed out.
 #[cfg(test)]
-pub(crate) struct ResidentHistory(pub(crate) Vec<Value>);
+pub(crate) struct ResidentHistory {
+    history: Vec<Value>,
+    pub(crate) materialized: std::sync::atomic::AtomicUsize,
+}
 
 #[cfg(test)]
 impl ResidentHistory {
+    pub(crate) fn new(history: Vec<Value>) -> Self {
+        Self {
+            history,
+            materialized: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn visited(&self, value: &Value) -> maho_ext_api::SessionEntry {
+        self.materialized.fetch_add(1, Ordering::Relaxed);
+        Self::entry(value)
+    }
     fn resident(value: &Value) -> Value {
         match value {
             Value::String(text) if text.len() >= 64 => Value::String(format!(
@@ -159,16 +174,27 @@ impl maho_ext_api::ToolSessionManager for ResidentHistory {
 #[cfg(test)]
 impl maho_ext_api::SessionManager for ResidentHistory {
     fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
-        self.0.iter().map(Self::entry).collect()
+        self.history.iter().map(Self::entry).collect()
     }
     fn for_each_entry_where(
         &self,
         keep: &maho_ext_api::SessionEntryFilter<'_>,
         visit: &mut dyn FnMut(maho_ext_api::SessionEntry),
     ) {
-        for value in &self.0 {
+        for value in &self.history {
             if keep(&Self::resident(value)) {
-                visit(Self::entry(value));
+                visit(self.visited(value));
+            }
+        }
+    }
+    fn for_each_entry_rev_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut maho_ext_api::SessionEntryRevVisit<'_>,
+    ) {
+        for value in self.history.iter().rev() {
+            if keep(&Self::resident(value)) && visit(self.visited(value)).is_break() {
+                return;
             }
         }
     }

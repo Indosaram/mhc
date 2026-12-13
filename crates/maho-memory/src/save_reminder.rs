@@ -336,7 +336,7 @@ mod tests {
             ],
         ];
         for history in histories {
-            let session = crate::engine_session::ResidentHistory(history);
+            let session = crate::engine_session::ResidentHistory::new(history);
             let all: Vec<Value> = session
                 .get_entries()
                 .into_iter()

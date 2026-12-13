@@ -720,23 +720,27 @@ pub fn activity_lines(entries: &[Value]) -> Vec<String> {
 
 /// The session entries whose `activity_lines` are the newest `ACTIVITY_MAX` lines of the whole
 /// history (every branch, append order), oldest first: all the `recent_activity` tool can return.
-/// Only a `message` entry of the user or the assistant with text makes a line, and it makes one,
-/// so these lines are the tail of `activity_lines` of every entry.
+/// `activity_lines` maps each entry on its own (no state carried between entries), and only a
+/// `message` entry of the user or the assistant with non-blank text makes a line, exactly one; so
+/// the newest `ACTIVITY_MAX` such entries, in history order, make the last lines of every entry.
 // PERF-DIVERGENCE(memory-surface.md §6.3): the wake copied the whole history (`get_entries`);
-// this materializes only user and assistant messages and keeps the newest that make a line.
+// this walks it newest first and materializes user and assistant messages only until it has the
+// newest `ACTIVITY_MAX` that make a line.
 pub fn activity_entries(session: &dyn maho_ext_api::SessionManager) -> Vec<Value> {
-    let mut newest = VecDeque::with_capacity(ACTIVITY_MAX);
-    session.for_each_entry_where(&is_activity_message, &mut |entry| {
+    let mut newest = Vec::with_capacity(ACTIVITY_MAX);
+    session.for_each_entry_rev_where(&is_activity_message, &mut |entry| {
         let entry = crate::engine_session::entry_value(entry);
-        if crate::engine::conversation_turns(std::slice::from_ref(&entry)).is_empty() {
-            return;
+        if !crate::engine::conversation_turns(std::slice::from_ref(&entry)).is_empty() {
+            newest.push(entry);
         }
         if newest.len() == ACTIVITY_MAX {
-            newest.pop_front();
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
         }
-        newest.push_back(entry);
     });
-    newest.into()
+    newest.reverse();
+    newest
 }
 
 /// Whether an entry, in its resident form, may make an activity line. It reads only the short
@@ -1839,13 +1843,14 @@ mod tests {
                         {"type": "text", "text": format!("done {turn} {long}")}]}}));
             }
         }
-        crate::engine_session::ResidentHistory(history)
+        crate::engine_session::ResidentHistory::new(history)
     }
 
     #[test]
     fn activity_entries_give_the_newest_lines_of_the_whole_history() {
         use maho_ext_api::SessionManager;
-        for turns in [0, 3, 24, 60] {
+        use std::sync::atomic::Ordering;
+        for turns in [0, 3, 24, 60, 200] {
             let session = activity_history(turns);
             let all: Vec<Value> = session
                 .get_entries()
@@ -1855,9 +1860,26 @@ mod tests {
             let old = activity_lines(&all);
             let new = activity_lines(&activity_entries(&session));
             assert_eq!(new, old[old.len().saturating_sub(ACTIVITY_MAX)..].to_vec());
-            if turns == 60 {
+            // The walk stops at the oldest of the newest `ACTIVITY_MAX` entries that make a line.
+            let makes_line =
+                |entry: &Value| !activity_lines(std::slice::from_ref(entry)).is_empty();
+            let mut lines = 0;
+            let candidates = all.iter().filter(|entry| is_activity_message(entry));
+            let walked = all
+                .iter()
+                .rev()
+                .filter(|entry| is_activity_message(entry))
+                .take_while(|entry| {
+                    let more = lines < ACTIVITY_MAX;
+                    lines += usize::from(makes_line(*entry));
+                    more
+                })
+                .count();
+            assert_eq!(session.materialized.load(Ordering::Relaxed), walked);
+            if turns >= 60 {
                 assert!(old.len() > ACTIVITY_MAX);
                 assert_eq!(new.len(), ACTIVITY_MAX);
+                assert!(walked < candidates.count());
             }
         }
     }

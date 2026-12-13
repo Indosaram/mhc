@@ -2096,6 +2096,18 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             });
         }
     }
+    fn for_each_entry_rev_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut maho_ext_api::SessionEntryRevVisit<'_>,
+    ) {
+        if let Some(inner) = self.session.upgrade() {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .for_each_entry_rev(keep, &mut |entry| visit(session_entry_from_value(entry)));
+            });
+        }
+    }
     fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
         self.session.upgrade().map_or_else(Vec::new, |inner| {
             AgentSession { inner }.with_session_manager(|manager| {

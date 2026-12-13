@@ -522,6 +522,22 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_latest_branch_entry_of_kind(kind)
     }
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        self.active();
+        self.session.for_each_entry_where(keep, visit);
+    }
+    fn for_each_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut SessionEntryRevVisit<'_>,
+    ) {
+        self.active();
+        self.session.for_each_entry_rev_where(keep, visit);
+    }
     fn get_leaf_id(&self) -> Option<String> {
         self.active();
         self.session.get_leaf_id()

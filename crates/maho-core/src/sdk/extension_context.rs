@@ -83,6 +83,17 @@ impl SessionManager for SessionView {
             });
         }
     }
+    fn for_each_entry_rev_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut SessionEntryRevVisit<'_>,
+    ) {
+        if let Some(session) = (self.session)() {
+            session.with_session_manager(|manager| {
+                manager.for_each_entry_rev(keep, &mut |value| visit(entry(value)));
+            });
+        }
+    }
     fn get_branch(&self) -> Vec<SessionEntry> {
         (self.session)().map_or_else(Vec::new, |session| {
             session.with_session_manager(|manager| {
