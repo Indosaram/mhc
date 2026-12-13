@@ -1,6 +1,6 @@
 use super::{
     constants::*,
-    scanner::{ScannedFile, scan_rule_files},
+    scanner::{ScannedFile, scan_rule_tree},
     types::RuleCandidate,
 };
 use std::{
@@ -34,6 +34,8 @@ pub fn is_hephaestus_candidate_enabled(relative_path: &str, model: Option<&str>)
 pub struct RuleDiscoveryCache {
     pub scanned_rule_files: BTreeMap<PathBuf, Vec<ScannedFile>>,
     pub single_file_info: BTreeMap<PathBuf, Option<PathBuf>>,
+    /// What the scans depended on besides the files they returned (see `scan_rule_tree`).
+    pub scanned_paths: BTreeSet<PathBuf>,
 }
 
 pub struct FinderOptions<'a> {
@@ -189,7 +191,11 @@ fn add_directory(
     let files = cache
         .scanned_rule_files
         .entry(directory.to_path_buf())
-        .or_insert_with(|| scan_rule_files(directory, None, None));
+        .or_insert_with(|| {
+            let (files, read) = scan_rule_tree(directory, None, None);
+            cache.scanned_paths.extend(read);
+            files
+        });
     for file in files {
         output.push(candidate(
             &file.path,
