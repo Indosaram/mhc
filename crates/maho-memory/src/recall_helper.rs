@@ -1871,7 +1871,7 @@ mod tests {
                 .filter(|entry| is_activity_message(entry))
                 .take_while(|entry| {
                     let more = lines < ACTIVITY_MAX;
-                    lines += usize::from(makes_line(*entry));
+                    lines += usize::from(makes_line(entry));
                     more
                 })
                 .count();

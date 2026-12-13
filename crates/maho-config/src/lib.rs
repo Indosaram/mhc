@@ -33,6 +33,7 @@ pub use env::{
 pub use fs::{ConfigFs, RealFs};
 pub use load::{
     Harness, Layer, LoadOptions, LoadResult, SourceRecord, load, load_native, load_native_cached,
+    load_native_cached_at,
 };
 pub use migrate::plans::{StartupMigration, run_startup_migration, startup_migration_plans};
 pub use migrate::{

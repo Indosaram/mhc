@@ -156,6 +156,25 @@ fn file_identity(meta: &std::fs::Metadata) -> FileIdentity {
 #[cfg(not(unix))]
 fn file_identity(_meta: &std::fs::Metadata) -> FileIdentity {}
 
+/// The newest of the modification time and (on unix) the status-change time: a file is settled
+/// only once both are older than [`RACY_WINDOW`], since either can stay put across a change made
+/// within the file system's time granularity.
+#[cfg(unix)]
+fn last_change(modified: SystemTime, identity: &FileIdentity) -> SystemTime {
+    let (_, _, secs, nanos) = *identity;
+    let changed = u64::try_from(secs)
+        .ok()
+        .zip(u32::try_from(nanos).ok())
+        .map_or(SystemTime::now(), |(secs, nanos)| {
+            SystemTime::UNIX_EPOCH + Duration::new(secs, nanos)
+        });
+    modified.max(changed)
+}
+#[cfg(not(unix))]
+fn last_change(modified: SystemTime, _identity: &FileIdentity) -> SystemTime {
+    modified
+}
+
 /// A config file younger than this can change again without its stamp changing (coarse file times).
 const RACY_WINDOW: Duration = Duration::from_secs(2);
 
@@ -197,8 +216,8 @@ impl LoadStamp {
     /// Whether every file is old enough that a later change shows in its stamp.
     fn settled(&self, now: SystemTime) -> bool {
         self.files.iter().all(|(_, stamp)| {
-            stamp.as_ref().is_none_or(|(modified, _, _, _)| {
-                now.duration_since(*modified)
+            stamp.as_ref().is_none_or(|(modified, _, _, identity)| {
+                now.duration_since(last_change(*modified, identity))
                     .is_ok_and(|age| age >= RACY_WINDOW)
             })
         })
@@ -224,8 +243,16 @@ static LOADED: LazyLock<Loaded> = LazyLock::new(Default::default);
 // PERF-DIVERGENCE(docs/cleanroom/specs/config.md §4): every caller reads and parses each
 // layer; this port re-runs the path walk and stats every candidate (an absent one included), and
 // reuses the previous load of `cwd` while the environment, account home, candidate list and each
-// file's time, length and permissions match (never for a file written in the last 2 s).
+// file's time, length, permissions and (unix) inode and status-change time match (never for a
+// file modified or changed in the last 2 s).
 pub fn load_native_cached(cwd: &Path, env: &Env) -> Arc<LoadResult> {
+    load_native_cached_at(cwd, env, SystemTime::now())
+}
+
+/// [`load_native_cached`] judging whether the files are settled at `now` (tests pass a later
+/// time so files they just wrote can be cached).
+#[doc(hidden)]
+pub fn load_native_cached_at(cwd: &Path, env: &Env, now: SystemTime) -> Arc<LoadResult> {
     // Stamped before the read: a file that changes meanwhile only costs one more load.
     let stamp = LoadStamp::of(cwd, env);
     let cached = LOADED
@@ -238,7 +265,7 @@ pub fn load_native_cached(cwd: &Path, env: &Env) -> Arc<LoadResult> {
         return loaded;
     }
     let loaded = Arc::new(load_native(cwd, env));
-    if stamp.settled(SystemTime::now()) && stamp.describes(&loaded) {
+    if stamp.settled(now) && stamp.describes(&loaded) {
         LOADED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
