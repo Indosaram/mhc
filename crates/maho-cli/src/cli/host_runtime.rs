@@ -797,9 +797,12 @@ pub async fn mount_agent_session_runtime(
         extension_ui,
         tool_runtime,
     } = request;
+    // PERF-DIVERGENCE(core/agent-session-runtime.ts): upstream hands the role policy `getEntries()`; every
+    // policy reader goes through `custom_data` (`type == "custom"` only), so this reads only the `custom`
+    // entries, in the same order, instead of materializing the whole history on each open.
     let recorded_entries = session_manager
         .as_ref()
-        .map(|manager| manager.entries())
+        .map(|manager| manager.entries_of_types(&["custom"]))
         .unwrap_or_default();
     let resolved_policy =
         super::session_role_policy::resolve(&session_profile.session_context, &recorded_entries)?;
@@ -1018,7 +1021,7 @@ pub async fn mount_agent_session_runtime(
     }
     let entries_after = created
         .session
-        .with_session_manager(|manager| manager.entries());
+        .with_session_manager(|manager| manager.entries_of_types(&["custom"]));
     // A restricted role needs the memory binding that carries it; a mnemopi-only setup (memory on,
     // git engine off) has no binding to write and is served by the exclusions alone.
     if role_policy.role_restricted()

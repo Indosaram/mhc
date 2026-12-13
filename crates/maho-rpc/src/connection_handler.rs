@@ -1700,10 +1700,22 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::GetMedia{tool_call_id,content_index}=>{
             let index=if content_index.is_finite()&&content_index.fract()==0.0&&*content_index>=0.0{*content_index as usize}else{usize::MAX};
             // Durable session entries first (they survive compaction of the live window), then live messages.
-            let durable=session.with_session_manager(|manager|manager.entries()).into_iter().find_map(|entry|{
-                let message=(entry["type"]=="message").then_some(&entry["message"])?;
-                (message["role"]=="toolResult"&&message["toolCallId"].as_str()==Some(tool_call_id.as_str())).then_some(())?;
-                message["content"].get(index).filter(|block|block["type"]=="image").cloned()
+            // PERF-DIVERGENCE(connection-handler.ts): upstream searches `getEntries()`; this walks the same entries
+            // forward and materializes only tool results whose resident `toolCallId` matches (or is a resident
+            // token, compared once materialized), keeping the first image hit, as the forward `find`.
+            let durable=session.with_session_manager(|manager|{
+                let mut found=None;
+                manager.for_each_entry(&|entry|{
+                    let message=&entry["message"];
+                    entry["type"]=="message"&&message["role"]=="toolResult"&&message["toolCallId"].as_str().is_some_and(|id|id==tool_call_id.as_str()||id.starts_with(maho_ext_api::RESIDENT_STRING_PREFIX))
+                },&mut |entry|{
+                    if found.is_some(){return;}
+                    let message=&entry["message"];
+                    if message["toolCallId"].as_str()==Some(tool_call_id.as_str()){
+                        found=message["content"].get(index).filter(|block|block["type"]=="image").cloned();
+                    }
+                });
+                found
             });
             let content=durable.or_else(||session.messages().into_iter().find_map(|message|{
                 let result=message.as_tool_result()?;
@@ -4264,6 +4276,59 @@ mod new_session_tests {
         .unwrap();
         assert_eq!(response["success"], true);
         assert_eq!(response["data"]["content"]["data"], "AAAA");
+    }
+    /// The durable lookup keeps the first tool result (in entry order) whose block at the index is an
+    /// image, on a reopened file-backed session (where a long id can load as a resident token).
+    #[tokio::test]
+    async fn get_media_takes_the_first_durable_image_match() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let long_id = "L".repeat(2048);
+        let result = |id: &str, second: serde_json::Value| serde_json::json!({"role":"toolResult","toolCallId":id,"toolName":"read","content":[{"type":"text","text":"x"},second],"isError":false,"timestamp":0});
+        let image =
+            |data: &str| serde_json::json!({"type":"image","data":data,"mimeType":"image/png"});
+        let mut writer = maho_core::session_manager::SessionManager::create(&dir, Some(&dir), None);
+        writer.append_message(serde_json::json!({"role":"user","content":"hi","timestamp":0}));
+        writer.append_message(result(
+            "dup",
+            serde_json::json!({"type":"text","text":"no image"}),
+        ));
+        writer.append_message(result("dup", image("SECOND")));
+        writer.append_message(result("dup", image("THIRD")));
+        writer.append_message(result(long_id.as_str(), image("LONG")));
+        writer.append_message(
+            serde_json::json!({"role":"assistant","content":[],"provider":"p","model":"m"}),
+        );
+        let path = writer.session_file().expect("session file").to_owned();
+        drop(writer);
+        let manager =
+            maho_core::session_manager::SessionManager::open(&path, Some(&dir), None, None)
+                .expect("reopen");
+        let session = session_with(manager);
+        let get_media = |id: String, index: u32| {
+            let session = session.clone();
+            async move {
+                let command = serde_json::from_value(
+                    serde_json::json!({"type":"get_media","toolCallId":id,"contentIndex":index}),
+                )
+                .expect("command");
+                serde_json::to_value(
+                    handle_session_command(&session, &command)
+                        .await
+                        .expect("response"),
+                )
+                .expect("json")
+            }
+        };
+        let first = get_media("dup".into(), 1).await;
+        assert_eq!(first["success"], true);
+        assert_eq!(first["data"]["content"]["data"], "SECOND");
+        let long = get_media(long_id, 1).await;
+        assert_eq!(long["success"], true);
+        assert_eq!(long["data"]["content"]["data"], "LONG");
+        let text = get_media("dup".into(), 0).await;
+        assert_eq!(text["success"], false);
+        assert_eq!(text["error"], "media_not_found");
     }
     #[tokio::test]
     async fn routed_bash_brackets_with_start_and_end_events() {
