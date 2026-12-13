@@ -506,9 +506,48 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_entries()
     }
+    // PERF-DIVERGENCE(runner.ts): upstream's `runner.sessionManager` is the host session object
+    // itself; this adapter forwards every overridable read so the host's cheap answers are used
+    // instead of the trait defaults that copy `get_entries()` / `get_branch()`.
+    fn get_entries_of_kinds(&self, kinds: &[&str]) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_entries_of_kinds(kinds)
+    }
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        self.active();
+        self.session.find_latest_custom_data(custom_type, pick)
+    }
+    fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
+        self.active();
+        self.session.for_each_entry(visit);
+    }
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.active();
+        self.session.build_context_messages()
+    }
     fn get_branch(&self) -> Vec<SessionEntry> {
         self.active();
         self.session.get_branch()
+    }
+    fn has_entry(&self, id: &str) -> bool {
+        self.active();
+        self.session.has_entry(id)
+    }
+    fn reduce_history(
+        &self,
+        initial: JsonValue,
+        reduce: &mut dyn FnMut(JsonValue, &SessionEntry) -> JsonValue,
+    ) -> JsonValue {
+        self.active();
+        self.session.reduce_history(initial, reduce)
+    }
+    fn get_usage_totals(&self) -> Option<JsonValue> {
+        self.active();
+        self.session.get_usage_totals()
     }
     fn get_branch_tail(
         &self,
@@ -529,6 +568,14 @@ impl SessionManager for ContextSessionManager {
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         self.active();
         self.session.get_latest_branch_entry_of_kind(kind)
+    }
+    fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&JsonValue)) {
+        self.active();
+        self.session.visit_branch_unmaterialized(visit);
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.active();
+        self.session.get_context_agent_messages()
     }
     fn for_each_entry_where(
         &self,
