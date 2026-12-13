@@ -752,7 +752,7 @@ pub async fn run_detached(
         store,
         config,
         &session,
-        &entries,
+        entries,
         model,
         "shutdown",
         DETACHED_LOCK_WAIT,
@@ -784,26 +784,38 @@ impl FactsOutcome {
     }
 }
 
-/// One extraction for `session` (§7.2-§7.4).
-pub async fn extract(
+/// What an extraction read before its model call. `_running` is the facts-runs lock, held from
+/// before the reads until the writes after the call are done.
+struct Prepared {
+    _running: crate::engine::WriterGuard,
+    turns: Vec<crate::engine::Turn>,
+    last_id: String,
+    limits: Option<crate::agreements::AgentLimits>,
+    known: Option<crate::agreements::Agreements>,
+    batch_id: String,
+}
+
+/// The reads before the model call: the facts-runs lock, the backoff check, the pending turns and
+/// the prompt. `Err` is the outcome when the extraction does not run.
+fn prepare(
     store: &MemoryStore,
     config: &EngineConfig,
     session: &str,
     entries: &[Value],
-    model: &dyn TextModel,
-    trigger: &str,
     lock_wait: Duration,
-) -> FactsOutcome {
+) -> Result<(Prepared, String, String), FactsOutcome> {
     let lock = crate::locks::facts_runs_lock_path(&store.paths.locks);
-    let Ok(_running) = crate::engine::acquire_lock(&lock, "memory-facts-run", lock_wait) else {
-        return FactsOutcome::Skipped("another facts extraction is running".to_owned());
+    let Ok(running) = crate::engine::acquire_lock(&lock, "memory-facts-run", lock_wait) else {
+        return Err(FactsOutcome::Skipped(
+            "another facts extraction is running".to_owned(),
+        ));
     };
     let now = now_iso();
     if let Some(reason) = blocked(store, session, &now) {
-        return FactsOutcome::Skipped(reason);
+        return Err(FactsOutcome::Skipped(reason));
     }
     let Some((turns, last_id)) = pending_turns(store, session, entries) else {
-        return FactsOutcome::Skipped("no new conversation".to_owned());
+        return Err(FactsOutcome::Skipped("no new conversation".to_owned()));
     };
     let suppressions = match crate::owner_requests::Suppressions::load(store) {
         Ok(suppressions) => suppressions,
@@ -811,7 +823,9 @@ pub async fn extract(
             crate::engine::warn(&format!(
                 "memory facts: skipped, the owner suppressions cannot be read: {error}"
             ));
-            return FactsOutcome::Skipped("the owner suppressions cannot be read".to_owned());
+            return Err(FactsOutcome::Skipped(
+                "the owner suppressions cannot be read".to_owned(),
+            ));
         }
     };
     let limits = agreement_limits(config);
@@ -835,9 +849,39 @@ pub async fn extract(
             ),
         ),
     };
-    let reply = tokio::time::timeout(MODEL_TIMEOUT, model.complete(system, user))
-        .await
-        .unwrap_or_else(|_| Err("the extraction model did not answer within 120s".to_owned()));
+    Ok((
+        Prepared {
+            _running: running,
+            turns,
+            last_id,
+            limits,
+            known,
+            batch_id,
+        },
+        system,
+        user,
+    ))
+}
+
+/// The writes after the model call: the records under the writer lock, the watermark, the failure
+/// file and the receipts; the facts-runs lock in `prepared` is released last.
+fn finish(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    entry_count: usize,
+    trigger: &str,
+    prepared: Prepared,
+    reply: Result<String, String>,
+) -> FactsOutcome {
+    let Prepared {
+        _running,
+        turns,
+        last_id,
+        limits,
+        known,
+        batch_id,
+    } = prepared;
     let mut agreement_notes = Vec::new();
     let reply = reply.map(|reply| {
         let (facts, lines) = crate::facts_extraction::split_agreement_lines(&reply);
@@ -928,7 +972,7 @@ pub async fn extract(
                             session.to_owned(),
                             ConsumedMark {
                                 end_message_id: last_id,
-                                end_snapshot_line: entries.len(),
+                                end_snapshot_line: entry_count,
                                 consumed_at: now_iso(),
                             },
                         );
@@ -984,6 +1028,62 @@ pub async fn extract(
         );
     }
     outcome
+}
+
+/// Run `work` on tokio's blocking pool and hand back its result, re-raising a panic as the inline
+/// call would have.
+async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// One extraction for `session` (§7.2-§7.4).
+pub async fn extract(
+    store: &MemoryStore,
+    config: &EngineConfig,
+    session: &str,
+    entries: Vec<Value>,
+    model: &dyn TextModel,
+    trigger: &str,
+    lock_wait: Duration,
+) -> FactsOutcome {
+    // PERF-DIVERGENCE(memory-engine.md §7.2-§7.4): the spec runs the extraction as one call on the
+    // event loop; here the lock waits, file reads, git and writes before and after the model call
+    // run on tokio's blocking pool, so the current-thread runtime keeps drawing the TUI while the
+    // settle extraction works. The facts-runs lock is still taken first, held across the model
+    // call, and released after the receipts; the writer lock is still taken only after the call.
+    let entry_count = entries.len();
+    let prepared = {
+        let (store, config, session) = (store.clone(), config.clone(), session.to_owned());
+        off_runtime(move || prepare(&store, &config, &session, &entries, lock_wait)).await
+    };
+    let (prepared, system, user) = match prepared {
+        Ok(prepared) => prepared,
+        Err(outcome) => return outcome,
+    };
+    let reply = tokio::time::timeout(MODEL_TIMEOUT, model.complete(system, user))
+        .await
+        .unwrap_or_else(|_| Err("the extraction model did not answer within 120s".to_owned()));
+    let (store, config, session, trigger) = (
+        store.clone(),
+        config.clone(),
+        session.to_owned(),
+        trigger.to_owned(),
+    );
+    off_runtime(move || {
+        finish(
+            &store,
+            &config,
+            &session,
+            entry_count,
+            &trigger,
+            prepared,
+            reply,
+        )
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1053,7 +1153,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "session-abcdef123",
-            &conversation(),
+            conversation(),
             &Fixed(reply.to_owned()),
             "settle",
             Duration::ZERO,
@@ -1082,7 +1182,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "session-abcdef123",
-            &conversation(),
+            conversation(),
             &Fixed(reply.to_owned()),
             "settle",
             Duration::ZERO,
@@ -1194,7 +1294,7 @@ mod tests {
             store,
             config,
             session,
-            &conversation(),
+            conversation(),
             model,
             "settle",
             Duration::ZERO,
@@ -1302,7 +1402,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "s2",
-            &conversation(),
+            conversation(),
             &Fixed("not json at all".to_owned()),
             "settle",
             Duration::ZERO,
@@ -1335,7 +1435,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "session-o8-first",
-            &conversation(),
+            conversation(),
             &Fixed(reply.to_owned()),
             "settle",
             Duration::ZERO,
@@ -1364,7 +1464,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "session-o8-second",
-            &conversation(),
+            conversation(),
             &Fixed(later.to_owned()),
             "settle",
             Duration::ZERO,
@@ -1377,6 +1477,41 @@ mod tests {
         );
     }
 
+    /// Answers with no facts, after checking that the facts-runs lock is held during the call.
+    struct HeldRunLock(std::path::PathBuf);
+
+    impl TextModel for HeldRunLock {
+        fn complete(&self, _system: String, _user: String) -> ModelFuture {
+            let held = crate::engine::acquire_lock(&self.0, "probe", Duration::ZERO).is_err();
+            Box::pin(async move {
+                if held {
+                    Ok(String::new())
+                } else {
+                    Err("the facts-runs lock was free during the model call".to_owned())
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_facts_runs_lock_is_held_across_the_model_call_and_released_after() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let lock = crate::locks::facts_runs_lock_path(&store.paths.locks);
+        let outcome = extract(
+            &store,
+            &EngineConfig::default(),
+            "s-lock",
+            conversation(),
+            &HeldRunLock(lock.clone()),
+            "settle",
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(outcome, FactsOutcome::NoFacts);
+        assert!(crate::engine::acquire_lock(&lock, "probe", Duration::ZERO).is_ok());
+    }
+
     #[tokio::test]
     async fn person_records_are_dropped_while_people_are_off() {
         let dir = tempfile::tempdir().expect("dir");
@@ -1386,7 +1521,7 @@ mod tests {
             &store,
             &EngineConfig::default(),
             "s3",
-            &conversation(),
+            conversation(),
             &Fixed(reply.to_owned()),
             "settle",
             Duration::ZERO,
@@ -1408,7 +1543,7 @@ mod tests {
             &store,
             &config,
             "s4",
-            &conversation(),
+            conversation(),
             &Fixed(reply.to_owned()),
             "settle",
             Duration::ZERO,

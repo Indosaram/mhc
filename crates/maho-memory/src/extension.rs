@@ -1827,10 +1827,15 @@ pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDe
                     let (store, _) = engine.store_for(&session).ok_or_else(|| {
                         ToolError::Message("Persistent memory is not available.".into())
                     })?;
-                    Ok(text_result(
-                        engine_tools::search(&store, &query, limit),
-                        json!({}),
-                    ))
+                    // PERF-DIVERGENCE(memory-engine.md §5.2): the spec searches inline in the tool
+                    // call; the working-tree walk and file reads run on tokio's blocking pool so
+                    // the current-thread runtime keeps drawing the TUI meanwhile.
+                    let found = crate::engine::off_worker(move || {
+                        engine_tools::search(&store, &query, limit)
+                    })
+                    .await
+                    .map_err(ToolError::Message)?;
+                    Ok(text_result(found, json!({})))
                 })
             }),
         );
