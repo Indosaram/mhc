@@ -1098,6 +1098,129 @@ struct ContextUsageCacheKey {
     last_fingerprint: String,
 }
 
+/// What `estimate_context_tokens` reads from a transcript beyond roles and stop reasons: the newest
+/// counted assistant usage, and the counted messages after it, which are the only ones estimated.
+struct ContextTokenTail {
+    usage_tokens: u64,
+    trailing: Vec<AgentMessage>,
+}
+
+/// `estimate_context_tokens` up to the per-message estimates, on the typed transcript.
+fn context_token_tail(messages: &[AgentMessage]) -> ContextTokenTail {
+    let counted = counted_agent_message_mask(messages);
+    let last_usage = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(index, _)| counted[*index])
+        .find_map(|(index, message)| {
+            assistant_context_tokens(message).map(|tokens| (index, tokens))
+        });
+    let start = last_usage.map_or(0, |(index, _)| index + 1);
+    let trailing = messages
+        .iter()
+        .enumerate()
+        .skip(start)
+        .filter(|(index, _)| counted[*index])
+        .map(|(_, message)| message.clone())
+        .collect();
+    ContextTokenTail {
+        usage_tokens: last_usage.map_or(0, |(_, tokens)| tokens),
+        trailing,
+    }
+}
+
+fn is_failed_assistant_turn(assistant: &AssistantMessage) -> bool {
+    matches!(
+        assistant.stop_reason,
+        StopReason::Error | StopReason::Aborted
+    )
+}
+
+/// `compaction::counted_message_mask` on the typed transcript: a failed assistant turn is not
+/// counted, nor a tool result whose call only failed turns declared.
+fn counted_agent_message_mask(messages: &[AgentMessage]) -> Vec<bool> {
+    let mut kept_call_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut failed_call_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for assistant in messages.iter().filter_map(AgentMessage::as_assistant) {
+        let declared = if is_failed_assistant_turn(assistant) {
+            &mut failed_call_ids
+        } else {
+            &mut kept_call_ids
+        };
+        for block in &assistant.content {
+            if let maho_ai::types::ContentBlock::ToolCall(call) = block {
+                declared.insert(call.id.as_str());
+            }
+        }
+    }
+    for id in &kept_call_ids {
+        failed_call_ids.remove(id);
+    }
+    messages
+        .iter()
+        .map(|message| {
+            if let Some(assistant) = message.as_assistant() {
+                !is_failed_assistant_turn(assistant)
+            } else if let Some(result) = message.as_tool_result() {
+                !failed_call_ids.contains(result.tool_call_id.as_str())
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+/// `calculate_context_tokens(get_assistant_usage(message))` without serializing the message: the
+/// stop reason is checked on the typed value, and the usage goes through the same JSON parse.
+fn assistant_context_tokens(message: &AgentMessage) -> Option<u64> {
+    let assistant = message.as_assistant()?;
+    if is_failed_assistant_turn(assistant) {
+        return None;
+    }
+    let usage = serde_json::to_value(assistant.usage).ok()?;
+    let usage = crate::compaction::get_assistant_usage(&json!({
+        "role": "assistant",
+        "usage": usage,
+    }))?;
+    Some(crate::compaction::calculate_context_tokens(&usage))
+}
+
+/// A tokenized copy of the runtime transcript, valid only while the agent transcript is still at
+/// `revision`. The fingerprints are those of its newest message before and after tokenizing.
+struct IdleRelease {
+    revision: u64,
+    messages: Vec<AgentMessage>,
+    fingerprint_before: String,
+    fingerprint_after: String,
+}
+
+/// One message of `materialize_resident_messages`: its resident tokens hydrated through a JSON
+/// round trip, or the message unchanged when that round trip fails.
+fn materialize_resident_message(
+    store: &crate::session_resident_store::ResidentStringStore,
+    message: AgentMessage,
+) -> AgentMessage {
+    let Ok(mut value) = session_message_to_value(&message) else {
+        return message;
+    };
+    store.materialize_in_place(&mut value);
+    session_message_from_value(value).unwrap_or(message)
+}
+
+/// One message of the idle release: every string of 1 KiB or more moved into `store` as a resident
+/// token, or the message unchanged when the JSON round trip fails.
+fn externalize_idle_message(
+    store: &crate::session_resident_store::ResidentStringStore,
+    message: AgentMessage,
+) -> AgentMessage {
+    let Ok(mut value) = session_message_to_value(&message) else {
+        return message;
+    };
+    store.externalize_in_place_with_min(&mut value, 1024);
+    session_message_from_value(value).unwrap_or(message)
+}
+
 static RATE_LIMIT_PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)rate.?limit|(?:^429\s+\{|(?:\bHTTP/1\.[01]\s+|\bHTTP\s+|\bstatus(?:\s+code)?\s+|\berror\s+|\bcode\s+)429\b)|too many requests|resource.?exhausted")
         .expect("pinned rate limit pattern")
@@ -15831,13 +15954,7 @@ impl AgentSession {
         let store = self.with_session_manager(|manager| manager.resident_store().clone());
         messages
             .into_iter()
-            .map(|message| {
-                let Ok(mut value) = session_message_to_value(&message) else {
-                    return message;
-                };
-                store.materialize_in_place(&mut value);
-                session_message_from_value(value).unwrap_or(message)
-            })
+            .map(|message| materialize_resident_message(&store, message))
             .collect()
     }
 
@@ -15847,42 +15964,130 @@ impl AgentSession {
     /// re-materialization. senpi also drops the session manager's memoized materialized views here;
     /// the native `SessionManager` keeps none (every view re-materializes from the store).
     fn release_idle_runtime_messages(&self) {
-        self.state().abort_provenance = Default::default();
-        let park_generation = *lock(&self.idle_park_generation);
-        let _ = self.with_session_manager_mut(|manager| manager.park_idle_memory());
-        let store = self.with_session_manager(|manager| manager.resident_store().clone());
-        store.spill_resident();
-        if store.stats().evicted_count == 0 {
-            maho_tool_child::allocator::reclaim_unused_heap();
-            return;
+        let park_generation = self.begin_idle_release();
+        if let Some(release) = self.prepare_idle_release() {
+            self.commit_idle_release(park_generation, release);
         }
-        let messages = self
+        maho_tool_child::allocator::reclaim_unused_heap();
+    }
+
+    /// The first step of every idle release: forget the settled run's abort provenance and read the
+    /// park generation the commit is checked against.
+    fn begin_idle_release(&self) -> u64 {
+        self.state().abort_provenance = Default::default();
+        *lock(&self.idle_park_generation)
+    }
+
+    /// The rest of `release_idle_runtime_messages` after `begin_idle_release`, with the park, spill
+    /// and tokenize on the blocking pool.
+    ///
+    /// Those steps walk the whole session and transcript and write one blob file per spilled string;
+    /// on the run-settlement path they used to hold the interactive thread. The commit stays on the
+    /// caller's thread, and is dropped when `still_idle` no longer holds once the blocking task is
+    /// back: a run that started meanwhile owns the transcript. The park generation and the
+    /// transcript revision guard the commit exactly as in the inline release.
+    // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream releases
+    // inline before emitting agent_idle; the port does the walk off the interactive thread and
+    // commits it only if the transcript is still the one it read.
+    async fn release_idle_runtime_messages_offloaded(
+        &self,
+        park_generation: u64,
+        still_idle: impl Fn() -> bool,
+    ) {
+        let session = self.clone();
+        let prepared = tokio::task::spawn_blocking(move || session.prepare_idle_release()).await;
+        match prepared {
+            Ok(Some(release)) if still_idle() => self.commit_idle_release(park_generation, release),
+            Ok(_) => {}
+            // The inline release would have panicked on this thread; keep that. A cancelled task
+            // only happens while the runtime shuts down, when there is nothing left to release.
+            Err(error) => {
+                if let Ok(panic) = error.try_into_panic() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        }
+        maho_tool_child::allocator::reclaim_unused_heap();
+    }
+
+    /// The walk of the idle release: park the session mirror, spill, and tokenize a copy of the
+    /// runtime transcript. `None` when nothing was ever spilled, so tokenizing would free nothing,
+    /// or when the session closed or moved to another one while the copy was tokenized.
+    ///
+    /// The copy is tokenized into a private staging store, and its strings reach the session's
+    /// store and blob directory under the session manager lock, only while the session that was
+    /// read is still the open one. Run on the blocking pool, the walk can overlap a dispose or a
+    /// session switch, which clear that store and remove its directory; writing into either
+    /// afterwards would leave another session's strings behind. Inline, the checks always pass.
+    fn prepare_idle_release(&self) -> Option<IdleRelease> {
+        let (session_id, store) = self.with_session_manager_mut(|manager| {
+            if self.lifecycle_disposed.load(Ordering::SeqCst) {
+                return None;
+            }
+            let _ = manager.park_idle_memory();
+            let store = manager.resident_store().clone();
+            store.spill_resident();
+            (store.stats().evicted_count > 0).then(|| (manager.session_id().to_owned(), store))
+        })?;
+        let (revision, snapshot) = self
             .agent
-            .state()
-            .messages()
-            .iter()
-            .map(|message| {
-                let Ok(mut value) = session_message_to_value(message) else {
-                    return message.clone();
-                };
-                store.externalize_in_place_with_min(&mut value, 1024);
-                session_message_from_value(value).unwrap_or_else(|_| message.clone())
-            })
+            .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
+        let fingerprint_before = message_fingerprint(snapshot.last());
+        let staging = crate::session_resident_store::ResidentStringStore::new(
+            crate::session_resident_store::ResidentStringStoreOptions {
+                max_bytes: Some(usize::MAX),
+                blobs_dir: None,
+            },
+        );
+        let messages: Vec<AgentMessage> = snapshot
+            .into_iter()
+            .map(|message| externalize_idle_message(&staging, message))
             .collect();
-        store.spill_resident();
+        let installed = self.with_session_manager(|manager| {
+            if self.lifecycle_disposed.load(Ordering::SeqCst) || manager.session_id() != session_id
+            {
+                return false;
+            }
+            store.absorb(&staging);
+            store.spill_resident();
+            true
+        });
+        let fingerprint_after = message_fingerprint(messages.last());
+        installed.then_some(IdleRelease {
+            revision,
+            messages,
+            fingerprint_before,
+            fingerprint_after,
+        })
+    }
+
+    /// Install a prepared release unless a park or any transcript change came in between.
+    fn commit_idle_release(&self, park_generation: u64, release: IdleRelease) {
         #[cfg(test)]
         if let Some(hook) = IDLE_RELEASE_BEFORE_COMMIT.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
         {
             let generation = lock(&self.idle_park_generation);
-            if *generation == park_generation {
-                self.agent.set_messages(messages);
-                self.runtime_messages_tokenized
-                    .store(true, Ordering::SeqCst);
+            if *generation != park_generation
+                || !self
+                    .agent
+                    .set_messages_if_unchanged(release.revision, release.messages)
+            {
+                return;
             }
+            self.runtime_messages_tokenized
+                .store(true, Ordering::SeqCst);
         }
-        maho_tool_child::allocator::reclaim_unused_heap();
+        // Tokens stand for the same strings, so the usage cached for the transcript just replaced
+        // still holds; only the fingerprint, which measures string lengths, moved. Re-keying it
+        // keeps the next footer frame from re-materializing the transcript from blob files.
+        let mut state = self.state();
+        if let Some((key, _)) = state.context_usage_cache.as_mut()
+            && key.last_fingerprint == release.fingerprint_before
+        {
+            key.last_fingerprint = release.fingerprint_after;
+        }
     }
 
     pub fn park_idle_child_memory(&self) {
@@ -18861,6 +19066,17 @@ impl AgentSession {
         Ok(())
     }
 
+    /// The run settled at `epoch` is still the last thing that happened: nothing disposed the
+    /// session, restarted its runtime, or started streaming, a run or other session work since.
+    fn settled_idle(&self, runtime_generation: u64, epoch: u64) -> bool {
+        !self.state().disposed
+            && self.monitor_generation.load(Ordering::SeqCst) == runtime_generation
+            && self.settlement_epoch.load(Ordering::SeqCst) == epoch
+            && !self.is_streaming()
+            && !self.agent_run_active.load(Ordering::SeqCst)
+            && !self.work_barrier.has_active_work()
+    }
+
     async fn emit_agent_settled(&self) {
         if self.is_streaming() {
             self.agent.wait_for_idle().await;
@@ -18908,22 +19124,24 @@ impl AgentSession {
                 }
             }
             session.wait_for_idle().await;
-            if !session.state().disposed
-                && session.monitor_generation.load(Ordering::SeqCst) == runtime_generation
-                && session.settlement_epoch.load(Ordering::SeqCst) == epoch
-                && !session.is_streaming()
-                && !session.agent_run_active.load(Ordering::SeqCst)
-                && !session.work_barrier.has_active_work()
-            {
+            if session.settled_idle(runtime_generation, epoch) {
                 session.audit_queued_custom_receipts(
                     "custom message left pending queue without being appended",
                 );
-                session.release_idle_runtime_messages();
+                let park_generation = session.begin_idle_release();
                 // senpi `_emitAgentIdleAfterDeferredTurns`: the run settled idle; its deadline is over.
                 if let Some(tracker) = session.deadline_tracker.get() {
                     tracker.disarm();
                 }
                 session.emit(AgentSessionEvent::AgentIdle);
+                // senpi releases inline just before agent_idle. Here the release awaits the blocking
+                // pool, so agent_idle goes first: listeners see the same event order whatever starts
+                // while the release runs, and a run that does start makes it discard its result.
+                session
+                    .release_idle_runtime_messages_offloaded(park_generation, || {
+                        session.settled_idle(runtime_generation, epoch)
+                    })
+                    .await;
             }
             // Run settlement is a settle point even when a deferred turn takes over above.
             session.settle_input_release().await;
@@ -22189,12 +22407,24 @@ impl AgentSession {
     }
 
     fn compute_context_usage(&self, context_window: u64) -> Option<ContextUsage> {
-        let messages: Vec<Value> = self
-            .messages()
-            .iter()
-            .filter_map(|message| serde_json::to_value(message).ok())
-            .collect();
-        let messages = crate::messages::filter_context_excluded_messages(messages);
+        let tokens: u64 = if self.compacted_without_post_compaction_usage() {
+            self.runtime_context_values()
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum()
+        } else {
+            self.estimate_runtime_context_tokens()
+        };
+        Some(ContextUsage {
+            tokens: Some(tokens),
+            context_window,
+            percent: Some((tokens as f64 / context_window as f64) * 100.0),
+        })
+    }
+
+    /// The branch has a compaction and no usable assistant usage after it, so every runtime
+    /// message is estimated rather than trusting a usage from before the compaction.
+    fn compacted_without_post_compaction_usage(&self) -> bool {
         // Id-only walk first: only a compacted branch needs entries, and only from its latest
         // compaction to the leaf; materializing the whole branch rehydrated every spilled tool result.
         let compacted = self
@@ -22241,24 +22471,60 @@ impl AgentSession {
                                     > 0
                             })
                 });
-            if !has_post_compaction_usage {
-                let tokens: u64 = messages
-                    .iter()
-                    .map(crate::compaction::estimate_tokens)
-                    .sum();
-                return Some(ContextUsage {
-                    tokens: Some(tokens),
-                    context_window,
-                    percent: Some((tokens as f64 / context_window as f64) * 100.0),
-                });
-            }
+            return !has_post_compaction_usage;
         }
-        let estimate = crate::compaction::estimate_context_tokens(&messages);
-        Some(ContextUsage {
-            tokens: Some(estimate.tokens),
-            context_window,
-            percent: Some((estimate.tokens as f64 / context_window as f64) * 100.0),
-        })
+        false
+    }
+
+    /// `runtime_messages()` as the JSON messages the compaction estimators read.
+    fn runtime_context_values(&self) -> Vec<Value> {
+        let messages: Vec<Value> = self
+            .messages()
+            .iter()
+            .filter_map(|message| serde_json::to_value(message).ok())
+            .collect();
+        crate::messages::filter_context_excluded_messages(messages)
+    }
+
+    /// `estimate_context_tokens(runtime_context_values()).tokens`, read in place.
+    ///
+    /// The estimate only needs roles, stop reasons, tool-call ids and the newest counted assistant
+    /// usage, all read from the typed transcript under the agent lock; only the counted messages
+    /// after that usage are copied and serialized, hydrating their resident tokens first exactly as
+    /// `runtime_messages()` does. Resident tokens are content hashes, so equal tool-call ids stay
+    /// equal whether or not they are tokenized. The two shapes of `runtime_messages()` that rebuild
+    /// or re-inline the transcript (a tokenized run, a parked child) keep the full path.
+    // PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream walks the live message array;
+    // the port used to copy, hydrate and serialize the whole transcript on every cache miss, i.e.
+    // after every message on the footer path. It now serializes only the trailing messages.
+    fn estimate_runtime_context_tokens(&self) -> u64 {
+        let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
+        let tail = if tokenized && self.agent_run_active.load(Ordering::SeqCst) {
+            None
+        } else {
+            self.agent.with_messages(|messages| {
+                (!tokenized || !messages.is_empty()).then(|| context_token_tail(messages))
+            })
+        };
+        let Some(tail) = tail else {
+            return crate::compaction::estimate_context_tokens(&self.runtime_context_values())
+                .tokens;
+        };
+        let store = tokenized
+            .then(|| self.with_session_manager(|manager| manager.resident_store().clone()));
+        let trailing_tokens: u64 = tail
+            .trailing
+            .into_iter()
+            .map(|message| {
+                let message = match &store {
+                    Some(store) => materialize_resident_message(store, message),
+                    None => message,
+                };
+                serde_json::to_value(&message)
+                    .map_or(0, |value| crate::compaction::estimate_tokens(&value))
+            })
+            .sum();
+        tail.usage_tokens + trailing_tokens
     }
 
     /// Export the current branch to a linear JSONL session file; returns the path written.

@@ -535,6 +535,8 @@ pub struct AgentState {
     pub declared_tools: Option<Vec<AgentTool>>,
     tools: Vec<AgentTool>,
     messages: Vec<AgentMessage>,
+    /// Bumped by every assignment or append of `messages`, the only ways the transcript changes.
+    messages_revision: u64,
     pub is_streaming: bool,
     pub streaming_message: Option<AgentMessage>,
     pub pending_tool_calls: BTreeSet<String>,
@@ -554,6 +556,7 @@ impl AgentState {
             declared_tools: None,
             tools: Vec::new(),
             messages: Vec::new(),
+            messages_revision: 0,
             is_streaming: false,
             streaming_message: None,
             pending_tool_calls: BTreeSet::new(),
@@ -573,14 +576,21 @@ impl AgentState {
 
     pub fn set_messages(&mut self, messages: Vec<AgentMessage>) {
         self.messages = messages;
+        self.messages_revision = self.messages_revision.wrapping_add(1);
     }
 
     pub fn push_message(&mut self, message: AgentMessage) {
         self.messages.push(message);
+        self.messages_revision = self.messages_revision.wrapping_add(1);
     }
 
     pub fn messages(&self) -> &[AgentMessage] {
         &self.messages
+    }
+
+    /// Changes whenever `messages` is assigned or appended to.
+    pub fn messages_revision(&self) -> u64 {
+        self.messages_revision
     }
 }
 

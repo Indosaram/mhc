@@ -3393,6 +3393,222 @@ fn idle_release_never_restores_messages_into_a_child_parked_mid_release() {
     assert_eq!(user_message_text(&rehydrated[0]), large_user);
 }
 
+fn usage_assistant(stop_reason: &str, total: u64, call_id: Option<&str>) -> AgentMessage {
+    let mut content = vec![json!({ "type": "text", "text": "reply ".repeat(40) })];
+    if let Some(id) = call_id {
+        content.push(json!({
+            "type": "toolCall",
+            "id": id,
+            "name": "bash",
+            "arguments": { "command": "QUJD".repeat(200) }
+        }));
+    }
+    let usage = maho_ai::types::Usage {
+        input: total,
+        total_tokens: total,
+        ..Default::default()
+    };
+    session_message_from_value(json!({
+        "role": "assistant",
+        "content": content,
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": usage,
+        "stopReason": stop_reason,
+        "timestamp": 2
+    }))
+    .expect("assistant message")
+}
+
+fn tool_result(call_id: &str, text: &str) -> AgentMessage {
+    session_message_from_value(json!({
+        "role": "toolResult",
+        "toolCallId": call_id,
+        "toolName": "bash",
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+        "timestamp": 3
+    }))
+    .expect("tool result")
+}
+
+/// Every shape `estimate_context_tokens` treats differently: kept and failed tool calls, a failed
+/// turn's usage, a zero usage, images, and messages after the newest usage.
+fn context_estimate_transcript(large: &str) -> Vec<AgentMessage> {
+    let image_user = session_message_from_value(json!({
+        "role": "user",
+        "content": [
+            { "type": "text", "text": "look" },
+            { "type": "image", "data": "aGVsbG8=".repeat(300), "mimeType": "image/png" }
+        ],
+        "timestamp": 1
+    }))
+    .expect("image user");
+    vec![
+        make_user_message("start", None),
+        usage_assistant("toolUse", 900, Some("kept")),
+        tool_result("kept", "kept output"),
+        usage_assistant("error", 5_000, Some("failed")),
+        tool_result("failed", &"failed output ".repeat(100)),
+        image_user,
+        usage_assistant("stop", 0, None),
+        usage_assistant("aborted", 7_000, Some("kept")),
+        tool_result("kept", "second kept output"),
+        make_user_message(large, None),
+        usage_assistant("stop", 1_200, None),
+        tool_result("orphan", "no call declared this"),
+        make_user_message(large, None),
+    ]
+}
+
+#[test]
+fn the_in_place_context_estimate_matches_the_estimate_over_the_whole_transcript() {
+    let session = test_session();
+    let messages = context_estimate_transcript(&"q".repeat(4 * 1024));
+    // Every prefix: no usage yet, usage last, failed turns before and after the newest usage.
+    for length in 0..=messages.len() {
+        session.agent.set_messages(messages[..length].to_vec());
+        assert_eq!(
+            session.estimate_runtime_context_tokens(),
+            crate::compaction::estimate_context_tokens(&session.runtime_context_values()).tokens,
+            "prefix of {length} messages"
+        );
+    }
+}
+
+#[test]
+fn the_in_place_context_estimate_hydrates_a_tokenized_transcript_like_the_full_one() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    let large = "z".repeat(40 * 1024);
+    session
+        .agent
+        .set_messages(context_estimate_transcript(&large));
+    let untokenized = session.estimate_runtime_context_tokens();
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(&large);
+    store.spill_resident();
+    session.release_idle_runtime_messages();
+    assert!(
+        session.agent.with_messages(|messages| {
+            user_message_text(messages.last().expect("last"))
+                .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        }),
+        "the trailing message must be tokenized for this test to exercise hydration"
+    );
+    assert_eq!(
+        session.estimate_runtime_context_tokens(),
+        crate::compaction::estimate_context_tokens(&session.runtime_context_values()).tokens
+    );
+    assert_eq!(session.estimate_runtime_context_tokens(), untokenized);
+}
+
+/// A persisted session whose one user message is a spilled resident string, as after a long turn.
+fn session_with_a_spilled_transcript(dir: &str, large: &str) -> AgentSession {
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(dir), None));
+    session.agent.set_model(test_model());
+    session
+        .agent
+        .set_messages(vec![make_user_message(large, None)]);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    store.externalize_string(large);
+    store.spill_resident();
+    assert!(store.stats().evicted_count > 0);
+    session
+}
+
+#[test]
+fn idle_release_keeps_the_cached_context_usage_instead_of_rehydrating_the_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "x".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let cached = session.get_context_usage();
+    assert!(cached.is_some());
+
+    session.release_idle_runtime_messages();
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+
+    // With the blobs gone, a recomputed usage can only count the tokens' own text; matching the
+    // usage from before the release shows the footer read reused it without hydrating anything.
+    let blobs = session
+        .with_session_manager(|manager| manager.resident_store().resolved_blobs_dir())
+        .expect("blobs dir");
+    std::fs::remove_dir_all(&blobs).expect("remove blobs");
+    assert_eq!(session.get_context_usage(), cached);
+    assert_ne!(
+        session.compute_context_usage(test_model().context_window),
+        cached,
+        "control: a recompute without the blobs differs"
+    );
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "o".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+
+    let park_generation = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(park_generation, || true)
+        .await;
+
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+    assert_eq!(user_message_text(&session.messages()[0]), large);
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_is_discarded_once_the_session_is_no_longer_idle() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "r".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+
+    let park_generation = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(park_generation, || false)
+        .await;
+
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), large);
+}
+
+#[tokio::test]
+async fn offloaded_idle_release_never_overwrites_a_transcript_that_changed_meanwhile() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "m".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    // A turn's message lands between the release's transcript read and its commit.
+    let writer = session.clone();
+    IDLE_RELEASE_BEFORE_COMMIT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            writer
+                .agent
+                .set_messages(vec![make_user_message("moved on", None)]);
+        }));
+    });
+
+    let park_generation = session.begin_idle_release();
+    session
+        .release_idle_runtime_messages_offloaded(park_generation, || true)
+        .await;
+
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(raw_first_user_text(&session), "moved on");
+}
+
 #[test]
 fn sdk_extension_context_omits_the_goal_store_file_without_a_session_directory() {
     let session = test_session();
