@@ -295,14 +295,14 @@ async fn only_a_real_prompt_gets_the_first_launch_context_once_per_branch() {
     // given extension- and delivery-triggered turns, then nothing is added or claimed
     for trigger in ["extension", "delivery"] {
         assert!(
-            tour.before_agent_start(TUI, trigger, false, "s1", false, &widget)
+            tour.before_agent_start(TUI, trigger, false, "s1", &|| false, &widget)
                 .is_none()
         );
     }
     assert!(!tour.config.state.claim_path().exists());
     // when the person prompts, then a hidden context opens with "Answer fully;"
     let message = tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &widget)
+        .before_agent_start(TUI, "prompt", false, "s1", &|| false, &widget)
         .expect("context");
     assert_eq!(message.custom_type, CONTEXT_TYPE);
     assert!(!message.display);
@@ -310,9 +310,82 @@ async fn only_a_real_prompt_gets_the_first_launch_context_once_per_branch() {
     assert!(text_of(&message).contains(&format!("{SKILLS}/onboarding/SKILL.md")));
     // and a second prompt in the same branch gets nothing
     assert!(
-        tour.before_agent_start(TUI, "prompt", false, "s1", true, &widget)
+        tour.before_agent_start(TUI, "prompt", false, "s1", &|| true, &widget)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn the_branch_is_read_only_when_its_answer_decides_the_context() {
+    let calls = std::cell::Cell::new(0);
+    let check = |answer: bool| {
+        let calls = &calls;
+        move || {
+            calls.set(calls.get() + 1);
+            answer
+        }
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let first = tour(dir.path(), Vec::new());
+    let widget = Widget::default();
+    let off = Environment {
+        eligible: false,
+        ..TUI
+    };
+    // given a turn that is not a prompt, or an ineligible session, then the branch is not read
+    assert!(
+        first
+            .before_agent_start(TUI, "extension", false, "s1", &check(false), &widget)
+            .is_none()
+    );
+    assert!(
+        first
+            .before_agent_start(off, "prompt", true, "s1", &check(false), &widget)
+            .is_none()
+    );
+    assert_eq!(calls.get(), 0);
+    // given a claimable preview, then the branch is read once and decides the context
+    assert!(
+        first
+            .before_agent_start(TUI, "prompt", true, "s1", &check(true), &widget)
+            .is_none()
+    );
+    assert!(
+        first
+            .before_agent_start(TUI, "prompt", true, "s1", &check(false), &widget)
+            .is_some()
+    );
+    assert_eq!(calls.get(), 2);
+    // given a real prompt whose branch already holds the context, then it still claims, reads
+    // the branch once, and adds nothing
+    assert!(
+        first
+            .before_agent_start(TUI, "prompt", false, "s1", &check(true), &widget)
+            .is_none()
+    );
+    assert!(first.has_pending_run());
+    assert_eq!(calls.get(), 3);
+    // given a pending run, then a preview answers without reading the branch
+    assert!(
+        first
+            .before_agent_start(TUI, "prompt", true, "s1", &check(false), &widget)
+            .is_none()
+    );
+    assert_eq!(calls.get(), 3);
+    // given a completed tour in a fresh process, then neither a preview nor a prompt reads it
+    first.config.state.complete().expect("complete");
+    let fresh = tour(dir.path(), Vec::new());
+    assert!(
+        fresh
+            .before_agent_start(TUI, "prompt", true, "s2", &check(false), &widget)
+            .is_none()
+    );
+    assert!(
+        fresh
+            .before_agent_start(TUI, "prompt", false, "s2", &check(false), &widget)
+            .is_none()
+    );
+    assert_eq!(calls.get(), 3);
 }
 
 #[tokio::test]
@@ -338,7 +411,7 @@ async fn onboard_sends_the_bootstrap_and_later_prompts_are_unforced() {
     assert_eq!(widget.last(), Some(None));
     // and a later prompt in the same process gets the unforced opening
     let context = tour
-        .before_agent_start(forced, "prompt", false, "s1", false, &widget)
+        .before_agent_start(forced, "prompt", false, "s1", &|| false, &widget)
         .expect("context");
     assert!(text_of(&context).starts_with("Answer fully;"));
 }
@@ -364,14 +437,14 @@ async fn a_preview_matches_the_real_prompt_without_touching_state() {
     let widget = Widget::default();
     // when a preview runs
     let preview = tour
-        .before_agent_start(TUI, "prompt", true, "s1", false, &widget)
+        .before_agent_start(TUI, "prompt", true, "s1", &|| false, &widget)
         .expect("preview");
     // then nothing was claimed
     assert!(entries(tour.config.state.dir()).is_empty());
     assert!(!tour.has_pending_run());
     // and the real prompt returns the same content
     let real = tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &widget)
+        .before_agent_start(TUI, "prompt", false, "s1", &|| false, &widget)
         .expect("real");
     assert_eq!(text_of(&preview), text_of(&real));
 }
@@ -420,7 +493,7 @@ async fn an_unusable_run_is_released_and_a_good_one_completes() {
     let widget = Widget::default();
     let claim = tour.config.state.claim_path();
     let start = |session: &str| {
-        tour.before_agent_start(TUI, "prompt", false, session, false, &widget)
+        tour.before_agent_start(TUI, "prompt", false, session, &|| false, &widget)
             .expect("context");
         tour.agent_start(session);
     };
@@ -458,7 +531,7 @@ async fn abort_shutdown_and_rejected_input_release_so_the_next_prompt_claims_aga
         let session = format!("s{index}");
         // given a claimed prompt
         assert!(
-            tour.before_agent_start(TUI, "prompt", false, &session, false, &widget)
+            tour.before_agent_start(TUI, "prompt", false, &session, &|| false, &widget)
                 .is_some(),
             "{release}"
         );
@@ -489,7 +562,7 @@ async fn the_disable_flag_turns_the_tour_off() {
     tour.session_start(off, "s1", &widget, &sink)
         .expect("start");
     assert!(
-        tour.before_agent_start(off, "prompt", false, "s1", false, &widget)
+        tour.before_agent_start(off, "prompt", false, "s1", &|| false, &widget)
             .is_none()
     );
     assert_eq!(widget.last(), None);
@@ -512,7 +585,7 @@ async fn history_waits_for_consent_and_then_goes_to_the_next_turn() {
     // given consent outside a claimed run of this session, then no history starts
     assert!(!tour.history_consented("s1", &sink));
     // when the first prompt claims the tour
-    tour.before_agent_start(TUI, "prompt", false, "s1", false, &widget)
+    tour.before_agent_start(TUI, "prompt", false, "s1", &|| false, &widget)
         .expect("context");
     // then the claim alone starts nothing, and consent from another session starts nothing
     assert!(!tour.history_consented("other", &sink));
@@ -1007,7 +1080,7 @@ async fn registration_exposes_the_tools_flags_and_state_rpcs() {
     extension
         .shared()
         .tour
-        .before_agent_start(TUI, "prompt", false, "s1", false, &Widget::default())
+        .before_agent_start(TUI, "prompt", false, "s1", &|| false, &Widget::default())
         .expect("claimed");
     let completed = rpc("omo.onboarding.state.complete")(json!({}))
         .await

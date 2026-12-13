@@ -15,6 +15,10 @@ use super::text;
 pub type MessageSink =
     Arc<dyn Fn(CustomMessage, SendMessageOptions) -> Result<(), String> + Send + Sync>;
 
+/// Answers whether the current branch already holds the tour's context message. Asked lazily: a
+/// prompt that cannot add the context never reads the branch.
+pub type BranchHasContext = dyn Fn() -> bool;
+
 /// Shows (`Some`) or clears (`None`) the welcome widget.
 pub trait Welcome {
     fn show(&self, line: Option<&str>);
@@ -212,13 +216,17 @@ impl Tour {
 
     /// `before_agent_start` (§4.6); returns the context message to add. The history scan does
     /// not start here: it waits for the person's consent ([`Tour::history_consented`]).
+    /// `branch_has_context` is called at most once, and only when its answer decides the result.
+    // PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans the branch for the context
+    // message on every prompt before deciding anything; the port asks only once the preview would
+    // add the context or a claim/force has succeeded, and never while holding the process lock.
     pub fn before_agent_start(
         &self,
         env: Environment,
         trigger: &str,
         preview: bool,
         session_id: &str,
-        branch_has_context: bool,
+        branch_has_context: &BranchHasContext,
         welcome: &dyn Welcome,
     ) -> Option<CustomMessage> {
         if trigger != "prompt" || !env.eligible {
@@ -228,11 +236,15 @@ impl Tour {
         let forced = Self::forced(&process, env);
         let state = &self.config.state;
         if preview {
-            if process.pending.is_some() || branch_has_context {
+            if process.pending.is_some() {
                 return None;
             }
             let claimable = !process.finished && !state.is_completed() && !state.in_progress();
-            return (forced || claimable).then(|| self.context(forced));
+            if !(forced || claimable) {
+                return None;
+            }
+            drop(process);
+            return (!branch_has_context()).then(|| self.context(forced));
         }
         let reused = process.pending.as_ref().and_then(|pending| {
             (pending.session_id == session_id)
@@ -262,7 +274,8 @@ impl Tour {
         if env.tui {
             welcome.show(None);
         }
-        (!branch_has_context).then(|| self.context(forced))
+        drop(process);
+        (!branch_has_context()).then(|| self.context(forced))
     }
 
     /// The person accepted the tour and agreed that their session digests go to the model
