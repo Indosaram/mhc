@@ -14956,14 +14956,45 @@ impl InteractiveMode {
             }).clone())
         };
         if let Some(component) = component {
-            let mut segment = maho_ai::types::AssistantMessage {
+            // PERF-DIVERGENCE(senpi interactive-mode.ts): upstream spreads the whole message into each
+            // segment; we copy only the segment's blocks and the message's other fields instead of
+            // cloning every block (and every tool call's arguments) and then replacing the content.
+            let closed_by_tool_call = end < message.content.len();
+            let segment = maho_ai::types::AssistantMessage {
                 content: message.content[start..end].to_vec(),
-                ..message.clone()
+                prompt_cache_breakpoint: message.prompt_cache_breakpoint,
+                prompt_cache_diagnostics: message.prompt_cache_diagnostics.clone(),
+                api: message.api.clone(),
+                provider: message.provider.clone(),
+                model: message.model.clone(),
+                response_model: message.response_model.clone(),
+                response_id: message.response_id.clone(),
+                thinking_level: message.thinking_level,
+                provider_thinking_level: message.provider_thinking_level.clone(),
+                diagnostics: message.diagnostics.clone(),
+                usage: message.usage,
+                stop_reason: if closed_by_tool_call {
+                    maho_ai::types::StopReason::ToolUse
+                } else {
+                    message.stop_reason
+                },
+                stop_details: message.stop_details.clone(),
+                deferred: message.deferred.clone(),
+                error_message: if closed_by_tool_call {
+                    None
+                } else {
+                    message.error_message.clone()
+                },
+                error_cause: message.error_cause.clone(),
+                provider_diagnostic: message.provider_diagnostic.clone(),
+                abort_source: message.abort_source,
+                failure_source: message.failure_source,
+                credential_served_recently: message.credential_served_recently,
+                raw_stop_reason: message.raw_stop_reason.clone(),
+                end_turn: message.end_turn,
+                timing: message.timing.clone(),
+                timestamp: message.timestamp,
             };
-            if end < message.content.len() {
-                segment.error_message = None;
-                segment.stop_reason = maho_ai::types::StopReason::ToolUse;
-            }
             let value = serde_json::to_value(segment).expect("assistant segment");
             let value = if start == 0 && !final_message {
                 self.reveal
