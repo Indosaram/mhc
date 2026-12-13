@@ -3606,6 +3606,18 @@ impl SessionManager {
         }
     }
 
+    /// Whether `entries()` holds a `custom` entry of `custom_type`, read from the unmaterialized
+    /// entries (`type` and `customType` are short fields), so the history is not copied.
+    pub fn has_custom_entry(&self, custom_type: &str) -> bool {
+        let mut found = false;
+        self.visit_history_unmaterialized(&mut |entry| {
+            found = found
+                || (entry_type(entry) == "custom"
+                    && entry.get("customType").and_then(Value::as_str) == Some(custom_type));
+        });
+        found
+    }
+
     /// Index-only presence check: unlike `entry`, it never materializes the stored JSON.
     pub fn contains_entry(&self, id: &str) -> bool {
         self.by_id.contains_key(id)
@@ -4057,6 +4069,17 @@ impl SessionManager {
     /// senpi `buildSessionContext()`: the LLM context from the current leaf (empty when null).
     pub fn current_context(&self) -> SessionContext {
         self.build_context(Some(self.leaf_id.as_deref().unwrap_or_default()))
+    }
+
+    /// `current_context().model`: the same settings scan over the same resident path, without
+    /// building (and materializing) the context messages.
+    // PERF-DIVERGENCE(senpi session-manager.ts): upstream reads `buildSessionContext().model`; the model
+    // settings scan reads only short fields, so this walks the path by reference and materializes nothing.
+    pub fn current_context_model(&self) -> Option<(String, String)> {
+        get_session_context_settings(
+            &self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default())),
+        )
+        .model
     }
 
     pub fn context_entries(&self, leaf_id: Option<&str>) -> Vec<Value> {
@@ -6644,6 +6667,81 @@ mod tests {
         manager.entries_of_types(&["custom"]);
         manager.for_each_entry(&|_| true, &mut |_| {});
         assert!(!manager.has_materialized_view());
+    }
+
+    #[test]
+    fn current_context_model_matches_the_built_context_model() {
+        let check = |manager: &SessionManager| {
+            let model = manager.current_context_model();
+            assert_eq!(model, manager.current_context().model);
+            model
+        };
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        assert_eq!(check(&manager), None);
+        let first =
+            manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 1 }));
+        check(&manager);
+        manager.append_model_change("anthropic", "claude-a", None, None);
+        assert_eq!(
+            check(&manager),
+            Some(("anthropic".to_owned(), "claude-a".to_owned()))
+        );
+        manager.append_message(json!({
+            "role": "assistant", "content": [], "provider": "openai", "model": "gpt-x", "timestamp": 2
+        }));
+        check(&manager);
+        manager.append_model_change(
+            "openai",
+            "gpt-y",
+            Some("fallback"),
+            Some(("anthropic", "claude-a")),
+        );
+        check(&manager);
+        manager.append_model_change("anthropic", "claude-a", Some("fallback-revert"), None);
+        check(&manager);
+        manager
+            .set_leaf(first["id"].as_str())
+            .expect("leaf on the path");
+        check(&manager);
+        manager.reset_leaf();
+        assert_eq!(check(&manager), None);
+    }
+
+    #[test]
+    fn has_custom_entry_matches_the_entries_scan_on_a_spilled_trimmed_session() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_custom("pending-input-transition", Some(json!({ "id": "p" })));
+        manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        manager.append_custom_message("wake", json!("payload"), false, None);
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        let scan = |manager: &SessionManager, custom_type: &str| {
+            manager.entries().iter().any(|entry| {
+                entry.get("type").and_then(Value::as_str) == Some("custom")
+                    && entry.get("customType").and_then(Value::as_str) == Some(custom_type)
+            })
+        };
+        let path = manager.session_file().expect("session file").to_owned();
+        let reopened = SessionManager::open(&path, Some(&dir), None, None).expect("reopen");
+        for manager in [&manager, &reopened] {
+            for custom_type in ["pending-input-transition", "wake", "missing"] {
+                assert_eq!(
+                    manager.has_custom_entry(custom_type),
+                    scan(manager, custom_type),
+                    "{custom_type}"
+                );
+            }
+            assert!(manager.has_custom_entry("pending-input-transition"));
+        }
     }
 
     #[test]

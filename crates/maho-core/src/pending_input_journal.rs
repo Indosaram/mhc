@@ -96,6 +96,14 @@ pub trait JournalSession: Send + Sync {
     /// Writes the header so later entries reach the file; resolves once it is on disk.
     async fn persist_header_now(&self) -> Result<(), String>;
     fn entries(&self) -> Vec<Value>;
+    /// Whether `entries()` holds a `custom` entry of `custom_type`. Sessions that can answer without
+    /// copying their entries override it.
+    fn has_custom_entry(&self, custom_type: &str) -> bool {
+        self.entries().iter().any(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("custom")
+                && entry.get("customType").and_then(Value::as_str) == Some(custom_type)
+        })
+    }
     fn session_file(&self) -> Option<String>;
     fn is_persisted(&self) -> bool;
     fn is_transcript_flushed(&self) -> bool;

@@ -82,6 +82,22 @@ pub fn held_lifecycle_notice(
 mod tests {
     use super::*;
     #[test]
+    fn typed_delivery_scan_matches_the_full_history_scan() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({"role":"user","content":"go","timestamp":1}));
+        manager.append_custom_message("wake", json!("a"), false, Some(json!({"ticketId":"t1"})));
+        manager.append_custom("work-custody", Some(json!({"details":{"ticketId":"t2"}})));
+        manager.append_custom_message("wake", json!("b"), false, Some(json!({"ticketId":"t1"})));
+        manager.append_custom_message("wake", json!("c"), false, Some(json!({"ticketId":"t3"})));
+        manager.append_custom_message("note", json!("d"), false, None);
+        let typed = lifecycle_delivery_entries(&manager.entries_of_types(&["custom_message"]));
+        assert_eq!(typed, lifecycle_delivery_entries(&manager.entries()));
+        assert_eq!(
+            typed.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["t1", "t3"]
+        );
+    }
+    #[test]
     fn transcript_is_written_once_before_custody_consumption() {
         let mut manager = SessionManager::in_memory("/tmp", None, None);
         let message = json!({"role":"custom","customType":"wake","content":"payload","display":false,"details":{"ticketId":"t"}});

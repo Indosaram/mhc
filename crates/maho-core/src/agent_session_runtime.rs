@@ -1149,11 +1149,9 @@ impl AgentSessionRuntime {
             matches!(reason, maho_ext_api::SessionReason::Resume) && was_flushed(&manager),
             self.holder_endpoint.as_ref(),
         )?;
-        let context = manager.current_context();
-        let restored_model = context
-            .model
-            .as_ref()
-            .and_then(|(provider, id)| self.services.model_registry.find(provider, id));
+        let restored_model = manager
+            .current_context_model()
+            .and_then(|(provider, id)| self.services.model_registry.find(&provider, &id));
         let launch_model = self
             .launch_profile
             .as_ref()

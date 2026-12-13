@@ -538,7 +538,16 @@ pub async fn create_agent_session(
             model.as_ref(),
         );
     }
-    let resumed = !context.messages.is_empty();
+    // PERF-DIVERGENCE(senpi sdk.ts): the resume admission used to rebuild the context to estimate it; it gets
+    // this sum instead. On a resumed session the only write since `current_context` is the
+    // thinking_level_change above, which adds no context message.
+    let resumed_tokens = (!context.messages.is_empty()).then(|| {
+        context
+            .messages
+            .iter()
+            .map(crate::compaction::compaction::estimate_tokens)
+            .sum::<u64>()
+    });
     let messages = context
         .messages
         .into_iter()
@@ -736,7 +745,7 @@ pub async fn create_agent_session(
         }
     }
     session.set_system_prompt_sources(options.system_prompt, options.append_system_prompt);
-    if let Err(error) = session.admit_sdk_model(resumed) {
+    if let Err(error) = session.admit_sdk_model(resumed_tokens) {
         session.dispose().await;
         return Err(error);
     }
@@ -915,6 +924,30 @@ fn thinking_to_model_level(level: ThinkingLevel) -> ModelThinkingLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_token_estimate_is_unchanged_by_the_construction_thinking_entry() {
+        let estimate = |manager: &SessionManager| -> u64 {
+            manager
+                .current_context()
+                .messages
+                .iter()
+                .map(crate::compaction::compaction::estimate_tokens)
+                .sum()
+        };
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(serde_json::json!({
+            "role": "user", "content": "resume me", "timestamp": 1
+        }));
+        manager.append_message(serde_json::json!({
+            "role": "assistant", "content": [{ "type": "text", "text": "done" }],
+            "provider": "p", "model": "m", "timestamp": 2
+        }));
+        let before = estimate(&manager);
+        assert!(before > 0);
+        manager.append_thinking_level_change_with_context("high", None, Some("startup"), None);
+        assert_eq!(estimate(&manager), before);
+    }
 
     #[test]
     fn api_key_is_preserved_when_auth_lookup_succeeds() {
