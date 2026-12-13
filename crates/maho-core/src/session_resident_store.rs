@@ -455,6 +455,9 @@ impl ResidentStringStore {
         let Some(dir) = self.resolved_blobs_dir() else {
             return false;
         };
+        // Before the directory is created again: ids spilled into a removed directory must not
+        // count as written once it exists anew.
+        validate_spilled(inner, &dir);
         if std::fs::create_dir_all(&dir).is_err() || !write_blob_file(&dir, id, text) {
             return false;
         }
@@ -933,6 +936,55 @@ mod tests {
         store.externalize_string(&text);
         assert_eq!(spill_writes(|| store.spill_resident()), vec![id]);
         assert_eq!(store.materialize_string(&token, None), text);
+    }
+
+    #[test]
+    fn a_budget_eviction_into_a_removed_directory_forgets_the_ids_spilled_there() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let provider_dir = dir.clone();
+        let store = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(100 * KB),
+            blobs_dir: Some(Arc::new(move || Some(provider_dir.clone()))),
+        });
+        let texts: Vec<String> = ["p", "q"].iter().map(|c| c.repeat(40 * KB)).collect();
+        let tokens: Vec<String> = texts
+            .iter()
+            .map(|text| store.externalize_string(text))
+            .collect();
+        store.spill_resident();
+        assert_eq!(store.stats().blob_count, 0);
+        // Resident again, while their ids still count as spilled.
+        for text in &texts {
+            store.externalize_string(text);
+        }
+        assert_eq!(store.stats().blob_count, 2);
+
+        std::fs::remove_dir_all(&dir).expect("remove blobs");
+        let third = "r".repeat(40 * KB);
+        let third_token = store.externalize_string(&third);
+        assert_eq!(
+            store.stats().blob_count,
+            2,
+            "the budget evicted the oldest string into a recreated directory"
+        );
+        store.spill_resident();
+
+        let ids: Vec<String> = tokens
+            .iter()
+            .map(|token| token.trim_start_matches(RESIDENT_STRING_PREFIX).to_owned())
+            .collect();
+        let files = blob_files(&dir);
+        for id in &ids {
+            assert!(
+                files.contains(&format!("{id}.blob")),
+                "{id} was written again"
+            );
+        }
+        for (token, text) in tokens.iter().zip(&texts) {
+            assert_eq!(&store.materialize_string(token, Some(&|_| None)), text);
+        }
+        assert_eq!(store.materialize_string(&third_token, None), third);
     }
 
     #[test]
