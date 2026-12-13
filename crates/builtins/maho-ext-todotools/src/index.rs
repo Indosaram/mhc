@@ -327,7 +327,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                     let home = std::env::var("HOME")
                         .or_else(|_| std::env::var("USERPROFILE"))
                         .unwrap_or_default();
-                    let setting = maho_core::settings_manager::SettingsManager::create(
+                    let setting = maho_core::settings_snapshot::load_settings_snapshot(
                         &ctx.cwd.to_string_lossy(),
                         &ctx.agent_dir.to_string_lossy(),
                         &home,
