@@ -782,18 +782,40 @@ impl MemoryExtension {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
                     };
-                    // The engine's turn work runs git; it must not hold up the async worker the
-                    // other session tasks (rendering, streaming) share.
-                    let engine_turn = crate::engine::blocking_in_place(|| {
-                        engine.before_agent_start(
-                            ctx,
-                            &sender,
-                            &event.prompt,
-                            &event.trigger,
-                            event.preview,
-                            &event.system_prompt,
-                        )
-                    });
+                    // PERF-DIVERGENCE(memory engine §4, §6): upstream runs the turn's projection,
+                    // reminder and note recall inline in the hook; this port runs them on tokio's
+                    // blocking pool and awaits them. mhc's runtime is current-thread, so their git
+                    // calls (`rev-parse HEAD`, `git status`, `ls-tree`/`cat-file` when HEAD moved)
+                    // would otherwise stop input and rendering. The same engine code runs under the
+                    // same locks in the same order, and the hook still finishes it before going on.
+                    let engine_turn = {
+                        let engine = Arc::clone(&engine);
+                        let sender = Arc::clone(&sender);
+                        let ctx = ctx.clone();
+                        let prompt = event.prompt.clone();
+                        let trigger = event.trigger.clone();
+                        let preview = event.preview;
+                        let system_prompt = event.system_prompt.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            engine.before_agent_start(
+                                &ctx,
+                                &sender,
+                                &prompt,
+                                &trigger,
+                                preview,
+                                &system_prompt,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(turn) => turn,
+                            Err(error) if error.is_panic() => {
+                                std::panic::resume_unwind(error.into_panic())
+                            }
+                            // Cancelled only while the runtime shuts down: nothing to add.
+                            Err(_) => crate::engine_session::TurnAdditions::default(),
+                        }
+                    };
                     let base = engine_turn
                         .system_prompt
                         .unwrap_or_else(|| event.system_prompt.clone());
@@ -1741,15 +1763,30 @@ pub fn engine_tool_definitions(engine: &Arc<Engine>, view: &Value) -> Vec<ToolDe
                     ToolError::Message("Persistent memory is not available.".into())
                 })?;
                 let (turn, trailers) = engine.save_trailers(&session);
+                // PERF-DIVERGENCE(memory engine §5.1): upstream applies and commits the patch on
+                // the event loop; this port runs the whole write (the writer lock with its retry
+                // wait of up to 5 s, the file writes, validation and `git commit`) on tokio's
+                // blocking pool and awaits it, because mhc's runtime is current-thread and the
+                // wait and git calls would stop input and rendering. Same steps, same lock, same
+                // outcome.
+                let runtime = tokio::runtime::Handle::current();
+                let write_config = config.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    runtime.block_on(engine_tools::apply_patch_and_push(
+                        &store,
+                        &write_config,
+                        &patch,
+                        message.as_deref(),
+                        &trailers,
+                    ))
+                })
+                .await;
                 // The push threads run on; this session outlives them.
-                let (outcome, _pushes) = engine_tools::apply_patch_and_push(
-                    &store,
-                    &config,
-                    &patch,
-                    message.as_deref(),
-                    &trailers,
-                )
-                .await
+                let (outcome, _pushes) = match written {
+                    Ok(written) => written,
+                    Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+                    Err(error) => Err(format!("Memory unchanged: {error}")),
+                }
                 .map_err(ToolError::Message)?;
                 engine.saved(&session, turn);
                 let (write_notice, soul_notice) = engine_tools::notices(&config);

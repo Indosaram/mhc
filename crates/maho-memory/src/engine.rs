@@ -1103,8 +1103,11 @@ pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<Writer
                     return Err(format!("memory is busy: {contention}"));
                 }
                 // A cross-process file lock has no wake-up signal; a short bounded retry is the
-                // only way to wait for another process to release it. The wait hands the async
-                // worker's other tasks off when a caller waits from one.
+                // only way to wait for another process to release it. On a multi-thread runtime
+                // the wait hands the worker's other tasks off; mhc's runtimes are current-thread,
+                // where it runs inline, so the per-turn and per-tool callers (the
+                // `before_agent_start` hook and `memory_apply_patch`) call this from tokio's
+                // blocking pool instead.
                 blocking_in_place(|| std::thread::sleep(WRITER_LOCK_STEP));
                 record.created_at = host.now();
             }
