@@ -1443,6 +1443,25 @@ pub struct ForkProvenance {
     pub parent_session: String,
     pub inherited_through_entry_id: Option<String>,
 }
+/// The prefix of a host's resident-string token: a string a session host keeps out of an entry's
+/// resident form (see `SessionManager::for_each_entry_where`) is replaced by this prefix and the
+/// content hash of the text.
+pub const RESIDENT_STRING_PREFIX: &str = "\u{0}senpi-resident-string:v1:";
+
+/// Whether `value` holds a resident-string token anywhere, i.e. whether its resident form may hide
+/// text the materialized entry has.
+pub fn contains_resident_token(value: &JsonValue) -> bool {
+    match value {
+        JsonValue::String(text) => text.starts_with(RESIDENT_STRING_PREFIX),
+        JsonValue::Array(items) => items.iter().any(contains_resident_token),
+        JsonValue::Object(object) => object.values().any(contains_resident_token),
+        JsonValue::Null | JsonValue::Bool(_) | JsonValue::Number(_) => false,
+    }
+}
+
+/// A keep predicate over an entry's resident form (`SessionManager::for_each_entry_where`).
+pub type SessionEntryFilter<'a> = dyn Fn(&JsonValue) -> bool + 'a;
+
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1461,6 +1480,22 @@ pub trait SessionManager: ToolSessionManager {
     /// own visit, so a full scan never holds a copy of the whole history.
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
         self.get_entries().into_iter().for_each(visit);
+    }
+    /// Visits the entries of `for_each_entry()` that `keep` accepts, in order. Hosts call `keep` on
+    /// an entry's resident form before materializing it, so rejected entries are never copied. In
+    /// that form a large string may be a resident token (`contains_resident_token`): `keep` must
+    /// read only short identifying fields (`type`, `customType`, `message.role`), or also accept
+    /// every entry that holds a token when it inspects content.
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
+        self.for_each_entry(&mut |entry| {
+            if keep(&entry.data) {
+                visit(entry);
+            }
+        });
     }
     /// senpi `buildSessionContext().messages`: the LLM-facing messages from the current leaf, or
     /// `None` when the host cannot build them and the caller should project `get_entries()` itself.

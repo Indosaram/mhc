@@ -62,9 +62,16 @@ impl SessionManager for SessionView {
         })
     }
     fn for_each_entry(&self, visit: &mut dyn FnMut(SessionEntry)) {
+        self.for_each_entry_where(&|_| true, visit);
+    }
+    fn for_each_entry_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(SessionEntry),
+    ) {
         if let Some(session) = (self.session)() {
             session.with_session_manager(|manager| {
-                manager.for_each_entry(&|_| true, &mut |value| visit(entry(value)));
+                manager.for_each_entry(keep, &mut |value| visit(entry(value)));
             });
         }
     }

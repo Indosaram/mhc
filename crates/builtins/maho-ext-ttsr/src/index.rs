@@ -44,6 +44,12 @@ fn now() -> u64 {
             duration.as_millis().min(u128::from(u64::MAX)) as u64
         })
 }
+/// The entries a session start restores from: custom records and assistant replies. It reads only
+/// `type` and `message.role`, so it gives the same answer on a host's resident form of the entry.
+fn is_restored_entry(entry: &serde_json::Value) -> bool {
+    entry["type"] == "custom"
+        || (entry["type"] == "message" && entry["message"]["role"] == "assistant")
+}
 fn owner_name(owner: DetectionOwner) -> &'static str {
     match owner {
         DetectionOwner::CollapseRepetition => "collapse-repetition",
@@ -128,16 +134,12 @@ impl State {
             disabled_rules: disabled.clone(),
             ..Default::default()
         });
-        // PERF-DIVERGENCE(senpi ttsr): upstream scans a copy of every entry; this visits them one at
-        // a time and keeps only custom records and assistant replies, the two kinds read below.
+        // PERF-DIVERGENCE(senpi ttsr): upstream scans a copy of every entry; this asks the host for
+        // only custom records and assistant replies, the two kinds read below, so the rest of the
+        // history is never materialized.
         let mut entries = Vec::new();
-        ctx.session_manager.for_each_entry(&mut |entry| {
-            if entry.kind == "custom"
-                || (entry.kind == "message" && entry.data["message"]["role"] == "assistant")
-            {
-                entries.push(entry);
-            }
-        });
+        ctx.session_manager
+            .for_each_entry_where(&is_restored_entry, &mut |entry| entries.push(entry));
         for entry in &entries {
             let value = &entry.data;
             if value["type"] != "custom" {
@@ -551,6 +553,38 @@ impl Extension for TtsrExtension {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_restored_entry_filter_gives_the_same_answer_on_the_resident_form() {
+        let long = "x".repeat(64 * 1024);
+        let token = format!("{}{}", maho_ext_api::RESIDENT_STRING_PREFIX, "0".repeat(64));
+        // (materialized, resident): the host tokenizes only large strings, never `type` or `role`.
+        let pairs = [
+            (
+                serde_json::json!({"type": "custom", "customType": "rule-activation", "data": {"note": long}}),
+                serde_json::json!({"type": "custom", "customType": "rule-activation", "data": {"note": token}}),
+            ),
+            (
+                serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": long}]}}),
+                serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": token}]}}),
+            ),
+            (
+                serde_json::json!({"type": "message", "message": {"role": "user", "content": long}}),
+                serde_json::json!({"type": "message", "message": {"role": "user", "content": token}}),
+            ),
+            (
+                serde_json::json!({"type": "custom_message", "customType": "x", "content": long}),
+                serde_json::json!({"type": "custom_message", "customType": "x", "content": token}),
+            ),
+        ];
+        for (materialized, resident) in &pairs {
+            assert_eq!(is_restored_entry(resident), is_restored_entry(materialized));
+        }
+        let kept = pairs
+            .iter()
+            .map(|(_, resident)| is_restored_entry(resident))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, [true, true, false, false]);
+    }
     #[test]
     fn activation_failure_appends_remediation_error_and_preserves_failure_message() {
         use maho_ext_api::*;

@@ -77,6 +77,11 @@ pub fn desired_session_name(
 use maho_ext_api::*;
 use std::sync::{Arc, Mutex};
 pub struct PromptUrlWidget;
+/// The entries the SessionStart scan reads: user messages. It reads only `type` and
+/// `message.role`, so it gives the same answer on a host's resident form of the entry.
+fn is_user_message(entry: &Value) -> bool {
+    entry["type"] == "message" && entry["message"]["role"] == "user"
+}
 fn user_text(content: &Value) -> String {
     content.as_str().map(str::to_owned).unwrap_or_else(|| {
         content.as_array().map_or_else(String::new, |parts| {
@@ -152,16 +157,15 @@ impl Extension for PromptUrlWidget {
                             ExtensionEvent::BeforeAgentStart(event) => event.prompt.clone(),
                             _ => {
                                 let mut found = String::new();
-                                ctx.session_manager.for_each_entry(&mut |entry| {
-                                    if entry.data["type"] == "message"
-                                        && entry.data["message"]["role"] == "user"
-                                    {
+                                ctx.session_manager.for_each_entry_where(
+                                    &is_user_message,
+                                    &mut |entry| {
                                         let text = user_text(&entry.data["message"]["content"]);
                                         if extract_prompt_match(&text).is_some() {
                                             found = text;
                                         }
-                                    }
-                                });
+                                    },
+                                );
                                 found
                             }
                         };
@@ -232,5 +236,37 @@ impl Extension for PromptUrlWidget {
                 })
             }),
         );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_user_message_filter_gives_the_same_answer_on_the_resident_form() {
+        let long = "x".repeat(64 * 1024);
+        let token = format!("{}{}", maho_ext_api::RESIDENT_STRING_PREFIX, "0".repeat(64));
+        // (materialized, resident): the host tokenizes only large strings, never `type` or `role`.
+        let pairs = [
+            (
+                json!({"type": "message", "message": {"role": "user", "content": long}}),
+                json!({"type": "message", "message": {"role": "user", "content": token}}),
+            ),
+            (
+                json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": long}]}}),
+                json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": token}]}}),
+            ),
+            (
+                json!({"type": "custom", "customType": "user", "data": {"text": long}}),
+                json!({"type": "custom", "customType": "user", "data": {"text": token}}),
+            ),
+        ];
+        for (materialized, resident) in &pairs {
+            assert_eq!(is_user_message(resident), is_user_message(materialized));
+        }
+        assert!(is_user_message(&pairs[0].1));
+        assert!(!is_user_message(&pairs[1].1));
+        assert!(!is_user_message(&pairs[2].1));
     }
 }

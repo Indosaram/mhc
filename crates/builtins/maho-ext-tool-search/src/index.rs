@@ -273,16 +273,21 @@ pub fn register_session_hooks(
                 let mut service = service.lock().await;
                 service.begin_session()?;
                 // PERF-DIVERGENCE(senpi mcp service): upstream copies every session entry and then
-                // keeps the marker candidates; this visits the entries one at a time and keeps only
-                // the candidates. Same candidates, same restored tools.
+                // keeps the marker candidates; this asks the host for the entries whose resident form
+                // may hold a marker and keeps the candidates among them. Same candidates, same
+                // restored tools.
                 if service.needs_history_scan()? {
                     let mut candidates = Vec::new();
-                    ctx.session_manager.for_each_entry(&mut |entry| {
-                        if crate::engine::marker_candidates::may_hold_activation_marker(&entry.data)
-                        {
-                            candidates.push(entry.data);
-                        }
-                    });
+                    ctx.session_manager.for_each_entry_where(
+                        &crate::engine::marker_candidates::resident_may_hold_activation_marker,
+                        &mut |entry| {
+                            if crate::engine::marker_candidates::may_hold_activation_marker(
+                                &entry.data,
+                            ) {
+                                candidates.push(entry.data);
+                            }
+                        },
+                    );
                     service.maybe_rehydrate_from_history(&candidates)?;
                 }
                 Ok(maho_ext_api::EventResult::None)
