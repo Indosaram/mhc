@@ -8709,7 +8709,9 @@ impl AgentSession {
                 self.release_tool_barrier(&spec.id);
             }
             // senpi settles the run before rethrowing: without this the run-active flag stays set
-            // and every later prompt is refused as an interrupted run.
+            // and every later prompt is refused as an interrupted run. The start claim is released
+            // first, as on the success path below.
+            drop(_prompt_start);
             heap_future(|| self.emit_agent_settled()).await;
             return Err(error);
         }
@@ -8718,6 +8720,11 @@ impl AgentSession {
         let required_compaction_error = self.state().required_compaction_admission_error.take();
         drop(_work);
         drop(_admission);
+        // senpi `prompt()` calls `releaseStart` before the run starts, so input submitted while
+        // `agent_settled` handlers run claims and starts its own turn. Held across the settle, the
+        // claim makes a Steer/FollowUp prompt look like it is joining a pending start: it is queued
+        // with no run left to drain it, and the turn never starts.
+        drop(_prompt_start);
         heap_future(|| self.emit_agent_settled()).await;
         // senpi `_promptAgent`: the stored admission rejection surfaces as the prompt rejecting.
         if let Some(error) = required_compaction_error {
