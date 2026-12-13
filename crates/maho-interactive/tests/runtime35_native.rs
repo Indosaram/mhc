@@ -6766,6 +6766,62 @@ async fn shown_tips_are_read_at_once_and_committed_by_the_serial_writer() {
 }
 
 #[tokio::test]
+async fn remembered_thinking_level_is_read_at_once_and_committed_by_the_serial_writer() {
+    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
+        None,
+        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
+        "faux",
+        "faux-1",
+        false,
+    );
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    // Holds the writer, so the thinking-level write queued after it stays unwritten until released.
+    mode.queue_write_for_test(move || gate.recv().map_err(|error| error.to_string()));
+    let remembered = || {
+        session.with_settings_manager(|settings| {
+            settings
+                .get_global()
+                .get("modelThinkingLevels")
+                .and_then(|levels| levels.get("faux/faux-1"))
+                .cloned()
+        })
+    };
+    mode.apply_thinking_level_for_test(maho_ai::types::ModelThinkingLevel::Off, true);
+    assert_eq!(
+        remembered(),
+        Some(serde_json::json!("off")),
+        "the remembered level is read at once, before its write"
+    );
+    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
+    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
+    mode.poll_after_paint(&waker);
+    assert!(
+        mode.has_parked_action_for_test(),
+        "the thinking-level write waits behind the held writer"
+    );
+    assert_eq!(remembered(), Some(serde_json::json!("off")));
+    release.send(()).expect("release the writer");
+    let mut wakes = 0usize;
+    loop {
+        mode.poll_after_paint(&waker);
+        if !mode.has_parked_action_for_test() {
+            break;
+        }
+        wakes += 1;
+        assert!(wakes < 8, "the parked thinking-level write did not settle");
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
+            .await
+            .expect("a parked settings write must wake the frame within 10s")
+            .expect("a parked settings write wakes the frame");
+    }
+    assert_eq!(
+        remembered(),
+        Some(serde_json::json!("off")),
+        "the settings hold what the inline write left"
+    );
+}
+
+#[tokio::test]
 async fn quit_commits_writes_still_queued() {
     let (mut mode, _directory) = native_mode();
     let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

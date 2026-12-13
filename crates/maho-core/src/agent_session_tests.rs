@@ -4347,6 +4347,102 @@ async fn cycling_the_model_on_an_idle_session_keeps_the_resident_tokens() {
     );
 }
 
+/// [`GatedSettingsStorage`]'s gate: once armed, the next settings-file write signals the sender
+/// and waits on the receiver.
+type SettingsWriteGate = Arc<
+    Mutex<
+        Option<(
+            std::sync::mpsc::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        )>,
+    >,
+>;
+
+/// In-memory settings documents behind a gate that can hold one write.
+struct GatedSettingsStorage {
+    inner: Box<dyn crate::settings_manager::SettingsStorage>,
+    gate: SettingsWriteGate,
+}
+
+impl crate::settings_manager::SettingsStorage for GatedSettingsStorage {
+    fn with_lock(
+        &self,
+        scope: crate::settings_manager::SettingsScope,
+        update: &mut dyn FnMut(Option<&str>) -> Option<String>,
+    ) -> Result<(), String> {
+        let armed = lock(&self.gate).take();
+        if let Some((release, entered)) = armed {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        self.inner.with_lock(scope, update)
+    }
+
+    fn detached(&self) -> Option<Box<dyn crate::settings_manager::SettingsStorage>> {
+        Some(Box::new(Self {
+            inner: self.inner.detached()?,
+            gate: self.gate.clone(),
+        }))
+    }
+}
+
+#[tokio::test]
+async fn persisted_global_settings_writes_commit_in_call_order() {
+    use crate::settings_manager::SettingsStorage as _;
+    use std::{future::Future, task::Poll};
+    let session = test_session();
+    let documents = crate::settings_manager::InMemorySettingsStorage::default();
+    let gate = SettingsWriteGate::default();
+    *lock(&session.settings_manager) = SettingsManager::from_storage(
+        Box::new(GatedSettingsStorage {
+            inner: documents
+                .detached()
+                .expect("in-memory storage has a detached handle"),
+            gate: gate.clone(),
+        }),
+        false,
+    );
+    let (release, held) = std::sync::mpsc::channel();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel();
+    *lock(&gate) = Some((held, entered_tx));
+    let default_model = |id: &str| Map::from_iter([("defaultModel".to_owned(), Value::from(id))]);
+
+    let mut first = Box::pin(session.persist_global_settings(default_model("x")));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "the first write runs on the blocking pool");
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+        .await
+        .expect("the first write must reach the settings file within 10s")
+        .expect("the first write holds the settings file");
+    let mut second = Box::pin(session.persist_global_settings(default_model("y")));
+    let pending =
+        std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx).is_pending())).await;
+    assert!(pending, "the second write waits for the first");
+    release.send(()).expect("release the first write");
+    let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(first, second)
+    })
+    .await
+    .expect("both writes must settle within 10s");
+    first.expect("first write");
+    second.expect("second write");
+
+    let on_disk: Value = serde_json::from_str(
+        &documents
+            .content(crate::settings_manager::SettingsScope::Global)
+            .expect("written"),
+    )
+    .expect("json");
+    assert_eq!(on_disk["defaultModel"], "y", "the later write lands last");
+    assert_eq!(
+        session
+            .with_settings_manager(|manager| manager.get_string("defaultModel"))
+            .as_deref(),
+        Some("y")
+    );
+}
+
 #[tokio::test]
 async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
     let temp = tempfile::tempdir().expect("tempdir");

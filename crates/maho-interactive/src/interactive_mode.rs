@@ -377,32 +377,27 @@ struct PendingWrite {
 }
 
 impl PendingWrite {
-    /// `SettingsManager::set(Global, values)`, then `settle` with its result. The disk half runs
-    /// without the session's settings mutex: the file lock can wait for another process, and the UI
-    /// thread takes that mutex on every streaming delta. Only preparing the write and installing the
-    /// written values hold it.
+    /// `SettingsManager::set(Global, values)` (`AgentSession::persist_global_settings_blocking`,
+    /// which holds the session's settings mutex only to prepare the write and install the written
+    /// values), then `settle` with its result.
     fn global_settings(
         session: Arc<AgentSession>,
         values: maho_core::settings_manager::Settings,
         settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
     ) -> Self {
-        use maho_core::settings_manager::SettingsScope;
         Self {
-            work: Box::new(move || -> Result<(), String> {
-                let Some(write) = session.with_settings_manager(|settings| {
-                    settings.prepare_set(SettingsScope::Global, &values)
-                }) else {
-                    return session.with_settings_manager_mut(|settings| {
-                        settings.set(SettingsScope::Global, &values)
-                    });
-                };
-                write.persist()?;
-                session.with_settings_manager_mut(|settings| settings.apply_write(&write));
-                Ok(())
-            }),
+            work: Box::new(move || session.persist_global_settings_blocking(&values)),
             settle: Box::new(settle),
         }
     }
+}
+
+/// Reports a failed queued thinking-level write as the inline write did: a `ContinuationError`
+/// from the session that made the change.
+fn report_thinking_write_error(_: &mut InteractiveMode, session: &AgentSession, error: String) {
+    session.emit(maho_ext_api::AgentSessionEvent::ContinuationError {
+        error_message: error,
+    });
 }
 
 /// senpi `compactionQueuedMessages` / `compactionInFlightMessages`, shared with the running flush.
@@ -5490,41 +5485,7 @@ impl InteractiveMode {
                     );
                 }
                 ControlSurfaceAction::SelectThinkingLevel { level, remember } => {
-                    // senpi `applyThinkingLevel(this, level, remember)`.
-                    if remember {
-                        self.session.set_thinking_level(level);
-                        let current = self.session.thinking_level();
-                        if current != maho_ai::types::ModelThinkingLevel::Off
-                            || self.session.supports_thinking()
-                        {
-                            let values: maho_core::settings_manager::Settings = [(
-                                "defaultThinkingLevel".into(),
-                                serde_json::json!(current.as_str()),
-                            )]
-                            .into_iter()
-                            .collect();
-                            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
-                            // `applyThinkingLevel` saves `defaultThinkingLevel` synchronously;
-                            // `SettingsManager::set` can sleep on the settings lock, so the write is
-                            // queued for the serial settings writer after paint and a failure is shown then.
-                            self.queue_global_settings_write(values, |mode, result| {
-                                if let Err(error) = result {
-                                    mode.show_error(&error);
-                                }
-                            });
-                        }
-                    } else {
-                        self.session.set_session_thinking_level(level);
-                    }
-                    if let Some(footer) = &mut self.footer {
-                        footer.invalidate();
-                    }
-                    self.update_editor_border_color();
-                    self.show_status(if remember {
-                        format!("Default thinking level: {}", level.as_str())
-                    } else {
-                        format!("Thinking level: {}", level.as_str())
-                    });
+                    self.apply_thinking_level(level, remember);
                 }
                 ControlSurfaceAction::InterruptTurn { reply } => {
                     // senpi `abortAndFireQueuedMessages`: queued input returns to the editor, then the
@@ -5540,6 +5501,30 @@ impl InteractiveMode {
                 }
             }
         }
+    }
+
+    /// senpi `applyThinkingLevel(this, level, remember)`, for the control endpoint.
+    fn apply_thinking_level(&mut self, level: maho_ai::types::ModelThinkingLevel, remember: bool) {
+        if remember {
+            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream `setThinkingLevel`
+            // and `applyThinkingLevel` save the per-model levels and `defaultThinkingLevel`
+            // synchronously; `SettingsManager::set` can sleep on the settings lock, so the values
+            // are installed in memory at once and one write is queued for the serial settings
+            // writer after paint. A failure rolls them back and is reported then.
+            let ahead = self.session.set_thinking_level_deferred(level, true);
+            self.queue_set_ahead_write(ahead, report_thinking_write_error);
+        } else {
+            self.session.set_session_thinking_level(level);
+        }
+        if let Some(footer) = &mut self.footer {
+            footer.invalidate();
+        }
+        self.update_editor_border_color();
+        self.show_status(if remember {
+            format!("Default thinking level: {}", level.as_str())
+        } else {
+            format!("Thinking level: {}", level.as_str())
+        });
     }
 
     /// The `host` dependency of core's `create_session_control_actions` for this terminal.
@@ -5910,11 +5895,17 @@ impl InteractiveMode {
                         let _ = host.cycle_thinking_level().await;
                     });
                 }
-                None => {
-                    if self.session.cycle_thinking_level().is_none() {
-                        self.show_status("Current model does not support thinking".into());
+                // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
+                // `cycleThinkingLevel` saves the level synchronously; `SettingsManager::set` can
+                // sleep on the settings lock, so the values are installed in memory at once and
+                // the write is queued for the serial settings writer after paint. A failure rolls
+                // them back and is reported then.
+                None => match self.session.cycle_thinking_level_deferred() {
+                    Some((_, ahead)) => {
+                        self.queue_set_ahead_write(ahead, report_thinking_write_error)
                     }
-                }
+                    None => self.show_status("Current model does not support thinking".into()),
+                },
             }
             return;
         }
@@ -6773,6 +6764,16 @@ impl InteractiveMode {
             work: Box::new(work),
             settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
         });
+    }
+
+    /// Test seam: apply a thinking level as the control endpoint's `SelectThinkingLevel` does.
+    #[doc(hidden)]
+    pub fn apply_thinking_level_for_test(
+        &mut self,
+        level: maho_ai::types::ModelThinkingLevel,
+        remember: bool,
+    ) {
+        self.apply_thinking_level(level, remember);
     }
 
     /// Test seam: record `tip_id` as shown at `now_ms`, as tip resolution does.
@@ -9232,6 +9233,23 @@ impl InteractiveMode {
                 values,
                 settle,
             ));
+    }
+
+    /// Queue the write of values a session setter already installed in memory
+    /// (`SettingsManager::apply_set_ahead`). If it fails, the values are rolled back in that session
+    /// and `report` shows the error.
+    fn queue_set_ahead_write(
+        &mut self,
+        ahead: maho_core::settings_manager::SetAhead,
+        report: impl FnOnce(&mut InteractiveMode, &AgentSession, String) + 'static,
+    ) {
+        let session = self.session.clone();
+        self.queue_global_settings_write(ahead.values().clone(), move |mode, result| {
+            if let Err(error) = result {
+                session.with_settings_manager_mut(|settings| settings.roll_back(ahead));
+                report(mode, &session, error);
+            }
+        });
     }
 
     /// Advance the in-flight abort request and turn one step so a running provider keeps producing

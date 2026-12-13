@@ -532,6 +532,17 @@ pub struct PendingModelSwitch {
     pub notice: String,
 }
 
+/// A thinking level [`AgentSession::select_thinking_level`] set on the agent, carried to the rest
+/// of the change.
+struct ThinkingLevelChange {
+    effective: ModelThinkingLevel,
+    previous: ModelThinkingLevel,
+    effective_selection: Option<ThinkingSelection>,
+    changing: bool,
+    selection_changed: bool,
+    model: Model,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContextUsage {
     pub tokens: Option<u64>,
@@ -776,6 +787,9 @@ struct AgentSessionState {
     wake_sources: WakeSourceTracker,
     security_notices: crate::security_notices::SecurityNoticeSnapshot,
     shown_high_reasoning_warning_keys: BTreeSet<String>,
+    /// Resolves once the newest global settings write started by `persist_global_settings` ends,
+    /// so the next one waits for it.
+    settings_write_tail: Option<tokio::sync::oneshot::Receiver<()>>,
     extension_mode: ExtensionMode,
     extension_ui_context: Option<Arc<dyn ExtensionUi>>,
     extension_bound_ui: Option<(Arc<dyn ExtensionUi>, Arc<dyn ExtensionUi>)>,
@@ -5230,6 +5244,7 @@ impl AgentSession {
             wake_sources: WakeSourceTracker::default(),
             security_notices: Default::default(),
             shown_high_reasoning_warning_keys: BTreeSet::new(),
+            settings_write_tail: None,
             extension_mode: ExtensionMode::Print,
             extension_ui_context: None,
             extension_bound_ui: None,
@@ -16009,6 +16024,53 @@ impl AgentSession {
         f(&mut lock(&self.settings_manager))
     }
 
+    /// `SettingsManager::set(Global, values)` for a caller off the runtime thread. The disk half
+    /// runs without the settings mutex: the file lock can wait for another process, and the UI
+    /// thread takes that mutex on every streaming delta. Only preparing the write and installing
+    /// the written values hold it.
+    pub fn persist_global_settings_blocking(
+        &self,
+        values: &Map<String, Value>,
+    ) -> Result<(), String> {
+        use crate::settings_manager::SettingsScope;
+        let Some(write) = self
+            .with_settings_manager(|settings| settings.prepare_set(SettingsScope::Global, values))
+        else {
+            return self
+                .with_settings_manager_mut(|settings| settings.set(SettingsScope::Global, values));
+        };
+        write.persist()?;
+        self.with_settings_manager_mut(|settings| settings.apply_write(&write));
+        Ok(())
+    }
+
+    /// [`Self::persist_global_settings_blocking`] for async callers, without blocking the runtime
+    /// thread: it runs on the blocking pool once every write this session started here earlier
+    /// has ended, so a later write is never overtaken, and it runs to the end even when the caller
+    /// stops awaiting it.
+    async fn persist_global_settings(&self, values: Map<String, Value>) -> Result<(), String> {
+        let (done, tail) = tokio::sync::oneshot::channel::<()>();
+        let previous = self.state().settings_write_tail.replace(tail);
+        let session = self.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(previous) = previous {
+                // Resolves when the earlier write drops its end, whatever its outcome.
+                let _ = previous.blocking_recv();
+            }
+            let result = session.persist_global_settings_blocking(&values);
+            drop(done);
+            result
+        })
+        .await
+        .unwrap_or_else(|error| {
+            Err(if error.is_panic() {
+                "The settings write panicked".to_owned()
+            } else {
+                error.to_string()
+            })
+        })
+    }
+
     pub fn agent_dir(&self) -> String {
         self.state().agent_dir.clone()
     }
@@ -23439,6 +23501,40 @@ impl AgentSession {
         self.apply_thinking_level(level, true, Some(explicit_thinking_selection(level)));
     }
 
+    /// [`Self::set_thinking_level`] for a caller that queues the global write on its own serial
+    /// writer. The level, its session entry and events, and the global values in memory
+    /// (`SettingsManager::apply_set_ahead`) are all applied at once, so the next reads see them;
+    /// the caller persists `values()` and rolls them back with `SettingsManager::roll_back` if that
+    /// fails. `remember_default` also stores the level as `defaultThinkingLevel` when it is not an
+    /// `off` the model cannot think at (senpi `applyThinkingLevel(level, remember)`).
+    pub fn set_thinking_level_deferred(
+        &self,
+        level: ModelThinkingLevel,
+        remember_default: bool,
+    ) -> crate::settings_manager::SetAhead {
+        let change = self.select_thinking_level(level, Some(explicit_thinking_selection(level)));
+        let values = self.thinking_level_settings(&change, remember_default);
+        let ahead = self.with_settings_manager_mut(|manager| {
+            manager.apply_set_ahead(crate::settings_manager::SettingsScope::Global, &values)
+        });
+        self.finish_thinking_level(change);
+        ahead
+    }
+
+    /// [`Self::set_thinking_level`] for async callers: the global write runs off the runtime thread
+    /// (`persist_global_settings`) and is awaited where the inline write ran, so a failure is still
+    /// reported before the change's entry and events, and the settings hold the values on return.
+    pub async fn set_thinking_level_persisted(&self, level: ModelThinkingLevel) {
+        let change = self.select_thinking_level(level, Some(explicit_thinking_selection(level)));
+        let values = self.thinking_level_settings(&change, false);
+        if let Err(error) = self.persist_global_settings(values).await {
+            self.emit(AgentSessionEvent::ContinuationError {
+                error_message: error,
+            });
+        }
+        self.finish_thinking_level(change);
+    }
+
     /// Set the thinking level for this session without changing the global default.
     pub fn set_session_thinking_level(&self, level: ModelThinkingLevel) {
         self.apply_thinking_level(level, false, Some(explicit_thinking_selection(level)));
@@ -23450,6 +23546,26 @@ impl AgentSession {
         update_global_default: bool,
         selection: Option<ThinkingSelection>,
     ) {
+        let change = self.select_thinking_level(level, selection);
+        if update_global_default {
+            let values = self.thinking_level_settings(&change, false);
+            if let Err(error) = self.with_settings_manager_mut(|manager| {
+                manager.set(crate::settings_manager::SettingsScope::Global, &values)
+            }) {
+                self.emit(AgentSessionEvent::ContinuationError {
+                    error_message: error,
+                });
+            }
+        }
+        self.finish_thinking_level(change);
+    }
+
+    /// The agent half of a thinking-level change: clamps `level` and sets it with its selection.
+    fn select_thinking_level(
+        &self,
+        level: ModelThinkingLevel,
+        selection: Option<ThinkingSelection>,
+    ) -> ThinkingLevelChange {
         let available = self.get_available_thinking_levels();
         let effective = if available.contains(&level) {
             level
@@ -23475,48 +23591,67 @@ impl AgentSession {
         self.agent
             .set_thinking_selection(effective_selection.clone());
 
-        let model = self.model();
-        if update_global_default {
-            // `setModelThinkingLevel`: `off` must not erase the level `/reasoning on` restores.
-            let key = format!("{}/{}", model.provider, model.id);
-            let global = self.with_settings_manager(|manager| manager.get_global().clone());
-            let mut levels = global
-                .get("modelThinkingLevels")
+        ThinkingLevelChange {
+            effective,
+            previous,
+            effective_selection,
+            changing,
+            selection_changed,
+            model: self.model(),
+        }
+    }
+
+    /// The global values a persistent thinking-level change writes.
+    fn thinking_level_settings(
+        &self,
+        change: &ThinkingLevelChange,
+        remember_default: bool,
+    ) -> Map<String, Value> {
+        let effective = change.effective;
+        // `setModelThinkingLevel`: `off` must not erase the level `/reasoning on` restores.
+        let key = format!("{}/{}", change.model.provider, change.model.id);
+        let global = self.with_settings_manager(|manager| manager.get_global().clone());
+        let mut levels = global
+            .get("modelThinkingLevels")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        levels.insert(key.clone(), Value::String(effective.as_str().to_owned()));
+        let mut values =
+            Map::from_iter([("modelThinkingLevels".to_owned(), Value::Object(levels))]);
+        if effective != ModelThinkingLevel::Off {
+            let mut last_on = global
+                .get("modelLastOnThinkingLevels")
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            levels.insert(key.clone(), Value::String(effective.as_str().to_owned()));
-            let mut values =
-                Map::from_iter([("modelThinkingLevels".to_owned(), Value::Object(levels))]);
-            if effective != ModelThinkingLevel::Off {
-                let mut last_on = global
-                    .get("modelLastOnThinkingLevels")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                last_on.insert(key, Value::String(effective.as_str().to_owned()));
-                values.insert(
-                    "modelLastOnThinkingLevels".to_owned(),
-                    Value::Object(last_on),
-                );
-            }
-            if (changing || selection_changed)
-                && (self.supports_thinking() || effective != ModelThinkingLevel::Off)
-            {
-                values.insert(
-                    "defaultThinkingLevel".to_owned(),
-                    Value::String(effective.as_str().to_owned()),
-                );
-            }
-            if let Err(error) = self.with_settings_manager_mut(|manager| {
-                manager.set(crate::settings_manager::SettingsScope::Global, &values)
-            }) {
-                self.emit(AgentSessionEvent::ContinuationError {
-                    error_message: error,
-                });
-            }
+            last_on.insert(key, Value::String(effective.as_str().to_owned()));
+            values.insert(
+                "modelLastOnThinkingLevels".to_owned(),
+                Value::Object(last_on),
+            );
         }
+        if (remember_default || change.changing || change.selection_changed)
+            && (self.supports_thinking() || effective != ModelThinkingLevel::Off)
+        {
+            values.insert(
+                "defaultThinkingLevel".to_owned(),
+                Value::String(effective.as_str().to_owned()),
+            );
+        }
+        values
+    }
 
+    /// The session half of a thinking-level change: its entry and events, only on change.
+    fn finish_thinking_level(&self, change: ThinkingLevelChange) {
+        let ThinkingLevelChange {
+            effective,
+            previous,
+            effective_selection,
+            changing,
+            selection_changed,
+            model,
+        } = change;
         if changing || selection_changed {
             let selection_value = effective_selection
                 .as_ref()
@@ -23598,8 +23733,8 @@ impl AgentSession {
         });
     }
 
-    /// Cycle to the next thinking level; `None` when the model does not support thinking.
-    pub fn cycle_thinking_level(&self) -> Option<ModelThinkingLevel> {
+    /// The level a cycle moves to; `None` when the model does not support thinking.
+    fn next_thinking_level(&self) -> Option<ModelThinkingLevel> {
         if !self.supports_thinking() {
             return None;
         }
@@ -23612,8 +23747,28 @@ impl AgentSession {
             .iter()
             .position(|level| *level == current)
             .unwrap_or(levels.len() - 1);
-        let next = levels[(index + 1) % levels.len()];
+        Some(levels[(index + 1) % levels.len()])
+    }
+
+    /// Cycle to the next thinking level; `None` when the model does not support thinking.
+    pub fn cycle_thinking_level(&self) -> Option<ModelThinkingLevel> {
+        let next = self.next_thinking_level()?;
         self.set_thinking_level(next);
+        Some(next)
+    }
+
+    /// [`Self::cycle_thinking_level`] through [`Self::set_thinking_level_deferred`].
+    pub fn cycle_thinking_level_deferred(
+        &self,
+    ) -> Option<(ModelThinkingLevel, crate::settings_manager::SetAhead)> {
+        let next = self.next_thinking_level()?;
+        Some((next, self.set_thinking_level_deferred(next, false)))
+    }
+
+    /// [`Self::cycle_thinking_level`] through [`Self::set_thinking_level_persisted`].
+    pub async fn cycle_thinking_level_persisted(&self) -> Option<ModelThinkingLevel> {
+        let next = self.next_thinking_level()?;
+        self.set_thinking_level_persisted(next).await;
         Some(next)
     }
 

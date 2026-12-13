@@ -522,7 +522,8 @@ impl InteractiveSession for LocalInteractiveSession {
         Box::pin(async move {
             Ok(self
                 .session
-                .cycle_thinking_level()
+                .cycle_thinking_level_persisted()
+                .await
                 .map(|level| level.as_str().to_owned()))
         })
     }
