@@ -116,6 +116,21 @@ impl SessionManager for SessionView {
             },
         )
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        (self.session)().map_or_else(Vec::new, |session| {
+            session.with_session_manager(|manager| {
+                manager
+                    .current_branch_tail_where(keep, satisfied)
+                    .into_iter()
+                    .map(entry)
+                    .collect()
+            })
+        })
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         (self.session)()?
             .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))

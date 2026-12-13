@@ -2146,6 +2146,21 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             },
         )
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&Value) -> bool,
+    ) -> Vec<maho_ext_api::SessionEntry> {
+        self.session.upgrade().map_or_else(Vec::new, |inner| {
+            AgentSession { inner }.with_session_manager(|manager| {
+                manager
+                    .current_branch_tail_where(keep, satisfied)
+                    .into_iter()
+                    .map(session_entry_from_value)
+                    .collect()
+            })
+        })
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
         let inner = self.session.upgrade()?;
         AgentSession { inner }
@@ -4414,6 +4429,17 @@ impl maho_ext_api::SessionManager for SessionContextManager {
                 tail.into_iter().map(session_entry_from_value).collect(),
             )
         })
+    }
+    fn get_branch_tail_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&Value) -> bool,
+    ) -> Vec<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| manager.current_branch_tail_where(keep, satisfied))
+            .into_iter()
+            .map(session_entry_from_value)
+            .collect()
     }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
         self.session

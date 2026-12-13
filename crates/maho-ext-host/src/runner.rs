@@ -518,6 +518,14 @@ impl SessionManager for ContextSessionManager {
         self.active();
         self.session.get_branch_tail(min_entries, satisfied)
     }
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        self.active();
+        self.session.get_branch_tail_where(keep, satisfied)
+    }
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {
         self.active();
         self.session.get_latest_branch_entry_of_kind(kind)

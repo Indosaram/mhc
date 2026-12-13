@@ -198,6 +198,29 @@ impl maho_ext_api::Extension for TodotoolsExtension {
         );
     }
 }
+/// The todo state the current branch ends with. Each state entry replaces the previous state
+/// wholesale, so the newest entry that parses is the whole answer.
+// PERF-DIVERGENCE(todotools state restore): upstream reconstructs the state from the whole branch;
+// this port walks back only to the newest todo entry that parses and materializes only the entries
+// `get_latest_state_from_branch_entries` reads (custom todo states, todo/todowrite tool results).
+fn latest_todo_state(session_manager: &dyn maho_ext_api::SessionManager) -> TodoState {
+    let tail = session_manager.get_branch_tail_where(
+        &crate::todo_storage::is_todo_state_entry,
+        &mut |data: &Value| {
+            let payload = if data.get("type").and_then(Value::as_str) == Some("custom") {
+                data.get("data")
+            } else {
+                data.get("message")
+                    .and_then(|message| message.get("details"))
+            };
+            payload
+                .and_then(crate::todo_storage::read_todo_state_payload)
+                .is_some()
+        },
+    );
+    let entries = tail.into_iter().map(|entry| entry.data).collect::<Vec<_>>();
+    crate::todo_storage::get_latest_state_from_branch_entries(&entries)
+}
 pub fn register_state_hooks(
     api: &mut maho_ext_api::ExtensionApi,
     actions: std::sync::Arc<dyn maho_ext_api::ExtensionActions>,
@@ -213,37 +236,7 @@ pub fn register_state_hooks(
             std::sync::Arc::new(move |_event, ctx| {
                 let accessors = accessors.clone();
                 Box::pin(async move {
-                    // Each state entry replaces the previous state wholesale, so the newest entry that parses is the whole answer.
-                    let (_, tail) = ctx.session_manager.get_branch_tail(0, &mut |data: &Value| {
-                        let payload = match data.get("type").and_then(Value::as_str) {
-                            Some("custom") => {
-                                if data.get("customType").and_then(Value::as_str)
-                                    == Some(crate::todo_types::TODO_STATE_ENTRY_TYPE)
-                                {
-                                    data.get("data")
-                                } else {
-                                    None
-                                }
-                            }
-                            Some("message") => data
-                                .get("message")
-                                .filter(|message| {
-                                    message.get("role").and_then(Value::as_str)
-                                        == Some("toolResult")
-                                        && matches!(
-                                            message.get("toolName").and_then(Value::as_str),
-                                            Some("todo" | "todowrite")
-                                        )
-                                })
-                                .and_then(|message| message.get("details")),
-                            _ => None,
-                        };
-                        payload
-                            .and_then(crate::todo_storage::read_todo_state_payload)
-                            .is_some()
-                    });
-                    let entries = tail.into_iter().map(|entry| entry.data).collect::<Vec<_>>();
-                    let state = crate::todo_storage::get_latest_state_from_branch_entries(&entries);
+                    let state = latest_todo_state(ctx.session_manager.as_ref());
                     accessors.set_current_phases(state.phases);
                     accessors.set_current_ask(state.ask);
                     accessors.sync_widget(ctx, &[])?;
@@ -712,6 +705,87 @@ mod tests {
             captured(&entries),
             Some(("m1".into(), "Current request".into()))
         );
+    }
+    #[test]
+    fn latest_todo_state_matches_the_unfiltered_tail_read() {
+        // The read before the filtered tail: every entry back to the newest parsing todo entry.
+        fn unfiltered(session: &LiveBranch) -> TodoState {
+            let (_, tail) =
+                maho_ext_api::SessionManager::get_branch_tail(session, 0, &mut |data: &Value| {
+                    let payload = match data.get("type").and_then(Value::as_str) {
+                        Some("custom") => {
+                            if data.get("customType").and_then(Value::as_str)
+                                == Some(crate::todo_types::TODO_STATE_ENTRY_TYPE)
+                            {
+                                data.get("data")
+                            } else {
+                                None
+                            }
+                        }
+                        Some("message") => data
+                            .get("message")
+                            .filter(|message| {
+                                message.get("role").and_then(Value::as_str) == Some("toolResult")
+                                    && matches!(
+                                        message.get("toolName").and_then(Value::as_str),
+                                        Some("todo" | "todowrite")
+                                    )
+                            })
+                            .and_then(|message| message.get("details")),
+                        _ => None,
+                    };
+                    payload
+                        .and_then(crate::todo_storage::read_todo_state_payload)
+                        .is_some()
+                });
+            let entries = tail.into_iter().map(|entry| entry.data).collect::<Vec<_>>();
+            crate::todo_storage::get_latest_state_from_branch_entries(&entries)
+        }
+        let phases =
+            |name: &str| serde_json::json!({"schema":"v2","phases":[{"name":name,"tasks":[]}]});
+        let todo_type = crate::todo_types::TODO_STATE_ENTRY_TYPE;
+        let all = [
+            user_entry("m0", "request"),
+            session_entry(
+                "c0",
+                "custom",
+                serde_json::json!({"type":"custom","customType":todo_type,"data":phases("Custom")}),
+            ),
+            session_entry(
+                "r0",
+                "message",
+                serde_json::json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":phases("Todo")}}),
+            ),
+            session_entry(
+                "r1",
+                "message",
+                serde_json::json!({"type":"message","message":{"role":"toolResult","toolName":"read","details":phases("Read")}}),
+            ),
+            session_entry(
+                "cm",
+                "custom_message",
+                serde_json::json!({"type":"custom_message","customType":todo_type,"data":phases("Message")}),
+            ),
+            session_entry(
+                "r2",
+                "message",
+                serde_json::json!({"type":"message","message":{"role":"toolResult","toolName":"todowrite","details":{"schema":"bogus"}}}),
+            ),
+            session_entry(
+                "c1",
+                "custom",
+                serde_json::json!({"type":"custom","customType":"other","data":phases("Other")}),
+            ),
+            user_entry("m1", "next"),
+        ];
+        for end in 0..=all.len() {
+            for start in 0..=end {
+                let session = LiveBranch(std::sync::Mutex::new(all[start..end].to_vec()));
+                assert_eq!(latest_todo_state(&session), unfiltered(&session));
+            }
+        }
+        let session = LiveBranch(std::sync::Mutex::new(all.to_vec()));
+        assert_eq!(latest_todo_state(&session).phases[0].name, "Todo");
     }
     #[test]
     fn empty_op_is_not_an_explicit_operation() {

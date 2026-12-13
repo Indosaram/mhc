@@ -95,6 +95,25 @@ pub fn get_latest_state_from_branch_entries(entries: &[Value]) -> TodoState {
         )
     }))
 }
+/// Whether [`get_latest_state_from_branch_entries`] reads `entry`: a custom todo-state entry or a
+/// todo/todowrite tool result; it skips every other entry. Reads only `type`, `customType`,
+/// `message.role` and `message.toolName`, short identifiers a resident-string token (only
+/// strings of 1 KiB or more are tokenized) never replaces, so it may run on an entry's resident form.
+pub fn is_todo_state_entry(entry: &Value) -> bool {
+    match entry.get("type").and_then(Value::as_str) {
+        Some("custom") => {
+            entry.get("customType").and_then(Value::as_str) == Some(TODO_STATE_ENTRY_TYPE)
+        }
+        Some("message") => entry.get("message").is_some_and(|message| {
+            message.get("role").and_then(Value::as_str) == Some("toolResult")
+                && matches!(
+                    message.get("toolName").and_then(Value::as_str),
+                    Some("todo" | "todowrite")
+                )
+        }),
+        _ => false,
+    }
+}
 /// [`get_latest_state_from_branch_entries`] over `(type, entry)` pairs, so a caller holding
 /// session entries whose type is stored beside the payload need not copy each payload to insert it.
 pub fn get_latest_state_from_typed_entries<'a>(
