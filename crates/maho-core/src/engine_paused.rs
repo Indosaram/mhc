@@ -24,21 +24,28 @@ fn is_user_directed_custom_message(entry: &Value) -> bool {
         && custom_type(entry).is_some_and(is_user_directed_turn)
 }
 
+fn is_engine_paused_entry(entry: &Value) -> bool {
+    entry_type(entry) == Some("custom") && custom_type(entry) == Some(ENGINE_PAUSED_ENTRY_TYPE)
+}
+
+/// Whether `engine_pause_since_last_turn`'s newest-first scan decides at `entry`: a user message, a
+/// user-directed custom message, an engine turn start or a pause. A branch tail extended back to the
+/// first such entry therefore answers `engine_pause_since_last_turn` exactly as the whole branch does.
+pub fn ends_engine_pause_scan(entry: &Value) -> bool {
+    is_user_message(entry)
+        || is_user_directed_custom_message(entry)
+        || is_engine_paused_entry(entry)
+        || (entry_type(entry) == Some("custom")
+            && custom_type(entry) == Some(ENGINE_TURN_START_ENTRY_TYPE))
+}
+
 /// A pause was recorded after the latest turn started and nothing since has lifted it.
 pub fn engine_pause_since_last_turn(entries: &[Value]) -> bool {
-    for entry in entries.iter().rev() {
-        if is_user_message(entry) || is_user_directed_custom_message(entry) {
-            return false;
-        }
-        if entry_type(entry) == Some("custom") {
-            match custom_type(entry) {
-                Some(ENGINE_TURN_START_ENTRY_TYPE) => return false,
-                Some(ENGINE_PAUSED_ENTRY_TYPE) => return true,
-                _ => {}
-            }
-        }
-    }
-    false
+    entries
+        .iter()
+        .rev()
+        .find(|entry| ends_engine_pause_scan(entry))
+        .is_some_and(is_engine_paused_entry)
 }
 
 /// The latest engine turn was the repetitive-turns correction and has not already reported a stop.
@@ -96,6 +103,58 @@ mod tests {
         let mut spoke = paused;
         spoke.push(json!({"type": "message", "message": {"role": "user"}}));
         assert!(!engine_pause_since_last_turn(&spoke));
+    }
+
+    /// The find-based scan answers as the early-return loop it replaced, for every sequence of up
+    /// to four markers.
+    #[test]
+    fn the_pause_scan_matches_the_early_return_loop() {
+        fn loop_scan(entries: &[Value]) -> bool {
+            for entry in entries.iter().rev() {
+                if is_user_message(entry) || is_user_directed_custom_message(entry) {
+                    return false;
+                }
+                if entry_type(entry) == Some("custom") {
+                    match custom_type(entry) {
+                        Some(ENGINE_TURN_START_ENTRY_TYPE) => return false,
+                        Some(ENGINE_PAUSED_ENTRY_TYPE) => return true,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        }
+        let markers = [
+            custom(ENGINE_PAUSED_ENTRY_TYPE, json!({})),
+            custom(ENGINE_TURN_START_ENTRY_TYPE, json!({})),
+            custom("todo-state", json!({})),
+            json!({"type": "message", "message": {"role": "user"}}),
+            json!({"type": "message", "message": {"role": "assistant"}}),
+            json!({"type": "custom_message", "customType": "session-resumed"}),
+            json!({"type": "custom_message", "customType": "goal-continuation"}),
+        ];
+        let mut sequences: Vec<Vec<Value>> = vec![Vec::new()];
+        let mut frontier = sequences.clone();
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    markers.iter().map(move |marker| {
+                        let mut next = prefix.clone();
+                        next.push(marker.clone());
+                        next
+                    })
+                })
+                .collect();
+            sequences.extend(frontier.iter().cloned());
+        }
+        for entries in &sequences {
+            assert_eq!(
+                engine_pause_since_last_turn(entries),
+                loop_scan(entries),
+                "{entries:?}"
+            );
+        }
     }
 
     #[test]
