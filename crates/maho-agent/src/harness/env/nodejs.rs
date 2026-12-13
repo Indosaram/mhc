@@ -399,7 +399,16 @@ pub(super) fn run_command_bounded(
     })
 }
 
+/// The bash a `where`/`which` lookup found; a failed lookup is not kept, so it is retried.
+static BASH_ON_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// PERF-DIVERGENCE(packages/agent/src/harness/env/nodejs.ts): upstream runs `which bash` (`where
+/// bash.exe` on Windows) for every command when `/bin/bash` is absent; this port remembers the
+/// first path it found for the rest of the process, while that path still exists.
 fn find_bash_on_path() -> Option<String> {
+    if let Some(path) = BASH_ON_PATH.get().filter(|path| path_exists(path)) {
+        return Some(path.clone());
+    }
     #[cfg(windows)]
     let (command, args) = ("where", ["bash.exe"]);
     #[cfg(not(windows))]
@@ -413,6 +422,7 @@ fn find_bash_on_path() -> Option<String> {
     if first_match.is_empty() || !path_exists(&first_match) {
         None
     } else {
+        let _ = BASH_ON_PATH.set(first_match.clone());
         Some(first_match)
     }
 }
