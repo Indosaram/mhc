@@ -14852,6 +14852,45 @@ async fn emitted_messages_carry_their_recovery_owner_into_the_transcript() {
 }
 
 #[test]
+fn typed_assistant_recovery_key_matches_the_serialized_key() {
+    let mut assistant =
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default());
+    for timestamp in [0, 1_765_000_000_123, -5, i64::MAX] {
+        assistant.timestamp = timestamp;
+        let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+            assistant.clone(),
+        )));
+        let value = session_message_to_value(&message).expect("assistant serializes");
+        assert_eq!(value["role"], "assistant");
+        assert_eq!(
+            assistant_recovery_key(&assistant),
+            recovery_message_key(&message, &value)
+        );
+    }
+}
+
+#[test]
+fn a_typed_assistant_stream_keeps_one_recovery_carrier() {
+    let session = test_session();
+    *lock(&session.recovery_identity) =
+        Some(crate::session_recovery_identity::SessionRecoveryIdentity::new("epoch-1".into()));
+    let message = AgentMessage::Llm(maho_ai::types::Message::Assistant(Arc::new(
+        maho_ai::providers::faux::faux_assistant_message("reply", Default::default()),
+    )));
+    let start = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageStart {
+            message: message.clone(),
+            streaming: Some(true),
+        })
+        .expect("start mints");
+    let end = session
+        .observe_recovery(&maho_agent::types::AgentEvent::MessageEnd { message })
+        .expect("end carries");
+    assert_eq!(start, end);
+    assert_eq!(start.epoch, "epoch-1");
+}
+
+#[test]
 fn a_session_without_compact_updates_mints_no_recovery_carrier() {
     let session = test_session();
     *lock(&session.recovery_identity) = None;

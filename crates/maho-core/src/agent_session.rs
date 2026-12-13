@@ -21098,17 +21098,13 @@ impl AgentSession {
         };
         let mut identity = lock(&self.recovery_identity);
         let identity = identity.as_mut()?;
+        // PERF-DIVERGENCE(senpi session-recovery-identity.ts observe): a streaming assistant message is no longer
+        // serialized on every update to read its role and key; the typed message gives the same role and key.
+        if let AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) = message {
+            return identity.observe_message(kind, true, &assistant_recovery_key(assistant));
+        }
         let value = session_message_to_value(message).ok()?;
-        // senpi keys non-assistant messages by object identity; a message's role, timestamp and tool call or custom
-        // type are its stable handle across the start/end copies here.
-        let key = format!(
-            "{}:{}:{}:{}",
-            message.role(),
-            value["timestamp"],
-            value["toolCallId"].as_str().unwrap_or_default(),
-            value["customType"].as_str().unwrap_or_default()
-        );
-        identity.observe(kind, &value, &key)
+        identity.observe(kind, &value, &recovery_message_key(message, &value))
     }
 
     /// `_emit` with the record's recovery carrier (`carryRecovery`): listeners read it through `recovery_carrier`.
@@ -23598,6 +23594,24 @@ fn estimate_messages_tokens(messages: &[Value]) -> u64 {
         .iter()
         .map(crate::compaction::estimate_tokens)
         .sum()
+}
+
+/// senpi keys non-assistant messages by object identity; a message's role, timestamp and tool call or custom type
+/// are its stable handle across the start/end copies of `observe_recovery`.
+fn recovery_message_key(message: &AgentMessage, value: &Value) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        message.role(),
+        value["timestamp"],
+        value["toolCallId"].as_str().unwrap_or_default(),
+        value["customType"].as_str().unwrap_or_default()
+    )
+}
+
+/// `recovery_message_key` of an assistant message, read from the typed fields: its serialized `timestamp` is the
+/// `i64` field and it serializes no `toolCallId` or `customType`.
+fn assistant_recovery_key(message: &maho_ai::types::AssistantMessage) -> String {
+    format!("assistant:{}::", message.timestamp)
 }
 
 pub fn session_message_to_value(message: &AgentMessage) -> Result<Value, serde_json::Error> {
