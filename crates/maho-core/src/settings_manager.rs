@@ -2200,10 +2200,14 @@ impl SettingsManager {
         for key in write.values.keys() {
             self.overrides = without_override(&self.overrides, key, None);
         }
-        let trusted = write.scope == SettingsScope::Global || self.project_trusted;
-        let (loaded, error) =
-            Self::try_load_from_storage(self.storage.as_ref(), write.scope, trusted);
-        match write.scope {
+        self.reload_scope(write.scope);
+    }
+
+    /// Re-reads one scope from storage and recomputes the merged view.
+    fn reload_scope(&mut self, scope: SettingsScope) {
+        let trusted = scope == SettingsScope::Global || self.project_trusted;
+        let (loaded, error) = Self::try_load_from_storage(self.storage.as_ref(), scope, trusted);
+        match scope {
             SettingsScope::Global => {
                 self.global_settings = loaded;
                 self.global_settings_load_error = error;
@@ -2212,6 +2216,68 @@ impl SettingsManager {
                 self.project_settings = loaded;
                 self.project_settings_load_error = error;
             }
+        }
+        self.settings = deep_merge_settings(
+            &deep_merge_settings(&self.global_settings, &self.project_settings),
+            &self.overrides,
+        );
+        self.notify_provider_settings();
+    }
+
+    /// [`Self::apply_set`] ahead of the disk write, for a caller that queues that write (see
+    /// [`Self::prepare_set`]) but whose next reads must already see the values, as after an inline
+    /// `set`. The returned record undoes it with [`Self::roll_back`] if the write fails; a write that
+    /// succeeds is installed again by [`Self::apply_write`].
+    pub fn apply_set_ahead(&mut self, scope: SettingsScope, values: &Settings) -> SetAhead {
+        let layer = match scope {
+            SettingsScope::Global => &self.global_settings,
+            SettingsScope::Project => &self.project_settings,
+        };
+        let prior = values
+            .keys()
+            .map(|key| (key.clone(), layer.get(key).cloned()))
+            .collect();
+        let overridden = values
+            .keys()
+            .filter_map(|key| Some((key.clone(), self.overrides.get(key)?.clone())))
+            .collect();
+        self.apply_set(scope, values);
+        SetAhead {
+            scope,
+            values: values.clone(),
+            prior,
+            overridden,
+            writes: self.writes,
+        }
+    }
+
+    /// Undoes an [`Self::apply_set_ahead`] whose disk write failed. When nothing wrote since, the
+    /// written keys and their session overrides get back the values they had, so memory is what a
+    /// failed inline `set` left. Otherwise a later write already built on these values, and the
+    /// scope is read again from storage, so memory holds what is on disk.
+    pub fn roll_back(&mut self, ahead: SetAhead) {
+        if ahead.writes != self.writes {
+            self.writes += 1;
+            self.reload_scope(ahead.scope);
+            return;
+        }
+        self.writes += 1;
+        let layer = match ahead.scope {
+            SettingsScope::Global => &mut self.global_settings,
+            SettingsScope::Project => &mut self.project_settings,
+        };
+        for (key, value) in ahead.prior {
+            match value {
+                Some(value) => {
+                    layer.insert(key, value);
+                }
+                None => {
+                    layer.remove(&key);
+                }
+            }
+        }
+        for (key, value) in ahead.overridden {
+            self.overrides.insert(key, value);
         }
         self.settings = deep_merge_settings(
             &deep_merge_settings(&self.global_settings, &self.project_settings),
@@ -2293,6 +2359,26 @@ impl SettingsWrite {
     /// The disk half of `set`: the same `state.json` routing, file lock and error.
     pub fn persist(&self) -> Result<(), String> {
         persist_values(self.storage.as_ref(), self.scope, &self.values)
+    }
+}
+
+/// Values [`SettingsManager::apply_set_ahead`] installed before their disk write, with what
+/// [`SettingsManager::roll_back`] needs to undo them.
+pub struct SetAhead {
+    scope: SettingsScope,
+    values: Settings,
+    /// Each written key's value in the scope before, `None` when it was absent.
+    prior: Vec<(String, Option<Value>)>,
+    /// The session overrides of the written keys, which `apply_set` cleared.
+    overridden: Settings,
+    /// The manager's write count right after the values were installed.
+    writes: u64,
+}
+
+impl SetAhead {
+    /// The values to write.
+    pub fn values(&self) -> &Settings {
+        &self.values
     }
 }
 
@@ -3392,6 +3478,93 @@ mod tests {
         assert_eq!(manager.get_string("defaultModel").as_deref(), Some("y"));
         assert_eq!(manager.get_global()["defaultModel"], "y");
         assert_eq!(manager.get_string("theme").as_deref(), Some("dark"));
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn a_set_ahead_is_read_at_once_and_its_write_settles_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        let settings_path = format!("{agent}/settings.json");
+        std::fs::write(&settings_path, r#"{"theme":"dark"}"#).expect("write");
+        let on_disk = || -> Value {
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).expect("read"))
+                .expect("json")
+        };
+        let values = Settings::from_iter([("defaultModel".to_owned(), Value::from("x"))]);
+
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        let ahead = manager.apply_set_ahead(SettingsScope::Global, &values);
+        assert_eq!(ahead.values(), &values);
+        assert_eq!(manager.get_string("defaultModel").as_deref(), Some("x"));
+        assert_eq!(
+            on_disk(),
+            serde_json::json!({"theme":"dark"}),
+            "installing ahead leaves the file alone"
+        );
+
+        let write = manager
+            .prepare_set(SettingsScope::Global, ahead.values())
+            .expect("file storage has a detached handle");
+        write.persist().expect("persist");
+        manager.apply_write(&write);
+        assert_eq!(on_disk()["defaultModel"], "x");
+        assert_eq!(manager.get_string("defaultModel").as_deref(), Some("x"));
+        assert_eq!(manager.get_string("theme").as_deref(), Some("dark"));
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn rolling_back_a_failed_set_ahead_leaves_what_a_failed_set_left() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        std::fs::write(
+            format!("{agent}/settings.json"),
+            r#"{"theme":"dark","defaultModel":"a"}"#,
+        )
+        .expect("write");
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        manager.apply_overrides(&Settings::from_iter([(
+            "defaultModel".to_owned(),
+            Value::from("cli"),
+        )]));
+        let before = manager.get().clone();
+        let before_global = manager.get_global().clone();
+
+        let ahead = manager.apply_set_ahead(
+            SettingsScope::Global,
+            &Settings::from_iter([
+                ("defaultModel".to_owned(), Value::from("x")),
+                ("defaultProvider".to_owned(), Value::from("p")),
+            ]),
+        );
+        assert_eq!(manager.get_string("defaultModel").as_deref(), Some("x"));
+        manager.roll_back(ahead);
+        assert_eq!(
+            manager.get(),
+            &before,
+            "the override and old value come back"
+        );
+        assert_eq!(manager.get_global(), &before_global);
+
+        // A later write built on the values: the rollback reads the scope from disk instead.
+        let ahead = manager.apply_set_ahead(
+            SettingsScope::Global,
+            &Settings::from_iter([("defaultModel".to_owned(), Value::from("x"))]),
+        );
+        manager
+            .set(
+                SettingsScope::Global,
+                &Settings::from_iter([("theme".to_owned(), Value::from("light"))]),
+            )
+            .expect("inline set");
+        manager.roll_back(ahead);
+        assert_eq!(manager.get_string("defaultModel").as_deref(), Some("a"));
+        assert_eq!(manager.get_string("theme").as_deref(), Some("light"));
         reset_self_write_tracker_for_tests();
     }
 
