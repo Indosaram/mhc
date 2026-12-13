@@ -16,7 +16,7 @@ use crate::{
 };
 use maho_ext_api::{
     AgentMessage, ContextEventSource, EventKind, EventResult, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionFailure, ExtensionHandlerOptions,
+    ExtensionEvent, ExtensionFailure, ExtensionHandlerOptions, SessionEntry,
 };
 use serde_json::{Value, json};
 use std::{
@@ -126,8 +126,32 @@ fn restore(inner: &mut Inner, context: &ExtensionContext) {
     if inner.session_id.as_deref() == Some(session_id) {
         return;
     }
-    inner.state = create_context_reduction_state();
-    for entry in context.session_manager.get_branch().iter().rev() {
+    // PERF-DIVERGENCE(senpi compaction context-reduction-lifecycle.ts): upstream scans the whole
+    // branch; the scan stops at the newest compaction or context-reduction record, so only the
+    // suffix back to it is materialized (the whole branch when there is none). Same state.
+    let (_, tail) = context
+        .session_manager
+        .get_branch_tail(0, &mut is_restore_boundary);
+    inner.state = restored_state(&tail);
+    inner.session_id = Some(session_id.to_owned());
+}
+
+/// Whether the restore scan stops at this entry: a compaction or a context-reduction record.
+fn is_restore_boundary(data: &Value) -> bool {
+    match data.get("type").and_then(Value::as_str) {
+        Some("compaction") => true,
+        Some("custom") => {
+            data.get("customType").and_then(Value::as_str) == Some(CONTEXT_REDUCTION_ENTRY_TYPE)
+        }
+        _ => false,
+    }
+}
+
+/// The state the newest context-reduction record after the newest compaction holds, or a fresh
+/// state when there is none.
+fn restored_state(branch: &[SessionEntry]) -> ContextReductionState {
+    let mut state = create_context_reduction_state();
+    for entry in branch.iter().rev() {
         if entry.kind == "compaction" {
             break;
         }
@@ -135,7 +159,7 @@ fn restore(inner: &mut Inner, context: &ExtensionContext) {
             && entry.data.get("customType").and_then(Value::as_str)
                 == Some(CONTEXT_REDUCTION_ENTRY_TYPE)
         {
-            inner.state = entry
+            state = entry
                 .data
                 .get("data")
                 .and_then(read_context_reduction_state)
@@ -143,7 +167,7 @@ fn restore(inner: &mut Inner, context: &ExtensionContext) {
             break;
         }
     }
-    inner.session_id = Some(session_id.to_owned());
+    state
 }
 
 fn clear_replay_boundary(options: &ContextReductionLifecycleOptions) {
@@ -489,6 +513,89 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner),
             None
         );
+    }
+
+    #[test]
+    fn restore_from_the_boundary_tail_matches_the_whole_branch_scan() {
+        use maho_core::session_manager::SessionManager;
+        fn entries(values: Vec<Value>) -> Vec<SessionEntry> {
+            values
+                .into_iter()
+                .map(|value| SessionEntry {
+                    id: value["id"].as_str().unwrap_or_default().to_owned(),
+                    parent_id: value["parentId"].as_str().map(str::to_owned),
+                    timestamp: value["timestamp"].as_str().unwrap_or_default().to_owned(),
+                    kind: value["type"].as_str().unwrap_or_default().to_owned(),
+                    data: value,
+                })
+                .collect()
+        }
+        // The old path scanned `get_branch()`; the new one scans the tail back to the boundary.
+        fn restore_both(manager: &SessionManager) -> ContextReductionState {
+            let branch = manager.current_branch();
+            let whole = restored_state(&entries(branch.clone()));
+            let (len, tail) = manager.current_branch_tail(0, &mut is_restore_boundary);
+            assert_eq!(len, branch.len());
+            assert_eq!(branch[branch.len() - tail.len()..], tail[..]);
+            assert_eq!(restored_state(&entries(tail)), whole);
+            whole
+        }
+        fn message(manager: &mut SessionManager, text: &str) -> String {
+            let entry =
+                manager.append_message(json!({"role": "user", "content": text, "timestamp": 1}));
+            entry["id"].as_str().unwrap_or_default().to_owned()
+        }
+        fn compact(manager: &mut SessionManager, kept: &str) {
+            manager.append_compaction("summary", kept, 10, None, None, None);
+        }
+        fn record(manager: &mut SessionManager, cut_index: usize) {
+            let state = ContextReductionState {
+                cut_index,
+                ..engaged_state()
+            };
+            manager.append_custom(
+                CONTEXT_REDUCTION_ENTRY_TYPE,
+                Some(snapshot_reduction_state(&state)),
+            );
+        }
+        let fresh = create_context_reduction_state();
+
+        // No boundary: the tail is the whole branch and nothing is restored.
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        message(&mut manager, "a");
+        manager.append_custom("other", Some(json!({"engaged": true})));
+        message(&mut manager, "b");
+        assert_eq!(
+            manager.current_branch_tail(0, &mut is_restore_boundary).1,
+            manager.current_branch()
+        );
+        assert_eq!(restore_both(&manager), fresh);
+
+        // A compaction hides the older record.
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let kept = message(&mut manager, "a");
+        record(&mut manager, 2);
+        compact(&mut manager, &kept);
+        message(&mut manager, "b");
+        assert_eq!(restore_both(&manager), fresh);
+
+        // The newest record wins, with any later entries kept in the tail.
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        message(&mut manager, "a");
+        record(&mut manager, 2);
+        record(&mut manager, 3);
+        message(&mut manager, "b");
+        assert_eq!(restore_both(&manager).cut_index, 3);
+
+        // Both: a record after the compaction is restored; an unreadable one restores the default.
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let kept = message(&mut manager, "a");
+        compact(&mut manager, &kept);
+        record(&mut manager, 4);
+        message(&mut manager, "b");
+        assert_eq!(restore_both(&manager).cut_index, 4);
+        manager.append_custom(CONTEXT_REDUCTION_ENTRY_TYPE, Some(json!({"engaged": "no"})));
+        assert_eq!(restore_both(&manager), ContextReductionState::default());
     }
 
     #[test]
