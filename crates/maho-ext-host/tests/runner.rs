@@ -2269,7 +2269,7 @@ struct ForwardProbe {
 }
 impl ForwardProbe {
     fn hit(&self, name: &'static str) {
-        self.calls.lock().unwrap().push(name);
+        self.calls.lock().expect("forward probe log").push(name);
     }
 }
 impl ToolSessionManager for ForwardProbe {
