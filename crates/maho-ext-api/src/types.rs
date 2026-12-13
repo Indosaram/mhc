@@ -7516,7 +7516,8 @@ pub enum AgentSessionEvent {
     },
     /// senpi `session_recovered` (senpi#4295): a torn session-file tail was set aside. Replayed to later subscribers
     /// until the next prompt, so the person is told once wherever they look. `cause` is `disk_full`,
-    /// `write_failed` or `unknown`.
+    /// `write_failed`, `file_missing` or `unknown`. `file_missing` means the session file vanished while the session
+    /// ran (mhc only): nothing was cut, `backup_path` is the session file and `dropped_bytes` is 0.
     SessionRecovered {
         cause: String,
         backup_path: String,

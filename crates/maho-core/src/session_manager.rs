@@ -1125,6 +1125,9 @@ pub struct SessionManager {
     verbatim_from_count: usize,
     history_reductions: crate::session_history_reduce::HistoryReductions,
     last_write_error: Option<String>,
+    /// The session file whose disappearance was reported as unsaved, so a file that stays missing is reported once,
+    /// not on every append.
+    unsaved_missing_file: Option<String>,
     /// Set when an append to the flushed file failed and may have left a partial last line.
     tail_may_be_torn: bool,
     /// Why the tail may be torn, for the notice the person gets when it is set aside.
@@ -1220,6 +1223,7 @@ impl SessionManager {
         );
         let manager = Self {
             last_write_error: None,
+            unsaved_missing_file: None,
             tail_may_be_torn: false,
             torn_tail_cause: crate::session_write_recovery::SessionRecoveryCause::Unknown,
             pending_recoveries: Vec::new(),
@@ -2217,6 +2221,67 @@ impl SessionManager {
         }
     }
 
+    /// The flushed session file is gone (an outside process removed it, or the directory around it) and an entry is
+    /// due. Writes the whole history back from memory, or refuses when memory no longer holds all of it, and tells the
+    /// person once either way: the file comes back complete, or the failure is named instead of only logged.
+    fn rewrite_vanished_file(&mut self, session_file: &str) -> std::io::Result<()> {
+        let result = self.rewrite_history_from_memory(session_file);
+        match &result {
+            Ok(()) => {
+                self.unsaved_missing_file = None;
+                // The file is new, so no earlier failed append left a fragment in it.
+                self.tail_may_be_torn = false;
+                self.report_recovery(
+                    crate::session_write_recovery::SessionRecovery::file_missing(
+                        session_file,
+                        None,
+                    ),
+                );
+            }
+            // Every append meets the same missing file until it can be written; the person hears of it once.
+            Err(error) if self.unsaved_missing_file.as_deref() != Some(session_file) => {
+                self.unsaved_missing_file = Some(session_file.to_owned());
+                self.report_recovery(
+                    crate::session_write_recovery::SessionRecovery::file_missing(
+                        session_file,
+                        Some(&error.to_string()),
+                    ),
+                );
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn rewrite_history_from_memory(&mut self, session_file: &str) -> std::io::Result<()> {
+        // A trimmed mirror holds only the history after the last compaction; the entries before it lived in the file
+        // that is gone. Writing the mirror out would leave a file that reads as the whole session and is not, so refuse.
+        if self.mirror_trimmed {
+            return Err(std::io::Error::other(
+                "only the part of the history after the last compaction is still in memory",
+            ));
+        }
+        // Strings the resident store spilled live in `resident-blobs` beside the session file and went with it; a
+        // write would persist their placeholder tokens as the text.
+        if self.file_entries.iter().any(|entry| {
+            crate::session_resident_store::contains_resident_token(
+                &self.materialize_for_write(entry),
+            )
+        }) {
+            return Err(std::io::Error::other(
+                "some message contents were kept only in the session directory, which is gone",
+            ));
+        }
+        if let Some(parent) = Path::new(session_file).parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.rewrite_file();
+        match self.last_write_error.take() {
+            Some(error) => Err(std::io::Error::other(error)),
+            None => Ok(()),
+        }
+    }
+
     fn persist_entry(&mut self, order: usize) -> std::io::Result<()> {
         self.check_session_hold().map_err(std::io::Error::other)?;
         if !self.persist {
@@ -2237,6 +2302,14 @@ impl SessionManager {
         let durable = self.durable.clone();
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
+            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's appendFileSync recreates a session file that is gone holding only the newest entry (no header, parent ids into lost entries) or throws when its directory is gone, and nothing tells the person; mhc never appends to a vanished file: it writes the whole history back from memory (or refuses when memory no longer holds all of it) and warns once.
+            if std::fs::metadata(&session_file)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return self.rewrite_vanished_file(&session_file);
+            }
+            // Present again: a later disappearance is a new one.
+            self.unsaved_missing_file = None;
             let bound = if let Some(durable) = &durable {
                 let entry_val = &self.file_entries[order];
                 let entry_id = entry_val
@@ -2293,6 +2366,10 @@ impl SessionManager {
                         durable.projected(&session_file, stored);
                     }
                     return Ok(());
+                }
+                // Removed since the check above: `append_line` never creates the file.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return self.rewrite_vanished_file(&session_file);
                 }
                 Err(error) => {
                     self.tail_may_be_torn = true;
@@ -4448,9 +4525,10 @@ pub fn serialize_entry(entry: &Value) -> String {
     serde_json::to_string(entry).unwrap_or_else(|_| "null".to_owned())
 }
 
+/// Appends one entry to a session file that exists. It never creates the file: a vanished one is rewritten whole by
+/// the caller, not recreated here as a fragment holding only this entry.
 fn append_line(session_file: &str, entry: &Value) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
         .append(true)
         .open(session_file)?;
     // PERF-DIVERGENCE(senpi session-manager.ts): upstream appendFileSync builds the line once; the port allocated a second String via format!, this appends the newline to the serialized line. Bytes appended are identical.
@@ -5285,6 +5363,146 @@ mod tests {
                 .notice
                 .contains("the disk was full")
         );
+    }
+
+    /// A flushed session (a user and an assistant message) in `<tmp>/sessions/project`, so the directory can go
+    /// without taking the temp root with it.
+    fn flushed_session_in(tmp: &Path) -> (SessionManager, PathBuf, PathBuf) {
+        let sessions = tmp.join("sessions").join("project");
+        let mut manager = SessionManager::create(
+            &tmp.to_string_lossy(),
+            Some(&sessions.to_string_lossy()),
+            None,
+        );
+        let path = PathBuf::from(manager.session_file().expect("file"));
+        manager.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 }));
+        manager.append_message(json!({ "role": "assistant", "content": [], "timestamp": 2 }));
+        assert!(manager.is_flushed());
+        (manager, sessions, path)
+    }
+
+    /// Appends to a session whose file is gone and checks it came back as the whole session: the header first, every
+    /// message in order, each parented on the one before, and a single notice for the disappearance.
+    fn assert_vanished_file_rewritten_whole(manager: &mut SessionManager, path: &Path) {
+        manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert_eq!(manager.last_persistence_error(), None);
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .expect("rewritten session file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONL row"))
+            .collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["type"], "session");
+        assert_eq!(rows[0]["id"], manager.session_id());
+        let contents: Vec<&Value> = rows[1..]
+            .iter()
+            .map(|row| &row["message"]["content"])
+            .collect();
+        assert_eq!(contents, [&json!("a"), &json!([]), &json!("b")]);
+        assert_eq!(rows[1]["parentId"], Value::Null);
+        assert_eq!(rows[2]["parentId"], rows[1]["id"]);
+        assert_eq!(rows[3]["parentId"], rows[2]["id"]);
+        assert_eq!(manager.pending_recoveries.len(), 1);
+        assert_eq!(
+            manager.pending_recoveries[0].cause,
+            crate::session_write_recovery::SessionRecoveryCause::FileMissing
+        );
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("rewrote it from memory")
+        );
+        manager.append_message(json!({ "role": "user", "content": "c", "timestamp": 4 }));
+        assert_eq!(load_entries_from_file(&path.to_string_lossy()).len(), 5);
+        assert_eq!(manager.pending_recoveries.len(), 1);
+    }
+
+    #[test]
+    fn a_session_file_deleted_with_its_directory_is_rewritten_whole_from_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, sessions, path) = flushed_session_in(tmp.path());
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        assert_vanished_file_rewritten_whole(&mut manager, &path);
+    }
+
+    #[test]
+    fn a_session_file_deleted_alone_is_rewritten_whole_from_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, _sessions, path) = flushed_session_in(tmp.path());
+        std::fs::remove_file(&path).expect("delete the session file");
+        assert_vanished_file_rewritten_whole(&mut manager, &path);
+    }
+
+    #[test]
+    fn a_vanished_file_is_not_rewritten_from_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, sessions, path) = flushed_session_in(tmp.path());
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(manager.mirror_trimmed);
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        assert!(
+            manager
+                .last_persistence_error()
+                .expect("refused")
+                .contains("after the last compaction")
+        );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 5 }));
+        assert!(manager.last_persistence_error().is_some());
+        assert!(!path.exists(), "no file posing as the whole session");
+        // The person hears about the disappearance once, not with every refused append.
+        assert_eq!(manager.pending_recoveries.len(), 1);
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("could not be saved")
+        );
+    }
+
+    #[test]
+    fn a_vanished_file_is_not_rewritten_with_spilled_strings_left_as_tokens() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sessions = tmp.path().join("sessions").join("project");
+        let mut manager = SessionManager::create(
+            &tmp.path().to_string_lossy(),
+            Some(&sessions.to_string_lossy()),
+            None,
+        );
+        let path = PathBuf::from(manager.session_file().expect("file"));
+        manager
+            .append_message(json!({ "role": "user", "content": "x".repeat(2048), "timestamp": 1 }));
+        manager.append_message(json!({ "role": "assistant", "content": [], "timestamp": 2 }));
+        // Idle parking moves the long string out to `resident-blobs` beside the session file.
+        assert!(manager.park_idle_memory());
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert!(
+            manager
+                .last_persistence_error()
+                .expect("refused")
+                .contains("kept only in the session directory")
+        );
+        assert!(!path.exists());
+        assert_eq!(manager.pending_recoveries.len(), 1);
+    }
+
+    #[test]
+    fn appending_to_a_missing_session_file_fails_instead_of_creating_a_fragment() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("gone.jsonl");
+        let error = append_line(&path.to_string_lossy(), &json!({ "type": "message" }))
+            .expect_err("nothing to append to");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists());
     }
 
     #[test]
