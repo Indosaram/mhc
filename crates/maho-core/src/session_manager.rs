@@ -1309,6 +1309,16 @@ impl SessionManager {
     }
 
     pub fn park_idle_memory(&mut self) -> bool {
+        let parked = self.park_idle_memory_unspilled();
+        if parked {
+            self.resident_store.spill_resident();
+        }
+        parked
+    }
+
+    /// `park_idle_memory` without its final spill: tokenizes the mirror into the resident store
+    /// and leaves the blob writes to the caller, which can run them outside the manager lock.
+    pub(crate) fn park_idle_memory_unspilled(&mut self) -> bool {
         if !self.persist
             || !self.flushed
             || self.resident_store.resolved_blobs_dir().is_none()
@@ -1323,7 +1333,6 @@ impl SessionManager {
         for entry in &mut self.file_entries {
             store.externalize_in_place_with_min(entry, 1024);
         }
-        self.resident_store.spill_resident();
         self.invalidate_entries_cache();
         self.file_entries.shrink_to_fit();
         true
@@ -1456,18 +1465,17 @@ impl SessionManager {
     }
 
     fn release_blobs_dir_unless_shared(&self) {
-        let Some(blobs_dir) = self.blobs_dir() else {
-            return;
-        };
-        if let Some(session_file) = &self.session_file
-            && crate::session_write_reservation::has_other_live_session_writer(
-                session_file,
-                &self.writer_owner(),
-            )
-        {
-            return;
-        }
-        let _ = std::fs::remove_dir_all(blobs_dir);
+        let blobs_dir = self.blobs_dir().filter(|_| {
+            !self.session_file.as_ref().is_some_and(|session_file| {
+                crate::session_write_reservation::has_other_live_session_writer(
+                    session_file,
+                    &self.writer_owner(),
+                )
+            })
+        });
+        // A spill still running for this session (the idle release writes blobs outside the
+        // manager lock) finishes first, and none started from an earlier ticket writes afterwards.
+        self.resident_store.release_blobs(blobs_dir.as_deref());
     }
 
     pub fn create(
@@ -1967,7 +1975,8 @@ impl SessionManager {
         self.full_entry_count = 0;
         self.resident_store.clear();
         if let Some(previous_blobs_dir) = previous_blobs_dir {
-            let _ = std::fs::remove_dir_all(previous_blobs_dir);
+            self.resident_store
+                .release_blobs(Some(previous_blobs_dir.as_str()));
         }
         self.by_id.clear();
         self.labels_by_id.clear();
