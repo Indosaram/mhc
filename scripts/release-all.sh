@@ -60,7 +60,8 @@ win_host="${MHC_WIN_HOST:-}"
 mac_host="${MHC_MAC_HOST:-}"
 mac_sign_host="${MHC_MAC_SIGN_HOST:-}"
 mac_sign_env="${MHC_MAC_SIGN_ENV:-}"
-mac_socks_port="${MHC_MAC_SOCKS_PORT:-}"
+mac_proxy_port="${MHC_MAC_PROXY_PORT:-}"
+proxy_pid=""
 allow_unsigned_macos="${MHC_ALLOW_UNSIGNED_MACOS:-0}"
 win_protoc="${MHC_WIN_PROTOC:-}"
 win_base=""
@@ -68,6 +69,7 @@ mac_base=""
 win_scratch=""
 mac_sign_dir=""
 cleanup_scratch() {
+  [ -n "$proxy_pid" ] && kill "$proxy_pid" 2>/dev/null
   [ -n "$win_scratch" ] && rm -rf "$win_scratch"
   if [ -n "$mac_sign_dir" ] && [ -n "$mac_sign_host" ]; then
     ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_sign_host" "rm -rf $(sh_quote "$mac_sign_dir")" >/dev/null 2>&1 || true
@@ -332,15 +334,32 @@ win_ps "$win_scratch/build.ps1" || die "windows build failed"
 scp -o BatchMode=yes "$win_host:$win_out/*" "$win_dir/" || die "could not collect windows assets"
 
 step "macos-aarch64 ($mac_host)"
-# A mac builder without direct internet reaches GitHub, npm and crates.io through a SOCKS
-# proxy that ssh serves from this machine (-R <port> is a reverse dynamic forward).
+# A mac builder without direct internet reaches GitHub, npm and crates.io through an HTTP
+# CONNECT proxy that runs here and is forwarded to it over the same ssh connection (-R).
+# Plain ssh -R SOCKS is not enough: bun refuses SOCKS proxies (UnsupportedProxyProtocol).
 mac_ssh=(ssh -o BatchMode=yes)
 mac_proxy=""
-if [ -n "$mac_socks_port" ]; then
-  printf '%s' "$mac_socks_port" | grep -Eq '^[0-9]+$' || die "MHC_MAC_SOCKS_PORT must be a port number"
-  mac_ssh=(ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -R "127.0.0.1:$mac_socks_port")
-  mac_proxy="export ALL_PROXY=socks5h://127.0.0.1:$mac_socks_port HTTPS_PROXY=socks5h://127.0.0.1:$mac_socks_port HTTP_PROXY=socks5h://127.0.0.1:$mac_socks_port; "
+if [ -n "$mac_proxy_port" ]; then
+  printf '%s' "$mac_proxy_port" | grep -Eq '^[0-9]+$' || die "MHC_MAC_PROXY_PORT must be a port number"
+  coproc PROXY { exec bun "$repo/scripts/release-http-proxy.mjs" "$mac_proxy_port" 2>&1; }
+  proxy_pid=$PROXY_PID
+  read -r -t 15 proxy_ready <&"${PROXY[0]}" || true
+  [ "${proxy_ready:-}" = "listening $mac_proxy_port" ] \
+    || die "release-http-proxy did not start on 127.0.0.1:$mac_proxy_port: ${proxy_ready:-no output}"
+  mac_ssh=(ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -R "127.0.0.1:$mac_proxy_port:127.0.0.1:$mac_proxy_port")
+  p="http://127.0.0.1:$mac_proxy_port"
+  mac_proxy="export HTTPS_PROXY=$p HTTP_PROXY=$p https_proxy=$p http_proxy=$p; "
 fi
+# Run one command on the mac builder and fail unless it reports exit 0. The ssh exit status
+# alone cannot be trusted there: that host runs commands through /usr/bin/login, which
+# returns 0 for every command, so a failed build used to surface only at the scp step.
+mac_run() {
+  local log="$out_run/mac-ssh.log" status
+  "${mac_ssh[@]}" "$mac_host" "$mac_proxy$1"'
+printf "\n__mhc_exit=%s\n" "$?"' 2>&1 | tee "$log" | grep -v '^__mhc_exit='
+  status=$(sed -n 's/^__mhc_exit=\([0-9][0-9]*\)$/\1/p' "$log" | tail -n 1)
+  [ "$status" = 0 ]
+}
 if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
   mac_base="${MHC_MAC_BASE:-}"
   if [ -z "$mac_base" ]; then
@@ -369,12 +388,12 @@ if ssh -o BatchMode=yes -o ConnectTimeout=8 "$mac_host" true 2>/dev/null; then
     "  git -C \"\$src\" checkout -q --force FETCH_HEAD || exit 1" \
     "fi" \
     "git -C \"\$src\" clean -qdf")
-  "${mac_ssh[@]}" "$mac_host" "$mac_proxy$mac_prepare" || die "could not prepare $mac_src on $mac_host"
+  mac_run "$mac_prepare" || die "could not prepare $mac_src on $mac_host"
   ssh -o BatchMode=yes "$mac_host" "git -C $(sh_quote "$mac_src") rev-parse HEAD" | tr -d '\r' | grep -qx "$release_commit" \
     || die "$mac_host is not on $version_commit"
   mac_build="export CARGO_TARGET_DIR=$(sh_quote "$mac_target"); cd $(sh_quote "$mac_src") &&"
   mac_build="$mac_build bash scripts/release-macos.sh $(sh_quote "$version") $(sh_quote "$mac_out")"
-  "${mac_ssh[@]}" "$mac_host" "$mac_proxy$mac_build" || die "macos build failed"
+  mac_run "$mac_build" || die "macos build failed"
   scp -o BatchMode=yes "$mac_host:$mac_out/*" "$unix_dir/" || die "could not collect macos assets"
 else
   die "$mac_host is unreachable over ssh; host details and routing live in the private build-host note AGENTS.md names (docs/release.md)"
