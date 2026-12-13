@@ -50,13 +50,34 @@ enum LoadUpdate {
         seq: Option<u64>,
         loaded: usize,
         total: usize,
-        rows: Option<Vec<SessionInfo>>,
+        rows: Option<Vec<LoadedSession>>,
     },
     Finished {
         scope: SessionScope,
         seq: Option<u64>,
-        sessions: Vec<SessionInfo>,
+        sessions: Vec<LoadedSession>,
     },
+}
+
+/// A loaded row and its `get_session_search_text`.
+// PERF-DIVERGENCE(components/session-selector-search.ts): upstream builds each session's search
+// text on the UI thread when it filters; the loader thread builds it as rows are published, so the
+// first search keystroke only matches.
+#[derive(Clone)]
+struct LoadedSession {
+    info: SessionInfo,
+    search_text: String,
+}
+
+impl LoadedSession {
+    fn new(info: SessionInfo) -> Self {
+        let search_text = get_session_search_text(&info);
+        Self { info, search_text }
+    }
+}
+
+fn loaded_sessions(sessions: Vec<SessionInfo>) -> Vec<LoadedSession> {
+    sessions.into_iter().map(LoadedSession::new).collect()
 }
 
 fn idle_loader() -> SessionsLoader {
@@ -508,7 +529,8 @@ pub struct SessionList {
     all_sessions: Vec<Rc<SessionInfo>>,
     /// Canonical path of each session in `all_sessions`, resolved once per session set.
     canonical_paths: HashMap<String, String>,
-    /// Search text of each session in `all_sessions`, built on the first non-empty query.
+    /// Search text of each session in `all_sessions`: built by the loader thread for loaded rows,
+    /// else on the first non-empty query.
     search_texts: Option<Vec<String>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: usize,
@@ -620,8 +642,26 @@ impl SessionList {
 
     pub fn set_sessions(&mut self, sessions: Vec<SessionInfo>, show_cwd: bool) {
         let sessions: Vec<Rc<SessionInfo>> = sessions.into_iter().map(Rc::new).collect();
+        self.install_sessions(sessions, None, show_cwd);
+    }
+
+    /// [`Self::set_sessions`] with the search texts the loader thread already built.
+    fn set_loaded_sessions(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<String>) = sessions
+            .into_iter()
+            .map(|session| (Rc::new(session.info), session.search_text))
+            .unzip();
+        self.install_sessions(sessions, Some(search_texts), show_cwd);
+    }
+
+    fn install_sessions(
+        &mut self,
+        sessions: Vec<Rc<SessionInfo>>,
+        search_texts: Option<Vec<String>>,
+        show_cwd: bool,
+    ) {
         self.canonical_paths = canonical_session_paths(&sessions);
-        self.search_texts = None;
+        self.search_texts = search_texts;
         self.all_sessions = sessions;
         self.show_cwd = show_cwd;
         let query = self.search_input.get_value().to_owned();
@@ -1036,8 +1076,8 @@ pub struct SessionSelectorComponent {
     scope: SessionScope,
     sort_mode: SortMode,
     name_filter: NameFilter,
-    current_sessions: Option<Vec<SessionInfo>>,
-    all_sessions: Option<Vec<SessionInfo>>,
+    current_sessions: Option<Vec<LoadedSession>>,
+    all_sessions: Option<Vec<LoadedSession>>,
     current_sessions_loader: SessionsLoader,
     all_sessions_loader: SessionsLoader,
     all_load_seq: u64,
@@ -1250,8 +1290,8 @@ impl SessionSelectorComponent {
                     SessionScope::All => self.all_sessions.as_ref(),
                     SessionScope::Current => self.current_sessions.as_ref(),
                 }
-                .and_then(|sessions| sessions.iter().find(|s| s.path == path).cloned())
-                .and_then(|session| session.name);
+                .and_then(|sessions| sessions.iter().find(|s| s.info.path == path))
+                .and_then(|session| session.info.name.clone());
                 self.enter_rename_mode(&path, name.as_deref());
             }
             None => {}
@@ -1293,10 +1333,10 @@ impl SessionSelectorComponent {
                         seq,
                         loaded,
                         total,
-                        rows,
+                        rows: rows.map(loaded_sessions),
                     });
                 };
-            let sessions = loader(Some(&mut on_progress));
+            let sessions = loaded_sessions(loader(Some(&mut on_progress)));
             let _ = tx.send(LoadUpdate::Finished {
                 scope,
                 seq,
@@ -1368,12 +1408,12 @@ impl SessionSelectorComponent {
                             SessionScope::All => self.all_sessions.get_or_insert_with(Vec::new),
                         };
                         partial.extend(rows);
-                        partial.sort_by_key(|session| std::cmp::Reverse(session.modified_ms));
+                        partial.sort_by_key(|session| std::cmp::Reverse(session.info.modified_ms));
                         if scope == self.scope {
                             let sessions = partial.clone();
                             self.session_list
                                 .borrow_mut()
-                                .set_sessions(sessions, scope == SessionScope::All);
+                                .set_loaded_sessions(sessions, scope == SessionScope::All);
                         }
                     }
                     if self.load_update_applies(scope, seq) {
@@ -1395,7 +1435,7 @@ impl SessionSelectorComponent {
                         self.header.set_loading(false);
                         self.session_list
                             .borrow_mut()
-                            .set_sessions(sessions, scope == SessionScope::All);
+                            .set_loaded_sessions(sessions, scope == SessionScope::All);
                         changed = true;
                     }
                 }
@@ -1455,7 +1495,9 @@ impl SessionSelectorComponent {
                 self.header.set_scope(self.scope);
                 if let Some(sessions) = self.all_sessions.clone() {
                     self.header.set_loading(self.all_load_inflight);
-                    self.session_list.borrow_mut().set_sessions(sessions, true);
+                    self.session_list
+                        .borrow_mut()
+                        .set_loaded_sessions(sessions, true);
                     (self.request_render)();
                     return;
                 }
@@ -1466,7 +1508,9 @@ impl SessionSelectorComponent {
                 self.header.set_scope(self.scope);
                 if let Some(sessions) = self.current_sessions.clone() {
                     self.header.set_loading(self.current_load_inflight);
-                    self.session_list.borrow_mut().set_sessions(sessions, false);
+                    self.session_list
+                        .borrow_mut()
+                        .set_loaded_sessions(sessions, false);
                 } else {
                     self.header.set_loading(true);
                 }
@@ -1791,5 +1835,48 @@ mod tests {
                 .contains("CANNOT-DELETE-ACTIVE"),
             "a list error must reach the header status line"
         );
+    }
+
+    /// The loader thread builds each row's search text, so the first non-empty query only
+    /// matches; the texts equal what the list would build itself.
+    #[test]
+    fn loaded_rows_carry_their_search_text_before_the_first_query() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _entered = runtime.enter();
+        let mut session = loaded_session();
+        session.all_messages_text = "Needle in the transcript".to_owned();
+        let expected = get_session_search_text(&session);
+        let loader: SessionsLoader = Box::new(move |_progress| vec![session.clone()]);
+        let mut component = SessionSelectorComponent::new(
+            &theme(),
+            keybindings(),
+            loader,
+            idle_loader(),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            Box::new(|| {}),
+            None,
+            None,
+            None,
+            None,
+        );
+        component.wait_for_load();
+        component.render(120);
+        let list = component.session_list();
+        assert_eq!(
+            list.borrow().search_texts.as_deref(),
+            Some(&[expected][..]),
+            "loaded rows must arrive with their search text"
+        );
+        list.borrow_mut().filter_sessions("needle");
+        assert_eq!(
+            list.borrow().filtered_session_paths(),
+            vec!["/s/loaded.jsonl".to_owned()]
+        );
+        list.borrow_mut().filter_sessions("absent-token");
+        assert!(list.borrow().filtered_session_paths().is_empty());
     }
 }
