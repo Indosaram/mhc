@@ -3785,22 +3785,42 @@ impl SessionManager {
     }
 
     fn has_branch_entry(&self, predicate: impl Fn(&Value) -> bool) -> bool {
-        let mut current = self
-            .leaf_id
+        self.resident_ancestors(self.leaf_entry_ref())
+            .any(predicate)
+    }
+
+    /// The resident entry indexed for the current leaf.
+    fn leaf_entry_ref(&self) -> Option<&Value> {
+        self.leaf_id
             .as_deref()
             .and_then(|id| self.by_id.get(id))
-            .and_then(|order| self.file_entries.get(*order));
-        while let Some(entry) = current {
-            if predicate(entry) {
-                return true;
+            .and_then(|order| self.file_entries.get(*order))
+    }
+
+    /// `start` and its ancestors, newest-first, following `parentId` through `by_id`. Stops at the
+    /// first revisited id, as `resident_path_refs` and `session_path_refs` do, so a `parentId`
+    /// cycle (duplicate ids, where `by_id` keeps the later entry) ends the walk instead of looping
+    /// forever under the session-manager lock.
+    fn resident_ancestors<'a>(
+        &'a self,
+        start: Option<&'a Value>,
+    ) -> impl Iterator<Item = &'a Value> + 'a {
+        let mut visited = std::collections::HashSet::new();
+        let mut current = start;
+        std::iter::from_fn(move || {
+            let entry = current.take()?;
+            if let Some(id) = entry.get("id").and_then(Value::as_str)
+                && !visited.insert(id)
+            {
+                return None;
             }
             current = entry
                 .get("parentId")
                 .and_then(Value::as_str)
                 .and_then(|parent| self.by_id.get(parent))
                 .and_then(|order| self.file_entries.get(*order));
-        }
-        false
+            Some(entry)
+        })
     }
 
     /// Id of the entry nearest the current leaf whose `type` is `kind` (and, when `role` is given,
@@ -3816,30 +3836,17 @@ impl SessionManager {
 
     /// The resident entry `latest_branch_entry_id_by_type` reads its id from.
     fn latest_branch_entry_by_type(&self, kind: &str, role: Option<&str>) -> Option<&Value> {
-        let mut current = self
-            .leaf_id
-            .as_deref()
-            .and_then(|id| self.by_id.get(id))
-            .and_then(|order| self.file_entries.get(*order));
-        while let Some(entry) = current {
-            if entry_type(entry) == kind
-                && role.is_none_or(|role| {
-                    entry
-                        .get("message")
-                        .and_then(|message| message.get("role"))
-                        .and_then(Value::as_str)
-                        == Some(role)
-                })
-            {
-                return Some(entry);
-            }
-            current = entry
-                .get("parentId")
-                .and_then(Value::as_str)
-                .and_then(|parent| self.by_id.get(parent))
-                .and_then(|order| self.file_entries.get(*order));
-        }
-        None
+        self.resident_ancestors(self.leaf_entry_ref())
+            .find(|entry| {
+                entry_type(entry) == kind
+                    && role.is_none_or(|role| {
+                        entry
+                            .get("message")
+                            .and_then(|message| message.get("role"))
+                            .and_then(Value::as_str)
+                            == Some(role)
+                    })
+            })
     }
 
     /// The newest entry of `current_branch()` whose `type` is `kind`, materializing only that
@@ -3889,16 +3896,10 @@ impl SessionManager {
         let Some(order) = self.entry_order(leaf) else {
             return false;
         };
-        let mut current = self.file_entries.get(order);
-        while let Some(entry) = current {
+        for entry in self.resident_ancestors(self.file_entries.get(order)) {
             if stop(entry) {
                 break;
             }
-            current = entry
-                .get("parentId")
-                .and_then(Value::as_str)
-                .and_then(|parent| self.by_id.get(parent))
-                .and_then(|order| self.file_entries.get(*order));
         }
         true
     }
@@ -3939,8 +3940,7 @@ impl SessionManager {
         let mut tail = Vec::new();
         let mut len = 0;
         let mut done = false;
-        let mut current = self.file_entries.get(order);
-        while let Some(entry) = current {
+        for entry in self.resident_ancestors(self.file_entries.get(order)) {
             len += 1;
             if tail.len() < min_entries || !done {
                 let materialized = self.materialize_entry(entry);
@@ -3949,11 +3949,6 @@ impl SessionManager {
                 }
                 tail.push(materialized);
             }
-            current = entry
-                .get("parentId")
-                .and_then(Value::as_str)
-                .and_then(|parent| self.by_id.get(parent))
-                .and_then(|order| self.file_entries.get(*order));
         }
         tail.reverse();
         (len, tail)
@@ -5271,6 +5266,47 @@ mod tests {
         assert_eq!((len, tail.as_slice()), (7, full.as_slice()));
         let (len, tail) = manager.current_branch_tail(50, &mut |_: &Value| false);
         assert_eq!((len, tail), (7, full));
+    }
+
+    #[test]
+    fn resident_branch_walks_stop_at_a_parent_cycle_like_current_branch() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let message = |id: &str, parent: Value, role: &str| {
+            json!({
+                "type": "message",
+                "id": id,
+                "parentId": parent,
+                "timestamp": "2026-12-13T00:00:00.000Z",
+                "message": { "role": role, "content": id, "timestamp": 1 },
+            })
+        };
+        manager.append_entry_raw(message("a", Value::Null, "user"));
+        manager.append_entry_raw(message("b", json!("a"), "assistant"));
+        // A duplicate id: `by_id` keeps this later `a`, whose parent `b` points back at it.
+        manager.append_entry_raw(message("a", json!("b"), "user"));
+        let full = manager.current_branch();
+        assert_eq!(full.len(), 2);
+        assert_eq!(
+            manager.current_branch_tail(0, &mut |_: &Value| false),
+            (full.len(), full.clone())
+        );
+        let mut walked = Vec::new();
+        assert!(manager.walk_current_branch_from_leaf(&mut |entry| {
+            walked.push(entry.clone());
+            false
+        }));
+        walked.reverse();
+        assert_eq!(walked, full);
+        // Both walk the whole cycle: no entry matches.
+        assert!(!manager.has_thinking_level_changes());
+        assert_eq!(
+            manager.latest_current_branch_entry_id("message", Some("system")),
+            None
+        );
+        assert_eq!(
+            manager.latest_current_branch_entry_id("message", Some("assistant")),
+            Some("b".to_owned())
+        );
     }
 
     #[test]
