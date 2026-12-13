@@ -77,9 +77,13 @@ pub async fn run_look_at(
     };
     check()?;
     let settings = ctx.get_image_settings()?;
+    // PERF-DIVERGENCE(senpi look-at runner.ts): upstream copies the whole branch for the
+    // attachment lookup; `last_user_images` reads only the newest user message, so we copy the
+    // branch suffix back to it.
     let branch = ctx
         .session_manager
-        .get_branch()
+        .get_branch_tail(0, &mut crate::image_input::is_user_message_entry)
+        .1
         .into_iter()
         .map(|entry| entry.data)
         .collect::<Vec<_>>();
