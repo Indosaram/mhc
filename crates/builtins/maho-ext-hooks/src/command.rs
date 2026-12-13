@@ -24,7 +24,7 @@ pub fn register_hooks_command(api: &mut maho_ext_api::types::ExtensionApi) {
                 }
                 if command == HookCommand::Reload {
                     ctx.reload().await?;
-                    let state = crate::index::refresh_state(ctx)?;
+                    let state = crate::index::refresh_state(ctx).await?;
                     ctx.ui.notify(
                         &format!(
                             "Reloaded hooks.\n{}",
@@ -35,7 +35,7 @@ pub fn register_hooks_command(api: &mut maho_ext_api::types::ExtensionApi) {
                     );
                     return Ok(());
                 }
-                let state = crate::index::refresh_state(ctx)?;
+                let state = crate::index::refresh_state(ctx).await?;
                 let platform = if cfg!(windows) { "win32" } else { "linux" };
                 let records = crate::trust::list_hook_trust_records(
                     &state.parsed.executable_handlers,
