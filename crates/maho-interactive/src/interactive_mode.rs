@@ -281,7 +281,11 @@ type ReloadShortcutSnapshot = (
     std::collections::BTreeMap<String, maho_ext_api::ExtensionShortcut>,
     Vec<String>,
 );
-type ReloadFollowup = Option<(ReloadShortcutSnapshot, RendererSnapshot)>;
+type ReloadFollowup = Option<(
+    maho_tui::keybindings::KeybindingsManager,
+    ReloadShortcutSnapshot,
+    RendererSnapshot,
+)>;
 
 /// Why `SwitchTail::Cancelled` carries no replacement: a local holder still owns the session file,
 /// or the `SessionBeforeSwitch` extension event vetoed the switch.
@@ -7900,12 +7904,26 @@ impl InteractiveMode {
                     None => session.reload().await,
                 };
                 let followup = if matches!(&reload, Ok(decision) if !decision.cancelled) {
-                    let effective = maho_core::keybindings::KeybindingsManager::create(Some(
-                        &session.agent_dir(),
-                    ))
-                    .get_effective_config();
-                    let shortcuts = session.extension_shortcuts(&effective).await;
-                    Some((shortcuts, session.tool_renderers_snapshot().await))
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream collects the extension shortcuts and the tool renderers one after the other; both are read-only snapshots of the reloaded runner, so they are gathered concurrently.
+                    let shortcuts = async {
+                        // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream `keybindings.reload()` reads keybindings.json synchronously on the UI thread; it is read once on the blocking pool here and that manager is installed by `finish_reload_run`.
+                        let agent_dir = session.agent_dir();
+                        let read_dir = agent_dir.clone();
+                        let manager = tokio::task::spawn_blocking(move || {
+                            maho_core::keybindings::KeybindingsManager::create(Some(&read_dir))
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            maho_core::keybindings::KeybindingsManager::create(Some(&agent_dir))
+                        });
+                        let shortcuts = session
+                            .extension_shortcuts(&manager.get_effective_config())
+                            .await;
+                        (manager.inner().clone(), shortcuts)
+                    };
+                    let ((manager, shortcuts), renderers) =
+                        tokio::join!(shortcuts, session.tool_renderers_snapshot());
+                    Some((manager, shortcuts, renderers))
                 } else {
                     None
                 };
@@ -7957,14 +7975,9 @@ impl InteractiveMode {
                 self.tool_reveal.fps = fps;
                 self.apply_smooth_streaming_render_fps();
                 self.rebuild_history();
-                let manager = maho_core::keybindings::KeybindingsManager::create(Some(
-                    &self.session.agent_dir(),
-                ))
-                .inner()
-                .clone();
-                maho_tui::keybindings::set_keybindings(manager.clone());
-                self.editor.set_keybindings(Arc::new(manager));
-                if let Some(((shortcuts, diagnostics), snapshot)) = followup {
+                if let Some((manager, (shortcuts, diagnostics), snapshot)) = followup {
+                    maho_tui::keybindings::set_keybindings(manager.clone());
+                    self.editor.set_keybindings(Arc::new(manager));
                     self.apply_extension_shortcuts(shortcuts, diagnostics);
                     self.install_tool_renderer_snapshot_map(snapshot);
                 }
