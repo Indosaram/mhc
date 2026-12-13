@@ -832,6 +832,84 @@ mod tests {
         assert!(refusals > 0, "some combination is refused");
     }
 
+    /// The host open hands the policy only the `custom` entries; resolution, binding counts, the
+    /// binding requirement and the newest identity are the same as over the whole entry list.
+    #[test]
+    fn open_policy_over_custom_entries_matches_the_whole_history() {
+        let message = json!({"type": "message", "message": {"role": "user", "content": "hi"}});
+        let lookalike = json!({
+            "type": "custom_message",
+            "customType": "memory-binding",
+            "data": {"identity": "c", "memoryWrite": "deny"},
+        });
+        let policy_lookalike = json!({
+            "type": "custom_message",
+            "customType": POLICY_ENTRY_TYPE,
+            "data": {"effectTools": "deny", "toolsExclude": ["grep"]},
+        });
+        let histories = [
+            vec![message.clone(), lookalike.clone()],
+            vec![
+                custom(
+                    POLICY_ENTRY_TYPE,
+                    json!({"memoryWrite": "deny", "toolsExclude": ["bash"]}),
+                ),
+                message.clone(),
+                custom(
+                    "memory-binding",
+                    json!({"identity": "a", "memoryWrite": "deny"}),
+                ),
+                lookalike.clone(),
+                custom("senpi-memory.session-binding", json!({"identity": "b"})),
+                policy_lookalike.clone(),
+            ],
+            vec![
+                custom("memory-binding", json!({"identity": "a"})),
+                message.clone(),
+                custom(POLICY_ENTRY_TYPE, json!({"effectTools": "deny"})),
+                lookalike,
+                custom(
+                    "memory-binding",
+                    json!({"identity": "b", "memoryWrite": "deny"}),
+                ),
+                custom("other", json!({"memoryWrite": "deny"})),
+                policy_lookalike,
+                message,
+            ],
+        ];
+        let contexts = [
+            context(&[]),
+            context(&[(MEMORY_WRITE_CONTEXT_KEY, "deny")]),
+            context(&[(EFFECT_TOOLS_CONTEXT_KEY, "deny")]),
+            context(&[(TOOLS_EXCLUDE_CONTEXT_KEY, "bash,grep")]),
+        ];
+        for history in &histories {
+            let custom_only: Vec<Value> = history
+                .iter()
+                .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
+                .cloned()
+                .collect();
+            assert_eq!(binding_count(&custom_only), binding_count(history));
+            assert_eq!(
+                newest_binding_identity(&custom_only),
+                newest_binding_identity(history)
+            );
+            for context in &contexts {
+                let whole = resolve(context, history).expect("resolve whole");
+                assert_eq!(
+                    resolve(context, &custom_only).expect("resolve custom"),
+                    whole
+                );
+                for before in 0..=binding_count(history) {
+                    assert_eq!(
+                        whole.policy.binding_recorded(before, &custom_only),
+                        whole.policy.binding_recorded(before, history)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn g1_memory_denial_allows_only_read_only_commands() {
         let gate = |name: &str, args: &str| command_refusal(true, false, name, args, &builtin());
