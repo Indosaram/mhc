@@ -1462,13 +1462,12 @@ async fn handle_session_command_with_sink(
         RpcCommandBody::AbortBash=>{session.abort_bash();("abort_bash",Ok(None))},
         RpcCommandBody::SetSteeringMode{mode}|RpcCommandBody::SetFollowUpMode{mode}=>{let mode=match mode{crate::rpc_types::QueueMode::All=>maho_agent::types::QueueMode::All,crate::rpc_types::QueueMode::OneAtATime=>maho_agent::types::QueueMode::OneAtATime};let kind=if matches!(&command.body,RpcCommandBody::SetSteeringMode{..}){session.set_steering_mode(mode);"set_steering_mode"}else{session.set_follow_up_mode(mode);"set_follow_up_mode"};(kind,Ok(None))},
         RpcCommandBody::GetAvailableThinkingLevels=>("get_available_thinking_levels",Ok(Some(serde_json::json!({"levels":session.get_available_thinking_levels()})))),
-        RpcCommandBody::CycleThinkingLevel=>("cycle_thinking_level",Ok(Some(session.cycle_thinking_level_persisted().await.map_or(serde_json::Value::Null,|level|serde_json::json!({"level":level}))))),
+        RpcCommandBody::CycleThinkingLevel=>("cycle_thinking_level",Ok(Some(session.cycle_thinking_level().map_or(serde_json::Value::Null,|level|serde_json::json!({"level":level}))))),
         RpcCommandBody::SetThinkingLevel{level,scope}=>{
-            let result=match serde_json::from_value::<maho_ai::types::ModelThinkingLevel>(level.clone().into()){
-                Err(error)=>Err(error.to_string()),
-                Ok(parsed) if scope.is_some()=>if session.get_available_thinking_levels().contains(&parsed){session.set_session_thinking_level(parsed);Ok(None)}else{Err(format!("Thinking level {level} is not supported by the active model."))},
-                Ok(parsed)=>{session.set_thinking_level_persisted(parsed).await;Ok(None)},
-            };("set_thinking_level",result)
+            let result=serde_json::from_value::<maho_ai::types::ModelThinkingLevel>(level.clone().into()).map_err(|error|error.to_string()).and_then(|parsed|{
+                if scope.is_some(){if !session.get_available_thinking_levels().contains(&parsed){return Err(format!("Thinking level {level} is not supported by the active model."));}session.set_session_thinking_level(parsed);}else{session.set_thinking_level(parsed);}
+                Ok(None)
+            });("set_thinking_level",result)
         },
         RpcCommandBody::Compact{custom_instructions}=>("compact",session.compact(custom_instructions.as_deref()).await.map(|result|{
             let mut value=serde_json::json!({"summary":result.summary,"firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before});
