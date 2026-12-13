@@ -428,6 +428,11 @@ pub trait SettingsStorage: Send + Sync {
     ) -> Option<Result<(), String>> {
         None
     }
+    /// A second handle onto the same backing store, so a write can run without the manager that
+    /// owns this storage (see [`SettingsManager::prepare_set`]). `None` keeps writes on the manager.
+    fn detached(&self) -> Option<Box<dyn SettingsStorage>> {
+        None
+    }
 }
 
 pub struct FileSettingsStorage {
@@ -526,6 +531,16 @@ impl SettingsStorage for FileSettingsStorage {
         let path = Path::new(&agent_dir).join("state.json");
         Some(with_path_lock(&path.to_string_lossy(), update))
     }
+
+    fn detached(&self) -> Option<Box<dyn SettingsStorage>> {
+        Some(Box::new(Self {
+            cwd: self.cwd.clone(),
+            agent_dir: self.agent_dir.clone(),
+            home_dir: self.home_dir.clone(),
+            global_settings_path: Mutex::new(self.settings_path(SettingsScope::Global)),
+            project_settings_path: Mutex::new(self.settings_path(SettingsScope::Project)),
+        }))
+    }
 }
 
 fn with_path_lock(
@@ -583,18 +598,19 @@ fn with_path_lock(
     Ok(())
 }
 
+/// Shared slots, so a detached handle writes the same documents.
 pub struct InMemorySettingsStorage {
-    global: Mutex<Option<String>>,
-    project: Mutex<Option<String>>,
-    state: Mutex<Option<String>>,
+    global: Arc<Mutex<Option<String>>>,
+    project: Arc<Mutex<Option<String>>>,
+    state: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for InMemorySettingsStorage {
     fn default() -> Self {
         Self {
-            global: Mutex::new(None),
-            project: Mutex::new(None),
-            state: Mutex::new(None),
+            global: Arc::new(Mutex::new(None)),
+            project: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -604,9 +620,9 @@ impl InMemorySettingsStorage {
     /// document (e.g. a retry/fallback chain) before building a `SettingsManager` over it.
     pub fn with_global_content(content: impl Into<String>) -> Self {
         Self {
-            global: Mutex::new(Some(content.into())),
-            project: Mutex::new(None),
-            state: Mutex::new(None),
+            global: Arc::new(Mutex::new(Some(content.into()))),
+            project: Arc::new(Mutex::new(None)),
+            state: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -654,6 +670,14 @@ impl SettingsStorage for InMemorySettingsStorage {
             *guard = Some(next);
         }
         Some(Ok(()))
+    }
+
+    fn detached(&self) -> Option<Box<dyn SettingsStorage>> {
+        Some(Box::new(Self {
+            global: Arc::clone(&self.global),
+            project: Arc::clone(&self.project),
+            state: Arc::clone(&self.state),
+        }))
     }
 }
 
@@ -2095,8 +2119,8 @@ impl SettingsManager {
         field: &str,
         nested: &Settings,
     ) -> Result<(), String> {
-        if self.writes_state(scope, field) {
-            self.persist_state(&|state| {
+        if writes_state(self.storage.as_ref(), scope, field) {
+            persist_state(self.storage.as_ref(), &|state| {
                 let object = nested_into(state.get(field), nested);
                 state.insert(field.to_owned(), Value::Object(object));
             });
@@ -2139,39 +2163,33 @@ impl SettingsManager {
     /// Writes values into the given scope and recomputes the merged view. Each written field stops
     /// being overridden for this session (senpi `markModified` -> `withoutOverride`).
     pub fn set(&mut self, scope: SettingsScope, values: &Settings) -> Result<(), String> {
-        let values = values.clone();
-        let (state_values, config_values): (Settings, Settings) = values
-            .clone()
-            .into_iter()
-            .partition(|(key, _)| self.writes_state(scope, key));
-        if !state_values.is_empty() {
-            self.persist_state(&|state| {
-                *state = values_into(state, &state_values);
-            });
-        }
-        if !config_values.is_empty() {
-            let mut write_error: Option<String> = None;
-            let mut apply = |current: Option<&str>| -> Option<String> {
-                let parsed = match parse_current_settings(current) {
-                    Ok(parsed) => parsed,
-                    Err(error) => {
-                        write_error = Some(error);
-                        return None;
-                    }
-                };
-                Some(serialize_settings(&values_into(&parsed, &config_values)))
-            };
-            self.storage.with_lock(scope, &mut apply)?;
-            if let Some(error) = write_error {
-                return Err(error);
-            }
-        }
+        persist_values(self.storage.as_ref(), scope, values)?;
+        self.apply_set(scope, values);
+        Ok(())
+    }
+
+    /// [`Self::set`] split for a caller that must not hold this manager while the settings file
+    /// lock waits: the returned write runs the disk half on a detached handle of this manager's
+    /// storage, and [`Self::apply_set`] with the same scope and values then installs them in memory
+    /// once [`SettingsWrite::persist`] succeeded. `None` when the storage has no detached handle;
+    /// call `set` instead.
+    pub fn prepare_set(&self, scope: SettingsScope, values: &Settings) -> Option<SettingsWrite> {
+        Some(SettingsWrite {
+            storage: self.storage.detached()?,
+            scope,
+            values: values.clone(),
+        })
+    }
+
+    /// The in-memory half of [`Self::set`]: installs values already written to disk and recomputes
+    /// the merged view.
+    pub fn apply_set(&mut self, scope: SettingsScope, values: &Settings) {
         for key in values.keys() {
             self.overrides = without_override(&self.overrides, key, None);
         }
         match scope {
             SettingsScope::Global => {
-                self.global_settings = values_into(&self.global_settings, &values);
+                self.global_settings = values_into(&self.global_settings, values);
                 self.settings = deep_merge_settings(
                     &deep_merge_settings(&self.global_settings, &self.project_settings),
                     &self.overrides,
@@ -2179,38 +2197,13 @@ impl SettingsManager {
                 self.notify_provider_settings();
             }
             SettingsScope::Project => {
-                self.project_settings = values_into(&self.project_settings, &values);
+                self.project_settings = values_into(&self.project_settings, values);
                 self.settings = deep_merge_settings(
                     &deep_merge_settings(&self.global_settings, &self.project_settings),
                     &self.overrides,
                 );
                 self.notify_provider_settings();
             }
-        }
-        Ok(())
-    }
-
-    /// senpi `save`: bookkeeping keys of the global scope go to `state.json` when the storage has one.
-    fn writes_state(&self, scope: SettingsScope, key: &str) -> bool {
-        scope == SettingsScope::Global
-            && self.storage.has_state_store()
-            && crate::settings_state::is_state_key(key)
-    }
-
-    /// senpi `persistScopedSettings(..., state = true)`: a failed bookkeeping write is logged, never
-    /// surfaced, so it cannot block the config write.
-    fn persist_state(&self, mutate: &dyn Fn(&mut Settings)) {
-        let storage = self.storage.as_ref();
-        let result = storage.with_state_lock(&mut |current| {
-            let current = migrate_settings(crate::settings_state::parse_state_settings(
-                storage, current,
-            ));
-            let mut merged = current.clone();
-            mutate(&mut merged);
-            (merged != current).then(|| serialize_settings(&merged))
-        });
-        if let Some(Err(error)) = result {
-            crate::settings_state::log_state_error(storage, &error);
         }
     }
 
@@ -2244,6 +2237,79 @@ impl SettingsManager {
             &self.overrides,
         );
         self.notify_provider_settings();
+    }
+}
+
+/// A [`SettingsManager::set`] disk write prepared by [`SettingsManager::prepare_set`].
+pub struct SettingsWrite {
+    storage: Box<dyn SettingsStorage>,
+    scope: SettingsScope,
+    values: Settings,
+}
+
+impl SettingsWrite {
+    /// The disk half of `set`: the same `state.json` routing, file lock and error.
+    pub fn persist(&self) -> Result<(), String> {
+        persist_values(self.storage.as_ref(), self.scope, &self.values)
+    }
+}
+
+/// The disk half of [`SettingsManager::set`]: bookkeeping keys go to `state.json`, the rest to the
+/// scope file.
+fn persist_values(
+    storage: &dyn SettingsStorage,
+    scope: SettingsScope,
+    values: &Settings,
+) -> Result<(), String> {
+    let (state_values, config_values): (Settings, Settings) = values
+        .clone()
+        .into_iter()
+        .partition(|(key, _)| writes_state(storage, scope, key));
+    if !state_values.is_empty() {
+        persist_state(storage, &|state| {
+            *state = values_into(state, &state_values);
+        });
+    }
+    if !config_values.is_empty() {
+        let mut write_error: Option<String> = None;
+        let mut apply = |current: Option<&str>| -> Option<String> {
+            let parsed = match parse_current_settings(current) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    write_error = Some(error);
+                    return None;
+                }
+            };
+            Some(serialize_settings(&values_into(&parsed, &config_values)))
+        };
+        storage.with_lock(scope, &mut apply)?;
+        if let Some(error) = write_error {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// senpi `save`: bookkeeping keys of the global scope go to `state.json` when the storage has one.
+fn writes_state(storage: &dyn SettingsStorage, scope: SettingsScope, key: &str) -> bool {
+    scope == SettingsScope::Global
+        && storage.has_state_store()
+        && crate::settings_state::is_state_key(key)
+}
+
+/// senpi `persistScopedSettings(..., state = true)`: a failed bookkeeping write is logged, never
+/// surfaced, so it cannot block the config write.
+fn persist_state(storage: &dyn SettingsStorage, mutate: &dyn Fn(&mut Settings)) {
+    let result = storage.with_state_lock(&mut |current| {
+        let current = migrate_settings(crate::settings_state::parse_state_settings(
+            storage, current,
+        ));
+        let mut merged = current.clone();
+        mutate(&mut merged);
+        (merged != current).then(|| serialize_settings(&merged))
+    });
+    if let Some(Err(error)) = result {
+        crate::settings_state::log_state_error(storage, &error);
     }
 }
 
@@ -3208,6 +3274,49 @@ mod tests {
         let reloaded = SettingsManager::create(&agent, &agent, &agent, true);
         assert_eq!(reloaded.get()["modelThinkingLevels"]["p/m"], "low");
         assert_eq!(reloaded.get_string("theme").as_deref(), Some("light"));
+        reset_self_write_tracker_for_tests();
+    }
+
+    #[test]
+    fn a_prepared_write_persists_and_applies_like_set() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        let agent = agent.to_string_lossy().into_owned();
+        let settings_path = format!("{agent}/settings.json");
+        let state_path = format!("{agent}/state.json");
+        std::fs::write(&settings_path, r#"{"theme":"dark"}"#).expect("write");
+        let on_disk = |path: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")
+        };
+
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        let values: Settings = serde_json::from_value(serde_json::json!({
+            "modelThinkingLevels": {"p/m": "low"},
+            "defaultThinkingLevel": "low"
+        }))
+        .expect("values");
+        let write = manager
+            .prepare_set(SettingsScope::Global, &values)
+            .expect("file storage has a detached handle");
+        write.persist().expect("persist");
+        assert_eq!(
+            on_disk(&settings_path),
+            serde_json::json!({"theme":"dark","defaultThinkingLevel":"low"})
+        );
+        assert_eq!(on_disk(&state_path)["modelThinkingLevels"]["p/m"], "low");
+        assert_eq!(
+            manager.get_string("defaultThinkingLevel"),
+            None,
+            "persisting leaves the manager's view alone"
+        );
+
+        manager.apply_set(SettingsScope::Global, &values);
+        assert_eq!(
+            manager.get_string("defaultThinkingLevel").as_deref(),
+            Some("low")
+        );
+        assert_eq!(manager.get()["modelThinkingLevels"]["p/m"], "low");
         reset_self_write_tracker_for_tests();
     }
 
