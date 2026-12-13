@@ -94,6 +94,11 @@ impl SessionManager for SessionView {
             });
         }
     }
+    fn has_entry(&self, id: &str) -> bool {
+        (self.session)().is_some_and(|session| {
+            session.with_session_manager(|manager| manager.current_branch_has_entry(id))
+        })
+    }
     fn get_branch(&self) -> Vec<SessionEntry> {
         (self.session)().map_or_else(Vec::new, |session| {
             session.with_session_manager(|manager| {

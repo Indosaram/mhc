@@ -2117,6 +2117,12 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             });
         }
     }
+    fn has_entry(&self, id: &str) -> bool {
+        self.session.upgrade().is_some_and(|inner| {
+            AgentSession { inner }
+                .with_session_manager(|manager| manager.current_branch_has_entry(id))
+        })
+    }
     fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
         self.session.upgrade().map_or_else(Vec::new, |inner| {
             AgentSession { inner }.with_session_manager(|manager| {
