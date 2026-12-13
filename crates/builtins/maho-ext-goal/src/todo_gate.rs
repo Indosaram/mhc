@@ -11,6 +11,14 @@ pub fn branch_todo_state(
             .map(|entry| (entry.kind.as_str(), &entry.data)),
     )
 }
+/// Whether the entry `(kind, data)` alone parses to a todo state other than the empty default.
+/// `branch_todo_state` keeps the newest entry that parses, so a branch suffix that starts at or
+/// before such an entry yields the same state as the whole branch.
+pub fn entry_sets_todo_state(kind: &str, data: &serde_json::Value) -> bool {
+    let state =
+        maho_ext_todotools::todo_storage::get_latest_state_from_typed_entries([(kind, data)]);
+    !state.phases.is_empty() || state.ask.is_some()
+}
 pub fn branch_todos(
     entries: &[maho_ext_api::SessionEntry],
 ) -> Vec<maho_ext_todotools::todo_types::TodoItem> {

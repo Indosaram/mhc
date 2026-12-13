@@ -667,11 +667,17 @@ impl GoalDelivery {
                     .live_wake_sources();
                 // PERF-DIVERGENCE(goal/todo-owed-backstop.ts, goal/turn-end-liveness-report.ts):
                 // upstream reads the branch separately for the backstop, the deadline-stop check,
-                // the open-todo count and the repeated-stall check; this port reads it once here.
+                // the open-todo count and the repeated-stall check; this port reads once here, and
+                // only the newest part of the branch those checks look at (`agent_end_branch`).
                 // Nothing between those reads appends to the session synchronously: the backstop
                 // reminder is a trigger-turn follow-up that is queued or spawned, never appended
                 // inline, and entries the liveness event may add are skipped by the stall scan.
-                let branch = ctx.session_manager.get_branch();
+                // The todo state is read only when the backstop or the open-todo count uses it:
+                // the count only without an active goal, the backstop only past its early reasons.
+                let todo_state = goal.is_none_or(|goal| goal.status != GoalStatus::Active)
+                    || crate::todo_owed_backstop::suppressed_before_todo_state(ctx, &ended)
+                        .is_none();
+                let branch = agent_end_branch(ctx.session_manager.as_ref(), todo_state);
                 let outcome = self
                     .todo_backstop
                     .lock()
@@ -798,6 +804,31 @@ impl GoalDelivery {
 }
 fn failure(error: impl std::fmt::Display) -> ExtensionFailure {
     ExtensionFailure::new(error.to_string())
+}
+/// The newest part of the branch the `agent_end` checks read: back to the newest user message,
+/// where the deadline-stop and repeated-stall scans stop, and, with `todo_state`, back to the
+/// newest entry holding a non-empty todo state, which is the state the backstop and the open-todo
+/// count parse (`todo_gate::entry_sets_todo_state`). When such an entry is missing, it is the whole
+/// branch, as before. Without `todo_state` the suffix may miss the todo state, so the backstop must
+/// return one of its early reasons and the open-todo count must go unused.
+fn agent_end_branch(
+    session_manager: &dyn maho_ext_api::SessionManager,
+    todo_state: bool,
+) -> Vec<maho_ext_api::SessionEntry> {
+    let mut user_message = false;
+    let mut todo_found = !todo_state;
+    session_manager
+        .get_branch_tail(0, &mut |data: &serde_json::Value| {
+            let kind = data["type"].as_str().unwrap_or_default();
+            if !user_message {
+                user_message = kind == "message" && data["message"]["role"] == "user";
+            }
+            if !todo_found {
+                todo_found = crate::todo_gate::entry_sets_todo_state(kind, data);
+            }
+            user_message && todo_found
+        })
+        .1
 }
 #[cfg(test)]
 mod tests {
@@ -1025,6 +1056,186 @@ mod tests {
             "no-open-tasks"
         );
         session.dispose().await;
+    }
+    struct FixedBranch(Vec<maho_ext_api::SessionEntry>);
+    impl maho_ext_api::ToolSessionManager for FixedBranch {
+        fn session_id(&self) -> &str {
+            "s"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for FixedBranch {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            self.0.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    /// A branch entry whose kind is its payload's `type`, as the session hosts build it.
+    fn branch_entry(index: usize, data: serde_json::Value) -> maho_ext_api::SessionEntry {
+        maho_ext_api::SessionEntry {
+            id: index.to_string(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: data["type"].as_str().unwrap_or_default().to_owned(),
+            data,
+        }
+    }
+    fn branch_of(pool: &[serde_json::Value], picks: &[usize]) -> Vec<maho_ext_api::SessionEntry> {
+        picks
+            .iter()
+            .enumerate()
+            .map(|(index, &pick)| branch_entry(index, pool[pick].clone()))
+            .collect()
+    }
+    /// 0 user, 1 assistant, 2 open todos, 3 completed todos, 4 empty todo state, 5 malformed todo
+    /// result, 6 deadline stop, 7 stall record for `stalled`.
+    fn agent_end_branch_pool(
+        stalled: &crate::turn_end_liveness::TurnEndLivenessVerdict,
+    ) -> [serde_json::Value; 8] {
+        let todo_state = maho_ext_todotools::todo_types::TODO_STATE_ENTRY_TYPE;
+        [
+            serde_json::json!({"type":"message","message":{"role":"user","content":"go"}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[]}}),
+            serde_json::json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":{
+                "op":"init","storage":"memory","phases":[{"name":"Build","tasks":[
+                    {"content":"Write parser","status":"in_progress"},
+                    {"content":"Wire parser","status":"pending"}]}]}}}),
+            serde_json::json!({"type":"custom","customType":todo_state,"data":{"schema":"v2",
+                "phases":[{"name":"Build","tasks":[{"content":"Write parser","status":"completed"}]}]}}),
+            serde_json::json!({"type":"custom","customType":todo_state,"data":{"schema":"v2","phases":[]}}),
+            serde_json::json!({"type":"message","message":{"role":"toolResult","toolName":"todo","details":"nope"}}),
+            serde_json::json!({"type":"custom","customType":"deadline-stop",
+                "data":{"kind":"inactivity","limitMs":1,"elapsedMs":2,"at":3}}),
+            serde_json::json!({"type":"custom",
+                "customType":crate::turn_end_liveness::TURN_END_LIVENESS_ENTRY_TYPE,
+                "data":{"verdict":stalled}}),
+        ]
+    }
+    #[test]
+    fn agent_end_branch_gives_every_check_the_whole_branch_result() {
+        let stalled = crate::turn_end_liveness::TurnEndLivenessVerdict::Stalled {
+            reason: "open-work".into(),
+            retry_at_ms: None,
+            abort_source: None,
+        };
+        let pool = agent_end_branch_pool(&stalled);
+        // Every branch of up to four entries drawn from the pool.
+        let mut picks = vec![Vec::new()];
+        let mut frontier: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 0..4 {
+            frontier = frontier
+                .iter()
+                .flat_map(|prefix| {
+                    (0..pool.len()).map(move |next| {
+                        let mut picked = prefix.clone();
+                        picked.push(next);
+                        picked
+                    })
+                })
+                .collect();
+            picks.extend(frontier.iter().cloned());
+        }
+        for picked in &picks {
+            let full = branch_of(&pool, picked);
+            let manager = FixedBranch(full.clone());
+            for todo_state in [false, true] {
+                let tail = agent_end_branch(&manager, todo_state);
+                assert_eq!(tail, full[full.len() - tail.len()..], "{picked:?}");
+                assert_eq!(
+                    crate::turn_end_liveness_report::deadline_stop_pending(&tail),
+                    crate::turn_end_liveness_report::deadline_stop_pending(&full),
+                    "{picked:?}"
+                );
+                assert_eq!(
+                    crate::turn_end_liveness::repeats_last_stall(&tail, &stalled),
+                    crate::turn_end_liveness::repeats_last_stall(&full, &stalled),
+                    "{picked:?}"
+                );
+                if todo_state {
+                    assert_eq!(
+                        crate::todo_gate::branch_todo_state(&tail),
+                        crate::todo_gate::branch_todo_state(&full),
+                        "{picked:?}"
+                    );
+                }
+            }
+        }
+        // The tail stops at the newest user message, or at the todo state when that is older.
+        let manager = FixedBranch(branch_of(&pool, &[0, 2, 0, 1]));
+        assert_eq!(agent_end_branch(&manager, false).len(), 2);
+        assert_eq!(agent_end_branch(&manager, true).len(), 3);
+        let manager = FixedBranch(branch_of(&pool, &[0, 1, 1]));
+        assert_eq!(agent_end_branch(&manager, false).len(), 3);
+        assert_eq!(agent_end_branch(&manager, true).len(), 3);
+    }
+    #[test]
+    fn backstop_reasons_decided_before_the_todo_state_ignore_the_branch() {
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let transport = maho_ext_api::ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let full = branch_of(
+            &agent_end_branch_pool(&crate::turn_end_liveness::TurnEndLivenessVerdict::Done),
+            &[2, 0, 1],
+        );
+        let empty: &[maho_ext_api::SessionEntry] = &[];
+        let clean = maho_core::agent_abort_provenance::AgentEndEvent {
+            messages: vec![maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(Arc::new(
+                    maho_ai::providers::faux::faux_assistant_message(
+                        "Continuing parser work.",
+                        Default::default(),
+                    ),
+                )),
+            )],
+            aborted: false,
+            abort_source: None,
+            will_retry: false,
+        };
+        let mut aborted = clean.clone();
+        aborted.aborted = true;
+        let mut ctx = crate::test_context::context();
+        assert_eq!(
+            crate::todo_owed_backstop::suppressed_before_todo_state(&ctx, &clean),
+            None
+        );
+        for (mode, event, reason) in [
+            (
+                maho_ext_api::ExtensionMode::Print,
+                &clean,
+                "non-interactive",
+            ),
+            (maho_ext_api::ExtensionMode::Json, &clean, "non-interactive"),
+            (maho_ext_api::ExtensionMode::Tui, &aborted, "not-clean"),
+        ] {
+            ctx.mode = mode;
+            assert_eq!(
+                crate::todo_owed_backstop::suppressed_before_todo_state(&ctx, event),
+                Some(reason)
+            );
+            for branch in [full.as_slice(), empty] {
+                let outcome = crate::todo_owed_backstop::TodoOwedBackstop::default()
+                    .after_agent_end(&api, &ctx, (event, branch), None, (false, &[]), true)
+                    .unwrap();
+                assert_eq!(outcome, reason);
+            }
+        }
+        assert!(capture.0.lock().unwrap().is_empty());
     }
     #[tokio::test]
     async fn concurrent_admission_delivers_once_and_records_before_followup() {
