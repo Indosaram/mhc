@@ -7001,14 +7001,18 @@ impl InteractiveMode {
         if text.trim() == "/compact" || text.trim().starts_with("/compact ") {
             // senpi `handleCompactCommand`: fewer than two message entries is "no messages yet" - a
             // warning with no core call, not the core "session too small" error.
+            // PERF-DIVERGENCE(interactive-mode.ts): upstream filters `getEntries()` and counts every
+            // message; we visit the history unmaterialized and stop counting at two.
             let message_count = self.session.with_session_manager(|manager| {
-                manager
-                    .entries()
-                    .iter()
-                    .filter(|entry| {
-                        entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
-                    })
-                    .count()
+                let mut count = 0_usize;
+                manager.visit_history_unmaterialized(&mut |entry| {
+                    if count < 2
+                        && entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
+                    {
+                        count += 1;
+                    }
+                });
+                count
             });
             if message_count < 2 {
                 self.show_warning("Nothing to compact (no messages yet)");
@@ -13004,17 +13008,27 @@ impl InteractiveMode {
                 self.add_history_message(&maho_agent::types::AgentMessage::Custom(
                     maho_agent::types::CustomAgentMessage::CompactionSummary(summary),
                 ));
-                let usage = self
-                    .session
-                    .with_session_manager(|manager| {
-                        maho_core::session_manager::build_context_entries(
+                // PERF-DIVERGENCE(interactive-mode.ts): upstream reads the first of
+                // `buildContextEntries()` (the latest compaction on the leaf path); we walk the branch
+                // unmaterialized and keep the usage of its last compaction, which is that entry.
+                let usage = self.session.with_session_manager(|manager| {
+                    if manager.leaf_id().is_none() {
+                        return maho_core::session_manager::build_context_entries(
                             &manager.entries(),
-                            manager.leaf_id(),
+                            None,
                         )
-                    })
-                    .first()
-                    .filter(|entry| entry["type"] == "compaction")
-                    .and_then(|entry| entry.get("usage").cloned());
+                        .first()
+                        .filter(|entry| entry["type"] == "compaction")
+                        .and_then(|entry| entry.get("usage").cloned());
+                    }
+                    let mut usage = None;
+                    manager.visit_branch_unmaterialized(&mut |entry| {
+                        if entry["type"] == "compaction" {
+                            usage = entry.get("usage").cloned();
+                        }
+                    });
+                    usage
+                });
                 if let Some(usage) = usage {
                     self.add_compaction_cost_notice(true, &usage);
                 }

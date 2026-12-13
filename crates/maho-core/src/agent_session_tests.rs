@@ -6334,6 +6334,15 @@ fn forking_lists_user_messages_in_order() {
         "id": "u1", "type": "message", "timestamp": "2026-01-01T00:00:00.000Z",
         "message": { "role": "user", "content": [{ "type": "text", "text": "first" }], "timestamp": 0 }
     }));
+    // Non-user and non-message entries are skipped without being listed.
+    session.append_session_entry(serde_json::json!({
+        "id": "a1", "type": "message", "timestamp": "2026-01-01T00:00:00.500Z",
+        "message": { "role": "assistant", "content": [{ "type": "text", "text": "reply" }], "timestamp": 0 }
+    }));
+    session.append_session_entry(serde_json::json!({
+        "id": "c1", "type": "custom", "customType": "note", "timestamp": "2026-01-01T00:00:00.700Z",
+        "data": { "role": "user" }
+    }));
     session.append_session_entry(serde_json::json!({
         "id": "u2", "type": "message", "timestamp": "2026-01-01T00:00:01.000Z",
         "message": { "role": "user", "content": [{ "type": "text", "text": "second" }], "timestamp": 1 }
