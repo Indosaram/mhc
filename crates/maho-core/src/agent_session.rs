@@ -13629,20 +13629,36 @@ impl AgentSession {
         }
         self.ensure_extension_recreation().await?;
         self.abort().await;
-        let leaf = if include_entry {
-            Some(entry_id)
-        } else {
-            entry.get("parentId").and_then(Value::as_str)
-        };
-        let entries = self.with_session_manager(|manager| {
-            if leaf.is_some() {
-                manager.branch(leaf)
+        // The path and the entry's parent come from the persisted history (senpi `getFullBranch`):
+        // a compaction-trimmed mirror holds only the latest window, with `parentId` rewritten.
+        let (leaf, entries) = self.with_session_manager(|manager| {
+            let path = manager.full_branch(entry_id);
+            let leaf = if include_entry {
+                Some(entry_id.to_owned())
             } else {
-                Vec::new()
-            }
+                path.last()
+                    .unwrap_or(&entry)
+                    .get("parentId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let entries = match leaf.as_deref() {
+                None => Vec::new(),
+                Some(_) if include_entry && !path.is_empty() => path,
+                Some(id) => {
+                    let parent_path = manager.full_branch(id);
+                    if parent_path.is_empty() {
+                        // In neither history (a broken parent chain): the resident walk, as before.
+                        manager.branch(Some(id))
+                    } else {
+                        parent_path
+                    }
+                }
+            };
+            (leaf, entries)
         });
         let previous = self.session_file();
-        let forked_from_leaf_id = leaf.map(str::to_owned).or_else(|| {
+        let forked_from_leaf_id = leaf.or_else(|| {
             entries
                 .last()
                 .and_then(|e| e.get("id"))
