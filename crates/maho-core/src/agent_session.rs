@@ -8791,13 +8791,20 @@ impl AgentSession {
                 // off the interactive thread.
                 let session = self.clone();
                 let snapshot = extra.clone();
+                // The blocking task reads the transcript without hydrating it in place: during a
+                // run that would race the run's own appends and its abort.
                 match tokio::task::spawn_blocking(move || {
-                    session.final_admission_measure(&snapshot, compacted)
+                    session.final_admission_measure_read_only(&snapshot, compacted)
                 })
                 .await
                 {
                     Ok(measure) => measure?,
-                    Err(_) => self.final_admission_measure(&extra, compacted)?,
+                    // The inline measure would have panicked on this thread; keep that. A cancelled
+                    // task only happens while the runtime shuts down: measure inline as before.
+                    Err(error) => match error.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(_) => self.final_admission_measure(&extra, compacted)?,
+                    },
                 }
             }
         };
@@ -8816,8 +8823,27 @@ impl AgentSession {
         extra: &[AgentMessage],
         compacted: bool,
     ) -> Result<ContextEstimate, String> {
-        let messages = self
-            .messages()
+        Self::final_admission_measure_over(&self.messages(), extra, compacted)
+    }
+
+    /// `final_admission_measure` over `runtime_messages_read_only()`, for the blocking pool: the
+    /// same messages, so the same measure, without writing the agent's transcript or the
+    /// tokenized flag from off the runtime thread.
+    fn final_admission_measure_read_only(
+        &self,
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        Self::final_admission_measure_over(&self.runtime_messages_read_only(), extra, compacted)
+    }
+
+    /// The final admission measure over `messages` followed by `extra`.
+    fn final_admission_measure_over(
+        messages: &[AgentMessage],
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        let messages = messages
             .iter()
             .chain(extra)
             .map(session_message_to_value)
@@ -16110,12 +16136,7 @@ impl AgentSession {
     /// turns goes through here so a sentinel never reaches a consumer.
     fn runtime_messages(&self) -> Vec<AgentMessage> {
         if !self.agent_run_active.load(Ordering::SeqCst) {
-            if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
-                return self.materialize_resident_messages(
-                    self.agent.with_messages(<[AgentMessage]>::to_vec),
-                );
-            }
-            return self.agent.with_messages(<[AgentMessage]>::to_vec);
+            return self.runtime_messages_read_only();
         }
         if self
             .runtime_messages_tokenized
@@ -16125,6 +16146,18 @@ impl AgentSession {
                 .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
             self.agent.set_messages(messages.clone());
             return messages;
+        }
+        self.agent.with_messages(<[AgentMessage]>::to_vec)
+    }
+
+    /// The messages `runtime_messages()` returns, hydrated into a copy only: the agent's transcript
+    /// and the tokenized flag are left alone, so a reader off the runtime thread cannot drop a
+    /// run's append or rewrite the transcript after the run settled. Outside a run this is
+    /// `runtime_messages()` itself.
+    fn runtime_messages_read_only(&self) -> Vec<AgentMessage> {
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
+            return self
+                .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
         }
         self.agent.with_messages(<[AgentMessage]>::to_vec)
     }
