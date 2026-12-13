@@ -11,11 +11,14 @@ use std::path::Path;
 const NEWLINE: u8 = b'\n';
 const SCAN_CHUNK_BYTES: u64 = 64 * 1024;
 
-/// Why a session file's tail was set aside: a write that hit a full disk, any other failed write, or found on open.
+/// Why a session file's tail was set aside (a write that hit a full disk, any other failed write, or found on open),
+/// or that the whole file vanished while the session ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SessionRecoveryCause {
     DiskFull,
     WriteFailed,
+    /// An outside process removed the session file, or the directory around it, while the session was open.
+    FileMissing,
     #[default]
     Unknown,
 }
@@ -25,12 +28,14 @@ impl SessionRecoveryCause {
         match self {
             Self::DiskFull => "disk_full",
             Self::WriteFailed => "write_failed",
+            Self::FileMissing => "file_missing",
             Self::Unknown => "unknown",
         }
     }
 }
 
 /// One repair of a session file: the incomplete bytes were copied to `backup_path` (never deleted) and cut.
+/// A `FileMissing` recovery cut nothing: its `backup_path` is the session file that vanished and `dropped_bytes` is 0.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRecovery {
     pub cause: SessionRecoveryCause,
@@ -38,6 +43,19 @@ pub struct SessionRecovery {
     pub dropped_bytes: usize,
     /// The one-time notice for the person.
     pub notice: String,
+}
+
+impl SessionRecovery {
+    /// The session file at `path` vanished while the session ran. `failure` is why the history in memory could not be
+    /// written back to it; `None` means it was.
+    pub fn file_missing(path: &str, failure: Option<&str>) -> Self {
+        Self {
+            cause: SessionRecoveryCause::FileMissing,
+            backup_path: path.to_owned(),
+            dropped_bytes: 0,
+            notice: missing_file_notice(path, failure),
+        }
+    }
 }
 
 fn is_disk_full(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -67,13 +85,15 @@ pub fn session_recovery_cause(error: &(dyn std::error::Error + 'static)) -> Sess
     SessionRecoveryCause::WriteFailed
 }
 
+/// `path` as a notice may name it: inside the home directory only, as `~/...`.
+fn home_relative(path: &str) -> Option<String> {
+    let shortened = crate::paths::shorten_path(path);
+    (shortened.starts_with("~/") || shortened.starts_with("~\\")).then_some(shortened)
+}
+
 fn recovery_notice(cause: SessionRecoveryCause, backup_path: &str) -> String {
-    let shortened = crate::paths::shorten_path(backup_path);
-    let backup = if shortened.starts_with("~/") || shortened.starts_with("~\\") {
-        shortened
-    } else {
-        "a session recovery backup".to_owned()
-    };
+    let backup =
+        home_relative(backup_path).unwrap_or_else(|| "a session recovery backup".to_owned());
     match cause {
         SessionRecoveryCause::DiskFull => format!(
             "The last message wasn't saved because the disk was full. Free disk space to keep saving this session; the incomplete record was kept in {backup}."
@@ -84,6 +104,20 @@ fn recovery_notice(cause: SessionRecoveryCause, backup_path: &str) -> String {
         SessionRecoveryCause::Unknown => format!(
             "The last message of this session wasn't saved completely (an earlier save was interrupted, for example by a full disk). Everything before it was loaded; the incomplete record was kept in {backup}."
         ),
+        // Nothing was cut or backed up: `backup_path` is the session file itself.
+        SessionRecoveryCause::FileMissing => missing_file_notice(backup_path, None),
+    }
+}
+
+/// The notice for a session file that vanished: `failure` is why the history could not be written back, `None` when it was.
+fn missing_file_notice(path: &str, failure: Option<&str>) -> String {
+    let file = home_relative(path).map_or_else(
+        || "The session file".to_owned(),
+        |path| format!("Session file {path}"),
+    );
+    match failure {
+        None => format!("{file} disappeared; rewrote it from memory."),
+        Some(failure) => format!("{file} disappeared and could not be saved: {failure}"),
     }
 }
 
@@ -307,6 +341,25 @@ mod tests {
         assert!(
             recovery_notice(SessionRecoveryCause::Unknown, "/x")
                 .starts_with("The last message of this session wasn't saved completely")
+        );
+    }
+
+    #[test]
+    fn a_vanished_session_file_is_named_only_as_a_home_relative_path() {
+        let home = crate::config::home_dir();
+        let inside = format!("{home}/.senpi/s.jsonl");
+        let rewritten = SessionRecovery::file_missing(&inside, None);
+        assert_eq!(rewritten.cause, SessionRecoveryCause::FileMissing);
+        assert_eq!(rewritten.backup_path, inside);
+        assert_eq!(rewritten.dropped_bytes, 0);
+        assert_eq!(
+            rewritten.notice,
+            "Session file ~/.senpi/s.jsonl disappeared; rewrote it from memory."
+        );
+        let unsaved = SessionRecovery::file_missing("/elsewhere/s.jsonl", Some("disk on fire"));
+        assert_eq!(
+            unsaved.notice,
+            "The session file disappeared and could not be saved: disk on fire"
         );
     }
 

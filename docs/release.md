@@ -42,14 +42,15 @@ local directory, so the real values cannot be committed.
 | `MHC_ALLOW_UNSIGNED_MACOS` | set to `1` with `--build-only` to skip macOS signing/notarization during local diagnostics; rejected for published releases |
 | `MHC_WIN_BASE` | base directory on the Windows builder; default `%USERPROFILE%/build` |
 | `MHC_MAC_BASE` | base directory on the mac; default `$HOME/build` |
-| `MHC_MAC_SOCKS_PORT` | optional; for a mac builder without direct internet, serve a SOCKS proxy to it over ssh (`-R 127.0.0.1:<port>`) and export `ALL_PROXY`/`HTTPS_PROXY` for its fetch and build |
+| `MHC_MAC_PROXY_PORT` | optional; for a mac builder without direct internet, run `scripts/release-http-proxy.mjs` (HTTP CONNECT) on this port here, forward it over ssh (`-R`) and export `HTTPS_PROXY`/`HTTP_PROXY` for the mac fetch and build |
 | `MHC_WIN_TARGET_DIR` | cargo cache on the Windows builder; default `%USERPROFILE%/build/mhc-release-target` |
 | `MHC_MAC_TARGET_DIR` | cargo cache on the mac; default `$HOME/build/mhc-release-target` |
 | `MHC_WIN_PROTOC` | `protoc.exe` on the Windows builder; forwarded as `-ProtocPath` |
 | `MHC_RELEASE_OUT` | parent of this run's asset directory; default `~/.cache/mhc-release` |
 | `MHC_RELEASE_TARGET_DIR` | shared cargo cache; default `<MHC_RELEASE_CACHE>/target` |
 | `MHC_RELEASE_TMPDIR` | scratch space on this machine; default `$TMPDIR`, then `/var/tmp` |
-| `MHC_RELEASE_CACHE` | parent of the reusable Linux cargo cache; default `~/.cache/mhc-release-build` |
+| `MHC_RELEASE_CACHE` | holds the reusable Linux checkout (`src`), cargo cache (`target`) and the run lock (`release.lock`); default `~/.cache/mhc-release-build` |
+| `MHC_RELEASE_SCCACHE_PORT` | port of the release build's own sccache server on every builder; default `4237` |
 | `MHC_RELEASE_KEY`, `MHC_RELEASE_PUBKEY` | minisign private and public key |
 | `MHC_RELEASE_PASSWORD_FILE` | password for an encrypted minisign key; defaults to `~/.config/mhc-release/password`, fed on stdin so signing is non-interactive |
 | `MHC_RELEASE_RUN` | existing run directory to reuse: skips all three build stages and finishes signing/publishing |
@@ -77,8 +78,8 @@ reach an artifact:
   ignored: the release is the commit, not the checkout.
 - Linux used to build straight from the working tree, so staged-but-uncommitted
   files could ship from one target and not from the other two. It now fetches the
-  recorded SHA into an empty `linux-src` under the unique run directory, checks that
-  checkout's `HEAD`, and builds there. The fetch is by commit, not by branch, so the
+  recorded SHA into the reusable checkout `<MHC_RELEASE_CACHE>/src`, forces it onto that
+  commit, runs `git clean -qdf`, checks its `HEAD`, and builds there. The fetch is by commit, not by branch, so the
   checkout cannot hold anything the commit does not.
 - The Windows and mac builders fetch the recorded commit, run `git clean -qdf`, and
   only then confirm `git rev-parse HEAD`, so neither a leftover untracked file from an
@@ -133,6 +134,29 @@ Each remote builder keeps one such directory across releases (`MHC_WIN_TARGET_DI
 A per-run directory is cold by construction: the run name changes each time, so
 cargo recompiled the whole tree and, on the mac, filled the disk. The version
 assertion above is what makes sharing the cache safe.
+
+The source checkout is reused the same way (`<MHC_RELEASE_CACHE>/src`,
+`MHC_WIN_BASE/mhc-release-src`, `MHC_MAC_BASE/mhc-release-src`). Cargo keys each
+workspace crate's artifacts by its absolute path, so a checkout at a new path per run
+recompiled every workspace crate even with the target directory warm. Because these
+trees are shared, `release-all.sh` holds `<MHC_RELEASE_CACHE>/release.lock` for the
+whole run and refuses to start a second one.
+
+### sccache in release builds
+
+Each build stage starts its own sccache server on `MHC_RELEASE_SCCACHE_PORT` and stops it
+when the stage ends, success or not. The shared server on the default port also serves
+interactive sessions; it hung one Windows release for an hour and died in the middle of a
+Linux one, after which every crate waited out a timeout before compiling without it. The
+release server never idles out: sccache's idle timer counts request arrivals only, so a
+long crate could outlive it.
+
+Release builds also compile every crate on the builder itself. The Linux wrapper reads
+`SCCACHE_WRAP_CONF`, which the release points at a config without `[dist]`: cargo runs
+one job per local core, so sccache-dist adds no parallelism there, only network round
+trips and a dependency on shared workers (one retired worker failed a release). The
+compile cache itself stays on. On each host the wrapper must keep an already-set
+`SCCACHE_SERVER_PORT`, `SCCACHE_IDLE_TIMEOUT` and `SCCACHE_WRAP_CONF`.
 
 ### Windows: do not rely on the SSH login shell
 
@@ -242,12 +266,12 @@ an existing tag that already points at the commit it built.
 
 ## After the release
 
-`release-all.sh` removes the run directory it created, which holds the clean Linux clone,
-and the per-run source copies and staging directories on both remote hosts. Shared compile
-caches stay unless disk is short. A `--build-only` run keeps its run directory and its clone
-and prints where they are; delete those by hand. A run that failed after the assets were
+`release-all.sh` removes the run directory it created and the per-run staging directories
+on both remote hosts. The reusable checkouts stay, like the cargo caches. Shared compile
+caches stay unless disk is short. A `--build-only` run keeps its run directory and prints where it is;
+delete it by hand. A run that failed after the assets were
 built can be resumed with `MHC_RELEASE_RUN=<run directory>`; that run still signs and
 publishes the assets, but unlike the normal path its directory is not removed automatically,
-so delete it once the release is verified. Remote trees use `rel-` followed by the
+so delete it once the release is verified. Remote staging directories use `rel-` followed by the
 unique run directory name under `MHC_WIN_BASE` and `MHC_MAC_BASE`. After a failure during
 publishing, check the release and tag before retrying.

@@ -20,7 +20,8 @@ case "$target_dir" in /*) ;; *) target_dir="$repo/$target_dir" ;; esac
 export CARGO_TARGET_DIR="$target_dir"
 name=mhc-linux-x86_64
 work="$(mktemp -d "${TMPDIR:-/tmp}/mhc-rel-XXXXXX")"
-trap 'rm -rf "$work"' EXIT
+. "$repo/scripts/release-sccache.sh"
+trap 'release_sccache_stop; rm -rf "$work"' EXIT
 
 omowright_commit() {
   local commit
@@ -34,8 +35,10 @@ omowright_commit() {
 
 export MHC_BUILD_VERSION="$version"
 rustup target add x86_64-unknown-linux-gnu >/dev/null 2>&1 || true
+release_sccache_start
 cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 \
   -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
+release_sccache_stop
 rel="$target_dir/x86_64-unknown-linux-gnu/release"
 test "$("$rel/mhc" --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
 test -f "$rel/mhc-launcher"

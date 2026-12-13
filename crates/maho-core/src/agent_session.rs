@@ -20534,7 +20534,7 @@ impl AgentSession {
                 if let Some(known) = skills.iter_mut().find(|known| known.name == skill.name) {
                     if known.file_path == skill.file_path {
                         *known = skill;
-                    } else {
+                    } else if !crate::skills::is_same_skill_document(&known.file_path, &skill.file_path) {
                         push_unique(
                             &mut skill_diagnostics,
                             collision(
