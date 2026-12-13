@@ -7776,13 +7776,14 @@ impl AgentSession {
                 .as_ref()
                 .map_or_else(Vec::new, |runner| runner.third_party_session_start_paths());
             let tools = self.agent.with_state(|state| {
-                match &state.declared_tools {
+                let tools = match &state.declared_tools {
                     Some(declared) => declared.as_slice(),
                     None => state.tools(),
-                }
-                .iter()
-                .map(|tool| tool.tool.clone())
-                .collect::<Vec<_>>()
+                };
+                tools
+                    .iter()
+                    .map(|tool| tool.tool.clone())
+                    .collect::<Vec<_>>()
             });
             let report = accounting.map(|accounting| accounting.report(&tools));
             let options = serde_json::json!({"thinkingLevel":self.thinking_level(),"thinkingSelection":self.thinking_selection(),"sessionId":self.session_id(),"serviceTier":self.service_tier()});
