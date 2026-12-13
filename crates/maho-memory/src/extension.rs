@@ -782,14 +782,18 @@ impl MemoryExtension {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
                     };
-                    let engine_turn = engine.before_agent_start(
-                        ctx,
-                        &sender,
-                        &event.prompt,
-                        &event.trigger,
-                        event.preview,
-                        &event.system_prompt,
-                    );
+                    // The engine's turn work runs git; it must not hold up the async worker the
+                    // other session tasks (rendering, streaming) share.
+                    let engine_turn = crate::engine::blocking_in_place(|| {
+                        engine.before_agent_start(
+                            ctx,
+                            &sender,
+                            &event.prompt,
+                            &event.trigger,
+                            event.preview,
+                            &event.system_prompt,
+                        )
+                    });
                     let base = engine_turn
                         .system_prompt
                         .unwrap_or_else(|| event.system_prompt.clone());

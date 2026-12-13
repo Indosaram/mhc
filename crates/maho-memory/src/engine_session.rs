@@ -13,8 +13,8 @@ use maho_ext_api::{ExtensionContext, ExtensionEvent, Model, ModelRegistry, Notif
 use serde_json::Value;
 
 use crate::engine::{
-    BINDING_ENTRY_TYPE, EngineConfig, MemoryStore, binding_data, bound_identity, git_available,
-    identity_for, lane_child,
+    BINDING_ENTRY_TYPE, CommittedFile, EngineConfig, MemoryStore, binding_data, bound_identity,
+    git_available, identity_for, lane_child,
 };
 use crate::facts_lane::{FactsOutcome, ModelFuture, RunningGuard, TextModel};
 use crate::reflection_lane::{ProcessChild, RunReport, RunSelection};
@@ -40,6 +40,30 @@ struct SessionState {
     turn_generation: AtomicU64,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
+    /// The committed files last read for the projection, with the `HEAD` they were read at.
+    committed: Mutex<Option<(String, Arc<Vec<CommittedFile>>)>>,
+}
+
+impl SessionState {
+    /// The store's committed files, read again only when `HEAD` names another commit than at the
+    /// last read (a commit's tree never changes).
+    fn committed_files(&self) -> Result<Arc<Vec<CommittedFile>>, String> {
+        let Some(head) = self.store.head() else {
+            return Ok(Arc::default());
+        };
+        let mut committed = self
+            .committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((sha, files)) = committed.as_ref()
+            && *sha == head
+        {
+            return Ok(Arc::clone(files));
+        }
+        let files = Arc::new(self.store.committed_files_at(&head)?);
+        *committed = Some((head, Arc::clone(&files)));
+        Ok(files)
+    }
 }
 
 /// One process's engine.
@@ -469,6 +493,7 @@ impl Engine {
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
             tracker: Mutex::default(),
+            committed: Mutex::default(),
         });
         let Some(sender) = append else {
             return Ok(state);
@@ -577,8 +602,14 @@ impl Engine {
         if !self.is_on() {
             return TurnAdditions::default();
         }
-        let entries = entries_of(ctx);
-        let state = match self.session(ctx, &entries, (!preview).then_some(sender)) {
+        // PERF-DIVERGENCE(memory engine §4, §6): the hook copies the whole session history up
+        // front; this port copies it only when a step reads it (binding, save reminder, recall).
+        let history = std::cell::OnceCell::new();
+        let entries = || history.get_or_init(|| entries_of(ctx)).as_slice();
+        let state = match self.cached(ctx.session_manager.session_id()).map_or_else(
+            || self.session(ctx, entries(), (!preview).then_some(sender)),
+            Ok,
+        ) {
             Ok(state) => state,
             Err(error) => {
                 ctx.ui
@@ -604,16 +635,23 @@ impl Engine {
                 );
             }
         }
+        // PERF-DIVERGENCE(memory engine §4.4, memory-surface §1): the reminder and the footer each
+        // run `git status`; this port reads it once per turn and gives the footer its dirty flag.
+        let snapshot = if preview {
+            None
+        } else {
+            crate::engine_prompt::repo_snapshot(store).ok()
+        };
         let reminder = if preview {
             None
         } else {
-            let repo_reminder = {
+            let repo_reminder = snapshot.as_ref().and_then(|snapshot| {
                 let mut reminders = state
                     .reminders
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                crate::engine_prompt::due_reminder(store, &mut reminders)
-            };
+                crate::engine_prompt::reminder_for(snapshot, &mut reminders)
+            });
             // The save reminder ranks below the repository reminders: it waits until none of
             // those is due, and keeps its place in the meantime.
             repo_reminder.or_else(|| {
@@ -621,7 +659,7 @@ impl Engine {
                     .then(|| {
                         self.save_reminder.due_line(
                             ctx.session_manager.session_id(),
-                            &entries,
+                            entries(),
                             store,
                             &state.config,
                         )
@@ -630,7 +668,20 @@ impl Engine {
             })
         };
         let now = chrono::Utc::now().timestamp_millis();
-        match crate::engine_prompt::project(store, &state.config, now, reminder.as_deref()) {
+        // PERF-DIVERGENCE(memory engine §4.1, §6): every turn reads the committed files twice
+        // (projection, then recall) with `ls-tree` and `cat-file --batch`; this port reads them once
+        // per `HEAD` commit and shares them between the two.
+        let files = state.committed_files();
+        let projected = files.as_ref().map_err(String::clone).map(|files| {
+            crate::engine_prompt::project_files(
+                store,
+                files,
+                &state.config,
+                now,
+                reminder.as_deref(),
+            )
+        });
+        match projected {
             Ok(projected) => {
                 if !projected.omitted.is_empty()
                     && !preview
@@ -674,7 +725,7 @@ impl Engine {
             ),
         }
         if !preview && trigger == "prompt" && state.config.flag("/recall/enabled", true) {
-            let input = crate::engine_recall::recall_input(&entries, prompt);
+            let input = crate::engine_recall::recall_input(entries(), prompt);
             let max_items = usize::try_from(
                 state
                     .config
@@ -685,6 +736,7 @@ impl Engine {
                 store,
                 ctx.session_manager.session_id(),
                 &input,
+                files.as_deref().map(Vec::as_slice).map_err(String::clone),
                 max_items,
             ) {
                 Ok(recall) => additions.recall = recall,
@@ -693,7 +745,8 @@ impl Engine {
         }
         if !preview {
             self.notice_runs(ctx, sender, &state);
-            publish_status(ctx, &state.store);
+            let dirty = snapshot.map(|snapshot| !snapshot.dirty_paths.is_empty());
+            publish_status_with(ctx, &state.store, dirty);
         }
         additions
     }
@@ -1328,6 +1381,12 @@ fn soul_card_data(store: &MemoryStore, config: &EngineConfig, details: &Value) -
 /// Publish the footer `memory` status for `store`; a failure keeps the previous value. Commands that
 /// commit call this afterwards so the footer follows the change.
 pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
+    publish_status_with(ctx, store, None);
+}
+
+/// [`publish_status`] with whether the repository has uncommitted changes, when the caller just
+/// read its status.
+fn publish_status_with(ctx: &ExtensionContext, store: &MemoryStore, dirty: Option<bool>) {
     // The value needs git calls, so it is computed on the blocking pool when a runtime is there;
     // the ticket keeps a slow, older computation from replacing a newer value.
     let ticket = crate::footer_status::ticket();
@@ -1336,7 +1395,7 @@ pub fn publish_status(ctx: &ExtensionContext, store: &MemoryStore) {
     let session = ctx.session_manager.session_id().to_owned();
     let publish = move || {
         let now = chrono::Utc::now().timestamp_millis();
-        match crate::footer_status::status_value(&store, &session, now) {
+        match crate::footer_status::status_value(&store, &session, now, dirty) {
             Ok(value) => {
                 crate::footer_status::apply_in_order(&session, ticket, || {
                     ui.set_status(crate::footer_status::STATUS_KEY, value.as_deref());
@@ -1526,6 +1585,7 @@ mod tests {
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
             tracker: Mutex::default(),
+            committed: Mutex::default(),
         });
         engine
             .sessions
@@ -1641,6 +1701,7 @@ mod tests {
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
             tracker: Mutex::default(),
+            committed: Mutex::default(),
         });
         engine
             .sessions
@@ -1654,6 +1715,40 @@ mod tests {
             *state.reminders.lock().expect("reminders"),
             RemindersState::default()
         );
+    }
+
+    #[test]
+    fn the_committed_files_are_read_again_only_after_head_moves() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        let state = SessionState {
+            config: EngineConfig::default(),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        };
+        let first = state.committed_files().expect("files");
+        let second = state.committed_files().expect("files");
+        assert!(Arc::ptr_eq(&first, &second));
+        std::fs::create_dir_all(state.store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            state.store.paths.repo.join("notes/a.md"),
+            "---\ndescription: a\n---\nbody\n",
+        )
+        .expect("note");
+        state
+            .store
+            .commit_paths(&["notes/a.md".to_owned()], "memory: add notes/a.md")
+            .expect("commit");
+        let third = state.committed_files().expect("files");
+        assert!(third.iter().any(|file| file.path == "notes/a.md"));
+        assert_eq!(*third, state.store.committed_files().expect("files"));
     }
 
     #[test]

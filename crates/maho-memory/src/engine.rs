@@ -459,6 +459,16 @@ pub struct Committed {
     pub paths: Vec<String>,
 }
 
+/// The `.git/config` bytes of each repository [`MemoryStore::prepare`] finished in this process.
+static PREPARED_REPOS: std::sync::Mutex<BTreeMap<PathBuf, Vec<u8>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn prepared_repos() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Vec<u8>>> {
+    PREPARED_REPOS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// One identity's store: `repo/` plus its `runtime/` directories.
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
@@ -528,6 +538,17 @@ impl MemoryStore {
                 .map_err(|error| format!("{}: {error}", directory.display()))?;
         }
         std::fs::create_dir_all(self.hooks_dir()).map_err(|error| error.to_string())?;
+        // PERF-DIVERGENCE(memory store open): every open re-checks the repository and its local
+        // identity with five git calls; this port skips them while `.git/config` still holds the
+        // bytes it had when this process last finished preparing the same repository.
+        let config = self.paths.repo.join(".git").join("config");
+        let config_bytes = std::fs::read(&config).ok();
+        if prepared_repos()
+            .get(&self.paths.repo)
+            .is_some_and(|prepared| Some(prepared) == config_bytes.as_ref())
+        {
+            return Ok(());
+        }
         let inside = self
             .git(&["rev-parse", "--is-inside-work-tree"])
             .is_ok_and(|output| output.success && output.text().trim() == "true");
@@ -552,6 +573,9 @@ impl MemoryStore {
             if !present {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
+        }
+        if let Ok(bytes) = std::fs::read(&config) {
+            prepared_repos().insert(self.paths.repo.clone(), bytes);
         }
         Ok(())
     }
@@ -625,10 +649,15 @@ impl MemoryStore {
 
     /// Every committed content file at `HEAD`, read with `ls-tree` and `cat-file --batch` (§4.1).
     pub fn committed_files(&self) -> Result<Vec<CommittedFile>, String> {
-        if self.head().is_none() {
-            return Ok(Vec::new());
+        match self.head() {
+            Some(head) => self.committed_files_at(&head),
+            None => Ok(Vec::new()),
         }
-        let listing = self.git_ok(&self.paths.repo, &["ls-tree", "-r", "-z", "-l", "HEAD"])?;
+    }
+
+    /// [`MemoryStore::committed_files`] of the commit `sha`.
+    pub fn committed_files_at(&self, sha: &str) -> Result<Vec<CommittedFile>, String> {
+        let listing = self.git_ok(&self.paths.repo, &["ls-tree", "-r", "-z", "-l", sha])?;
         let sizes: BTreeMap<String, u64> = crate::git_tree::parse_ls_tree_sized(&listing)
             .into_iter()
             .map(|entry| (entry.path, entry.bytes))
@@ -1048,13 +1077,11 @@ pub fn blocking_in_place<T>(work: impl FnOnce() -> T) -> T {
 /// Acquire `path` through [`try_acquire`], retrying a live holder for up to `wait`.
 pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<WriterGuard, String> {
     let deadline = Instant::now() + wait;
-    loop {
-        let record = create_lock_record(
-            &crate::host_identity::SystemLockHost,
-            purpose,
-            CreateLockRecordOptions::default(),
-        )
+    let host = crate::host_identity::SystemLockHost;
+    // The process identity in the record does not change between attempts; only its time does.
+    let mut record = create_lock_record(&host, purpose, CreateLockRecordOptions::default())
         .map_err(|error| error.to_string())?;
+    loop {
         match try_acquire(path, &record, &HostLiveness, &ThisHost, SystemTime::now()) {
             Ok(()) => {
                 return Ok(WriterGuard {
@@ -1067,8 +1094,10 @@ pub fn acquire_lock(path: &Path, purpose: &str, wait: Duration) -> Result<Writer
                     return Err(format!("memory is busy: {contention}"));
                 }
                 // A cross-process file lock has no wake-up signal; a short bounded retry is the
-                // only way to wait for another process to release it.
-                std::thread::sleep(WRITER_LOCK_STEP);
+                // only way to wait for another process to release it. The wait hands the async
+                // worker's other tasks off when a caller waits from one.
+                blocking_in_place(|| std::thread::sleep(WRITER_LOCK_STEP));
+                record.created_at = host.now();
             }
             Err(AcquireError::Io(error)) => return Err(format!("memory lock: {error}")),
         }
@@ -1344,6 +1373,25 @@ mod tests {
             .git_ok(&store.paths.repo, &["rev-list", "--count", "HEAD"])
             .expect("count");
         assert_eq!(again.trim(), "1");
+    }
+
+    #[test]
+    fn a_local_identity_removed_after_open_is_restored_by_the_next_open() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        git(
+            &store.paths.repo,
+            &["config", "--local", "--unset", "user.name"],
+        );
+        assert!(!store.open().expect("reopen"));
+        let name = store
+            .git_ok(
+                &store.paths.repo,
+                &["config", "--local", "--get", "user.name"],
+            )
+            .expect("user.name");
+        assert_eq!(name.trim(), "mhc memory");
     }
 
     #[test]

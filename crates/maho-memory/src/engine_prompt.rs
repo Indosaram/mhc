@@ -169,15 +169,26 @@ pub fn project(
     reminder: Option<&str>,
 ) -> Result<Projected, String> {
     let files = store.committed_files()?;
+    Ok(project_files(store, &files, config, now_ms, reminder))
+}
+
+/// [`project`] from the store's committed `files`, already read.
+pub fn project_files(
+    store: &MemoryStore,
+    files: &[CommittedFile],
+    config: &EngineConfig,
+    now_ms: i64,
+    reminder: Option<&str>,
+) -> Projected {
     if files.is_empty() {
-        return Ok(Projected::default());
+        return Projected::default();
     }
     let mut omitted = Vec::new();
     let mut system = Vec::new();
     let mut names = Vec::new();
     let mut readable = Vec::new();
     let mut needs_human = Vec::new();
-    for file in &files {
+    for file in files {
         let Some(content) = &file.content else {
             names.push(file.path.clone());
             continue;
@@ -244,10 +255,10 @@ pub fn project(
         text.push_str("\n\n");
         text.push_str(reminder);
     }
-    Ok(Projected {
+    Projected {
         block: mark_memory_block(&store.identity, &text),
         omitted,
-    })
+    }
 }
 
 /// Put the block into the prompt, replacing this identity's earlier block.
@@ -293,7 +304,12 @@ pub fn repo_snapshot(store: &MemoryStore) -> Result<RepoStatusSnapshot, String> 
 /// The reminder due this turn, if any.
 pub fn due_reminder(store: &MemoryStore, state: &mut RemindersState) -> Option<String> {
     let snapshot = repo_snapshot(store).ok()?;
-    crate::reminders::generate_reminders(state, &snapshot)
+    reminder_for(&snapshot, state)
+}
+
+/// [`due_reminder`] from a `snapshot` the caller already took.
+pub fn reminder_for(snapshot: &RepoStatusSnapshot, state: &mut RemindersState) -> Option<String> {
+    crate::reminders::generate_reminders(state, snapshot)
         .into_iter()
         .next()
         .map(|reminder| reminder.text)

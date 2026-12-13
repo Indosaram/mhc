@@ -110,11 +110,13 @@ pub fn compose(parts: &StatusParts) -> String {
     }
 }
 
-/// Read the parts for `session` from the store; `Ok(None)` while the store has no commit.
+/// Read the parts for `session` from the store; `Ok(None)` while the store has no commit. `dirty`
+/// is whether the repository has uncommitted changes, when the caller just read its status.
 pub fn gather(
     store: &MemoryStore,
     session: &str,
     now_ms: i64,
+    dirty: Option<bool>,
 ) -> Result<Option<StatusParts>, String> {
     if store.head().is_none() {
         return Ok(None);
@@ -124,7 +126,10 @@ pub fn gather(
         .trim()
         .parse()
         .map_err(|_| format!("unreadable commit time: {}", stamp.trim()))?;
-    let dirty = !store.status_in(&store.paths.repo, &[])?.is_empty();
+    let dirty = match dirty {
+        Some(dirty) => dirty,
+        None => !store.status_in(&store.paths.repo, &[])?.is_empty(),
+    };
     let journal = crate::reflection_lane::read_journal_state(store, session);
     let backlog = journal
         .total_completed_steps
@@ -146,8 +151,9 @@ pub fn status_value(
     store: &MemoryStore,
     session: &str,
     now_ms: i64,
+    dirty: Option<bool>,
 ) -> Result<Option<String>, String> {
-    Ok(gather(store, session, now_ms)?.map(|parts| compose(&parts)))
+    Ok(gather(store, session, now_ms, dirty)?.map(|parts| compose(&parts)))
 }
 
 #[cfg(test)]
@@ -260,7 +266,7 @@ mod tests {
             .git_ok(&store.paths.repo, &["init", "-q"])
             .expect("init");
         assert_eq!(
-            status_value(&store, "s1", chrono::Utc::now().timestamp_millis()),
+            status_value(&store, "s1", chrono::Utc::now().timestamp_millis(), None),
             Ok(None)
         );
     }
@@ -272,13 +278,18 @@ mod tests {
         store.open().expect("open");
         let now = chrono::Utc::now().timestamp_millis();
         assert_eq!(
-            status_value(&store, "s1", now),
+            status_value(&store, "s1", now, None),
             Ok(Some("mem:proj-12345678 just now".to_owned()))
         );
         std::fs::write(store.paths.repo.join("x.md"), "loose\n").expect("write");
         assert_eq!(
-            status_value(&store, "s1", now),
+            status_value(&store, "s1", now, None),
             Ok(Some("mem:proj-12345678 just now*".to_owned()))
+        );
+        // A status the caller already read stands in for the store's own.
+        assert_eq!(
+            status_value(&store, "s1", now, Some(false)),
+            Ok(Some("mem:proj-12345678 just now".to_owned()))
         );
     }
 }
