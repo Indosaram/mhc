@@ -37,8 +37,11 @@ omowright_commit() {
 commit=$(omowright_commit)
 
 export MHC_BUILD_VERSION="$version"
+. "$repo/scripts/release-sccache.sh"
+release_sccache_start
 cargo build --release --locked \
   -p maho-cli -p maho-lsp -p maho-ast-grep -p maho-git-bash -p maho-senpi-desktop-engine --bins
+release_sccache_stop
 rel="$target_dir/release"
 test "$("$rel/mhc" --version | tr -d '\r')" = "$MHC_BUILD_VERSION"
 test -f "$rel/mhc-launcher"
