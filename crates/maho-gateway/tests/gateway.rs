@@ -280,7 +280,8 @@ fn the_inbox_wake_returns_on_a_delivery_before_the_fallback() {
         wake.wait(Duration::from_secs(3600));
         let _ = done.send(());
     });
-    woke.recv_timeout(Duration::from_secs(10)).expect("woken by the delivery, not the fallback");
+    woke.recv_timeout(Duration::from_secs(10))
+        .expect("woken by the delivery, not the fallback");
 }
 
 fn caller(hop: u32) -> Caller {

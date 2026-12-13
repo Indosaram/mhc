@@ -165,12 +165,7 @@ pub fn index_sessions(root: &Path) -> io::Result<Vec<HistoryEntry>> {
     let mut entries = Vec::new();
     for (path, meta) in &discovered {
         let parsed = file_entries(path, meta)?;
-        entries.extend(
-            parsed
-                .iter()
-                .take(MAX_ENTRIES - entries.len())
-                .cloned(),
-        );
+        entries.extend(parsed.iter().take(MAX_ENTRIES - entries.len()).cloned());
         if entries.len() >= MAX_ENTRIES {
             break;
         }

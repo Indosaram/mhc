@@ -6579,9 +6579,8 @@ mod tests {
             "goal-continuation-stopped",
             Some(json!({ "reason": "old", "at": 1 })),
         );
-        let start = manager.append_message(
-            json!({ "role": "user", "content": "go", "timestamp": 1 }),
-        );
+        let start =
+            manager.append_message(json!({ "role": "user", "content": "go", "timestamp": 1 }));
         let start = start["id"].as_str().expect("start id").to_owned();
         manager.append_message(json!({ "role": "user", "content": "more", "timestamp": 2 }));
         manager.append_custom(
@@ -6715,7 +6714,10 @@ mod tests {
             "goal-continuation-stopped",
             Some(json!({ "reason": "stopped", "at": 3 })),
         );
-        assert!(manager.mirror_trimmed, "compaction trims the resident mirror");
+        assert!(
+            manager.mirror_trimmed,
+            "compaction trims the resident mirror"
+        );
         // The reference: filter `branch(None)` after the start id, `None` when it is not on it.
         let expected = |after: &str| -> Option<Vec<Value>> {
             let branch = manager.branch(None);
