@@ -184,9 +184,11 @@ impl NativeLoopController {
         }
         // Upstream `loop/index.ts:766-775` seeds each loop's delivery state from its persisted
         // sentinel, forcing full when the anchor is gone from the compaction-aware context.
+        // The scheduler state was restored in `LoopRuntime::new` above, so with no scheduled loop the
+        // seeding inserts nothing and the branch read is skipped.
         session
             .runtime
-            .restore_anchors(&crate::anchors::compaction_aware_entries(context));
+            .restore_anchors_with(|| crate::anchors::compaction_aware_entries(context));
         let restored = session
             .runtime
             .scheduler
