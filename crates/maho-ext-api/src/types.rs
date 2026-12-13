@@ -1443,6 +1443,9 @@ pub struct ForkProvenance {
     pub parent_session: String,
     pub inherited_through_entry_id: Option<String>,
 }
+/// Maps the `data` of a candidate `custom` entry to the value a lookup wants, or `None` to keep
+/// looking further back.
+pub type CustomDataPick<'a> = dyn FnMut(&JsonValue) -> Option<JsonValue> + 'a;
 pub trait SessionManager: ToolSessionManager {
     fn get_session_dir(&self) -> Option<PathBuf> {
         None
@@ -1456,6 +1459,22 @@ pub trait SessionManager: ToolSessionManager {
             .into_iter()
             .filter(|entry| kinds.contains(&entry.kind.as_str()))
             .collect()
+    }
+    /// `pick` of the `data` of the newest `custom` entry of `custom_type` in
+    /// `get_entries_of_kinds(&["custom"])` for which `pick` returns `Some`. Hosts whose resident
+    /// history drops only messages answer it from there instead of re-reading the full history.
+    fn find_latest_custom_data(
+        &self,
+        custom_type: &str,
+        pick: &mut CustomDataPick<'_>,
+    ) -> Option<JsonValue> {
+        self.get_entries_of_kinds(&["custom"])
+            .into_iter()
+            .rev()
+            .filter(|entry| {
+                entry.data.get("customType").and_then(JsonValue::as_str) == Some(custom_type)
+            })
+            .find_map(|entry| entry.data.get("data").and_then(|data| pick(data)))
     }
     /// Visits the entries of `get_entries()` in order. Hosts materialize each entry only for its
     /// own visit, so a full scan never holds a copy of the whole history.

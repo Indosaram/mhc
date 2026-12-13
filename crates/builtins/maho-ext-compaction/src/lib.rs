@@ -819,14 +819,9 @@ impl maho_ext_api::Extension for CompactionExtension {
                     return Box::pin(async { Ok(maho_ext_api::EventResult::None) });
                 }
                 idle_since_end.store(false,std::sync::atomic::Ordering::SeqCst);
-                // PERF-DIVERGENCE(senpi compaction): upstream hands every session entry to the checkpoint lookup; we only materialize `custom` entries (the only ones it inspects) and move the owned strings instead of cloning them. The chosen checkpoint is identical.
-                let entries: Vec<_> = context.session_manager.get_entries_of_kinds(&["custom"]).into_iter().map(|entry| {
-                    let mut value = entry.data;
-                    value["type"] = serde_json::Value::String(entry.kind);
-                    value["id"] = serde_json::Value::String(entry.id);
-                    value
-                }).collect();
-                let checkpoint = extension_wiring::recent_checkpoint(&entries, chrono::Utc::now().timestamp_millis() as f64);
+                // PERF-DIVERGENCE(senpi compaction): upstream hands every session entry to the checkpoint lookup; we ask the host for the newest checkpoint entry whose data parses (the one `get_latest_checkpoint` picks), which it reads from its resident entries newest-first instead of re-reading the session file once a compaction trimmed them. The chosen checkpoint is identical.
+                let checkpoint = context.session_manager.find_latest_custom_data(checkpoint_state::CHECKPOINT_CUSTOM_TYPE, &mut |data: &serde_json::Value| checkpoint_state::parse_checkpoint(data));
+                let checkpoint = extension_wiring::recent_checkpoint(checkpoint, chrono::Utc::now().timestamp_millis() as f64);
                 let pending = restoration_tracker::consume_pending_payload(&mut restoration.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
                 let message = checkpoint_state::attach_restoration_directive(&mut directive.lock().unwrap_or_else(std::sync::PoisonError::into_inner), checkpoint.as_ref(), pending);
                 let result = message.map(|message| Ok(maho_ext_api::CustomMessage {

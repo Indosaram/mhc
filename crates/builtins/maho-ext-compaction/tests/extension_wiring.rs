@@ -1,3 +1,4 @@
+use maho_ext_compaction::checkpoint_state::{get_latest_checkpoint, parse_checkpoint};
 use maho_ext_compaction::extension_wiring::*;
 use serde_json::json;
 #[test]
@@ -55,8 +56,65 @@ fn checkpoint_window_includes_exact_sixty_seconds() {
     let entries = [
         json!({"type":"custom","customType":"compaction.agent-checkpoint","data":{"timestamp":1000}}),
     ];
-    assert!(recent_checkpoint(&entries, 61000.).is_some());
-    assert!(recent_checkpoint(&entries, 61001.).is_none());
+    assert!(recent_checkpoint(get_latest_checkpoint(&entries), 61000.).is_some());
+    assert!(recent_checkpoint(get_latest_checkpoint(&entries), 61001.).is_none());
+}
+#[test]
+fn host_checkpoint_lookup_matches_the_entry_scan() {
+    use maho_ext_api::{CustomDataPick, SessionEntry};
+    use std::path::Path;
+    // A host that only implements the listing: the default lookup must pick what the scan picks.
+    struct Listing(Vec<serde_json::Value>);
+    impl maho_ext_api::ToolSessionManager for Listing {
+        fn session_id(&self) -> &str {
+            "session"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+    impl maho_ext_api::SessionManager for Listing {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.0
+                .iter()
+                .map(|data| SessionEntry {
+                    id: data["id"].as_str().unwrap_or_default().to_owned(),
+                    parent_id: None,
+                    timestamp: String::new(),
+                    kind: data["type"].as_str().unwrap_or_default().to_owned(),
+                    data: data.clone(),
+                })
+                .collect()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            self.get_entries()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+    let checkpoint = "compaction.agent-checkpoint";
+    let listing = Listing(vec![
+        json!({"type":"custom","id":"a","customType":checkpoint,"data":{"timestamp":1}}),
+        json!({"type":"custom","id":"b","customType":"other","data":{"timestamp":2}}),
+        json!({"type":"message","id":"c","customType":checkpoint,"data":{"timestamp":3}}),
+        json!({"type":"custom","id":"d","customType":checkpoint,"data":"unparseable"}),
+        json!({"type":"custom","id":"e","customType":checkpoint}),
+    ]);
+    let pick: &mut CustomDataPick<'_> = &mut |data: &serde_json::Value| parse_checkpoint(data);
+    assert_eq!(
+        maho_ext_api::SessionManager::find_latest_custom_data(&listing, checkpoint, pick),
+        get_latest_checkpoint(&listing.0)
+    );
+    // The newest entries are skipped: an unparseable and a missing `data`, a `message`, another type.
+    assert_eq!(
+        get_latest_checkpoint(&listing.0),
+        parse_checkpoint(&json!({"timestamp":1}))
+    );
+    assert!(get_latest_checkpoint(&listing.0).is_some());
 }
 #[test]
 fn provider_failure_recovers_through_the_fallback_on_every_compaction_kind() {
