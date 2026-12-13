@@ -5,8 +5,8 @@ use maho_ext_api::{
     BeforeAgentStartEventResult, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
     ExtensionEvent, ExtensionFailure, ExtensionFuture, ExtensionHandlerOptions, ExtensionMode,
     ExtensionRpcRequestHandler, ExtensionUi, ExtensionWidgetOptions, FlagType, FlagValue,
-    InputDisposition, ModelRegistry, SessionKind, SessionReason, ToolDefinition, ToolError,
-    ToolExecutionMode, ToolExposure, WidgetContent, WidgetPlacement,
+    InputDisposition, ModelRegistry, SessionKind, SessionManager, SessionReason, ToolDefinition,
+    ToolError, ToolExecutionMode, ToolExposure, WidgetContent, WidgetPlacement,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -218,11 +218,18 @@ fn environment(api: &ExtensionApi, ctx: &ExtensionContext) -> Environment {
     }
 }
 
-fn branch_has_context(ctx: &ExtensionContext) -> bool {
-    ctx.session_manager
-        .get_branch()
-        .iter()
-        .any(|entry| entry.data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE))
+/// Whether the current branch holds the tour's context message. Walks back from the leaf and
+/// stops at the newest one, so only the entries after it are copied.
+// PERF-DIVERGENCE(omo onboarding before_agent_start): upstream scans a copy of the whole branch;
+// the port asks `get_branch_tail` for the suffix up to the newest context message, the same branch
+// `get_branch()` returns.
+fn branch_has_context(session: &dyn SessionManager) -> bool {
+    let mut found = false;
+    session.get_branch_tail(0, &mut |data: &Value| {
+        found = data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE);
+        found
+    });
+    found
 }
 
 fn report(shared: &Shared, ctx: &ExtensionContext, message: &str) {
@@ -629,7 +636,7 @@ impl Extension for TourExtension {
                         &start.trigger,
                         start.preview,
                         ctx.session_manager.session_id(),
-                        branch_has_context(ctx),
+                        &|| branch_has_context(ctx.session_manager.as_ref()),
                         &UiWelcome(ctx.ui.as_ref()),
                     );
                     Ok(message.map_or(EventResult::None, |message| {
@@ -761,6 +768,89 @@ impl Extension for TourExtension {
                         Ok(EventResult::None)
                     })
                 }),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_ext_api::{SessionEntry, ToolSessionManager};
+    use serde_json::json;
+    use std::path::Path;
+
+    struct Branch(Vec<SessionEntry>);
+
+    impl ToolSessionManager for Branch {
+        fn session_id(&self) -> &str {
+            "s1"
+        }
+        fn session_file(&self) -> Option<&Path> {
+            None
+        }
+    }
+
+    impl SessionManager for Branch {
+        fn get_entries(&self) -> Vec<SessionEntry> {
+            self.0.clone()
+        }
+        fn get_branch(&self) -> Vec<SessionEntry> {
+            self.0.clone()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            self.0.last().map(|entry| entry.id.clone())
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    fn entry(index: usize, data: Value) -> SessionEntry {
+        SessionEntry {
+            id: format!("e{index}"),
+            parent_id: index.checked_sub(1).map(|parent| format!("e{parent}")),
+            timestamp: String::new(),
+            kind: data["type"].as_str().unwrap_or_default().to_owned(),
+            data,
+        }
+    }
+
+    fn old_branch_has_context(session: &dyn SessionManager) -> bool {
+        session
+            .get_branch()
+            .iter()
+            .any(|entry| entry.data.get("customType").and_then(Value::as_str) == Some(CONTEXT_TYPE))
+    }
+
+    #[test]
+    fn the_tail_walk_answers_like_the_full_branch_scan() {
+        let context = json!({"type": "custom_message", "customType": CONTEXT_TYPE});
+        let other = json!({"type": "custom_message", "customType": "other"});
+        let user = json!({"type": "message", "message": {"role": "user", "content": "hi"}});
+        let odd = json!({"type": "custom", "customType": 7});
+        let shapes: Vec<Vec<&Value>> = vec![
+            vec![],
+            vec![&user],
+            vec![&user, &other, &odd],
+            vec![&context],
+            vec![&context, &user, &user],
+            vec![&user, &context, &other],
+            vec![&user, &other, &context],
+            vec![&context, &user, &context, &user],
+        ];
+        for (index, shape) in shapes.into_iter().enumerate() {
+            let branch = Branch(
+                shape
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, data)| entry(position, data.clone()))
+                    .collect(),
+            );
+            assert_eq!(
+                branch_has_context(&branch),
+                old_branch_has_context(&branch),
+                "case {index}"
             );
         }
     }
