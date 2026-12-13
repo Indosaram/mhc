@@ -1494,7 +1494,7 @@ pub trait SessionManager: ToolSessionManager {
             .filter(|entry| {
                 entry.data.get("customType").and_then(JsonValue::as_str) == Some(custom_type)
             })
-            .find_map(|entry| entry.data.get("data").and_then(|data| pick(data)))
+            .find_map(|entry| entry.data.get("data").and_then(&mut *pick))
     }
     /// Visits the entries of `get_entries()` in order. Hosts materialize each entry only for its
     /// own visit, so a full scan never holds a copy of the whole history.

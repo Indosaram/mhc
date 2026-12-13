@@ -3666,7 +3666,7 @@ impl SessionManager {
             if entry.get("customType").and_then(Value::as_str) != Some(custom_type) {
                 return None;
             }
-            entry.get("data").and_then(|data| pick(data))
+            entry.get("data").and_then(&mut *pick)
         })
     }
 
@@ -7165,7 +7165,7 @@ mod tests {
                         .into_iter()
                         .rev()
                         .filter(|entry| entry["customType"] == custom_type)
-                        .find_map(|entry| entry.get("data").and_then(|data| pick(data)));
+                        .find_map(|entry| entry.get("data").and_then(&pick));
                     assert_eq!(
                         manager
                             .find_latest_custom_data(custom_type, &mut |data: &Value| pick(data)),
