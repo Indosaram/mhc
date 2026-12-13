@@ -2260,6 +2260,215 @@ fn retained_tool_context_getters_reject_invalidated_runtime() {
         );
     }
 }
+/// A host session that records each overridden read it answers. Its copying reads panic, so a
+/// wrapper that falls back to a trait default (which copies `get_entries()` / `get_branch()`)
+/// fails the test instead of silently answering from the copy.
+#[derive(Default)]
+struct ForwardProbe {
+    calls: Mutex<Vec<&'static str>>,
+}
+impl ForwardProbe {
+    fn hit(&self, name: &'static str) {
+        self.calls.lock().unwrap().push(name);
+    }
+}
+impl ToolSessionManager for ForwardProbe {
+    fn session_id(&self) -> &str {
+        self.hit("session_id");
+        "probe"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        self.hit("session_file");
+        None
+    }
+}
+impl SessionManager for ForwardProbe {
+    fn get_session_dir(&self) -> Option<std::path::PathBuf> {
+        self.hit("get_session_dir");
+        None
+    }
+    fn get_entries(&self) -> Vec<SessionEntry> {
+        panic!("get_entries copied the whole history")
+    }
+    fn get_entries_of_kinds(&self, _: &[&str]) -> Vec<SessionEntry> {
+        self.hit("get_entries_of_kinds");
+        Vec::new()
+    }
+    fn find_latest_custom_data(&self, _: &str, _: &mut CustomDataPick<'_>) -> Option<JsonValue> {
+        self.hit("find_latest_custom_data");
+        None
+    }
+    fn for_each_entry(&self, _: &mut dyn FnMut(SessionEntry)) {
+        self.hit("for_each_entry");
+    }
+    fn for_each_entry_where(&self, _: &SessionEntryFilter<'_>, _: &mut dyn FnMut(SessionEntry)) {
+        self.hit("for_each_entry_where");
+    }
+    fn for_each_entry_rev_where(
+        &self,
+        _: &SessionEntryFilter<'_>,
+        _: &mut SessionEntryRevVisit<'_>,
+    ) {
+        self.hit("for_each_entry_rev_where");
+    }
+    fn build_context_messages(&self) -> Option<Vec<JsonValue>> {
+        self.hit("build_context_messages");
+        Some(Vec::new())
+    }
+    fn get_branch(&self) -> Vec<SessionEntry> {
+        panic!("get_branch copied the whole branch")
+    }
+    fn has_entry(&self, _: &str) -> bool {
+        self.hit("has_entry");
+        true
+    }
+    fn reduce_history(
+        &self,
+        initial: JsonValue,
+        _: &mut dyn FnMut(JsonValue, &SessionEntry) -> JsonValue,
+    ) -> JsonValue {
+        self.hit("reduce_history");
+        initial
+    }
+    fn get_usage_totals(&self) -> Option<JsonValue> {
+        self.hit("get_usage_totals");
+        Some(JsonValue::Null)
+    }
+    fn get_branch_tail(
+        &self,
+        _: usize,
+        _: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> (usize, Vec<SessionEntry>) {
+        self.hit("get_branch_tail");
+        (7, Vec::new())
+    }
+    fn get_branch_tail_where(
+        &self,
+        _: &SessionEntryFilter<'_>,
+        _: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        self.hit("get_branch_tail_where");
+        Vec::new()
+    }
+    fn get_latest_branch_entry_of_kind(&self, _: &str) -> Option<SessionEntry> {
+        self.hit("get_latest_branch_entry_of_kind");
+        None
+    }
+    fn visit_branch_unmaterialized(&self, _: &mut dyn FnMut(&JsonValue)) {
+        self.hit("visit_branch_unmaterialized");
+    }
+    fn get_context_agent_messages(&self) -> Option<Vec<AgentMessage>> {
+        self.hit("get_context_agent_messages");
+        Some(Vec::new())
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        self.hit("get_leaf_id");
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        self.hit("get_session_name");
+        None
+    }
+    fn is_child_session(&self) -> bool {
+        self.hit("is_child_session");
+        false
+    }
+    fn fork_provenance(&self) -> Option<ForkProvenance> {
+        self.hit("fork_provenance");
+        None
+    }
+}
+
+/// `bind_context_actions` wraps every extension's `ctx.session_manager`; the wrapper must forward
+/// each overridable read to the host instead of answering it with a trait default that copies the
+/// whole history or branch.
+#[test]
+fn context_session_manager_forwards_every_overridable_read() {
+    let probe = Arc::new(ForwardProbe::default());
+    let mut ctx = context();
+    ctx.session_manager = probe.clone();
+    let mut runner = ExtensionRunner::new(
+        vec![],
+        ExtensionRuntime::default(),
+        EventBus::default(),
+        ctx,
+    );
+    runner
+        .bind_context_actions(Arc::new(ContextActions {
+            revision: std::sync::atomic::AtomicU64::new(0),
+            aborted: Mutex::new(None),
+            monitor: Mutex::new(None),
+            activity: Default::default(),
+        }))
+        .unwrap();
+    let session = runner.create_context().unwrap().session_manager;
+    probe.calls.lock().unwrap().clear();
+
+    assert_eq!(session.session_id(), "probe");
+    assert!(session.session_file().is_none());
+    assert!(session.get_session_dir().is_none());
+    assert!(session.get_entries_of_kinds(&["custom"]).is_empty());
+    assert!(
+        session
+            .find_latest_custom_data("x", &mut |_| None)
+            .is_none()
+    );
+    session.for_each_entry(&mut |_| {});
+    session.for_each_entry_where(&|_| true, &mut |_| {});
+    session.for_each_entry_rev_where(&|_| true, &mut |_| std::ops::ControlFlow::Continue(()));
+    assert_eq!(session.build_context_messages(), Some(Vec::new()));
+    assert!(session.has_entry("id"));
+    assert_eq!(
+        session.reduce_history(JsonValue::Bool(true), &mut |acc, _| acc),
+        JsonValue::Bool(true)
+    );
+    assert_eq!(session.get_usage_totals(), Some(JsonValue::Null));
+    assert_eq!(session.get_branch_tail(0, &mut |_| true).0, 7);
+    assert!(
+        session
+            .get_branch_tail_where(&|_| true, &mut |_| true)
+            .is_empty()
+    );
+    assert!(session.get_latest_branch_entry_of_kind("custom").is_none());
+    session.visit_branch_unmaterialized(&mut |_| {});
+    assert!(
+        session
+            .get_context_agent_messages()
+            .is_some_and(|messages| messages.is_empty())
+    );
+    assert!(session.get_leaf_id().is_none());
+    assert!(session.get_session_name().is_none());
+    assert!(!session.is_child_session());
+    assert!(session.fork_provenance().is_none());
+
+    assert_eq!(
+        *probe.calls.lock().unwrap(),
+        [
+            "session_id",
+            "session_file",
+            "get_session_dir",
+            "get_entries_of_kinds",
+            "find_latest_custom_data",
+            "for_each_entry",
+            "for_each_entry_where",
+            "for_each_entry_rev_where",
+            "build_context_messages",
+            "has_entry",
+            "reduce_history",
+            "get_usage_totals",
+            "get_branch_tail",
+            "get_branch_tail_where",
+            "get_latest_branch_entry_of_kind",
+            "visit_branch_unmaterialized",
+            "get_context_agent_messages",
+            "get_leaf_id",
+            "get_session_name",
+            "is_child_session",
+            "fork_provenance",
+        ]
+    );
+}
+
 #[test]
 fn retained_context_actions_cannot_bypass_runtime_invalidation() {
     let mut runner = runner(vec![]);
