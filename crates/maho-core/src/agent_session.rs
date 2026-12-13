@@ -12613,7 +12613,8 @@ impl AgentSession {
         } else {
             0
         };
-        let (budget, repairable) = self.model_budget(&model, live, self.messages().is_empty())?;
+        let (budget, repairable) =
+            self.model_budget(&model, live, self.runtime_messages_are_empty())?;
         let admission = if model.context_window > 0 && budget.shortfall_tokens > 0 && !repairable {
             self.assert_model_usable(&model, live)
         } else {
@@ -12757,7 +12758,7 @@ impl AgentSession {
                     });
                 }
                 let (post_hook_budget, post_hook_repairable) =
-                    self.model_budget(&model, live, self.messages().is_empty())?;
+                    self.model_budget(&model, live, self.runtime_messages_are_empty())?;
                 if allow_deferral && post_hook_budget.shortfall_tokens > 0 && post_hook_repairable {
                     restore(self, previous, old_prompt);
                     let notice = format!(
@@ -16181,6 +16182,19 @@ impl AgentSession {
     /// Transcript length; materialization never changes the count, so no copy is needed.
     pub fn message_count(&self) -> usize {
         self.agent.message_count()
+    }
+
+    /// `messages().is_empty()` without copying the transcript. Hydration maps messages one to one,
+    /// so a non-empty agent transcript reads non-empty. An empty one reads empty unless it is
+    /// tokenized: a parked child's transcript is empty and `messages()` rebuilds it from the
+    /// session context, so that case still asks `messages()` itself.
+    // PERF-DIVERGENCE(senpi agent-session.ts _switchModel): upstream tests the live array's length;
+    // the port copied the transcript, hydrating every spilled string after the idle release.
+    fn runtime_messages_are_empty(&self) -> bool {
+        if self.agent.has_messages() {
+            return false;
+        }
+        !self.runtime_messages_tokenized.load(Ordering::SeqCst) || self.messages().is_empty()
     }
 
     pub fn state_snapshot(&self) -> AgentState {

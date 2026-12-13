@@ -4202,6 +4202,56 @@ fn bash_flush_into_a_parked_child_installs_the_rebuilt_transcript_as_before() {
     assert_eq!(session.messages(), expected);
 }
 
+#[test]
+fn runtime_emptiness_matches_messages_without_hydrating_an_idle_transcript() {
+    let empty = test_session();
+    assert!(empty.runtime_messages_are_empty());
+    assert!(empty.messages().is_empty());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "m".repeat(40 * 1024);
+    let spilled = session_with_a_spilled_transcript(&dir, &large);
+    spilled.release_idle_runtime_messages();
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.runtime_messages_are_empty());
+    assert!(
+        raw_first_user_text(&spilled)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "the emptiness test must not hydrate the transcript"
+    );
+    assert!(spilled.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(!spilled.messages().is_empty());
+
+    // A parked child's agent transcript is empty, but `messages()` rebuilds it from the context.
+    let child_temp = tempfile::tempdir().expect("tempdir");
+    let child_dir = child_temp.path().to_str().expect("utf8 dir").to_owned();
+    let mut manager = SessionManager::create("/workspace", Some(&child_dir), None);
+    manager.append_message(serde_json::json!({
+        "role": "user",
+        "content": [{ "type": "text", "text": "n".repeat(48 * 1024) }],
+        "timestamp": 1
+    }));
+    // The session file is written once an assistant reply exists, and only a written one parks.
+    manager.append_message(serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "done" }],
+        "api": "faux",
+        "provider": "faux",
+        "model": "faux-1",
+        "usage": maho_ai::types::Usage::default(),
+        "stopReason": "stop",
+        "timestamp": 2
+    }));
+    let child = test_session_with_manager(manager);
+    child.rebuild_session_context().expect("rebuild context");
+    child.park_idle_child_memory();
+    assert!(child.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(child.message_count(), 0);
+    assert!(!child.runtime_messages_are_empty());
+    assert!(!child.messages().is_empty());
+}
+
 #[tokio::test]
 async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
     let temp = tempfile::tempdir().expect("tempdir");
