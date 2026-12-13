@@ -16,22 +16,34 @@ pub fn scan_rule_files(
     excluded_dirs: Option<&[&str]>,
     max_depth: Option<usize>,
 ) -> Vec<ScannedFile> {
+    scan_rule_tree(root, excluded_dirs, max_depth).0
+}
+
+/// `scan_rule_files` plus the paths the scan depended on besides the files it returned: the
+/// canonical path of every directory it read and every entry it could not stat. A rule file
+/// added, removed or renamed anywhere under `root` changes the mtime of one of them.
+pub fn scan_rule_tree(
+    root: &Path,
+    excluded_dirs: Option<&[&str]>,
+    max_depth: Option<usize>,
+) -> (Vec<ScannedFile>, BTreeSet<PathBuf>) {
+    let mut results = Vec::new();
+    let mut read = BTreeSet::new();
     let Ok(root) = std::path::absolute(root) else {
-        return Vec::new();
+        return (results, read);
     };
     if !root.is_dir() {
-        return Vec::new();
+        return (results, read);
     }
-    let mut results = Vec::new();
     scan_directory(
         &root,
         0,
         max_depth.unwrap_or(10),
         excluded_dirs.unwrap_or(SCANNER_EXCLUDED_DIRS),
-        &mut BTreeSet::new(),
+        &mut read,
         &mut results,
     );
-    results
+    (results, read)
 }
 
 fn scan_directory(
@@ -66,6 +78,8 @@ fn scan_directory(
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Ok(metadata) = fs::metadata(&path) else {
+            // A dangling link can start to resolve without this directory changing.
+            visited.insert(path);
             continue;
         };
         if metadata.is_dir() {

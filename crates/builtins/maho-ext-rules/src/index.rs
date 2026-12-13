@@ -129,61 +129,80 @@ impl Rules {
                     let ExtensionEvent::BeforeAgentStart(event) = event else {
                         return Ok(EventResult::None);
                     };
-                    let mut engine = engine
-                        .lock()
-                        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                    sync_config(&mut engine, &runtime, env_disabled);
-                    if engine.config.disabled
-                        || matches!(engine.config.mode, RulesMode::Off | RulesMode::Dynamic)
-                    {
-                        return Ok(EventResult::None);
-                    }
-                    let loaded = engine.load_static_rules(&ctx.cwd);
-                    let native: BTreeSet<_> = event
+                    let cwd = ctx.cwd.clone();
+                    // A preview composes the same block but leaves the injection marks untouched: no turn follows it.
+                    let commit = !event.preview;
+                    let context_paths: Vec<_> = event
                         .system_prompt_options
                         .context_files
                         .iter()
-                        .flat_map(|file| {
-                            let mut keys = vec![file.path.clone()];
-                            if let Ok(path) = std::fs::canonicalize(&file.path) {
-                                keys.push(path.to_string_lossy().into_owned());
+                        .map(|file| file.path.clone())
+                        .collect();
+                    // PERF-DIVERGENCE(pi-rules src/index.ts): upstream runs this hook body on the
+                    // event loop; this port runs it on the blocking pool because it walks the
+                    // filesystem (rule scan, realpath of each context file). Same code, order and
+                    // lock, so the result is the same.
+                    let block = tokio::task::spawn_blocking(
+                        move || -> Result<Option<String>, ExtensionFailure> {
+                            let mut engine = engine
+                                .lock()
+                                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+                            sync_config(&mut engine, &runtime, env_disabled);
+                            if engine.config.disabled
+                                || matches!(engine.config.mode, RulesMode::Off | RulesMode::Dynamic)
+                            {
+                                return Ok(None);
                             }
-                            keys
-                        })
-                        .collect();
-                    // A preview composes the same block but leaves the injection marks untouched: no turn follows it.
-                    let commit = !event.preview;
-                    if commit {
-                        *native_context
-                            .lock()
-                            .map_err(|error| ExtensionFailure::new(error.to_string()))? =
-                            native.clone();
-                    }
-                    for rule in &loaded.rules {
-                        if commit
-                            && (native.contains(&rule.candidate.path)
-                                || native.contains(&rule.candidate.real_path))
-                        {
-                            cache::mark_static_injected(&mut engine.state, rule);
-                        }
-                    }
-                    let rules: Vec<_> = loaded
-                        .rules
-                        .into_iter()
-                        .filter(|rule| {
-                            !native.contains(&rule.candidate.path)
-                                && !native.contains(&rule.candidate.real_path)
-                        })
-                        .collect();
-                    if rules.is_empty() {
+                            let loaded = engine.load_static_rules(&cwd);
+                            let native: BTreeSet<_> = context_paths
+                                .iter()
+                                .flat_map(|path| {
+                                    let mut keys = vec![path.clone()];
+                                    if let Ok(real) = std::fs::canonicalize(path) {
+                                        keys.push(real.to_string_lossy().into_owned());
+                                    }
+                                    keys
+                                })
+                                .collect();
+                            if commit {
+                                *native_context
+                                    .lock()
+                                    .map_err(|error| ExtensionFailure::new(error.to_string()))? =
+                                    native.clone();
+                            }
+                            for rule in &loaded.rules {
+                                if commit
+                                    && (native.contains(&rule.candidate.path)
+                                        || native.contains(&rule.candidate.real_path))
+                                {
+                                    cache::mark_static_injected(&mut engine.state, rule);
+                                }
+                            }
+                            let rules: Vec<_> = loaded
+                                .rules
+                                .into_iter()
+                                .filter(|rule| {
+                                    !native.contains(&rule.candidate.path)
+                                        && !native.contains(&rule.candidate.real_path)
+                                })
+                                .collect();
+                            if rules.is_empty() {
+                                return Ok(None);
+                            }
+                            let block = engine.format_static(&rules);
+                            if commit {
+                                for rule in &rules {
+                                    cache::mark_static_injected(&mut engine.state, rule);
+                                }
+                            }
+                            Ok(Some(block))
+                        },
+                    )
+                    .await
+                    .map_err(|error| ExtensionFailure::new(error.to_string()))??;
+                    let Some(block) = block else {
                         return Ok(EventResult::None);
-                    }
-                    let block = engine.format_static(&rules);
-                    if commit {
-                        for rule in &rules {
-                            cache::mark_static_injected(&mut engine.state, rule);
-                        }
-                    }
+                    };
                     Ok(EventResult::BeforeAgentStart(BeforeAgentStartEventResult {
                         system_prompt: Some(format!("{}{block}", event.system_prompt)),
                         ..Default::default()

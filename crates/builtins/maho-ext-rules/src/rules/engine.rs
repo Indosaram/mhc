@@ -12,8 +12,10 @@ use super::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
+#[derive(Clone)]
 pub struct LoadResult {
     pub rules: Vec<LoadedRule>,
     pub diagnostics: Vec<RuleDiagnostic>,
@@ -72,6 +74,24 @@ pub trait EngineDeps: Send + Sync {
             )
         }
     }
+    /// The newest timestamp `file_fingerprint` reads for `path`; `None` when it cannot be stat'ed.
+    fn last_change(&self, path: &Path) -> Option<SystemTime> {
+        let stat = std::fs::metadata(path).ok()?;
+        let modified = stat.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let changed = Duration::new(
+                u64::try_from(stat.ctime()).unwrap_or(0),
+                u32::try_from(stat.ctime_nsec()).unwrap_or(0),
+            );
+            Some(modified.max(SystemTime::UNIX_EPOCH + changed))
+        }
+        #[cfg(not(unix))]
+        {
+            Some(modified)
+        }
+    }
 }
 struct NativeEngineDeps;
 impl EngineDeps for NativeEngineDeps {}
@@ -86,12 +106,24 @@ pub struct DynamicTargetFingerprint {
     pub cache_key: String,
     pub fingerprint: String,
 }
+/// Filesystems stamp whole ticks (two seconds on FAT), so a path that changed within this long of a
+/// scan can change again without its timestamps moving: such a scan is not kept.
+const SETTLED_AFTER: Duration = Duration::from_secs(2);
+/// The result of the last static load, kept while nothing it was read from has changed.
+struct StaticLoad {
+    root: Option<PathBuf>,
+    disabled_sources: BTreeSet<String>,
+    /// `file_fingerprint` of every path the load depended on, the ones that did not exist included.
+    stamps: Vec<(PathBuf, String)>,
+    result: LoadResult,
+}
 pub struct Engine {
     pub state: SessionState,
     pub config: PiRulesConfig,
     home_dir: PathBuf,
     matcher: MatcherCache,
     dynamic_matches: VecDeque<(String, Option<MatchReason>)>,
+    static_load: Option<StaticLoad>,
     deps: Box<dyn EngineDeps>,
 }
 impl Engine {
@@ -105,12 +137,14 @@ impl Engine {
             home_dir,
             matcher: MatcherCache::default(),
             dynamic_matches: VecDeque::new(),
+            static_load: None,
             deps,
         }
     }
     pub fn reset_session(&mut self, cwd: Option<&str>) {
         cache::clear_session(&mut self.state);
         self.dynamic_matches.clear();
+        self.static_load = None;
         if let Some(cwd) = cwd {
             self.state.cwd = Some(cwd.into());
         }
@@ -142,6 +176,27 @@ impl Engine {
         }
         let root = self.deps.find_project_root(cwd);
         let disabled = self.disabled_sources();
+        // PERF-DIVERGENCE(pi-rules src/rules/engine.ts): upstream scans the rule directories and
+        // reads every rule file on each call; this port keeps the last result while the fingerprint
+        // of every path it was read from is unchanged, so edited, added or removed rules still load
+        // on the next call.
+        let reused = self
+            .static_load
+            .as_ref()
+            .filter(|load| {
+                load.root == root
+                    && load.disabled_sources == disabled
+                    && load
+                        .stamps
+                        .iter()
+                        .all(|(path, stamp)| self.deps.file_fingerprint(path) == *stamp)
+            })
+            .map(|load| load.result.clone());
+        if let Some(reused) = reused {
+            return self.store(reused);
+        }
+        let scanned_at = SystemTime::now();
+        let mut discovery = RuleDiscoveryCache::default();
         let candidates = self.deps.find_candidates(
             FinderOptions {
                 project_root: root.as_deref(),
@@ -150,7 +205,7 @@ impl Engine {
                 disabled_sources: &disabled,
                 skip_user_home: false,
             },
-            &mut RuleDiscoveryCache::default(),
+            &mut discovery,
         );
         let mut selected_root_single = false;
         for candidate in sort_candidates(&candidates) {
@@ -179,7 +234,50 @@ impl Engine {
             }
             result.rules.push(rule);
         }
+        let stamps = self.stamps(&candidates, &discovery);
+        self.static_load = self.settled(&stamps, scanned_at).then(|| StaticLoad {
+            root,
+            disabled_sources: disabled,
+            stamps,
+            result: result.clone(),
+        });
         self.store(result)
+    }
+    /// Whether every stamped path last changed at least `SETTLED_AFTER` before `scanned_at`: only
+    /// then does a later change to it have to show in its fingerprint. A path that cannot be
+    /// stat'ed fingerprints as missing, and appearing is a change of its own.
+    fn settled(&self, stamps: &[(PathBuf, String)], scanned_at: SystemTime) -> bool {
+        stamps.iter().all(|(path, _)| {
+            self.deps.last_change(path).is_none_or(|changed| {
+                scanned_at
+                    .duration_since(changed)
+                    .is_ok_and(|age| age >= SETTLED_AFTER)
+            })
+        })
+    }
+    /// `file_fingerprint` of every path a discovery depended on: the directories and single files
+    /// it probed (absent ones too), what its scans read, and the candidates it found.
+    fn stamps(
+        &self,
+        candidates: &[RuleCandidate],
+        discovery: &RuleDiscoveryCache,
+    ) -> Vec<(PathBuf, String)> {
+        let paths: BTreeSet<&Path> = discovery
+            .scanned_rule_files
+            .keys()
+            .chain(discovery.single_file_info.keys())
+            .chain(&discovery.scanned_paths)
+            .map(PathBuf::as_path)
+            .chain(
+                candidates
+                    .iter()
+                    .map(|candidate| Path::new(&candidate.path)),
+            )
+            .collect();
+        paths
+            .into_iter()
+            .map(|path| (path.to_path_buf(), self.deps.file_fingerprint(path)))
+            .collect()
     }
     pub fn load_dynamic_rules(
         &mut self,

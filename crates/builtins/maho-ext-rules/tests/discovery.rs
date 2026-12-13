@@ -1,6 +1,6 @@
 use maho_ext_rules::rules::{
     finder::{FinderOptions, RuleDiscoveryCache, find_rule_candidates},
-    scanner::scan_rule_files,
+    scanner::{scan_rule_files, scan_rule_tree},
 };
 use std::{collections::BTreeSet, fs};
 
@@ -70,6 +70,43 @@ fn scanner_breaks_symlink_cycles_and_preserves_aliases() {
     assert_eq!(
         files[1].real_path,
         fs::canonicalize(root.path().join("a.md")).unwrap()
+    );
+}
+
+#[test]
+fn scan_reports_every_directory_it_read() {
+    // Given
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir(root.path().join("nested")).unwrap();
+    fs::write(root.path().join("nested/a.md"), "").unwrap();
+    fs::create_dir(root.path().join("dist")).unwrap();
+    // When
+    let (files, read) = scan_rule_tree(root.path(), None, None);
+    // Then excluded directories are not part of it
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        read,
+        BTreeSet::from([
+            fs::canonicalize(root.path()).unwrap(),
+            fs::canonicalize(root.path().join("nested")).unwrap(),
+        ])
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn scan_reports_an_entry_it_could_not_stat() {
+    // Given
+    let root = tempfile::tempdir().unwrap();
+    let dangling = root.path().join("dangling.md");
+    std::os::unix::fs::symlink(root.path().join("missing.md"), &dangling).unwrap();
+    // When
+    let (files, read) = scan_rule_tree(root.path(), None, None);
+    // Then
+    assert!(files.is_empty());
+    assert_eq!(
+        read,
+        BTreeSet::from([fs::canonicalize(root.path()).unwrap(), dangling])
     );
 }
 
