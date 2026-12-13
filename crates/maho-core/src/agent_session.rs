@@ -5588,13 +5588,7 @@ impl AgentSession {
                     if !session.activate_lazy_tool(&resolved) {
                         return None;
                     }
-                    session
-                        .agent
-                        .state()
-                        .tools()
-                        .iter()
-                        .find(|tool| tool.name() == resolved)
-                        .cloned()
+                    session.active_agent_tool(&resolved)
                 })
             })));
 
@@ -17237,6 +17231,15 @@ impl AgentSession {
     /// Resolve an executable tool from the full registry, independent of the active set.
     pub fn get_registered_tool(&self, name: &str) -> Option<AgentTool> {
         self.state().tool_registry.get(name).cloned()
+    }
+
+    /// The agent's live tool named `name`, the first match as `agent.state.tools.find` returns it.
+    // PERF-DIVERGENCE(senpi agent-session.ts): upstream reads the live `agent.state.tools`; the
+    // port's `state()` deep-cloned the whole AgentState (transcript included) on each lazily
+    // activated tool call, so only the matching tool is copied under the agent lock instead.
+    fn active_agent_tool(&self, name: &str) -> Option<AgentTool> {
+        self.agent
+            .with_tools(|tools| tools.iter().find(|tool| tool.name() == name).cloned())
     }
 
     fn is_eval_only_policy_armed(&self) -> bool {
