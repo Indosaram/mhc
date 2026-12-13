@@ -5,6 +5,7 @@ use crate::lsp::{LspFormat, NoLsp};
 use crate::paths::{collect_paths, display_relative, normalize, resolve};
 use crate::run::{Host, RunOutcome, SharedRuns};
 use crate::settings::{Mode, Settings, language_of};
+use futures::stream::{self, StreamExt};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -13,6 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Lanes of one call formatted at the same time.
+const FORMAT_CONCURRENCY: usize = 4;
 
 /// One successful tool result to format.
 #[derive(Clone, Debug)]
@@ -251,6 +254,26 @@ impl FormatEngine {
             .await
     }
 
+    /// Formats the files of one lane one after the other; each outcome with the index of its job.
+    async fn format_lane(
+        &self,
+        jobs: &[Job],
+        lane: &[usize],
+        cwd: &Path,
+        timeout: Duration,
+        project_trusted: bool,
+    ) -> Vec<(usize, RunOutcome)> {
+        let mut outcomes = Vec::with_capacity(lane.len());
+        for &index in lane {
+            let job = &jobs[index];
+            let outcome = self
+                .format_file(job.kind, &job.file, cwd, timeout, project_trusted)
+                .await;
+            outcomes.push((index, outcome));
+        }
+        outcomes
+    }
+
     /// What `outcome` of formatting `job` adds to `report`.
     fn record(
         &self,
@@ -315,17 +338,38 @@ impl FormatEngine {
                 }
             }
         }
-        for job in &jobs {
-            let outcome = self
-                .format_file(
-                    job.kind,
-                    &job.file,
+        // PERF-DIVERGENCE(docs/cleanroom/specs/post-edit-format.md §5): the files were formatted one
+        // after the other; this port keeps up to FORMAT_CONCURRENCY lanes in flight. A lane is one
+        // file or, for rustfmt (which also formats the modules a file declares), every rustfmt run;
+        // it formats its files in file order, so a run still sees what earlier runs left behind.
+        let mut lanes: Vec<(Option<&Path>, Vec<usize>)> = Vec::new();
+        for (index, job) in jobs.iter().enumerate() {
+            let lane = (job.kind != FormatterKind::Rustfmt).then_some(job.file.as_path());
+            let position = lanes.iter().position(|(existing, _)| *existing == lane);
+            match position {
+                Some(position) => lanes[position].1.push(index),
+                None => lanes.push((lane, vec![index])),
+            }
+        }
+        let mut outcomes: Vec<(usize, RunOutcome)> = stream::iter(&lanes)
+            .map(|(_, members)| {
+                self.format_lane(
+                    &jobs,
+                    members,
                     &cwd,
                     settings.timeout,
                     request.project_trusted,
                 )
-                .await;
-            self.record(&mut report, request, &cwd, job, outcome);
+            })
+            .buffered(FORMAT_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        outcomes.sort_by_key(|(index, _)| *index);
+        for (index, outcome) in outcomes {
+            self.record(&mut report, request, &cwd, &jobs[index], outcome);
         }
         report
     }

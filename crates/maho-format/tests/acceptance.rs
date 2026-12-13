@@ -708,3 +708,102 @@ async fn given_a_file_outside_the_repository_when_formatting_then_ignored_files_
     );
     assert_eq!(host.formatter_runs(), 2);
 }
+
+/// Makes `path` a named pipe.
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("mkfifo");
+    assert!(status.success());
+}
+
+/// A formatter whose run on `a.<ext>` ends only after another run has written the gate (a named
+/// pipe), which the run on `b.<ext>` does: both runs end only when they are alive together.
+#[cfg(unix)]
+fn gate_formatter(gate: &Path, ext: &str) -> String {
+    let gate = gate.display();
+    format!(
+        "for f; do last=$f; done\n\
+         case \"$last\" in */a.{ext}) read -r _ < '{gate}';; esac\n\
+         printf 'one\\ntwo\\n' >> \"$last\"\n\
+         case \"$last\" in */b.{ext}) echo go > '{gate}';; esac"
+    )
+}
+
+/// Files on different lanes are formatted at the same time and reported in file order, although
+/// the formatter of the first one can only end after the second one has run.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_files_when_one_formatter_waits_for_the_other_then_both_run_at_once() {
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("gofmt", &gate_formatter(&gate, "go"));
+    project.file("go.mod", "module m\n");
+    project.file("a.go", "package m\n");
+    project.file("b.go", "package m\n");
+    let config = Settings {
+        timeout: Duration::from_secs(10),
+        ..Settings::default()
+    };
+    let paths = json!({"paths": ["a.go", "b.go"]});
+    let request = project.request("write", paths, config);
+    let report = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine(project.host()).process(&request),
+    )
+    .await
+    .expect("finished");
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(report.blocks[0].contains("a.go"), "{report:?}");
+    assert!(report.blocks[1].contains("b.go"), "{report:?}");
+}
+
+/// rustfmt also formats the modules a file declares, so its runs never overlap: formatters that
+/// wait for each other cannot both end, and each is killed at its timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_two_rust_files_when_one_formatter_waits_for_the_other_then_the_runs_do_not_overlap()
+{
+    let project = Project::new();
+    let gate = project.cwd().join("gate");
+    fifo(&gate);
+    project.tool("rustfmt", &gate_formatter(&gate, "rs"));
+    project.file("Cargo.toml", "[package]\n");
+    project.file("a.rs", "fn a() {}\n");
+    project.file("b.rs", "fn b() {}\n");
+    let config = Settings {
+        timeout: Duration::from_millis(300),
+        ..Settings::default()
+    };
+    let host = project.host();
+    let paths = json!({"paths": ["a.rs", "b.rs"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, config))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report, FormatReport::default());
+}
+
+/// A file reported under two spellings is formatted twice, one run after the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_a_file_reported_twice_when_formatting_then_its_runs_follow_one_another() {
+    let project = Project::new();
+    project.tool("gofmt", ADD_TWO);
+    project.file("go.mod", "module m\n");
+    project.file("m.go", "package m\n");
+    let host = project.host();
+    let paths = json!({"paths": ["m.go", "./m.go"]});
+    let report = engine(Arc::clone(&host))
+        .process(&project.request("write", paths, Settings::default()))
+        .await;
+    assert_eq!(host.formatter_runs(), 2);
+    assert_eq!(report.blocks.len(), 2, "{report:?}");
+    assert!(
+        report.blocks.iter().all(|block| block.contains("+2/-0")),
+        "{report:?}"
+    );
+}
