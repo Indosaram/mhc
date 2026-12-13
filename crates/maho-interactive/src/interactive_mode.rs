@@ -9817,6 +9817,7 @@ impl InteractiveMode {
             let submissions = self.submissions.clone();
             let exit_submissions = self.submissions.clone();
             let host = self.editor_host.clone();
+            let rename_writes = self.pending_writes.clone();
             self.ui_dialog = Some(Box::new(SessionSelectorComponent::new(
                 &self.theme,
                 self.keybindings(),
@@ -9882,12 +9883,23 @@ impl InteractiveMode {
                     exited.borrow_mut().take();
                 }),
                 Box::new(move || host.request_render()),
-                Some(Box::new(|path, name| {
-                    if let Ok(mut manager) =
-                        maho_core::session_manager::SessionManager::open(path, None, None, None)
-                    {
-                        manager.append_session_info(name);
-                    }
+                Some(Box::new(move |path, name| {
+                    let path = path.to_owned();
+                    let name = name.map(str::to_owned);
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream renames inline
+                    // (`SessionManager.open` reads the session file, then `appendSessionInfo`); the
+                    // same open and append run in `spawn_blocking` after the frame paints, queued
+                    // in order with the other UI writes. Failures stay silent, as before.
+                    rename_writes.borrow_mut().push_back(PendingWrite {
+                        work: Box::new(move || -> Result<(), String> {
+                            let mut manager = maho_core::session_manager::SessionManager::open(
+                                &path, None, None, None,
+                            )?;
+                            manager.append_session_info(name.as_deref());
+                            Ok(())
+                        }),
+                        settle: Box::new(|_: &mut InteractiveMode, _: Result<(), String>| {}),
+                    });
                 })),
                 Some(true),
                 self.host_session_file().as_deref(),
