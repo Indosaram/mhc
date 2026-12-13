@@ -1580,6 +1580,19 @@ pub trait SessionManager: ToolSessionManager {
         }
         (len, branch.split_off(start))
     }
+    /// The entries of `get_branch_tail(0, ..)` that `keep` accepts, where the walk stops at the
+    /// newest kept entry for which `satisfied` (called on each kept entry's `data` newest-first)
+    /// returns `true`, or covers the whole branch when none does. Hosts call `keep` on an entry's
+    /// resident form before materializing it, so rejected entries are never copied; `keep` follows
+    /// the rules of `for_each_entry_where`.
+    fn get_branch_tail_where(
+        &self,
+        keep: &SessionEntryFilter<'_>,
+        satisfied: &mut dyn FnMut(&JsonValue) -> bool,
+    ) -> Vec<SessionEntry> {
+        let (_, tail) = self.get_branch_tail(0, &mut |data| keep(data) && satisfied(data));
+        tail.into_iter().filter(|entry| keep(&entry.data)).collect()
+    }
     /// The newest entry of `get_branch()` whose type is `kind`. Hosts walk back from the leaf and
     /// materialize only that entry instead of copying the whole branch.
     fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<SessionEntry> {

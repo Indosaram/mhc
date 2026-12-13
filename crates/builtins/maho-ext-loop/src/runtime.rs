@@ -196,6 +196,18 @@ impl LoopRuntime {
             );
         }
     }
+    /// `restore_anchors` with the entries read only when a loop is scheduled: with no entries the
+    /// seeding loop inserts nothing, so the compaction-aware branch read is skipped.
+    // PERF-DIVERGENCE(loop/index.ts): `anchorPresent` reads `buildContextEntries()` per restored
+    // loop; this port reads the compaction-aware entries once, and not at all with no loop.
+    pub fn restore_anchors_with(
+        &mut self,
+        entries: impl FnOnce() -> Vec<maho_ext_api::SessionEntry>,
+    ) {
+        if !self.scheduler.state.entries.is_empty() {
+            self.restore_anchors(&entries());
+        }
+    }
     pub fn accepted_compaction(&mut self) {
         for (id, entry) in &self.scheduler.state.entries {
             let (fields, lifecycle) = match entry {
@@ -446,5 +458,45 @@ mod tests {
         };
         runtime.restore_anchors(&[anchored]);
         assert!(!runtime.delivery_states["a"].force_full_delivery);
+    }
+    #[test]
+    fn restore_anchors_with_skips_the_read_without_loops_and_matches_restore_anchors() {
+        let mut empty = LoopRuntime::new("s", None, &Default::default());
+        let mut read = false;
+        empty.restore_anchors_with(|| {
+            read = true;
+            Vec::new()
+        });
+        assert!(!read);
+        let mut eager = LoopRuntime::new("s", None, &Default::default());
+        eager.restore_anchors(&[]);
+        assert_eq!(empty.delivery_states, eager.delivery_states);
+        assert!(empty.delivery_states.is_empty());
+        let anchored = maho_ext_api::SessionEntry {
+            id: "e".into(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: "custom".into(),
+            data: serde_json::json!({"customType":crate::index::LOOP_TICK_ENTRY_TYPE,"data":{"loopId":"a","deliveryId":"d"}}),
+        };
+        for entries in [Vec::new(), vec![anchored]] {
+            let mut lazy = LoopRuntime::new("s", None, &Default::default());
+            let mut eager = LoopRuntime::new("s", None, &Default::default());
+            for runtime in [&mut lazy, &mut eager] {
+                crate::creation::create_dynamic(
+                    &mut runtime.scheduler,
+                    crate::index::StartDynamicRequest {
+                        original_args: "work".into(),
+                        prompt: "work".into(),
+                    },
+                    "a".into(),
+                    0.0,
+                );
+            }
+            eager.restore_anchors(&entries);
+            lazy.restore_anchors_with(|| entries.clone());
+            assert_eq!(lazy.delivery_states, eager.delivery_states);
+            assert_eq!(lazy.delivery_states.len(), 1);
+        }
     }
 }
