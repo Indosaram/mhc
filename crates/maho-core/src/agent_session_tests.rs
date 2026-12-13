@@ -4252,6 +4252,101 @@ fn runtime_emptiness_matches_messages_without_hydrating_an_idle_transcript() {
     assert!(!child.messages().is_empty());
 }
 
+#[test]
+fn prompt_and_tools_context_matches_the_cloned_state_on_an_idle_spilled_session() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "p".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    // What the budget and live-token estimates built from `agent.state()` before.
+    let cloned = session.agent.state();
+    let expected = maho_ai::types::Context {
+        active_tool_names: None,
+        system_prompt: Some(session.system_prompt()),
+        messages: Vec::new(),
+        tools: Some(
+            cloned
+                .tools()
+                .iter()
+                .map(|tool| tool.tool.clone())
+                .collect(),
+        ),
+    };
+
+    let context = session.prompt_and_tools_context();
+
+    assert_eq!(context, expected);
+    assert_eq!(
+        maho_ai::utils::estimate::estimate_context_tokens(&context).tokens,
+        maho_ai::utils::estimate::estimate_context_tokens(&expected).tokens
+    );
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+    );
+}
+
+#[tokio::test]
+async fn cycling_the_model_on_an_idle_session_keeps_the_resident_tokens() {
+    use maho_ai::providers::faux::{
+        FauxModelDefinition, RegisterFauxProviderOptions, faux_provider,
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "q".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        models: Some(
+            ["cycle-1", "cycle-2"]
+                .into_iter()
+                .map(|id| FauxModelDefinition {
+                    id: id.to_owned(),
+                    context_window: Some(128_000),
+                    max_tokens: Some(1_024),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    let models = provider.models.clone();
+    session.agent.set_model(models[0].clone());
+    session.state().uses_default_stream_function = false;
+    session.set_favorite_models(
+        models
+            .iter()
+            .map(|model| SessionModelEntry {
+                model: model.clone(),
+                thinking_level: None,
+                thinking_selection: None,
+                service_tier: None,
+            })
+            .collect(),
+    );
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+
+    let result = session
+        .cycle_model(true)
+        .await
+        .expect("cycle")
+        .expect("result");
+
+    assert_eq!(result.model.id, "cycle-2");
+    assert!(result.skipped_models.is_empty());
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert!(
+        raw_first_user_text(&session)
+            .starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX),
+        "a model cycle must not hydrate the idle transcript"
+    );
+}
+
 #[tokio::test]
 async fn offloaded_idle_release_tokenizes_like_the_inline_release() {
     let temp = tempfile::tempdir().expect("tempdir");
