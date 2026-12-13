@@ -560,7 +560,7 @@ async fn run_extension_compaction_with_body(
             &parsed.summary_text,
             snapshot.preparation.tokens_before as f64,
         );
-        let mut details = json!({"schema":"senpi.compaction.summary.v1","promptVariant":match snapshot.prompt_variant { PromptVariant::Default=>"default",PromptVariant::Update=>"update",PromptVariant::Branch=>"branch",PromptVariant::TurnPrefix=>"turn_prefix" },"tokenEstimate":maho_core::compaction::compaction::estimate_context_tokens(&maho_core::messages::convert_to_llm(&messages)).tokens + text.encode_utf16().count().div_ceil(4) as u64,"structuralYield":{"savedTokens":structural.saved_tokens,"savingsRatio":structural.savings_ratio,"tokensBefore":structural.tokens_before}});
+        let mut details = json!({"schema":"senpi.compaction.summary.v1","promptVariant":match snapshot.prompt_variant { PromptVariant::Default=>"default",PromptVariant::Update=>"update",PromptVariant::Branch=>"branch",PromptVariant::TurnPrefix=>"turn_prefix" },"tokenEstimate":maho_core::compaction::compaction::estimate_context_tokens(&maho_core::messages::convert_to_llm(messages.to_vec())).tokens + text.encode_utf16().count().div_ceil(4) as u64,"structuralYield":{"savedTokens":structural.saved_tokens,"savingsRatio":structural.savings_ratio,"tokensBefore":structural.tokens_before}});
         if let Some(intent) = parsed.task_intent.or(inherited_intent) {
             details["taskIntent"] = json!(intent);
         }

@@ -43,7 +43,7 @@ pub struct CompactionContextOutput {
 }
 
 fn typed_messages(messages: &[Value]) -> Result<Vec<Message>, serde_json::Error> {
-    maho_core::messages::convert_to_llm(messages)
+    maho_core::messages::convert_to_llm(messages.to_vec())
         .into_iter()
         .map(serde_json::from_value)
         .collect()

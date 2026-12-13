@@ -1196,7 +1196,7 @@ async fn transform_summary_source(
         .filter(|message| !is_summary(message))
         .collect();
     let previous_summary = (!transformed_summary.is_empty()).then(|| {
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&transformed_summary))
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(transformed_summary))
     });
     Ok((messages, previous_summary))
 }
@@ -1342,7 +1342,7 @@ pub async fn generate_summary_with_usage(
         .div_ceil(4);
     let mut summarized = transformed.0.clone();
     let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
     if bounds_history
         && (serialized.encode_utf16().count() as u64).div_ceil(4) + prompt_tokens + max_tokens
             > model.context_window
@@ -1354,8 +1354,9 @@ pub async fn generate_summary_with_usage(
     let response = loop {
         let mut prompt_text = String::new();
         if source_context.is_none() {
-            let text =
-                super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+            let text = super::utils::serialize_conversation(&crate::messages::convert_to_llm(
+                summarized.clone(),
+            ));
             let omitted = transformed.0.len() - summarized.len();
             let note = if omitted > 0 {
                 format!("<omitted-history messages=\"{omitted}\" />\n")
@@ -1588,7 +1589,7 @@ pub async fn generate_turn_prefix_summary(
     };
     let mut summarized = provider_messages.clone();
     let serialized =
-        super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+        super::utils::serialize_conversation(&crate::messages::convert_to_llm(summarized.clone()));
     if bounds_turn
         && (serialized.encode_utf16().count() as u64).div_ceil(4) + prompt_tokens + max_tokens
             > model.context_window
@@ -1601,8 +1602,9 @@ pub async fn generate_turn_prefix_summary(
         let prompt_text = if source_context.is_some() {
             SOURCE_CONTEXT_TURN_PREFIX_SUMMARIZATION_PROMPT.to_owned()
         } else {
-            let text =
-                super::utils::serialize_conversation(&crate::messages::convert_to_llm(&summarized));
+            let text = super::utils::serialize_conversation(&crate::messages::convert_to_llm(
+                summarized.clone(),
+            ));
             let omitted = provider_messages.len() - summarized.len();
             let note = if omitted > 0 {
                 format!("<omitted-history messages=\"{omitted}\" />\n")

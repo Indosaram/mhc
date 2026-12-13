@@ -94,7 +94,7 @@ impl Default for CacheKeepalive {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let messages = maho_core::messages::convert_to_llm(
-                        &maho_core::messages::filter_context_excluded_messages(raw),
+                        maho_core::messages::filter_context_excluded_messages(raw),
                     )
                     .into_iter()
                     .map(|message| {

@@ -142,7 +142,7 @@ impl Extension for Btw {
             let Some(model)=ctx.model.clone()else{ctx.ui.notify("No active model available for /btw.",NotificationType::Error);return Box::pin(async {Ok(())});};
             let entries=ctx.session_manager.get_entries().into_iter().map(|entry|entry.data).collect::<Vec<_>>();
             let snapshot=maho_core::session_manager::build_session_context(&entries,ctx.session_manager.get_leaf_id().as_deref());
-            let history=match maho_core::messages::convert_to_llm(&maho_core::messages::filter_context_excluded_messages(snapshot.messages)).into_iter().map(|message|serde_json::from_value(message).map_err(|error|ExtensionFailure::new(error.to_string()))).collect::<Result<Vec<_>,_>>(){Ok(history)=>history,Err(error)=>return Box::pin(async move{Err(error)})};
+            let history=match maho_core::messages::convert_to_llm(maho_core::messages::filter_context_excluded_messages(snapshot.messages)).into_iter().map(|message|serde_json::from_value(message).map_err(|error|ExtensionFailure::new(error.to_string()))).collect::<Result<Vec<_>,_>>(){Ok(history)=>history,Err(error)=>return Box::pin(async move{Err(error)})};
             let system_prompt=ctx.get_system_prompt();
             let thinking_level=thinking_level.clone();
             let state=state.clone();

@@ -56,7 +56,7 @@ fn convert_message(message: &Value, index: usize, image_capable: bool) -> Vec<Va
     }
 }
 pub fn convert_pending_messages(messages: &[Value], image_capable: bool) -> Vec<Value> {
-    convert_to_llm(messages)
+    convert_to_llm(messages.to_vec())
         .iter()
         .enumerate()
         .flat_map(|(i, m)| convert_message(m, i, image_capable))
@@ -67,11 +67,10 @@ pub fn convert_branch_entries(entries: &[Value], image_capable: bool) -> Vec<Val
     let mut pending = Vec::new();
     let mut index = 0;
     let flush = |pending: &mut Vec<Value>, items: &mut Vec<Value>, index: &mut usize| {
-        for message in convert_to_llm(pending) {
+        for message in convert_to_llm(std::mem::take(pending)) {
             items.extend(convert_message(&message, *index, image_capable));
             *index += 1;
         }
-        pending.clear();
     };
     for entry in entries {
         if entry.get("type").and_then(Value::as_str) == Some("compaction")
