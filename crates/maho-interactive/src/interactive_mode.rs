@@ -338,10 +338,36 @@ enum CopyOutcome {
     Empty,
 }
 
-/// A default-model settings write queued by the selector. `SettingsManager::set` can
-/// `thread::sleep` on the file lock; it runs in `spawn_blocking` only after paint.
-struct PendingSettingsWrite {
-    values: maho_core::settings_manager::Settings,
+/// The blocking half of a [`PendingWrite`]; runs in `spawn_blocking`.
+type PendingWriteWork = Box<dyn FnOnce() -> Result<(), String> + Send>;
+/// The UI half of a [`PendingWrite`]; receives the write's outcome on the UI task.
+type PendingWriteSettle = Box<dyn FnOnce(&mut InteractiveMode, Result<(), String>)>;
+
+/// A write a user interaction queued instead of running inline. `SettingsManager::set` can
+/// `thread::sleep` on the file lock, so `work` runs in `spawn_blocking` only after paint, then
+/// `settle` reports the outcome. Writes are parked in queue order and parked actions settle in
+/// park order, so they land (and settle) in the order they were queued.
+struct PendingWrite {
+    work: PendingWriteWork,
+    settle: PendingWriteSettle,
+}
+
+impl PendingWrite {
+    /// `SettingsManager::set(Global, values)`, then `settle` with its result.
+    fn global_settings(
+        session: Arc<AgentSession>,
+        values: maho_core::settings_manager::Settings,
+        settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
+    ) -> Self {
+        Self {
+            work: Box::new(move || {
+                session.with_settings_manager_mut(|settings| {
+                    settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
+                })
+            }),
+            settle: Box::new(settle),
+        }
+    }
 }
 
 /// senpi `compactionQueuedMessages` / `compactionInFlightMessages`, shared with the running flush.
@@ -1278,8 +1304,8 @@ pub struct InteractiveMode {
     refused_unknown_command_text: Option<String>,
     /// `/model <term>` whose cached selector is on screen while a catalog refresh is parked.
     model_search_term: Option<String>,
-    /// Default-model writes deferred off the UI thread. See [`PendingSettingsWrite`].
-    pending_settings_writes: Rc<RefCell<std::collections::VecDeque<PendingSettingsWrite>>>,
+    /// User-interaction writes deferred off the UI thread. See [`PendingWrite`].
+    pending_writes: Rc<RefCell<std::collections::VecDeque<PendingWrite>>>,
     /// Test gate for the renderer snapshot. `AgentSession`'s runner mutex is private, and no public
     /// method holds it across an await, so a test in this crate cannot make `tool_renderers_snapshot`
     /// itself pend. Production leaves this empty.
@@ -3268,7 +3294,7 @@ impl InteractiveMode {
             pending_turn_submission: None,
             refused_unknown_command_text: None,
             model_search_term: None,
-            pending_settings_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
+            pending_writes: Rc::new(RefCell::new(std::collections::VecDeque::new())),
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
             parked_clipboard_text: None,
@@ -5365,14 +5391,15 @@ impl InteractiveMode {
                             )]
                             .into_iter()
                             .collect();
-                            if let Err(error) = self.session.with_settings_manager_mut(|settings| {
-                                settings.set(
-                                    maho_core::settings_manager::SettingsScope::Global,
-                                    &values,
-                                )
-                            }) {
-                                self.show_error(&error);
-                            }
+                            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
+                            // `applyThinkingLevel` saves `defaultThinkingLevel` synchronously;
+                            // `SettingsManager::set` can sleep on the settings lock, so the write is
+                            // queued for `spawn_blocking` after paint and a failure is shown then.
+                            self.queue_global_settings_write(values, |mode, result| {
+                                if let Err(error) = result {
+                                    mode.show_error(&error);
+                                }
+                            });
                         }
                     } else {
                         self.session.set_session_thinking_level(level);
@@ -5796,16 +5823,20 @@ impl InteractiveMode {
                     .resync_visibility(self.clock.elapsed().as_secs_f64() * 1000.0);
                 component.borrow_mut().update_content(&content, Some(true));
             }
-            if let Err(error) = self.session.with_settings_manager_mut(|settings| {
-                settings.set(
-                    maho_core::settings_manager::SettingsScope::Global,
-                    &[("hideThinkingBlock".into(), serde_json::json!(hidden))]
-                        .into_iter()
-                        .collect(),
-                )
-            }) {
-                self.show_status(error);
-            }
+            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream saves
+            // `hideThinkingBlock` synchronously in the toggle; `SettingsManager::set` can sleep on
+            // the settings lock, so the write is queued for `spawn_blocking` after paint and a
+            // failure is shown then.
+            self.queue_global_settings_write(
+                [("hideThinkingBlock".into(), serde_json::json!(hidden))]
+                    .into_iter()
+                    .collect(),
+                |mode, result| {
+                    if let Err(error) = result {
+                        mode.show_status(error);
+                    }
+                },
+            );
             for component in &self.assistant_cards {
                 component
                     .borrow_mut()
@@ -6588,7 +6619,7 @@ impl InteractiveMode {
     /// in this iteration. The production loop calls this after `do_render`.
     pub fn poll_after_paint(&mut self, waker: &std::task::Waker) {
         self.defer_turn_poll = false;
-        self.drain_queued_settings_writes();
+        self.drain_queued_writes();
         for action in &mut self.parked_actions {
             action.painted = true;
         }
@@ -8875,7 +8906,7 @@ impl InteractiveMode {
     /// Direct `submit` observes parked work to completion. Does not poll a newly started turn;
     /// `await_turn` does that.
     async fn finish_parked_for_direct_caller(&mut self) {
-        self.drain_queued_settings_writes();
+        self.drain_queued_writes();
         for action in &mut self.parked_actions {
             action.painted = true;
         }
@@ -8967,36 +8998,34 @@ impl InteractiveMode {
         self.installed_tool_renderer_revision = Some(self.session.tool_renderers_revision());
     }
 
-    fn drain_queued_settings_writes(&mut self) {
-        let writes = std::mem::take(&mut *self.pending_settings_writes.borrow_mut());
-        for write in writes {
-            let session = self.session.clone();
-            let values = write.values;
+    fn drain_queued_writes(&mut self) {
+        let writes = std::mem::take(&mut *self.pending_writes.borrow_mut());
+        for PendingWrite { work, settle } in writes {
             self.park_action(
                 async move {
-                    let joined = tokio::task::spawn_blocking(move || {
-                        session.with_settings_manager_mut(|settings| {
-                            settings
-                                .set(maho_core::settings_manager::SettingsScope::Global, &values)
-                        })
-                    })
-                    .await;
-                    match joined {
+                    match tokio::task::spawn_blocking(work).await {
                         Ok(result) => result,
                         Err(error) => Err(error.to_string()),
                     }
                 },
-                |mode, result| {
-                    if let Err(error) = result {
-                        maho_ext_api::ExtensionUi::notify(
-                            mode.extension_ui.as_ref(),
-                            &error,
-                            maho_ext_api::NotificationType::Error,
-                        );
-                    }
-                },
+                move |mode, result| settle(mode, result),
             );
         }
+    }
+
+    /// Queue a global settings write from a user interaction; see [`PendingWrite`].
+    fn queue_global_settings_write(
+        &mut self,
+        values: maho_core::settings_manager::Settings,
+        settle: impl FnOnce(&mut InteractiveMode, Result<(), String>) + 'static,
+    ) {
+        self.pending_writes
+            .borrow_mut()
+            .push_back(PendingWrite::global_settings(
+                self.session.clone(),
+                values,
+                settle,
+            ));
     }
 
     /// Advance the in-flight abort request and turn one step so a running provider keeps producing
@@ -10818,7 +10847,7 @@ impl InteractiveMode {
                 session_favorites
             });
             let session = self.session.clone();
-            let ui = self.extension_ui.clone();
+            let pending_favorites = self.pending_writes.clone();
             let target = self.session_setter_target();
             let favorite_callback = Box::new(
                 move |ids: crate::components::favorite_model_ids::FavoriteModelIds,
@@ -10840,37 +10869,44 @@ impl InteractiveMode {
                     let values = [("favoriteModels".into(), serde_json::json!(merged))]
                         .into_iter()
                         .collect();
-                    if let Err(error) = session.with_settings_manager_mut(|settings| {
-                        settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
-                    }) {
-                        maho_ext_api::ExtensionUi::notify(
-                            ui.as_ref(),
-                            &error,
-                            maho_ext_api::NotificationType::Error,
-                        );
-                        return;
-                    }
                     let patterns = merged.unwrap_or_default();
                     let resolved = maho_core::model_resolver::resolve_model_scope_from_models(
                         &patterns, &catalog,
                     );
-                    target.set_favorite_models(
-                        resolved
-                            .scoped_models
-                            .into_iter()
-                            .map(|entry| maho_core::agent_session::SessionModelEntry {
-                                model: entry.model,
-                                thinking_level: entry.thinking_level.and_then(|level| {
-                                    serde_json::from_value(serde_json::json!(level.as_str())).ok()
-                                }),
-                                thinking_selection: entry.thinking_selection,
-                                service_tier: entry
-                                    .service_tier
-                                    .as_deref()
-                                    .and_then(service_tier_from_wire),
-                            })
-                            .collect(),
-                    );
+                    let favorites: Vec<maho_core::agent_session::SessionModelEntry> = resolved
+                        .scoped_models
+                        .into_iter()
+                        .map(|entry| maho_core::agent_session::SessionModelEntry {
+                            model: entry.model,
+                            thinking_level: entry.thinking_level.and_then(|level| {
+                                serde_json::from_value(serde_json::json!(level.as_str())).ok()
+                            }),
+                            thinking_selection: entry.thinking_selection,
+                            service_tier: entry
+                                .service_tier
+                                .as_deref()
+                                .and_then(service_tier_from_wire),
+                        })
+                        .collect();
+                    let target = target.clone();
+                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream writes
+                    // `favoriteModels` synchronously in the favorite toggle; `SettingsManager::set`
+                    // can sleep on the settings lock, so the write is queued for `spawn_blocking`
+                    // after paint and the session favorites are set once it succeeded.
+                    pending_favorites
+                        .borrow_mut()
+                        .push_back(PendingWrite::global_settings(
+                            session.clone(),
+                            values,
+                            move |mode, result| match result {
+                                Ok(()) => target.set_favorite_models(favorites),
+                                Err(error) => maho_ext_api::ExtensionUi::notify(
+                                    mode.extension_ui.as_ref(),
+                                    &error,
+                                    maho_ext_api::NotificationType::Error,
+                                ),
+                            },
+                        ));
                 },
             );
             let scoped = self
@@ -10919,7 +10955,8 @@ impl InteractiveMode {
                 },
                 None,
             );
-            let pending_settings = self.pending_settings_writes.clone();
+            let pending_settings = self.pending_writes.clone();
+            let default_session = self.session.clone();
             selector.set_default_model_change_handler(Box::new(move |model| {
                 let values = [
                     ("defaultProvider".into(), serde_json::json!(model.provider)),
@@ -10931,7 +10968,19 @@ impl InteractiveMode {
                 // write runs in `spawn_blocking` after this frame paints. Errors still notify.
                 pending_settings
                     .borrow_mut()
-                    .push_back(PendingSettingsWrite { values });
+                    .push_back(PendingWrite::global_settings(
+                        default_session.clone(),
+                        values,
+                        |mode, result| {
+                            if let Err(error) = result {
+                                maho_ext_api::ExtensionUi::notify(
+                                    mode.extension_ui.as_ref(),
+                                    &error,
+                                    maho_ext_api::NotificationType::Error,
+                                );
+                            }
+                        },
+                    ));
             }));
             self.ui_dialog = Some(Box::new(selector));
             return Ok(true);
