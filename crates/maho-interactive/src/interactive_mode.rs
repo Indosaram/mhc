@@ -5503,15 +5503,14 @@ impl InteractiveMode {
                             )]
                             .into_iter()
                             .collect();
-                            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream
-                            // `applyThinkingLevel` saves `defaultThinkingLevel` synchronously;
-                            // `SettingsManager::set` can sleep on the settings lock, so the write is
-                            // queued for the serial settings writer after paint and a failure is shown then.
-                            self.queue_global_settings_write(values, |mode, result| {
-                                if let Err(error) = result {
-                                    mode.show_error(&error);
-                                }
-                            });
+                            if let Err(error) = self.session.with_settings_manager_mut(|settings| {
+                                settings.set(
+                                    maho_core::settings_manager::SettingsScope::Global,
+                                    &values,
+                                )
+                            }) {
+                                self.show_error(&error);
+                            }
                         }
                     } else {
                         self.session.set_session_thinking_level(level);
@@ -5935,20 +5934,16 @@ impl InteractiveMode {
                     .resync_visibility(self.clock.elapsed().as_secs_f64() * 1000.0);
                 component.borrow_mut().update_content(&content, Some(true));
             }
-            // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream saves
-            // `hideThinkingBlock` synchronously in the toggle; `SettingsManager::set` can sleep on
-            // the settings lock, so the write is queued for the serial settings writer after paint and a
-            // failure is shown then.
-            self.queue_global_settings_write(
-                [("hideThinkingBlock".into(), serde_json::json!(hidden))]
-                    .into_iter()
-                    .collect(),
-                |mode, result| {
-                    if let Err(error) = result {
-                        mode.show_status(error);
-                    }
-                },
-            );
+            if let Err(error) = self.session.with_settings_manager_mut(|settings| {
+                settings.set(
+                    maho_core::settings_manager::SettingsScope::Global,
+                    &[("hideThinkingBlock".into(), serde_json::json!(hidden))]
+                        .into_iter()
+                        .collect(),
+                )
+            }) {
+                self.show_status(error);
+            }
             for component in &self.assistant_cards {
                 component
                     .borrow_mut()
@@ -11065,7 +11060,7 @@ impl InteractiveMode {
                 session_favorites
             });
             let session = self.session.clone();
-            let pending_favorites = self.pending_writes.clone();
+            let ui = self.extension_ui.clone();
             let target = self.session_setter_target();
             let favorite_callback = Box::new(
                 move |ids: crate::components::favorite_model_ids::FavoriteModelIds,
@@ -11087,44 +11082,37 @@ impl InteractiveMode {
                     let values = [("favoriteModels".into(), serde_json::json!(merged))]
                         .into_iter()
                         .collect();
+                    if let Err(error) = session.with_settings_manager_mut(|settings| {
+                        settings.set(maho_core::settings_manager::SettingsScope::Global, &values)
+                    }) {
+                        maho_ext_api::ExtensionUi::notify(
+                            ui.as_ref(),
+                            &error,
+                            maho_ext_api::NotificationType::Error,
+                        );
+                        return;
+                    }
                     let patterns = merged.unwrap_or_default();
                     let resolved = maho_core::model_resolver::resolve_model_scope_from_models(
                         &patterns, &catalog,
                     );
-                    let favorites: Vec<maho_core::agent_session::SessionModelEntry> = resolved
-                        .scoped_models
-                        .into_iter()
-                        .map(|entry| maho_core::agent_session::SessionModelEntry {
-                            model: entry.model,
-                            thinking_level: entry.thinking_level.and_then(|level| {
-                                serde_json::from_value(serde_json::json!(level.as_str())).ok()
-                            }),
-                            thinking_selection: entry.thinking_selection,
-                            service_tier: entry
-                                .service_tier
-                                .as_deref()
-                                .and_then(service_tier_from_wire),
-                        })
-                        .collect();
-                    let target = target.clone();
-                    // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream writes
-                    // `favoriteModels` synchronously in the favorite toggle; `SettingsManager::set`
-                    // can sleep on the settings lock, so the write is queued for the serial settings writer
-                    // after paint and the session favorites are set once it succeeded.
-                    pending_favorites
-                        .borrow_mut()
-                        .push_back(PendingWrite::global_settings(
-                            session.clone(),
-                            values,
-                            move |mode, result| match result {
-                                Ok(()) => target.set_favorite_models(favorites),
-                                Err(error) => maho_ext_api::ExtensionUi::notify(
-                                    mode.extension_ui.as_ref(),
-                                    &error,
-                                    maho_ext_api::NotificationType::Error,
-                                ),
-                            },
-                        ));
+                    target.set_favorite_models(
+                        resolved
+                            .scoped_models
+                            .into_iter()
+                            .map(|entry| maho_core::agent_session::SessionModelEntry {
+                                model: entry.model,
+                                thinking_level: entry.thinking_level.and_then(|level| {
+                                    serde_json::from_value(serde_json::json!(level.as_str())).ok()
+                                }),
+                                thinking_selection: entry.thinking_selection,
+                                service_tier: entry
+                                    .service_tier
+                                    .as_deref()
+                                    .and_then(service_tier_from_wire),
+                            })
+                            .collect(),
+                    );
                 },
             );
             let scoped = self

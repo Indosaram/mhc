@@ -6576,8 +6576,10 @@ async fn r4_default_model_write_is_not_on_the_ui_task_before_paint() {
     );
 }
 
+/// The toggle saves `hideThinkingBlock` inline, as upstream does, so a later inline writer of the
+/// same key (the settings dialog) cannot be overwritten by a write that lands after it.
 #[tokio::test]
-async fn thinking_toggle_write_is_not_on_the_ui_task_before_paint() {
+async fn thinking_toggle_writes_hide_thinking_block_inline() {
     let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
         None,
         |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
@@ -6585,75 +6587,18 @@ async fn thinking_toggle_write_is_not_on_the_ui_task_before_paint() {
         "faux-1",
         false,
     );
-    let toggle = {
-        let mut step = std::pin::pin!(mode.handle_filtered_runtime_input("\x14", 0));
-        poll_once(&mut step)
-    };
-    assert!(
-        toggle.is_ready(),
-        "the toggle must return before the settings write"
-    );
-    let written = session.with_settings_manager(|settings| settings.get_bool("hideThinkingBlock"));
-    assert!(
-        written.is_none(),
-        "hideThinkingBlock is not written before paint: {written:?}"
-    );
-    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
-    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
-    let mut wakes = 0usize;
-    loop {
-        mode.poll_after_paint(&waker);
-        let hidden =
-            session.with_settings_manager(|settings| settings.get_bool("hideThinkingBlock"));
-        if hidden == Some(true) {
-            break;
-        }
-        wakes += 1;
-        assert!(wakes < 8, "the parked settings write did not settle");
-        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
-            .await
-            .expect("the parked settings write must wake the frame within 10s")
-            .expect("the parked settings write wakes the frame");
-    }
-}
-
-#[tokio::test]
-async fn queued_writes_to_one_key_commit_in_queue_order() {
-    let (mut mode, _directory, session) = native_mode_with_session_and_provider_retaining_session(
-        None,
-        |cwd| maho_core::session_manager::SessionManager::in_memory(cwd, None, None),
-        "faux",
-        "faux-1",
-        false,
-    );
-    // Two toggles before any paint queue hideThinkingBlock = true, then = false.
-    for now_ms in [0, 1] {
+    for (now_ms, expected) in [(0, true), (1, false)] {
         let mut step = std::pin::pin!(mode.handle_filtered_runtime_input("\x14", now_ms));
         assert!(
             poll_once(&mut step).is_ready(),
-            "the toggle must return before the settings write"
+            "the toggle settles at once"
+        );
+        assert_eq!(
+            session.with_settings_manager(|settings| settings.get_bool("hideThinkingBlock")),
+            Some(expected),
+            "the toggle writes hideThinkingBlock before it returns"
         );
     }
-    let (wake_tx, mut wake) = tokio::sync::mpsc::unbounded_channel();
-    let waker = std::task::Waker::from(std::sync::Arc::new(TurnWaker { wake: wake_tx }));
-    let mut wakes = 0usize;
-    loop {
-        mode.poll_after_paint(&waker);
-        if !mode.has_parked_action_for_test() {
-            break;
-        }
-        wakes += 1;
-        assert!(wakes < 8, "the parked settings writes did not settle");
-        tokio::time::timeout(std::time::Duration::from_secs(10), wake.recv())
-            .await
-            .expect("a parked settings write must wake the frame within 10s")
-            .expect("a parked settings write wakes the frame");
-    }
-    assert_eq!(
-        session.with_settings_manager(|settings| settings.get_bool("hideThinkingBlock")),
-        Some(false),
-        "the later toggle's value must win"
-    );
 }
 
 #[tokio::test]
