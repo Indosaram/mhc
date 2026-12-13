@@ -520,7 +520,7 @@ async fn run_policy_scenario() {
     let source=vec![serde_json::from_value(serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call","name":"read","arguments":{}}],"api":"faux","provider":"faux","model":"m","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":0})).expect("native compaction scenario invariant"),serde_json::from_value(serde_json::json!({"role":"toolResult","toolCallId":"call","toolName":"read","content":[{"type":"text","text":"x".repeat(30000)}],"isError":false,"timestamp":0})).expect("native compaction scenario invariant")];
     let mut event = ExtensionEvent::Context {
         messages: source.clone(),
-        entry_ids: Vec::new(),
+        entry_ids: ContextEntryIds::default(),
         source: ContextEventSource::Agent,
     };
     let result = api.registered.handlers[&EventKind::Context][0](&mut event, &ctx)
@@ -543,7 +543,7 @@ async fn run_policy_scenario() {
         .tool_admission_enabled = true;
     let mut event = ExtensionEvent::Context {
         messages: source,
-        entry_ids: Vec::new(),
+        entry_ids: ContextEntryIds::default(),
         source: ContextEventSource::Agent,
     };
     let result = api.registered.handlers[&EventKind::Context][0](&mut event, &ctx)

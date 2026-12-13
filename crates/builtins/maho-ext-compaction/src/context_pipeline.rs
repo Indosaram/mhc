@@ -19,8 +19,9 @@ pub struct CompactionContextInput<'a> {
     /// deserialize of each result would (`maho_core::messages::convert_agent_messages_to_llm` of
     /// the agent messages `messages` serializes), when the caller has them; `None` converts the JSON.
     pub typed_messages: Option<Vec<Message>>,
-    /// Session entry stamp per message (senpi `SESSION_CONTEXT_ENTRY_ID`), index-aligned with `messages`.
-    pub entry_ids: &'a [Option<String>],
+    /// Session entry stamp per message (senpi `SESSION_CONTEXT_ENTRY_ID`), index-aligned with
+    /// `messages`. Called only when the replay boundary reads the stamps.
+    pub entry_ids: &'a dyn Fn() -> Vec<Option<String>>,
     pub model: Option<&'a maho_ai::types::Model>,
     pub branch_entries: &'a [Value],
     /// The tool declarations the provider request carries; see `mark_openai_remote_replay_boundary`.
@@ -163,7 +164,7 @@ pub fn build_compaction_context(
     // Admission keeps every message's timestamp and tool-call id, so `admitted` realigns the entry
     // stamps exactly as the unadmitted messages did. `typed_source` is `typed_messages(&source)`
     // where it is known without converting `source`.
-    let (source, source_entry_ids, typed_source) = if managed {
+    let (source, admitted_for_ids, typed_source) = if managed {
         let state = reduction_state
             .as_deref_mut()
             .unwrap_or(&mut local_reduction_state);
@@ -204,8 +205,7 @@ pub fn build_compaction_context(
             .iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()?;
-        let entry_ids = realign_entry_ids(&admitted, input.entry_ids, &source);
-        (source, entry_ids, reconvert_reduced(reduced))
+        (source, Some(admitted), reconvert_reduced(reduced))
     } else if native && input.breaker_fallback && !input.append_only_transcript {
         let (admitted, changed) = admit_owned_context_tool_results_tracked(
             input.messages.into_owned(),
@@ -224,8 +224,7 @@ pub fn build_compaction_context(
             .iter()
             .map(serde_json::to_value)
             .collect::<Result<Vec<_>, _>>()?;
-        let entry_ids = realign_entry_ids(&admitted, input.entry_ids, &source);
-        (source, entry_ids, reconvert_reduced(reduced))
+        (source, Some(admitted), reconvert_reduced(reduced))
     } else {
         let (admitted, changed) = admit_owned_context_tool_results_tracked(
             input.messages.into_owned(),
@@ -235,8 +234,7 @@ pub fn build_compaction_context(
         let typed = input
             .typed_messages
             .and_then(|typed| admitted_typed(typed, &admitted, &changed));
-        let entry_ids = realign_entry_ids(&admitted, input.entry_ids, &admitted);
-        (admitted, entry_ids, typed)
+        (admitted, None, typed)
     };
     // A released latch leaves `source` as-is: no token report and the same entry stamps.
     let reduction_engaged = managed
@@ -257,8 +255,9 @@ pub fn build_compaction_context(
     // rewrote it must hand off to a real compaction rather than ride the prune forever.
     let check_legality = managed && (reduction_engaged || emergency.is_some());
     let source_tokens = check_legality.then(|| estimate_total_tokens(&source));
-    let (pruned, entry_ids, emergency_prune_tokens, aggressive, pruned_changed) = match emergency {
-        None => (source, source_entry_ids, None, false, false),
+    // `prune_source` keeps `source` (moved, not copied) when the prune replaced it, for the stamps.
+    let (pruned, prune_source, emergency_prune_tokens, aggressive) = match emergency {
+        None => (source, None, None, false),
         Some(emergency) => {
             let tokens = (emergency.needs_aggressive_compaction || emergency.messages != source)
                 .then(|| {
@@ -267,19 +266,35 @@ pub fn build_compaction_context(
                         estimate_total_tokens(&emergency.messages),
                     )
                 });
-            let entry_ids = realign_entry_ids(&source, &source_entry_ids, &emergency.messages);
             (
                 emergency.messages,
-                entry_ids,
+                Some(source),
                 tokens,
                 emergency.needs_aggressive_compaction,
-                true,
             )
+        }
+    };
+    let pruned_changed = prune_source.is_some();
+    // PERF-DIVERGENCE(senpi context-pipeline.ts): the stamps ride on the message objects upstream;
+    // here they are carried through admission, the reduction and the prune only when the boundary
+    // reads them. Without a prune `pruned` is `source`; `admitted_for_ids` is `None` where
+    // `source` is the admitted JSON itself.
+    let original_entry_ids = input.entry_ids;
+    let entry_ids = |pruned: &[Value]| {
+        let source = prune_source.as_deref().unwrap_or(pruned);
+        let source_entry_ids = realign_entry_ids(
+            admitted_for_ids.as_deref().unwrap_or(source),
+            &original_entry_ids(),
+            source,
+        );
+        match prune_source.as_deref() {
+            Some(source) => realign_entry_ids(source, &source_entry_ids, pruned),
+            None => source_entry_ids,
         }
     };
     let (marked, replay_boundary) = mark_openai_remote_replay_boundary(
         pruned,
-        &entry_ids,
+        entry_ids,
         input.model,
         input.branch_entries,
         input.tools,
@@ -366,7 +381,7 @@ mod tests {
         let output = build_compaction_context(CompactionContextInput {
             messages: Cow::Borrowed(&messages[..]),
             typed_messages: None,
-            entry_ids: &[None, None, None],
+            entry_ids: &Vec::<Option<String>>::new,
             model: None,
             branch_entries: &[],
             tools: &[],
@@ -400,7 +415,7 @@ mod tests {
         let output = build_compaction_context(CompactionContextInput {
             messages: Cow::Borrowed(&messages[..]),
             typed_messages: None,
-            entry_ids: &[None],
+            entry_ids: &Vec::<Option<String>>::new,
             model: None,
             branch_entries: &[],
             tools: &[],
@@ -536,7 +551,7 @@ mod tests {
         let output = build(CompactionContextInput {
             messages: Cow::Borrowed(raw),
             typed_messages: typed,
-            entry_ids: &entry_ids,
+            entry_ids: &|| entry_ids.clone(),
             model: None,
             branch_entries: &[],
             tools: &[],
@@ -568,8 +583,9 @@ mod tests {
         (output, state, latch.engaged)
     }
 
-    /// The pipeline before typed reuse, verbatim but for reading the borrowed JSON: every stage
-    /// over a copy of the JSON and `typed_messages` at each typed boundary.
+    /// The pipeline before typed reuse, verbatim but for reading the borrowed JSON and calling the
+    /// entry-stamp closure eagerly: every stage over a copy of the JSON and `typed_messages` at each
+    /// typed boundary.
     fn old_build_compaction_context(
         input: CompactionContextInput<'_>,
     ) -> Result<CompactionContextOutput, serde_json::Error> {
@@ -627,7 +643,7 @@ mod tests {
         } else {
             admitted
         };
-        let source_entry_ids = realign_entry_ids(&input.messages, input.entry_ids, &source);
+        let source_entry_ids = realign_entry_ids(&input.messages, &(input.entry_ids)(), &source);
         let reduction_engaged = managed
             && reduction_state
                 .as_deref()
@@ -669,7 +685,7 @@ mod tests {
             };
         let (marked, replay_boundary) = mark_openai_remote_replay_boundary(
             pruned,
-            &entry_ids,
+            |_| entry_ids,
             input.model,
             input.branch_entries,
             input.tools,

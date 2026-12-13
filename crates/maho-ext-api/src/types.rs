@@ -3308,6 +3308,97 @@ pub enum ContextEventSource {
     Agent,
     Projection,
 }
+
+/// Computes the entry stamps of the messages a Context event started with.
+pub type ContextEntryIdSource = Arc<dyn Fn(&[AgentMessage]) -> Vec<Option<String>> + Send + Sync>;
+
+/// senpi's request-local `SESSION_CONTEXT_ENTRY_ID` stamps of a Context event, computed on the
+/// first read instead of at dispatch.
+///
+/// A handler that replaces the messages drops the stamp of every position whose message changed;
+/// until a read, the superseded message lists are kept, and the first read replays those steps
+/// over the stamps of the original messages. A read therefore sees the stamps an eager stamp
+/// would have at that point.
+// PERF-DIVERGENCE(senpi agent-session.ts): upstream stamps each message in O(1) through a WeakMap;
+// the native stamp rebuilds the session context, so it is computed only when a handler reads it.
+#[derive(Clone, Default)]
+pub struct ContextEntryIds {
+    source: Option<ContextEntryIdSource>,
+    superseded: Vec<Vec<AgentMessage>>,
+    resolved: std::sync::OnceLock<Vec<Option<String>>>,
+}
+
+impl ContextEntryIds {
+    /// Stamps computed by `source` from the event's original messages on the first read.
+    pub fn lazy(source: ContextEntryIdSource) -> Self {
+        Self {
+            source: Some(source),
+            ..Self::default()
+        }
+    }
+
+    /// Fixed stamps, index-aligned with the event's original messages; missing positions are
+    /// unstamped.
+    pub fn new(entry_ids: Vec<Option<String>>) -> Self {
+        Self::lazy(Arc::new(move |_: &[AgentMessage]| entry_ids.clone()))
+    }
+
+    /// The stamps aligned with `messages`, which must be the event's current messages.
+    pub fn get(&self, messages: &[AgentMessage]) -> &[Option<String>] {
+        self.resolved.get_or_init(|| {
+            let original = self.superseded.first().map_or(messages, Vec::as_slice);
+            let mut entry_ids = self
+                .source
+                .as_ref()
+                .map_or_else(Vec::new, |source| source(original));
+            entry_ids.resize(original.len(), None);
+            for (index, previous) in self.superseded.iter().enumerate() {
+                let next = self
+                    .superseded
+                    .get(index + 1)
+                    .map_or(messages, Vec::as_slice);
+                entry_ids = realign_context_entry_ids(previous, &entry_ids, next);
+            }
+            entry_ids
+        })
+    }
+
+    /// Records that a handler replaced `previous` with `next`.
+    pub fn replace(&mut self, previous: Vec<AgentMessage>, next: &[AgentMessage]) {
+        match self.resolved.get_mut() {
+            Some(entry_ids) => *entry_ids = realign_context_entry_ids(&previous, entry_ids, next),
+            None => self.superseded.push(previous),
+        }
+    }
+}
+
+impl fmt::Debug for ContextEntryIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextEntryIds")
+            .field("has_source", &self.source.is_some())
+            .field("superseded", &self.superseded.len())
+            .field("resolved", &self.resolved.get())
+            .finish()
+    }
+}
+
+/// A stamp survives a replacement only where the message at its position is unchanged.
+fn realign_context_entry_ids(
+    previous: &[AgentMessage],
+    entry_ids: &[Option<String>],
+    next: &[AgentMessage],
+) -> Vec<Option<String>> {
+    next.iter()
+        .enumerate()
+        .map(|(index, message)| {
+            entry_ids
+                .get(index)
+                .cloned()
+                .flatten()
+                .filter(|_| previous.get(index) == Some(message))
+        })
+        .collect()
+}
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -3371,11 +3462,11 @@ pub enum ExtensionEvent {
         from_extension: Option<bool>,
     },
     /// `entry_ids` is senpi's request-local `SESSION_CONTEXT_ENTRY_ID` stamp as a typed side
-    /// channel: index-aligned with `messages`, `Some(id)` for a message projected from that session
-    /// entry. It is never written into message JSON.
+    /// channel: `entry_ids.get(messages)` is index-aligned with `messages`, `Some(id)` for a message
+    /// projected from that session entry. It is never written into message JSON.
     Context {
         messages: Vec<AgentMessage>,
-        entry_ids: Vec<Option<String>>,
+        entry_ids: ContextEntryIds,
         /// senpi `ContextEvent.source`: a prepared projection may not advance live agent state.
         source: ContextEventSource,
     },

@@ -12,7 +12,7 @@ fn sdk_lane_stands_down_admission_pruning_and_reminder() {
     let output = build_compaction_context(CompactionContextInput {
         messages: Cow::Borrowed(&messages[..]),
         typed_messages: None,
-        entry_ids: &[],
+        entry_ids: &Vec::<Option<String>>::new,
         model: None,
         branch_entries: &[],
         tools: &[],
@@ -48,7 +48,7 @@ fn local_lane_injects_reminder_after_budget_projection() {
     let output = build_compaction_context(CompactionContextInput {
         messages: Cow::Borrowed(&messages[..]),
         typed_messages: None,
-        entry_ids: &[],
+        entry_ids: &Vec::<Option<String>>::new,
         model: None,
         branch_entries: &[],
         tools: &[],

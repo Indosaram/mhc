@@ -1,11 +1,11 @@
 //! Runtime delivery through the registered handlers.
 
 use maho_ext_api::{
-    AgentMessage, BeforeAgentStartEvent, BuildSystemPromptOptions, ContextEventSource, EventBus,
-    EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
-    ExtensionRuntime, ExtensionSessionProfile, InputEvent, InputEventResult, InputSource,
-    LoadedExtension, Message, Model, SourceInfo, StreamingBehavior, ToolContent, UserContent,
-    UserMessage,
+    AgentMessage, BeforeAgentStartEvent, BuildSystemPromptOptions, ContextEntryIds,
+    ContextEventSource, EventBus, EventKind, EventResult, Extension, ExtensionApi,
+    ExtensionContext, ExtensionEvent, ExtensionRuntime, ExtensionSessionProfile, InputEvent,
+    InputEventResult, InputSource, LoadedExtension, Message, Model, SourceInfo, StreamingBehavior,
+    ToolContent, UserContent, UserMessage,
 };
 use maho_ultrawork::{
     CORE_CONTRACT, DISABLE_FLAG, Engine, REMINDER_MESSAGE_TYPE, UltraworkExtension, mass_block,
@@ -185,7 +185,7 @@ fn project_from(
 ) -> AgentMessage {
     let mut event = ExtensionEvent::Context {
         messages: vec![message.clone()],
-        entry_ids: vec![Some("entry".into())],
+        entry_ids: ContextEntryIds::new(vec![Some("entry".into())]),
         source,
     };
     run(api.registered.handlers[&EventKind::Context][0](
@@ -200,7 +200,7 @@ fn project_from(
     else {
         panic!("expected context event");
     };
-    assert_eq!(entry_ids, [Some("entry".to_owned())]);
+    assert_eq!(entry_ids.get(&messages), [Some("entry".to_owned())]);
     messages.pop().expect("projected message")
 }
 
