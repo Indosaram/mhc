@@ -588,6 +588,17 @@ pub fn build_session_context(entries: &[Value], leaf_id: Option<&str>) -> Sessio
     })
 }
 
+/// A compaction whose `omit-unsafe-v1` policy makes `build_session_context_from_path` repair the
+/// messages of every entry before it.
+fn is_retained_message_checkpoint(entry: &Value) -> bool {
+    entry_type(entry) == "compaction"
+        && entry
+            .get("details")
+            .and_then(|details| details.get("retainedMessagePolicy"))
+            .and_then(Value::as_str)
+            == Some("omit-unsafe-v1")
+}
+
 /// `build_session_context` over an already-walked path. The settings scan and the entry selection
 /// read only short fields (type, id, parentId, model and thinking fields, firstKeptEntryId, the
 /// retention policy), so they run on the path as given; `materialize` turns just the selected
@@ -601,14 +612,7 @@ fn build_session_context_from_path<'a>(
     // later messages keep their normal semantics and the source transcript is never edited.
     let retained_ids: Option<std::collections::HashSet<&str>> = path
         .iter()
-        .rposition(|entry| {
-            entry_type(entry) == "compaction"
-                && entry
-                    .get("details")
-                    .and_then(|details| details.get("retainedMessagePolicy"))
-                    .and_then(Value::as_str)
-                    == Some("omit-unsafe-v1")
-        })
+        .rposition(|entry| is_retained_message_checkpoint(entry))
         .map(|recovery_index| {
             path[..recovery_index]
                 .iter()
@@ -4069,6 +4073,32 @@ impl SessionManager {
     /// senpi `buildSessionContext()`: the LLM context from the current leaf (empty when null).
     pub fn current_context(&self) -> SessionContext {
         self.build_context(Some(self.leaf_id.as_deref().unwrap_or_default()))
+    }
+
+    /// `current_context().messages` before materialization: the same entries of the same resident
+    /// path projected as they are held, resident tokens included. Materializing a returned message
+    /// with the resident store gives the message `current_context()` builds, because the
+    /// projection only copies the strings it reads into the message. `None` when the path holds an
+    /// `omit-unsafe-v1` checkpoint, whose retained-message repair rewrites message content.
+    // PERF-DIVERGENCE(senpi session-manager.ts): upstream builds the whole context; the admission
+    // estimate reads text only from its trailing and image-bearing messages, so it hydrates those.
+    pub fn current_context_messages_unmaterialized(&self) -> Option<Vec<Value>> {
+        let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
+        if path
+            .iter()
+            .any(|entry| is_retained_message_checkpoint(entry))
+        {
+            return None;
+        }
+        Some(
+            build_session_context_from_path(path, |selected| {
+                selected
+                    .into_iter()
+                    .map(std::borrow::Cow::Borrowed)
+                    .collect()
+            })
+            .messages,
+        )
     }
 
     /// `current_context().model`: the same settings scan over the same resident path, without

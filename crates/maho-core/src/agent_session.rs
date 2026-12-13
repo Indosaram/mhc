@@ -1186,6 +1186,139 @@ fn assistant_context_tokens(message: &AgentMessage) -> Option<u64> {
     Some(crate::compaction::calculate_context_tokens(&usage))
 }
 
+/// `estimate_context_tokens` of a transcript reduced to what the admission gates read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextEstimate {
+    tokens: u64,
+    media_bytes: usize,
+}
+
+/// The blocks of the `content` array `message` serializes to, the array
+/// `estimate_messages_media_bytes` walks; a string `content` or none at all holds no block.
+fn agent_message_content_blocks(message: &AgentMessage) -> &[maho_ai::types::ContentBlock] {
+    use maho_agent::harness::messages::CustomMessageContent;
+    use maho_agent::types::CustomAgentMessage;
+    use maho_ai::types::{Message, UserContent};
+    match message {
+        AgentMessage::Llm(Message::System(message)) => match &message.content {
+            UserContent::Blocks(blocks) => blocks,
+            UserContent::Text(_) => &[],
+        },
+        AgentMessage::Llm(Message::User(message)) => match &message.content {
+            UserContent::Blocks(blocks) => blocks,
+            UserContent::Text(_) => &[],
+        },
+        AgentMessage::Llm(Message::Assistant(message)) => &message.content,
+        AgentMessage::Llm(Message::ToolResult(message)) => &message.content,
+        AgentMessage::Llm(Message::ConfigurationUpdate(message)) => &message.content,
+        AgentMessage::Custom(CustomAgentMessage::Custom(message)) => match &message.content {
+            CustomMessageContent::Blocks(blocks) => blocks,
+            CustomMessageContent::Text(_) => &[],
+        },
+        AgentMessage::Custom(
+            CustomAgentMessage::BashExecution(_)
+            | CustomAgentMessage::BranchSummary(_)
+            | CustomAgentMessage::CompactionSummary(_),
+        ) => &[],
+    }
+}
+
+fn agent_message_carries_image(message: &AgentMessage) -> bool {
+    agent_message_content_blocks(message)
+        .iter()
+        .any(|block| matches!(block, maho_ai::types::ContentBlock::Image(_)))
+}
+
+/// `estimate_messages_media_bytes` of the serialized message, read from the typed blocks: an image
+/// block serializes its payload as `data`, and no other block counts.
+fn agent_message_media_bytes(message: &AgentMessage) -> usize {
+    agent_message_content_blocks(message)
+        .iter()
+        .map(|block| match block {
+            maho_ai::types::ContentBlock::Image(image) => image.data.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether a field `estimate_context_tokens` reads to choose the counted messages and the usage
+/// holds a resident token: the role, stop reason, block types, tool-call ids, the tool result's
+/// call id, or the usage. Hydrating any other field never changes that choice.
+fn estimate_shape_holds_resident_token(message: &Value) -> bool {
+    let token = |value: Option<&Value>| {
+        value.and_then(Value::as_str).is_some_and(|text| {
+            text.starts_with(crate::session_resident_store::RESIDENT_STRING_PREFIX)
+        })
+    };
+    token(message.get("role"))
+        || token(message.get("stopReason"))
+        || token(message.get("toolCallId"))
+        || message
+            .get("usage")
+            .is_some_and(crate::session_resident_store::contains_resident_token)
+        || message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| token(block.get("type")) || token(block.get("id")))
+            })
+}
+
+/// Whether `estimate_messages_media_bytes` counts anything of `message`: an `image` block.
+fn carries_image_block(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("image"))
+        })
+}
+
+/// `estimate_context_tokens` of `messages` with every resident token hydrated from `store`, while
+/// hydrating only the messages it reads text from: those after the newest counted usage (the
+/// estimated ones) and those with an image block (the measured ones). The counted mask and the
+/// usage come from fields that hold no token (checked first), so they are the same before and
+/// after hydration. `None` when such a field holds a token, or when the store no longer has a
+/// string, which the full build repairs from the session file.
+fn estimate_context_tokens_hydrating(
+    mut messages: Vec<Value>,
+    store: &crate::session_resident_store::ResidentStringStore,
+) -> Option<crate::compaction::ContextUsageEstimate> {
+    if messages.iter().any(estimate_shape_holds_resident_token) {
+        return None;
+    }
+    let shape = crate::compaction::estimate_context_tokens(&messages);
+    let mut hydrated = false;
+    for (index, message) in messages.iter_mut().enumerate() {
+        let read =
+            shape.last_usage_index.is_none_or(|last| index > last) || carries_image_block(message);
+        if !read || !crate::session_resident_store::contains_resident_token(message) {
+            continue;
+        }
+        let missing = std::cell::Cell::new(false);
+        *message = store.materialize_with(
+            message,
+            Some(&|_| {
+                missing.set(true);
+                None
+            }),
+        );
+        if missing.get() {
+            return None;
+        }
+        hydrated = true;
+    }
+    Some(if hydrated {
+        crate::compaction::estimate_context_tokens(&messages)
+    } else {
+        shape
+    })
+}
+
 /// What an idle release read when it began: the park generation and the open session. The park
 /// and spill run only while both still hold.
 struct IdleReleaseStart {
@@ -8570,17 +8703,8 @@ impl AgentSession {
         &self,
         additions: &[AgentMessage],
     ) -> Result<(), String> {
-        let pending_queued_messages = || {
-            let state = self.state();
-            state
-                .steering_messages
-                .iter()
-                .chain(&state.follow_up_messages)
-                .map(|text| make_user_message(text, None))
-                .collect::<Vec<_>>()
-        };
         if !additions.iter().any(|message| message.role() == "custom")
-            && pending_queued_messages().is_empty()
+            && self.pending_queued_user_messages().is_empty()
         {
             return Ok(());
         }
@@ -8612,45 +8736,13 @@ impl AgentSession {
         } else {
             resolved.reserve_tokens as u64
         };
-        let oversized = || -> Result<bool, String> {
-            let messages = self
-                .messages()
-                .into_iter()
-                .chain(additions.iter().cloned())
-                .chain(pending_queued_messages())
-                .map(|message| session_message_to_value(&message))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            let messages = crate::messages::filter_context_excluded_messages(messages);
-            let estimate = crate::compaction::estimate_context_tokens(&messages);
-            let compacted = self.with_session_manager(|manager| {
-                manager
-                    .latest_current_branch_entry_id("compaction", None)
-                    .is_some()
-            });
-            let tokens = if compacted {
-                messages
-                    .iter()
-                    .map(crate::compaction::estimate_tokens)
-                    .sum()
-            } else {
-                estimate.tokens
-            };
-            // The token comparison below is byte-for-byte the old verdict (it saturates where
-            // `should_compact` subtracts in f64, which matters on a window smaller than the
-            // reserve). The second term is the media safety bound from the compaction policy,
-            // consulted only when there is media at all, so it can only turn false into true.
-            Ok(tokens > model.context_window.saturating_sub(reserve)
-                || estimate.media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
-        };
-        if !oversized()? {
+        let limit = model.context_window.saturating_sub(reserve);
+        if !self.final_admission_oversized(additions, limit).await? {
             return Ok(());
         }
-        if !self
-            .messages()
-            .iter()
-            .any(|message| message.role() == "assistant")
-        {
+        // `messages()` has an assistant exactly when its newest assistant exists, and that one
+        // message is all `last_runtime_assistant` copies.
+        if self.last_runtime_assistant().is_none() {
             return Err("Compaction required before provider request".to_owned());
         }
         let result = self
@@ -8660,10 +8752,137 @@ impl AgentSession {
             return Ok(());
         }
         result?;
-        if oversized()? {
+        if self.final_admission_oversized(additions, limit).await? {
             return Err("Compaction required before provider request".to_owned());
         }
         Ok(())
+    }
+
+    /// The queued steering and follow-up texts as the user messages they are delivered as.
+    fn pending_queued_user_messages(&self) -> Vec<AgentMessage> {
+        let state = self.state();
+        state
+            .steering_messages
+            .iter()
+            .chain(&state.follow_up_messages)
+            .map(|text| make_user_message(text, None))
+            .collect()
+    }
+
+    /// Whether `messages()`, then `additions`, then the queued messages exceed `limit` tokens or
+    /// the media budget.
+    async fn final_admission_oversized(
+        &self,
+        additions: &[AgentMessage],
+        limit: u64,
+    ) -> Result<bool, String> {
+        let extra: Vec<AgentMessage> = additions
+            .iter()
+            .cloned()
+            .chain(self.pending_queued_user_messages())
+            .collect();
+        let compacted = self
+            .latest_current_branch_entry_id("compaction", None)
+            .is_some();
+        let measure = match self.final_admission_measure_in_place(&extra, compacted)? {
+            Some(measure) => measure,
+            None => {
+                // The full measure copies, hydrates and serializes the whole transcript: keep it
+                // off the interactive thread.
+                let session = self.clone();
+                let snapshot = extra.clone();
+                match tokio::task::spawn_blocking(move || {
+                    session.final_admission_measure(&snapshot, compacted)
+                })
+                .await
+                {
+                    Ok(measure) => measure?,
+                    Err(_) => self.final_admission_measure(&extra, compacted)?,
+                }
+            }
+        };
+        // The token comparison below is byte-for-byte the old verdict (it saturates where
+        // `should_compact` subtracts in f64, which matters on a window smaller than the
+        // reserve). The second term is the media safety bound from the compaction policy,
+        // consulted only when there is media at all, so it can only turn false into true.
+        Ok(measure.tokens > limit
+            || measure.media_bytes > crate::compaction::MEDIA_COMPACTION_BUDGET_BYTES)
+    }
+
+    /// The final admission measure over `messages()` followed by `extra`: the context estimate's
+    /// tokens (on a compacted branch, the sum of every message's estimate) and its media bytes.
+    fn final_admission_measure(
+        &self,
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<ContextEstimate, String> {
+        let messages = self
+            .messages()
+            .iter()
+            .chain(extra)
+            .map(session_message_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let messages = crate::messages::filter_context_excluded_messages(messages);
+        let estimate = crate::compaction::estimate_context_tokens(&messages);
+        let tokens = if compacted {
+            messages
+                .iter()
+                .map(crate::compaction::estimate_tokens)
+                .sum()
+        } else {
+            estimate.tokens
+        };
+        Ok(ContextEstimate {
+            tokens,
+            media_bytes: estimate.media_bytes,
+        })
+    }
+
+    /// `final_admission_measure` from the runtime context estimate read in place plus the estimates
+    /// of `extra` alone, or `None` where that sum is not the full measure.
+    ///
+    /// Appending messages that are neither assistants nor tool results declares no tool call and
+    /// offers no usage, so the counted mask and the newest usage of the transcript stay as they
+    /// were, and every appended message is counted after that usage: the estimate grows by exactly
+    /// their estimates, and the media bytes by theirs. A compacted branch sums every message
+    /// instead, and an appended assistant or tool result can move the mask or the usage; both take
+    /// the full measure.
+    // PERF-DIVERGENCE(senpi agent-session.ts): the final admission gate used to copy, hydrate and
+    // serialize the whole transcript once or twice per prompt with a custom message or queued input.
+    fn final_admission_measure_in_place(
+        &self,
+        extra: &[AgentMessage],
+        compacted: bool,
+    ) -> Result<Option<ContextEstimate>, String> {
+        if compacted {
+            return Ok(None);
+        }
+        let extra = extra
+            .iter()
+            .map(session_message_to_value)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        let extra = crate::messages::filter_context_excluded_messages(extra);
+        if extra.iter().any(|message| {
+            matches!(
+                message.get("role").and_then(Value::as_str),
+                Some("assistant" | "toolResult")
+            )
+        }) {
+            return Ok(None);
+        }
+        Ok(self
+            .runtime_context_estimate_in_place(true)
+            .map(|base| ContextEstimate {
+                tokens: base.tokens
+                    + extra
+                        .iter()
+                        .map(crate::compaction::estimate_tokens)
+                        .sum::<u64>(),
+                media_bytes: base.media_bytes
+                    + crate::compaction::estimate_messages_media_bytes(&extra),
+            }))
     }
 
     async fn run_input_handlers(
@@ -19010,6 +19229,59 @@ impl AgentSession {
         self.with_session_manager(|manager| manager.latest_current_branch_entry_id(kind, role))
     }
 
+    /// `estimate_context_tokens(filter_context_excluded_messages(current_context().messages))`.
+    ///
+    /// The context is projected under the session manager lock without hydrating anything, and
+    /// after the lock is released only the messages the estimate reads text from are hydrated (see
+    /// `estimate_context_tokens_hydrating`). A path with a retained-message checkpoint, a token in a
+    /// field that picks the counted messages or the usage, or a string the store no longer holds
+    /// takes the full build.
+    // PERF-DIVERGENCE(senpi agent-session.ts): continuation admission used to materialize every
+    // context message (reading spilled blobs) under the session manager lock and serialize-estimate
+    // all of them, freezing the footer that takes the same lock every frame.
+    fn current_context_estimate(&self) -> crate::compaction::ContextUsageEstimate {
+        let (messages, store) = self.with_session_manager(|manager| {
+            (
+                manager.current_context_messages_unmaterialized(),
+                manager.resident_store().clone(),
+            )
+        });
+        let hydrated = messages.and_then(|messages| {
+            estimate_context_tokens_hydrating(
+                crate::messages::filter_context_excluded_messages(messages),
+                &store,
+            )
+        });
+        if let Some(estimate) = hydrated {
+            return estimate;
+        }
+        let messages = self.with_session_manager(|manager| manager.current_context().messages);
+        crate::compaction::estimate_context_tokens(
+            &crate::messages::filter_context_excluded_messages(messages),
+        )
+    }
+
+    /// The current branch has a compaction and no assistant usage after the newest one:
+    /// `get_last_assistant_usage(&branch[boundary + 1..]).is_none()` for the last compaction at
+    /// `boundary` of `current_branch()`, materializing the branch only from that compaction on.
+    fn no_assistant_usage_after_latest_compaction(&self) -> bool {
+        if self
+            .latest_current_branch_entry_id("compaction", None)
+            .is_none()
+        {
+            return false;
+        }
+        self.with_session_manager(|manager| {
+            let (_, tail) =
+                manager.current_branch_tail(0, &mut |entry: &Value| entry["type"] == "compaction");
+            let Some(boundary) = tail.iter().rposition(|entry| entry["type"] == "compaction")
+            else {
+                return false;
+            };
+            crate::compaction::get_last_assistant_usage(&tail[boundary + 1..]).is_none()
+        })
+    }
+
     async fn revalidate_continuation_admission(&self, proactive: bool) -> Result<(), String> {
         let model = self.model();
         let latest_assistant_entry =
@@ -19036,27 +19308,19 @@ impl AgentSession {
         if !resolved.enabled || self.is_compaction_delegated() {
             return Ok(());
         }
-        let messages = self.with_session_manager(|manager| manager.current_context().messages);
-        let messages = crate::messages::filter_context_excluded_messages(messages);
-        let estimate = crate::compaction::estimate_context_tokens(&messages);
-        let stale_usage = proactive
-            && self.with_session_manager(|manager| {
-                let branch = manager.current_branch();
-                let Some(boundary) = branch
-                    .iter()
-                    .rposition(|entry| entry["type"] == "compaction")
-                else {
-                    return false;
-                };
-                crate::compaction::get_last_assistant_usage(&branch[boundary + 1..]).is_none()
-            });
-        let tokens = if stale_usage {
-            messages
+        let stale_usage = proactive && self.no_assistant_usage_after_latest_compaction();
+        let (estimate, tokens) = if stale_usage {
+            let messages = self.with_session_manager(|manager| manager.current_context().messages);
+            let messages = crate::messages::filter_context_excluded_messages(messages);
+            let estimate = crate::compaction::estimate_context_tokens(&messages);
+            let tokens: u64 = messages
                 .iter()
                 .map(crate::compaction::estimate_tokens)
-                .sum()
+                .sum();
+            (estimate, tokens)
         } else {
-            estimate.tokens
+            let estimate = self.current_context_estimate();
+            (estimate, estimate.tokens)
         };
         // Media the token estimate cannot see: an image is charged ~1,200 tokens whatever its payload,
         // so a screenshot-heavy context stays under the window while holding hundreds of megabytes of
@@ -22522,45 +22786,74 @@ impl AgentSession {
         crate::messages::filter_context_excluded_messages(messages)
     }
 
-    /// `estimate_context_tokens(runtime_context_values()).tokens`, read in place.
+    /// `estimate_context_tokens(runtime_context_values()).tokens`, read in place where it can be.
+    fn estimate_runtime_context_tokens(&self) -> u64 {
+        self.runtime_context_estimate_in_place(false).map_or_else(
+            || crate::compaction::estimate_context_tokens(&self.runtime_context_values()).tokens,
+            |estimate| estimate.tokens,
+        )
+    }
+
+    /// `estimate_context_tokens(runtime_context_values())` read in place: its tokens, and its media
+    /// bytes when `with_media` (zero otherwise).
     ///
     /// The estimate only needs roles, stop reasons, tool-call ids and the newest counted assistant
     /// usage, all read from the typed transcript under the agent lock; only the counted messages
     /// after that usage are copied and serialized, hydrating their resident tokens first exactly as
     /// `runtime_messages()` does. Resident tokens are content hashes, so equal tool-call ids stay
-    /// equal whether or not they are tokenized. The two shapes of `runtime_messages()` that rebuild
-    /// or re-inline the transcript (a tokenized run, a parked child) keep the full path.
+    /// equal whether or not they are tokenized. Media bytes are the image payloads of the typed
+    /// blocks; on a tokenized transcript only the messages with an image are copied and hydrated.
+    /// `None` for the two shapes of `runtime_messages()` that rebuild or re-inline the transcript
+    /// (a tokenized run, a parked child).
     // PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream walks the live message array;
     // the port used to copy, hydrate and serialize the whole transcript on every cache miss, i.e.
     // after every message on the footer path. It now serializes only the trailing messages.
-    fn estimate_runtime_context_tokens(&self) -> u64 {
+    fn runtime_context_estimate_in_place(&self, with_media: bool) -> Option<ContextEstimate> {
         let tokenized = self.runtime_messages_tokenized.load(Ordering::SeqCst);
-        let tail = if tokenized && self.agent_run_active.load(Ordering::SeqCst) {
-            None
-        } else {
-            self.agent.with_messages(|messages| {
-                (!tokenized || !messages.is_empty()).then(|| context_token_tail(messages))
+        if tokenized && self.agent_run_active.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (tail, resident_media_bytes, imaged) = self.agent.with_messages(|messages| {
+            if tokenized && messages.is_empty() {
+                return None;
+            }
+            let tail = context_token_tail(messages);
+            Some(if !with_media {
+                (tail, 0, Vec::new())
+            } else if tokenized {
+                let imaged = messages
+                    .iter()
+                    .filter(|message| agent_message_carries_image(message))
+                    .cloned()
+                    .collect();
+                (tail, 0, imaged)
+            } else {
+                let media_bytes: usize = messages.iter().map(agent_message_media_bytes).sum();
+                (tail, media_bytes, Vec::new())
             })
-        };
-        let Some(tail) = tail else {
-            return crate::compaction::estimate_context_tokens(&self.runtime_context_values())
-                .tokens;
-        };
+        })?;
         let store = tokenized
             .then(|| self.with_session_manager(|manager| manager.resident_store().clone()));
+        let hydrate = |message: AgentMessage| match &store {
+            Some(store) => materialize_resident_message(store, message),
+            None => message,
+        };
         let trailing_tokens: u64 = tail
             .trailing
             .into_iter()
             .map(|message| {
-                let message = match &store {
-                    Some(store) => materialize_resident_message(store, message),
-                    None => message,
-                };
-                serde_json::to_value(&message)
+                serde_json::to_value(hydrate(message))
                     .map_or(0, |value| crate::compaction::estimate_tokens(&value))
             })
             .sum();
-        tail.usage_tokens + trailing_tokens
+        let hydrated_media_bytes: usize = imaged
+            .into_iter()
+            .map(|message| agent_message_media_bytes(&hydrate(message)))
+            .sum();
+        Some(ContextEstimate {
+            tokens: tail.usage_tokens + trailing_tokens,
+            media_bytes: resident_media_bytes + hydrated_media_bytes,
+        })
     }
 
     /// Export the current branch to a linear JSONL session file; returns the path written.
