@@ -5131,10 +5131,16 @@ impl InteractiveMode {
         match message {
             AgentMessage::Llm(maho_ai::types::Message::Assistant(message)) => {
                 crate::replay_assistant_tools::replay_assistant_tools(message, self);
-                if !matches!(
-                    message.stop_reason,
-                    maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
-                ) && let Ok(value) = serde_json::to_value(message)
+                // PERF-DIVERGENCE(modes/interactive/interactive-mode.ts): upstream looks the message
+                // up in its cache-miss map directly; the port keys that lookup on the serialized
+                // message, so it checks for an empty list (`showCacheMissNotices` off) before
+                // serializing every replayed assistant message.
+                if !self.history_cache_misses.is_empty()
+                    && !matches!(
+                        message.stop_reason,
+                        maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
+                    )
+                    && let Ok(value) = serde_json::to_value(message)
                     && let Some(index) =
                         self.history_cache_misses
                             .iter()
