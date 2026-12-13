@@ -2201,7 +2201,7 @@ impl InteractiveMode {
             let latest = crate::interactive_changelog::latest_version_in_markdown(&markdown)
                 .unwrap_or_else(|| {
                     maho_core::config::display_version(
-                        maho_core::engine_build_identity::ENGINE_VERSION,
+                        maho_core::engine_build_identity::engine_version(),
                     )
                 });
             let condensed = format!(
@@ -2523,7 +2523,7 @@ impl InteractiveMode {
         // The header names the command the user runs (`mhc`), not the engine brand.
         let app = maho_core::config::app_command();
         let version =
-            maho_core::config::display_version(maho_core::engine_build_identity::ENGINE_VERSION);
+            maho_core::config::display_version(maho_core::engine_build_identity::engine_version());
         if let Some(chrome) = &self.chrome {
             let component = chrome.create_welcome_content(&app, &version);
             let header: HeaderSlot = Rc::new(RefCell::new(

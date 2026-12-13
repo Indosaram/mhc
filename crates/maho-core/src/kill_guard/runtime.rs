@@ -272,9 +272,7 @@ fn current_exec_path() -> String {
 }
 
 fn build_runtime(agent_dir: &Path, protected_pids: Vec<i64>) -> std::io::Result<KillGuardRuntime> {
-    let version = crate::config::display_version(
-        option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
-    );
+    let version = crate::config::display_version(crate::engine_build_identity::engine_version());
     let dir = install_kill_guard_shims(&agent_dir.join("kill-guard"), &version, None)?;
     Ok(KillGuardRuntime {
         bash_env: dir.join(KILL_GUARD_BASH_ENV),

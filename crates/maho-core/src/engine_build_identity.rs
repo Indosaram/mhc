@@ -6,15 +6,25 @@
 
 use std::sync::OnceLock;
 
-/// The engine's own CalVer-style version. maho keeps senpi's version string shape: a release build's
-/// `MHC_BUILD_VERSION` (what `mhc --version` prints), else the crate version.
-pub const ENGINE_VERSION: &str = match option_env!("SENPI_ENGINE_VERSION") {
-    Some(version) if !version.is_empty() => version,
-    _ => match option_env!("MHC_BUILD_VERSION") {
-        Some(version) => version,
-        None => env!("CARGO_PKG_VERSION"),
-    },
-};
+static ENGINE_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+/// The engine's own CalVer-style version: the one the binary registered with
+/// [`set_engine_version`] (`mhc` registers its release `MHC_BUILD_VERSION`, what
+/// `mhc --version` prints), else the crate version. The binary supplies it at runtime instead of
+/// this crate reading the build environment, so a new release version recompiles only the binary
+/// crate rather than maho-core and every crate that depends on it.
+pub fn engine_version() -> &'static str {
+    ENGINE_VERSION
+        .get()
+        .copied()
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Registers the running binary's version. Call it before anything reads [`engine_version`];
+/// the first registration wins.
+pub fn set_engine_version(version: &'static str) {
+    let _ = ENGINE_VERSION.set(version);
+}
 
 /// No senpi release predates 2000, so a CalVer ordinal's first part is a year at or after it.
 pub const FIRST_CALVER_YEAR: i64 = 2000;
@@ -112,7 +122,7 @@ fn built() -> &'static EngineBuildIdentity {
             .ok()
             .filter(|value| !value.is_empty());
         engine_build_identity_from(&EngineBuildInput {
-            version: ENGINE_VERSION.to_owned(),
+            version: engine_version().to_owned(),
             epoch,
             sha7,
         })

@@ -35,7 +35,7 @@ pub fn crashing_runtime_versions() -> serde_json::Map<String, Value> {
     let mut versions = serde_json::Map::new();
     let engine = env!("CARGO_PKG_VERSION");
     versions.insert("senpiVersion".to_owned(), Value::from(engine));
-    let display = crate::engine_build_identity::ENGINE_VERSION;
+    let display = crate::engine_build_identity::engine_version();
     if display != engine {
         versions.insert("productVersion".to_owned(), Value::from(display));
     }

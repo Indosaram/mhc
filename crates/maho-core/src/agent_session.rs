@@ -3339,7 +3339,7 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
         })
     }
     fn host_version(&self) -> Option<String> {
-        Some(crate::engine_build_identity::ENGINE_VERSION.to_owned())
+        Some(crate::engine_build_identity::engine_version().to_owned())
     }
     fn get_subscription_limits(&self) -> Vec<maho_ext_api::AccountLimits> {
         crate::subscription_limits::limit_store::subscription_limits()
