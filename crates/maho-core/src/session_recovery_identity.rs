@@ -100,13 +100,24 @@ impl SessionRecoveryIdentity {
         message: &Value,
         message_key: &str,
     ) -> Option<RecoveryCarrier> {
+        let assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
+        self.observe_message(event_type, assistant, message_key)
+    }
+
+    /// `observe` for a caller that already knows whether the message is an assistant message: the
+    /// role is the only part of the record `observe` reads.
+    pub fn observe_message(
+        &mut self,
+        event_type: &str,
+        assistant: bool,
+        message_key: &str,
+    ) -> Option<RecoveryCarrier> {
         if !matches!(
             event_type,
             "message_start" | "message_update" | "message_end"
         ) {
             return None;
         }
-        let assistant = message.get("role").and_then(Value::as_str) == Some("assistant");
         let known = if assistant {
             self.open_assistant.clone()
         } else {
@@ -189,6 +200,60 @@ mod tests {
             producer
                 .observe("message_update", &assistant, "a")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn observe_message_follows_the_same_lifecycle_as_observe() {
+        let mut by_value = SessionRecoveryIdentity::new("e1".into());
+        let mut by_role = SessionRecoveryIdentity::new("e1".into());
+        let assistant = json!({"role":"assistant"});
+        let user = json!({"role":"user"});
+        let steps = [
+            ("message_update", &assistant, "a"),
+            ("message_start", &assistant, "a"),
+            ("message_update", &assistant, "b"),
+            ("message_update", &user, "u"),
+            ("message_start", &user, "u"),
+            ("message_end", &assistant, "c"),
+            ("message_update", &assistant, "c"),
+            ("message_end", &user, "u"),
+            ("message_end", &user, "v"),
+            ("agent_end", &assistant, "a"),
+        ];
+        let mut ids_by_value = Vec::new();
+        let mut ids_by_role = Vec::new();
+        for (kind, message, key) in steps {
+            let is_assistant = message["role"] == "assistant";
+            ids_by_value.push(by_value.observe(kind, message, key));
+            ids_by_role.push(by_role.observe_message(kind, is_assistant, key));
+        }
+        // Minted ids are random; compare which steps carry an id and which steps share one.
+        let shape = |ids: &[Option<RecoveryCarrier>]| {
+            ids.iter()
+                .map(|id| {
+                    id.as_ref().map(|id| {
+                        ids.iter()
+                            .position(|other| other.as_ref() == Some(id))
+                            .expect("own position")
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&ids_by_value), shape(&ids_by_role));
+        assert_eq!(
+            by_value
+                .by_message
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>(),
+            by_role
+                .by_message
+                .keys()
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        assert_eq!(
+            by_value.open_assistant.is_some(),
+            by_role.open_assistant.is_some()
         );
     }
 

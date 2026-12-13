@@ -246,4 +246,38 @@ mod tests {
             vec!["↳ (cancelled)", "↳ Choice: Beta", "↳ Gamma: (no answer)"]
         );
     }
+
+    #[test]
+    fn headers_from_custom_entries_match_headers_from_the_full_history() {
+        let ask = |request_id: &str, headers: &[&str]| {
+            serde_json::json!({
+                "type": "custom",
+                "customType": ASK_USER_QUESTION_ENTRY,
+                "data": {"requestId": request_id, "headers": headers},
+            })
+        };
+        let history = vec![
+            serde_json::json!({"type": "message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Wrong"]}}),
+            ask("r1", &["First"]),
+            serde_json::json!({"type": "custom_message", "customType": ASK_USER_QUESTION_ENTRY, "data": {"requestId": "r1", "headers": ["Late"]}}),
+            ask("r2", &["Other"]),
+            ask("r1", &["Second", "Third"]),
+            serde_json::json!({"type": "model_change"}),
+        ];
+        let custom: Vec<Value> = history
+            .iter()
+            .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("custom"))
+            .cloned()
+            .collect();
+        for request_id in ["r1", "r2", "r3"] {
+            assert_eq!(
+                get_ask_user_answer_headers(&custom, request_id),
+                get_ask_user_answer_headers(&history, request_id)
+            );
+        }
+        assert_eq!(
+            get_ask_user_answer_headers(&custom, "r1"),
+            vec!["Second", "Third"]
+        );
+    }
 }

@@ -2221,7 +2221,13 @@ impl InteractiveMode {
         &mut self,
         source: &maho_core::changelog_source::ChangelogSource,
     ) {
-        let has_messages = !self.host_messages().is_empty();
+        // PERF-DIVERGENCE(senpi interactive-mode.ts getChangelogForDisplay): a local session counts its transcript
+        // instead of copying (and rehydrating) it to test emptiness; a remote host keeps its cached history.
+        let has_messages = if self.session_host.is_some() {
+            !self.host_messages().is_empty()
+        } else {
+            self.session.message_count() > 0
+        };
         let last_version = self.changelog_seen(&source.id);
         let entries = crate::interactive_changelog::entries(&source.path);
         let display = crate::interactive_changelog::changelog_for_display(
@@ -14848,9 +14854,11 @@ impl InteractiveMode {
                     if let Some(frame) =
                         crate::components::ask_user_answer_chip::parse_ask_user_answer_frame(&text)
                     {
+                        // PERF-DIVERGENCE(senpi interactive-mode.ts addMessageToChat): only `custom` entries can
+                        // hold the ask_user headers, so the rest of the history is not cloned.
                         let entries = self
                             .session
-                            .with_session_manager(|manager| manager.entries());
+                            .with_session_manager(|manager| manager.entries_of_types(&["custom"]));
                         let headers =
                             crate::components::ask_user_answer_chip::get_ask_user_answer_headers(
                                 &entries,
