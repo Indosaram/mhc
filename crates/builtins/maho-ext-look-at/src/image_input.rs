@@ -200,32 +200,33 @@ pub async fn load_look_at_inputs_with_processor(
 pub struct AttachmentReference {
     pub index: f64,
 }
+/// Whether `last_user_images` takes its images from `entry`: a user message entry. It reads only
+/// `type` and `message.role`, so it may also serve as a `get_branch_tail` stop predicate.
+pub fn is_user_message_entry(entry: &serde_json::Value) -> bool {
+    entry.get("type").and_then(serde_json::Value::as_str) == Some("message")
+        && entry
+            .get("message")
+            .and_then(|message| message.get("role"))
+            .and_then(serde_json::Value::as_str)
+            == Some("user")
+}
 pub fn last_user_images(branch: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    for entry in branch.iter().rev() {
-        if entry.get("type").and_then(serde_json::Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(message) = entry.get("message") else {
-            continue;
-        };
-        if message.get("role").and_then(serde_json::Value::as_str) != Some("user") {
-            continue;
-        }
-        return message
-            .get("content")
-            .and_then(serde_json::Value::as_array)
-            .map(|blocks| {
-                blocks
-                    .iter()
-                    .filter(|block| {
-                        block.get("type").and_then(serde_json::Value::as_str) == Some("image")
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    vec![]
+    branch
+        .iter()
+        .rev()
+        .find(|entry| is_user_message_entry(entry))
+        .and_then(|entry| entry["message"].get("content"))
+        .and_then(serde_json::Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("image")
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 pub fn parse_image_attachment_reference(input: &str) -> Option<AttachmentReference> {
     let capture = ATTACHMENT.captures(input)?;
@@ -465,6 +466,33 @@ mod tests {
         let old = serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":"AA==","mimeType":"image/png"}]}});
         assert_eq!(last_user_images(std::slice::from_ref(&old)).len(), 1);
         assert!(last_user_images(&[old,serde_json::json!({"type":"message","message":{"role":"user","content":"text only"}}),serde_json::json!({"type":"message","message":{"role":"assistant","content":[]}})]).is_empty());
+    }
+    #[test]
+    fn user_message_tail_holds_the_same_attachments_as_the_whole_branch() {
+        let entries = [
+            serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"text","text":"look"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"user","content":"text only"}}),
+            serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"image","data":"AQ==","mimeType":"image/png"}]}}),
+            serde_json::json!({"type":"message"}),
+            serde_json::json!({"type":"custom","message":{"role":"user","content":[{"type":"image","data":"Ag==","mimeType":"image/png"}]}}),
+            serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"image","data":"Aw==","mimeType":"image/gif"}]}}),
+        ];
+        // Every ordered selection of the entries above, as `get_branch_tail(0, ..)` cuts it.
+        for mask in 0u32..(1 << entries.len()) {
+            for rotation in 0..entries.len() {
+                let branch: Vec<_> = (0..entries.len())
+                    .map(|index| (index + rotation) % entries.len())
+                    .filter(|&index| mask & (1 << index) != 0)
+                    .map(|index| entries[index].clone())
+                    .collect();
+                let start = branch.iter().rposition(is_user_message_entry).unwrap_or(0);
+                assert_eq!(
+                    last_user_images(&branch[start..]),
+                    last_user_images(&branch),
+                    "{branch:?}"
+                );
+            }
+        }
     }
     #[test]
     fn base64_accepts_node_whitespace_urlsafe_and_missing_padding() {

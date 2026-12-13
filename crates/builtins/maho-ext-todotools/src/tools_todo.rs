@@ -14,9 +14,11 @@ pub trait TodoAccessors: Send + Sync {
     }
     fn set_current_phases(&self, phases: Vec<crate::todo_types::TodoPhase>);
     fn set_current_ask(&self, _ask: Option<crate::todo_types::TodoAsk>) {}
-    /// senpi \`ctx.sessionManager.getBranch()\` as the todo tool sees it; tool calls carry no session
-    /// branch here, so the extension snapshots it before each agent turn.
-    fn branch_entries(&self) -> Vec<serde_json::Value> {
+    /// The entries senpi `captureListAsk` reads from `ctx.sessionManager.getBranch()` when the todo
+    /// tool creates a list: a suffix of the live branch on which
+    /// [`crate::todo_storage::capture_list_ask`] returns what it returns on the whole branch (see
+    /// [`crate::todo_ask::list_ask_tail_stop`]).
+    fn list_ask_entries(&self) -> Vec<serde_json::Value> {
         Vec::new()
     }
     /// senpi `ctx.getSystemPromptOptions().surface`; a chat surface gets no handoff cue.
@@ -195,7 +197,7 @@ pub fn create_todo_tool(
                     || op == Some("append") && previous.iter().all(|phase| phase.tasks.is_empty());
                 let next_ask = if creates {
                     crate::todo_storage::capture_list_ask(
-                        &accessors.branch_entries(),
+                        &accessors.list_ask_entries(),
                         current_ask.as_ref(),
                     )
                     .or_else(|| current_ask.clone())

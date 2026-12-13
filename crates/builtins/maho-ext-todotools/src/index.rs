@@ -49,16 +49,20 @@ impl crate::tools_todo::TodoAccessors for NativeTodoAccessors {
             ask: self.get_current_ask(),
         }
     }
-    fn branch_entries(&self) -> Vec<Value> {
+    fn list_ask_entries(&self) -> Vec<Value> {
         let session = self
             .session
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // PERF-DIVERGENCE(senpi todotools/todo-ask.ts): `captureListAsk` scans the whole
+        // `getBranch()`; we read only the suffix back to the older of the newest todo state entry
+        // and the newest request, which yields the same ask.
         session
             .map(|session| {
                 session
-                    .get_branch()
+                    .get_branch_tail(0, &mut crate::todo_ask::list_ask_tail_stop())
+                    .1
                     .into_iter()
                     .map(|entry| entry.data)
                     .collect()
@@ -654,11 +658,59 @@ mod tests {
             .lock()
             .unwrap()
             .push(user_entry("m2", "Current request"));
-        let ask = crate::todo_storage::capture_list_ask(&accessors.branch_entries(), None).unwrap();
+        let ask =
+            crate::todo_storage::capture_list_ask(&accessors.list_ask_entries(), None).unwrap();
         // Then: the Ask anchors to the current request, not the previous one.
         assert_eq!(
             (ask.entry_id.as_str(), ask.text.as_str()),
             ("m2", "Current request")
+        );
+    }
+    #[test]
+    fn list_ask_entries_reach_back_to_a_request_older_than_the_newest_state() {
+        use crate::tools_todo::TodoAccessors;
+        // Given: a request, then two todo states and a tool reply with no newer request.
+        let state = |id: &str| {
+            session_entry(
+                id,
+                "custom",
+                serde_json::json!({"type":"custom","customType":crate::todo_types::TODO_STATE_ENTRY_TYPE,"data":{"schema":"v2","phases":[]}}),
+            )
+        };
+        let session = std::sync::Arc::new(LiveBranch(std::sync::Mutex::new(vec![
+            user_entry("m0", "Older request"),
+            state("t1"),
+            user_entry("m1", "Current request"),
+            state("t2"),
+            session_entry(
+                "a1",
+                "message",
+                serde_json::json!({"type":"message","id":"a1","message":{"role":"assistant","content":[]}}),
+            ),
+        ])));
+        let accessors = NativeTodoAccessors {
+            session: std::sync::Mutex::new(Some(session.clone())),
+            phases: Default::default(),
+            ask: Default::default(),
+            surface: Default::default(),
+            ui: Default::default(),
+            widget_sender: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        // When: the todo tool reads the entries for a new list.
+        let entries = accessors.list_ask_entries();
+        // Then: they start at the newest request and anchor the same ask as the whole branch.
+        assert_eq!(entries[0]["id"], "m1");
+        let whole = maho_ext_api::SessionManager::get_branch(session.as_ref())
+            .into_iter()
+            .map(|entry| entry.data)
+            .collect::<Vec<_>>();
+        let captured = |entries: &[Value]| {
+            crate::todo_ask::capture_list_ask(entries, 1).map(|ask| (ask.entry_id, ask.text))
+        };
+        assert_eq!(captured(&entries), captured(&whole));
+        assert_eq!(
+            captured(&entries),
+            Some(("m1".into(), "Current request".into()))
         );
     }
     #[test]
