@@ -2,7 +2,7 @@
 //!
 //! Consent lives in global settings as `providerRiskConsent.<provider>` (an ISO timestamp).
 use crate::settings_manager::{
-    get_settings_path, parse_settings_json, Settings, SettingsManager, SettingsScope,
+    Settings, SettingsManager, SettingsScope, get_settings_path, parse_settings_json,
 };
 use serde_json::Value;
 
