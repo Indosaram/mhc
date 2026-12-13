@@ -1266,6 +1266,53 @@ mod replay_boundary_tests {
     }
 
     #[test]
+    fn the_newest_compaction_entry_alone_decides_the_checkpoint() {
+        let entry = |value: &Value| maho_ext_api::SessionEntry {
+            id: value["id"].as_str().unwrap_or_default().to_owned(),
+            parent_id: value["parentId"].as_str().map(str::to_owned),
+            timestamp: value["timestamp"].as_str().unwrap_or_default().to_owned(),
+            kind: value["type"].as_str().unwrap_or_default().to_owned(),
+            data: value.clone(),
+        };
+        let remote = branch();
+        let mut local_after = remote.clone();
+        local_after.push(json!({"type":"compaction","id":"e","parentId":"d","timestamp":"1970-01-01T00:00:00.000Z","summary":"local","firstKeptEntryId":"d","tokensBefore":5}));
+        let mut remote_after_local = local_after.clone();
+        remote_after_local.push(json!({"type":"message","id":"f","parentId":"e","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"x","timestamp":0}}));
+        remote_after_local.push(remote[2].clone());
+        let no_compaction: Vec<Value> = remote
+            .iter()
+            .filter(|value| value["type"] != "compaction")
+            .cloned()
+            .collect();
+        for (values, expected) in [
+            (remote, true),
+            (local_after, false),
+            (remote_after_local, true),
+            (no_compaction, false),
+            (Vec::new(), false),
+        ] {
+            let entries: Vec<_> = values.iter().map(entry).collect();
+            let newest = entries
+                .iter()
+                .rev()
+                .find(|entry| entry.kind == "compaction")
+                .cloned();
+            let branch_values: Vec<Value> = entries
+                .into_iter()
+                .map(crate::speculative::branch_entry_value)
+                .collect();
+            assert_eq!(has_remote_compaction_checkpoint(&branch_values), expected);
+            assert_eq!(
+                newest.is_some_and(|newest| has_remote_compaction_checkpoint(&[
+                    crate::speculative::branch_entry_value(newest)
+                ])),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn only_a_remote_latest_compaction_is_a_checkpoint() {
         let mut branch = branch();
         assert!(has_remote_compaction_checkpoint(&branch));

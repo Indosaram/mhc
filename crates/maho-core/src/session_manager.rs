@@ -3769,6 +3769,14 @@ impl SessionManager {
     /// way `current_branch()` does, without materializing anything: `type`, `id`, `parentId` and
     /// `role` are short strings that are never externalized.
     pub fn latest_branch_entry_id_by_type(&self, kind: &str, role: Option<&str>) -> Option<String> {
+        self.latest_branch_entry_by_type(kind, role)?
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    /// The resident entry `latest_branch_entry_id_by_type` reads its id from.
+    fn latest_branch_entry_by_type(&self, kind: &str, role: Option<&str>) -> Option<&Value> {
         let mut current = self
             .leaf_id
             .as_deref()
@@ -3784,7 +3792,7 @@ impl SessionManager {
                         == Some(role)
                 })
             {
-                return entry.get("id").and_then(Value::as_str).map(str::to_owned);
+                return Some(entry);
             }
             current = entry
                 .get("parentId")
@@ -3793,6 +3801,22 @@ impl SessionManager {
                 .and_then(|order| self.file_entries.get(*order));
         }
         None
+    }
+
+    /// The newest entry of `current_branch()` whose `type` is `kind`, materializing only that
+    /// entry: the walk of `latest_current_branch_entry_id`, with the same fallback to the
+    /// materialized branch when the leaf is not indexed.
+    pub fn latest_current_branch_entry_of_type(&self, kind: &str) -> Option<Value> {
+        let leaf = self.leaf_id.as_deref()?;
+        if self.entry_order(leaf).is_none() {
+            return self
+                .current_branch()
+                .into_iter()
+                .rev()
+                .find(|entry| entry["type"] == kind);
+        }
+        self.latest_branch_entry_by_type(kind, None)
+            .map(|entry| self.materialize_entry(entry))
     }
 
     /// `latest_branch_entry_id_by_type`, falling back to the materialized `current_branch()` when
@@ -5161,6 +5185,60 @@ mod tests {
                 expected(kind, role)
             );
         }
+    }
+
+    #[test]
+    fn latest_current_branch_entry_of_type_matches_the_branch_lookup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let check = |manager: &SessionManager| {
+            for kind in ["compaction", "message", "label"] {
+                let expected = manager
+                    .current_branch()
+                    .into_iter()
+                    .rev()
+                    .find(|entry| entry["type"] == kind);
+                assert_eq!(
+                    manager.latest_current_branch_entry_of_type(kind),
+                    expected,
+                    "kind {kind}"
+                );
+            }
+        };
+        check(&manager);
+        let user = manager.append_message(
+            json!({ "role": "user", "content": "x".repeat(64 * 1024), "timestamp": 1 }),
+        );
+        let user_id = user["id"].as_str().expect("id").to_owned();
+        manager.append_message(json!({ "role": "assistant", "content": [{ "type": "text", "text": "y".repeat(64 * 1024) }], "stopReason": "stop", "timestamp": 2 }));
+        check(&manager);
+        let compaction = manager.append_compaction(
+            &"s".repeat(64 * 1024),
+            &user_id,
+            10,
+            Some(json!({ "files": ["z".repeat(64 * 1024)] })),
+            None,
+            None,
+        );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 3 }));
+        check(&manager);
+        // The returned entry's spilled strings are read back from their blobs.
+        manager.resident_store.spill_resident();
+        check(&manager);
+        assert_eq!(
+            manager
+                .latest_current_branch_entry_of_type("compaction")
+                .map(|entry| entry["id"].clone()),
+            Some(compaction["id"].clone())
+        );
+        // A leaf moved back before the compaction no longer sees it.
+        manager.set_leaf(Some(&user_id)).expect("leaf");
+        check(&manager);
+        assert_eq!(
+            manager.latest_current_branch_entry_of_type("compaction"),
+            None
+        );
     }
 
     #[test]

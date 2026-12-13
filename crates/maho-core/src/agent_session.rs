@@ -2111,6 +2111,12 @@ impl maho_ext_api::SessionManager for ExtensionSessionManagerView {
             },
         )
     }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        let inner = self.session.upgrade()?;
+        AgentSession { inner }
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
+    }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         if let Some(inner) = self.session.upgrade() {
             AgentSession { inner }
@@ -4373,6 +4379,11 @@ impl maho_ext_api::SessionManager for SessionContextManager {
                 tail.into_iter().map(session_entry_from_value).collect(),
             )
         })
+    }
+    fn get_latest_branch_entry_of_kind(&self, kind: &str) -> Option<maho_ext_api::SessionEntry> {
+        self.session
+            .with_session_manager(|manager| manager.latest_current_branch_entry_of_type(kind))
+            .map(session_entry_from_value)
     }
     fn visit_branch_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
         self.session

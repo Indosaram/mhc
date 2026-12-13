@@ -539,18 +539,48 @@ pub fn convert_agent_messages_for_transport(
     }
     // Same projection and failed-turn filter as the JSON `convert_to_llm` (the bash text, the
     // summary wrappers and the custom content are built from the same fields).
-    let mut converted = maho_agent::harness::messages::convert_to_llm(messages);
-    // A non-finite cost serializes as null and fails to deserialize, which sent the whole JSON
-    // conversion to this projection without the image policy.
-    if converted.iter().any(has_non_finite_usage_cost) {
-        return converted;
-    }
-    converted.iter_mut().for_each(normalize_as_json_round_trip);
+    let mut converted = match normalize_as_json_round_trips(
+        maho_agent::harness::messages::convert_to_llm(messages),
+    ) {
+        Ok(converted) => converted,
+        // A non-finite cost serializes as null and fails to deserialize, which sent the whole
+        // JSON conversion to this projection without the image policy.
+        Err(converted) => return converted,
+    };
     if options.block_images {
         block_typed_images(&mut converted);
         return converted;
     }
     elide_old_typed_images(converted, &options.elide)
+}
+
+/// `convert_to_llm` over each message's JSON followed by deserializing each result, computed on the
+/// typed messages: the projection and failed-turn filter of `convert_agent_messages_for_transport`
+/// without its image policy. `None` where the two are not proven equal: a hand-built custom message
+/// whose `role` names another kind, or a kept message with a non-finite cost (whose JSON fails to
+/// deserialize).
+// PERF-DIVERGENCE(senpi compaction context-pipeline.ts): upstream converts the message objects in place; the port serialized every agent message and deserialized each converted one on every context event, and now converts the typed messages where that is proven equal.
+pub fn convert_agent_messages_to_llm(messages: &[AgentMessage]) -> Option<Vec<Message>> {
+    if messages.iter().any(has_non_canonical_custom_role) {
+        return None;
+    }
+    normalize_as_json_round_trips(maho_agent::harness::messages::convert_to_llm_ref(messages)).ok()
+}
+
+/// `serde_json::from_value(serde_json::to_value(message))` for each provider message, without the
+/// round trip; `None` when a message has a non-finite cost, whose JSON fails to deserialize.
+pub fn round_trip_messages_through_json(messages: Vec<Message>) -> Option<Vec<Message>> {
+    normalize_as_json_round_trips(messages).ok()
+}
+
+/// `Ok` with what a JSON round trip reads back for each message, or `Err` with the messages
+/// untouched when one has a non-finite cost (the round trip fails to deserialize it).
+fn normalize_as_json_round_trips(mut messages: Vec<Message>) -> Result<Vec<Message>, Vec<Message>> {
+    if messages.iter().any(has_non_finite_usage_cost) {
+        return Err(messages);
+    }
+    messages.iter_mut().for_each(normalize_as_json_round_trip);
+    Ok(messages)
 }
 
 /// The JSON round trip the transport conversion ran before it was typed; kept for the hand-built
@@ -1338,5 +1368,71 @@ mod tests {
             &typed[..],
             [Message::User(UserMessage { content: UserContent::Text(text), .. })] if text == "x"
         ));
+    }
+
+    /// The conversion the compaction context hook ran: each agent message to JSON, `convert_to_llm`,
+    /// each result deserialized.
+    fn convert_to_llm_via_json(
+        transcript: &[AgentMessage],
+    ) -> Result<Vec<Message>, serde_json::Error> {
+        let values = transcript
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        convert_to_llm(values)
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect()
+    }
+
+    fn round_trip_each(messages: &[Message]) -> Result<Vec<Message>, serde_json::Error> {
+        messages
+            .iter()
+            .map(|message| serde_json::from_value(serde_json::to_value(message)?))
+            .collect()
+    }
+
+    #[test]
+    fn typed_llm_conversion_matches_the_json_conversion() {
+        let transcript = transport_transcript();
+        let typed = convert_agent_messages_to_llm(&transcript).expect("proven equal");
+        assert_eq!(typed, convert_to_llm_via_json(&transcript).expect("json"));
+        assert_eq!(typed.len(), transcript.len() - 3);
+        let projected = maho_agent::harness::messages::convert_to_llm_ref(&transcript);
+        assert_eq!(
+            round_trip_messages_through_json(projected.clone()),
+            Some(round_trip_each(&projected).expect("round trip"))
+        );
+        // A non-finite cost on a dropped failed turn never reaches the deserializer.
+        let mut transcript = transport_transcript();
+        assistant_mut(&mut transcript[9]).usage.cost.total = f64::NAN;
+        assert_eq!(
+            convert_agent_messages_to_llm(&transcript),
+            Some(convert_to_llm_via_json(&transcript).expect("json"))
+        );
+    }
+
+    #[test]
+    fn typed_llm_conversion_declines_what_the_json_conversion_does_differently() {
+        // A kept turn whose cost cannot cross JSON fails the JSON conversion.
+        let mut transcript = transport_transcript();
+        assistant_mut(&mut transcript[5]).usage.cost.total = f64::NAN;
+        assert_eq!(convert_agent_messages_to_llm(&transcript), None);
+        assert!(convert_to_llm_via_json(&transcript).is_err());
+        let projected = maho_agent::harness::messages::convert_to_llm_ref(&transcript);
+        assert_eq!(round_trip_messages_through_json(projected.clone()), None);
+        assert!(round_trip_each(&projected).is_err());
+        // A hand-built custom message whose role names another kind.
+        let transcript = vec![AgentMessage::Custom(CustomAgentMessage::Custom(
+            maho_agent::harness::messages::CustomMessage {
+                role: "user".to_owned(),
+                custom_type: "t".to_owned(),
+                content: maho_agent::harness::messages::CustomMessageContent::Text("x".to_owned()),
+                display: false,
+                details: None,
+                timestamp: 1,
+            },
+        ))];
+        assert_eq!(convert_agent_messages_to_llm(&transcript), None);
     }
 }

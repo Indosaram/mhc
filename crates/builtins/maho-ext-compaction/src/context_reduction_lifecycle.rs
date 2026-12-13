@@ -19,7 +19,10 @@ use maho_ext_api::{
     ExtensionEvent, ExtensionFailure, ExtensionHandlerOptions,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 /// What the lifecycle reads from the extension's compaction state for one context event.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,6 +53,39 @@ pub struct ContextReductionLifecycleOptions {
     /// `before_provider_request` payload rewrite. senpi carries it on the converted input items as
     /// non-enumerable metadata; a typed `AgentMessage` cannot, so it travels beside the request.
     pub replay_boundary: Arc<Mutex<Option<OpenAiRemoteReplayBoundary>>>,
+}
+
+/// The last context-overhead estimate and the system prompt and tool JSON it was made from.
+struct OverheadMemo {
+    system_prompt: String,
+    tools: String,
+    tokens: u64,
+}
+
+/// `estimate_total_tokens` of the user message holding the system prompt and the tool JSON,
+/// reused while both are unchanged.
+// PERF-DIVERGENCE(senpi compaction context-reduction-lifecycle.ts): upstream estimates the overhead text on every context event; the port keeps the last estimate and reuses it while the system prompt and the serialized tools are equal, since the estimate is a function of that text.
+fn overhead_tokens(
+    memo: &Mutex<Option<OverheadMemo>>,
+    system_prompt: String,
+    tools: String,
+) -> u64 {
+    let mut memo = memo.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(last) = memo.as_ref()
+        && last.system_prompt == system_prompt
+        && last.tools == tools
+    {
+        return last.tokens;
+    }
+    let tokens = estimate_total_tokens(&[
+        json!({"role":"user","content":format!("{system_prompt}\n{tools}"),"timestamp":0}),
+    ]);
+    *memo = Some(OverheadMemo {
+        system_prompt,
+        tools,
+        tokens,
+    });
+    tokens
 }
 
 #[derive(Default)]
@@ -121,6 +157,7 @@ fn context_handler(
     api: &ExtensionApi,
     handoff: &ReductionHandoff,
     inner: &Mutex<Inner>,
+    overhead: &Mutex<Option<OverheadMemo>>,
     options: &ContextReductionLifecycleOptions,
     event: &ExtensionEvent,
     context: &ExtensionContext,
@@ -164,14 +201,10 @@ fn context_handler(
     );
     let settings = extension_wiring::live_settings(context)?;
     let policy = (options.get_policy)(context)?;
-    let overhead_text = format!(
-        "{}\n{}",
-        context.get_system_prompt(),
-        serde_json::to_string(&(options.get_tools)())
-            .map_err(|error| ExtensionFailure::new(error.to_string()))?
-    );
-    let overhead_tokens =
-        estimate_total_tokens(&[json!({"role":"user","content":overhead_text,"timestamp":0})]);
+    let system_prompt = context.get_system_prompt();
+    let tools = serde_json::to_string(&(options.get_tools)())
+        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+    let overhead_tokens = overhead_tokens(overhead, system_prompt, tools);
     let prompt_window = extension_wiring::get_prompt_context_window(
         window as f64,
         context.model.as_ref().map(|model| model.max_tokens as f64),
@@ -201,16 +234,20 @@ fn context_handler(
         .map(serde_json::to_value)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+    // The same provider messages as converting `raw`, without the JSON round trip, where proven.
+    let typed = maho_core::messages::convert_agent_messages_to_llm(messages);
     let native = openai_remote_model::is_openai_remote_compaction_model(context.model.as_ref());
-    // Only the provider-native replay boundary reads the branch; skip the full branch copy otherwise.
-    let (branch_entries, request_tools) = if native {
-        (
-            speculative::branch_values(context),
-            (options.get_request_tools)(),
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    // Only the provider-native replay boundary reads the branch, and only once its newest compaction
+    // is a remote checkpoint: without one it marks nothing and never reads the request tools.
+    let (branch_entries, request_tools) =
+        if native && speculative::has_remote_compaction_checkpoint_on_branch(context) {
+            (
+                speculative::branch_values(context),
+                (options.get_request_tools)(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
     let mut live_latch = options
         .emergency_prune_latch
         .lock()
@@ -222,7 +259,8 @@ fn context_handler(
         &mut scratch_latch
     };
     let output = build_compaction_context(CompactionContextInput {
-        messages: &raw,
+        messages: Cow::Owned(raw),
+        typed_messages: typed,
         entry_ids,
         model: context.model.as_ref(),
         branch_entries: &branch_entries,
@@ -380,10 +418,13 @@ pub fn register_context_reduction_lifecycle(
     }
     let options = Arc::new(options);
     let inner = Arc::clone(&lifecycle.inner);
+    let overhead = Arc::new(Mutex::new(None));
     api.on_with_options(
         EventKind::Context,
         Arc::new(move |event, context| {
-            let result = context_handler(&live_api, &handoff, &inner, &options, event, context);
+            let result = context_handler(
+                &live_api, &handoff, &inner, &overhead, &options, event, context,
+            );
             Box::pin(async move { result })
         }),
         ExtensionHandlerOptions {

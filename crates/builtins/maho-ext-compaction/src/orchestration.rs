@@ -156,14 +156,24 @@ pub fn admit_context_tool_results(messages: &[Value], window: u64, enabled: bool
 }
 /// [`admit_context_tool_results`] over an owned history, so the disabled path returns it uncopied.
 pub(crate) fn admit_owned_context_tool_results(
-    mut output: Vec<Value>,
+    output: Vec<Value>,
     window: u64,
     enabled: bool,
 ) -> Vec<Value> {
+    admit_owned_context_tool_results_tracked(output, window, enabled).0
+}
+/// [`admit_owned_context_tool_results`] plus the ascending indices of the tool results it
+/// rewrote. Admission only ever rewrites a tool result's `content`.
+pub(crate) fn admit_owned_context_tool_results_tracked(
+    mut output: Vec<Value>,
+    window: u64,
+    enabled: bool,
+) -> (Vec<Value>, Vec<usize>) {
     if !enabled {
-        return output;
+        return (output, Vec::new());
     }
-    for message in &mut output {
+    let mut changed = Vec::new();
+    for (index, message) in output.iter_mut().enumerate() {
         if message.get("role").and_then(Value::as_str) != Some("toolResult") {
             continue;
         }
@@ -171,6 +181,7 @@ pub(crate) fn admit_owned_context_tool_results(
             let admitted = admit_tool_result(text, window);
             if admitted.projected {
                 message["content"] = json!([{"type":"text","text":admitted.text}]);
+                changed.push(index);
             }
             continue;
         }
@@ -219,8 +230,11 @@ pub(crate) fn admit_owned_context_tool_results(
             remaining_budget -= estimate_tokens(&json!({"role":"user","content":admitted.text}));
             if admitted.projected {
                 part["text"] = json!(admitted.text);
+                if changed.last() != Some(&index) {
+                    changed.push(index);
+                }
             }
         }
     }
-    output
+    (output, changed)
 }
