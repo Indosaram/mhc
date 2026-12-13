@@ -3938,13 +3938,29 @@ impl SessionManager {
         kinds: &[&str],
     ) -> Option<Vec<Value>> {
         let path = self.resident_path_refs(None);
+        let position = |path: &[&Value], id: &str| {
+            path.iter()
+                .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+        };
         let start = match after_id {
             None => 0,
-            Some(id) => {
-                path.iter()
-                    .position(|entry| entry.get("id").and_then(Value::as_str) == Some(id))?
-                    + 1
-            }
+            Some(id) => match position(&path[..], id) {
+                Some(index) => index + 1,
+                // Not on the walked path: answer from `branch(None)` itself, so a trimmed mirror
+                // or an index that disagrees with it can never hide an entry it would return.
+                None => {
+                    let branch = self.branch(None);
+                    let refs: Vec<&Value> = branch.iter().collect();
+                    let start = position(&refs[..], id)? + 1;
+                    return Some(
+                        branch
+                            .into_iter()
+                            .skip(start)
+                            .filter(|entry| kinds.contains(&entry_type(entry)))
+                            .collect(),
+                    );
+                }
+            },
         };
         Some(
             self.materialize_refs(
@@ -6678,6 +6694,53 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    #[test]
+    fn latest_branch_after_of_types_matches_the_branch_on_a_trimmed_mirror() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        let old =
+            manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let old_id = old["id"].as_str().expect("old id").to_owned();
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 2 }));
+        let kept_id = kept["id"].as_str().expect("kept id").to_owned();
+        manager.append_compaction("digest", &kept_id, 10, None, None, None);
+        manager.append_custom(
+            "goal-continuation-stopped",
+            Some(json!({ "reason": "stopped", "at": 3 })),
+        );
+        assert!(manager.mirror_trimmed, "compaction trims the resident mirror");
+        // The reference: filter `branch(None)` after the start id, `None` when it is not on it.
+        let expected = |after: &str| -> Option<Vec<Value>> {
+            let branch = manager.branch(None);
+            let start = branch.iter().position(|entry| entry["id"] == after)? + 1;
+            Some(
+                branch[start..]
+                    .iter()
+                    .filter(|entry| entry["type"] == "custom")
+                    .cloned()
+                    .collect(),
+            )
+        };
+        for after in [old_id.as_str(), kept_id.as_str()] {
+            assert_eq!(
+                manager.latest_branch_after_of_types(Some(after), &["custom"]),
+                expected(after),
+                "start {after}"
+            );
+        }
+        assert_eq!(
+            manager
+                .latest_branch_after_of_types(Some(&kept_id), &["custom"])
+                .map(|entries| entries.len()),
+            Some(1)
+        );
     }
 
     #[test]
