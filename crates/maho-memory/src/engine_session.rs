@@ -90,19 +90,97 @@ pub fn entries_of(ctx: &ExtensionContext) -> Vec<Value> {
     ctx.session_manager
         .get_entries()
         .into_iter()
-        .map(|entry| {
-            let mut data = entry.data;
-            if let Some(object) = data.as_object_mut() {
-                object
-                    .entry("type")
-                    .or_insert_with(|| Value::String(entry.kind.clone()));
-                object
-                    .entry("id")
-                    .or_insert_with(|| Value::String(entry.id.clone()));
-            }
-            data
-        })
+        .map(entry_value)
         .collect()
+}
+
+/// One session entry as `entries_of` gives it: its JSON value with its `type` and `id`.
+pub fn entry_value(entry: maho_ext_api::SessionEntry) -> Value {
+    let mut data = entry.data;
+    if let Some(object) = data.as_object_mut() {
+        object
+            .entry("type")
+            .or_insert_with(|| Value::String(entry.kind.clone()));
+        object
+            .entry("id")
+            .or_insert_with(|| Value::String(entry.id.clone()));
+    }
+    data
+}
+
+/// A test session whose `for_each_entry_where` gives `keep` each entry's resident form, in which
+/// every string of 64 bytes or more is a resident token, so a filter that reads more than the short
+/// identifying fields changes the result. `get_entries` is the whole history (every branch).
+#[cfg(test)]
+pub(crate) struct ResidentHistory(pub(crate) Vec<Value>);
+
+#[cfg(test)]
+impl ResidentHistory {
+    fn resident(value: &Value) -> Value {
+        match value {
+            Value::String(text) if text.len() >= 64 => Value::String(format!(
+                "{}{}",
+                maho_ext_api::RESIDENT_STRING_PREFIX,
+                text.len()
+            )),
+            Value::Array(items) => Value::Array(items.iter().map(Self::resident).collect()),
+            Value::Object(object) => Value::Object(
+                object
+                    .iter()
+                    .map(|(key, item)| (key.clone(), Self::resident(item)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn entry(value: &Value) -> maho_ext_api::SessionEntry {
+        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+        maho_ext_api::SessionEntry {
+            id: text("id").unwrap_or_default(),
+            parent_id: text("parentId"),
+            timestamp: text("timestamp").unwrap_or_default(),
+            kind: text("type").unwrap_or_default(),
+            data: value.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl maho_ext_api::ToolSessionManager for ResidentHistory {
+    fn session_id(&self) -> &str {
+        "s1"
+    }
+    fn session_file(&self) -> Option<&Path> {
+        None
+    }
+}
+
+#[cfg(test)]
+impl maho_ext_api::SessionManager for ResidentHistory {
+    fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.0.iter().map(Self::entry).collect()
+    }
+    fn for_each_entry_where(
+        &self,
+        keep: &maho_ext_api::SessionEntryFilter<'_>,
+        visit: &mut dyn FnMut(maho_ext_api::SessionEntry),
+    ) {
+        for value in &self.0 {
+            if keep(&Self::resident(value)) {
+                visit(Self::entry(value));
+            }
+        }
+    }
+    fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+        self.get_entries()
+    }
+    fn get_leaf_id(&self) -> Option<String> {
+        None
+    }
+    fn get_session_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The session history of one `agent_settled`: read on first use, then shared by the facts,
@@ -420,11 +498,11 @@ impl Engine {
             return;
         }
         let session = ctx.session_manager.session_id();
-        // The session's entries are only needed to restore a resumed count, once.
+        // Only a resumed count is read from the session, once: its newest persisted entry.
         let entries = if self.save_reminder.restored(session) {
             Vec::new()
         } else {
-            entries_of(ctx)
+            crate::save_reminder::persisted_count(ctx.session_manager.as_ref(), session)
         };
         self.save_reminder
             .on_input(session, &entries, input_id, from_person);

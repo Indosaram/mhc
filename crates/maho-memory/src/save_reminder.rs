@@ -8,6 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
+use maho_ext_api::SessionManager;
 use serde_json::{Value, json};
 
 use crate::engine::{EngineConfig, MemoryStore};
@@ -20,6 +21,30 @@ pub const SESSION_TRAILER: &str = "Memory-Session";
 pub const TURN_TRAILER: &str = "Memory-Turn";
 
 const LOG_SCAN: &str = "300";
+
+/// The history `Counter::restore` reads for `session`, cut to the entry it picks: the newest
+/// `ACCEPTED_TURNS_ENTRY` entry (of any entry type, every branch) whose `data.sessionId` is
+/// `session`, or none.
+// PERF-DIVERGENCE(memory-surface.md §7): the first input of a session copied the whole history
+// (`get_entries`); `keep` passes only entries of that custom type, so only they are materialized.
+pub fn persisted_count(sessions: &dyn SessionManager, session: &str) -> Vec<Value> {
+    let mut newest = None;
+    sessions.for_each_entry_where(
+        // A resident `customType` token stands for a string of 32 KiB or more, never this type.
+        &|entry| entry.get("customType").and_then(Value::as_str) == Some(ACCEPTED_TURNS_ENTRY),
+        &mut |entry| {
+            if entry
+                .data
+                .pointer("/data/sessionId")
+                .and_then(Value::as_str)
+                == Some(session)
+            {
+                newest = Some(entry.data);
+            }
+        },
+    );
+    newest.into_iter().collect()
+}
 
 #[derive(Debug, Default)]
 struct Counter {
@@ -284,6 +309,48 @@ mod tests {
         assert_eq!(persisted["priorUserTurns"], 10);
         assert_eq!(persisted["sessionId"], "s1");
         assert!(reminder.due_line("s1", &entries, &store, &config).is_some());
+    }
+
+    #[test]
+    fn the_persisted_count_restores_what_the_whole_history_restores() {
+        let accepted = |kind: &str, session: &str, turns: u64| {
+            json!({"type": kind, "customType": ACCEPTED_TURNS_ENTRY, "data": {"version": 1,
+                "sessionId": session, "priorUserTurns": turns, "sessionBaselineTurns": 2,
+                "note": "x".repeat(100)}})
+        };
+        let message =
+            || json!({"type": "message", "message": {"role": "user", "content": "y".repeat(100)}});
+        let histories = [
+            Vec::new(),
+            vec![message(), accepted("custom", "s2", 4)],
+            vec![
+                accepted("custom", "s1", 3),
+                message(),
+                accepted("custom", "s2", 8),
+                accepted("custom", "s1", 5),
+                accepted("custom", "s2", 9),
+            ],
+            vec![
+                accepted("custom", "s1", 3),
+                accepted("custom_message", "s1", 7),
+            ],
+        ];
+        for history in histories {
+            let session = crate::engine_session::ResidentHistory(history);
+            let all: Vec<Value> = session
+                .get_entries()
+                .into_iter()
+                .map(crate::engine_session::entry_value)
+                .collect();
+            let old = SaveReminder::new();
+            old.on_input("s1", &all, "i1", true);
+            let new = SaveReminder::new();
+            new.on_input("s1", &persisted_count(&session, "s1"), "i1", true);
+            assert_eq!(
+                new.on_disposition("s1", "i1", true),
+                old.on_disposition("s1", "i1", true)
+            );
+        }
     }
 
     #[test]
