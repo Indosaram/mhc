@@ -37,6 +37,26 @@ async fn empty_file_and_missing_file_do_not_pass() {
     assert!(!probe(&dir.path().join("absent")).await);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_passed_the_probe_is_not_run_again() {
+    use maho_ast_grep::resolve::probe;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runs = dir.path().join("runs");
+    let program = dir.path().join("ast-grep");
+    let text = format!(
+        "#!/bin/sh\necho run >> '{}'\necho 'ast-grep 0.0.0-fake'\n",
+        runs.display()
+    );
+    std::fs::write(&program, text).expect("write");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(probe(&program).await);
+    assert!(probe(&program).await);
+    let log = std::fs::read_to_string(&runs).expect("runs log");
+    assert_eq!(log.lines().count(), 1);
+}
+
 #[test]
 fn managed_install_comes_before_path_and_brew_comes_last() {
     use maho_ast_grep::resolve::Toolchain;
