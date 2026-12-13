@@ -2,7 +2,7 @@
 //!
 //! Consent lives in global settings as `providerRiskConsent.<provider>` (an ISO timestamp).
 use crate::settings_manager::{
-    Settings, SettingsManager, SettingsScope, get_settings_path, parse_settings_json,
+    get_settings_path, parse_settings_json, Settings, SettingsManager, SettingsScope,
 };
 use serde_json::Value;
 
@@ -77,11 +77,12 @@ pub fn consent_recorded(settings: &SettingsManager, provider: &str) -> bool {
     consent_in(settings.get_global(), provider)
 }
 
+/// A settings file's modification time and length, with what it parsed to.
+type StampedSettings = (std::time::SystemTime, u64, Option<Settings>);
+
 /// Parsed global settings per settings path with the file stamp they were read at.
 static GLOBAL_SETTINGS: std::sync::LazyLock<
-    std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::SystemTime, u64, Option<Settings>)>,
-    >,
+    std::sync::Mutex<std::collections::HashMap<String, StampedSettings>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// Runs `check` against the global settings file under `agent_dir`. The file is read and parsed

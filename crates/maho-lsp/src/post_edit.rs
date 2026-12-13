@@ -91,8 +91,11 @@ impl PostMutationHook for LspDiagnosticsHook {
             // PERF-DIVERGENCE(pi-lsp-client src/lsp/post-edit-diagnostics.ts): checks one file at
             // a time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and appends
             // the blocks in file order.
-            let reports: Vec<_> = stream::iter(&mutation.files)
-                .map(move |file| async move {
+            // Indexed rather than borrowed items: a closure over `&String` is not general enough
+            // over lifetimes for the `Send` bound of the boxed hook future.
+            let reports: Vec<_> = stream::iter(0..mutation.files.len())
+                .map(move |index| async move {
+                    let file = &mutation.files[index];
                     let report = self
                         .tools
                         .diagnostics(&mutation.cwd, file, Some("error"))

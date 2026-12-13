@@ -302,8 +302,8 @@ impl LspTools {
         // PERF-DIVERGENCE(pi-lsp-client src/lsp/directory-diagnostics.ts): asks one file at a
         // time; this port keeps up to DIAGNOSTICS_CONCURRENCY files in flight and reads the
         // outcomes back in file order.
-        let outcomes: Vec<_> = stream::iter(&files)
-            .map(|file| client.diagnostics(file))
+        let outcomes: Vec<_> = stream::iter(0..files.len())
+            .map(|index| client.diagnostics(&files[index]))
             .buffered(DIAGNOSTICS_CONCURRENCY)
             .collect()
             .await;

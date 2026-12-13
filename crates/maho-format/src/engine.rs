@@ -351,11 +351,11 @@ impl FormatEngine {
                 None => lanes.push((lane, vec![index])),
             }
         }
-        let mut outcomes: Vec<(usize, RunOutcome)> = stream::iter(&lanes)
-            .map(|(_, members)| {
+        let mut outcomes: Vec<(usize, RunOutcome)> = stream::iter(0..lanes.len())
+            .map(|lane| {
                 self.format_lane(
                     &jobs,
-                    members,
+                    &lanes[lane].1,
                     &cwd,
                     settings.timeout,
                     request.project_trusted,
