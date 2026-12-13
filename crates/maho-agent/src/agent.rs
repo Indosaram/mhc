@@ -596,6 +596,13 @@ impl Agent {
         read(state.messages())
     }
 
+    /// `with_messages` plus the transcript's revision, read under the same lock, for a caller that
+    /// later commits a derived transcript through `set_messages_if_unchanged`.
+    pub fn with_messages_at_revision<T>(&self, read: impl FnOnce(&[AgentMessage], u64) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.messages(), state.messages_revision())
+    }
+
     /// `state.messages.length > 0` without cloning the transcript.
     pub fn has_messages(&self) -> bool {
         !lock(&self.inner.state).messages().is_empty()
@@ -683,6 +690,17 @@ impl Agent {
     /// Assign `state.messages`, copying the provided top-level array.
     pub fn set_messages(&self, messages: Vec<AgentMessage>) {
         lock(&self.inner.state).set_messages(messages);
+    }
+
+    /// Assign `state.messages` only when nothing assigned or appended a message since `revision`
+    /// (from `with_messages_at_revision`); returns whether it did.
+    pub fn set_messages_if_unchanged(&self, revision: u64, messages: Vec<AgentMessage>) -> bool {
+        let mut state = lock(&self.inner.state);
+        if state.messages_revision() != revision {
+            return false;
+        }
+        state.set_messages(messages);
+        true
     }
 
     pub fn set_system_prompt(&self, system_prompt: impl Into<String>) {
@@ -2112,5 +2130,21 @@ mod queue_ownership_tests {
         assert!(!(give_back.restorable)());
         assert!(!(give_back.restore)());
         assert!(!agent.has_queued_messages());
+    }
+
+    #[test]
+    fn a_transcript_commit_is_refused_once_the_transcript_moved() {
+        let agent = Agent::new(options());
+        let first = agent.normalize_prompt_input(AgentPromptInput::text("first"));
+        let derived = agent.normalize_prompt_input(AgentPromptInput::text("derived"));
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        // Any assignment between the read and the commit invalidates the read revision.
+        agent.set_messages(first.clone());
+        assert!(!agent.set_messages_if_unchanged(revision, derived.clone()));
+        assert_eq!(agent.state().messages(), first.as_slice());
+        // A commit against the current revision lands.
+        let revision = agent.with_messages_at_revision(|_, revision| revision);
+        assert!(agent.set_messages_if_unchanged(revision, derived.clone()));
+        assert_eq!(agent.state().messages(), derived.as_slice());
     }
 }
