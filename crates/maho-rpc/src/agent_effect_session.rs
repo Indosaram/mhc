@@ -120,6 +120,11 @@ impl EffectSession for AgentEffectSession {
             .with_session_manager(|manager| manager.entries())
     }
 
+    fn entries_of_types(&self, kinds: &[&str]) -> Vec<Value> {
+        self.session
+            .with_session_manager(|manager| manager.entries_of_types(kinds))
+    }
+
     fn append_custom_entry(&self, custom_type: &str, data: Value) {
         let entry = self
             .session
@@ -360,6 +365,46 @@ mod tests {
             })
         );
         assert_eq!(narrow(&AgentSessionEvent::AgentSettled), None);
+    }
+
+    /// The typed read is `entries()` filtered by type, in order, over a live session.
+    #[cfg(unix)]
+    #[test]
+    fn typed_entries_are_the_filtered_whole_history() {
+        let session = crate::connection_handler::test_support::session();
+        session.with_session_manager_mut(|manager| {
+            manager.append_custom("rpc-effect", Some(json!({"effectId": "e1"})));
+            manager.append_message(json!({"role": "user", "content": "hi", "timestamp": 1}));
+            manager.append_model_change("anthropic", "claude", None, None);
+            manager.append_thinking_level_change("high", None);
+            manager.append_custom("client-admission", Some(json!({"n": 2})));
+        });
+        let effects = AgentEffectSession::new(session.clone(), "typed-entries".into());
+        let all = effects.entries();
+        for kinds in [
+            &["custom"][..],
+            &["custom", "model_change", "thinking_level_change"][..],
+            &["message"][..],
+            &[][..],
+        ] {
+            let expected: Vec<Value> = all
+                .iter()
+                .filter(|entry| {
+                    entry["type"]
+                        .as_str()
+                        .is_some_and(|kind| kinds.contains(&kind))
+                })
+                .cloned()
+                .collect();
+            assert_eq!(effects.entries_of_types(kinds), expected, "{kinds:?}");
+        }
+        assert!(effects.entries_of_types(&["custom"]).len() >= 2);
+        assert!(
+            effects
+                .entries_of_types(&["custom", "model_change", "thinking_level_change"])
+                .len()
+                >= 4
+        );
     }
 
     #[test]

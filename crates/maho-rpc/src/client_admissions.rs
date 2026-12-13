@@ -146,7 +146,9 @@ impl ClientAdmissions {
     fn new(session: Arc<dyn EffectSession>) -> Self {
         let durable_session_id = session.durable_session_id();
         let mut records = HashMap::new();
-        for entry in session.entries() {
+        // PERF-DIVERGENCE(client-admissions.ts): upstream scans `getEntries()`; only `custom` entries can
+        // hold an admission record, so this reads those, in the same order.
+        for entry in session.entries_of_types(&["custom"]) {
             if entry["type"] != "custom" || entry["customType"] != CLIENT_ADMISSION_ENTRY {
                 continue;
             }
