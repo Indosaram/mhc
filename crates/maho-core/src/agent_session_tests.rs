@@ -19994,12 +19994,13 @@ fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
     let mut outcomes = std::collections::BTreeSet::new();
     for trimmed in [false, true] {
         for markers in cases {
-            // None: nothing parked; a user-directed wake is not counted as parked; an engine wake is.
-            for (queued, parked) in [
-                (None, 0),
-                (Some("session-resumed"), 0),
-                (Some("goal-continuation"), 1),
-            ] {
+            // None: nothing parked; a queued custom message counts as parked exactly when its turn
+            // origin is the engine (nothing holds its source here).
+            for queued in [None, Some("session-resumed"), Some("goal-continuation")] {
+                let parked = usize::from(queued.is_some_and(|custom_type| {
+                    crate::input_origin::custom_turn_origin(custom_type)
+                        == crate::input_origin::InputOrigin::Engine
+                }));
                 let mut manager = if trimmed {
                     let mut manager = SessionManager::create(&dir, Some(&dir), None);
                     let old = manager.append_message(
