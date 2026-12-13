@@ -22770,55 +22770,7 @@ impl AgentSession {
     /// The branch has a compaction and no usable assistant usage after it, so every runtime
     /// message is estimated rather than trusting a usage from before the compaction.
     fn compacted_without_post_compaction_usage(&self) -> bool {
-        // Id-only walk first: only a compacted branch needs entries, and only from its latest
-        // compaction to the leaf; materializing the whole branch rehydrated every spilled tool result.
-        let compacted = self
-            .latest_current_branch_entry_id("compaction", None)
-            .is_some();
-        let branch = if compacted {
-            self.with_session_manager(|manager| {
-                manager
-                    .current_branch_tail(0, &mut |entry: &Value| {
-                        entry.get("type").and_then(Value::as_str) == Some("compaction")
-                    })
-                    .1
-            })
-        } else {
-            Vec::new()
-        };
-        if let Some(latest) = crate::session_manager::get_latest_compaction_entry(&branch) {
-            let compaction_index = branch
-                .iter()
-                .rposition(|entry| entry == &latest)
-                .unwrap_or(0);
-            let has_post_compaction_usage =
-                branch[compaction_index + 1..].iter().rev().any(|entry| {
-                    entry.get("type").and_then(Value::as_str) == Some("message")
-                        && entry
-                            .get("message")
-                            .and_then(|message| message.get("role"))
-                            .and_then(Value::as_str)
-                            == Some("assistant")
-                        && entry
-                            .get("message")
-                            .and_then(|message| {
-                                serde_json::from_value::<maho_ai::types::AssistantMessage>(
-                                    message.clone(),
-                                )
-                                .ok()
-                            })
-                            .is_some_and(|assistant| {
-                                !matches!(
-                                    assistant.stop_reason,
-                                    maho_ai::types::StopReason::Aborted
-                                        | maho_ai::types::StopReason::Error
-                                ) && crate::compaction::calculate_context_tokens(&assistant.usage)
-                                    > 0
-                            })
-                });
-            return !has_post_compaction_usage;
-        }
-        false
+        self.with_session_manager(branch_compacted_without_post_compaction_usage)
     }
 
     /// `runtime_messages()` as the JSON messages the compaction estimators read.
@@ -24757,6 +24709,105 @@ pub(crate) fn weak_provider_recovery_revision(
         Some(&inner.model_registry.auth_storage),
         provider,
     )
+}
+
+/// Whether a branch entry is an assistant message carrying usable usage: it deserializes as an
+/// `AssistantMessage` whose stop reason is neither aborted nor error and whose context tokens are
+/// above zero.
+fn is_usable_usage_assistant_entry(entry: &Value) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("message")
+        && entry
+            .get("message")
+            .and_then(|message| message.get("role"))
+            .and_then(Value::as_str)
+            == Some("assistant")
+        && entry
+            .get("message")
+            .and_then(|message| serde_json::from_value::<AssistantMessage>(message.clone()).ok())
+            .is_some_and(|assistant| {
+                !matches!(
+                    assistant.stop_reason,
+                    StopReason::Aborted | StopReason::Error
+                ) && crate::compaction::calculate_context_tokens(&assistant.usage) > 0
+            })
+}
+
+/// A necessary condition for `is_usable_usage_assistant_entry`, read from the resident entry
+/// without copying it: the same type, role, stop reason and usage tests on the `stopReason` and
+/// `usage` fields alone. A full `AssistantMessage` parse succeeds only when both required fields
+/// parse on their own, and neither holds a string the resident store externalizes (usage is all
+/// numbers and booleans; a stop reason long enough to be a token is no `StopReason` either way).
+fn may_be_usable_usage_assistant_entry(entry: &Value) -> bool {
+    let Some(message) = entry.get("message") else {
+        return false;
+    };
+    entry.get("type").and_then(Value::as_str) == Some("message")
+        && message.get("role").and_then(Value::as_str) == Some("assistant")
+        && message
+            .get("stopReason")
+            .and_then(|reason| <StopReason as serde::Deserialize>::deserialize(reason).ok())
+            .is_some_and(|reason| !matches!(reason, StopReason::Aborted | StopReason::Error))
+        && message
+            .get("usage")
+            .and_then(|usage| {
+                <maho_ai::types::Usage as serde::Deserialize>::deserialize(usage).ok()
+            })
+            .is_some_and(|usage| crate::compaction::calculate_context_tokens(&usage) > 0)
+}
+
+/// The current branch has a compaction and no usable assistant usage after its latest one, so
+/// every runtime message is estimated rather than trusting a usage from before the compaction.
+///
+/// Walks from the leaf by reference and stops at the first entry that decides: the latest
+/// compaction (true) or an assistant passing `is_usable_usage_assistant_entry` (false); only an
+/// assistant whose resident `stopReason` and `usage` already pass is materialized, to run the full
+/// check. A leaf the mirror does not index takes the materialized branch tail.
+// PERF-DIVERGENCE(senpi agent-session.ts getContextUsage): upstream filters its in-memory branch;
+// the port used to materialize and rehydrate every entry since the latest compaction under the
+// session manager lock on each footer cache miss, then clone each assistant message to parse it.
+fn branch_compacted_without_post_compaction_usage(manager: &SessionManager) -> bool {
+    let mut compacted_without_usage = false;
+    let walked = manager.walk_current_branch_from_leaf(&mut |entry| {
+        if entry.get("type").and_then(Value::as_str) == Some("compaction") {
+            compacted_without_usage = true;
+            return true;
+        }
+        may_be_usable_usage_assistant_entry(entry)
+            && is_usable_usage_assistant_entry(&manager.materialize_branch_entry(entry))
+    });
+    if walked {
+        return compacted_without_usage;
+    }
+    branch_compacted_without_post_compaction_usage_materialized(manager)
+}
+
+/// `branch_compacted_without_post_compaction_usage` over the materialized tail of `current_branch()`
+/// from its latest compaction to the leaf.
+fn branch_compacted_without_post_compaction_usage_materialized(manager: &SessionManager) -> bool {
+    // Id-only walk first: only a compacted branch needs entries, and only from its latest
+    // compaction to the leaf.
+    if manager
+        .latest_current_branch_entry_id("compaction", None)
+        .is_none()
+    {
+        return false;
+    }
+    let branch = manager
+        .current_branch_tail(0, &mut |entry: &Value| {
+            entry.get("type").and_then(Value::as_str) == Some("compaction")
+        })
+        .1;
+    if let Some(latest) = crate::session_manager::get_latest_compaction_entry(&branch) {
+        let compaction_index = branch
+            .iter()
+            .rposition(|entry| entry == &latest)
+            .unwrap_or(0);
+        return !branch[compaction_index + 1..]
+            .iter()
+            .rev()
+            .any(is_usable_usage_assistant_entry);
+    }
+    false
 }
 
 #[cfg(test)]
