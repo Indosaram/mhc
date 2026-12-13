@@ -27,6 +27,30 @@ pub fn called_ask_user(messages: &[maho_agent::types::AgentMessage]) -> bool {
         maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(message))=>message.content.iter().any(|part|matches!(part,maho_ai::types::ContentBlock::ToolCall(call) if matches!(call.name.as_str(),"ask_user_question"|"request_user_input"|"ask-user"))), _=>false,
     })
 }
+/// The suppression reasons `TodoOwedBackstop::after_agent_end` decides from the session and the
+/// ended turn alone, before it reads the todo state. When this returns `Some`, `after_agent_end`
+/// returns that reason without reading the branch it was given.
+pub fn suppressed_before_todo_state(
+    ctx: &ExtensionContext,
+    event: &AgentEndEvent,
+) -> Option<&'static str> {
+    if ctx.session_manager.is_child_session() {
+        Some("subagent")
+    } else if matches!(
+        ctx.mode,
+        maho_ext_api::ExtensionMode::Print | maho_ext_api::ExtensionMode::Json
+    ) {
+        Some("non-interactive")
+    } else if event.aborted || !crate::continuation::did_agent_end_cleanly(&event.messages) {
+        Some("not-clean")
+    } else if crate::last_assistant_message::last_assistant_message(&event.messages)
+        .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
+    {
+        Some("length")
+    } else {
+        None
+    }
+}
 #[derive(Default)]
 pub struct TodoOwedBackstop {
     reminders: usize,
@@ -48,6 +72,11 @@ impl TodoOwedBackstop {
     ) -> Result<String, ExtensionFailure> {
         let (event, branch) = end;
         let (pending, sources) = wake;
+        // These reasons return before any event or status, so deciding them first only skips the
+        // todo parse they never used.
+        if let Some(reason) = suppressed_before_todo_state(ctx, event) {
+            return Ok(reason.into());
+        }
         // PERF-DIVERGENCE(goal/todo-owed-backstop.ts): upstream reads the branch and copies every
         // entry; this port takes the branch the agent_end handler already read and parses the todo
         // state once for both the reminder text and the open tasks.
@@ -57,20 +86,7 @@ impl TodoOwedBackstop {
             state.ask.as_ref(),
         );
         let open = crate::todo_gate::open_task_contents(&state.phases);
-        let suppression = if ctx.session_manager.is_child_session() {
-            Some("subagent")
-        } else if matches!(
-            ctx.mode,
-            maho_ext_api::ExtensionMode::Print | maho_ext_api::ExtensionMode::Json
-        ) {
-            Some("non-interactive")
-        } else if event.aborted || !crate::continuation::did_agent_end_cleanly(&event.messages) {
-            Some("not-clean")
-        } else if crate::last_assistant_message::last_assistant_message(&event.messages)
-            .is_some_and(|message| message.stop_reason == maho_ai::types::StopReason::Length)
-        {
-            Some("length")
-        } else if open.is_empty() {
+        let suppression = if open.is_empty() {
             Some("no-open-tasks")
         } else if !sources.is_empty()
             || pending
