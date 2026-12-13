@@ -6,8 +6,10 @@
 //! blob directory, and otherwise leaves the token for the caller's JSONL recovery.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
@@ -31,15 +33,54 @@ pub struct ResidentStoreStats {
 #[derive(Clone)]
 pub struct ResidentStringStore {
     inner: Arc<Mutex<ResidentStoreInner>>,
+    /// Held across a whole spill (including its blob writes, which run outside `inner`) and across
+    /// every removal of the blob directory, so a directory is never removed under a running spill
+    /// and a spill never writes into a directory removed after it started. Order: this, then
+    /// `inner`.
+    spill_lock: Arc<Mutex<()>>,
     max_bytes: usize,
     blobs_dir: Option<BlobsDirProvider>,
 }
 
 struct ResidentStoreInner {
-    strings: IndexMap<String, String>,
+    // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream keeps plain strings; the port
+    // shares each text behind an Arc so a spill can write it outside the store lock while it stays
+    // resident for concurrent readers. Same texts.
+    strings: IndexMap<String, Arc<String>>,
     bytes: usize,
     evicted_count: usize,
     evicted_bytes: usize,
+    /// Ids whose blob file this store wrote, or found already written, in `spilled_dir`. Reset
+    /// with the directory: by `clear`, `release_blobs`, a different resolved directory, or a
+    /// directory that no longer exists when a spill or absorb starts.
+    spilled: HashSet<String>,
+    spilled_dir: Option<String>,
+    /// Moved by every reset of the store or its blob directory; a `SpillTicket` from before a move
+    /// no longer spills.
+    epoch: u64,
+}
+
+/// What a spill started later must still find: the store's epoch and blob directory when the
+/// ticket was taken.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpillTicket {
+    epoch: u64,
+    dir: Option<String>,
+}
+
+/// Distinguishes concurrent writers' temp files: a spill writes outside the store lock, so it can
+/// race the budget eviction (or another store on the same directory) for the same id.
+static BLOB_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) type SpillWriteHook = Box<dyn FnMut(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs on the spilling thread before each blob file a spill writes, outside every store lock,
+    /// with the id about to be written.
+    pub(crate) static BEFORE_SPILL_WRITE: std::cell::RefCell<Option<SpillWriteHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl std::fmt::Debug for ResidentStringStore {
@@ -71,7 +112,11 @@ impl ResidentStringStore {
                 bytes: 0,
                 evicted_count: 0,
                 evicted_bytes: 0,
+                spilled: HashSet::new(),
+                spilled_dir: None,
+                epoch: 0,
             })),
+            spill_lock: Arc::new(Mutex::new(())),
             max_bytes: options
                 .max_bytes
                 .unwrap_or(DEFAULT_RESIDENT_STRING_BUDGET_BYTES),
@@ -84,36 +129,142 @@ impl ResidentStringStore {
     }
 
     pub fn clear(&self) {
+        let _spilling = self.lock_spill();
         let dir = self.resolved_blobs_dir();
-        self.clear_in_memory();
+        self.reset_in_memory();
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
 
     pub fn clear_in_memory(&self) {
+        let _spilling = self.lock_spill();
+        self.reset_in_memory();
+    }
+
+    fn reset_in_memory(&self) {
         let mut inner = self.inner.lock().expect("resident store lock");
         inner.strings = IndexMap::new();
         inner.bytes = 0;
         inner.evicted_count = 0;
         inner.evicted_bytes = 0;
+        forget_spilled(&mut inner);
+    }
+
+    /// The blob directory is going away (or no longer belongs to this store's session): forget
+    /// which ids it holds, make every outstanding `SpillTicket` stale, and remove `remove` when
+    /// given. Waits for a running spill, so the removal never races its writes.
+    pub fn release_blobs(&self, remove: Option<&str>) {
+        let _spilling = self.lock_spill();
+        forget_spilled(&mut self.inner.lock().expect("resident store lock"));
+        if let Some(dir) = remove {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    fn lock_spill(&self) -> MutexGuard<'_, ()> {
+        self.spill_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state `spill_resident_with_ticket` checks before it writes anything.
+    pub fn spill_ticket(&self) -> SpillTicket {
+        let dir = self.resolved_blobs_dir();
+        let inner = self.inner.lock().expect("resident store lock");
+        SpillTicket {
+            epoch: inner.epoch,
+            dir,
+        }
     }
 
     /// Spill every resident string to the backing directory, keeping the backing for hydration.
     pub fn spill_resident(&self) {
-        if self.resolved_blobs_dir().is_none() {
-            return;
-        }
+        self.spill(None);
+    }
+
+    /// `spill_resident`, unless the store was cleared, its blob directory released, or the
+    /// directory changed since `ticket` was taken; then nothing is spilled and this returns false.
+    pub fn spill_resident_with_ticket(&self, ticket: &SpillTicket) -> bool {
+        self.spill(Some(ticket))
+    }
+
+    // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream deletes every resident entry
+    // after writing its blob (writeFileSync skips nothing). The port takes the batch under the
+    // store lock, writes it outside that lock (creating the directory once, and skipping ids it
+    // already wrote to this directory, which upstream rewrites in place), then drops the written
+    // strings from the map in one pass. Until its blob is written a string stays resident, so a
+    // concurrent read still resolves it; a failed write leaves it resident in the same relative
+    // order as before. Each written or already-written string counts as evicted once, as before.
+    fn spill(&self, ticket: Option<&SpillTicket>) -> bool {
+        let _spilling = self.lock_spill();
+        let dir = self.resolved_blobs_dir();
         let mut inner = self.inner.lock().expect("resident store lock");
-        // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream deletes entries from a JS Map one by one; we drain the map once and re-insert only blobs that failed to write (same relative order) instead of cloning every key/text and shift-removing each, which was O(n^2). Resulting contents and order are identical.
-        let drained: Vec<(String, String)> = inner.strings.drain(..).collect();
-        for (id, text) in drained {
-            if self.write_blob(&id, &text, &mut inner) {
-                inner.bytes = inner.bytes.saturating_sub(text.len());
-            } else {
-                inner.strings.insert(id, text);
+        if let Some(ticket) = ticket
+            && (ticket.epoch != inner.epoch || ticket.dir != dir)
+        {
+            return false;
+        }
+        let Some(dir) = dir else {
+            return true;
+        };
+        validate_spilled(&mut inner, &dir);
+        let pending: Vec<(String, Option<Arc<String>>)> = inner
+            .strings
+            .iter()
+            .map(|(id, text)| {
+                let on_disk = inner.spilled.contains(id);
+                (id.clone(), (!on_disk).then(|| Arc::clone(text)))
+            })
+            .collect();
+        drop(inner);
+        if pending.is_empty() {
+            return true;
+        }
+        let dir_ready =
+            pending.iter().all(|(_, text)| text.is_none()) || std::fs::create_dir_all(&dir).is_ok();
+        let mut written: HashSet<String> = HashSet::with_capacity(pending.len());
+        let mut newly_written: Vec<String> = Vec::new();
+        for (id, text) in pending {
+            match text {
+                None => {
+                    written.insert(id);
+                }
+                Some(text) => {
+                    #[cfg(test)]
+                    BEFORE_SPILL_WRITE.with(|slot| {
+                        if let Some(hook) = slot.borrow_mut().as_mut() {
+                            hook(id.as_str());
+                        }
+                    });
+                    if dir_ready && write_blob_file(&dir, &id, &text) {
+                        newly_written.push(id.clone());
+                        written.insert(id);
+                    }
+                }
             }
         }
+        let mut inner = self.inner.lock().expect("resident store lock");
+        if inner.spilled_dir.as_deref() == Some(dir.as_str()) {
+            inner.spilled.extend(newly_written);
+        }
+        let ResidentStoreInner {
+            strings,
+            bytes,
+            evicted_count,
+            evicted_bytes,
+            ..
+        } = &mut *inner;
+        strings.retain(|id, text| {
+            if !written.contains(id) {
+                return true;
+            }
+            *bytes = bytes.saturating_sub(text.len());
+            *evicted_count += 1;
+            *evicted_bytes += text.len();
+            false
+        });
+        true
     }
 
     /// Moves every string held by `other` into this store (oldest first, as if each were externalized
@@ -122,16 +273,28 @@ impl ResidentStringStore {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return;
         }
-        let drained: Vec<(String, String)> = {
+        let drained: Vec<(String, Arc<String>)> = {
             let mut source = other.inner.lock().expect("resident store lock");
             source.bytes = 0;
             source.strings.drain(..).collect()
         };
+        let dir = self.resolved_blobs_dir();
         let mut inner = self.inner.lock().expect("resident store lock");
+        if let Some(dir) = dir.as_deref() {
+            validate_spilled(&mut inner, dir);
+        }
         for (id, text) in drained {
             if let Some(index) = inner.strings.get_index_of(&id) {
                 let last = inner.strings.len() - 1;
                 inner.strings.move_index(index, last);
+                continue;
+            }
+            // PERF-DIVERGENCE(senpi session-resident-store.ts): upstream makes the string resident
+            // again and its next spill rewrites the blob; a string whose blob this store already
+            // wrote to the current directory stays on disk, counted as evicted as that spill would.
+            if dir.is_some() && inner.spilled.contains(&id) {
+                inner.evicted_count += 1;
+                inner.evicted_bytes += text.len();
                 continue;
             }
             inner.bytes += text.len();
@@ -224,7 +387,7 @@ impl ResidentStringStore {
             return;
         }
         inner.bytes += owned.len();
-        inner.strings.insert(id, owned);
+        inner.strings.insert(id, Arc::new(owned));
         self.enforce_budget(&mut inner);
     }
 
@@ -241,7 +404,7 @@ impl ResidentStringStore {
             inner.strings.move_index(index, last);
             return token;
         }
-        inner.strings.insert(id, text.to_owned());
+        inner.strings.insert(id, Arc::new(text.to_owned()));
         inner.bytes += text.len();
         self.enforce_budget(&mut inner);
         token
@@ -262,7 +425,7 @@ impl ResidentStringStore {
                 let last = inner.strings.len() - 1;
                 inner.strings.move_index(index, last);
                 if let Some((_, resident)) = inner.strings.get_index(last) {
-                    return resident.clone();
+                    return resident.as_ref().clone();
                 }
             }
         }
@@ -292,22 +455,11 @@ impl ResidentStringStore {
         let Some(dir) = self.resolved_blobs_dir() else {
             return false;
         };
-        let final_path = Path::new(&dir).join(format!("{id}.blob"));
-        let temp_path = Path::new(&dir).join(format!("{id}.blob.tmp"));
-        if std::fs::create_dir_all(&dir).is_err() {
+        if std::fs::create_dir_all(&dir).is_err() || !write_blob_file(&dir, id, text) {
             return false;
         }
-        if !final_path.exists() {
-            let envelope = serde_json::json!({ "v": 1, "text": text });
-            let Ok(serialized) = serde_json::to_string(&envelope) else {
-                return false;
-            };
-            if std::fs::write(&temp_path, serialized).is_err()
-                || std::fs::rename(&temp_path, &final_path).is_err()
-            {
-                let _ = std::fs::remove_file(&temp_path);
-                return false;
-            }
+        if inner.spilled_dir.as_deref() == Some(dir.as_str()) {
+            inner.spilled.insert(id.to_owned());
         }
         inner.evicted_count += 1;
         inner.evicted_bytes += text.len();
@@ -324,8 +476,49 @@ impl ResidentStringStore {
             return Some(text.to_owned());
         }
         let _ = std::fs::remove_file(&file);
+        // The next spill of this id must write it again.
+        self.inner
+            .lock()
+            .expect("resident store lock")
+            .spilled
+            .remove(id);
         None
     }
+}
+
+/// Starts tracking `dir` afresh unless the ids tracked are for `dir` and it still exists.
+fn validate_spilled(inner: &mut ResidentStoreInner, dir: &str) {
+    if inner.spilled_dir.as_deref() != Some(dir) || !Path::new(dir).is_dir() {
+        inner.spilled.clear();
+        inner.spilled_dir = Some(dir.to_owned());
+    }
+}
+
+fn forget_spilled(inner: &mut ResidentStoreInner) {
+    inner.spilled = HashSet::new();
+    inner.spilled_dir = None;
+    inner.epoch += 1;
+}
+
+/// Write one blob file into an existing `dir` unless it is already there.
+fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
+    let final_path = Path::new(dir).join(format!("{id}.blob"));
+    if final_path.exists() {
+        return true;
+    }
+    let sequence = BLOB_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = Path::new(dir).join(format!("{id}.{sequence}.blob.tmp"));
+    let envelope = serde_json::json!({ "v": 1, "text": text });
+    let Ok(serialized) = serde_json::to_string(&envelope) else {
+        return false;
+    };
+    if std::fs::write(&temp_path, serialized).is_err()
+        || std::fs::rename(&temp_path, &final_path).is_err()
+    {
+        let _ = std::fs::remove_file(&temp_path);
+        return false;
+    }
+    true
 }
 
 fn content_hash(text: &str) -> String {
@@ -641,6 +834,198 @@ mod tests {
                 .starts_with(RESIDENT_STRING_PREFIX)
         );
         assert!(!file.exists());
+    }
+
+    fn store_with_blobs(dir: &str) -> ResidentStringStore {
+        let provider_dir = dir.to_owned();
+        ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            blobs_dir: Some(Arc::new(move || Some(provider_dir.clone()))),
+        })
+    }
+
+    /// Runs `action` and returns the ids of the blob files spills wrote meanwhile on this thread.
+    fn spill_writes(action: impl FnOnce()) -> Vec<String> {
+        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&writes);
+        BEFORE_SPILL_WRITE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |id: &str| {
+                sink.borrow_mut().push(id.to_owned())
+            }));
+        });
+        action();
+        BEFORE_SPILL_WRITE.with(|slot| slot.borrow_mut().take());
+        writes.take()
+    }
+
+    #[test]
+    fn strings_already_on_disk_are_neither_rewritten_nor_made_resident_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let store = store_with_blobs(&dir);
+        let text = "d".repeat(40 * KB);
+        let token = store.externalize_string(&text);
+        assert_eq!(spill_writes(|| store.spill_resident()).len(), 1);
+
+        // A hydrated read re-externalized: resident again, already on disk.
+        assert_eq!(store.externalize_string(&text), token);
+        assert_eq!(store.stats().blob_count, 1);
+        assert!(spill_writes(|| store.spill_resident()).is_empty());
+        // The stats the rewrite-in-place spill produced: one more eviction of the same string.
+        assert_eq!(
+            store.stats(),
+            ResidentStoreStats {
+                blob_count: 0,
+                blob_bytes: 0,
+                evicted_count: 2,
+                evicted_bytes: 2 * text.len(),
+            }
+        );
+
+        // An idle release's tokenized copy absorbed: it stays on disk, counted as that spill would.
+        let staging = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        assert_eq!(staging.externalize_string(&text), token);
+        store.absorb(&staging);
+        assert!(spill_writes(|| store.spill_resident()).is_empty());
+        assert_eq!(
+            store.stats(),
+            ResidentStoreStats {
+                blob_count: 0,
+                blob_bytes: 0,
+                evicted_count: 3,
+                evicted_bytes: 3 * text.len(),
+            }
+        );
+        assert_eq!(store.materialize_string(&token, None), text);
+        assert_eq!(blob_files(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_removed_blob_directory_or_a_corrupt_blob_is_written_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let store = store_with_blobs(&dir);
+        let text = "g".repeat(40 * KB);
+        let token = store.externalize_string(&text);
+        store.spill_resident();
+
+        std::fs::remove_dir_all(&dir).expect("remove blobs");
+        let staging = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        staging.externalize_string(&text);
+        store.absorb(&staging);
+        assert_eq!(
+            store.stats().blob_count,
+            1,
+            "absorbed again: its blob is gone"
+        );
+        assert_eq!(spill_writes(|| store.spill_resident()).len(), 1);
+        assert_eq!(store.materialize_string(&token, None), text);
+
+        let id = token.trim_start_matches(RESIDENT_STRING_PREFIX).to_owned();
+        std::fs::write(Path::new(&dir).join(format!("{id}.blob")), "garbage").expect("write");
+        assert_eq!(store.materialize_string(&token, Some(&|_| None)), token);
+        store.externalize_string(&text);
+        assert_eq!(spill_writes(|| store.spill_resident()), vec![id]);
+        assert_eq!(store.materialize_string(&token, None), text);
+    }
+
+    #[test]
+    fn a_spill_writes_outside_the_store_lock_and_keeps_each_string_readable_until_written() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let store = store_with_blobs(&dir);
+        let first = "1".repeat(40 * KB);
+        let second = "2".repeat(40 * KB);
+        let tokens = [
+            store.externalize_string(&first),
+            store.externalize_string(&second),
+        ];
+        let reader = store.clone();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&reads);
+        let texts = [first.clone(), second.clone()];
+        let expected = tokens.clone();
+        BEFORE_SPILL_WRITE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |id: &str| {
+                assert!(
+                    reader.inner.try_lock().is_ok(),
+                    "the store lock is free while writing"
+                );
+                let index = expected
+                    .iter()
+                    .position(|token| token.ends_with(id))
+                    .expect("a spilled token");
+                assert_eq!(
+                    reader.materialize_string(&expected[index], None),
+                    texts[index]
+                );
+                seen.set(seen.get() + 1);
+            }));
+        });
+        store.spill_resident();
+        BEFORE_SPILL_WRITE.with(|slot| slot.borrow_mut().take());
+        assert_eq!(reads.get(), 2);
+        assert_eq!(store.stats().blob_count, 0);
+        assert_eq!(store.materialize_string(&tokens[0], None), first);
+        assert_eq!(store.materialize_string(&tokens[1], None), second);
+    }
+
+    #[test]
+    fn a_failed_spill_write_keeps_the_strings_resident_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("write");
+        let unwritable = blocker.join("blobs").to_string_lossy().into_owned();
+        let store = store_with_blobs(&unwritable);
+        let texts: Vec<String> = ["a", "b", "c"].iter().map(|c| c.repeat(40 * KB)).collect();
+        let tokens: Vec<String> = texts.iter().map(|t| store.externalize_string(t)).collect();
+        store.spill_resident();
+        let inner = store.inner.lock().expect("resident store lock");
+        let order: Vec<&str> = inner.strings.keys().map(String::as_str).collect();
+        let expected: Vec<&str> = tokens
+            .iter()
+            .map(|token| token.trim_start_matches(RESIDENT_STRING_PREFIX))
+            .collect();
+        assert_eq!(order, expected);
+        assert_eq!(inner.bytes, 3 * 40 * KB);
+        assert_eq!(inner.evicted_count, 0);
+    }
+
+    #[test]
+    fn a_ticket_taken_before_a_clear_or_a_blob_release_spills_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("blobs").to_string_lossy().into_owned();
+        let store = store_with_blobs(&dir);
+        let text = "t".repeat(40 * KB);
+        let token = store.externalize_string(&text);
+        let ticket = store.spill_ticket();
+        store.release_blobs(None);
+        assert!(!store.spill_resident_with_ticket(&ticket));
+        assert_eq!(store.stats().blob_count, 1);
+        assert!(blob_files(&dir).is_empty());
+
+        let ticket = store.spill_ticket();
+        assert!(store.spill_resident_with_ticket(&ticket));
+        assert_eq!(store.stats().blob_count, 0);
+
+        // Released with its directory: the ids written there are forgotten and written again.
+        store.release_blobs(Some(dir.as_str()));
+        assert!(!Path::new(&dir).exists());
+        store.externalize_string(&text);
+        assert_eq!(spill_writes(|| store.spill_resident()).len(), 1);
+        assert_eq!(store.materialize_string(&token, None), text);
+
+        let ticket = store.spill_ticket();
+        store.externalize_string(&"u".repeat(40 * KB));
+        store.clear();
+        assert!(!store.spill_resident_with_ticket(&ticket));
+        assert!(!Path::new(&dir).exists());
     }
 
     #[test]

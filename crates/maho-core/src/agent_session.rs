@@ -16038,16 +16038,25 @@ impl AgentSession {
     /// session rebuild) pass `after_run = false`: a rebuild may run inside a run.
     ///
     /// The copy is tokenized into a private staging store, and its strings reach the session's
-    /// store and blob directory under the session manager lock, only while the session that was
-    /// read is still the open one. Run on the blocking pool, the walk can overlap a dispose or a
-    /// session switch, which clear that store and remove its directory; writing into either
-    /// afterwards would leave another session's strings behind. Inline, the checks always pass.
+    /// store under the session manager lock, only while the session that was read is still the
+    /// open one. Run on the blocking pool, the walk can overlap a dispose or a session switch,
+    /// which clear that store and remove its directory; writing into either afterwards would leave
+    /// another session's strings behind. Inline, the checks always pass.
+    ///
+    /// Both spills write their blob files after the manager lock is released, under a
+    /// `SpillTicket` taken while it was held: a clear or a blob directory release since then (a
+    /// dispose, `/new`, `/resume`, a fork) makes the ticket stale and the spill writes nothing,
+    /// and one that comes in during the writes waits for them. Until its blob is written a string
+    /// stays resident, so a reader taking the manager lock meanwhile still resolves its token.
+    // PERF-DIVERGENCE(senpi agent-session.ts _emitAgentIdleAfterDeferredTurns): upstream parks,
+    // tokenizes and writes the blobs in one synchronous step; the port writes the blobs outside
+    // the session manager lock the UI reads every frame.
     fn prepare_idle_release(
         &self,
         start: &IdleReleaseStart,
         after_run: bool,
     ) -> Option<IdleRelease> {
-        let store = {
+        let (store, ticket) = {
             // The lock order of `park_idle_child_memory`: the park generation, then the manager.
             let generation = lock(&self.idle_park_generation);
             self.with_session_manager_mut(|manager| {
@@ -16058,12 +16067,17 @@ impl AgentSession {
                 {
                     return None;
                 }
-                let _ = manager.park_idle_memory();
+                let _ = manager.park_idle_memory_unspilled();
                 let store = manager.resident_store().clone();
-                store.spill_resident();
-                (store.stats().evicted_count > 0).then_some(store)
+                let ticket = store.spill_ticket();
+                Some((store, ticket))
             })
         }?;
+        // A stale ticket means the session was disposed or switched: the inline release would have
+        // found that at its install check and released nothing.
+        if !store.spill_resident_with_ticket(&ticket) || store.stats().evicted_count == 0 {
+            return None;
+        }
         let (revision, snapshot) = self
             .agent
             .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
@@ -16078,18 +16092,20 @@ impl AgentSession {
             .into_iter()
             .map(|message| externalize_idle_message(&staging, message))
             .collect();
-        let installed = self.with_session_manager(|manager| {
+        let ticket = self.with_session_manager(|manager| {
             if self.lifecycle_disposed.load(Ordering::SeqCst)
                 || manager.session_id() != start.session_id
             {
-                return false;
+                return None;
             }
             store.absorb(&staging);
-            store.spill_resident();
-            true
-        });
+            Some(store.spill_ticket())
+        })?;
+        // Stale only if a dispose or switch came in since the absorb; the tokenized copy is still
+        // returned then, as the inline release returned it after spilling under the lock.
+        let _ = store.spill_resident_with_ticket(&ticket);
         let fingerprint_after = message_fingerprint(messages.last());
-        installed.then_some(IdleRelease {
+        Some(IdleRelease {
             revision,
             messages,
             fingerprint_before,

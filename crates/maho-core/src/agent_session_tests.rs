@@ -3661,6 +3661,124 @@ async fn offloaded_idle_release_parks_nothing_once_a_run_started_or_a_park_moved
     assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
 }
 
+/// The token the idle release gives `text`: a content hash, the same in every store.
+fn resident_token(text: &str) -> String {
+    crate::session_resident_store::ResidentStringStore::default().externalize_string(text)
+}
+
+fn raw_user_texts(session: &AgentSession) -> Vec<String> {
+    session
+        .agent
+        .with_messages(|messages| messages.iter().map(user_message_text).collect())
+}
+
+/// Runs `action` with `hook` called before every blob file a spill on this thread writes.
+fn with_spill_write_hook(hook: impl FnMut(&str) + 'static, action: impl FnOnce()) {
+    crate::session_resident_store::BEFORE_SPILL_WRITE
+        .with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    action();
+    crate::session_resident_store::BEFORE_SPILL_WRITE.with(|slot| slot.borrow_mut().take());
+}
+
+#[test]
+fn idle_release_writes_blobs_outside_the_session_manager_lock() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "l".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    // Written by the release's first spill (already resident) and by its second (the transcript).
+    let resident = "w".repeat(40 * 1024);
+    store.externalize_string(&resident);
+    let fresh = "v".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None),
+        make_user_message(&fresh, None),
+    ]);
+    let expected = [
+        (resident_token(&resident), resident.clone()),
+        (resident_token(&fresh), fresh.clone()),
+    ];
+    let probe = session.clone();
+    let reader = store.clone();
+    let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = std::rc::Rc::clone(&writes);
+    with_spill_write_hook(
+        move |id| {
+            assert!(
+                probe.session_manager.try_lock().is_ok(),
+                "a blob write must not hold the session manager lock"
+            );
+            let (token, text) = expected
+                .iter()
+                .find(|(token, _)| token.ends_with(id))
+                .expect("only the two unspilled strings are written");
+            assert_eq!(
+                &reader.materialize_string(token, None),
+                text,
+                "a string stays readable until its blob is written"
+            );
+            seen.set(seen.get() + 1);
+        },
+        || session.release_idle_runtime_messages(),
+    );
+
+    assert_eq!(writes.get(), 2);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    assert_eq!(store.stats().blob_count, 0);
+    let texts: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(texts, vec![large, fresh]);
+}
+
+#[test]
+fn a_second_idle_release_writes_no_blob_and_hydrates_the_same_transcript() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "s".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    let fresh = "e".repeat(40 * 1024);
+    session.agent.set_messages(vec![
+        make_user_message(&large, None),
+        make_user_message(&fresh, None),
+    ]);
+    let original = raw_user_texts(&session);
+    let store = session.with_session_manager(|manager| manager.resident_store().clone());
+    let count_writes = |release: &dyn Fn()| {
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&writes);
+        with_spill_write_hook(move |_| seen.set(seen.get() + 1), release);
+        writes.get()
+    };
+
+    assert_eq!(
+        count_writes(&|| session.release_idle_runtime_messages()),
+        1,
+        "only the string not yet on disk is written"
+    );
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
+    session.agent_run_active.store(false, Ordering::SeqCst);
+
+    // The next settle finds every string on disk: nothing is written or kept resident, and each
+    // absorbed string counts as evicted once, as the spill that rewrote it in place counted it.
+    let before = store.stats();
+    assert_eq!(count_writes(&|| session.release_idle_runtime_messages()), 0);
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+    let after = store.stats();
+    assert_eq!(after.blob_count, 0);
+    assert_eq!(after.evicted_count, before.evicted_count + 2);
+    assert_eq!(
+        after.evicted_bytes,
+        before.evicted_bytes + large.len() + fresh.len()
+    );
+    let read: Vec<String> = session.messages().iter().map(user_message_text).collect();
+    assert_eq!(read, original);
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.hydrate_runtime_messages_for_run();
+    assert_eq!(raw_user_texts(&session), original);
+}
+
 #[test]
 fn sdk_extension_context_omits_the_goal_store_file_without_a_session_directory() {
     let session = test_session();
