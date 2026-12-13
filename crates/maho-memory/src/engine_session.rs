@@ -796,7 +796,7 @@ impl Engine {
                 &state.store,
                 &state.config,
                 &session,
-                &entries,
+                entries,
                 &model,
                 trigger,
                 Duration::ZERO,
