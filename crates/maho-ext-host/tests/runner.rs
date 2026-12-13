@@ -1715,7 +1715,7 @@ async fn lazy_context_entry_ids_ignore_in_place_edits_like_the_eager_stamp() {
     // Eager: the dispatch stamps survive the in-place edit unchanged; the replacement then keeps
     // the stamps of the positions equal in the edited list and the replacement.
     let eager_after_edit = stamps.clone();
-    let edited = vec![user("one", 1), user("edited", 2), user("three", 3)];
+    let edited = [user("one", 1), user("edited", 2), user("three", 3)];
     let eager_after_replace: Vec<Option<String>> = replaced
         .iter()
         .enumerate()

@@ -17,7 +17,7 @@ pub type MessageSink =
 
 /// Answers whether the current branch already holds the tour's context message. Asked lazily: a
 /// prompt that cannot add the context never reads the branch.
-pub type BranchHasContext = dyn Fn() -> bool;
+pub type BranchHasContext<'a> = dyn Fn() -> bool + 'a;
 
 /// Shows (`Some`) or clears (`None`) the welcome widget.
 pub trait Welcome {
@@ -226,7 +226,7 @@ impl Tour {
         trigger: &str,
         preview: bool,
         session_id: &str,
-        branch_has_context: &BranchHasContext,
+        branch_has_context: &BranchHasContext<'_>,
         welcome: &dyn Welcome,
     ) -> Option<CustomMessage> {
         if trigger != "prompt" || !env.eligible {
