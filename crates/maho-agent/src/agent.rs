@@ -596,6 +596,26 @@ impl Agent {
         read(state.messages())
     }
 
+    /// Read the active tool list under the lock without cloning the transcript.
+    ///
+    /// `state()` deep-clones the whole `AgentState`, hydrated transcript included; tool-only readers
+    /// (tool listings rebuilt on every provider request and every eval-card render) borrow it here.
+    /// `read` runs under the state lock, so it must not call back into this agent.
+    pub fn with_tools<T>(&self, read: impl FnOnce(&[AgentTool]) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(state.tools())
+    }
+
+    /// Read several state fields from one consistent snapshot without cloning the whole state.
+    ///
+    /// For a caller that needs more than one field (for example the system prompt, tools and model
+    /// of the next turn) and would otherwise deep-clone the transcript through `state()`. `read`
+    /// runs under the state lock, so it must not call back into this agent.
+    pub fn with_state<T>(&self, read: impl FnOnce(&AgentState) -> T) -> T {
+        let state = lock(&self.inner.state);
+        read(&state)
+    }
+
     /// `with_messages` plus the transcript's revision, read under the same lock, for a caller that
     /// later commits a derived transcript through `set_messages_if_unchanged`.
     pub fn with_messages_at_revision<T>(&self, read: impl FnOnce(&[AgentMessage], u64) -> T) -> T {
@@ -2130,6 +2150,68 @@ mod queue_ownership_tests {
         assert!(!(give_back.restorable)());
         assert!(!(give_back.restore)());
         assert!(!agent.has_queued_messages());
+    }
+
+    #[test]
+    fn with_tools_and_with_state_read_the_same_values_as_state() {
+        let agent = Agent::new(options());
+        let tool = AgentTool {
+            label: "Probe".to_owned(),
+            prepare_arguments: None,
+            execute: Arc::new(|_id, _args, _signal, _on_update| {
+                Box::pin(async { crate::types::AgentToolResult::text("ok") })
+            }),
+            replay: None,
+            execution_mode: None,
+            tool: maho_ai::types::Tool {
+                name: "probe".to_owned(),
+                description: "probe tool".to_owned(),
+                parameters: serde_json::json!({"type": "object"}),
+                output_schema: None,
+                freeform: None,
+                constrained_sampling: None,
+            },
+        };
+        agent.set_tools(vec![tool]);
+        agent.set_system_prompt("system");
+        agent.set_messages(agent.normalize_prompt_input(AgentPromptInput::text("hello")));
+        let snapshot = agent.state();
+        let names = agent.with_tools(|tools| {
+            tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool.name().to_owned(),
+                        tool.label.clone(),
+                        tool.tool.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let expected = snapshot
+            .tools()
+            .iter()
+            .map(|tool| {
+                (
+                    tool.name().to_owned(),
+                    tool.label.clone(),
+                    tool.tool.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, expected);
+        assert_eq!(names.len(), 1);
+        let (system_prompt, model_id, message_count) = agent.with_state(|state| {
+            (
+                state.system_prompt.clone(),
+                state.model.id.clone(),
+                state.messages().len(),
+            )
+        });
+        assert_eq!(system_prompt, snapshot.system_prompt);
+        assert_eq!(model_id, snapshot.model.id);
+        assert_eq!(message_count, 1);
+        assert_eq!(message_count, snapshot.messages().len());
     }
 
     #[test]

@@ -4436,8 +4436,9 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
     }
     fn current(&self) -> Option<(Model, Option<ModelThinkingLevel>)> {
         self.0.upgrade().map(|inner| {
-            let state = inner.agent.state();
-            (state.model, Some(state.thinking_level))
+            inner
+                .agent
+                .with_state(|state| (state.model.clone(), Some(state.thinking_level)))
         })
     }
     fn is_auth_available(&self, provider: &str) -> bool {
@@ -5449,7 +5450,7 @@ impl AgentSession {
             }),
         ));
         session.emit_pending_session_recoveries();
-        let initial_model = session.agent.state().model;
+        let initial_model = session.agent.model();
         let scoped_tier = lock(&session.state)
             .scoped_models
             .iter()
@@ -7774,14 +7775,15 @@ impl AgentSession {
             let third_party = runner
                 .as_ref()
                 .map_or_else(Vec::new, |runner| runner.third_party_session_start_paths());
-            let state = self.agent.state();
-            let tools = state
-                .declared_tools
-                .clone()
-                .unwrap_or_else(|| state.tools().to_vec())
-                .into_iter()
-                .map(|tool| tool.tool)
-                .collect::<Vec<_>>();
+            let tools = self.agent.with_state(|state| {
+                match &state.declared_tools {
+                    Some(declared) => declared.as_slice(),
+                    None => state.tools(),
+                }
+                .iter()
+                .map(|tool| tool.tool.clone())
+                .collect::<Vec<_>>()
+            });
             let report = accounting.map(|accounting| accounting.report(&tools));
             let options = serde_json::json!({"thinkingLevel":self.thinking_level(),"thinkingSelection":self.thinking_selection(),"sessionId":self.session_id(),"serviceTier":self.service_tier()});
             PromptCachePrefixResult::Ready(Box::new(PromptCachePrefixRequest {
@@ -15686,9 +15688,10 @@ impl AgentSession {
         };
         let mut cache_friendly = None;
         if crate::experimental::are_experimental_features_enabled() {
-            let state = self.agent.state();
+            let (tools, state_messages) = self
+                .agent
+                .with_state(|state| (state.tools().to_vec(), state.messages().to_vec()));
             let system_prompt = self.agent.system_prompt();
-            let tools = state.tools().to_vec();
             let build_source_context = |messages: Vec<AgentMessage>| {
                 let context = maho_agent::types::AgentContext {
                     declared_tools: None,
@@ -15704,7 +15707,7 @@ impl AgentSession {
                         .await
                 }
             };
-            let full_context = build_source_context(state.messages().to_vec()).await;
+            let full_context = build_source_context(state_messages).await;
             let is_exact_prefix = |candidate: &maho_ai::types::Context| {
                 !candidate.messages.is_empty()
                     && candidate.messages.len() <= full_context.messages.len()
@@ -15993,9 +15996,9 @@ impl AgentSession {
         let theme = theme_name
             .map(str::to_owned)
             .or_else(|| self.with_settings_manager(|manager| manager.get_string("theme")));
-        let tools = serde_json::Value::Array(self.agent.state().tools().iter().map(|tool| serde_json::json!({
+        let tools = self.agent.with_tools(|tools| serde_json::Value::Array(tools.iter().map(|tool| serde_json::json!({
             "name": tool.tool.name, "description": tool.tool.description, "parameters": tool.tool.parameters,
-        })).collect());
+        })).collect()));
         let runner = self
             .extension_runner
             .try_lock()
@@ -16622,30 +16625,33 @@ impl AgentSession {
                 )
             })
             .collect();
-        for tool in self.agent.state().tools().iter() {
-            tools
-                .entry(tool.name().to_owned())
-                .or_insert_with(|| ToolInfo {
-                    name: tool.name().to_owned(),
-                    label: tool.label.clone(),
-                    description: tool.tool.description.clone(),
-                    parameters: tool.tool.parameters.clone(),
-                    prompt_guidelines: None,
-                    kernel_prelude: None,
-                    source_info: SourceInfo {
-                        path: String::new(),
-                        source: String::new(),
-                        scope: SourceScope::Temporary,
-                        origin: SourceOrigin::TopLevel,
-                        base_dir: None,
-                    },
-                    exposure: ToolExposure::Direct,
-                    search_text: None,
-                    search_keywords: Vec::new(),
-                    search_group: None,
-                    allow_lazy_activation: false,
-                });
-        }
+        // PERF-DIVERGENCE(senpi agent-session.ts): upstream reads the live `agent.state.tools`; the port's `state()` deep-cloned the whole AgentState (hydrated transcript included) on every call, so the tool list is borrowed under the agent lock instead.
+        self.agent.with_tools(|agent_tools| {
+            for tool in agent_tools {
+                tools
+                    .entry(tool.name().to_owned())
+                    .or_insert_with(|| ToolInfo {
+                        name: tool.name().to_owned(),
+                        label: tool.label.clone(),
+                        description: tool.tool.description.clone(),
+                        parameters: tool.tool.parameters.clone(),
+                        prompt_guidelines: None,
+                        kernel_prelude: None,
+                        source_info: SourceInfo {
+                            path: String::new(),
+                            source: String::new(),
+                            scope: SourceScope::Temporary,
+                            origin: SourceOrigin::TopLevel,
+                            base_dir: None,
+                        },
+                        exposure: ToolExposure::Direct,
+                        search_text: None,
+                        search_keywords: Vec::new(),
+                        search_group: None,
+                        allow_lazy_activation: false,
+                    });
+            }
+        });
         tools.into_values().collect()
     }
 
@@ -19070,7 +19076,7 @@ impl AgentSession {
                         .runtime_messages_tokenized
                         .swap(false, Ordering::SeqCst)
                     {
-                        let state_messages = session.agent.state().messages().to_vec();
+                        let state_messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
                         session
                             .agent
                             .set_messages(session.materialize_resident_messages(state_messages));
@@ -19592,22 +19598,23 @@ impl AgentSession {
                         } else {
                             turn.context.messages
                         };
-                        let state = session.agent.state();
-                        return Some(maho_agent::types::AgentLoopTurnUpdate {
-                            context: Some(maho_agent::types::AgentContext {
-                                declared_tools: None,
-                                system_prompt: state.system_prompt.clone(),
-                                system_prompt_stable_prefix: None,
-                                messages,
-                                tools: Some(state.tools().to_vec()),
-                            }),
-                            messages: None,
-                            model: Some(state.model.clone()),
-                            thinking_level: Some(state.thinking_level),
-                            thinking_selection: Some(state.thinking_selection.clone()),
-                            abort_server_side_fallback: None,
-                            failure: None,
-                        });
+                        return Some(session.agent.with_state(|state| {
+                            maho_agent::types::AgentLoopTurnUpdate {
+                                context: Some(maho_agent::types::AgentContext {
+                                    declared_tools: None,
+                                    system_prompt: state.system_prompt.clone(),
+                                    system_prompt_stable_prefix: None,
+                                    messages,
+                                    tools: Some(state.tools().to_vec()),
+                                }),
+                                messages: None,
+                                model: Some(state.model.clone()),
+                                thinking_level: Some(state.thinking_level),
+                                thinking_selection: Some(state.thinking_selection.clone()),
+                                abort_server_side_fallback: None,
+                                failure: None,
+                            }
+                        }));
                     }
                     let messages = if compacted_before_callback || boundary_changed {
                         session.messages()
@@ -19688,26 +19695,29 @@ impl AgentSession {
                         });
                         previous_context = context;
                     }
-                    let state = session.agent.state();
                     let (previous_messages, previous_abort_fallback) = match previous_snapshot {
                         Some(snapshot) => (snapshot.messages, snapshot.abort_server_side_fallback),
                         None => (None, None),
                     };
-                    Some(maho_agent::types::AgentLoopTurnUpdate {
-                        context: Some(maho_agent::types::AgentContext {
-                            declared_tools: None,
-                            system_prompt: state.system_prompt.clone(),
-                            system_prompt_stable_prefix: None,
-                            messages: previous_context.messages,
-                            tools: Some(state.tools().to_vec()),
-                        }),
-                        messages: previous_messages,
-                        model: Some(state.model.clone()),
-                        thinking_level: Some(state.thinking_level),
-                        thinking_selection: Some(state.thinking_selection.clone()),
-                        abort_server_side_fallback: previous_abort_fallback,
-                        failure: None,
-                    })
+                    Some(
+                        session
+                            .agent
+                            .with_state(|state| maho_agent::types::AgentLoopTurnUpdate {
+                                context: Some(maho_agent::types::AgentContext {
+                                    declared_tools: None,
+                                    system_prompt: state.system_prompt.clone(),
+                                    system_prompt_stable_prefix: None,
+                                    messages: previous_context.messages,
+                                    tools: Some(state.tools().to_vec()),
+                                }),
+                                messages: previous_messages,
+                                model: Some(state.model.clone()),
+                                thinking_level: Some(state.thinking_level),
+                                thinking_selection: Some(state.thinking_selection.clone()),
+                                abort_server_side_fallback: previous_abort_fallback,
+                                failure: None,
+                            }),
+                    )
                 })
             })));
     }
@@ -24683,7 +24693,7 @@ impl AgentSession {
         kind: CompactionFailureKind,
         error: &str,
     ) -> String {
-        let model = self.agent.state().model;
+        let model = self.agent.model();
         let label = format!("{}/{}", model.provider, model.id);
         format_compaction_failure(kind, error, Some(&label))
     }

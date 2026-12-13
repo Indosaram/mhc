@@ -713,7 +713,7 @@ impl FxEngineHost {
             );
             return;
         };
-        let (durable_id, provider, model_id, state) = {
+        let (durable_id, provider, model_id, (is_streaming, message_count, error_message)) = {
             let guard = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(session) = guard.get(handle) else {
                 self.send_refused(
@@ -728,7 +728,13 @@ impl FxEngineHost {
                 session.durable_id.clone(),
                 session.provider.clone(),
                 session.model_id.clone(),
-                session.agent.state(),
+                session.agent.with_state(|state| {
+                    (
+                        state.is_streaming,
+                        state.messages().len(),
+                        state.error_message.clone(),
+                    )
+                }),
             )
         };
         self.send_ok(
@@ -736,11 +742,11 @@ impl FxEngineHost {
             "get_state",
             json!({
                 "sessionId": durable_id,
-                "isStreaming": state.is_streaming,
-                "messageCount": state.messages().len(),
+                "isStreaming": is_streaming,
+                "messageCount": message_count,
                 "provider": provider,
                 "modelId": model_id,
-                "errorMessage": state.error_message,
+                "errorMessage": error_message,
             }),
         );
     }

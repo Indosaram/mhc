@@ -9526,6 +9526,41 @@ fn all_tools_includes_inactive_definitions_and_preserves_labels() {
 }
 
 #[test]
+fn all_tools_adds_agent_only_tools_from_the_borrowed_tool_list() {
+    let session = test_session();
+    let mut definition = test_definition("read");
+    definition.label = "Read files".into();
+    session.register_tool_definition(definition, empty_source_info(), test_tool("read"));
+    session
+        .agent
+        .set_tools(vec![test_tool("read"), test_tool("agent_only")]);
+    let tools = session.get_all_tools();
+    let names = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["agent_only", "read"]);
+    // The registered definition wins over the agent's copy of the same name.
+    assert_eq!(tools[1].label, "Read files");
+    // An agent-only tool is described exactly from the agent state, as the cloned snapshot did.
+    let state = session.agent.state();
+    let expected = state
+        .tools()
+        .iter()
+        .find(|tool| tool.name() == "agent_only")
+        .unwrap();
+    let info = &tools[0];
+    assert_eq!(info.label, expected.label);
+    assert_eq!(info.description, expected.tool.description);
+    assert_eq!(info.parameters, expected.tool.parameters);
+    assert_eq!(info.source_info.scope, SourceScope::Temporary);
+    assert_eq!(info.source_info.origin, SourceOrigin::TopLevel);
+    assert_eq!(info.exposure, ToolExposure::Direct);
+    assert!(info.search_keywords.is_empty());
+    assert!(!info.allow_lazy_activation);
+}
+
+#[test]
 fn late_search_tool_registration_does_not_expose_it_as_direct() {
     use maho_ext_api::ExtensionSessionActions;
     let session = test_session();
