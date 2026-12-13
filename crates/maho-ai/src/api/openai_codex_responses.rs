@@ -49,6 +49,7 @@ use crate::utils::error_body::{
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::headers_to_record;
 use crate::utils::lazy::error_stream;
+use crate::utils::pi_user_agent::os_release;
 use crate::utils::retry_hint::{
     RetryHintInput, append_retry_after_ms_marker, extract_429_retry_after_ms,
 };
@@ -713,27 +714,6 @@ fn codex_user_agent() -> String {
         other => other,
     };
     format!("{identity} ({platform} {}; {arch})", os_release())
-}
-
-#[cfg(unix)]
-fn os_release() -> String {
-    static OS_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OS_RELEASE
-        .get_or_init(|| {
-            std::process::Command::new("uname")
-                .arg("-r")
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-                .unwrap_or_default()
-        })
-        .clone()
-}
-
-#[cfg(not(unix))]
-fn os_release() -> String {
-    String::new()
 }
 
 /// `buildBaseCodexHeaders`.
