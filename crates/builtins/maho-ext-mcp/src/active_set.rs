@@ -49,11 +49,9 @@ pub fn register_rendered_tools_preserving_active_set_with(
     let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
         .expect("compiled collation data is available");
     tools.sort_by(|(left, _), (right, _)| collator.compare(&left.name, &right.name));
-    for (tool, renderers) in tools {
-        match renderers {
-            Some(renderers) => registrar.register_tool_with_renderers(tool, renderers)?,
-            None => registrar.register_tool(tool)?,
-        }
-    }
+    // PERF-DIVERGENCE(senpi mcp active-set.ts): upstream calls `pi.registerTool` per tool, and each
+    // registration re-resolves the active set and rebuilds the system prompt; this port installs
+    // the sorted batch at once and settles the session once.
+    registrar.register_tools(tools)?;
     registrar.set_active_tools(intended)
 }

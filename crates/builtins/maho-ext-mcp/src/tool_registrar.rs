@@ -16,6 +16,20 @@ pub trait McpToolRegistrar: Send + Sync {
         definition: ToolDefinition,
         renderers: McpToolRenderers,
     ) -> Result<(), ExtensionFailure>;
+    /// Registers `tools` in order (each with its renderers, if any). The default registers them
+    /// one by one; the session registrar installs the batch at once.
+    fn register_tools(
+        &self,
+        tools: Vec<(ToolDefinition, Option<McpToolRenderers>)>,
+    ) -> Result<(), ExtensionFailure> {
+        for (tool, renderers) in tools {
+            match renderers {
+                Some(renderers) => self.register_tool_with_renderers(tool, renderers)?,
+                None => self.register_tool(tool)?,
+            }
+        }
+        Ok(())
+    }
     /// The live registered definition named `name` (senpi `ctx.tools.find`), when the registrar can see it.
     fn live_tool_definition(&self, _name: &str) -> Option<ToolDefinition> {
         None
@@ -98,6 +112,17 @@ impl McpToolRegistrar for SessionMcpToolRegistrar {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         adopt_live_tools(&mut api);
         api.register_tool_with_renderers(definition, renderers)
+    }
+    fn register_tools(
+        &self,
+        tools: Vec<(ToolDefinition, Option<McpToolRenderers>)>,
+    ) -> Result<(), ExtensionFailure> {
+        let mut api = self
+            .api
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        adopt_live_tools(&mut api);
+        api.try_register_tools_with_renderers(tools)
     }
     fn live_tool_definition(&self, name: &str) -> Option<ToolDefinition> {
         let runtime = self

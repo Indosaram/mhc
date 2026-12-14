@@ -61,6 +61,20 @@ impl ExtensionSessionActions for SessionActions {
     ) -> Result<(), ExtensionFailure> {
         self.0.register_tool(tool.definition)
     }
+    fn install_registered_tools(
+        &self,
+        tools: Vec<maho_ext_api::RegisteredTool>,
+    ) -> Result<(), ExtensionFailure> {
+        self.0
+            .install_batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(tools.len());
+        for tool in tools {
+            self.install_registered_tool(tool)?;
+        }
+        Ok(())
+    }
     fn register_removed_tool_hint(&self, _: &str, _: &str) -> Result<(), ExtensionFailure> {
         Err("unused".into())
     }
@@ -108,6 +122,7 @@ fn search_service(registrar: Arc<RecordingRegistrar>) -> ToolSearchService {
 struct RecordingRegistrar {
     registered: Mutex<Vec<String>>,
     active: Mutex<Vec<String>>,
+    install_batches: Mutex<Vec<usize>>,
 }
 impl McpToolRegistrar for RecordingRegistrar {
     fn get_active_tools(&self) -> Result<Vec<String>, ExtensionFailure> {
@@ -479,6 +494,57 @@ fn retained_registrar_publishes_replacements_and_rejects_stale_sdk_scope() {
     scope.invalidate_registration("removed");
     assert!(registrar.register_tool(tool("stale")).is_err());
     assert_eq!(observed.registered.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn retained_registrar_installs_an_active_set_registration_as_one_batch() {
+    let runtime = ExtensionRuntime::default();
+    let observed = registrar_with_base();
+    runtime.bind_session_actions(Arc::new(SessionActions(observed.clone())));
+    let scope = runtime.registration_scope();
+    scope.commit_registration().unwrap();
+    let api = maho_ext_api::ExtensionApi::new(
+        maho_ext_api::LoadedExtension::new(
+            "<builtin:mcp>",
+            Default::default(),
+            maho_ext_api::SourceInfo {
+                source: "builtin".into(),
+                ..Default::default()
+            },
+        ),
+        Default::default(),
+        Default::default(),
+        scope,
+    );
+    let registrar = maho_ext_mcp::tool_registrar::SessionMcpToolRegistrar::from_api(&api);
+    let tool = |name: &str| {
+        ToolDefinition::new(
+            name,
+            "fixture",
+            json!({"type":"object"}),
+            Arc::new(|_| Box::pin(async { Ok(maho_ext_api::ToolResult::text("ok")) })),
+        )
+    };
+    maho_ext_mcp::active_set::register_tools_preserving_active_set_with(
+        &registrar,
+        vec![tool("mcp_fx_c"), tool("mcp_fx_a"), tool("mcp_fx_b")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(*observed.install_batches.lock().unwrap(), vec![3]);
+    assert_eq!(
+        *observed.registered.lock().unwrap(),
+        vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
+    );
+    let published = runtime.live_tools("<builtin:mcp>").unwrap();
+    assert_eq!(
+        published
+            .iter()
+            .map(|tool| tool.definition.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mcp_fx_a", "mcp_fx_b", "mcp_fx_c"]
+    );
+    assert_eq!(observed.get_active_tools().unwrap(), vec!["base"]);
 }
 
 #[test]

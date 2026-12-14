@@ -3933,19 +3933,30 @@ impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {
         &self,
         registered: maho_ext_api::RegisteredTool,
     ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.install_registered_tools(vec![registered])
+    }
+    /// Registers every tool, then settles the active set (eval-only policy, system prompt) once.
+    fn install_registered_tools(
+        &self,
+        tools: Vec<maho_ext_api::RegisteredTool>,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
         let session = self.session()?;
         let binding = session.state().extension_tool_context.clone();
         if let Some((runtime, factory)) = binding {
-            let definition = registered.definition.clone();
-            let source = registered.source_info.clone();
-            let tool = session.wrap_extension_tool(registered, runtime, factory);
             let mut active = session.get_active_tool_names();
-            if normalize_tool_exposure(&definition, source.clone()).exposure != ToolExposure::Search
-                && !active.contains(&definition.name)
-            {
-                active.push(definition.name.clone());
+            for registered in tools {
+                let definition = registered.definition.clone();
+                let source = registered.source_info.clone();
+                let tool =
+                    session.wrap_extension_tool(registered, runtime.clone(), factory.clone());
+                if normalize_tool_exposure(&definition, source.clone()).exposure
+                    != ToolExposure::Search
+                    && !active.contains(&definition.name)
+                {
+                    active.push(definition.name.clone());
+                }
+                session.register_extension_tool(definition, source, tool);
             }
-            session.register_extension_tool(definition, source, tool);
             session.set_active_tools_by_name(active);
         }
         self.refresh_tools()
