@@ -519,22 +519,40 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         } else if !event.preview && !attach_flag.swap(true, Ordering::SeqCst) {
                             // upstream `attach(...)` here becomes this scope's attach: a later turn awaits
                             // its outcome instead of attaching again.
+                            // Like upstream's attach promise, it runs on its own: a turn whose
+                            // preparation is aborted (Esc) stops waiting, not attaching. Shutdown
+                            // aborts it through `tasks`.
                             let (tx, rx) = tokio::sync::watch::channel(None);
                             scopes
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(session_id.clone(), (rx, false));
-                            let result = attach_context(
-                                &service,
-                                ctx,
-                                registrar,
-                                tool_search,
-                                events.clone(),
-                                binding,
-                            )
-                            .await;
-                            tx.send_replace(Some(result.clone().map_err(|error| error.message)));
-                            result?;
+                                .insert(session_id.clone(), (rx.clone(), false));
+                            let service_handle = service.clone();
+                            let task_ctx = ctx.clone();
+                            let task_events = events.clone();
+                            let task = tokio::spawn(async move {
+                                let result = attach_context(
+                                    &service_handle,
+                                    &task_ctx,
+                                    registrar,
+                                    tool_search,
+                                    task_events,
+                                    binding,
+                                )
+                                .await;
+                                tx.send_replace(Some(result.map_err(|error| error.message)));
+                            });
+                            tasks
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(session_id.clone(), task.abort_handle());
+                            let outcome = wait_for_attach(rx).await;
+                            // The outcome is in: the attach task has ended.
+                            tasks
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&session_id);
+                            outcome.map_err(ExtensionFailure::new)?;
                         }
                         if !event.preview {
                             // Upstream `setMcpElicitationUiProvider` and `bindMcpMrtrPresentation` are plain

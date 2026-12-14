@@ -279,6 +279,55 @@ async fn a_first_use_attach_slower_than_the_turn_bound_still_attaches() {
     );
 }
 
+// upstream's lazy attach in `onBeforeAgentStart` is a promise that keeps running when the turn is
+// abandoned. A turn whose preparation is dropped mid-attach (Esc) must not leave MCP off for the
+// session: the next turn gets the attach's outcome.
+#[tokio::test]
+async fn a_turn_dropped_during_its_lazy_attach_leaves_the_attach_running() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().into();
+    ctx.agent_dir = root.path().into();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    let before = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the lazy attach pending while the first turn is dropped.
+    let guard = service.lock().await;
+    {
+        let mut event = turn_event();
+        let turn = before(&mut event, &ctx);
+        tokio::pin!(turn);
+        assert!(futures::poll!(&mut turn).is_pending());
+    }
+    drop(guard);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        before(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("the attach settles");
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {}",
+        service_log(root.path())
+    );
+    assert!(
+        service.lock().await.config.is_some(),
+        "the attach completed"
+    );
+}
+
 #[tokio::test]
 async fn shutdown_cancels_a_first_use_attach_waiting_for_the_service() {
     let root = tempfile::tempdir().unwrap();
@@ -546,6 +595,10 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
 async fn before_agent_start_waits_for_a_held_lock_before_the_first_rebuild() {
     let root = tempfile::tempdir().unwrap();
     let (api, service, ctx, mut before) = instructions_turn_setup(root.path());
+    // A preview starts no attach, so the only step that can hold this turn is the wait for the lock.
+    if let ExtensionEvent::BeforeAgentStart(event) = &mut before {
+        event.preview = true;
+    }
     let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
     // No rebuild has set the kept block yet: the turn waits for the lock, as upstream awaits the
     // service, instead of sending a prompt without the instructions.
@@ -561,7 +614,10 @@ async fn before_agent_start_waits_for_a_held_lock_before_the_first_rebuild() {
         .await
         .expect("the turn proceeds once the lock is released")
         .expect("the turn composes its prompt");
-    assert!(matches!(result, EventResult::BeforeAgentStart(_)));
+    assert!(
+        matches!(result, EventResult::BeforeAgentStart(_)),
+        "the turn composes the MCP block after the lock is released"
+    );
 }
 
 #[test]
