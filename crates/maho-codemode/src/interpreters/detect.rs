@@ -96,9 +96,11 @@ pub(crate) fn remember_output(program: &str, args: &[String], output: ProbeOutpu
         .insert((program.to_owned(), args.to_vec()), output);
 }
 
-/// The path a bare command resolves to on this process's PATH; other commands are kept as given.
+/// The path a bare command resolves to on this process's PATH (Unix: the same `execvp` lookup the
+/// spawn does); other commands, and every command on Windows, are kept as given, because
+/// Windows' own `bun.exe` lookup differs from `resolve_command_path`'s PATHEXT walk.
 fn resolved_program(command: String) -> String {
-    if command.contains(['/', '\\']) {
+    if cfg!(windows) || command.contains(['/', '\\']) {
         return command;
     }
     let environment = std::env::vars().collect();
