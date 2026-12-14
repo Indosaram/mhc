@@ -1,7 +1,5 @@
 use crate::tool::types::EvalRuntimeInfo;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::path::Path;
 
 pub fn js_runtime_info(
     node_version: &str,
@@ -29,38 +27,30 @@ pub fn js_runtime_label(node_version: &str, bun_version: Option<&str>) -> String
     format!("{} {}", runtime.name, runtime.version)
 }
 
-// PERF-DIVERGENCE(senpi jsRuntimeInfo): upstream reads `process.versions` without spawning anything; this port spawned `<runtime> --version` on every extension registration, and now spawns it once per binary per process. The version string is identical.
-/// Versions printed by the runtimes that have run `--version` successfully, by path. Registration
-/// asks again for every session and the same file prints the same version. A failed run is not
-/// kept: a runtime can be installed while mhc is up.
-static VERSIONS: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
-
+// PERF-DIVERGENCE(senpi jsRuntimeInfo): upstream reads `process.versions` without spawning anything; this port spawned `<runtime> --version` on every extension registration, and now spawns it once per binary per process, sharing the run with the interpreter detector's `bun --version` probe of the same binary. The version string is identical.
 /// What `<path> --version` printed without a leading `v`; `None` when it failed or printed nothing.
+/// Registration asks again for every session and the same file prints the same version, so a
+/// successful run is kept for the process (with the interpreter detector's probes). A failed run
+/// is not kept: a runtime can be installed while mhc is up.
 fn version_of(path: &Path) -> Option<String> {
-    if let Some(version) = VERSIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(path)
-    {
-        return Some(version.clone());
-    }
-    let output = std::process::Command::new(path)
-        .arg("--version")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let version = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .trim_start_matches('v')
-        .to_owned();
-    if version.is_empty() {
-        return None;
-    }
-    VERSIONS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(path.to_path_buf(), version.clone());
-    Some(version)
+    let program = path.to_string_lossy();
+    let args = ["--version".to_owned()];
+    let stdout = match crate::interpreters::detect::known_output(&program, &args) {
+        Some((stdout, _)) => stdout,
+        None => {
+            let output = std::process::Command::new(path)
+                .args(&args)
+                .output()
+                .ok()
+                .filter(|output| output.status.success())?;
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            crate::interpreters::detect::remember_output(&program, &args, (stdout.clone(), stderr));
+            stdout
+        }
+    };
+    let version = stdout.trim().trim_start_matches('v').to_owned();
+    (!version.is_empty()).then_some(version)
 }
 
 /// Identity of the bun/node binary the native JS kernel spawns, probed with `--version` on PATH.

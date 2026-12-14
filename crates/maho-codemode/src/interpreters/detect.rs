@@ -75,24 +75,46 @@ type ProbeOutput = (String, String);
 // PERF-DIVERGENCE(senpi codemode InterpreterDetector): upstream detects once per detector; this port builds a detector for every session start, so it keeps the output of each probe command line that succeeded for the rest of the process. The detection result is identical.
 /// Output of the probe command lines that have succeeded in this process: the same `bun --version`
 /// prints the same text. A failed probe is not kept, because a runtime can be installed while mhc
-/// is up.
+/// is up. A bare command is keyed (and run) by its resolved path, so the extension's runtime-info
+/// probe of that same binary (`extension::runtime_info`) reuses the output instead of a second run.
 static KNOWN: Mutex<BTreeMap<ProbeKey, ProbeOutput>> = Mutex::new(BTreeMap::new());
 
-/// Runs the probe command line unless an earlier run of it succeeded in this process.
-async fn probe_once(key: ProbeKey, timeout_ms: u64) -> Result<ProbeOutput, String> {
-    let known = KNOWN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .cloned();
-    if let Some(output) = known {
-        return Ok(output);
-    }
-    let output = run_probe(&key, timeout_ms).await?;
+/// The output an earlier successful run of `program args` left in this process.
+pub(crate) fn known_output(program: &str, args: &[String]) -> Option<ProbeOutput> {
     KNOWN
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .insert(key, output.clone());
+        .get(&(program.to_owned(), args.to_vec()))
+        .cloned()
+}
+
+/// Keeps the output of a successful run of `program args` for the rest of the process.
+pub(crate) fn remember_output(program: &str, args: &[String], output: ProbeOutput) {
+    KNOWN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((program.to_owned(), args.to_vec()), output);
+}
+
+/// The path a bare command resolves to on this process's PATH; other commands are kept as given.
+fn resolved_program(command: String) -> String {
+    if command.contains(['/', '\\']) {
+        return command;
+    }
+    let environment = std::env::vars().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    super::resolve_command::resolve_command_path(&command, &environment, &cwd, cfg!(windows))
+        .map_or(command, |path| path.to_string_lossy().into_owned())
+}
+
+/// Runs the probe command line unless an earlier run of it succeeded in this process.
+async fn probe_once((command, args): ProbeKey, timeout_ms: u64) -> Result<ProbeOutput, String> {
+    let key = (resolved_program(command), args);
+    if let Some(output) = known_output(&key.0, &key.1) {
+        return Ok(output);
+    }
+    let output = run_probe(&key, timeout_ms).await?;
+    remember_output(&key.0, &key.1, output.clone());
     Ok(output)
 }
 
@@ -158,5 +180,22 @@ mod tests {
         assert!(probe_with_new_detector(&program).await.is_err());
         assert!(probe_with_new_detector(&program).await.is_err());
         assert_eq!(run_count(&runs), 2);
+    }
+
+    #[tokio::test]
+    async fn the_runtime_info_probe_reuses_the_detector_run_of_the_same_bun() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runs = dir.path().join("runs");
+        let bun = dir.path().join("bun");
+        let script = format!("#!/bin/sh\necho run >> '{}'\necho v1.4.0\n", runs.display());
+        std::fs::write(&bun, script).expect("write bun");
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("chmod bun");
+        assert!(probe_with_new_detector(&bun).await.is_ok());
+        let path = dir.path().to_string_lossy().into_owned();
+        let environment = std::collections::HashMap::from([("PATH".to_owned(), path)]);
+        let runtime = crate::extension::runtime_info::probe_js_runtime_info(&environment);
+        assert_eq!(runtime.name, "bun");
+        assert_eq!(runtime.version, "1.4.0");
+        assert_eq!(run_count(&runs), 1);
     }
 }
