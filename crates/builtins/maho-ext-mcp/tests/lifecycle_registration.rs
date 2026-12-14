@@ -1140,8 +1140,10 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
     let cwd: PathBuf = temp.path().to_path_buf();
     std::fs::write(
         cwd.join("mcp.json"),
+        // upstream races every attach with `deadlineMs: 0`: a long `startupTimeoutMs` does not hold
+        // the attach (and with it the first turn) for the connect.
         json!({"mcpServers": {"slow": {"type": "http", "url": url, "auth": false,
-            "exposure": "direct", "connectTimeoutMs": 10000}}})
+            "exposure": "direct", "connectTimeoutMs": 10000, "startupTimeoutMs": 60000}}})
         .to_string(),
     )
     .unwrap();
@@ -1168,9 +1170,30 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
             },
         )
         .into(),
+        faux_assistant_message(
+            vec![ContentBlock::text("ok")],
+            FauxAssistantMessageOptions {
+                timestamp: Some(0),
+                ..Default::default()
+            },
+        )
+        .into(),
     ]);
     let streams = faux_streams(provider.core.clone());
+    // The session's active tools at each provider request, in order.
+    let offered: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    // Cleared before the session is disposed, so it does not keep the session alive.
+    let active_tools: Arc<std::sync::Mutex<Option<AgentSession>>> = Arc::default();
+    let (record, active) = (offered.clone(), active_tools.clone());
     let stream_fn: maho_agent::types::StreamFn = Arc::new(move |model, context, options| {
+        record.lock().unwrap().push(
+            active
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(AgentSession::get_active_tool_names)
+                .unwrap_or_default(),
+        );
         streams.stream_simple(model, context, options.map(|options| options.simple))
     });
     let runtime = maho_core::model_runtime::ModelRuntime::create_sync(
@@ -1222,6 +1245,7 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
         auto_title_sessions: Some(false),
     })
     .unwrap();
+    *active_tools.lock().unwrap() = Some(session.clone());
     let registry = Arc::new(HostMcpRegistry::default());
     let recorded = Arc::new(std::sync::Mutex::new(None));
     session
@@ -1274,6 +1298,16 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
         instructions.contains("late slow instructions"),
         "{instructions}"
     );
+    // The deferred registration announces the late tool on the next provider request.
+    session
+        .prompt("again", PromptOptions::default())
+        .await
+        .unwrap();
+    let offered = offered.lock().unwrap().clone();
+    let probe = |tools: &Vec<String>| tools.iter().any(|name| name == "mcp_slow_probe");
+    assert!(!probe(&offered[0]), "{offered:?}");
+    assert!(offered.last().is_some_and(probe), "{offered:?}");
+    active_tools.lock().unwrap().take();
 
     session.dispose().await;
     registry.dispose().await.unwrap();

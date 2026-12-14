@@ -1223,7 +1223,7 @@ impl McpService {
             let shared_handle = connection.shared.clone();
             self.connections.insert(name.clone(), connection);
             self.wire_list_changed(name).await;
-            // Upstream races every startup connect bounded by the race deadline
+            // Upstream races every startup connect, with `deadlineMs: 0`
             // (`shouldRaceMcpStartup(lifecycle) || cachedCatalog === undefined`): a cold
             // lazy server with no cached catalog also races so its catalog lands and the
             // deferred registration below publishes its tools. A cached lazy server needs
@@ -1244,11 +1244,6 @@ impl McpService {
                 // registration that follows it.
                 let registration_cancel = self.background_cancel.token();
                 let race_window_closed = race_window_closed.clone();
-                let timeout = crate::startup_race::resolve_mcp_startup_timeout_ms(
-                    server_config.startup_timeout_ms,
-                    env.get(crate::startup_race::MCP_STARTUP_TIMEOUT_ENV)
-                        .map(String::as_str),
-                );
                 let (sender, settled) = tokio::sync::watch::channel(false);
                 let (reg_sender, mut reg_settled) = tokio::sync::watch::channel(false);
                 self.deferred.track(async move {
@@ -1351,28 +1346,26 @@ impl McpService {
                         }
                     }));
                 }
-                races.push((timeout, settled));
+                races.push(settled);
             }
         }
         // PERF-DIVERGENCE(senpi mcp service.ts): upstream wires list-changed before racing and runs every
         // startup race concurrently (Promise.all). The earlier port raced each server in turn and wired
         // list-changed after the race, so wire_list_changed queued on the entry lock the connect task holds
         // and waited out each whole connect (~5s at startup). Same wiring and deadlines; only ordering/overlap.
-        let _ =
-            futures::future::join_all(races.into_iter().map(|(timeout, mut settled)| async move {
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs_f64(timeout / 1000.0),
-                    async {
-                        while !*settled.borrow() {
-                            if settled.changed().await.is_err() {
-                                break;
-                            }
-                        }
-                    },
-                )
-                .await;
-            }))
+        let _ = futures::future::join_all(races.into_iter().map(|mut settled| async move {
+            // upstream `#syncFromConfig` passes `deadlineMs: 0` on every attach and re-sync
+            // (startup, new, resume, fork, reload): the race only sees connects already settled.
+            let _ = tokio::time::timeout(std::time::Duration::ZERO, async {
+                while !*settled.borrow() {
+                    if settled.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
             .await;
+        }))
+        .await;
         race_window_closed.store(true, std::sync::atomic::Ordering::SeqCst);
         let mut declared = BTreeMap::new();
         for (name, connection) in &self.connections {

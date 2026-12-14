@@ -90,8 +90,10 @@ async fn real_service_reauthorization_disable_cancels_prompt_and_prevents_spawn(
         .attach_skill_mcp_servers(&declarations)
         .await
         .unwrap();
-    // The cold service attach has already consumed the first materialization
-    // while racing its startup connect. Reconnect itself must reauthorize.
+    // The attach races its startup connect with deadline 0, so that connect settles in the
+    // background; it has consumed the first materialization once the attach settles.
+    service.when_attach_settled().await;
+    // Reconnect itself must reauthorize.
     let connection = service.connections["probe"]
         .entry
         .lock()
