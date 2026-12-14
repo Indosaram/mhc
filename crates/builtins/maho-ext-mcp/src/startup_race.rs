@@ -332,13 +332,29 @@ impl McpBackgroundCancel {
     pub fn cancel_all(&self) {
         self.0.send_modify(|generation| *generation += 1);
     }
-    /// `work`, or `None` when `cancel_all` runs before it finishes. The cancel point is fixed
-    /// here, at creation, so a future first polled after a shutdown does not run.
+    /// A token cancelled by every later `cancel_all`. Take it where the work starts (a connect
+    /// task's spawn), so work that only reaches its cancellable step after a shutdown is cancelled.
+    pub fn token(&self) -> McpCancelToken {
+        McpCancelToken(self.0.subscribe())
+    }
+    /// `work` under a token taken now.
     pub fn cancellable<F: std::future::Future>(
         &self,
         work: F,
     ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
-        let mut generation = self.0.subscribe();
+        self.token().cancellable(work)
+    }
+}
+/// The generation a background task started in; see [`McpBackgroundCancel::token`].
+#[derive(Clone)]
+pub struct McpCancelToken(tokio::sync::watch::Receiver<u64>);
+impl McpCancelToken {
+    /// `work`, or `None` when a `cancel_all` after this token was taken runs first.
+    pub fn cancellable<F: std::future::Future>(
+        &self,
+        work: F,
+    ) -> impl std::future::Future<Output = Option<F::Output>> + use<F> {
+        let mut generation = self.0.clone();
         async move {
             tokio::select! {
                 biased;

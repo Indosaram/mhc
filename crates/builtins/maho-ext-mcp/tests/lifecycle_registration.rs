@@ -406,6 +406,41 @@ fn kept_instructions_are_unknown_until_the_first_rebuild() {
 }
 
 #[tokio::test]
+async fn session_shutdown_does_not_wait_for_a_background_job_holding_the_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path());
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    handler(&mut before, &ctx)
+        .await
+        .expect("the first turn attaches");
+    // A late registration or tools-changed refresh: holds the service lock across a server round
+    // trip that does not finish before the session shuts down.
+    let cancel = service.lock().await.background_cancel();
+    let (locked_send, locked) = tokio::sync::oneshot::channel();
+    let held = service.clone();
+    let job = tokio::spawn(cancel.cancellable(async move {
+        let _guard = held.lock_owned().await;
+        locked_send.send(()).unwrap();
+        std::future::pending::<()>().await;
+    }));
+    locked.await.unwrap();
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        reason: SessionReason::New,
+        target_session_file: None,
+        signal: None,
+    });
+    let dispose = &api.registered.handlers[&EventKind::SessionShutdown][0];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        dispose(&mut shutdown, &ctx),
+    )
+    .await
+    .expect("the dispose must not queue behind the background job")
+    .expect("the dispose succeeds");
+    assert_eq!(job.await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn session_start_registers_direct_mode_mcp_tools_into_the_real_session() {
     use maho_ai::providers::faux::{
         FauxAssistantMessageOptions, RegisterFauxProviderOptions, faux_assistant_message,
