@@ -683,7 +683,7 @@ pub fn factories_with_mcp_registry(
             // RESERVED (assembly, sequential): the builtin-mcps owner's native MCP declaration is
             // added here once its source receipt lands; this is the MCP declaration seam the plan
             // marks integrator-owned. Do not integrate from a summary.
-            factory("mcp", Mcp { gate: mcp_gate.clone(), tool_search: tool_search_service.clone(), shared_registry: mcp_registry }),
+            factory("mcp", Mcp { gate: mcp_gate.clone(), tool_search: tool_search_service.clone(), session_owned: mcp_registry.is_none(), registry: mcp_registry.unwrap_or_default() }),
         ].into_iter().map(|factory| {
             let extension: Arc<dyn Extension> = Arc::from(factory.extension);
             NativeAsyncExtensionFactory { path: factory.path, source_info: factory.source_info,
@@ -945,7 +945,22 @@ impl Extension for ToolSearch {
 struct Mcp {
     gate: Arc<std::sync::Mutex<Option<maho_ext_mcp::service::McpNativeToolSearchGate>>>,
     tool_search: Arc<std::sync::Mutex<Option<super::tool_search::SharedToolSearchService>>>,
-    shared_registry: Option<Arc<maho_ext_mcp::host_registry::HostMcpRegistry>>,
+    /// The host's registry, or one this factory keeps for every runtime it registers (each
+    /// session replacement registers the extension again).
+    registry: Arc<maho_ext_mcp::host_registry::HostMcpRegistry>,
+    /// No host registry was passed, so the sessions of this factory own `registry`.
+    session_owned: bool,
+}
+/// Upstream `shouldDisposeMcpService`: only a quit or a reload ends the factory-owned registry.
+fn registry_ends_with(event: &maho_ext_api::ExtensionEvent) -> bool {
+    matches!(
+        event,
+        maho_ext_api::ExtensionEvent::SessionShutdown(shutdown)
+            if matches!(
+                shutdown.reason,
+                maho_ext_api::SessionReason::Quit | maho_ext_api::SessionReason::Reload
+            )
+    )
 }
 /// Distinct lease owner per session service on a host-shared registry (senpi passes the
 /// `McpService` instance itself as the owner).
@@ -958,13 +973,7 @@ impl Extension for Mcp {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let owner = NEXT_MCP_OWNER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (registry, session_owned) = match &self.shared_registry {
-            Some(registry) => (registry.clone(), false),
-            None => (
-                Arc::new(maho_ext_mcp::host_registry::HostMcpRegistry::default()),
-                true,
-            ),
-        };
+        let registry = self.registry.clone();
         let extension = maho_ext_mcp::index::McpExtension {
             registry: registry.clone(),
             owner,
@@ -972,16 +981,22 @@ impl Extension for Mcp {
         };
         let service = extension.register_with_service(api);
         // A host-shared registry outlives every session: the service's own shutdown detaches this
-        // owner's leases, and only a session-private registry is torn down with the session.
-        if session_owned {
+        // owner's leases. The factory's own registry is torn down when its sessions end (quit) or the
+        // runtime reloads, as upstream `shouldDisposeMcpService` disposes its service. A new, resumed
+        // or forked session re-attaches to the connections the replaced one released, as upstream's
+        // process-wide service keeps them, instead of closing and reconnecting every server.
+        if self.session_owned {
             api.on(
                 maho_ext_api::EventKind::SessionShutdown,
-                Arc::new(move |_, _| {
+                Arc::new(move |event, _| {
                     let registry = registry.clone();
+                    let dispose = registry_ends_with(event);
                     Box::pin(async move {
-                        registry.dispose().await.map_err(|error| {
-                            maho_ext_api::ExtensionFailure::new(error.to_string())
-                        })?;
+                        if dispose {
+                            registry.dispose().await.map_err(|error| {
+                                maho_ext_api::ExtensionFailure::new(error.to_string())
+                            })?;
+                        }
                         Ok(maho_ext_api::EventResult::None)
                     })
                 }),
@@ -1013,6 +1028,105 @@ impl Extension for Todo {
             }),
         }
         .register(api);
+    }
+}
+
+#[cfg(test)]
+mod mcp_registry_tests {
+    use maho_ext_api::{
+        EventBus, EventKind, Extension, ExtensionApi, ExtensionEvent, ExtensionRuntime,
+        ExtensionSessionProfile, LoadedExtension, SessionReason, SessionShutdownEvent, SourceInfo,
+    };
+    use maho_ext_mcp::{
+        config_schema::McpServerConfig, connection::ServerConnection, log::McpLogger,
+    };
+    use std::sync::{Arc, Mutex};
+
+    async fn shut_down(api: &ExtensionApi, reason: SessionReason) {
+        let ctx = crate::cli::project_trust::project_trust_extension_context_with(
+            "/tmp",
+            "/tmp/agent",
+            maho_core::project_trust::AppMode::Interactive,
+            Arc::new(crate::cli::project_trust_headless::HeadlessProjectTrustUi {
+                mode: maho_core::project_trust::AppMode::Interactive,
+            }),
+            false,
+        );
+        for handler in &api.registered.handlers[&EventKind::SessionShutdown] {
+            let mut event = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                reason,
+                target_session_file: None,
+                signal: None,
+            });
+            handler(&mut event, &ctx).await.expect("shutdown handler");
+        }
+    }
+
+    /// Upstream keeps its process-wide MCP service across a new, resumed or forked session and
+    /// disposes it only on quit or reload; the factory-owned registry follows the same lifetime.
+    #[tokio::test]
+    async fn the_factory_registry_outlives_a_session_replacement_and_ends_on_quit() {
+        let root = tempfile::tempdir().expect("log dir");
+        let mcp = super::Mcp {
+            gate: Arc::default(),
+            tool_search: Arc::default(),
+            registry: Arc::default(),
+            session_owned: true,
+        };
+        mcp.registry.attach(
+            "key",
+            u64::MAX,
+            || {
+                ServerConnection::new(
+                    "server",
+                    McpServerConfig::default(),
+                    None,
+                    Arc::new(Mutex::new(
+                        McpLogger::new("server", root.path(), None).expect("logger"),
+                    )),
+                )
+            },
+            false,
+        );
+        let api = |mcp: &super::Mcp| {
+            let mut api = ExtensionApi::new(
+                LoadedExtension::new("<builtin:mcp>", "/tmp".into(), SourceInfo::default()),
+                ExtensionSessionProfile::default(),
+                EventBus::default(),
+                ExtensionRuntime::default(),
+            );
+            mcp.register(&mut api);
+            api
+        };
+        for reason in [
+            SessionReason::New,
+            SessionReason::Resume,
+            SessionReason::Fork,
+        ] {
+            shut_down(&api(&mcp), reason).await;
+            assert_eq!(mcp.registry.size(), 1, "{reason:?} keeps the registry");
+        }
+        shut_down(&api(&mcp), SessionReason::Quit).await;
+        assert_eq!(mcp.registry.size(), 0, "quit disposes the registry");
+    }
+
+    #[test]
+    fn only_quit_and_reload_end_the_factory_registry() {
+        for (reason, ends) in [
+            (SessionReason::Startup, false),
+            (SessionReason::New, false),
+            (SessionReason::Resume, false),
+            (SessionReason::Fork, false),
+            (SessionReason::Quit, true),
+            (SessionReason::Reload, true),
+        ] {
+            let event = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+                reason,
+                target_session_file: None,
+                signal: None,
+            });
+            assert_eq!(super::registry_ends_with(&event), ends, "{reason:?}");
+        }
     }
 }
 
