@@ -357,15 +357,34 @@ async fn failed_receipt_is_delivered_again_next_start() {
 }
 
 /// A child process the test controls: it carries the record's `--session-id` and exits when its
-/// stdin closes.
+/// stdin closes. Returns once the child has printed its ready line, so it has exec'd and its
+/// command line is the one recovery matches (a forked child still shows the test binary's).
 #[cfg(unix)]
-fn live_child(session_id: &str) -> tokio::process::Child {
-    tokio::process::Command::new("sh")
-        .args(["-c", "read line", "sh", "--session-id", session_id])
+async fn live_child(session_id: &str) -> tokio::process::Child {
+    use tokio::io::AsyncBufReadExt;
+    let mut child = tokio::process::Command::new("sh")
+        .args([
+            "-c",
+            "echo ready; read line",
+            "sh",
+            "--session-id",
+            session_id,
+        ])
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn sh")
+        .expect("spawn sh");
+    let stdout = child.stdout.take().expect("child stdout");
+    let mut line = String::new();
+    tokio::time::timeout(
+        LIMIT,
+        tokio::io::BufReader::new(stdout).read_line(&mut line),
+    )
+    .await
+    .expect("child ready in time")
+    .expect("read ready line");
+    assert_eq!(line.trim(), "ready");
+    child
 }
 
 /// §5 test 4: a child still running is re-attached, stays live (counted like a run started
@@ -378,7 +397,7 @@ async fn running_child_is_reattached_and_delivered_when_it_exits() {
     let manager = manager(dir.path(), &runner, TaskSettings::default());
     let (sink, mut rx) = Sink::new(false);
     bind_settled_batcher(&manager, api(&sink), 8_000, 24_000);
-    let mut child = live_child("Alive-child");
+    let mut child = live_child("Alive-child").await;
     let mut record = left_behind("Alive", "running", child.id());
     record.pid_started_at_ms = Some(maho_task::record::now_ms());
     manager.state().save(&record).expect("save");
@@ -418,7 +437,7 @@ async fn resume_children_off_interrupts_and_delivers() {
     let manager = manager(dir.path(), &runner, settings);
     let (sink, mut rx) = Sink::new(false);
     bind_settled_batcher(&manager, api(&sink), 8_000, 24_000);
-    let mut child = live_child("Kept-child");
+    let mut child = live_child("Kept-child").await;
     let mut record = left_behind("Kept", "running", child.id());
     record.pid_started_at_ms = Some(maho_task::record::now_ms());
     manager.state().save(&record).expect("save");
