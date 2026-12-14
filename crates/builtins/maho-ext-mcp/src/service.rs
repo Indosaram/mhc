@@ -1130,8 +1130,14 @@ impl McpService {
                     }
                 }
             }
+            // Tracked before the first await: a shutdown that aborts this sync at an await below still
+            // finds the connection the registry attach above leased to this owner, and detaches it.
+            let credentials_current = connection.credentials_current.clone();
+            let entry_handle = connection.entry.clone();
+            let shared_handle = connection.shared.clone();
+            self.connections.insert(name.clone(), connection);
             {
-                let mut entry = connection.entry.lock().await;
+                let mut entry = entry_handle.lock().await;
                 entry.connection.set_elicitation_ui(self.elicitation_ui());
                 entry.artifacts = Some(self.output_artifacts.clone());
                 // A server that declares references re-reads them for every transport; a changed snapshot
@@ -1147,7 +1153,7 @@ impl McpService {
                         });
                     });
                     // shared-connection.ts: a pooled connection's changed snapshot re-keys every lease.
-                    let rekey = match &connection.shared {
+                    let rekey = match &shared_handle {
                         Some(lease) => {
                             lease.shared.on_generation_changed(self.owner, own_rekey);
                             let shared = Arc::downgrade(&lease.shared);
@@ -1216,12 +1222,8 @@ impl McpService {
                 }
             };
             if let Some(cached) = &cached_catalog {
-                connection.entry.lock().await.cached_catalog = Some(cached.clone());
+                entry_handle.lock().await.cached_catalog = Some(cached.clone());
             }
-            let credentials_current = connection.credentials_current.clone();
-            let entry_handle = connection.entry.clone();
-            let shared_handle = connection.shared.clone();
-            self.connections.insert(name.clone(), connection);
             self.wire_list_changed(name).await;
             // Upstream races every startup connect, with `deadlineMs: 0`
             // (`shouldRaceMcpStartup(lifecycle) || cachedCatalog === undefined`): a cold
