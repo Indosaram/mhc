@@ -217,7 +217,7 @@ pub struct CrashInput<'a> {
 pub fn record_crash(crash: CrashInput<'_>, path: &str) -> Option<CrashRecord> {
     let record = CrashRecord {
         timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        version: crate::engine_build_identity::ENGINE_VERSION.to_owned(),
+        version: crate::engine_build_identity::engine_version().to_owned(),
         kind: crash.kind,
         message: crash.message.to_owned(),
         stack: crash

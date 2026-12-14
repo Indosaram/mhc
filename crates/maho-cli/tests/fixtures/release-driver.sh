@@ -60,6 +60,8 @@ esac
 case "$script" in
   *'rmdir /s '*|*'if exist '*|*'cd /d '*|*'cmd /c '*) exit 90 ;;
   *'rev-parse HEAD'*) printf '%s\n' "$PIN" ;;
+  # The mac host's ssh exit status is not trusted; the driver reads this marker instead.
+  *'__mhc_exit='*) printf '\n__mhc_exit=0\n' ;;
 esac
 SH
 cat > bin/scp <<'SH'

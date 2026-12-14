@@ -19,6 +19,15 @@ pub fn current_version() -> &'static str {
     option_env!("MHC_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// The engine version `mhc` registers with maho-core at startup: `SENPI_ENGINE_VERSION` when the
+/// build sets it, else [`current_version`].
+pub fn engine_version() -> &'static str {
+    match option_env!("SENPI_ENGINE_VERSION") {
+        Some(version) if !version.is_empty() => version,
+        _ => current_version(),
+    }
+}
+
 /// The version this installation runs as. A build stamp that is not a release version falls back to
 /// the `versions/<v>/` directory the payload runs from, because a locally built payload dropped there
 /// is installed as `<v>`. Both missing means the build cannot update itself; that is reported here

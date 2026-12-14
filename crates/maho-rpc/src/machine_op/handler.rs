@@ -15,7 +15,7 @@ use crate::machine_op::wire::{
     machine_op_malformed, machine_op_unavailable, non_empty_text, parse_machine_op,
     parse_owned_op_lookup,
 };
-use maho_core::engine_build_identity::ENGINE_VERSION;
+use maho_core::engine_build_identity::engine_version;
 use maho_machine_ops::{
     AbortSignal, DEFAULT_LIMITS, HeldTerminal, HolderLink, HolderSpawnRequest,
     LocalMachineOpsOptions, MachineOpError, MachineOps, OpErrorCode, OpFuture,
@@ -219,7 +219,7 @@ impl MachineOpHandler {
                     "ok": true,
                     "terminals": self.terminals.running(),
                     "cache": self.cache.len(),
-                    "version": ENGINE_VERSION,
+                    "version": engine_version(),
                 }),
             ),
         }
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(health["data"]["ok"], true);
         assert_eq!(health["data"]["terminals"], 0);
         assert_eq!(health["data"]["cache"], 0);
-        assert_eq!(health["data"]["version"], ENGINE_VERSION);
+        assert_eq!(health["data"]["version"], engine_version());
 
         handler.hold();
         let record = json!({

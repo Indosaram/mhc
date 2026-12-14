@@ -151,12 +151,11 @@ Linux one, after which every crate waited out a timeout before compiling without
 release server never idles out: sccache's idle timer counts request arrivals only, so a
 long crate could outlive it.
 
-Release builds also compile every crate on the builder itself. The Linux wrapper reads
-`SCCACHE_WRAP_CONF`, which the release points at a config without `[dist]`: cargo runs
-one job per local core, so sccache-dist adds no parallelism there, only network round
-trips and a dependency on shared workers (one retired worker failed a release). The
-compile cache itself stays on. On each host the wrapper must keep an already-set
-`SCCACHE_SERVER_PORT`, `SCCACHE_IDLE_TIMEOUT` and `SCCACHE_WRAP_CONF`.
+sccache-dist is not used on any builder. Its workers receive only the declared compile
+inputs, so a proc macro that reads a file next to its crate (`wayland-scanner` reading
+`wayland.xml`) panicked there and failed the build; cargo also runs one job per local core,
+so it added round trips rather than parallelism. On each host the wrapper must keep an
+already-set `SCCACHE_SERVER_PORT` and `SCCACHE_IDLE_TIMEOUT`.
 
 ### Windows: do not rely on the SSH login shell
 

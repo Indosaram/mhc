@@ -4,7 +4,7 @@ use std::path::Path;
 
 use crate::brand::{BrandProfile, injected_brand_profile};
 use crate::config::get_package_dir;
-use crate::engine_build_identity::ENGINE_VERSION;
+use crate::engine_build_identity::engine_version;
 use crate::paths::lexical_resolve;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub fn resolve_changelog_source() -> ChangelogSource {
         None => ChangelogSource {
             id: "engine".to_owned(),
             path: get_changelog_path(),
-            version: Some(ENGINE_VERSION.to_owned()),
+            version: Some(engine_version().to_owned()),
             rewrite_links: true,
         },
     }
@@ -63,7 +63,7 @@ mod tests {
         assert!(source.path.ends_with("CHANGELOG.md"));
         if source.id == "engine" {
             assert!(source.rewrite_links);
-            assert_eq!(source.version.as_deref(), Some(ENGINE_VERSION));
+            assert_eq!(source.version.as_deref(), Some(engine_version()));
         }
     }
 
