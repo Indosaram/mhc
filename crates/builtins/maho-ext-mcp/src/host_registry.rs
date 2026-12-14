@@ -179,15 +179,16 @@ impl HostMcpRegistry {
             .flatten()
             .map(|entry| entry.connection)
             .collect::<Vec<_>>();
+        // Every dispose runs to completion; the first error is reported after all of them.
         let (owned, shared) = futures::future::join(
-            futures::future::try_join_all(
-                connections.iter().map(|connection| connection.dispose()),
-            ),
-            futures::future::try_join_all(shared.values().map(|connection| connection.dispose())),
+            futures::future::join_all(connections.iter().map(|connection| connection.dispose())),
+            futures::future::join_all(shared.values().map(|connection| connection.dispose())),
         )
         .await;
-        owned?;
-        shared?;
+        owned
+            .into_iter()
+            .chain(shared)
+            .collect::<Result<Vec<()>, _>>()?;
         Ok(())
     }
     pub fn size(&self) -> usize {
