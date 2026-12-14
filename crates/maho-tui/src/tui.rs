@@ -2543,6 +2543,17 @@ impl TuiBase {
         state.render_requested && state.render_due_at_ms.is_some_and(|due| due <= now_ms)
     }
 
+    /// Milliseconds until the requested frame is due (0 once it is), or `None` with no frame
+    /// requested. senpi's throttled `scheduleRender` is a timer that wakes its event loop; a host
+    /// that waits for input bounds the wait by this so a throttled frame is not left for the wait.
+    pub fn render_wait_ms(&self, now_ms: u64) -> Option<u64> {
+        let state = self.state.borrow();
+        if !state.render_requested {
+            return None;
+        }
+        state.render_due_at_ms.map(|due| due.saturating_sub(now_ms))
+    }
+
     /// senpi's `scheduleRender`/`commitExpeditedRender` timer callback: when a frame is due at
     /// `now_ms`, clear the request and record `now_ms` as the last render so the next
     /// non-input request is throttled to `min_render_interval_ms`. Returns whether the caller
@@ -4563,6 +4574,24 @@ mod tests {
         };
         TuiBase::store_previous_raw_lines(&mut state, raw_lines);
         state
+    }
+
+    /// A throttled frame has a due time the host waits for; an input frame is due at once.
+    #[test]
+    fn a_throttled_frame_reports_when_it_is_due() {
+        let mut base = TuiBase::default();
+        assert_eq!(base.render_wait_ms(0), None, "no frame requested");
+        base.request_render(false, 100);
+        assert!(base.take_due_render(100));
+        base.request_render(false, 105);
+        let interval = base.min_render_interval_ms();
+        assert_eq!(base.render_wait_ms(105), Some(interval - 5));
+        assert!(!base.take_due_render(105));
+        assert_eq!(base.render_wait_ms(100 + interval), Some(0));
+        assert!(base.take_due_render(100 + interval));
+        assert_eq!(base.render_wait_ms(100 + interval), None);
+        base.request_render_from(false, "input", 100 + interval + 1);
+        assert_eq!(base.render_wait_ms(100 + interval + 1), Some(0));
     }
 
     #[test]
