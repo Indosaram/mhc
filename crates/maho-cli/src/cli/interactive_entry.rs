@@ -678,6 +678,15 @@ pub async fn run(
             // once per frame cost one frame of stdin wait per await. Keep advancing it while its
             // waker fires (the runtime's timers and IO run at each yield), up to one frame of
             // budget, then paint and read input.
+            let frame_ms = screen.base().min_render_interval_ms();
+            let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
+            while mode.has_parked_actions() && std::time::Instant::now() < budget {
+                tokio::task::yield_now().await;
+                if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
+                mode.poll_turn_with(&parked_waker);
+            }
+            // The wait is chosen after that loop, so an exit or a throttled frame its polls left is
+            // honoured.
             // While something on screen animates, keep the frame cadence. When nothing does, the
             // per-frame bookkeeping above (mode event drains, control-surface publishing, footer
             // polls, settings reads) is pure waste: wait for input up to a coarse idle interval
@@ -688,7 +697,6 @@ pub async fn run(
             // A frame the throttle deferred (content changed within one frame interval of the last
             // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
             // or that paint would trail by a whole idle interval.
-            let frame_ms = screen.base().min_render_interval_ms();
             // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
             // waiting for input first held the exit for a whole idle interval.
             let wait_ms = if mode.shutdown_requested {
@@ -700,12 +708,6 @@ pub async fn run(
             };
             let wait_now = u64::try_from(clock.elapsed().as_millis()).map_err(|error| error.to_string())?;
             let wait_ms = screen.base().render_wait_ms(wait_now).map_or(wait_ms, |due| due.min(wait_ms));
-            let budget = std::time::Instant::now() + std::time::Duration::from_millis(frame_ms);
-            while mode.has_parked_actions() && std::time::Instant::now() < budget {
-                tokio::task::yield_now().await;
-                if !parked_wake.woken.swap(false, std::sync::atomic::Ordering::SeqCst) { break; }
-                mode.poll_turn_with(&parked_waker);
-            }
             #[cfg(unix)]
             let pumped = match &input_wait {
                 Some(input) => {
