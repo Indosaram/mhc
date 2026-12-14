@@ -546,6 +546,10 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
 async fn before_agent_start_waits_for_a_held_lock_before_the_first_rebuild() {
     let root = tempfile::tempdir().unwrap();
     let (api, service, ctx, mut before) = instructions_turn_setup(root.path());
+    // A preview starts no attach, so the only step that can hold this turn is the wait for the lock.
+    if let ExtensionEvent::BeforeAgentStart(event) = &mut before {
+        event.preview = true;
+    }
     let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
     // No rebuild has set the kept block yet: the turn waits for the lock, as upstream awaits the
     // service, instead of sending a prompt without the instructions.
@@ -561,7 +565,10 @@ async fn before_agent_start_waits_for_a_held_lock_before_the_first_rebuild() {
         .await
         .expect("the turn proceeds once the lock is released")
         .expect("the turn composes its prompt");
-    assert!(matches!(result, EventResult::BeforeAgentStart(_)));
+    assert!(
+        matches!(result, EventResult::BeforeAgentStart(_)),
+        "the turn composes the MCP block after the lock is released"
+    );
 }
 
 #[test]
