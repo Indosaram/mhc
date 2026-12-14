@@ -497,6 +497,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         if let Some((rx, bounded)) = own_attach {
                             let attach = wait_for_attach(rx);
                             let outcome = if bounded {
+                                // A bound that runs out fails this turn only: the attach keeps going
+                                // (shutdown can still abort it) and a later turn awaits its outcome.
                                 tokio::time::timeout(
                                     std::time::Duration::from_millis(
                                         crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
@@ -504,19 +506,16 @@ pub fn register_mcp_lifecycle_with_tool_search(
                                     attach,
                                 )
                                 .await
-                                .unwrap_or_else(|_| Err("MCP attach timed out".into()))
+                                .map_err(|_| ExtensionFailure::new("MCP attach timed out"))?
                             } else {
                                 attach.await
-                            }
-                            .map_err(ExtensionFailure::new);
-                            if let Some(task) = tasks
+                            };
+                            // The outcome is in: the attach task has ended.
+                            tasks
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .remove(&session_id)
-                            {
-                                task.abort();
-                            }
-                            outcome?;
+                                .remove(&session_id);
+                            outcome.map_err(ExtensionFailure::new)?;
                         } else if !event.preview && !attach_flag.swap(true, Ordering::SeqCst) {
                             // upstream `attach(...)` here becomes this scope's attach: a later turn awaits
                             // its outcome instead of attaching again.

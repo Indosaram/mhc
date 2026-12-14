@@ -228,6 +228,57 @@ async fn first_use_attach_failure_is_logged_and_not_retried() {
     );
 }
 
+// upstream `onBeforeAgentStart` awaits a first-use attach without a bound. The port bounds the
+// turn's wait; a bound that runs out fails that turn only, and the attach still completes for the
+// next one.
+#[tokio::test(start_paused = true)]
+async fn a_first_use_attach_slower_than_the_turn_bound_still_attaches() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+    let mut ctx = context();
+    ctx.cwd = root.path().into();
+    ctx.agent_dir = root.path().into();
+    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    let mut api = ExtensionApi::new(
+        registered,
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
+        &mut api,
+        Arc::new(HostMcpRegistry::default()),
+        1,
+    );
+    let guard = service.lock().await;
+    let mut call = ExtensionEvent::ToolCall(ToolCallEvent {
+        tool_call_id: "call".into(),
+        tool_name: "bash".into(),
+        input: json!({}),
+        parent_tool_call_id: None,
+    });
+    (api.registered.handlers[&EventKind::ToolCall][0])(&mut call, &ctx)
+        .await
+        .expect("tool call starts the attach");
+    let before = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // The held service lock keeps the attach waiting past the bound (virtual time).
+    let result = before(&mut turn_event(), &ctx).await;
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    assert!(service_log(root.path()).contains("MCP attach timed out"));
+    drop(guard);
+    let result = before(&mut turn_event(), &ctx).await;
+    assert!(
+        matches!(result, Ok(EventResult::BeforeAgentStart(_))),
+        "the later turn composes the MCP block: {}",
+        service_log(root.path())
+    );
+    assert!(!service_log(root.path()).contains("without a result"));
+    assert!(
+        service.lock().await.config.is_some(),
+        "the attach completed"
+    );
+}
+
 #[tokio::test]
 async fn shutdown_cancels_a_first_use_attach_waiting_for_the_service() {
     let root = tempfile::tempdir().unwrap();
