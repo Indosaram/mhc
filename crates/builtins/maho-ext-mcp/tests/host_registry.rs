@@ -163,3 +163,77 @@ async fn invalidate_identity_bumps_only_connections_of_that_identity() {
     assert_eq!(plain.generation(), 0);
     registry.dispose().await.unwrap();
 }
+
+fn connected_fixture(root: &std::path::Path, name: &str) -> Arc<ServerConnection> {
+    ServerConnection::new(
+        name,
+        McpServerConfig {
+            enabled: Some(true),
+            transport: Some(Transport::Stdio),
+            command: Some(crate::support::node()),
+            args: Some(vec![
+                crate::support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),
+                "--tools".into(),
+                "1".into(),
+            ]),
+            connect_timeout_ms: Some(30000.0),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Mutex::new(McpLogger::new(name, root, None).unwrap())),
+    )
+}
+
+/// The (virtual) instant a connection is disabled, which its dispose does before it shuts the
+/// transport down.
+fn disabled_at(connection: &ServerConnection) -> tokio::task::JoinHandle<tokio::time::Instant> {
+    let mut states = connection.on_state_change();
+    tokio::spawn(async move {
+        loop {
+            if states.recv().await.unwrap().state == ServerConnectionState::Disabled {
+                return tokio::time::Instant::now();
+            }
+        }
+    })
+}
+
+// host-registry.ts `dispose`: owned and shared connections close together (`Promise.all`), so a
+// quit waits for one transport shutdown grace, not one per group.
+#[tokio::test]
+async fn dispose_closes_owned_and_shared_connections_together() {
+    let root = tempfile::tempdir().unwrap();
+    let registry = HostMcpRegistry::default();
+    let owned = registry.attach(
+        "owned",
+        1,
+        || connected_fixture(root.path(), "owned"),
+        false,
+    );
+    let physical = connected_fixture(root.path(), "shared");
+    let shared = maho_ext_mcp::shared_connection::SharedMcpConnection::with_idle_timeout(
+        physical.clone(),
+        root.path().into(),
+        "hash".into(),
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(60),
+    );
+    let _lease = registry
+        .attach_shared("shared", 1, || shared.clone())
+        .unwrap();
+    owned.connect().await.unwrap();
+    physical.connect().await.unwrap();
+    // Virtual time from here on: the transport shutdown grace advances the clock, nothing else does
+    // between the two disables when they start together.
+    tokio::time::pause();
+    let (owned_disabled, shared_disabled) = (disabled_at(&owned), disabled_at(&physical));
+    registry.dispose().await.unwrap();
+    let (owned_disabled, shared_disabled) = (
+        owned_disabled.await.unwrap(),
+        shared_disabled.await.unwrap(),
+    );
+    let apart = owned_disabled.max(shared_disabled) - owned_disabled.min(shared_disabled);
+    assert!(
+        apart < std::time::Duration::from_millis(100),
+        "one group waited for the other's shutdown grace: {apart:?}"
+    );
+}
