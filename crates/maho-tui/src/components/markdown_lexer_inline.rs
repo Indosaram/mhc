@@ -976,3 +976,41 @@ fn clip_to_inline_extension(src: &str) -> &str {
     let start_index = utf16_len(&temp_src[..captures.start()]);
     slice_utf16(src, 0, start_index + dropped_units)
 }
+
+/// Compiles every rule above; see `markdown::warm_lexer`.
+pub(crate) fn force_rules() {
+    LazyLock::force(&R_ESCAPE);
+    LazyLock::force(&R_INLINE_CODE);
+    LazyLock::force(&R_BR);
+    LazyLock::force(&R_INLINE_TEXT);
+    LazyLock::force(&R_TAG);
+    LazyLock::force(&R_LINK);
+    LazyLock::force(&R_REFLINK);
+    LazyLock::force(&R_NOLINK);
+    LazyLock::force(&R_REFLINK_SEARCH);
+    LazyLock::force(&R_ANY_PUNCTUATION);
+    LazyLock::force(&R_BLOCK_SKIP);
+    LazyLock::force(&R_EM_STRONG_LDELIM);
+    LazyLock::force(&R_EM_STRONG_RDELIM_AST);
+    LazyLock::force(&R_EM_STRONG_RDELIM_UND);
+    LazyLock::force(&R_PUNCTUATION);
+    LazyLock::force(&R_AUTOLINK);
+    LazyLock::force(&R_URL);
+    LazyLock::force(&R_BACKPEDAL);
+    LazyLock::force(&R_START_ATAG);
+    LazyLock::force(&R_END_ATAG);
+    LazyLock::force(&R_START_PRE_SCRIPT);
+    LazyLock::force(&R_END_PRE_SCRIPT);
+    LazyLock::force(&R_START_ANGLE);
+    LazyLock::force(&R_END_ANGLE);
+    LazyLock::force(&R_MULTIPLE_SPACE);
+    LazyLock::force(&R_STARTING_SPACE);
+    LazyLock::force(&R_ENDING_SPACE);
+    LazyLock::force(&R_NON_SPACE);
+    LazyLock::force(&R_NEWLINE_CHAR);
+    LazyLock::force(&R_OUTPUT_LINK_REPLACE);
+    LazyLock::force(&R_STRICT_STRIKETHROUGH);
+    LazyLock::force(&R_INLINE_LATEX_START);
+    LazyLock::force(&R_CODE_SPAN_LITERAL);
+    LazyLock::force(&R_LATEX_LITERAL);
+}

@@ -1474,3 +1474,42 @@ fn resolve_inline(inline: &mut Inline, slots: &[Vec<Token>]) {
 #[cfg(test)]
 #[path = "markdown_lexer_tests.rs"]
 mod tests;
+
+/// Compiles every rule above; see `markdown::warm_lexer`.
+pub(crate) fn force_rules() {
+    LazyLock::force(&R_NEWLINE);
+    LazyLock::force(&R_CODE);
+    LazyLock::force(&R_CODE_REMOVE_INDENT);
+    LazyLock::force(&R_FENCES);
+    LazyLock::force(&R_HEADING);
+    LazyLock::force(&R_HR);
+    LazyLock::force(&R_BLOCKQUOTE);
+    LazyLock::force(&R_LIST);
+    LazyLock::force(&R_HTML);
+    LazyLock::force(&R_DEF);
+    LazyLock::force(&R_TABLE);
+    LazyLock::force(&R_LHEADING);
+    LazyLock::force(&R_PARAGRAPH);
+    LazyLock::force(&R_TEXT);
+    LazyLock::force(&R_ENDING_HASH);
+    LazyLock::force(&R_ENDING_SPACE_TAB);
+    LazyLock::force(&R_TAB_CHAR_GLOBAL);
+    LazyLock::force(&R_BLANK_LINE);
+    LazyLock::force(&R_DOUBLE_BLANK_LINE);
+    LazyLock::force(&R_BLOCKQUOTE_START);
+    LazyLock::force(&R_BQ_SETEXT_REPLACE);
+    LazyLock::force(&R_BQ_SETEXT_REPLACE2);
+    LazyLock::force(&R_LIST_IS_TASK);
+    LazyLock::force(&R_LIST_REPLACE_TASK);
+    LazyLock::force(&R_LIST_TASK_CHECKBOX);
+    LazyLock::force(&R_ANY_LINE);
+    LazyLock::force(&R_HREF_BRACKETS);
+    LazyLock::force(&R_TABLE_DELIMITER);
+    LazyLock::force(&R_TABLE_ALIGN_CHARS);
+    LazyLock::force(&R_TABLE_ROW_BLANK_LINE);
+    LazyLock::force(&R_TABLE_ALIGN_RIGHT);
+    LazyLock::force(&R_TABLE_ALIGN_CENTER);
+    LazyLock::force(&R_TABLE_ALIGN_LEFT);
+    LazyLock::force(&R_MULTIPLE_SPACE);
+    LazyLock::force(&R_ANY_PUNCTUATION);
+}
