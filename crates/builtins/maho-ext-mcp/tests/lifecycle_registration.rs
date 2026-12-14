@@ -138,6 +138,11 @@ impl Extension for McpExtension {
     }
 }
 
+/// The MCP service log, where the lifecycle reports its async errors (upstream `wrapAsync` sink).
+fn service_log(agent_dir: &Path) -> String {
+    std::fs::read_to_string(agent_dir.join("service.log")).unwrap_or_default()
+}
+
 fn seed_direct_server(agent_dir: &Path) {
     let declaration = json!({"type":"stdio","command":support::node(),"args":[support::senpi("packages/coding-agent/test/mcp/fixtures/stdio-server.ts"),"--tools","2"],"exposure":"direct"});
     std::fs::write(
@@ -158,7 +163,7 @@ fn seed_direct_server(agent_dir: &Path) {
 }
 
 #[tokio::test]
-async fn first_use_attach_failure_is_reported_before_agent_start() {
+async fn first_use_attach_failure_is_logged_and_not_retried() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("mcp.json"), "{ invalid").unwrap();
     let mut ctx = context();
@@ -171,7 +176,7 @@ async fn first_use_attach_failure_is_reported_before_agent_start() {
         EventBus::default(),
         ExtensionRuntime::default(),
     );
-    let _service = maho_ext_mcp::index::register_mcp_lifecycle(
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
         &mut api,
         Arc::new(HostMcpRegistry::default()),
         1,
@@ -199,20 +204,28 @@ async fn first_use_attach_failure_is_reported_before_agent_start() {
     )
     .await
     .expect("attach settles");
-    let error = result.err().expect("attach failure must reach the caller");
-    assert!(error.message.contains("Invalid MCP config"), "{error:?}");
+    // index.ts `onBeforeAgentStart` reports the error to the MCP log and the turn goes on.
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    let log = service_log(root.path());
+    assert!(log.contains("mcp.before_agent_start"), "{log}");
+    assert!(log.contains("Invalid MCP config"), "{log}");
 
+    // The context attached once; neither a later tool call nor a later turn attaches again.
     std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
     (api.registered.handlers[&EventKind::ToolCall][0])(&mut call, &ctx)
         .await
-        .expect("tool call retries the attach");
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut before, &ctx),
-    )
-    .await
-    .expect("retry settles")
-    .expect("corrected config can attach");
+        .expect("tool call");
+    let result =
+        (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut before, &ctx).await;
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    assert!(service.lock().await.config.is_none(), "no second attach");
+    assert_eq!(
+        service_log(root.path())
+            .matches("Invalid MCP config")
+            .count(),
+        2,
+        "the later turn reports the same failure"
+    );
 }
 
 #[tokio::test]
@@ -269,8 +282,9 @@ async fn shutdown_cancels_a_first_use_attach_waiting_for_the_service() {
     )
     .await
     .expect("cancelled attach settles");
-    let error = result.err().expect("cancelled attach must not succeed");
-    assert!(error.message.contains("without a result"), "{error:?}");
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    let log = service_log(root.path());
+    assert!(log.contains("without a result"), "{log}");
 }
 
 fn session_start_setup(
@@ -322,7 +336,7 @@ fn turn_event() -> ExtensionEvent {
 /// index.ts `void work`: session_start returns while its attach still waits for the service, and the
 /// next turn's prompt preparation waits for that attach and reports its outcome.
 #[tokio::test]
-async fn session_start_returns_before_its_attach_and_the_turn_reports_the_attach_result() {
+async fn session_start_returns_before_its_attach_and_its_failure_is_logged() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("mcp.json"), "{ invalid").unwrap();
     let (api, service, ctx) = session_start_setup(root.path());
@@ -335,15 +349,17 @@ async fn session_start_returns_before_its_attach_and_the_turn_reports_the_attach
     .expect("session_start does not wait for the attach")
     .expect("session_start succeeds");
     drop(guard);
-    let error = tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut turn_event(), &ctx),
     )
     .await
-    .expect("attach settles")
-    .err()
-    .expect("the attach failure reaches the turn");
-    assert!(error.message.contains("Invalid MCP config"), "{error:?}");
+    .expect("attach settles");
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    let log = service_log(root.path());
+    assert!(log.contains("mcp.session_start"), "{log}");
+    assert!(log.contains("mcp.before_agent_start"), "{log}");
+    assert!(log.contains("Invalid MCP config"), "{log}");
 }
 
 #[tokio::test]
@@ -366,19 +382,19 @@ async fn shutdown_cancels_a_session_start_attach_waiting_for_the_service() {
         .await
         .expect("shutdown settles")
         .expect("shutdown succeeds");
-    let error = tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut turn_event(), &ctx),
     )
     .await
-    .expect("cancelled attach settles")
-    .err()
-    .expect("cancelled attach must not succeed");
-    assert!(error.message.contains("without a result"), "{error:?}");
+    .expect("cancelled attach settles");
+    assert!(matches!(result, Ok(EventResult::None)), "the turn goes on");
+    let log = service_log(root.path());
+    assert!(log.contains("without a result"), "{log}");
 }
 
 #[tokio::test]
-async fn direct_before_agent_start_retries_after_attach_failure() {
+async fn direct_before_agent_start_does_not_reattach_after_attach_failure() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("mcp.json"), "{ invalid").unwrap();
     let mut ctx = context();
@@ -391,26 +407,30 @@ async fn direct_before_agent_start_retries_after_attach_failure() {
         EventBus::default(),
         ExtensionRuntime::default(),
     );
-    let _service = maho_ext_mcp::index::register_mcp_lifecycle(
+    let service = maho_ext_mcp::index::register_mcp_lifecycle(
         &mut api,
         Arc::new(HostMcpRegistry::default()),
         1,
     );
-    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
-        prompt: "hello".into(),
-        trigger: "prompt".into(),
-        preview: false,
-        images: None,
-        system_prompt: "base".into(),
-        system_prompt_options: BuildSystemPromptOptions::default(),
-    });
+    let mut before = turn_event();
     let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
-    assert!(handler(&mut before, &ctx).await.is_err());
-    assert!(handler(&mut before, &ctx).await.is_err());
+    // upstream: the turn's own attach fails once; its error is logged and the turn goes on.
+    assert!(matches!(
+        handler(&mut before, &ctx).await,
+        Ok(EventResult::None)
+    ));
     std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
-    handler(&mut before, &ctx)
-        .await
-        .expect("corrected config can attach");
+    assert!(matches!(
+        handler(&mut before, &ctx).await,
+        Ok(EventResult::None)
+    ));
+    assert!(service.lock().await.config.is_none(), "no second attach");
+    assert_eq!(
+        service_log(root.path())
+            .matches("Invalid MCP config")
+            .count(),
+        2
+    );
 }
 
 fn instructions_turn_setup(
