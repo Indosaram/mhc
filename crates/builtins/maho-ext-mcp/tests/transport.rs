@@ -467,7 +467,7 @@ async fn concurrent_shutdowns_coalesce_and_wait_for_the_child() {
     assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
 }
 #[tokio::test(start_paused = true)]
-async fn shutdown_preserves_pinned_grace_before_completing() {
+async fn shutdown_without_a_process_to_reap_skips_the_grace() {
     use std::{
         sync::{Arc, Mutex},
         time::Duration,
@@ -490,7 +490,9 @@ async fn shutdown_preserves_pinned_grace_before_completing() {
     connection.materialize().await.unwrap();
     let started = tokio::time::Instant::now();
     shutdown_mcp_transport(&connection).await.unwrap();
-    assert_eq!(started.elapsed(), Duration::from_millis(100));
+    // Upstream waits a fixed 100 ms grace here; with no process to reap it only delays the close
+    // (docs/perf-divergences.md lat-regress/mcp-close-grace).
+    assert_eq!(started.elapsed(), Duration::ZERO);
     let repeated = tokio::time::Instant::now();
     shutdown_mcp_transport(&connection).await.unwrap();
     assert_eq!(repeated.elapsed(), Duration::ZERO);

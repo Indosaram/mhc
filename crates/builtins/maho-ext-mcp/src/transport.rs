@@ -318,7 +318,15 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
     {
         task.abort();
     }
-    if let Some(client) = connection.client.get() {
+    if let Some(client) = connection.client.get()
+        && client.root_pid.is_none()
+    {
+        // No process to reap (remote transports): upstream's fixed grace only delays the close,
+        // so wait for the close alone, within the same overall bound (grace + close wait).
+        tokio::time::timeout(Duration::from_millis(500), client.close())
+            .await
+            .unwrap_or(Ok(()))?;
+    } else if let Some(client) = connection.client.get() {
         let cleanup = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Some(pid) = client.root_pid {
@@ -344,8 +352,6 @@ pub async fn shutdown_mcp_transport(connection: &McpTransportConnection) -> Resu
                 .unwrap_or(Ok(())),
         };
         result?;
-    } else {
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     *shutdown = true;
     Ok(())
