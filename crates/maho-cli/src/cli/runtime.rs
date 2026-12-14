@@ -582,11 +582,15 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
     let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let reload_widget_sender = widget_sender.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
+    // One MCP registry for this process: the startup runtime and every runtime a session
+    // replacement or reload rebuilds lease from it, and only a quit or a reload disposes it.
+    let mcp_registry = super::default_extensions::McpRegistryBinding::session_owned();
     // Builtins with the OAuth provider lanes, filtered by the builtin-extension settings selection.
     let base_factories = indicator.during_surface_write(|| {
-        super::default_extensions::assembled_factories(
+        super::default_extensions::assembled_factories_with_mcp_registry(
             widget_sender,
             task_parent.clone(),
+            mcp_registry.clone(),
             &settings,
             std::path::Path::new(&session_cwd),
             &agent_dir,
@@ -909,7 +913,7 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
         .set_extension_runtime_factory(super::default_extensions::reloading_runtime_factory(
             reload_widget_sender,
             task_parent.clone(),
-            None,
+            mcp_registry,
             trust_config.resolved_extension_paths(),
             parsed.no_extensions,
             reload_session_profile,

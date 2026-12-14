@@ -851,6 +851,10 @@ pub async fn mount_agent_session_runtime(
     .map_err(|error| error.to_string())?;
     let (widget_sender, widget_requests) = tokio::sync::mpsc::unbounded_channel();
     let reload_widget_sender = widget_sender.clone();
+    let mcp_registry = mcp_registry.map_or_else(
+        super::default_extensions::McpRegistryBinding::session_owned,
+        super::default_extensions::McpRegistryBinding::host_shared,
+    );
     let reload_mcp_registry = mcp_registry.clone();
     let task_parent = Arc::new(std::sync::OnceLock::new());
     let extension_factories = super::default_extensions::assembled_factories_with_mcp_registry(
