@@ -2273,6 +2273,10 @@ impl McpService {
         self.tier_b_registry = Default::default();
         self.native_tool_search_gate.publish(None);
         self.registration_inputs = None;
+        *self
+            .mcp_instructions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
         self.self_weak = None;
         Ok(())
     }

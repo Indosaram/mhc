@@ -309,14 +309,19 @@ async fn direct_before_agent_start_retries_after_attach_failure() {
         .expect("corrected config can attach");
 }
 
-#[tokio::test]
-async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("mcp.json"), "{}").unwrap();
+fn instructions_turn_setup(
+    root: &Path,
+) -> (
+    ExtensionApi,
+    Arc<tokio::sync::Mutex<maho_ext_mcp::service::McpService>>,
+    ExtensionContext,
+    ExtensionEvent,
+) {
+    std::fs::write(root.join("mcp.json"), "{}").unwrap();
     let mut ctx = context();
-    ctx.cwd = root.path().into();
-    ctx.agent_dir = root.path().into();
-    let registered = LoadedExtension::new("builtin:mcp", root.path().into(), SourceInfo::default());
+    ctx.cwd = root.into();
+    ctx.agent_dir = root.into();
+    let registered = LoadedExtension::new("builtin:mcp", root.into(), SourceInfo::default());
     let mut api = ExtensionApi::new(
         registered,
         ExtensionSessionProfile::default(),
@@ -328,7 +333,7 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
         Arc::new(HostMcpRegistry::default()),
         1,
     );
-    let mut before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
+    let before = ExtensionEvent::BeforeAgentStart(BeforeAgentStartEvent {
         prompt: "hello".into(),
         trigger: "prompt".into(),
         preview: false,
@@ -336,6 +341,13 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
         system_prompt: "base".into(),
         system_prompt_options: BuildSystemPromptOptions::default(),
     });
+    (api, service, ctx, before)
+}
+
+#[tokio::test]
+async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path());
     let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
     handler(&mut before, &ctx)
         .await
@@ -344,14 +356,53 @@ async fn before_agent_start_does_not_wait_behind_a_held_service_lock() {
     // A deferred registration or tools-changed refresh holds the service lock across its awaits; the
     // next turn composes the known instructions instead of waiting for it (upstream index.ts).
     let held = service.lock().await;
-    tokio::time::timeout(
+    let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         handler(&mut before, &ctx),
     )
     .await
     .expect("the turn must not wait for the held service lock")
     .expect("the turn composes its prompt");
+    assert!(matches!(result, EventResult::BeforeAgentStart(_)));
     drop(held);
+}
+
+#[tokio::test]
+async fn before_agent_start_waits_for_a_held_lock_before_the_first_rebuild() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, service, ctx, mut before) = instructions_turn_setup(root.path());
+    let handler = &api.registered.handlers[&EventKind::BeforeAgentStart][0];
+    // No rebuild has set the kept block yet: the turn waits for the lock, as upstream awaits the
+    // service, instead of sending a prompt without the instructions.
+    let held = service.lock().await;
+    let turn = handler(&mut before, &ctx);
+    tokio::pin!(turn);
+    for _ in 0..20 {
+        assert!(futures::poll!(&mut turn).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(held);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), turn)
+        .await
+        .expect("the turn proceeds once the lock is released")
+        .expect("the turn composes its prompt");
+    assert!(matches!(result, EventResult::BeforeAgentStart(_)));
+}
+
+#[test]
+fn kept_instructions_are_unknown_until_the_first_rebuild() {
+    use maho_ext_mcp::instructions::McpInstructionsCache;
+    assert_eq!(McpInstructionsCache::default().current(), None);
+    let block = "<mcp_instructions server=\"fx\">\nuse fx\n</mcp_instructions>".to_owned();
+    assert_eq!(
+        McpInstructionsCache::new(block.clone(), Vec::new()).current(),
+        Some(block)
+    );
+    let stale: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| false);
+    assert_eq!(
+        McpInstructionsCache::new(String::new(), vec![stale]).current(),
+        None
+    );
 }
 
 #[tokio::test]

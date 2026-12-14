@@ -592,7 +592,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     // this request.
                     // PERF-DIVERGENCE(senpi mcp index.ts): upstream always injects the kept block; the port
                     // rebuilds it per turn, so it still does when the lock is free and reads the kept block
-                    // only while a registration holds the lock.
+                    // whenever anything else holds the lock, once the first rebuild has set it. Before
+                    // that rebuild the turn waits for the lock.
                     let known = match service.try_lock() {
                         Ok(service) => Some(service.refresh_mcp_instructions().await),
                         Err(_) => instructions
