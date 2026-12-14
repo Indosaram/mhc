@@ -19,12 +19,17 @@ pub type BackgroundAgeSink = Arc<dyn Fn(&TerminalBackgroundAgeEvent) + Send + Sy
 pub struct BackgroundStartDetails {
     pub command: Option<String>,
     pub auto_reap_minutes: Option<u64>,
+    /// The session is a foreground command that auto-detached (the model was told to end its turn
+    /// and wait for the completion notice), not an explicit `run_in_background` launch.
+    pub auto_detached: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct BackgroundSession {
     pub id: String,
     pub description: String,
     pub started_at_ms: f64,
+    /// See [`BackgroundStartDetails::auto_detached`].
+    pub auto_detached: bool,
 }
 #[derive(Clone)]
 pub struct TerminalEventSinks {
@@ -65,6 +70,11 @@ pub struct TerminalSessionBundle {
     interrupt_stops: Arc<Mutex<BTreeMap<String, String>>>,
     run_job_releases: Arc<Mutex<BTreeMap<String, RunJobRelease>>>,
     parked_exits: Arc<Mutex<indexmap::IndexMap<String, Option<TerminalExitView>>>>,
+    /// The live bundle that adopted this one on a reload. senpi hands the same bundle object to
+    /// the next generation and rebinds its sinks; here `adopt` moves the state into the next
+    /// generation's bundle instead, so a clone the retired generation still holds (its tool
+    /// context) forwards exits here rather than to its own sinks, whose sender is stale.
+    successor: Arc<Mutex<Option<TerminalSessionBundle>>>,
     state_sink: Option<StateSink>,
     background_state: Option<BackgroundStateSink>,
     background_exit: Option<BackgroundExitSink>,
@@ -200,6 +210,7 @@ impl TerminalSessionBundle {
             interrupt_stops: Arc::new(Mutex::new(BTreeMap::new())),
             run_job_releases: Arc::new(Mutex::new(BTreeMap::new())),
             parked_exits: Arc::new(Mutex::new(indexmap::IndexMap::new())),
+            successor: Arc::default(),
             state_sink: None,
             background_state: None,
             background_exit: None,
@@ -242,6 +253,7 @@ impl TerminalSessionBundle {
             interrupt_stops: Arc::new(Mutex::new(BTreeMap::new())),
             run_job_releases: Arc::new(Mutex::new(BTreeMap::new())),
             parked_exits: Arc::new(Mutex::new(indexmap::IndexMap::new())),
+            successor: Arc::default(),
             state_sink: None,
             background_state: None,
             background_exit: None,
@@ -275,6 +287,13 @@ impl TerminalSessionBundle {
         );
         *self.backgrounds.lock().expect("terminal backgrounds") =
             std::mem::take(&mut *source.backgrounds.lock().expect("terminal backgrounds"));
+        // senpi flushes the exits buffered during the reload window to the new owner, and exit
+        // listeners registered before the reload reach the post-reload notifier.
+        let parked = std::mem::take(&mut *source.parked_exits.lock().expect("parked exits"));
+        *source.successor.lock().expect("terminal successor") = Some(self.clone());
+        for (id, view) in parked {
+            self.clone().notify_background_exit_with_view(&id, view);
+        }
     }
     pub fn bind(&mut self, sink: MonitorSink) {
         let events = {
@@ -412,6 +431,7 @@ impl TerminalSessionBundle {
                     id: id.to_owned(),
                     description: description.to_owned(),
                     started_at_ms,
+                    auto_detached: details.auto_detached,
                 },
             );
         self.ages.add(BackgroundAgeSubject {
@@ -525,6 +545,11 @@ impl TerminalSessionBundle {
         self.notify_background_exit_with_view(id, None);
     }
     pub fn notify_background_exit_with_view(&mut self, id: &str, exited: Option<TerminalExitView>) {
+        let successor = self.successor.lock().expect("terminal successor").clone();
+        if let Some(mut live) = successor {
+            live.notify_background_exit_with_view(id, exited);
+            return;
+        }
         if self.routing.lock().expect("terminal routing").torndown {
             return;
         }
@@ -798,6 +823,55 @@ mod tests {
         target.teardown().unwrap();
     }
     #[test]
+    fn exits_reported_through_a_reloaded_generation_reach_the_live_owner() {
+        let mut old = TerminalSessionBundle::new(2);
+        let (during_reload, after_reload) = {
+            let mut manager = old.manager.lock().unwrap();
+            (
+                manager
+                    .create("a", crate::shared::test_sh_options("read line"))
+                    .unwrap(),
+                manager
+                    .create("b", crate::shared::test_sh_options("read line"))
+                    .unwrap(),
+            )
+        };
+        old.notify_background_start(&during_reload, "a", 1.0);
+        old.notify_background_start(&after_reload, "b", 2.0);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let old_sender = sender.clone();
+        old.bind_backgrounds(
+            Arc::new(|_| {}),
+            Arc::new(move |id, _| old_sender.send(format!("old {id}")).unwrap()),
+        );
+        // The retired generation's tool context keeps its own clone, still bound to its sinks.
+        let mut retired_context = old.clone();
+        let mut parked = old.clone();
+        parked.park();
+        parked.notify_background_exit_with_view(
+            &during_reload,
+            Some(TerminalExitView::new(None, String::new())),
+        );
+        let mut live = TerminalSessionBundle::new(4);
+        live.bind_backgrounds(
+            Arc::new(|_| {}),
+            Arc::new(move |id, _| sender.send(format!("live {id}")).unwrap()),
+        );
+        live.adopt(&parked);
+        assert_eq!(
+            receiver.try_recv().unwrap(),
+            format!("live {during_reload}")
+        );
+        retired_context.notify_background_exit_with_view(
+            &after_reload,
+            Some(TerminalExitView::new(None, String::new())),
+        );
+        assert_eq!(receiver.try_recv().unwrap(), format!("live {after_reload}"));
+        assert!(receiver.try_recv().is_err());
+        assert!(live.background_snapshot().is_empty());
+        live.teardown().unwrap();
+    }
+    #[test]
     fn adopt_same_bundle_keeps_live_sessions() {
         let mut live = TerminalSessionBundle::new(2);
         let id = live
@@ -985,6 +1059,7 @@ mod tests {
             BackgroundStartDetails {
                 command: Some("sleep 60".to_owned()),
                 auto_reap_minutes: Some(5),
+                auto_detached: false,
             },
         );
         bundle.notify_background_reap_failed(&id, 5, "EPERM");

@@ -201,6 +201,7 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
             started_at_ms,
             command,
             auto_reap_minutes,
+            auto_detached,
         } => {
             let mut value = json!({
                 "event": "background_start",
@@ -214,6 +215,9 @@ fn wake_value(wake: &TerminalBackgroundWake) -> Value {
                 }
                 if let Some(minutes) = auto_reap_minutes {
                     obj.insert("autoReapMinutes".to_owned(), json!(minutes));
+                }
+                if *auto_detached {
+                    obj.insert("autoDetached".to_owned(), json!(true));
                 }
             }
             value
@@ -270,7 +274,7 @@ fn child_tool_context(
     let mut ctx = TerminalToolContext::new(config, Arc::new(BTreeMap::new));
     let start_job = job.clone();
     ctx.on_background_start = Some(Arc::new(
-        move |id, description, started_at_ms, command, auto_reap_minutes| {
+        move |id, description, started_at_ms, command, auto_reap_minutes, auto_detached| {
             tell(
                 &start_job,
                 "background_start",
@@ -281,6 +285,7 @@ fn child_tool_context(
                     started_at_ms,
                     command: command.map(str::to_owned),
                     auto_reap_minutes,
+                    auto_detached,
                 }),
             );
         },

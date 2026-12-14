@@ -6,7 +6,8 @@
 //! blob directory, and otherwise leaves the token for the caller's JSONL recovery.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::BufRead;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +17,12 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 const RESIDENT_STRING_MIN_BYTES: usize = 32 * 1024;
+/// The smallest string any caller externalizes (the idle release and the session load).
+pub(crate) const SMALLEST_RESIDENT_STRING_BYTES: usize = 1024;
+/// Stands in for a resident string whose text is in neither the store, its blob nor the session
+/// file, so the token is never read as text.
+pub const LOST_RESIDENT_TEXT: &str =
+    "[content lost: it was kept only in the session directory, which was deleted]";
 const DEFAULT_RESIDENT_STRING_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 /// Shared with extensions, whose resident-form keep predicates must recognize a token.
 pub use maho_ext_api::RESIDENT_STRING_PREFIX;
@@ -368,9 +375,17 @@ impl ResidentStringStore {
     }
 
     pub fn materialize_in_place(&self, value: &mut Value) {
+        self.materialize_in_place_with(value, None);
+    }
+
+    pub fn materialize_in_place_with(
+        &self,
+        value: &mut Value,
+        on_missing: Option<MissingStringCallback<'_>>,
+    ) {
         mutate_strings_in_place(value, &|text| {
             if text.starts_with(RESIDENT_STRING_PREFIX) {
-                *text = self.materialize_string(text, None);
+                *text = self.materialize_string(text, on_missing);
             }
         });
     }
@@ -524,6 +539,79 @@ fn write_blob_file(dir: &str, id: &str, text: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Every string of `session_file` a resident token can stand for, by content hash: the session file
+/// is the authority for the text of a token whose blob went with its directory. Empty when the
+/// file cannot be read.
+pub fn resident_strings_in_file(session_file: &str) -> HashMap<String, String> {
+    let mut strings = HashMap::new();
+    let Ok(file) = std::fs::File::open(session_file) else {
+        return strings;
+    };
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        visit_strings(&entry, &mut |text| {
+            if text.len() >= SMALLEST_RESIDENT_STRING_BYTES
+                && !text.starts_with(RESIDENT_STRING_PREFIX)
+            {
+                strings
+                    .entry(content_hash(text))
+                    .or_insert_with(|| text.to_owned());
+            }
+        });
+    }
+    strings
+}
+
+/// DIVERGENCE(senpi session-resident-store.ts): senpi leaves a token whose text is gone for the
+/// caller's recovery, and a caller with none passes it on as text: into a provider request, a
+/// summary prompt, a handoff brief. A reader calls this after its own recovery: every token left
+/// becomes `LOST_RESIDENT_TEXT`, and an image whose data was lost becomes a text block, since a
+/// provider rejects the placeholder as image data.
+pub fn replace_unresolved_tokens(value: &mut Value) {
+    if contains_resident_token(value) {
+        replace_lost(value);
+    }
+}
+
+fn replace_lost(value: &mut Value) {
+    let lost_image = value.get("type").and_then(Value::as_str) == Some("image")
+        && value
+            .get("data")
+            .and_then(Value::as_str)
+            .is_some_and(|data| data.starts_with(RESIDENT_STRING_PREFIX));
+    if lost_image {
+        *value = serde_json::json!({ "type": "text", "text": LOST_RESIDENT_TEXT });
+        return;
+    }
+    match value {
+        Value::String(text) if text.starts_with(RESIDENT_STRING_PREFIX) => {
+            *text = LOST_RESIDENT_TEXT.to_owned();
+        }
+        Value::Array(items) => items.iter_mut().for_each(replace_lost),
+        Value::Object(object) => object.values_mut().for_each(replace_lost),
+        _ => {}
+    }
+}
+
+fn visit_strings(value: &Value, visit: &mut dyn FnMut(&str)) {
+    match value {
+        Value::String(text) => visit(text),
+        Value::Array(items) => {
+            for item in items {
+                visit_strings(item, visit);
+            }
+        }
+        Value::Object(object) => {
+            for item in object.values() {
+                visit_strings(item, visit);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn content_hash(text: &str) -> String {
@@ -1165,5 +1253,48 @@ mod tests {
         let externalized = store.externalize(&value);
         let round_tripped = store.materialize(&externalized);
         assert_eq!(round_tripped, value);
+    }
+
+    #[test]
+    fn a_lost_token_reads_back_from_the_session_file_or_as_lost_never_as_itself() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let text = "r".repeat(2 * KB);
+        let session_file = tmp.path().join("session.jsonl");
+        std::fs::write(
+            &session_file,
+            format!(
+                "{}\n",
+                serde_json::json!({ "type": "message", "message": { "content": text.clone() } })
+            ),
+        )
+        .expect("session file");
+        let staging = ResidentStringStore::new(ResidentStringStoreOptions {
+            max_bytes: Some(usize::MAX),
+            ..Default::default()
+        });
+        let mut recovered =
+            serde_json::json!({ "content": [{ "type": "text", "text": text.clone() }] });
+        staging.externalize_in_place_with_min(&mut recovered, SMALLEST_RESIDENT_STRING_BYTES);
+        let mut lost = serde_json::json!({ "content": [
+            { "type": "image", "data": format!("{RESIDENT_STRING_PREFIX}gone"), "mimeType": "image/png" },
+            { "type": "text", "text": format!("{RESIDENT_STRING_PREFIX}gone") },
+        ] });
+        // A store that never held either string: its blobs went with the session directory.
+        let store = ResidentStringStore::new(ResidentStringStoreOptions::default());
+        let persisted =
+            resident_strings_in_file(session_file.to_str().expect("utf-8 session path"));
+        let recover = |id: &str| persisted.get(id).cloned();
+        for value in [&mut recovered, &mut lost] {
+            store.materialize_in_place_with(value, Some(&recover));
+            replace_unresolved_tokens(value);
+        }
+        assert_eq!(recovered["content"][0]["text"], Value::from(text));
+        assert_eq!(
+            lost["content"],
+            serde_json::json!([
+                { "type": "text", "text": LOST_RESIDENT_TEXT },
+                { "type": "text", "text": LOST_RESIDENT_TEXT },
+            ])
+        );
     }
 }

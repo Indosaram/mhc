@@ -26,6 +26,7 @@ pub type ReplayEntryVisitor<'v> = dyn FnMut(&Value, &dyn Fn(&Value) -> Value) + 
 const SESSION_READ_BUFFER_SIZE: usize = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE: usize = 4096;
 const MAX_SESSION_HEADER_SCAN_BYTES: usize = 1024 * 1024;
+use crate::session_resident_store::LOST_RESIDENT_TEXT;
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSessionOptions {
@@ -2239,64 +2240,97 @@ impl SessionManager {
     }
 
     /// The flushed session file is gone (an outside process removed it, or the directory around it) and an entry is
-    /// due. Writes the whole history back from memory, or refuses when memory no longer holds all of it, and tells the
-    /// person once either way: the file comes back complete, or the failure is named instead of only logged.
+    /// due. Writes back everything memory still holds and tells the person once either way: the file comes back (with
+    /// what it no longer holds named), or the failure is named instead of only logged.
     fn rewrite_vanished_file(&mut self, session_file: &str) -> std::io::Result<()> {
-        let result = self.rewrite_history_from_memory(session_file);
-        match &result {
-            Ok(()) => {
+        match self.rewrite_history_from_memory(session_file) {
+            Ok(recovery) => {
                 self.unsaved_missing_file = None;
                 // The file is new, so no earlier failed append left a fragment in it.
                 self.tail_may_be_torn = false;
-                self.report_recovery(
-                    crate::session_write_recovery::SessionRecovery::file_missing(
-                        session_file,
-                        None,
-                    ),
-                );
+                self.report_recovery(recovery);
+                Ok(())
             }
-            // Every append meets the same missing file until it can be written; the person hears of it once.
-            Err(error) if self.unsaved_missing_file.as_deref() != Some(session_file) => {
-                self.unsaved_missing_file = Some(session_file.to_owned());
-                self.report_recovery(
-                    crate::session_write_recovery::SessionRecovery::file_missing(
-                        session_file,
-                        Some(&error.to_string()),
-                    ),
-                );
+            Err(error) => {
+                // Every append meets the same missing file until it can be written; the person hears of it once.
+                if self.unsaved_missing_file.as_deref() != Some(session_file) {
+                    self.unsaved_missing_file = Some(session_file.to_owned());
+                    self.report_recovery(
+                        crate::session_write_recovery::SessionRecovery::file_missing(
+                            session_file,
+                            Some(&error.to_string()),
+                        ),
+                    );
+                }
+                Err(error)
             }
-            Err(_) => {}
         }
-        result
     }
 
-    fn rewrite_history_from_memory(&mut self, session_file: &str) -> std::io::Result<()> {
-        // A trimmed mirror holds only the history after the last compaction; the entries before it lived in the file
-        // that is gone. Writing the mirror out would leave a file that reads as the whole session and is not, so refuse.
-        if self.mirror_trimmed {
-            return Err(std::io::Error::other(
-                "only the part of the history after the last compaction is still in memory",
-            ));
-        }
-        // Strings the resident store spilled live in `resident-blobs` beside the session file and went with it; a
-        // write would persist their placeholder tokens as the text.
-        if self.file_entries.iter().any(|entry| {
-            crate::session_resident_store::contains_resident_token(
-                &self.materialize_for_write(entry),
-            )
-        }) {
-            return Err(std::io::Error::other(
-                "some message contents were kept only in the session directory, which is gone",
-            ));
-        }
+    /// Writes a fresh, valid session file from the mirror. A trimmed mirror is already a session of its own (header,
+    /// then the entries kept at the last compaction re-parented from a null root, the compaction and what followed),
+    /// so it becomes the file's whole history and the history before that compaction is named as lost. Spilled strings
+    /// whose blobs went with the session directory are replaced by `LOST_RESIDENT_TEXT`, never written as tokens.
+    fn rewrite_history_from_memory(
+        &mut self,
+        session_file: &str,
+    ) -> std::io::Result<crate::session_write_recovery::SessionRecovery> {
         if let Some(parent) = Path::new(session_file).parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.rewrite_file();
-        match self.last_write_error.take() {
-            Some(error) => Err(std::io::Error::other(error)),
-            None => Ok(()),
+        let lost_contents = self.replace_lost_resident_strings();
+        let earlier_history_lost = self.mirror_trimmed;
+        if earlier_history_lost {
+            // The rewritten file holds exactly the mirror, so whole-history readers must read the mirror from now on.
+            // The usage already spent stays counted.
+            let usage_totals = self.usage_totals.clone();
+            self.mirror_trimmed = false;
+            self.trimmed_entry_count = 0;
+            self.build_index();
+            self.usage_totals = usage_totals;
+            self.invalidate_entries_cache();
         }
+        self.rewrite_file();
+        if let Some(error) = self.last_write_error.take() {
+            return Err(std::io::Error::other(error));
+        }
+        if earlier_history_lost {
+            self.journal_replace();
+        }
+        Ok(
+            crate::session_write_recovery::SessionRecovery::file_rewritten(
+                session_file,
+                earlier_history_lost,
+                lost_contents,
+            ),
+        )
+    }
+
+    /// Rematerializes every resident token the store still holds in memory and replaces the rest (their blobs are
+    /// gone) with `LOST_RESIDENT_TEXT` in the mirror itself, so memory and the rewritten file agree. Returns how many
+    /// strings were lost.
+    fn replace_lost_resident_strings(&mut self) -> usize {
+        let lost = std::cell::Cell::new(0usize);
+        for index in 0..self.file_entries.len() {
+            if !crate::session_resident_store::contains_resident_token(&self.file_entries[index]) {
+                continue;
+            }
+            let before = lost.get();
+            let recovered = self.resident_store.materialize_with(
+                &self.file_entries[index],
+                Some(&|_| {
+                    lost.set(lost.get() + 1);
+                    Some(LOST_RESIDENT_TEXT.to_owned())
+                }),
+            );
+            if lost.get() > before {
+                self.file_entries[index] = self.resident_store.externalize_owned(recovered);
+            }
+        }
+        if lost.get() > 0 {
+            self.invalidate_entries_cache();
+        }
+        lost.get()
     }
 
     fn persist_entry(&mut self, order: usize) -> std::io::Result<()> {
@@ -2319,7 +2353,7 @@ impl SessionManager {
         let durable = self.durable.clone();
         // PERF-DIVERGENCE(senpi session-manager.ts _persist): upstream scans every entry for an assistant message on each append; once flushed both branches below append the line regardless, so this skips the O(n) scan (and the materialize) then. Bytes written are identical.
         if self.flushed {
-            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's appendFileSync recreates a session file that is gone holding only the newest entry (no header, parent ids into lost entries) or throws when its directory is gone, and nothing tells the person; mhc never appends to a vanished file: it writes the whole history back from memory (or refuses when memory no longer holds all of it) and warns once.
+            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/session-manager.ts): upstream's appendFileSync recreates a session file that is gone holding only the newest entry (no header, parent ids into lost entries) or throws when its directory is gone, and nothing tells the person; mhc never appends to a vanished file: it writes back everything memory holds (a trimmed mirror from its compaction, spilled strings whose blobs vanished as a placeholder) and warns once, naming what was lost.
             if std::fs::metadata(&session_file)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
             {
@@ -2498,8 +2532,13 @@ impl SessionManager {
         // the entry rather than a Result, so a failed write is reported instead of dropped.
         self.file_entries.push(entry);
         self.last_write_error = None;
+        let unsaved_before = self.unsaved_missing_file.clone();
         if let Err(error) = self.persist_entry(self.file_entries.len() - 1) {
             self.last_write_error = Some(error.to_string());
+            // A vanished file that still cannot be written back fails every append alike; it was logged once.
+            if unsaved_before.is_some() && unsaved_before == self.unsaved_missing_file {
+                return;
+            }
             crate::output_guard::maho_write_stderr(&format!(
                 "Failed to persist session entry to {}: {error}\n",
                 self.session_file.as_deref().unwrap_or_default()
@@ -5979,13 +6018,22 @@ mod tests {
         assert_vanished_file_rewritten_whole(&mut manager, &path);
     }
 
+    /// Reads a session file as JSONL rows.
+    fn session_rows(path: &Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .expect("rewritten session file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSONL row"))
+            .collect()
+    }
+
     #[test]
-    fn a_vanished_file_is_not_rewritten_from_a_trimmed_mirror() {
+    fn a_vanished_file_is_rewritten_from_a_trimmed_mirror_naming_the_lost_history() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let (mut manager, sessions, path) = flushed_session_in(tmp.path());
         let kept =
             manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
-        manager.append_compaction(
+        let compaction = manager.append_compaction(
             "digest",
             kept["id"].as_str().expect("kept id"),
             10,
@@ -5996,26 +6044,36 @@ mod tests {
         assert!(manager.mirror_trimmed);
         std::fs::remove_dir_all(&sessions).expect("delete the session directory");
         manager.append_message(json!({ "role": "user", "content": "after", "timestamp": 4 }));
+        assert_eq!(manager.last_persistence_error(), None);
+        // A valid session of its own: the header, the kept entry as the root, the compaction, then what followed.
+        let rows = session_rows(&path);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["type"], "session");
+        assert_eq!(rows[0]["id"], manager.session_id());
+        assert_eq!(rows[1]["id"], kept["id"]);
+        assert_eq!(rows[1]["parentId"], Value::Null);
+        assert_eq!(rows[2]["id"], compaction["id"]);
+        assert_eq!(rows[2]["parentId"], kept["id"]);
+        assert_eq!(rows[3]["message"]["content"], "after");
+        assert_eq!(rows[3]["parentId"], compaction["id"]);
         assert!(
-            manager
-                .last_persistence_error()
-                .expect("refused")
-                .contains("after the last compaction")
+            !manager.mirror_trimmed,
+            "the file now holds exactly the mirror"
         );
-        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 5 }));
-        assert!(manager.last_persistence_error().is_some());
-        assert!(!path.exists(), "no file posing as the whole session");
-        // The person hears about the disappearance once, not with every refused append.
         assert_eq!(manager.pending_recoveries.len(), 1);
         assert!(
             manager.pending_recoveries[0]
                 .notice
-                .contains("could not be saved")
+                .contains("no longer holds the history before the last compaction")
         );
+        manager.append_message(json!({ "role": "user", "content": "again", "timestamp": 5 }));
+        assert_eq!(manager.last_persistence_error(), None);
+        assert_eq!(load_entries_from_file(&path.to_string_lossy()).len(), 5);
+        assert_eq!(manager.pending_recoveries.len(), 1);
     }
 
     #[test]
-    fn a_vanished_file_is_not_rewritten_with_spilled_strings_left_as_tokens() {
+    fn a_vanished_file_is_rewritten_with_lost_spilled_strings_as_a_placeholder() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sessions = tmp.path().join("sessions").join("project");
         let mut manager = SessionManager::create(
@@ -6031,14 +6089,45 @@ mod tests {
         assert!(manager.park_idle_memory());
         std::fs::remove_dir_all(&sessions).expect("delete the session directory");
         manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert_eq!(manager.last_persistence_error(), None);
+        let rows = session_rows(&path);
+        assert_eq!(rows.len(), 4);
         assert!(
-            manager
-                .last_persistence_error()
-                .expect("refused")
-                .contains("kept only in the session directory")
+            rows.iter()
+                .all(|row| !crate::session_resident_store::contains_resident_token(row)),
+            "no resident token is written as text"
         );
+        assert_eq!(rows[1]["message"]["content"], LOST_RESIDENT_TEXT);
+        assert_eq!(rows[3]["message"]["content"], "b");
+        assert_eq!(manager.pending_recoveries.len(), 1);
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("1 large message content kept only in the deleted session directory")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vanished_file_that_cannot_be_written_back_is_reported_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (mut manager, sessions, path) = flushed_session_in(tmp.path());
+        std::fs::remove_dir_all(&sessions).expect("delete the session directory");
+        // A dangling link where the session directory was: the file reads as missing and the directory cannot be
+        // recreated.
+        std::os::unix::fs::symlink(tmp.path().join("missing").join("dir"), &sessions)
+            .expect("block the session directory");
+        manager.append_message(json!({ "role": "user", "content": "b", "timestamp": 3 }));
+        assert!(manager.last_persistence_error().is_some());
+        manager.append_message(json!({ "role": "user", "content": "c", "timestamp": 4 }));
+        assert!(manager.last_persistence_error().is_some());
         assert!(!path.exists());
         assert_eq!(manager.pending_recoveries.len(), 1);
+        assert!(
+            manager.pending_recoveries[0]
+                .notice
+                .contains("could not be saved")
+        );
     }
 
     #[test]

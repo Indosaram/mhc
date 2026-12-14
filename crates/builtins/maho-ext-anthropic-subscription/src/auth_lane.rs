@@ -70,7 +70,7 @@ pub fn is_grant_rejected(error: &anyhow::Error) -> bool {
 pub fn is_store_busy(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<maho_core::lockfile_policy::CredentialStoreBusyError>()
-        .is_some()
+        .is_some_and(|busy| busy.cause.is_none())
         || error.to_string().starts_with("Credential store is busy")
 }
 impl ManagedPool {

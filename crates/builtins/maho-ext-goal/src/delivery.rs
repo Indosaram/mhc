@@ -1598,12 +1598,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(capture.0.lock().unwrap().len(), 1);
+        // A provider recovery is delivered but spends nothing of the continuation cap.
         assert_eq!(
             crate::store::read_goal(&reference)
                 .unwrap()
                 .unwrap()
                 .consecutive_continuations,
-            Some(1)
+            Some(0)
         );
         runtime
             .event(

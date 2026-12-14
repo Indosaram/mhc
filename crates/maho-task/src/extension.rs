@@ -5,6 +5,7 @@
 //! picked up again when the session restarts (§5).
 use crate::agents::{DEFAULT_AGENT, Discovery, PLAN_REVIEWER, discover, plan_target};
 use crate::control::{self, Caller, ContextUi, GatewaySteer, SteerChannel};
+use crate::ids::unknown_task;
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::manager::{SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions};
 use crate::models::{
@@ -1351,7 +1352,7 @@ async fn run_output_tool(
         manager.get(id)
     };
     let Some(record) = record else {
-        return Err(ToolError::Message(format!("Unknown task \"{id}\"")));
+        return Err(ToolError::Message(unknown_task(id)));
     };
     let mut details = json!({"id": record.id, "status": record.status.as_str()});
     let text = match mode {
@@ -3357,6 +3358,26 @@ mod delegation_tests {
             .collect();
         assert_eq!(agents, ["scout", "task"]);
         assert_eq!(harness.spec_of(&ids[0]).prompt, "one");
+    }
+
+    /// A terminal session id (`bash_13`) is no task: `task_output` points at the terminal tools.
+    #[tokio::test]
+    async fn task_output_points_a_terminal_session_id_at_bash_output() {
+        let harness = Harness::new(json!({}));
+        let terminal = message(
+            harness
+                .output(json!({"id": "bash_13"}))
+                .await
+                .expect_err("not a task"),
+        );
+        assert!(terminal.contains("bash_output"), "{terminal}");
+        let missing = message(
+            harness
+                .output(json!({"id": "Nope"}))
+                .await
+                .expect_err("not a task"),
+        );
+        assert!(!missing.contains("bash_output"), "{missing}");
     }
 
     /// §3.7 test 5: `task_output` by `task_id`/name, modes `tail`, `status`, `full`.

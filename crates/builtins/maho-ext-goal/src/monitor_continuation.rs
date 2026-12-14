@@ -116,30 +116,20 @@ impl MonitorAwareGoalContinuation {
                 )
             }
         };
-        if !verdict.stall_notice {
+        // SAFETY-DIVERGENCE(goal/monitor-continuation.ts): upstream injects the stall check while
+        // wake channels stay live and tells the model to stop "hung" sessions (kill_bash); a
+        // toolless reply is the expected answer to a backstop wake during a healthy wait, so mhc
+        // injects it only when no channel is live. Draining the channels resets the streak.
+        if !verdict.stall_notice || self.has_active_wake_sources() {
             return content;
         }
-        let live_sources = self
-            .wake_sources
-            .iter()
-            .filter(|(_, count)| **count > 0.0)
-            .map(|(source, _)| source.clone())
-            .collect::<Vec<_>>();
         api.events.emit(GOAL_MONITOR_STALL_EVENT,&serde_json::json!({"goalId":goal.id,"consecutiveContinuations":self.toolless_continuation_streak,"toolless":true}));
         if context.has_ui {
-            let detail = if live_sources.is_empty() {
-                "without tool use".into()
-            } else {
-                format!("while {} channels stayed active", live_sources.join(", "))
-            };
-            context.ui.notify(&format!("Goal continuation repeated {} toolless turns {detail} - injected a stall check.",self.toolless_continuation_streak),maho_ext_api::NotificationType::Info);
+            context.ui.notify(&format!("Goal continuation repeated {} toolless turns without tool use - injected a stall check.",self.toolless_continuation_streak),maho_ext_api::NotificationType::Info);
         }
         format!(
             "{}\n\n{content}",
-            crate::prompt::build_goal_stall_notice(
-                self.toolless_continuation_streak,
-                &live_sources
-            )
+            crate::prompt::build_goal_stall_notice(self.toolless_continuation_streak)
         )
     }
     pub fn after_provider_failure(
@@ -659,6 +649,38 @@ mod tests {
             *seen.lock().unwrap(),
             vec![serde_json::json!({"goalId":"g","consecutiveContinuations":3,"toolless":true})]
         );
+    }
+    #[test]
+    fn live_wake_sources_suppress_the_stall_check() {
+        let goal:crate::types::Goal=serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap();
+        let api = maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let _subscription = api.events.on(
+            GOAL_MONITOR_STALL_EVENT,
+            std::sync::Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
+        );
+        let mut monitor = MonitorAwareGoalContinuation {
+            toolless_continuation_streak: 5,
+            ..Default::default()
+        };
+        monitor.set_wake_source_count("senpi-task", 1.0, &[], 0.0, 1000.0);
+        let content = monitor.build_continuation_content(
+            &api,
+            &crate::test_context::context(),
+            &goal,
+            crate::monitor_continuation_types::ContinuingGoalContinuationVerdict {
+                prompt: crate::continuation::ContinuationPrompt::Minimal,
+                stall_notice: true,
+            },
+        );
+        assert_eq!(content, crate::prompt::build_truncation_recovery_prompt());
+        assert!(seen.lock().unwrap().is_empty());
     }
     #[test]
     fn source_drain_without_monitor_wait_resets_cache_iteration() {

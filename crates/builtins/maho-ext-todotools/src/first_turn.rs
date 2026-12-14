@@ -14,6 +14,17 @@ pub struct FirstTurnInput<'a> {
     pub todo_active: bool,
     pub setting: &'a str,
     pub mode: maho_ext_api::ExtensionMode,
+    /// The host opened the session under a restricted role ([`is_role_restricted`]).
+    pub role_restricted: bool,
+}
+
+/// Whether a host opened the session under a role policy: `open_session.context` sets
+/// `memory_write` or `effect_tools` to `deny` (the same test as `maho-ext-mcp`'s
+/// `config::role_restricted`).
+pub fn is_role_restricted(context: &std::collections::BTreeMap<String, String>) -> bool {
+    ["memory_write", "effect_tools"]
+        .into_iter()
+        .any(|key| context.get(key).is_some_and(|value| value == "deny"))
 }
 
 fn is_trailing_closer(character: char) -> bool {
@@ -25,7 +36,8 @@ fn is_trailing_closer(character: char) -> bool {
 }
 
 /// Arms only for the session's first work request: no preview, extension turn, question,
-/// exclamation, ask-user answer frame, or print/json run, and no earlier request on the branch.
+/// exclamation, ask-user answer frame, print/json run or restricted-role session, and no earlier
+/// request on the branch (a compaction counts as one, see [`is_request_entry`]).
 pub fn should_arm_first_turn(input: &FirstTurnInput<'_>) -> bool {
     if input.preview
         || (input.trigger != "prompt" && input.trigger != "delivery")
@@ -40,6 +52,13 @@ pub fn should_arm_first_turn(input: &FirstTurnInput<'_>) -> bool {
     ) {
         return false;
     }
+    // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/todotools/first-turn.ts):
+    // upstream stays out of print/json runs only; mhc also stays out of a session a host opened
+    // under a restricted role, whose answer a program parses (a strict-JSON classifier would be
+    // sent to call `todo` before it answers).
+    if input.role_restricted {
+        return false;
+    }
     if crate::todo_storage::is_ask_user_answer_frame(input.prompt) {
         return false;
     }
@@ -50,7 +69,14 @@ pub fn should_arm_first_turn(input: &FirstTurnInput<'_>) -> bool {
     !input.branch_entries.iter().any(is_request_entry)
 }
 
+/// Whether `entry` shows the session already took a request: a user message, an admitted
+/// delivery, or a compaction. After a compaction the host trims the messages it summarized from
+/// the branch it shows extensions (upstream's `getBranch()` keeps them), so the compaction entry
+/// stands for them.
 pub(crate) fn is_request_entry(entry: &Value) -> bool {
+    if entry.get("type").and_then(Value::as_str) == Some("compaction") {
+        return true;
+    }
     let content = if entry.get("type").and_then(Value::as_str) == Some("message")
         && entry.pointer("/message/role").and_then(Value::as_str) == Some("user")
     {
@@ -161,6 +187,7 @@ mod tests {
             todo_active: true,
             setting: "force",
             mode: maho_ext_api::ExtensionMode::Tui,
+            role_restricted: false,
         }
     }
     #[test]
@@ -200,6 +227,38 @@ mod tests {
             json!({"type":"custom_message","customType":"session_control_delivery","content":"go","details":{"delivery_id":"d","source":"session_control","deliverAs":"followUp"}}),
         ];
         assert!(!should_arm_first_turn(&input("fix", &delivery)));
+    }
+    #[test]
+    fn a_compacted_session_is_never_at_its_first_request() {
+        // Given a branch the host trimmed after a compaction: no user message is left on it.
+        let compacted = [
+            json!({"type":"compaction","id":"c","parentId":null,"summary":"s","firstKeptEntryId":"k","tokensBefore":1}),
+        ];
+        // When a later prompt or delivery would open a turn, then the opener stays quiet.
+        assert!(!should_arm_first_turn(&input("fix", &compacted)));
+        assert!(!should_arm_first_turn(&FirstTurnInput {
+            trigger: "delivery",
+            ..input("fix", &compacted)
+        }));
+        assert!(is_request_entry(&compacted[0]));
+    }
+    #[test]
+    fn a_restricted_role_session_never_gets_the_opener() {
+        assert!(!should_arm_first_turn(&FirstTurnInput {
+            role_restricted: true,
+            ..input("fix", &[])
+        }));
+        let context = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert!(is_role_restricted(&context(&[("memory_write", "deny")])));
+        assert!(is_role_restricted(&context(&[("effect_tools", "deny")])));
+        assert!(!is_role_restricted(&context(&[("memory_write", "allow")])));
+        assert!(!is_role_restricted(&context(&[("tools_exclude", "bash")])));
+        assert!(!is_role_restricted(&context(&[])));
     }
     #[test]
     fn forces_todo_only_when_the_wire_allows_it() {

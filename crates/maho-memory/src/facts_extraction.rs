@@ -83,22 +83,31 @@ const PROJECT_KEYS: [&str; 4] = ["scope", "text", "date", "receipt"];
 const PERSON_KEYS: [&str; 5] = ["scope", "person", "text", "date", "receipt"];
 const PERSON_REFERENCE_KEYS: [&str; 2] = ["name", "aliases"];
 
-/// Parse one JSONL document: blank lines skipped, every other line one record.
+/// Parse one JSONL document: blank lines and lines that are not JSON-shaped skipped, every other line one
+/// record.
 ///
 /// Blank lines are skipped rather than rejected because a model streams trailing newlines; failing on them
-/// would discard an otherwise valid batch.
+/// would discard an otherwise valid batch. A line that does not open with `{` or `[` (a code fence, a
+/// sentence of prose around the records) carries no record either, so it is skipped for the same reason.
+/// A line that opens like JSON and does not parse is a broken record and still fails the document.
 pub fn parse_facts_extraction_jsonl(
     raw: &str,
 ) -> Result<Vec<FactsExtractionRecord>, FactsExtractionValidationError> {
     let mut records = Vec::new();
+    let mut skipped_any = false;
     for (index, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if !trimmed.starts_with(['{', '[']) {
+            skipped_any |= !trimmed.is_empty();
             continue;
         }
         let value: serde_json::Value =
             serde_json::from_str(trimmed).map_err(|_| invalid(index, "line is not valid JSON"))?;
         records.push(parse_facts_extraction_record(&value, index)?);
+    }
+    // Fences or prose around records are tolerated; output that is only prose carries no records at all.
+    if records.is_empty() && skipped_any {
+        return Err(invalid(0, "output holds no JSON records"));
     }
     Ok(records)
 }
@@ -834,9 +843,21 @@ mod tests {
 
     #[test]
     fn jsonl_reports_the_failing_line_number() {
-        let raw = format!("{}\nnot json\n", project("first", "2026-11-01"));
+        let raw = format!("{}\n{{\"scope\":\n", project("first", "2026-11-01"));
         let error = parse_facts_extraction_jsonl(&raw).expect_err("refused");
         assert!(error.message.contains("line 2"), "{error}");
+    }
+
+    #[test]
+    fn jsonl_skips_code_fences_and_prose_around_the_records() {
+        let raw = format!(
+            "Here are the facts:\n```json\n{}\n{}\n```\n",
+            project("first", "2026-11-01"),
+            project("second", "2026-11-02")
+        );
+        let records = parse_facts_extraction_jsonl(&raw).expect("parses");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].text(), "second");
     }
 
     #[test]

@@ -354,7 +354,8 @@ snapshot_max_bytes: 2 MiB}`:
 
 - every successful `agent_settled` is one completed step for the session's journal snapshot;
   `session_compact` is `CompactionAccepted`; the machine (`reflection_machine::evaluate_transitions`)
-  decides whether to reserve;
+  decides whether to reserve, except that a settle reserves nothing while failed runs hold the
+  conversation back (`cursor::backing_off`, `memory-cursor.md`);
 - `/reflect [focus]` reserves a `Manual` run for the current session.
 
 The journal snapshot state (completed steps, reflected steps, pending compaction, unreflected
@@ -378,9 +379,16 @@ run's launcher in `active.lock`, so its own crash is detectable the same way.
 
 1. Writer lock held only for the git plumbing steps, not while the child runs.
 2. `git worktree add -b memory-run/<run-id> runtime/worktrees/<run-id> HEAD`.
-3. Payload: the run's conversations as plain text (user/assistant text, newest-first trimming to
-   150,000 characters overall) written to `runtime/reflection/runs/<run-id>/conversations.md`, and
-   the instructions (new prose) written to `…/instructions.md`: read the conversations, update the
+3. Payload: the run's conversations as plain text (user/assistant text) written to
+   `runtime/reflection/runs/<run-id>/conversations.md`. A run reads at most `MAX_PAYLOAD_CHARS` = 60,000
+   characters (a run that reads more than it can finish before `memory.reflection.timeout_minutes` loses
+   all of it), taken from the **oldest** unreflected text: `fit_to_budget` keeps whole messages (all lines
+   of one `source_message_id`) from the start of each captured conversation, in order, until the budget is
+   used up, and cuts the run's snapshots there (`end_message_id`, `backlog_remaining`). The journals are
+   finalized from the snapshots as cut, so the cursor advances only over the part that was read and a
+   larger backlog is read over several runs. A first message larger than the whole budget is still kept;
+   a conversation that gets no room is left out of this run. The instructions (new prose) are written
+   to `…/instructions.md`: read the conversations, update the
    memory files in the current directory (the worktree) — durable lessons to notes/reference,
    observations to `reference/self/observations.md`, refresh `system/self-aware.md` from them,
    never invent what the person said, keep frontmatter, no secrets; a manual focus or a dream's
@@ -402,10 +410,20 @@ run's launcher in `active.lock`, so its own crash is detectable the same way.
      worktree (`reflection: <trigger> <run-id>` + `Generated-By: memory reflection`), then in the
      main repo under the writer lock: uncommitted changes in any path the run touched →
      `parent_dirty`; else `git merge --no-ff memory-run/<run-id> -m "merge(reflection): <trigger> <run-id>"`;
-     a conflict → `git merge --abort`, `merge_conflict`; success → `merged`.
+     success → `merged`; a conflict → `git merge --abort`, then one more try after `absorb_head`: the
+     session's own memory edits keep committing to `HEAD` while the child works (most often an append to
+     the same note), so the moved `HEAD` is merged into the run branch inside the run's worktree with
+     git's `union` merge driver (`core.attributesFile` naming a `* merge=union` file in the run
+     directory; the repository itself is untouched), the changed paths are validated again exactly like
+     the child's own output, and the merge into the repository is retried once. A `HEAD` that does not
+     merge (aborted), a result that no longer validates (a union that breaks a file's front matter), or
+     a second conflict (`git merge --abort`) → `merge_conflict`, with the first merge's git reason as the
+     run's detail.
 6. Always: remove the worktree and the branch; write the run record
-   (`reflection::RunRecord`) to `runtime/reflection/completions/<run-id>.json`; complete the
-   reservation (`ReservationStore::complete`) with the session snapshots; when it returns a run to
+   (`reflection::RunRecord`) to `runtime/reflection/completions/<run-id>.json`; for a failed
+   outcome, count the failure against each of the run's conversations (`cursor::record_failure`,
+   `memory-cursor.md`) so a queued run sees it; complete the reservation
+   (`ReservationStore::complete`) with the session snapshots; when it returns a run to
    launch, run that next. A receipt line per run. Push per §3.5 after `merged`.
 7. Merge setting `memory.reflection.merge` accepts `auto` and `integration`; both merge into the
    current branch (no integration branch exists in this build). `memory.reflection.sandbox` is

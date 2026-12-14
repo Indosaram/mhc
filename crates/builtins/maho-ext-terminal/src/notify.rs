@@ -128,7 +128,6 @@ fn wait_for_receipt<F>(
     });
 }
 
-pub const NON_INTERACTIVE_MODES: [&str; 2] = ["print", "json"];
 pub const TERMINAL_NOTIFICATION_CUSTOM_TYPE: &str = "senpi-terminal:notification";
 pub const NOTICE_TAIL_MAX_CHARS: usize = 2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,11 +163,12 @@ pub fn get_terminal_notification_delivery_with_remote(
     if notify_mode == NotifyMode::Off {
         return None;
     }
-    if !loop_remote {
-        let mode = context_mode?;
-        if NON_INTERACTIVE_MODES.contains(&mode) || !has_model {
-            return None;
-        }
+    // DIVERGENCE(terminal/notify.ts): upstream never wakes a one-shot `print`/`json` run
+    // (`NON_INTERACTIVE_MODES`), so a `-p` child that ends its turn on a live background session or
+    // monitor exits and reports done without the result. mhc's print runner waits for the terminal
+    // wake sources instead (maho-rpc print_mode.rs), so those runs are woken like interactive ones.
+    if !loop_remote && (context_mode.is_none() || !has_model) {
+        return None;
     }
     if next_turn {
         return Some(NotificationDelivery::NextTurn);
@@ -489,12 +489,17 @@ mod tests {
     }
     #[test]
     fn guards_and_modes() {
-        for mode in NON_INTERACTIVE_MODES {
+        // Print and json runs wait for their wake sources, so they are woken like interactive ones.
+        for mode in ["print", "json"] {
             assert_eq!(
                 get_terminal_notification_delivery(NotifyMode::Wake, Some(mode), true, false),
-                None
+                Some(NotificationDelivery::Steer)
             );
         }
+        assert_eq!(
+            get_terminal_notification_delivery(NotifyMode::Wake, None, true, false),
+            None
+        );
         assert_eq!(
             get_terminal_notification_delivery(NotifyMode::Off, Some("interactive"), true, true),
             None

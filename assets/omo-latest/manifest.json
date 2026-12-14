@@ -3294,8 +3294,8 @@
     "ulw-plan": [
       {
         "path": "SKILL.md",
-        "bytes": 15644,
-        "sha256": "46eb7df845216cff5ed14c2fd319ff4ce28e9ac4c0f858511340c08318d1661a",
+        "bytes": 15721,
+        "sha256": "30577e5dae3751f888178d9909b3adb29e354501321db8d9ea1ca54a9780cd55",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-plan/SKILL.md (MIT)"
       },
       {

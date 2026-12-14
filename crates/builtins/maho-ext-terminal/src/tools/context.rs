@@ -54,8 +54,9 @@ impl TerminalExitView {
 pub type PtyWriteFn = dyn Fn(&[u8]) -> Result<(), String> + Send + Sync;
 /// A PTY session's exit as the launch barrier watches it: unset while running.
 pub type PtyExitState = Option<Result<PtyExit, String>>;
-/// Registers a session `(id, description, started_at_ms, command, auto_reap_minutes)` when it turns background.
-pub type BackgroundStartFn = dyn Fn(&str, &str, f64, Option<&str>, Option<u64>) + Send + Sync;
+/// Registers a session `(id, description, started_at_ms, command, auto_reap_minutes, auto_detached)`
+/// when it turns background; `auto_detached` is a foreground command that outlived its window.
+pub type BackgroundStartFn = dyn Fn(&str, &str, f64, Option<&str>, Option<u64>, bool) + Send + Sync;
 /// A person or the model wrote to a session's stdin (`bash_input`): it is interactive from now on.
 pub type SessionInputFn = dyn Fn(&str) + Send + Sync;
 /// Notified with a background session's id and exit.

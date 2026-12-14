@@ -163,7 +163,7 @@ fn provider_rename_rewrites_values_and_keys() {
 }
 
 #[test]
-fn live_lock_reports_locked_and_writes_nothing() {
+fn live_lock_is_not_a_failure_and_writes_nothing() {
     let t = Tree::new();
     let original = r#"{"categories": {"quick": {"model": "a/b", "fallback_models": ["c/d"]}}}"#;
     let path = t.write("home/.omo/omo.jsonc", original);
@@ -178,13 +178,37 @@ fn live_lock_reports_locked_and_writes_nothing() {
     let mut env = process();
     env.is_alive = Arc::new(|_| true);
     let result = run(&t, &t.home, env);
-    assert!(
-        result
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains("already running")),
-        "{result:?}"
+    // The holder does the migration; this process goes on with the file as it is.
+    assert_eq!(result.error, None, "{result:?}");
+    assert!(result.plans.is_empty(), "{result:?}");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
+    assert!(lock.exists());
+}
+
+/// Processes that start together must not report a lock miss when there is nothing to migrate: a
+/// batch without work never takes the lock, so a live holder cannot turn it into a failure.
+#[test]
+fn nothing_to_migrate_never_meets_the_lock() {
+    let t = Tree::new();
+    let original = format!(
+        r#"{{"categories": {{"quick": {{"model": "a/b"}}}}, "_migrations": ["{REASONING_UNIFICATION}"]}}"#
     );
+    let path = t.write("home/.omo/omo.jsonc", &original);
+    let lock = t.write(
+        "home/.omo/.migration.lock",
+        &LockRecord {
+            lease_expires_at: NOW + 30_000,
+            pid: 7,
+        }
+        .to_line(),
+    );
+    let mut env = process();
+    env.is_alive = Arc::new(|_| true);
+    let result = run(&t, &t.home, env);
+    assert_eq!(result.error, None, "{result:?}");
+    // Every plan was looked at and skipped, which a batch that met the lock never gets to do.
+    assert!(!result.plans.is_empty(), "{result:?}");
+    assert!(result.plans.iter().all(|p| p.status == PlanStatus::Skipped));
     assert_eq!(std::fs::read_to_string(&path).expect("read"), original);
     assert!(lock.exists());
 }
@@ -257,6 +281,44 @@ fn interrupted_migration_is_resumed() {
     assert!(!t.home.join(".omo/config.jsonc").exists());
     let value = read(&t.home.join(".omo/omo.jsonc"));
     assert_eq!(value["[native]"]["model_profile"], json!("geeky-heavy"));
+}
+
+/// The batch that finds nothing to do still finishes a migration an earlier process left half done.
+#[test]
+fn leftover_journal_is_resumed_when_no_plan_has_work_left() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        &format!(r#"{{"_migrations": ["{REASONING_UNIFICATION}"]}}"#),
+    );
+    t.write(
+        "home/.omo/config.jsonc",
+        r#"{"[senpi]": {"model_profile": "geeky-heavy"}}"#,
+    );
+    let mut env = process();
+    env.hook = Some(Arc::new(|boundary| {
+        if boundary == Boundary::SourceMoved {
+            Err("simulated crash".into())
+        } else {
+            Ok(())
+        }
+    }));
+    let first = run(&t, &t.home, env);
+    assert!(
+        first
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("simulated crash")),
+        "{first:?}"
+    );
+    // The source is already moved and the target written: only the journal is left to finish.
+    assert!(t.home.join(".omo/.migration-journal.json").exists());
+    assert!(!t.home.join(".omo/config.jsonc").exists());
+
+    let second = run(&t, &t.home, process());
+    assert_eq!(second.error, None, "{second:?}");
+    assert!(second.journal_resumed);
+    assert!(!t.home.join(".omo/.migration-journal.json").exists());
 }
 
 #[test]

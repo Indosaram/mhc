@@ -341,17 +341,22 @@ async fn print_session_emits_disabled_readiness_and_shutdown_joins() {
 }
 #[tokio::test]
 async fn idle_change_reloads_real_session_and_consumes_handoff() {
-    real_reload(false).await;
+    real_reload(0).await;
 }
 
 #[tokio::test]
 async fn vetoed_change_retries_and_completes_real_session_reload() {
-    real_reload(true).await;
+    real_reload(1).await;
+}
+
+#[tokio::test]
+async fn a_veto_that_lasts_is_logged_once_per_reason() {
+    real_reload(3).await;
 }
 
 #[tokio::test]
 async fn compacting_change_retries_and_completes_real_session_reload() {
-    real_reload_with_options(false, true).await;
+    real_reload_with_options(0, true).await;
 }
 
 #[tokio::test]
@@ -570,11 +575,32 @@ async fn external_handoff_change_is_rejected_under_its_registration_id() {
     session.dispose().await;
 }
 
-async fn real_reload(veto_once: bool) {
-    real_reload_with_options(veto_once, false).await;
+async fn real_reload(vetoes: usize) {
+    real_reload_with_options(vetoes, false).await;
 }
 
-async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
+/// The next reload recheck the watcher armed, which must be `expected_ms` away; returns its deadline.
+async fn next_recheck(
+    rechecks: &mut tokio::sync::mpsc::UnboundedReceiver<(
+        tokio::time::Instant,
+        tokio::time::Instant,
+    )>,
+    expected_ms: u64,
+) -> tokio::time::Instant {
+    let (armed_at, deadline) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), rechecks.recv())
+            .await
+            .expect("scheduled recheck clock armed")
+            .expect("clock waiter remains active");
+    assert_eq!(
+        deadline - armed_at,
+        std::time::Duration::from_millis(expected_ms)
+    );
+    deadline
+}
+
+/// Reloads a real session after `vetoes` consecutive vetoes (each re-checked after a second).
+async fn real_reload_with_options(vetoes: usize, compact_once: bool) {
     let _handoff = CLASSIC_HANDOFF.lock().await;
     use maho_core::{
         model_runtime::{CreateModelRuntimeOptions, ModelRuntime},
@@ -657,20 +683,26 @@ async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
         None
     };
     struct Veto {
-        reject: Arc<std::sync::atomic::AtomicBool>,
+        remaining: Arc<std::sync::atomic::AtomicUsize>,
         sender: tokio::sync::mpsc::UnboundedSender<()>,
     }
     impl Extension for Veto {
         fn register(&self, api: &mut ExtensionApi) {
-            let reject = Arc::clone(&self.reject);
+            let remaining = Arc::clone(&self.remaining);
             let sender = self.sender.clone();
             api.on(
                 EventKind::SessionBeforeReload,
                 Arc::new(move |_, _| {
-                    let reject = Arc::clone(&reject);
+                    let remaining = Arc::clone(&remaining);
                     let sender = sender.clone();
                     Box::pin(async move {
-                        let cancel = reject.swap(false, std::sync::atomic::Ordering::SeqCst);
+                        let cancel = remaining
+                            .fetch_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |left| left.checked_sub(1),
+                            )
+                            .is_ok();
                         if cancel {
                             assert!(sender.send(()).is_ok());
                         }
@@ -683,14 +715,14 @@ async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
             );
         }
     }
-    let reject = Arc::new(std::sync::atomic::AtomicBool::new(veto_once));
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(vetoes));
     let subscriptions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let retained = Arc::clone(&subscriptions);
     let factory_clock = Arc::clone(&retry_clock);
     let factory: maho_ext_host::runner::RuntimeFactory = Arc::new(move |ctx| {
         let sender = sender.clone();
         let retained = Arc::clone(&retained);
-        let reject = Arc::clone(&reject);
+        let remaining = Arc::clone(&remaining);
         let veto_sender = veto_sender.clone();
         let retry_clock = Arc::clone(&factory_clock);
         Box::pin(async move {
@@ -707,7 +739,7 @@ async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
                         path: "fixture-veto".into(),
                         source_info: Default::default(),
                         extension: Box::new(Veto {
-                            reject,
+                            remaining,
                             sender: veto_sender,
                         }),
                     },
@@ -753,27 +785,17 @@ async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
         .expect("reload fixture operation must succeed");
     let path = root.path().join("keybindings.json");
     std::fs::rename(staged.path(), &path).expect("reload fixture operation must succeed");
-    if veto_once {
+    for _ in 0..vetoes {
         tokio::time::timeout(std::time::Duration::from_secs(5), vetoed.recv())
             .await
             .expect("reload fixture operation must succeed")
             .expect("reload fixture operation must succeed");
         assert!(reloaded.try_recv().is_err());
+        let deadline = next_recheck(&mut rechecks, 1000).await;
+        retry_clock.advance_to(deadline);
     }
-    if compact_once || veto_once {
-        let (armed_at, deadline) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), rechecks.recv())
-                .await
-                .expect("scheduled recheck clock armed")
-                .expect("clock waiter remains active");
-        assert_eq!(
-            deadline - armed_at,
-            if compact_once {
-                std::time::Duration::from_millis(250)
-            } else {
-                std::time::Duration::from_millis(1000)
-            }
-        );
+    if compact_once {
+        let deadline = next_recheck(&mut rechecks, 250).await;
         if let Some(signal) = &compaction_signal {
             actions.end_compaction(EndCompactionOptions {
                 reason: CompactionReason::Manual,
@@ -792,6 +814,15 @@ async fn real_reload_with_options(veto_once: bool, compact_once: bool) {
         result,
         serde_json::json!({"registrationId":"builtin","paths":[path]})
     );
+    // Every deferral was logged before its recheck was armed, so the log is complete by now: a veto
+    // that lasts for several rechecks is one episode, and one line.
+    let deferred = std::fs::read_to_string(root.path().join("logs/config-reload.log"))
+        .expect("config reload log")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("log line is json"))
+        .filter(|entry| entry["event"] == "reload_deferred")
+        .count();
+    assert_eq!(deferred, vetoes.min(1));
     driver.abort();
     session.dispose().await;
 }

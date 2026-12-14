@@ -100,91 +100,25 @@ Continue exactly where it stopped: resume the interrupted sentence, tool call, o
 - Keep the continuation focused so this response fits within the limit."###.into()
 }
 
-pub fn build_goal_stall_notice(count: u64, live_sources: &[String]) -> String {
-    if live_sources.is_empty() {
-        return r###"<goal_stall_check>
+pub fn build_goal_stall_notice(count: u64) -> String {
+    r###"<goal_stall_check>
 System check: this is goal continuation #MAHO_COUNT_SENTINEL in a row with no tool use and no new user input. The current approach is making no visible progress - a stalled pattern, not steady work.
 Before continuing in the same way, change what you are doing:
 - Re-read the todo list and inspect the actual worktree state; treat it as authoritative over memory of earlier turns.
 - Take one concrete action that moves the goal forward: edit a file, run a command, or verify a real result.
 - If the goal is waiting on a user decision, ask it with the question tool; if it truly cannot progress, run the blocked audit.
 Do not end this turn with only narration about what you intend to do.
-</goal_stall_check>"###.replace("MAHO_COUNT_SENTINEL",&count.to_string());
-    }
-    let mut sources = Vec::new();
-    for source in live_sources {
-        if !sources.contains(source) {
-            sources.push(source.clone());
-        }
-    }
-    let mut advice = Vec::<String>::new();
-    if sources.iter().any(|source| {
-        matches!(
-            source.as_str(),
-            "terminal-monitors" | "terminal-background-sessions"
-        )
-    }) {
-        advice.push(r###"- Inspect the terminal sessions' output now (bash_output), verify the watched condition can still occur, and stop obsolete or hung sessions (kill_bash)."###.into());
-    }
-    if sources.iter().any(|source| source == "senpi-task") {
-        advice.push(r###"- Inspect each child task now (task_output); if it needs correction or cancellation, send it a concrete instruction (task_send)."###.into());
-    }
-    if sources.iter().any(|source| source == "senpi-codemode") {
-        advice.push(r###"- Inspect detached eval cells now (eval peek); stop cells that are stalled, obsolete, or waiting on impossible conditions (eval stop)."###.into());
-    }
-    if sources.iter().any(|source| source == "ask-user") {
-        advice.push(r###"- A question to the user is pending; wait for the answer or the timeout, do not ask it again, and do not treat the wait as a stall."###.into());
-    }
-    for source in &sources {
-        if ![
-            "terminal-monitors",
-            "terminal-background-sessions",
-            "senpi-task",
-            "senpi-codemode",
-            "ask-user",
-        ]
-        .contains(&source.as_str())
-        {
-            advice.push(format!("- Inspect the live {source} channel now and stop or replace it if it can no longer make progress."));
-        }
-    }
-    let mut lines = vec![
-        "<goal_stall_check>".into(),
-        format!(
-            "System check: this is resumption-channel goal continuation #{count} in a row. Live channel kinds ({}) persisted across {count} consecutive continuation turns with no new user input and no completion. The current situation is likely abnormal - a stalled or dead wait.",
-            sources.join(", ")
-        ),
-        "Before waiting on these channels again, actively investigate:".into(),
-    ];
-    lines.extend(advice);
-    lines.extend(["- If the goal is waiting on a user decision, ask it with the question tool; if it truly cannot progress, run the blocked audit.".into(),"</goal_stall_check>".into()]);
-    lines.join("\n")
-}
-pub fn build_monitor_stall_notice(count: u64) -> String {
-    build_goal_stall_notice(count, &["terminal-monitors".into()])
+</goal_stall_check>"###.replace("MAHO_COUNT_SENTINEL",&count.to_string())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn stall_sentinels_wrap_generic_and_live_channel_notices() {
-        for sources in [
-            vec![],
-            vec![
-                "terminal-monitors".into(),
-                "senpi-task".into(),
-                "senpi-codemode".into(),
-                "terminal-background-sessions".into(),
-            ],
-        ] {
-            let notice = build_goal_stall_notice(4, &sources);
-            assert!(notice.starts_with("<goal_stall_check>\n"));
-            assert!(notice.ends_with("\n</goal_stall_check>"));
-        }
-        assert_eq!(
-            build_monitor_stall_notice(5),
-            build_goal_stall_notice(5, &["terminal-monitors".into()])
-        );
+    fn stall_sentinels_wrap_the_notice() {
+        let notice = build_goal_stall_notice(4);
+        assert!(notice.starts_with("<goal_stall_check>\n"));
+        assert!(notice.ends_with("\n</goal_stall_check>"));
+        assert!(!notice.contains("MAHO_COUNT_SENTINEL"));
         assert!(!build_truncation_recovery_prompt().contains("<untrusted_objective>"));
     }
     #[test]

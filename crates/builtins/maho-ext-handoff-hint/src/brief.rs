@@ -45,12 +45,18 @@ fn trim(text: &str, max: usize) -> String {
 }
 
 fn text_of(content: Option<&Value>) -> String {
+    // A resident token whose text is gone reads as missing, never as the answer itself.
+    let readable = |text: &&str| !text.starts_with(maho_ext_api::RESIDENT_STRING_PREFIX);
     match content {
-        Some(Value::String(text)) => text.clone(),
+        Some(Value::String(text)) => Some(text.as_str())
+            .filter(readable)
+            .unwrap_or_default()
+            .to_owned(),
         Some(Value::Array(parts)) => parts
             .iter()
             .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .filter(readable)
             .collect::<Vec<_>>()
             .join("\n"),
         _ => String::new(),
@@ -322,5 +328,22 @@ mod tests {
         assert!(brief.contains("Open todos:\n- [open] P: t0\n"));
         assert!(brief.contains("- [open] P: t19\n- and 2 more\n"));
         assert!(!brief.contains("t20"));
+    }
+
+    #[test]
+    fn a_lost_resident_token_is_never_the_last_answer() {
+        let token = format!("{}9b10fc14", maho_ext_api::RESIDENT_STRING_PREFIX);
+        let entries = vec![
+            message(
+                "assistant",
+                json!([{"type": "text", "text": "earlier answer"}]),
+            ),
+            message("assistant", json!([{"type": "text", "text": token}])),
+            message("user", json!(token)),
+        ];
+        let brief = build_handoff_brief(&input(&entries));
+        assert!(brief.contains("\nLast answer:\nearlier answer\n"));
+        assert!(!brief.contains("Last request:"));
+        assert!(!brief.contains("senpi-resident-string"));
     }
 }

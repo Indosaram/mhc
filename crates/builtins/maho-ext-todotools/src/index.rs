@@ -294,6 +294,7 @@ struct PendingForce {
 pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
     let pending = std::sync::Arc::new(std::sync::Mutex::new(None::<PendingForce>));
     let runtime = api.runtime.clone();
+    let role_restricted = crate::first_turn::is_role_restricted(&api.profile.session_context);
     {
         let pending = pending.clone();
         api.on_with_options(
@@ -308,12 +309,13 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                     if event.preview {
                         return Ok(maho_ext_api::EventResult::None);
                     }
-                    // PERF-DIVERGENCE(senpi todotools first-turn): upstream builds the full branch and reads settings before checking the cheap arming gates; we return early on the trigger and mode gates that `should_arm_first_turn` would reject anyway, skipping the O(history) copy and settings read. The result is identical.
+                    // PERF-DIVERGENCE(senpi todotools first-turn): upstream builds the full branch and reads settings before checking the cheap arming gates; we return early on the trigger, mode and role gates that `should_arm_first_turn` would reject anyway, skipping the O(history) copy and settings read. The result is identical.
                     if (event.trigger != "prompt" && event.trigger != "delivery")
                         || matches!(
                             ctx.mode,
                             maho_ext_api::ExtensionMode::Print | maho_ext_api::ExtensionMode::Json
                         )
+                        || role_restricted
                     {
                         return Ok(maho_ext_api::EventResult::None);
                     }
@@ -344,6 +346,7 @@ pub fn register_first_turn_hooks(api: &mut maho_ext_api::ExtensionApi) {
                             todo_active,
                             setting,
                             mode: ctx.mode,
+                            role_restricted,
                         },
                     );
                     if !armed {

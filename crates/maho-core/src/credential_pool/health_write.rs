@@ -16,7 +16,8 @@ pub trait HealthWriteError {
 
 impl HealthWriteError for CredentialStoreBusyError {
     fn store_busy(&self) -> Option<&CredentialStoreBusyError> {
-        Some(self)
+        // Only contention is skippable; a lock that could not be taken at all (a full disk) is a real failure.
+        self.cause.is_none().then_some(self)
     }
 }
 

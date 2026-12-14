@@ -525,10 +525,11 @@ The old engine admitted `plan-consultant`/`plan-reviewer` only after a specific 
 invoked in the session and a plan artifact had been touched. Recommendation: **do not restore that
 skill-state gate** (§6); enforce only a target rule that needs no session bookkeeping:
 the task text of a `plan-reviewer` spawn must contain a path to a plan file under `.omo/plans/`
-(relative to the task's cwd, `.md` extension) that exists; when no such path is present, or more
-than one distinct such path is present so the target is unclear, the spawn fails with a message
-asking for a single plan path. `plan-consultant` has no admission rule. Update `ulw-plan/SKILL.md:98`
-accordingly.
+(`.md` extension) that exists: an absolute path, or a relative one taken from the task's cwd, which
+may run through a project folder below it (`<project>/.omo/plans/<name>.md`); one file named both ways
+counts once. When no such path is present, or more than one distinct such path is present so the
+target is unclear, the spawn fails with a message asking for a single plan path. `plan-consultant`
+has no admission rule. Update `ulw-plan/SKILL.md:98` accordingly.
 
 ### 4.5 Tests (new)
 

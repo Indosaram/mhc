@@ -2,7 +2,11 @@
 //! mounted through the extension loader, prompts run through `AgentSession::prompt`, and every
 //! wait is on the session's own `agent_settled` events with a bounded timeout.
 
-use maho_ext_api::{AgentSessionEvent, SourceInfo};
+use maho_ai::providers::faux::{
+    FauxAssistantMessageOptions, faux_assistant_message, faux_tool_call,
+};
+use maho_ai::types::{AssistantMessage, StopReason};
+use maho_ext_api::{AgentSessionEvent, EventBus, SourceInfo, ToolDefinition, ToolResult};
 use maho_ext_host::loader::NativeExtensionFactory;
 use maho_test_support::faux::{FauxResponse, FauxScript};
 use maho_test_support::faux_session::{FauxSession, NativeSession};
@@ -10,8 +14,8 @@ use maho_ulw_session::plan_state::session_dir;
 use maho_ulw_session::{PlanContinuationExtension, UlwLoopExtension, plan_continuation, session};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -50,6 +54,56 @@ async fn boot_with(extensions: Vec<NativeExtensionFactory>, turns: usize) -> Nat
         .expect("native faux session")
 }
 
+/// Boots a session whose provider plays `responses` in order, so a turn can call a tool.
+async fn boot_scripted(
+    extensions: Vec<NativeExtensionFactory>,
+    responses: Vec<AssistantMessage>,
+) -> NativeSession {
+    extensions
+        .into_iter()
+        .fold(
+            FauxSession::new(FauxScript {
+                name: "ulw-session-hooks".into(),
+                prompt: "work".into(),
+                responses: Vec::new(),
+            }),
+            FauxSession::with_native_extension,
+        )
+        .with_native_responses(responses)
+        .run_native_handle()
+        .await
+        .expect("native faux session")
+}
+
+/// `turns` scripted turns that each call the `probe` tool and then answer.
+fn tool_turns(turns: usize) -> Vec<AssistantMessage> {
+    (0..turns)
+        .flat_map(|turn| {
+            [
+                faux_assistant_message(
+                    faux_tool_call(
+                        "probe",
+                        serde_json::Map::new(),
+                        Some(&format!("call-{turn}")),
+                    ),
+                    FauxAssistantMessageOptions {
+                        stop_reason: Some(StopReason::ToolUse),
+                        timestamp: Some(0),
+                        ..Default::default()
+                    },
+                ),
+                faux_assistant_message(
+                    "Progress made.",
+                    FauxAssistantMessageOptions {
+                        timestamp: Some(0),
+                        ..Default::default()
+                    },
+                ),
+            ]
+        })
+        .collect()
+}
+
 /// Sets a boolean flag on the shared extension runtime when the user's input arrives, the way the
 /// CLI applies flag values only after every extension has registered.
 struct FlagOnInput(&'static str);
@@ -66,6 +120,40 @@ impl maho_ext_api::Extension for FlagOnInput {
             })
         });
         api.on(maho_ext_api::EventKind::Input, handler);
+    }
+}
+
+/// The tool the scripted turns of [`tool_turns`] call.
+struct Probe;
+
+impl maho_ext_api::Extension for Probe {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        api.register_tool(ToolDefinition::new(
+            "probe",
+            "fixture probe",
+            json!({"type": "object", "properties": {}}),
+            Arc::new(move |_| Box::pin(async move { Ok(ToolResult::text("probed")) })),
+        ));
+    }
+}
+
+/// Hands the test the session's event bus, the channel task children and monitors publish how
+/// much background work is live on.
+#[derive(Clone, Default)]
+struct BusProbe(Arc<Mutex<Option<EventBus>>>);
+
+impl BusProbe {
+    fn emit(&self, channel: &str, data: &Value) {
+        let bus = self.0.lock().expect("bus lock");
+        bus.as_ref()
+            .expect("the probe registered")
+            .emit(channel, data);
+    }
+}
+
+impl maho_ext_api::Extension for BusProbe {
+    fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        *self.0.lock().expect("bus lock") = Some(api.events.clone());
     }
 }
 
@@ -212,17 +300,8 @@ async fn a_prompt_directive_reaches_the_plan_and_the_model_sees_the_note() {
     handle.close().await;
 }
 
-#[tokio::test]
-async fn an_open_ulw_execute_plan_is_continued_through_the_retry_budget() {
-    // Given the plan-continuation hook and boulder work for this session with open rows.
-    let handle = boot(
-        factory(
-            "<builtin:ulw-execute-continuation>",
-            PlanContinuationExtension::default(),
-        ),
-        4,
-    )
-    .await;
+/// Writes the boulder work and the plan of an ulw-execute run with one open row for this session.
+fn open_ulw_execute_plan(handle: &NativeSession) {
     let session_id = handle.agent_session().session_id();
     let plan = ".omo/plans/release-prep.md";
     let write = |relative: &str, text: &str| {
@@ -242,6 +321,25 @@ async fn an_open_ulw_execute_plan_is_continued_through_the_retry_budget() {
         plan,
         "# Release prep\n\n## TODOs\n\n- [x] 1. bump the version\n- [ ] 2. write the changelog\n",
     );
+}
+
+#[tokio::test]
+async fn an_unchanged_ulw_execute_plan_is_retried_through_the_budget_after_turns_that_called_tools()
+{
+    // Given the plan-continuation hook, boulder work for this session with open rows, and
+    // scripted turns that each call a tool.
+    let handle = boot_scripted(
+        vec![
+            factory("<test:probe>", Probe),
+            factory(
+                "<builtin:ulw-execute-continuation>",
+                PlanContinuationExtension::default(),
+            ),
+        ],
+        tool_turns(4),
+    )
+    .await;
+    open_ulw_execute_plan(&handle);
     let (mut settled, _subscription) = settles(&handle);
     // When a prompt runs and no checkbox ever changes.
     handle
@@ -254,6 +352,77 @@ async fn an_open_ulw_execute_plan_is_continued_through_the_retry_budget() {
     assert_eq!(
         custom_messages(&handle, plan_continuation::CONTINUATION_TYPE),
         3
+    );
+    assert_eq!(handle.provider_calls().len(), 8);
+    handle.close().await;
+}
+
+#[tokio::test]
+async fn an_unchanged_ulw_execute_plan_is_not_retried_after_a_turn_that_called_no_tool() {
+    // Given the plan-continuation hook, boulder work with open rows, and scripted turns that
+    // only answer.
+    let handle = boot(
+        factory(
+            "<builtin:ulw-execute-continuation>",
+            PlanContinuationExtension::default(),
+        ),
+        4,
+    )
+    .await;
+    open_ulw_execute_plan(&handle);
+    let (mut settled, _subscription) = settles(&handle);
+    // When a prompt runs and no checkbox ever changes.
+    handle
+        .prompt("go".into())
+        .await
+        .expect("prompt task")
+        .expect("prompt");
+    wait_for_settles(&mut settled, 2).await;
+    // Then the first settle started one turn, and the second, after a turn without a tool,
+    // sent nothing.
+    assert_eq!(
+        custom_messages(&handle, plan_continuation::CONTINUATION_TYPE),
+        1
+    );
+    assert_eq!(handle.provider_calls().len(), 2);
+    handle.close().await;
+}
+
+#[tokio::test]
+async fn an_unchanged_ulw_execute_plan_is_not_retried_while_background_work_is_live() {
+    // Given the plan-continuation hook, boulder work with open rows, scripted turns that call a
+    // tool, and a task child that is still running.
+    let bus = BusProbe::default();
+    let handle = boot_scripted(
+        vec![
+            factory("<test:probe>", Probe),
+            factory("<test:bus>", bus.clone()),
+            factory(
+                "<builtin:ulw-execute-continuation>",
+                PlanContinuationExtension::default(),
+            ),
+        ],
+        tool_turns(3),
+    )
+    .await;
+    open_ulw_execute_plan(&handle);
+    bus.emit(
+        "wake_source_state",
+        &json!({"source": "senpi-task", "activeCount": 1}),
+    );
+    let (mut settled, _subscription) = settles(&handle);
+    // When a prompt runs and no checkbox ever changes.
+    handle
+        .prompt("go".into())
+        .await
+        .expect("prompt task")
+        .expect("prompt");
+    wait_for_settles(&mut settled, 2).await;
+    // Then the first settle started one turn (the plan state was new), and the second sent
+    // nothing: the child's result wakes the session.
+    assert_eq!(
+        custom_messages(&handle, plan_continuation::CONTINUATION_TYPE),
+        1
     );
     assert_eq!(handle.provider_calls().len(), 4);
     handle.close().await;

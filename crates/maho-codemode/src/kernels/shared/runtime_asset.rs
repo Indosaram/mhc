@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, thiserror::Error)]
 #[error(
@@ -577,31 +578,40 @@ const EMBEDDED_RUNTIME_ASSETS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Writes every embedded asset once into a content-addressed directory (scripts import their
-/// siblings) and returns the extracted path for `package_relative_path`, or `None` when it is not embedded
-/// or extraction failed.
+/// Makes sure every embedded asset is on disk in a content-addressed directory (scripts import their
+/// siblings) and returns the path for `package_relative_path`, or `None` when it is not embedded or
+/// extraction failed. The tree is checked on every call and neither a path nor a failure is remembered:
+/// the temp dir is not ours (macOS removes `$TMPDIR` files that were not accessed for days), so a kernel
+/// that starts again after a reset or an idle park must not be handed a path whose files are gone.
 pub fn materialize_embedded_runtime_asset(package_relative_path: &Path) -> Option<PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    materialize_embedded_runtime_asset_in(&std::env::temp_dir(), package_relative_path)
+}
+
+fn materialize_embedded_runtime_asset_in(
+    base: &Path,
+    package_relative_path: &Path,
+) -> Option<PathBuf> {
+    static LOGGED_EXTRACTION_FAILURE: AtomicBool = AtomicBool::new(false);
     let relative = package_relative_path.to_str()?;
     EMBEDDED_RUNTIME_ASSETS
         .iter()
         .find(|(path, _)| *path == relative)?;
-    let root = ROOT
-        .get_or_init(
-            || match extract_embedded_runtime_assets(&std::env::temp_dir()) {
-                Ok(root) => Some(root),
-                Err(error) => {
-                    maho_ext_api::diagnostic(&format!(
-                        "codemode runtime assets could not be extracted: {error}"
-                    ));
-                    None
-                }
-            },
-        )
-        .as_ref()?;
-    Some(root.join(relative))
+    match extract_embedded_runtime_assets(base) {
+        Ok(root) => Some(root.join(relative)),
+        Err(error) => {
+            // A failure is retried on every call, so it is reported once rather than on each one.
+            if !LOGGED_EXTRACTION_FAILURE.swap(true, Ordering::Relaxed) {
+                maho_ext_api::diagnostic(&format!(
+                    "codemode runtime assets could not be extracted: {error}"
+                ));
+            }
+            None
+        }
+    }
 }
 
+/// Writes each embedded asset under `base` that is missing or differs from the embedded copy and leaves a
+/// complete tree untouched. Returns the content-addressed root.
 pub fn extract_embedded_runtime_assets(base: &Path) -> std::io::Result<PathBuf> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -633,8 +643,11 @@ pub fn extract_embedded_runtime_assets(base: &Path) -> std::io::Result<PathBuf> 
                 .unwrap_or("asset"),
             uuid::Uuid::new_v4()
         ));
-        std::fs::write(&staging, content)?;
-        std::fs::rename(&staging, &target)?;
+        std::fs::write(&staging, content)
+            .and_then(|()| std::fs::rename(&staging, &target))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&staging);
+            })?;
     }
     Ok(root)
 }
@@ -643,21 +656,62 @@ pub fn extract_embedded_runtime_assets(base: &Path) -> std::io::Result<PathBuf> 
 mod tests {
     use super::*;
 
-    #[test]
-    fn embedded_assets_extract_with_their_siblings() {
-        let base = tempfile::tempdir().expect("temp dir");
-        let root = extract_embedded_runtime_assets(base.path()).expect("extract");
+    fn assert_tree_intact(root: &Path) {
         for (path, content) in EMBEDDED_RUNTIME_ASSETS {
             assert_eq!(
                 std::fs::read_to_string(root.join(path)).expect("extracted asset"),
                 *content
             );
         }
+    }
+
+    #[test]
+    fn embedded_assets_extract_with_their_siblings() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let root = extract_embedded_runtime_assets(base.path()).expect("extract");
+        assert_tree_intact(&root);
         assert!(root.join("kernels/js/worker-core.js").is_file());
         assert_eq!(
             extract_embedded_runtime_assets(base.path()).expect("re-extract"),
             root
         );
+    }
+
+    #[test]
+    fn every_use_restores_assets_that_went_missing_or_changed() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let base = tmp.path();
+        let relative = Path::new("kernels/js/worker-entry.js");
+        let root = extract_embedded_runtime_assets(base).expect("extract");
+        let entry = root.join(relative);
+
+        // The temp reaper takes the whole tree, or only some of it.
+        std::fs::remove_dir_all(&root).expect("purge");
+        assert_eq!(
+            materialize_embedded_runtime_asset_in(base, relative).as_deref(),
+            Some(entry.as_path())
+        );
+        assert_tree_intact(&root);
+
+        std::fs::write(&entry, "stale").expect("alter");
+        materialize_embedded_runtime_asset_in(base, relative).expect("use after alteration");
+        assert_tree_intact(&root);
+    }
+
+    #[test]
+    fn a_failed_extraction_is_retried_on_the_next_use() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, "").expect("file in the way");
+        let relative = Path::new("kernels/js/worker-entry.js");
+        assert_eq!(
+            materialize_embedded_runtime_asset_in(&blocker, relative),
+            None
+        );
+
+        std::fs::remove_file(&blocker).expect("clear the way");
+        let entry = materialize_embedded_runtime_asset_in(&blocker, relative).expect("retry");
+        assert!(entry.is_file());
     }
 
     #[test]

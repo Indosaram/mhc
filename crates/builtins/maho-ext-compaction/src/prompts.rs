@@ -244,7 +244,14 @@ pub fn resolve_prompt_family(id: &str, provider: &str) -> PromptFamily {
         PromptFamily::Claude
     }
 }
+/// A previous summary or task intent that is empty, or a resident token whose text is gone, is missing:
+/// the prompt must never hand the model a token to copy into the next summary.
+fn present(text: &&str) -> bool {
+    !text.is_empty() && !text.starts_with(maho_ext_api::RESIDENT_STRING_PREFIX)
+}
+
 pub fn build_prompt(options: &PromptOptions<'_>) -> CompactionPrompt {
+    let task_intent = options.task_intent.filter(present);
     let acquisition = if options.prompt_family == Some(PromptFamily::Gpt) {
         TASK_INTENT_ACQUISITION_GPT
     } else {
@@ -255,7 +262,7 @@ pub fn build_prompt(options: &PromptOptions<'_>) -> CompactionPrompt {
             MERGED_COMPACTION_PROMPT_USER.replacen(TASK_INTENT_ACQUISITION_CLAUDE, acquisition, 1)
         }
         PromptVariant::Update => {
-            let instruction = match options.task_intent.filter(|text| !text.is_empty()) {
+            let instruction = match task_intent {
                 Some(intent) => TASK_INTENT_UPDATE_ANCHOR_CLAUDE.replacen(
                     "{{taskIntent}}",
                     &intent.replace("</task-intent>", "[/task-intent]"),
@@ -266,7 +273,7 @@ pub fn build_prompt(options: &PromptOptions<'_>) -> CompactionPrompt {
             let previous = options
                 .previous_summary
                 .map(str::trim)
-                .filter(|text| !text.is_empty())
+                .filter(present)
                 .unwrap_or("None.")
                 .replace("</previous-summary>", "[/previous-summary]");
             MERGED_COMPACTION_PROMPT_UPDATE
@@ -275,7 +282,7 @@ pub fn build_prompt(options: &PromptOptions<'_>) -> CompactionPrompt {
         }
         PromptVariant::Branch => MERGED_COMPACTION_PROMPT_BRANCH.to_owned(),
         PromptVariant::TurnPrefix => {
-            if options.task_intent.is_some_and(|text| !text.is_empty()) {
+            if task_intent.is_some() {
                 MERGED_COMPACTION_PROMPT_TURN_PREFIX.to_owned()
             } else {
                 MERGED_COMPACTION_PROMPT_TURN_PREFIX.replacen(

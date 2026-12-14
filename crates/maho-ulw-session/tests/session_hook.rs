@@ -394,28 +394,51 @@ fn footer_label_is_published_then_cleared_once() {
     );
 }
 
+/// The run ids `observer` offers for `read`, answering each offer with `recorded`.
+fn offered(observer: &RunCompletion, read: &PlanRead, recorded: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    observer.observe(read, |run_id| {
+        ids.push(run_id.to_owned());
+        recorded
+    });
+    ids
+}
+
 #[test]
 fn run_completion_is_reported_once_and_never_for_an_inherited_run() {
     let created = "2026-12-02T08:00:00.000Z";
     let observer = RunCompletion::default();
-    assert_eq!(
-        observer.observe(&PlanRead::Plan(typed(plan(
-            created,
-            "in_progress",
-            "pending",
-            false
-        )))),
-        None
-    );
+    let open = PlanRead::Plan(typed(plan(created, "in_progress", "pending", false)));
+    assert!(offered(&observer, &open, true).is_empty());
     let complete = PlanRead::Plan(typed(plan(created, "complete", "pass", true)));
     assert_eq!(
-        observer.observe(&complete),
-        Some(format!("ulw-loop:{created}"))
+        offered(&observer, &complete, true),
+        [format!("ulw-loop:{created}")]
     );
-    assert_eq!(observer.observe(&complete), None);
+    assert!(offered(&observer, &complete, true).is_empty());
 
     let inherited = RunCompletion::default();
-    assert_eq!(inherited.observe(&complete), None);
+    assert!(offered(&inherited, &complete, true).is_empty());
+}
+
+#[test]
+fn a_completion_the_lifecycle_did_not_record_is_offered_again() {
+    // Given a run seen open and then complete, and a lifecycle that is not bound yet.
+    let created = "2026-12-02T08:00:00.000Z";
+    let observer = RunCompletion::default();
+    let open = PlanRead::Plan(typed(plan(created, "in_progress", "pending", false)));
+    assert!(offered(&observer, &open, true).is_empty());
+    let complete = PlanRead::Plan(typed(plan(created, "complete", "pass", true)));
+    assert_eq!(
+        offered(&observer, &complete, false),
+        [format!("ulw-loop:{created}")]
+    );
+    // When the next read finds the lifecycle bound, then the completion is reported, and once.
+    assert_eq!(
+        offered(&observer, &complete, true),
+        [format!("ulw-loop:{created}")]
+    );
+    assert!(offered(&observer, &complete, true).is_empty());
 }
 
 #[test]

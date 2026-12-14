@@ -288,8 +288,10 @@ impl ReservationStore {
         journals: &BTreeMap<String, JournalSnapshot>,
     ) -> Result<CompletionResult, ReservationError> {
         let current = self.read_state()?;
-        let transition = complete_transition(current, run_id, outcome, journals, &self.config)
-            .map_err(|error| ReservationError::TransitionFailed(error.to_string()))?;
+        let now_millis = crate::time_format::parse_millis(&(self.now_iso)()).unwrap_or(0);
+        let transition =
+            complete_transition(current, run_id, outcome, journals, &self.config, now_millis)
+                .map_err(|error| ReservationError::TransitionFailed(error.to_string()))?;
         write_state(&self.paths, &transition.state)?;
         Ok(CompletionResult {
             outcome,

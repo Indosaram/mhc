@@ -1,6 +1,7 @@
 //! Controls on delegated tasks (`docs/cleanroom/specs/task-control.md` §1-§3): `task_send`
 //! (queue, steer or revive), the full `task_cancel` contract, `/task-kill`, the gateway steering
 //! channel and the delegated-run inbox (the §1.1 exception to `gateway.md` §5).
+use crate::ids::terminal_session_pointer;
 use crate::manager::{TaskManager, WrittenSteer};
 use crate::record::{PendingMessage, TaskRecord, TaskStatus, is_task_child, now_ms};
 use crate::runner::BoxFuture;
@@ -142,7 +143,7 @@ pub fn candidates(manager: &TaskManager, caller: &Caller) -> Vec<String> {
 
 fn not_found(manager: &TaskManager, caller: &Caller, to: &str) -> Outcome {
     let ids = candidates(manager, caller);
-    let text = if ids.is_empty() {
+    let mut text = if ids.is_empty() {
         format!("No task \"{to}\" found, and this session has no active tasks.")
     } else {
         format!(
@@ -150,6 +151,10 @@ fn not_found(manager: &TaskManager, caller: &Caller, to: &str) -> Outcome {
             ids.join(", ")
         )
     };
+    if let Some(pointer) = terminal_session_pointer(to) {
+        text.push(' ');
+        text.push_str(&pointer);
+    }
     Outcome::new("not_found", text, json!({"to": to, "candidates": ids}))
 }
 

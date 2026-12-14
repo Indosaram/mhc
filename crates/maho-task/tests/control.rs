@@ -501,6 +501,11 @@ async fn oversized_messages_and_unknown_targets() {
     let missing = control::send(&fx.manager, &caller("s1"), "NoSuchTask", "hi", false);
     assert_eq!(missing.kind, "not_found");
     assert_eq!(missing.details["candidates"], json!([record.id]));
+    assert!(!missing.text.contains("bash_output"), "{}", missing.text);
+    // A terminal session id is no task either, and the answer says which tool takes it.
+    let terminal = control::send(&fx.manager, &caller("s1"), "bash_13", "hi", false);
+    assert_eq!(terminal.kind, "not_found");
+    assert!(terminal.text.contains("bash_output"), "{}", terminal.text);
 
     let cancelled = control::cancel(&fx.manager, &caller("s1"), &record.id, None).await;
     assert_eq!(cancelled.kind, "cancelled");

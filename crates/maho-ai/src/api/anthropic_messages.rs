@@ -29,6 +29,10 @@ mod anthropic_federation;
 #[path = "anthropic_web_search_expiry.rs"]
 mod anthropic_web_search_expiry;
 use crate::api::anthropic_request_shape_log;
+use crate::api::anthropic_thinking_binding::{
+    REJECTED_THINKING_TURNS, THINKING_BINDING_RECOVERY_DIAGNOSTIC, ThinkingBindingRecovery,
+    is_invalid_thinking_signature_text, thinking_binding_unrecoverable_message,
+};
 use crate::api::cloudflare::resolve_cloudflare_base_url;
 use crate::api::constrained_sampling::{
     get_json_schema_tool_parameters, resolve_json_schema_strict_sampling_with_keyword_check,
@@ -2299,6 +2303,7 @@ static UNSIGNED_THINKING_CLEANUP: LazyLock<()> = LazyLock::new(|| {
             &*UNSIGNED_THINKING_TEXT_REPLAY_FALLBACKS,
             &*TOOL_REFERENCE_REPLAY_FALLBACKS,
             &*EXPIRED_WEB_SEARCH_REPLAYS,
+            &*REJECTED_THINKING_TURNS,
         ] {
             let mut fallbacks = fallbacks
                 .lock()
@@ -2323,8 +2328,25 @@ fn is_invalid_unsigned_thinking_signature_error(error: &AnthropicStreamError) ->
     match error {
         AnthropicStreamError::Http {
             status, message, ..
-        } => *status == 400 && message.contains("Invalid signature in thinking block"),
+        } => *status == 400 && is_invalid_thinking_signature_text(message),
         _ => false,
+    }
+}
+
+fn thinking_binding_unrecoverable(error: AnthropicStreamError) -> AnthropicStreamError {
+    match error {
+        AnthropicStreamError::Http {
+            status,
+            message,
+            headers,
+            parsed_body,
+        } => AnthropicStreamError::Http {
+            status,
+            message: thinking_binding_unrecoverable_message(&message),
+            headers,
+            parsed_body,
+        },
+        other => other,
     }
 }
 
@@ -3224,6 +3246,7 @@ struct RequestReplay<'a> {
     unsigned_thinking: &'a Mutex<&'static str>,
     fallback_key: Option<&'a str>,
     omitted_tools: &'a Mutex<usize>,
+    thinking_binding: &'a ThinkingBindingRecovery,
 }
 
 async fn attempt_request(
@@ -3238,6 +3261,7 @@ async fn attempt_request(
         unsigned_thinking: unsigned_thinking_replay,
         fallback_key,
         omitted_tools,
+        thinking_binding,
     } = replay;
     let mut demote_references = fallback_key.is_some_and(|key| {
         TOOL_REFERENCE_REPLAY_FALLBACKS
@@ -3261,9 +3285,10 @@ async fn attempt_request(
     let mut federation_client = None;
     loop {
         let client = federation_client.as_ref().unwrap_or(client);
+        let replayed = thinking_binding.strip(context);
         let mut prepared = build_prepared_request(
             model,
-            context,
+            replayed.as_ref().unwrap_or(context),
             options,
             replay_mode(unsigned_thinking_replay),
         )
@@ -3380,6 +3405,13 @@ async fn attempt_request(
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .insert(key.to_owned());
+            }
+            continue;
+        }
+        // senpi#5587: rebuild once on the same model without the signed thinking the API refused.
+        if response.status() == Some(400) && is_invalid_thinking_signature_text(&message) {
+            if thinking_binding.reject_replayed_thinking(&context.messages) == 0 {
+                return Err(thinking_binding_unrecoverable(response));
             }
             continue;
         }
@@ -3503,6 +3535,8 @@ async fn drive(
     let replay_cell = &unsigned_thinking_replay;
     let omitted_tools = Mutex::new(0);
     let omitted_tools_ref = &omitted_tools;
+    let thinking_binding = ThinkingBindingRecovery::new(fallback_key_ref);
+    let thinking_binding_ref = &thinking_binding;
     let request_outcome = retry_provider_request(
         move || async move {
             attempt_request(
@@ -3515,6 +3549,7 @@ async fn drive(
                     unsigned_thinking: replay_cell,
                     fallback_key: fallback_key_ref,
                     omitted_tools: omitted_tools_ref,
+                    thinking_binding: thinking_binding_ref,
                 },
             )
             .await
@@ -3533,6 +3568,23 @@ async fn drive(
             .lock()
             .unwrap_or_else(|error| error.into_inner()),
     );
+    let removed_thinking_blocks = thinking_binding.removed_blocks();
+    if removed_thinking_blocks > 0 {
+        append_assistant_message_diagnostic(
+            &mut state.output.diagnostics,
+            AssistantMessageDiagnostic {
+                kind: THINKING_BINDING_RECOVERY_DIAGNOSTIC.into(),
+                timestamp: now_ms(),
+                error: None,
+                details: json!({
+                    "removedThinkingBlocks": removed_thinking_blocks,
+                    "message": "Retried without earlier reasoning the provider bound to a different conversation.",
+                })
+                .as_object()
+                .cloned(),
+            },
+        );
+    }
 
     let (prepared, response) = match request_outcome {
         Ok(outcome) => outcome,
@@ -4024,6 +4076,7 @@ mod forced_choice_tests {
                             unsigned_thinking: &replay,
                             fallback_key: None,
                             omitted_tools: &omitted,
+                            thinking_binding: &ThinkingBindingRecovery::new(None),
                         },
                     )
                     .await

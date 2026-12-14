@@ -85,6 +85,8 @@ pub async fn admit_and_record_goal_continuation(
                 signature,
                 Some(&goal.id),
                 input.path != GoalContinuationPath::MonitorDelayed,
+                // A provider recovery spends no cap (see `evaluate_goal_continuation`).
+                input.path != GoalContinuationPath::ProviderRecovery,
             )
             .await
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -512,6 +514,37 @@ mod tests {
         assert_eq!(recorded.unattended_continuations, Some(0));
         assert_eq!(recorded.last_continuation_signature.as_deref(), Some("sig"));
         assert_eq!(crate::store::read_goal(&reference).unwrap(), Some(recorded));
+    }
+    #[tokio::test]
+    async fn provider_recovery_admission_is_not_capped_and_spends_no_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let mut input = admission(&goal);
+        input.path = crate::continuation::GoalContinuationPath::ProviderRecovery;
+        input.consecutive_continuations = crate::continuation::GOAL_CONTINUATION_CAP;
+        let GoalContinuationAdmission {
+            goal: recorded,
+            verdict,
+            stop_recorded,
+        } = admit_and_record_goal_continuation(&reference, &input, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            verdict,
+            crate::continuation::GoalContinuationVerdict::Continue { .. }
+        ));
+        assert!(!stop_recorded);
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.status, GoalStatus::Active);
+        assert_eq!(recorded.consecutive_continuations, Some(0));
+        assert_eq!(recorded.unattended_continuations, Some(1));
+        assert_eq!(recorded.no_progress_continuations, Some(1));
     }
     #[tokio::test]
     async fn guard_denial_persists_block_but_single_flight_does_not() {

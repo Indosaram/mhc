@@ -44,9 +44,13 @@ agent-claimed fact to unattributed.
 
 - Blank and whitespace-only lines are skipped. A streaming model ends with newlines, and failing on those would
   discard an otherwise valid batch.
-- Every other line must parse; the first failure aborts the document. Partial application is not offered —
+- A line that does not start with `{` or `[` (after trimming) is skipped as well: a code fence or a sentence of
+  prose around the records carries no record, and failing on it would discard the same valid batch.
+- Every line that does start with `{` or `[` must parse, and a JSON-looking line that does not is a broken
+  record, not prose; the first failure aborts the document. Partial application is not offered —
   a half-applied batch leaves the queue head unadvanced and the store inconsistent.
-- Error messages name the **1-based** line number, `facts extraction line N: …`.
+- Error messages name the **1-based** line number of the raw document (skipped lines count),
+  `facts extraction line N: …`.
 
 ## Field-check order
 

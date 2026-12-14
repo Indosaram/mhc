@@ -72,7 +72,7 @@ const BUNDLED: &[(&str, &str)] = &[
 
 /// The agent whose spawn must name exactly one existing plan file (see [`plan_target`]).
 pub const PLAN_REVIEWER: &str = "plan-reviewer";
-/// Where plan files live, relative to the task's working directory.
+/// Where a project keeps its plan files, relative to the project root.
 pub const PLANS_DIR: &str = ".omo/plans/";
 /// Replaced by today's date (`YYYY-MM-DD`, UTC) in an agent's prompt when a task starts.
 pub const DATE_PLACEHOLDER: &str = "{{date}}";
@@ -97,41 +97,59 @@ fn civil_date(days: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The single plan file a `plan-reviewer` task names: a `.omo/plans/<...>.md` path in `task`
-/// that exists relative to `cwd`.
+/// Characters that end a path written in free text: whitespace, quotes, brackets and separators.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | ':'
+        )
+}
+
+/// Where the path that runs into `.omo/plans/` begins in `before`, the text ahead of it: right
+/// after the last path-ending character when `before` ends with a separator (a project folder or an
+/// absolute path in front is part of the path), else where `before` ends.
+fn plan_path_start(before: &str) -> usize {
+    if !before.ends_with('/') {
+        return before.len();
+    }
+    before
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| ends_path(c))
+        .map_or(0, |(index, c)| index + c.len_utf8())
+}
+
+/// The single plan file a `plan-reviewer` task names: a path ending in `.omo/plans/<...>.md` in
+/// `task` that exists. A relative path is taken from `cwd`, so `<project>/.omo/plans/<...>.md`
+/// reaches the plans of a project below it, and an absolute path stands as written. One file named
+/// twice, say both ways, counts once.
 ///
 /// # Errors
 /// No such path, or more than one distinct one.
 pub fn plan_target(task: &str, cwd: &Path) -> Result<PathBuf, String> {
     let mut named: Vec<&str> = Vec::new();
     let mut rest = task;
-    while let Some(start) = rest.find(PLANS_DIR) {
-        let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(
-                        c,
-                        '`' | '"' | '\'' | '(' | ')' | '<' | '>' | '[' | ']' | ',' | ';' | ':'
-                    )
-            })
-            .unwrap_or(tail.len());
-        let token = tail[..end].trim_end_matches(['.', '!', '?']);
-        if token.len() > PLANS_DIR.len() + ".md".len()
-            && token.ends_with(".md")
-            && !named.contains(&token)
-        {
-            named.push(token);
+    while let Some(found) = rest.find(PLANS_DIR) {
+        let tail = &rest[found..];
+        let end = tail.find(ends_path).unwrap_or(tail.len());
+        let name = tail[..end].trim_end_matches(['.', '!', '?']);
+        if name.len() > PLANS_DIR.len() + ".md".len() && name.ends_with(".md") {
+            let path = &rest[plan_path_start(&rest[..found])..found + name.len()];
+            if !named.contains(&path) {
+                named.push(path);
+            }
         }
         rest = &tail[end..];
     }
-    let existing: Vec<&str> = named
-        .iter()
-        .copied()
-        .filter(|path| cwd.join(path).is_file())
-        .collect();
+    let mut existing: Vec<PathBuf> = Vec::new();
+    for path in named.iter().map(|path| cwd.join(path)) {
+        if path.is_file() && !existing.contains(&path) {
+            existing.push(path);
+        }
+    }
     match existing.as_slice() {
-        [one] => Ok(cwd.join(one)),
+        [one] => Ok(one.clone()),
         [] if named.is_empty() => Err(format!(
             "{PLAN_REVIEWER} reviews one plan file: name its path (`{PLANS_DIR}<name>.md`) in the task"
         )),
@@ -142,7 +160,11 @@ pub fn plan_target(task: &str, cwd: &Path) -> Result<PathBuf, String> {
         )),
         several => Err(format!(
             "{PLAN_REVIEWER} reviews one plan file at a time; the task names several: {}. Name a single plan path",
-            several.join(", ")
+            several
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         )),
     }
 }
@@ -573,6 +595,41 @@ mod tests {
         assert!(plan_target("Review .omo/plans/missing.md", root.path()).is_err());
         let two = plan_target(
             "Review .omo/plans/release-notes.md and .omo/plans/second.md",
+            root.path(),
+        )
+        .expect_err("two plans");
+        assert!(two.contains("several"), "{two}");
+    }
+
+    /// A plan of a project below the task's cwd is named with the project folder in front or by its
+    /// absolute path; one file named both ways is one plan.
+    #[test]
+    fn plan_reviewer_names_a_plan_of_a_project_below_cwd() {
+        let root = tempfile::tempdir().expect("tmp");
+        let project = root.path().join("book");
+        std::fs::create_dir_all(project.join(".omo/plans")).expect("dir");
+        std::fs::write(project.join(".omo/plans/fixes.md"), "# plan").expect("w");
+        std::fs::write(project.join(".omo/plans/other.md"), "# plan").expect("w");
+        let plan = project.join(".omo/plans/fixes.md");
+        let absolute = format!("{}/.omo/plans/fixes.md", project.display());
+        assert_eq!(
+            plan_target("Review book/.omo/plans/fixes.md", root.path()).expect("relative"),
+            plan
+        );
+        assert_eq!(
+            plan_target(&format!("Review `{absolute}`."), root.path()).expect("absolute"),
+            plan
+        );
+        assert_eq!(
+            plan_target(
+                &format!("Review book/.omo/plans/fixes.md (absolute: {absolute})"),
+                root.path()
+            )
+            .expect("both ways"),
+            plan
+        );
+        let two = plan_target(
+            &format!("Review {absolute} and book/.omo/plans/other.md"),
             root.path(),
         )
         .expect_err("two plans");

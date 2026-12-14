@@ -800,14 +800,22 @@ pub fn reader_grab_article<'a>(
         for child in cache.get_unchecked(&body.id).children() {
             body.append_child(&copy_reader_subtree(child, &document.tree));
         }
-        let root = document.select("html").nodes()[0];
-        let (elements, found_byline) = reader_prepare_nodes(root, title, strip, byline.as_deref());
+        // An unlikely `<html>` class (`has-header`) removes the root in the strip pass, taking `body`
+        // with it. Readability.js then has no `documentElement` on the retries: nothing to prepare,
+        // so the restored body content becomes the synthetic candidate.
+        let root = document.select("html").nodes().first().copied();
+        let (elements, found_byline) = match root {
+            Some(root) => reader_prepare_nodes(root, title, strip, byline.as_deref()),
+            None => (Vec::new(), None),
+        };
         if found_byline.is_some() {
             byline = found_byline;
         }
         let scores = score_reader_candidates(&elements, weight);
         let ranked = reader_top_candidates(&scores);
-        let candidate = ranked.first().map(|(id, _)| root.tree.get_unchecked(id));
+        let candidate = ranked
+            .first()
+            .map(|(id, _)| document.tree.get_unchecked(id));
         let synthetic = candidate.is_none_or(|node| node.node_name().as_deref() == Some("body"));
         let top = if synthetic {
             let children = body.children();
@@ -1725,6 +1733,19 @@ mod tests {
                 .select("#readability-page-1")
                 .length(),
             1
+        );
+    }
+    #[test]
+    fn reader_retry_survives_a_root_removed_as_an_unlikely_candidate() {
+        let document = dom_query::Document::from(
+            "<html class='has-header'><body><p>A short fallback sentence.</p></body></html>",
+        );
+        reader_prepare_document(&document);
+        let article = reader_grab_article(&document, "", None).unwrap();
+        assert!(document.select("html").is_empty());
+        assert_eq!(
+            reader_inner_text(&article, true),
+            "A short fallback sentence."
         );
     }
     #[test]

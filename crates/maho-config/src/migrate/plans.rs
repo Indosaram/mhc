@@ -5,7 +5,7 @@ use super::transforms::{
     reasoning_unification,
 };
 use super::{
-    BatchOptions, BatchStatus, MigrationEnv, Plan, PlanMode, PlanResult, PlanSource, PlanStatus,
+    BatchOptions, MigrationEnv, Plan, PlanMode, PlanResult, PlanSource, PlanStatus,
     TransformOutput, run_migrations,
 };
 use crate::env::{Env, forward_slashes};
@@ -260,16 +260,10 @@ pub fn run_startup_migration_with(
         .collect();
     migrated_from.sort();
     migrated_from.dedup();
-    let error = if batch.status == BatchStatus::Locked {
-        Some(
-            "another process holds the configuration migration lock; migration is already running"
-                .into(),
-        )
-    } else {
-        batch.error.clone()
-    };
+    // A batch that found the lock held is not a failure: the holder is doing the migration, and the
+    // configuration loads either way (spec §4.6), so there is nothing to report.
     StartupMigration {
-        error,
+        error: batch.error,
         migrated_from,
         journal_resumed: batch.journal_resumed,
         plans: batch.plans,

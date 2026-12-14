@@ -199,7 +199,8 @@ pub struct BatchResult {
     pub error: Option<String>,
 }
 
-/// Runs a batch of plans under the migration lock.
+/// Runs a batch of plans under the migration lock. A batch with nothing to do (no interrupted
+/// migration to resume, every plan skipped) never takes it.
 pub fn run_migrations(plans: &[Plan], options: &BatchOptions) -> BatchResult {
     let lock_path = options.omo_dir.join(LOCK_FILE);
     let journal_path = options.omo_dir.join(JOURNAL_FILE);
@@ -210,6 +211,12 @@ pub fn run_migrations(plans: &[Plan], options: &BatchOptions) -> BatchResult {
         plans: Vec::new(),
         error: None,
     };
+    // Processes that start together would otherwise find the lock held by a sibling that is only
+    // checking, and report a lock miss for a migration nobody is running.
+    if !journal_path.exists() && plans.iter().all(|plan| matches!(pending(plan), Ok(None))) {
+        result.plans = plans.iter().map(skipped).collect();
+        return result;
+    }
     let mut held = match lock::acquire(&lock_path, &options.env) {
         Ok(Some(held)) => held,
         Ok(None) => {
@@ -285,6 +292,57 @@ fn read_document(path: &Path) -> Result<Option<Value>, String> {
         Some(value @ Value::Object(_)) => Ok(Some(value)),
         None => Ok(Some(Value::Object(Map::new()))),
         Some(_) => Err(format!("{}: the root must be an object", path.display())),
+    }
+}
+
+/// What a plan would work on, as read from disk.
+struct Pending<'a> {
+    target_exists: bool,
+    /// The target document (empty when the file is missing).
+    target: Value,
+    /// The sources that exist.
+    existing_sources: Vec<&'a PlanSource>,
+}
+
+/// What `plan` would work on, or `None` when it has nothing to do: its predicate does not hold,
+/// there is no source (merge) or target (replace) to migrate, or the target already carries its
+/// marker. Reads only; no lock is needed.
+fn pending(plan: &Plan) -> Result<Option<Pending<'_>>, String> {
+    let target_exists = plan.target.exists();
+    let target = read_document(&plan.target)?.unwrap_or_else(|| Value::Object(Map::new()));
+    if let Some(predicate) = &plan.predicate
+        && !predicate(&target)
+    {
+        return Ok(None);
+    }
+    let existing_sources: Vec<&PlanSource> =
+        plan.sources.iter().filter(|s| s.path.exists()).collect();
+    let something = match plan.mode {
+        PlanMode::ReplaceTarget => target_exists,
+        PlanMode::Merge => !existing_sources.is_empty(),
+    };
+    let marked = target
+        .get("_migrations")
+        .and_then(Value::as_array)
+        .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(plan.id.as_str())));
+    if !something || marked {
+        return Ok(None);
+    }
+    Ok(Some(Pending {
+        target_exists,
+        target,
+        existing_sources,
+    }))
+}
+
+fn skipped(plan: &Plan) -> PlanResult {
+    PlanResult {
+        id: plan.id.clone(),
+        target: plan.target.clone(),
+        status: PlanStatus::Skipped,
+        diagnostics: Vec::new(),
+        preview: None,
+        target_backup: None,
     }
 }
 
@@ -546,34 +604,14 @@ impl Ctx<'_> {
             }
             seen.push(&source.path);
         }
-        let skipped = |diagnostics: Vec<String>| PlanResult {
-            id: plan.id.clone(),
-            target: plan.target.clone(),
-            status: PlanStatus::Skipped,
-            diagnostics,
-            preview: None,
-            target_backup: None,
+        let Some(Pending {
+            target_exists,
+            target,
+            existing_sources,
+        }) = pending(plan)?
+        else {
+            return Ok(skipped(plan));
         };
-        let target_exists = plan.target.exists();
-        let target = read_document(&plan.target)?.unwrap_or_else(|| Value::Object(Map::new()));
-        if let Some(predicate) = &plan.predicate
-            && !predicate(&target)
-        {
-            return Ok(skipped(Vec::new()));
-        }
-        let existing_sources: Vec<&PlanSource> =
-            plan.sources.iter().filter(|s| s.path.exists()).collect();
-        let something = match plan.mode {
-            PlanMode::ReplaceTarget => target_exists,
-            PlanMode::Merge => !existing_sources.is_empty(),
-        };
-        let marked = target
-            .get("_migrations")
-            .and_then(Value::as_array)
-            .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(plan.id.as_str())));
-        if !something || marked {
-            return Ok(skipped(Vec::new()));
-        }
         let mut loaded = Vec::new();
         if plan.mode == PlanMode::Merge {
             for source in &existing_sources {

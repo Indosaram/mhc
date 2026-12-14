@@ -9,7 +9,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::cursor::{
-    REFLECTION_SNAPSHOT_MAX_BYTES, ReflectionSnapshot, ReflectionTranscriptState,
+    REFLECTION_SNAPSHOT_MAX_BYTES, ReflectionSnapshot, ReflectionTranscriptState, backing_off,
     count_completed_steps,
 };
 
@@ -394,13 +394,15 @@ fn cap_pending_run(mut run: ReservedRun) -> ReservedRun {
 
 /// Only `Merged` and `NoChanges` advance the reflected cursor; every other outcome leaves the
 /// journals untouched so the work is retried. A pending run is launched only while its trigger is
-/// still satisfied by the updated journals.
+/// still satisfied by the updated journals and, for an automatic trigger, while failed runs do not
+/// hold its conversations back at `now_millis` ([`crate::cursor::backing_off`]).
 pub fn complete_transition(
     mut state: ReservationState,
     run_id: &str,
     outcome: ReflectionOutcome,
     journals: &BTreeMap<String, JournalSnapshot>,
     config: &TriggerConfig,
+    now_millis: i64,
 ) -> Result<CompleteTransition, String> {
     if state.active.as_ref().map(|r| r.run_id.as_str()) != Some(run_id) {
         return Err(format!("Reflection run is not active: {run_id}"));
@@ -457,7 +459,7 @@ pub fn complete_transition(
 
     let pending = state.pending.take();
     let (next_state, launch) = match pending {
-        Some(p) if is_still_triggered(&p.request, &effective_journals, config) => {
+        Some(p) if is_still_triggered(&p.request, &effective_journals, config, now_millis) => {
             let launch_run = p.clone();
             (
                 ReservationState {
@@ -601,23 +603,33 @@ fn is_still_triggered(
     request: &ReflectionRequest,
     journals: &BTreeMap<String, JournalSnapshot>,
     config: &TriggerConfig,
+    now_millis: i64,
 ) -> bool {
+    let eligible = |journal: &JournalSnapshot| !backing_off(&journal.state, now_millis);
     match request.trigger {
-        ReflectionTrigger::Manual | ReflectionTrigger::Dream => true,
+        ReflectionTrigger::Manual => true,
+        ReflectionTrigger::Dream => {
+            !request.origin.is_some_and(DreamOrigin::is_automatic)
+                || request
+                    .conversation_ids
+                    .iter()
+                    .any(|id| journals.get(id).is_none_or(eligible))
+        }
         ReflectionTrigger::Compaction => {
             config.on_compaction == Some(true)
                 && request.conversation_ids.iter().any(|id| {
-                    journals.get(id).and_then(|j| j.state.pending_compaction) == Some(true)
+                    journals
+                        .get(id)
+                        .is_some_and(|j| j.state.pending_compaction == Some(true) && eligible(j))
                 })
         }
         ReflectionTrigger::StepCount => {
             let threshold = config.step_count.unwrap_or(0);
             threshold > 0
                 && request.conversation_ids.iter().any(|id| {
-                    journals
-                        .get(id)
-                        .map(|j| j.state.steps_since_last_successful_reflection >= threshold)
-                        .unwrap_or(false)
+                    journals.get(id).is_some_and(|j| {
+                        j.state.steps_since_last_successful_reflection >= threshold && eligible(j)
+                    })
                 })
         }
     }
@@ -1120,6 +1132,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &BTreeMap::new(),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap_err();
         assert!(error.contains("not active"), "{error}");
@@ -1141,6 +1154,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, false)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(transition.finalize.len(), 1);
@@ -1163,6 +1177,7 @@ mod tests {
             ReflectionOutcome::Failed,
             &journals(&[("c1", 0, false)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert!(transition.finalize.is_empty());
@@ -1185,6 +1200,7 @@ mod tests {
             ReflectionOutcome::NoChanges,
             &journals(&[("c1", 0, false)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(transition.finalize.len(), 1);
@@ -1206,6 +1222,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, true)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(transition.clear_pending_compaction, vec!["c1"]);
@@ -1227,6 +1244,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, true)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert!(transition.clear_pending_compaction.is_empty());
@@ -1251,6 +1269,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, false)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(transition.launch.map(|r| r.run_id), Some("r2".to_string()));
@@ -1275,6 +1294,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, false)]),
             &threshold(10),
+            0,
         )
         .unwrap();
         assert!(transition.launch.is_none());
@@ -1301,9 +1321,49 @@ mod tests {
             ReflectionOutcome::Failed,
             &journals(&[("c1", 20, false)]),
             &threshold(10),
+            0,
         )
         .unwrap();
         assert!(transition.launch.is_some());
+    }
+
+    #[test]
+    fn a_pending_automatic_run_waits_while_failures_hold_its_conversation_back() {
+        let make = || {
+            make_request(
+                &journal("c1", 20, true),
+                ReflectionTrigger::StepCount,
+                vec!["c1".to_string()],
+                None,
+                None,
+            )
+        };
+        let (state, _) = reserve_transition(ReservationState::default(), make(), "r1".into());
+        let (state, _) = reserve_transition(state, make(), "r2".into());
+        let mut probe = journals(&[("c1", 20, true)]);
+        let failed = probe.get_mut("c1").expect("journal");
+        failed.state = crate::cursor::record_failure(&failed.state, 0);
+        let transition = complete_transition(
+            state.clone(),
+            "r1",
+            ReflectionOutcome::TimedOut,
+            &probe,
+            &threshold(10),
+            0,
+        )
+        .unwrap();
+        assert!(transition.launch.is_none());
+        assert!(transition.state.active.is_none());
+        let later = complete_transition(
+            state,
+            "r1",
+            ReflectionOutcome::TimedOut,
+            &probe,
+            &threshold(10),
+            crate::failure_backoff::delay_for(1),
+        )
+        .unwrap();
+        assert!(later.launch.is_some());
     }
 
     #[test]
@@ -1330,6 +1390,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, true)]),
             &config,
+            0,
         )
         .unwrap();
         assert!(transition.launch.is_none());
@@ -1361,7 +1422,8 @@ mod tests {
             snapshot_max_bytes: None,
         };
         let transition =
-            complete_transition(state, "r1", ReflectionOutcome::Merged, &probe, &config).unwrap();
+            complete_transition(state, "r1", ReflectionOutcome::Merged, &probe, &config, 0)
+                .unwrap();
         assert_eq!(transition.clear_pending_compaction, vec!["c1"]);
         assert_eq!(transition.launch.map(|r| r.run_id), Some("r2".to_string()));
     }
@@ -1385,6 +1447,7 @@ mod tests {
             ReflectionOutcome::Merged,
             &journals(&[("c1", 0, false)]),
             &TriggerConfig::default(),
+            0,
         )
         .unwrap();
         assert_eq!(

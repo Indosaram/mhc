@@ -45,9 +45,30 @@ fn boulder(cwd: &Path, status: &str, sessions: Value, worktree: Option<&str>) {
 
 const THREE_ROWS: &str = "# Release prep\n\n## TODOs\n\n- [x] 1. bump the version\n- [ ] 2. write the changelog\n- [ ] 3. tag the release\n\n## Final Verification Wave\n\n";
 
+/// Settles a clean turn that called a tool (or not), with background work live (or not).
+fn settle_as(
+    state: &PlanContinuation,
+    cwd: &Path,
+    used_tools: bool,
+    background_live: bool,
+) -> PlanDecision {
+    state.record_turn("S", clean_turn(), used_tools);
+    state.on_settled(cwd, "S", background_live)
+}
+
+/// Settles a clean turn that did work with nothing running in the background.
 fn settle(state: &PlanContinuation, cwd: &Path) -> PlanDecision {
-    state.record_turn("S", clean_turn());
-    state.on_settled(cwd, "S")
+    settle_as(state, cwd, true, false)
+}
+
+/// The run ids `state` offers for session `S`, answering each offer with `recorded`.
+fn offered(state: &PlanContinuation, cwd: &Path, recorded: bool) -> Vec<String> {
+    let mut ids = Vec::new();
+    state.observe_completion(cwd, "S", |run_id| {
+        ids.push(run_id.to_owned());
+        recorded
+    });
+    ids
 }
 
 #[test]
@@ -89,6 +110,81 @@ fn unchanged_state_retries_twice_then_waits_for_progress() {
     );
     assert!(matches!(
         settle(&state, dir.path()),
+        PlanDecision::Continue(_)
+    ));
+}
+
+#[test]
+fn an_unchanged_plan_is_not_retried_after_a_turn_that_called_no_tool() {
+    // Given a continuation already sent for this plan state.
+    let dir = tempfile::tempdir().expect("dir");
+    boulder(dir.path(), "active", json!(["senpi:S"]), None);
+    write(&dir.path().join(PLAN), THREE_ROWS);
+    let state = PlanContinuation::default();
+    assert!(matches!(
+        settle(&state, dir.path()),
+        PlanDecision::Continue(_)
+    ));
+    // When the turn it started called no tool, then the same prompt is not sent again.
+    assert_eq!(
+        settle_as(&state, dir.path(), false, false),
+        PlanDecision::Skip(PlanSkip::UnchangedAfterIdleTurn)
+    );
+    // And the skipped settle spent none of the retry budget.
+    for _ in 0..2 {
+        assert!(matches!(
+            settle(&state, dir.path()),
+            PlanDecision::Continue(_)
+        ));
+    }
+    assert_eq!(
+        settle(&state, dir.path()),
+        PlanDecision::Skip(PlanSkip::RetryBudgetSpent)
+    );
+}
+
+#[test]
+fn an_unchanged_plan_is_not_retried_while_background_work_is_live() {
+    // Given a continuation already sent for this plan state.
+    let dir = tempfile::tempdir().expect("dir");
+    boulder(dir.path(), "active", json!(["senpi:S"]), None);
+    write(&dir.path().join(PLAN), THREE_ROWS);
+    let state = PlanContinuation::default();
+    assert!(matches!(
+        settle(&state, dir.path()),
+        PlanDecision::Continue(_)
+    ));
+    // When the turn it started ended with a child task or monitor still running, then the same
+    // prompt is not sent again: that work's result wakes the session.
+    assert_eq!(
+        settle_as(&state, dir.path(), true, true),
+        PlanDecision::Skip(PlanSkip::UnchangedWhileWaiting)
+    );
+    // And once the work drained, a turn that did something may be retried.
+    assert!(matches!(
+        settle_as(&state, dir.path(), true, false),
+        PlanDecision::Continue(_)
+    ));
+}
+
+#[test]
+fn a_changed_plan_continues_even_after_an_idle_turn_with_background_work_live() {
+    // Given a continuation already sent for this plan state.
+    let dir = tempfile::tempdir().expect("dir");
+    boulder(dir.path(), "active", json!(["senpi:S"]), None);
+    write(&dir.path().join(PLAN), THREE_ROWS);
+    let state = PlanContinuation::default();
+    assert!(matches!(
+        settle(&state, dir.path()),
+        PlanDecision::Continue(_)
+    ));
+    // When a row got checked, then the new state is continued whatever the last turn did.
+    write(
+        &dir.path().join(PLAN),
+        &THREE_ROWS.replace("- [ ] 2.", "- [x] 2."),
+    );
+    assert!(matches!(
+        settle_as(&state, dir.path(), false, true),
         PlanDecision::Continue(_)
     ));
 }
@@ -168,16 +264,28 @@ fn completion_is_reported_once_after_the_work_was_seen_open() {
     write(&dir.path().join(PLAN), THREE_ROWS);
     let state = PlanContinuation::default();
     boulder(dir.path(), "active", json!(["senpi:S"]), None);
-    assert_eq!(state.observe_completion(dir.path(), "S"), None);
+    assert!(offered(&state, dir.path(), true).is_empty());
     boulder(dir.path(), "completed", json!(["senpi:S"]), None);
-    assert_eq!(
-        state.observe_completion(dir.path(), "S").as_deref(),
-        Some("ulw-execute:rel-2")
-    );
-    assert_eq!(state.observe_completion(dir.path(), "S"), None);
+    assert_eq!(offered(&state, dir.path(), true), ["ulw-execute:rel-2"]);
+    assert!(offered(&state, dir.path(), true).is_empty());
 
     let inherited = PlanContinuation::default();
-    assert_eq!(inherited.observe_completion(dir.path(), "S"), None);
+    assert!(offered(&inherited, dir.path(), true).is_empty());
+}
+
+#[test]
+fn a_completion_the_lifecycle_did_not_record_is_offered_again() {
+    // Given work seen open and then completed, and a lifecycle that is not bound yet.
+    let dir = tempfile::tempdir().expect("dir");
+    write(&dir.path().join(PLAN), THREE_ROWS);
+    let state = PlanContinuation::default();
+    boulder(dir.path(), "active", json!(["senpi:S"]), None);
+    assert!(offered(&state, dir.path(), true).is_empty());
+    boulder(dir.path(), "completed", json!(["senpi:S"]), None);
+    assert_eq!(offered(&state, dir.path(), false), ["ulw-execute:rel-2"]);
+    // When the next call finds the lifecycle bound, then the completion is reported, and once.
+    assert_eq!(offered(&state, dir.path(), true), ["ulw-execute:rel-2"]);
+    assert!(offered(&state, dir.path(), true).is_empty());
 }
 
 #[test]

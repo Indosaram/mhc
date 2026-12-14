@@ -394,7 +394,14 @@ pub async fn run(mut parsed: Args) -> Result<(), String> {
                 .await
             }
             None => {
-                indicator.during_surface_write(|| eprintln!("\x1b[33mWarning: No project session found with id '{id}'; creating a new session with that id.\x1b[39m"));
+                // UX divergence from senpi main.ts:768 (docs/divergences.md
+                // TASK-SESSION-ID-WARNING): a delegated child's id comes from its orchestrator (the
+                // task runner gives every run a fresh `--session-id`), so a new session is what it
+                // expects and the warning would only land in the task's output.
+                let warning = missing_session_warning(id, |name| std::env::var(name).ok());
+                if let Some(warning) = warning {
+                    indicator.during_surface_write(|| eprintln!("{warning}"));
+                }
                 SessionManager::create(&cwd_text, session_dir.as_deref(), identity)
             }
         }
@@ -1328,6 +1335,19 @@ fn spawn_startup_retention_prune(
     })))
 }
 
+/// senpi main.ts:768: the warning for a `--session-id` that matches no project session. A delegated
+/// child gets none: its orchestrator chose the id (the task runner passes every run a fresh one),
+/// so the new session is what the id asked for. `env` is the process environment, which holds the
+/// variables the task runner sets.
+fn missing_session_warning(id: &str, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    (!maho_ultrawork::switches::delegated_child(env)).then(|| {
+        format!(
+            "\x1b[33mWarning: No project session found with id '{id}'; \
+             creating a new session with that id.\x1b[39m"
+        )
+    })
+}
+
 /// senpi `findLocalSessionByExactId`.
 pub fn find_local_session_by_exact_id(
     session_id: &str,
@@ -1771,5 +1791,36 @@ mod quit_cleanup_tests {
             "unexpected stderr line: {line}"
         );
         assert!(line.ends_with('\n'));
+    }
+}
+
+#[cfg(test)]
+mod missing_session_warning_tests {
+    use super::missing_session_warning;
+    use std::collections::HashMap;
+
+    /// The environment the task runner gives a child (`RunSpec::child_env`) marks it as delegated.
+    #[test]
+    fn a_task_child_is_not_warned_about_the_session_id_its_runner_chose() {
+        let run = maho_task::RunSpec {
+            task_id: "Fix".into(),
+            parent_session: Some("parent".into()),
+            ..maho_task::RunSpec::default()
+        };
+        let env: HashMap<String, String> = run
+            .child_env()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+        assert_eq!(
+            missing_session_warning("fresh", |name| env.get(name).cloned()),
+            None
+        );
+    }
+
+    #[test]
+    fn any_other_process_is_warned_about_an_unmatched_session_id() {
+        let warning = missing_session_warning("fresh", |_| None).expect("warning");
+        assert!(warning.contains("'fresh'"), "{warning}");
     }
 }

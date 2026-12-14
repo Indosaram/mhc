@@ -102,6 +102,9 @@ pub fn facts_lock_broker_enabled() -> bool {
 pub struct CredentialStoreBusyError {
     pub path: String,
     pub waited_ms: u64,
+    /// Why the lock could not be taken although no other process held it (a full disk, a refused
+    /// directory, an unreachable broker). `None` is plain contention.
+    pub cause: Option<String>,
 }
 
 impl CredentialStoreBusyError {
@@ -109,14 +112,30 @@ impl CredentialStoreBusyError {
         Self {
             path: path.into(),
             waited_ms,
+            cause: None,
+        }
+    }
+
+    /// The lock could not be taken for a reason other than another holder.
+    pub fn unavailable(path: impl Into<String>, cause: impl std::fmt::Display) -> Self {
+        Self {
+            path: path.into(),
+            waited_ms: 0,
+            cause: Some(cause.to_string()),
         }
     }
 
     pub fn message(&self) -> String {
-        format!(
-            "Credential store is busy: lock {} was held for {}ms. Another omo process may be refreshing credentials; close unused sessions if contention persists.",
-            self.path, self.waited_ms
-        )
+        match &self.cause {
+            Some(cause) => format!(
+                "Credential store lock {} could not be taken: {cause}",
+                self.path
+            ),
+            None => format!(
+                "Credential store is busy: lock {} was held for {}ms. Another omo process may be refreshing credentials; close unused sessions if contention persists.",
+                self.path, self.waited_ms
+            ),
+        }
     }
 }
 
@@ -271,39 +290,41 @@ fn acquire_broker_lease_with(
     };
     let started = Instant::now();
     let mut stream = UnixStream::connect(&config.endpoint)
-        .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
+        .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     let timeout = Duration::from_millis(budget_ms.max(1));
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
+        .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     stream
         .set_write_timeout(Some(timeout))
-        .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
+        .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     let request = serde_json::json!({"acquire": key, "budget_ms": budget_ms});
     writeln!(stream, "{request}")
-        .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
+        .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     let mut response = Vec::new();
     let frame_size = BufReader::new(
         stream
             .try_clone()
-            .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?,
+            .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?,
     )
     .take(16 * 1024)
     .read_until(b'\n', &mut response)
     .map_err(|error| {
-        CredentialStoreBusyError::new(
-            format!("{path}: {error}"),
-            started.elapsed().as_millis() as u64,
-        )
+        // The read timeout is the broker holding the lease back for the whole budget.
+        if is_lock_error(&error) {
+            CredentialStoreBusyError::new(path, started.elapsed().as_millis() as u64)
+        } else {
+            CredentialStoreBusyError::unavailable(path, error)
+        }
     })?;
     if frame_size == 0 || response.last() != Some(&b'\n') {
-        return Err(CredentialStoreBusyError::new(
-            format!("{path}: invalid broker response frame"),
-            started.elapsed().as_millis() as u64,
+        return Err(CredentialStoreBusyError::unavailable(
+            path,
+            "invalid broker response frame",
         ));
     }
     let response: BrokerResponse = serde_json::from_slice(&response)
-        .map_err(|error| CredentialStoreBusyError::new(format!("{path}: {error}"), 0))?;
+        .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     response.result.map_err(|error| {
         CredentialStoreBusyError::new(
             format!("{path}: {error}"),
@@ -398,6 +419,28 @@ fn reclaim_stale_lock(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Turns the lock directory `try_acquire` just created into the guard that owns it.
+fn guard_for_created_dir(path: &str, dir: PathBuf) -> Result<LockGuard, CredentialStoreBusyError> {
+    let held = match crate::file_lock::HeldFileLock::new(Path::new(path), &dir, None) {
+        Ok(held) => held,
+        Err(error) => {
+            // Without an owner token no guard would ever remove the directory, and a leftover one
+            // keeps every other process waiting until it goes stale.
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(CredentialStoreBusyError::unavailable(path, error));
+        }
+    };
+    held.start_heartbeat();
+    Ok(LockGuard {
+        dir,
+        held: Some(held),
+        #[cfg(unix)]
+        broker: None,
+        #[cfg(unix)]
+        broker_key: None,
+    })
+}
+
 pub fn acquire_lock_sync(
     path: &str,
     budget_ms: u64,
@@ -421,19 +464,7 @@ pub fn acquire_host_lock_sync(
     let mut delay_ms = FILE_STORAGE_LOCK_RETRY_MIN_DELAY_MS;
     loop {
         match try_acquire(&dir) {
-            Ok(()) => {
-                let held = crate::file_lock::HeldFileLock::new(Path::new(path), &dir, None)
-                    .map_err(|e| CredentialStoreBusyError::new(format!("{path}: {e}"), 0))?;
-                held.start_heartbeat();
-                return Ok(LockGuard {
-                    dir,
-                    held: Some(held),
-                    #[cfg(unix)]
-                    broker: None,
-                    #[cfg(unix)]
-                    broker_key: None,
-                });
-            }
+            Ok(()) => return guard_for_created_dir(path, dir),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let waited = started.elapsed().as_millis() as u64;
                 if waited >= budget_ms {
@@ -444,12 +475,7 @@ pub fn acquire_host_lock_sync(
                 ));
                 delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
             }
-            Err(error) => {
-                return Err(CredentialStoreBusyError::new(
-                    format!("{path}: {error}"),
-                    started.elapsed().as_millis() as u64,
-                ));
-            }
+            Err(error) => return Err(CredentialStoreBusyError::unavailable(path, error)),
         }
     }
 }
@@ -460,10 +486,10 @@ pub async fn acquire_lock_async(
 ) -> Result<LockGuard, CredentialStoreBusyError> {
     #[cfg(unix)]
     if broker_config().is_some() {
-        let path = path.to_owned();
-        return tokio::task::spawn_blocking(move || acquire_lock_sync(&path, budget_ms))
+        let owned = path.to_owned();
+        return tokio::task::spawn_blocking(move || acquire_lock_sync(&owned, budget_ms))
             .await
-            .map_err(|error| CredentialStoreBusyError::new(error.to_string(), 0))?;
+            .map_err(|error| CredentialStoreBusyError::unavailable(path, error))?;
     }
     let dir = lock_dir(path);
     if let Some(parent) = dir.parent() {
@@ -473,19 +499,7 @@ pub async fn acquire_lock_async(
     let mut delay_ms = FILE_STORAGE_LOCK_RETRY_MIN_DELAY_MS;
     loop {
         match try_acquire(&dir) {
-            Ok(()) => {
-                let held = crate::file_lock::HeldFileLock::new(Path::new(path), &dir, None)
-                    .map_err(|e| CredentialStoreBusyError::new(format!("{path}: {e}"), 0))?;
-                held.start_heartbeat();
-                return Ok(LockGuard {
-                    dir,
-                    held: Some(held),
-                    #[cfg(unix)]
-                    broker: None,
-                    #[cfg(unix)]
-                    broker_key: None,
-                });
-            }
+            Ok(()) => return guard_for_created_dir(path, dir),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 let waited = started.elapsed().as_millis() as u64;
                 if waited >= budget_ms {
@@ -497,12 +511,7 @@ pub async fn acquire_lock_async(
                 .await;
                 delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
             }
-            Err(error) => {
-                return Err(CredentialStoreBusyError::new(
-                    format!("{path}: {error}"),
-                    started.elapsed().as_millis() as u64,
-                ));
-            }
+            Err(error) => return Err(CredentialStoreBusyError::unavailable(path, error)),
         }
     }
 }
@@ -604,6 +613,38 @@ mod tests {
                 .starts_with("Credential store is busy: lock ")
         );
         assert!(error.message().contains("was held for"));
+    }
+
+    /// A lock directory that cannot be created for a reason other than another holder (a full disk;
+    /// here a parent that is a regular file) is not a busy store: waiting never helps, and the retry
+    /// classification keys on the busy message.
+    #[tokio::test]
+    async fn a_lock_that_cannot_be_created_is_not_reported_as_a_busy_store() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, "file").expect("write");
+        let path = blocker.join("auth.json").to_string_lossy().into_owned();
+        let blocking = acquire_host_lock_sync(&path, 50).expect_err("no lock directory");
+        let asynchronous = acquire_lock_async(&path, 50)
+            .await
+            .expect_err("no lock directory");
+        for error in [blocking, asynchronous] {
+            assert!(error.cause.is_some(), "{}", error.message());
+            assert!(!error.message().contains("is busy"), "{}", error.message());
+            assert!(error.message().contains(&path), "{}", error.message());
+        }
+    }
+
+    /// A directory where the owner token belongs makes the token write fail the way a full disk does.
+    #[test]
+    fn a_failed_owner_token_write_leaves_no_lock_directory_behind() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let dir = lock_dir(&path);
+        std::fs::create_dir_all(dir.join("owner-token")).expect("poison the token path");
+        let error = guard_for_created_dir(&path, dir.clone()).expect_err("token write fails");
+        assert!(error.cause.is_some(), "{}", error.message());
+        assert!(!dir.exists());
     }
 
     /// The broker only arbitrates the credential and settings files it was bound to. Any other

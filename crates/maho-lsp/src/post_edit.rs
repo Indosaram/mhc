@@ -1,14 +1,13 @@
 //! Post-edit LSP diagnostics: after `write`/`edit`/`apply_patch`, report errors in the touched files.
 use crate::hooks::{HookFuture, Mutation, PostMutationHook};
 use crate::limits::DIAGNOSTICS_CONCURRENCY;
-use crate::tools::LspTools;
+use crate::tools::{LspTools, ToolOutput};
 use futures::stream::{self, StreamExt};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub const MUTATION_TOOLS: [&str; 3] = ["write", "edit", "apply_patch"];
 const CLEAN: &str = "No diagnostics found";
-const UNSUPPORTED: &str = "No LSP server configured for extension:";
 
 fn add(paths: &mut Vec<String>, seen: &mut BTreeSet<String>, value: Option<&Value>) {
     if let Some(path) = value
@@ -63,9 +62,11 @@ pub fn extract_mutated_file_paths(input: &Value) -> Vec<String> {
     paths
 }
 
-/// Whether a diagnostics report needs no attention.
-pub fn is_clean(report: &str) -> bool {
-    report.is_empty() || report == CLEAN || report.starts_with(UNSUPPORTED)
+/// Whether a diagnostics result needs no attention: nothing was found, or no language server could
+/// answer (none configured for the extension, not installed, or unable to start), which says
+/// nothing about the file.
+pub fn is_clean(output: &ToolOutput) -> bool {
+    output.details["errorKind"] == "missing_dependency" || matches!(output.text.trim(), "" | CLEAN)
 }
 
 /// Appended block for one file with errors.
@@ -110,9 +111,8 @@ impl PostMutationHook for LspDiagnosticsHook {
                 let Ok(output) = report else {
                     continue;
                 };
-                let report = output.text.trim();
-                if !is_clean(report) {
-                    blocks.push_str(&error_block(file, report));
+                if !is_clean(&output) {
+                    blocks.push_str(&error_block(file, output.text.trim()));
                 }
             }
             (!blocks.is_empty()).then_some(blocks)
@@ -123,6 +123,8 @@ impl PostMutationHook for LspDiagnosticsHook {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ConfigPaths;
+    use crate::manager::LspManager;
     use serde_json::json;
 
     #[test]
@@ -140,15 +142,73 @@ mod tests {
         );
     }
 
+    fn output(text: &str, details: Value) -> ToolOutput {
+        ToolOutput {
+            text: text.to_owned(),
+            details,
+        }
+    }
+
     #[test]
     fn clean_reports() {
-        assert!(is_clean(""));
-        assert!(is_clean("No diagnostics found"));
-        assert!(is_clean("No LSP server configured for extension: .md\n..."));
-        assert!(!is_clean("error at 1:0: bad"));
+        assert!(is_clean(&output("", json!({}))));
+        assert!(is_clean(&output("No diagnostics found", json!({}))));
+        assert!(!is_clean(&output("error at 1:0: bad", json!({}))));
         assert_eq!(
             error_block("a.ts", "x"),
             "\n\nLSP errors detected in a.ts, please fix:\nx"
         );
+    }
+
+    #[test]
+    fn a_missing_server_is_clean_whatever_its_message_says() {
+        let missing = json!({"errorKind": "missing_dependency"});
+        for text in [
+            "No LSP server configured for extension: .md\n...",
+            "LSP server 'bash' is configured but NOT INSTALLED.\n...",
+            "rust-analyzer exited while loading Rust standard library sources.\n...",
+        ] {
+            assert!(is_clean(&output(text, missing.clone())), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_configured_server_that_is_not_installed_adds_nothing_to_an_edit() {
+        // Given a user config that names a server for `.mhcq` whose command exists nowhere.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = dir.path().join("lsp-client.json");
+        std::fs::write(
+            &config,
+            json!({"lsp": {"absent": {"command": ["mhc-test-absent-lsp"], "extensions": [".mhcq"]}}})
+                .to_string(),
+        )
+        .expect("config");
+        std::fs::write(dir.path().join("a.mhcq"), "x").expect("source");
+        let hook = LspDiagnosticsHook {
+            tools: LspTools::new(
+                LspManager::new(Default::default()),
+                ConfigPaths {
+                    project: Vec::new(),
+                    user: vec![config],
+                    trusted_project: None,
+                },
+            ),
+        };
+        // When the diagnostics of that file are asked for, the server is reported missing.
+        let result = hook
+            .tools
+            .diagnostics(dir.path(), "a.mhcq", Some("error"))
+            .await
+            .expect("a missing server is a result");
+        assert_eq!(result.details["errorKind"], "missing_dependency");
+        assert!(result.text.contains("NOT INSTALLED"), "{}", result.text);
+        // Then the post-edit hook appends no `LSP errors detected` block for it.
+        let mutation = Mutation {
+            tool_name: "write".into(),
+            tool_call_id: "1".into(),
+            cwd: dir.path().to_path_buf(),
+            files: vec!["a.mhcq".into()],
+        };
+        assert_eq!(hook.after_mutation(&mutation).await, None);
     }
 }

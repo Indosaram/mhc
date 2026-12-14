@@ -9,6 +9,10 @@ use crate::session_resident_store::ResidentStringStore;
 
 /// Materializes resident strings for every entry, repairing an entry whose resident data is gone
 /// by re-materializing it from the persisted history.
+///
+/// DIVERGENCE(senpi session-entry-materializer.ts): senpi returns an entry it cannot repair with
+/// its tokens in place; here they read as lost text (see `replace_unresolved_tokens`), since the
+/// session file and its blob directory can both be gone and a token must never reach a reader.
 pub fn materialize_session_entries<'a>(
     entries: impl IntoIterator<Item = &'a Value>,
     resident_store: &ResidentStringStore,
@@ -64,7 +68,11 @@ pub fn materialize_session_entries<'a>(
             }
             match persisted_by_id.get(&id) {
                 Some(persisted) => resident_store.materialize(persisted),
-                None => entry,
+                None => {
+                    let mut entry = entry;
+                    crate::session_resident_store::replace_unresolved_tokens(&mut entry);
+                    entry
+                }
             }
         })
         .collect();
@@ -118,16 +126,14 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecoverable_missing_entry_is_left_as_is() {
+    fn an_unrecoverable_missing_entry_reads_as_lost_never_as_its_token() {
         let store = store();
         let missing_ref = format!("{RESIDENT_STRING_PREFIX}gone");
         let entries = vec![json!({ "id": "a", "type": "message", "text": missing_ref })];
         let result = materialize_session_entries(&entries, &store, Vec::new, |_| {});
-        assert!(
-            result[0]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .contains(RESIDENT_STRING_PREFIX)
+        assert_eq!(
+            result[0]["text"],
+            json!(crate::session_resident_store::LOST_RESIDENT_TEXT)
         );
     }
 }

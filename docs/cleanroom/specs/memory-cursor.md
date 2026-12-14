@@ -35,12 +35,17 @@ to the wrong run. Rules:
 
 | Outcome | Effect |
 |---|---|
-| failure | cursor unchanged; only counters recomputed |
+| failure | cursor unchanged; only counters recomputed. The caller then counts it with `record_failure(state, now_millis)`: `consecutive_failures` rises by one and `next_eligible_at` is set to now plus the delay for the new streak (1, 5, 30, then 120 minutes, reused from `failure_backoff`, `memory-failure-backoff.md`); at `PARK_AT_STREAK` (5) it is cleared instead and the conversation is parked |
 | success | cursor moves to the snapshot's end message, byte offset recomputed, `reflected_completed_steps` recount, `consecutive_failures = 0`, `next_eligible_at` cleared, success timestamp set |
 
 A failure must not advance the cursor: the same slice has to be readable again on the retry. Zeroing the
 failure counters on success is what lets a recovered conversation be scheduled normally instead of being
 held back by its own history.
+
+`backing_off(state, now_millis)` is what automatic reflection asks before it runs: a failure streak waits until
+`next_eligible_at`, and a parked one waits until a manual run succeeds (manual runs never ask). A streak whose
+`next_eligible_at` is missing or unreadable counts as waiting: a corrupt timestamp must not turn a deliberate
+wait into an immediate relaunch.
 
 ## Parsing stored state
 

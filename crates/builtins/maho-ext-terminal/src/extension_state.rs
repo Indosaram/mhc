@@ -142,24 +142,53 @@ pub fn create_bundle(
     bundle
 }
 
-pub fn publish_backgrounds(backgrounds: &Backgrounds, sender: &ExtensionApi) {
+/// The completion delivery the notifiers read (`getMode` resolved for the session's mode).
+pub type CompletionDelivery = Arc<Mutex<Option<crate::notify::NotificationDelivery>>>;
+
+/// Whether this session's terminal notices wake it: notify is on and a model is bound.
+fn notices_wake(delivery: &Mutex<Option<crate::notify::NotificationDelivery>>) -> bool {
+    delivery
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some()
+}
+
+pub fn publish_backgrounds(
+    backgrounds: &Backgrounds,
+    sender: &ExtensionApi,
+    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
+) {
     let snapshot = backgrounds
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .values()
         .cloned()
         .collect::<Vec<_>>();
-    emit_background_state(&snapshot, sender);
+    emit_background_state(&snapshot, sender, delivery);
 }
 
-fn emit_background_state(snapshot: &[BackgroundSession], sender: &ExtensionApi) {
+/// DIVERGENCE(terminal/extension-state.ts): the wake-source state also carries `awaitedCount`,
+/// the sessions the model was told to wait for (auto-detached foreground commands) whose completion
+/// notice will wake it. A one-shot print run stays up only for those (maho-rpc print_mode.rs): an
+/// explicit `run_in_background` session, or any session when notices do not wake, never holds it.
+fn emit_background_state(
+    snapshot: &[BackgroundSession],
+    sender: &ExtensionApi,
+    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
+) {
     let items = snapshot
         .iter()
         .map(|entry| json!({"id":entry.id,"description":entry.description,"startedAtMs":entry.started_at_ms}))
         .collect::<Vec<_>>();
-    sender.events.emit(
+    let awaited = if notices_wake(delivery) {
+        snapshot.iter().filter(|entry| entry.auto_detached).count()
+    } else {
+        0
+    };
+    // A background exit or reap can outlive the runtime that bound this sender; a stale bus drops the state.
+    let _ = sender.events.try_emit(
         crate::shared::WAKE_SOURCE_STATE_EVENT,
-        &json!({"source":"terminal-background-sessions","activeCount":items.len(),"items":items}),
+        &json!({"source":"terminal-background-sessions","activeCount":items.len(),"awaitedCount":awaited,"items":items}),
     );
 }
 
@@ -254,11 +283,13 @@ pub fn monitor_state_payload(snapshot: &[MonitorSnapshotEntry]) -> Value {
 
 /// `onMonitorState` minus the manifest sync: the state event on the bus and over RPC, and on a
 /// transition the wake-source state, naming each watch by its stable `mon_` id because runtime ids
-/// churn on restore and item ids feed the custody signature.
+/// churn on restore and item ids feed the custody signature. `awaitedCount` (see
+/// [`emit_background_state`]) counts every watch while its events wake the session.
 pub fn emit_monitor_state(
     sender: &ExtensionApi,
     snapshot: &[MonitorSnapshotEntry],
     transition: bool,
+    delivery: &Mutex<Option<crate::notify::NotificationDelivery>>,
 ) {
     let payload = monitor_state_payload(snapshot);
     sender
@@ -270,7 +301,12 @@ pub fn emit_monitor_state(
     if !transition {
         return;
     }
-    sender.events.emit(crate::shared::WAKE_SOURCE_STATE_EVENT,&json!({"source":"terminal-monitors","activeCount":snapshot.len(),"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()}));
+    let awaited = if notices_wake(delivery) {
+        snapshot.len()
+    } else {
+        0
+    };
+    let _ = sender.events.try_emit(crate::shared::WAKE_SOURCE_STATE_EVENT,&json!({"source":"terminal-monitors","activeCount":snapshot.len(),"awaitedCount":awaited,"monitors":snapshot.iter().map(|entry|json!({"id":entry.monitor_id.as_ref().unwrap_or(&entry.id),"description":entry.description,"startedAtMs":entry.started_at_ms})).collect::<Vec<_>>()}));
 }
 
 /// Whether a fire-window change is fire bookkeeping: a fire only grows the window count, or rolls
@@ -352,6 +388,7 @@ pub fn bind_monitor_events(
     mut state: tokio::sync::watch::Receiver<Vec<MonitorSnapshotEntry>>,
     sender: Arc<ExtensionApi>,
     lifecycle: Lifecycle,
+    delivery: CompletionDelivery,
     mut first_pass: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -361,7 +398,7 @@ pub fn bind_monitor_events(
             let transition = previous
                 .as_deref()
                 .is_none_or(|previous| !is_fire_only(previous, &snapshot));
-            emit_monitor_state(&sender, &snapshot, transition);
+            emit_monitor_state(&sender, &snapshot, transition, &delivery);
             if transition
                 && let Some(lifecycle) = lifecycle.lock().await.as_mut()
                 && let Err(error) = lifecycle
@@ -447,8 +484,9 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
         on_monitor_ended: Arc::new(move |event: MonitorEndedEvent| {
             let payload = monitor_ended_payload(&event);
             let events = &ended.sender.events;
-            events.emit(crate::shared::TERMINAL_MONITOR_ENDED_EVENT, &payload);
-            events.emit(
+            // Fires from the watcher after the monitor ends, possibly past a reload of the runtime it was bound to.
+            let _ = events.try_emit(crate::shared::TERMINAL_MONITOR_ENDED_EVENT, &payload);
+            let _ = events.try_emit(
                 "senpi:extension-rpc-event",
                 &json!({"name":crate::shared::TERMINAL_MONITOR_ENDED_EVENT,"data":payload}),
             );
@@ -460,7 +498,12 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
             remove_ended_monitor_state_dir(&event, ctx.as_ref());
         }),
         on_monitor_state: Arc::new(move |snapshot: &[MonitorSnapshotEntry], transition: bool| {
-            emit_monitor_state(&monitor_state.sender, snapshot, transition);
+            emit_monitor_state(
+                &monitor_state.sender,
+                snapshot,
+                transition,
+                &monitor_state.delivery,
+            );
             if !transition {
                 return;
             }
@@ -482,7 +525,11 @@ pub fn bundle_sinks(state: &TerminalExtensionState) -> TerminalEventSinks {
             });
         }),
         on_background_state: Arc::new(move |snapshot: &[BackgroundSession]| {
-            emit_background_state(snapshot, &background_state.sender);
+            emit_background_state(
+                snapshot,
+                &background_state.sender,
+                &background_state.delivery,
+            );
             let Ok(handle) = tokio::runtime::Handle::try_current() else {
                 return;
             };
@@ -635,7 +682,8 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
               description: &str,
               started_at_ms: f64,
               command: Option<&str>,
-              auto_reap_minutes: Option<u64>| {
+              auto_reap_minutes: Option<u64>,
+              auto_detached: bool| {
             let mut bundle = start_state
                 .bundle
                 .lock()
@@ -649,6 +697,7 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
                     BackgroundStartDetails {
                         command: command.map(str::to_owned),
                         auto_reap_minutes,
+                        auto_detached,
                     },
                 );
                 let session_key = session_key_of(
@@ -686,6 +735,7 @@ pub fn build_tool_context(state: &TerminalExtensionState) -> TerminalToolContext
                             id: id.to_owned(),
                             description: description.to_owned(),
                             started_at_ms,
+                            auto_detached,
                         },
                     );
                     backgrounds.values().cloned().collect::<Vec<_>>()
@@ -929,8 +979,8 @@ mod tests {
         let (seen, _subscriptions) = record(&state, &[crate::shared::WAKE_SOURCE_STATE_EVENT]);
         let context = build_tool_context(&state);
         let start = context.on_background_start.clone().unwrap();
-        start("bash_1", "build", 1.0, Some("cargo build"), None);
-        start("bash_2", "serve", 2.0, None, None);
+        start("bash_1", "build", 1.0, Some("cargo build"), None, false);
+        start("bash_2", "serve", 2.0, None, None, false);
         (context.on_background_exit.clone().unwrap())(
             "bash_1",
             TerminalExitView::new(None, String::new()),
@@ -956,6 +1006,56 @@ mod tests {
         assert_eq!(
             state.backgrounds.lock().unwrap().keys().collect::<Vec<_>>(),
             ["bash_2"]
+        );
+    }
+
+    /// A one-shot print run waits only on what will wake it and what the model was told to wait
+    /// for: auto-detached commands and monitors, and only while notices wake the session. An
+    /// explicit `run_in_background` server never counts.
+    #[test]
+    fn awaited_count_holds_only_auto_detached_sessions_and_monitors_whose_notices_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let (seen, _subscriptions) = record(&state, &[crate::shared::WAKE_SOURCE_STATE_EVENT]);
+        let context = build_tool_context(&state);
+        let start = context.on_background_start.clone().unwrap();
+        // Notify off (no delivery): nothing is awaited, not even an auto-detached command.
+        start("bash_1", "server", 1.0, Some("npm start"), None, false);
+        start("bash_2", "wait", 2.0, Some("sleep 30"), None, true);
+        *state.delivery.lock().unwrap() = Some(crate::notify::NotificationDelivery::Steer);
+        start("bash_3", "server", 3.0, Some("npm run api"), None, false);
+        let sinks = bundle_sinks(&state);
+        let monitor = MonitorSnapshotEntry {
+            id: "bash_4".to_owned(),
+            monitor_id: Some("mon_build".to_owned()),
+            ..Default::default()
+        };
+        (sinks.on_monitor_state)(std::slice::from_ref(&monitor), true);
+        *state.delivery.lock().unwrap() = None;
+        (sinks.on_monitor_state)(std::slice::from_ref(&monitor), true);
+        let awaited = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, data)| {
+                (
+                    data["source"].as_str().unwrap().to_owned(),
+                    data["activeCount"].as_u64().unwrap(),
+                    data["awaitedCount"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let background = "terminal-background-sessions".to_owned();
+        let monitors = "terminal-monitors".to_owned();
+        assert_eq!(
+            awaited,
+            [
+                (background.clone(), 1, 0),
+                (background.clone(), 2, 0),
+                (background, 3, 1),
+                (monitors.clone(), 1, 1),
+                (monitors, 1, 0),
+            ]
         );
     }
 
@@ -998,6 +1098,7 @@ mod tests {
             id: "bash_1".to_owned(),
             description: "serve".to_owned(),
             started_at_ms: 1.0,
+            auto_detached: false,
         }];
         async fn recorded_ids(
             lifecycle: &crate::terminal_state::TerminalStateLifecycle,
@@ -1089,6 +1190,7 @@ mod tests {
             subscribe,
             state.sender.clone(),
             state.lifecycle.clone(),
+            state.delivery.clone(),
             None,
         );
         async fn next(
@@ -1181,6 +1283,7 @@ mod tests {
             subscribe,
             state.sender.clone(),
             state.lifecycle.clone(),
+            state.delivery.clone(),
             None,
         );
         async fn next(

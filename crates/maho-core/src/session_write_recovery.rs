@@ -56,6 +56,36 @@ impl SessionRecovery {
             notice: missing_file_notice(path, failure),
         }
     }
+
+    /// The session file at `path` vanished and was written back from memory. `earlier_history_lost`: memory held only
+    /// the history from the last compaction on; `lost_contents`: spilled strings whose blobs vanished with it and were
+    /// replaced by a placeholder.
+    pub fn file_rewritten(path: &str, earlier_history_lost: bool, lost_contents: usize) -> Self {
+        let mut notice = missing_file_notice(path, None);
+        let mut lost = Vec::new();
+        if earlier_history_lost {
+            lost.push("the history before the last compaction (its summary was kept)".to_owned());
+        }
+        if lost_contents > 0 {
+            let noun = if lost_contents == 1 {
+                "content"
+            } else {
+                "contents"
+            };
+            lost.push(format!(
+                "{lost_contents} large message {noun} kept only in the deleted session directory (replaced with a placeholder)"
+            ));
+        }
+        if !lost.is_empty() {
+            notice = format!("{notice} It no longer holds {}.", lost.join(" or "));
+        }
+        Self {
+            cause: SessionRecoveryCause::FileMissing,
+            backup_path: path.to_owned(),
+            dropped_bytes: 0,
+            notice,
+        }
+    }
 }
 
 fn is_disk_full(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -360,6 +390,17 @@ mod tests {
         assert_eq!(
             unsaved.notice,
             "The session file disappeared and could not be saved: disk on fire"
+        );
+        assert_eq!(
+            SessionRecovery::file_rewritten("/x/s.jsonl", false, 0),
+            SessionRecovery {
+                notice: "The session file disappeared; rewrote it from memory.".to_owned(),
+                ..SessionRecovery::file_missing("/x/s.jsonl", None)
+            }
+        );
+        assert_eq!(
+            SessionRecovery::file_rewritten("/x/s.jsonl", true, 2).notice,
+            "The session file disappeared; rewrote it from memory. It no longer holds the history before the last compaction (its summary was kept) or 2 large message contents kept only in the deleted session directory (replaced with a placeholder)."
         );
     }
 

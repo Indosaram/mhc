@@ -194,7 +194,12 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::NoProgress);
     }
-    if input.consecutive_continuations >= GOAL_CONTINUATION_CAP {
+    // SAFETY-DIVERGENCE(goal/continuation.ts): upstream exempts only a usage-limit wait from the
+    // cap, so an ordinary provider outage spends it and stops the goal; mhc exempts every provider
+    // recovery, which already backs off and still counts toward the no-progress budget.
+    if input.path != GoalContinuationPath::ProviderRecovery
+        && input.consecutive_continuations >= GOAL_CONTINUATION_CAP
+    {
         return Deny(DenyReason::Cap);
     }
     if matches!(
@@ -387,7 +392,7 @@ mod tests {
         }
     }
     #[test]
-    fn persisted_cap_applies_to_every_path() {
+    fn persisted_cap_applies_to_every_path_but_provider_recovery() {
         let goal = goal();
         for path in [
             GoalContinuationPath::Immediate,
@@ -395,7 +400,6 @@ mod tests {
             GoalContinuationPath::UserGrace,
             GoalContinuationPath::SessionStart,
             GoalContinuationPath::SystemRecovery,
-            GoalContinuationPath::ProviderRecovery,
         ] {
             let mut input = input(&goal);
             input.path = path;
@@ -403,6 +407,13 @@ mod tests {
             let result = evaluate_goal_continuation(&input);
             assert_eq!(result, GoalContinuationVerdict::Deny(DenyReason::Cap));
         }
+        let mut input = input(&goal);
+        input.path = GoalContinuationPath::ProviderRecovery;
+        input.consecutive_continuations = 8;
+        assert!(matches!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Continue { .. }
+        ));
     }
     #[test]
     fn only_active_idle_goal_without_pending_messages_queues() {

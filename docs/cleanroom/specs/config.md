@@ -626,10 +626,14 @@ Import plans run before the four in-place plans so the in-place plans see their 
 
 `run_startup_migration(cwd, env, home)`:
 - empty home → result with error "no home directory available" (wording free);
-- run the batch with the §12.2 plans (not dry-run);
+- run the batch with the §12.2 plans (not dry-run). A batch with nothing pending (no journal to resume, and
+  every plan skipped by §12.1 steps 3–4; a plan whose target cannot be read does not count as skipped) never
+  takes the lock and reports every plan skipped, so processes that start together do not meet a lock held by a
+  sibling that is only checking;
 - a discovery failure → error result;
 - batch error → error result with the message;
-- status locked → error result stating that another process holds the migration lock;
+- status locked → no error, no notice and no plan results: the holder is doing the migration, and the
+  configuration loads either way (§4.5–4.6);
 - otherwise: `migrated_from` = sorted unique list of every source path moved by a migrated
   plan; `journal_resumed`; per-plan results (for their diagnostics).
 
@@ -860,8 +864,10 @@ Migrations
 42. Given `"model": "openai-codex/gpt-x"` and a key `"claude-sdk-oauth"` in a map, then they
     become `chatgpt-subscription/gpt-x` and `anthropic-subscription`; `"openai/gpt-x"` is
     untouched.
-43. Given a live process holds a fresh lock, then the batch returns locked and the startup
-    notice says migration is already running; nothing is written.
+43. Given a live process holds a fresh lock and a plan has something to migrate, then the batch
+    returns locked, nothing is written, and the startup reports no error and no notice. Given
+    nothing is pending (no journal, every plan skipped), then the lock is never taken: the same
+    held lock goes unnoticed and every plan is reported skipped.
 44. Given a stale lock whose pid is dead, then it is reclaimed and migration proceeds.
 45. Given a crash simulated right after the target is written, when the next startup runs, then
     the journal is resumed, remaining moves done, journal deleted, `journal_resumed = true`.

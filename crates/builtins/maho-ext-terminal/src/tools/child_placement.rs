@@ -66,6 +66,8 @@ pub enum TerminalBackgroundWake {
         started_at_ms: f64,
         command: Option<String>,
         auto_reap_minutes: Option<u64>,
+        /// A foreground command that auto-detached (`autoDetached`; absent means explicit).
+        auto_detached: bool,
     },
     BackgroundExit {
         id: String,
@@ -125,6 +127,10 @@ fn parse_background_wake(value: &Value) -> Option<TerminalBackgroundWake> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             auto_reap_minutes: optional_minutes(object.get("autoReapMinutes")),
+            auto_detached: object
+                .get("autoDetached")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "background_reap_failed" => {
             let auto_reap_minutes = optional_minutes(object.get("autoReapMinutes"))?;
@@ -283,6 +289,7 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                 started_at_ms,
                 command,
                 auto_reap_minutes,
+                auto_detached,
             } => {
                 wake_running
                     .lock()
@@ -295,6 +302,7 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
                         started_at_ms,
                         command.as_deref(),
                         auto_reap_minutes,
+                        auto_detached,
                     );
                 }
             }
@@ -451,7 +459,7 @@ mod tests {
         let exits: Arc<Mutex<Vec<Exit>>> = Arc::default();
         let mut hooks = context();
         let started_sink = started.clone();
-        hooks.on_background_start = Some(Arc::new(move |id, _, _, _, _| {
+        hooks.on_background_start = Some(Arc::new(move |id, _, _, _, _, _| {
             started_sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -537,7 +545,7 @@ mod tests {
             .0
             .background_auto_reap_minutes = Some(45);
         let started_sink = started.clone();
-        hooks.on_background_start = Some(Arc::new(move |id, desc, started_at, cmd, reap| {
+        hooks.on_background_start = Some(Arc::new(move |id, desc, started_at, cmd, reap, _| {
             started_sink.lock().expect("started").push((
                 id.to_owned(),
                 desc.to_owned(),

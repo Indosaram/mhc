@@ -89,6 +89,13 @@ pub async fn run_print_session(
     // A turn only runs when a prompt was supplied; with none (an empty/`--no-...` invocation) the
     // session never settles a turn, so no `agent_idle` is expected and the runner must not wait.
     let ran_prompt = initial.is_some() || !messages.is_empty();
+    // Subscribed before any prompt runs, so every work the turns start is seen.
+    let awaited = std::sync::Arc::new(AwaitedWakes::default());
+    let observer = awaited.clone();
+    let _awaited_subscription = session.on_extension_event(
+        "wake_source_state",
+        std::sync::Arc::new(move |state: &serde_json::Value| observer.observe(state)),
+    );
     let prompts = async {
         if let Some((text, images)) = initial {
             session
@@ -117,8 +124,7 @@ pub async fn run_print_session(
                 )
                 .await?;
         }
-        session.wait_for_idle().await;
-        Ok::<(), String>(())
+        Ok::<bool, String>(wait_for_awaited_wakes(session, &awaited).await)
     };
     tokio::pin!(prompts);
     let mut agent_idle_seen = false;
@@ -174,6 +180,7 @@ pub async fn run_print_session(
                 .await?;
         }
     }
+    let wake_wait_expired = matches!(result, Ok(false));
     let exit_code = match result {
         Err(error) => {
             diagnostics
@@ -184,7 +191,7 @@ pub async fn run_print_session(
         // PERF-DIVERGENCE(modes/print-mode.ts): upstream scans the live message array for the last
         // assistant; `messages()` would copy and hydrate the whole transcript, so only the newest
         // assistant is copied (and hydrated) here. It is the same message.
-        Ok(()) if !json_mode => {
+        Ok(_) if !json_mode => {
             let assistant = session.last_runtime_assistant();
             let rendered =
                 format_print_result(assistant.as_ref()).map_err(std::io::Error::other)?;
@@ -194,11 +201,117 @@ pub async fn run_print_session(
         }
         // senpi v2026.10.27-2: JSON mode shares text mode's exit status, so a parent that only checks
         // the code never takes an errored or aborted run for success.
-        Ok(()) => i32::from(json_run_failed(session.last_runtime_assistant().as_ref())),
+        Ok(_) => i32::from(json_run_failed(session.last_runtime_assistant().as_ref())),
+    };
+    // A run that gave up on its own background work did not finish it: a parent that only checks
+    // the code must not take it for success.
+    let exit_code = if wake_wait_expired {
+        diagnostics
+            .write_all(format!("{WAKE_WAIT_EXPIRED}\n").as_bytes())
+            .await?;
+        1
+    } else {
+        exit_code
     };
     output.flush().await?;
     diagnostics.flush().await?;
     Ok(exit_code)
+}
+const WAKE_WAIT_EXPIRED: &str = "Stopped waiting for background terminal work: no progress within the turn inactivity limit (turn_inactivity_ms), so its result was not collected.";
+/// What the session's wake sources say a print run must wait for: each source's `awaitedCount`
+/// from its `wake_source_state`. Only the terminal publishes one, counting live monitors and
+/// auto-detached commands while their notices wake the session; an explicit `run_in_background`
+/// session, a session with notify off, and every other source count zero.
+#[derive(Default)]
+struct AwaitedWakes {
+    counts: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
+    changed: tokio::sync::Notify,
+}
+impl AwaitedWakes {
+    fn observe(&self, state: &serde_json::Value) {
+        let Some(source) = state.get("source").and_then(serde_json::Value::as_str) else {
+            return;
+        };
+        let awaited = state
+            .get("awaitedCount")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        {
+            let mut counts = self
+                .counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if awaited == 0 {
+                counts.remove(source);
+            } else {
+                counts.insert(source.to_owned(), awaited);
+            }
+        }
+        self.changed.notify_one();
+    }
+    fn live(&self) -> bool {
+        !self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+}
+/// DIVERGENCE(modes/print-mode.ts): upstream ends a print run at the first idle, so a `-p` child
+/// (a task subagent) that ended its turn on a live monitor or an auto-detached command ("end your
+/// turn: completion will be reported") exited, killed that work, and reported done without the
+/// result. The run instead stays up while [`AwaitedWakes`] is live, and each wake runs a turn; it
+/// stops waiting after `turn_inactivity_ms` with no wake (never, when that limit is 0). Explicit
+/// background sessions (a server left running on purpose) never hold it.
+///
+/// Returns `false` when it stopped waiting with awaited work still live.
+async fn wait_for_awaited_wakes(
+    session: &maho_core::agent_session::AgentSession,
+    awaited: &std::sync::Arc<AwaitedWakes>,
+) -> bool {
+    // A woken turn shows up as session events: settle it before waiting again.
+    let on_event = awaited.clone();
+    let _events = session.subscribe(std::sync::Arc::new(
+        move |_: &maho_ext_api::AgentSessionEvent| on_event.changed.notify_one(),
+    ));
+    let limit = session.with_settings_manager(|settings| {
+        maho_core::turn_deadline::resolve_turn_deadline_settings(
+            settings.get_value("turn_inactivity_ms"),
+            settings.get_value("turn_max_runtime_ms"),
+        )
+        .inactivity_ms
+    });
+    wait_while_woken(
+        || awaited.live(),
+        || session.wait_for_idle(),
+        &awaited.changed,
+        (limit > 0).then_some(std::time::Duration::from_millis(limit)),
+    )
+    .await
+}
+/// Settle the session, then, while `live`, wait for the next change and settle again. `limit`
+/// bounds each wait with no change; `false` when it ran out with `live` still set.
+async fn wait_while_woken<F: std::future::Future<Output = ()>>(
+    live: impl Fn() -> bool,
+    mut settle: impl FnMut() -> F,
+    changed: &tokio::sync::Notify,
+    limit: Option<std::time::Duration>,
+) -> bool {
+    loop {
+        settle().await;
+        if !live() {
+            return true;
+        }
+        let next = changed.notified();
+        match limit {
+            Some(limit) => {
+                if tokio::time::timeout(limit, next).await.is_err() {
+                    return !live();
+                }
+            }
+            None => next.await,
+        }
+    }
 }
 /// The `message_update` record `to_json_event` reads, without the cumulative `message` and
 /// `partial` snapshots it discards (`partial` stays a trailing null so key order is unchanged).
@@ -650,5 +763,98 @@ mod tests {
     #[test]
     fn absent_assistant_outputs_nothing() {
         assert_eq!(format_print_result(None).unwrap(), PrintOutput::default());
+    }
+    fn terminal_state(source: &str, active: u64, awaited: u64) -> serde_json::Value {
+        json!({"source":source,"activeCount":active,"awaitedCount":awaited})
+    }
+    // A `-p` child that ends its turn on an auto-detached wait stays up for its completion and the
+    // turn it wakes, instead of exiting (and reporting done) at the first idle.
+    #[tokio::test]
+    async fn an_auto_detached_wait_holds_the_print_run_until_its_woken_turn_settles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let awaited = AwaitedWakes::default();
+        // Publishing the wait is a change, so the run re-checks after its first settle.
+        awaited.observe(&terminal_state("terminal-background-sessions", 1, 1));
+        let settles = AtomicUsize::new(0);
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_while_woken(
+                || awaited.live(),
+                || {
+                    // The second settle is the woken turn; the wait's exit leaves the set.
+                    if settles.fetch_add(1, Ordering::SeqCst) == 1 {
+                        awaited.observe(&terminal_state("terminal-background-sessions", 0, 0));
+                    }
+                    std::future::ready(())
+                },
+                &awaited.changed,
+                None,
+            ),
+        )
+        .await
+        .expect("the run ends once the awaited work is gone");
+        assert!(settled);
+        assert_eq!(settles.load(Ordering::SeqCst), 2);
+    }
+    // A server left running on purpose (`run_in_background`) must not keep a scripted `-p` run up.
+    #[tokio::test]
+    async fn an_explicit_background_server_does_not_hold_the_print_run() {
+        let awaited = AwaitedWakes::default();
+        awaited.observe(&terminal_state("terminal-background-sessions", 1, 0));
+        // Another source without an `awaitedCount` (here a child task) does not hold it either.
+        awaited.observe(&json!({"source":"senpi-task","activeCount":2}));
+        let settled = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_while_woken(
+                || awaited.live(),
+                || std::future::ready(()),
+                &awaited.changed,
+                None,
+            ),
+        )
+        .await
+        .expect("an explicit background session does not hold the run");
+        assert!(settled);
+    }
+    #[test]
+    fn awaited_wakes_track_each_source_until_it_reports_zero() {
+        let awaited = AwaitedWakes::default();
+        assert!(!awaited.live());
+        awaited.observe(&terminal_state("terminal-monitors", 1, 1));
+        awaited.observe(&terminal_state("terminal-background-sessions", 1, 1));
+        awaited.observe(&terminal_state("terminal-monitors", 0, 0));
+        assert!(awaited.live());
+        // Notify turned off: the session is still live but no longer awaited.
+        awaited.observe(&terminal_state("terminal-background-sessions", 1, 0));
+        assert!(!awaited.live());
+    }
+    #[tokio::test]
+    async fn a_print_run_without_wake_sources_ends_at_the_first_idle() {
+        let changed = tokio::sync::Notify::new();
+        let settles = std::sync::atomic::AtomicUsize::new(0);
+        let settled = wait_while_woken(
+            || false,
+            || {
+                settles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::ready(())
+            },
+            &changed,
+            None,
+        )
+        .await;
+        assert!(settled);
+        assert_eq!(settles.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    #[tokio::test]
+    async fn a_print_run_stops_waiting_at_the_inactivity_limit() {
+        let changed = tokio::sync::Notify::new();
+        let settled = wait_while_woken(
+            || true,
+            || std::future::ready(()),
+            &changed,
+            Some(std::time::Duration::ZERO),
+        )
+        .await;
+        assert!(!settled);
     }
 }

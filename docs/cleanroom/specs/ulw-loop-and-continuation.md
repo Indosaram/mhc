@@ -1158,11 +1158,12 @@ hook only reads it.
 | Event | Behaviour |
 | --- | --- |
 | `Input` from the user | Reset the per-session state (consecutive count, last signature, retry count). Observe run completion (§4.4). If the input is a steer while streaming, the session id is non-empty and work is continuable, append the **plan steering reminder**. |
-| `AgentEnd` | Record only: the turn payload (as in §3.1), the session id and the cwd. |
-| `AgentSettled` | Observe run completion. Take the recorded payload. Then, in order: (1) turn-outcome gate (§3.2.1) blocked → skip; (2) consecutive ≥ **10** → skip (cap); (3) no session id → skip; (4) work not continuable → clear the signature and retry count, then skip; (5) compute the signature `<work_id>:<updated_at or started_at>:<completed>/<total>`. If it equals the last signature: once 2 retries have already been spent, skip (budget exhausted until progress or user input); otherwise count the retry. A new signature is remembered and resets the retry count. (6) Increment the consecutive count and deliver. |
+| `AgentEnd` | Record only: the turn payload (as in §3.1), whether the turn called any tool (a tool result or a tool call among its messages), the session id and the cwd. |
+| `AgentSettled` | Observe run completion. Take the recorded payload. Then, in order: (1) turn-outcome gate (§3.2.1) blocked → skip; (2) consecutive ≥ **10** → skip (cap); (3) no session id → skip; (4) work not continuable → clear the signature and retry count, then skip; (5) compute the signature `<work_id>:<updated_at or started_at>:<completed>/<total>`. If it equals the last signature: skip while any wake source (task children, terminal monitors, a pending question: the sources that publish a live count on the session's event bus) has live work, since its result wakes the session and repeating the prompt only costs a turn; skip when the turn that just ended called no tool, since it had nothing to act on and the same prompt gets the same answer; otherwise, once 2 retries have already been spent, skip (budget exhausted until progress or user input), else count the retry. The first two skips spend no retry. A new signature is remembered and resets the retry count; none of the three skips applies to it. (6) Increment the consecutive count and deliver. |
 
 Every skip is logged with a short reason token of the implementer's choice, one distinct token
-per skip cause above (outcome gate, cap, missing session id, nothing continuable, retry budget
+per skip cause above (outcome gate, cap, missing session id, nothing continuable, unchanged plan
+while background work is live, unchanged plan after a turn that called no tool, retry budget
 spent).
 
 **Delivery:** `send_message` with custom type **`omo-senpi:ulw-execute-continuation`**,
@@ -1217,9 +1218,11 @@ text):
    (1 checked), **when** a clean turn settles in session S, **then** one hidden
    `omo-senpi:ulw-execute-continuation` message is sent. Its text names `2 of 3` remaining and
    the label of the first open row.
-2. **Given** the same state across two consecutive settles with no checkbox change, **then** the
-   second and third settles still send (2 retries), and the fourth sends nothing (budget exhausted). **After** a
-   checkbox is checked, sending resumes.
+2. **Given** the same state across consecutive settles with no checkbox change and a tool called in
+   each turn, **then** the second and third settles still send (2 retries), and the fourth sends
+   nothing (budget exhausted). **After** a checkbox is checked, sending resumes. **Given** the same
+   state, **then** a settle sends nothing while a wake source reports live work, nor after a turn
+   that called no tool; neither spends a retry, and a changed state sends in both cases.
 3. **Given** `session_ids:["S"]` (bare), **then** nothing is continuable for session S.
 4. **Given** status `completed` (or `abandoned`), **then** nothing is sent. **Given** `paused`,
    **then** the work is continuable.

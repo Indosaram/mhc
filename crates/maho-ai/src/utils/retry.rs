@@ -102,6 +102,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
     let mut patterns = owned(&[
         "Credential store is busy: lock",
         "overloaded",
+        "currently experiencing high demand",
         "rate.?limit",
         "too many requests",
         "429",
@@ -109,6 +110,7 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "502",
         "503",
         "504",
+        "520",
         "522",
         "524",
         "service.?unavailable",
@@ -151,12 +153,23 @@ static RETRYABLE_PROVIDER_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
         "please retry your request",
         r"the model request was rejected\.\s*check the request and try again\.?",
         "was found without a corresponding `",
+        "must not contain streaming index",
+        // DIVERGENCE(gateway wording): status-less SSE errors from OpenAI-compatible Claude gateways
+        // (observed on mahoquot, 2026-12) that upstream leaves unclassified, so a child task died on
+        // the first one after up to two hours of work instead of taking the bounded retry.
+        "the service is busy right now",
+        "the model failed mid-stream",
+        "the model failed to answer",
     ]);
     patterns.push(regex::escape(FORWARDED_EMPTY_RESPONSE_ERROR));
     patterns.push(regex::escape(FORWARDED_EMPTY_TOOL_USE_ERROR));
     patterns.extend(owned(&[
         "ResourceExhausted",
+        r#""type"\s*:\s*"forbidden"\s*,\s*"message"\s*:\s*"Request not allowed\.?""#,
+        r#""message"\s*:\s*"Request not allowed\.?"\s*,\s*"type"\s*:\s*"forbidden""#,
         "Lock file is already being held",
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
     ]));
     provider_error_pattern(&patterns)
 });
@@ -1234,6 +1247,44 @@ mod tests {
     fn matches_the_canonical_gateway_model_request_rejection_as_transient() {
         assert!(is_retryable_assistant_error(&error_message(
             GATEWAY_MODEL_REQUEST_REJECTED_MESSAGE
+        )));
+    }
+
+    /// Status-less gateway SSE errors seen on MacBook sessions: each one killed a child task outright.
+    #[test]
+    fn retries_status_less_gateway_busy_and_mid_stream_failures() {
+        for message in [
+            "The service is busy right now. Please try again in a moment.",
+            "The model failed mid-stream.",
+            "The model failed to answer. Try again; failed requests are not counted.",
+        ] {
+            assert!(
+                is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
+    }
+
+    /// Upstream retryable wordings: high demand, Cloudflare 520, replayed streaming index, the
+    /// reason-less forbidden refusal (either field order) and SIWC temporary unavailability.
+    #[test]
+    fn matches_upstream_transient_wordings() {
+        for message in [
+            "We are currently experiencing high demand. Please try again later.",
+            "Error: error code: 520",
+            "the reasoning_details at position 1271 entry 0 must not contain streaming index",
+            r#"{"type":"error","error":{"type":"forbidden","message":"Request not allowed"}}"#,
+            r#"{"error":{"message":"Request not allowed.","type":"forbidden"}}"#,
+            "subscription_sharing_usage_unavailable",
+            "subscription_sharing_user_unavailable",
+        ] {
+            assert!(
+                is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
+        assert!(!is_retryable_assistant_error(&error_message(
+            r#"{"type":"error","error":{"type":"forbidden","message":"Request not allowed: policy"}}"#
         )));
     }
 

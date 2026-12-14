@@ -28,6 +28,8 @@ thread_local! {
 
 tokio::task_local! {
     static EXTENSION_EVENT_SIGNAL: maho_ext_api::AbortSignal;
+    /// Set while a prompt that holds `prompt_admission` runs its own before_agent_start handlers.
+    static PROMPT_PREPARATION: ();
     static EXTENSION_COMPACTION_PREPARATION: maho_ext_api::CompactionPreparationDetails;
     static NESTED_TOOL_SCOPE: (String, Arc<Mutex<crate::session_record::NestedCallRecorder>>, Arc<AtomicU64>);
     static NESTED_TOOL_QUEUE_HELD: bool;
@@ -1345,15 +1347,18 @@ enum RuntimeAppend {
 }
 
 /// One message of `materialize_resident_messages`: its resident tokens hydrated through a JSON
-/// round trip, or the message unchanged when that round trip fails.
+/// round trip (a token the store lost read back through `on_missing`, any still unresolved made
+/// explicitly lost), or the message unchanged when that round trip fails.
 fn materialize_resident_message(
     store: &crate::session_resident_store::ResidentStringStore,
     message: AgentMessage,
+    on_missing: crate::session_resident_store::MissingStringCallback<'_>,
 ) -> AgentMessage {
     let Ok(mut value) = session_message_to_value(&message) else {
         return message;
     };
-    store.materialize_in_place(&mut value);
+    store.materialize_in_place_with(&mut value, Some(on_missing));
+    crate::session_resident_store::replace_unresolved_tokens(&mut value);
     session_message_from_value(value).unwrap_or(message)
 }
 
@@ -1366,7 +1371,10 @@ fn externalize_idle_message(
     let Ok(mut value) = session_message_to_value(&message) else {
         return message;
     };
-    store.externalize_in_place_with_min(&mut value, 1024);
+    store.externalize_in_place_with_min(
+        &mut value,
+        crate::session_resident_store::SMALLEST_RESIDENT_STRING_BYTES,
+    );
     session_message_from_value(value).unwrap_or(message)
 }
 
@@ -1635,6 +1643,36 @@ pub(crate) struct SessionFallbackDeps(
 );
 
 struct SessionExtensionActions(std::sync::Weak<AgentSessionInner>);
+
+/// The session lifecycle as extensions reach it (senpi `ExtensionAPI.lifecycle`): a run an extension saw finish is
+/// recorded in the ledger, and a child report goes through the same path as the engine's own.
+struct SessionLifecycleApi(SessionExtensionActions);
+
+impl maho_ext_api::LifecycleApi for SessionLifecycleApi {
+    fn obligations(
+        &self,
+    ) -> Result<Arc<dyn maho_ext_api::WorkObligations>, maho_ext_api::ExtensionFailure> {
+        Err(maho_ext_api::ExtensionFailure::new(
+            "Work obligations are not exposed to extensions by this session",
+        ))
+    }
+    fn report_child(
+        &self,
+        report: maho_ext_api::ChildLifecycleReport,
+    ) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.0
+            .session()?
+            .report_child_lifecycle(&report)
+            .map(|_changed| ())
+            .map_err(maho_ext_api::ExtensionFailure::new)
+    }
+    fn mark_run_completed(&self, run_id: &str) -> Result<(), maho_ext_api::ExtensionFailure> {
+        self.0
+            .session()?
+            .mark_run_completed(run_id)
+            .map_err(maho_ext_api::ExtensionFailure::new)
+    }
+}
 
 /// senpi `SessionLifecycleController.lastStop`: derived only from the current run's own bound end; an end processed
 /// after a later run started sets nothing, and an unchanged stop keeps its first `at`. A run restored from disk keeps
@@ -3189,12 +3227,64 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                     return Ok(maho_ext_api::ApplyCompactionResult::Stale);
                 }
             }
-            let Ok(_admission) = session.prompt_admission.try_lock() else {
-                return reject_before_execution("Compaction did not apply: session busy");
+            // DIVERGENCE(senpi applyCompaction): senpi applies a precomputed summary mid-run; here the summary
+            // waits for the run to settle (bounded) and applies then, instead of being thrown away as busy.
+            const BUSY: &str = "Compaction did not apply: session busy";
+            const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+            let _admission = match session.prompt_admission.try_lock() {
+                Ok(admission) if !session.is_streaming() => Some(admission),
+                // before_agent_start: the prompt preparing this turn holds admission and no run is active yet.
+                _ if PROMPT_PREPARATION.try_with(|_| ()).is_ok() && !session.is_streaming() => None,
+                // An agent-event handler cannot wait: the run it would wait for awaits the handler.
+                _ if EXTENSION_EVENT_SIGNAL.try_with(|_| ()).is_ok() => {
+                    return reject_before_execution(BUSY);
+                }
+                busy => {
+                    drop(busy);
+                    let revision_before_wait = session.message_revision();
+                    let anchor = session.with_session_manager(|manager| {
+                        crate::compaction::warm_anchor::create_warm_anchor_snapshot(
+                            &result.first_kept_entry_id,
+                            &manager.current_branch(),
+                        )
+                    });
+                    let cancelled = async {
+                        match &options.signal {
+                            Some(signal) => signal.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    let settled = async {
+                        session.agent.wait_for_idle().await;
+                        session.prompt_admission.lock().await
+                    };
+                    let admission = tokio::select! {
+                        biased;
+                        () = cancelled => return reject_before_execution("Compaction cancelled"),
+                        waited = tokio::time::timeout(ADMISSION_WAIT, settled) => match waited {
+                            Ok(admission) => admission,
+                            Err(_) => return reject_before_execution(BUSY),
+                        },
+                    };
+                    if session.is_streaming() {
+                        return reject_before_execution(BUSY);
+                    }
+                    // The settled run appended to the branch: the summary still fits while its kept prefix does.
+                    if session.message_revision() != revision_before_wait
+                        && !anchor.as_ref().is_some_and(|anchor| {
+                            session.with_session_manager(|manager| {
+                                crate::compaction::warm_anchor::is_warm_summary_anchor_valid(
+                                    anchor,
+                                    &manager.current_branch(),
+                                )
+                            })
+                        })
+                    {
+                        return Ok(maho_ext_api::ApplyCompactionResult::Stale);
+                    }
+                    Some(admission)
+                }
             };
-            if session.is_streaming() {
-                return reject_before_execution("Compaction did not apply: session busy");
-            }
             let _work = session.work_barrier.begin();
             let model = session.model();
             let (request_id, owns_controller) = {
@@ -3661,6 +3751,13 @@ impl SessionExtensionActions {
 }
 
 impl maho_ext_api::ExtensionActions for SessionExtensionActions {
+    fn lifecycle(
+        &self,
+    ) -> Result<Arc<dyn maho_ext_api::LifecycleApi>, maho_ext_api::ExtensionFailure> {
+        Ok(Arc::new(SessionLifecycleApi(SessionExtensionActions(
+            self.0.clone(),
+        ))))
+    }
     fn redact_for_upload(
         &self,
         text: &str,
@@ -5120,6 +5217,12 @@ impl AgentSession {
                     session.notify_ui(message, maho_ext_api::NotificationType::Info);
                 }
             });
+            // senpi `_emitHoldChanged`: every pause and resume (Stop, an input release, resume_session, an
+            // answer) reaches the extensions as `session_hold_changed`, so task/workpool holds end with it.
+            // The hold emits under its lock, so the events queue here and one task delivers them in order.
+            let (hold_changed_tx, hold_changed_rx) =
+                tokio::sync::mpsc::unbounded_channel::<(&'static str, u64)>();
+            let hold_changed_rx = Mutex::new(Some(hold_changed_rx));
             let emit_cell = Arc::clone(&session_cell);
             let emit: crate::engine_turn_hold::HoldEmit = Arc::new(move |event| {
                 let Some(session) = upgrade(&emit_cell) else {
@@ -5150,7 +5253,7 @@ impl AgentSession {
                         "type": "session_resumed", "pauseSeq": pause_seq, "cause": cause.as_str(), "at": at }),
                 };
                 session.emit_extension_event(SESSION_HOLD_CHANNEL, &data);
-                let session_event = match &event {
+                let (session_event, hold_changed) = match &event {
                     crate::engine_turn_hold::SessionHoldEvent::SessionNotice { .. } => return,
                     crate::engine_turn_hold::SessionHoldEvent::SessionPaused {
                         pause_seq,
@@ -5158,24 +5261,45 @@ impl AgentSession {
                         at,
                         notice_count,
                         persisted,
-                    } => maho_ext_api::AgentSessionEvent::SessionPaused {
-                        pause_seq: *pause_seq,
-                        kind: kind.as_str().to_string(),
-                        at: at.clone(),
-                        notice_count: *notice_count,
-                        persisted: *persisted,
-                    },
+                    } => (
+                        maho_ext_api::AgentSessionEvent::SessionPaused {
+                            pause_seq: *pause_seq,
+                            kind: kind.as_str().to_string(),
+                            at: at.clone(),
+                            notice_count: *notice_count,
+                            persisted: *persisted,
+                        },
+                        ("paused", *pause_seq),
+                    ),
                     crate::engine_turn_hold::SessionHoldEvent::SessionResumed {
                         pause_seq,
                         cause,
                         at,
-                    } => maho_ext_api::AgentSessionEvent::SessionResumed {
-                        pause_seq: *pause_seq,
-                        cause: cause.as_str().to_string(),
-                        at: at.clone(),
-                    },
+                    } => (
+                        maho_ext_api::AgentSessionEvent::SessionResumed {
+                            pause_seq: *pause_seq,
+                            cause: cause.as_str().to_string(),
+                            at: at.clone(),
+                        },
+                        ("resumed", *pause_seq),
+                    ),
                 };
                 session.emit(session_event);
+                // Without a runtime yet the event waits in the queue for the first emit that has one.
+                if hold_changed_tx.send(hold_changed).is_ok()
+                    && let Ok(runtime) = tokio::runtime::Handle::try_current()
+                    && let Some(mut receiver) = lock(&hold_changed_rx).take()
+                {
+                    let drain_cell = Arc::clone(&emit_cell);
+                    runtime.spawn(async move {
+                        while let Some((change, pause_seq)) = receiver.recv().await {
+                            let Some(session) = upgrade(&drain_cell) else {
+                                break;
+                            };
+                            session.dispatch_hold_changed(change, pause_seq).await;
+                        }
+                    });
+                }
             });
             Arc::new(Mutex::new(crate::engine_turn_hold::EngineTurnHold::new(
                 &engine_hold_entries,
@@ -6594,6 +6718,17 @@ impl AgentSession {
         self.refresh_lifecycle();
     }
 
+    /// Records that `run_id` finished (senpi `markRunCompleted`), once per run.
+    pub fn mark_run_completed(&self, run_id: &str) -> Result<(), String> {
+        let mut persisted = Ok(());
+        lock(&self.lifecycle).mark_run_completed(run_id, |record| {
+            persisted = self.persist_lifecycle_record(record);
+            persisted.clone()
+        });
+        self.refresh_lifecycle();
+        persisted
+    }
+
     pub fn report_child_lifecycle(&self, report: &Value) -> Result<bool, String> {
         let entries = self.with_session_manager(|manager| manager.entries_of_types(&["custom"]));
         let mut children = crate::lifecycle_children::LifecycleChildren::new(&entries);
@@ -7283,7 +7418,6 @@ impl AgentSession {
             )
             .await
             .map_err(|error| error.to_string())?;
-        self.dispatch_hold_changed("resumed").await;
         self.deliver_held_inputs().await?;
         self.refresh_lifecycle();
         Ok(())
@@ -8483,7 +8617,8 @@ impl AgentSession {
         let consumed = std::mem::take(&mut self.state().pending_next_turn_messages);
         // senpi#2115: a real turn's before_agent_start never runs beside a preview pass.
         self.prompt_cache_prefix_builds.cancel_all();
-        let Some(before) = race_prep_abort(&prep_signal, async {
+        // A before_agent_start compaction applies under the admission this prompt holds.
+        let before_agent_start = PROMPT_PREPARATION.scope((), async {
             let mut runner = self.extension_runner.lock().await.clone();
             match runner.as_mut() {
                 Some(runner) => runner
@@ -8499,9 +8634,8 @@ impl AgentSession {
                     .map_err(|error| error.to_string()),
                 None => Ok(None),
             }
-        })
-        .await
-        else {
+        });
+        let Some(before) = race_prep_abort(&prep_signal, before_agent_start).await else {
             self.state()
                 .pending_next_turn_messages
                 .splice(0..0, consumed);
@@ -9232,11 +9366,12 @@ impl AgentSession {
             None,
         );
         self.abort().await;
-        self.dispatch_hold_changed("paused").await;
         self.refresh_lifecycle();
     }
 
-    async fn dispatch_hold_changed(&self, change: &str) {
+    /// senpi `_emitHoldChanged`: the extensions learn of a pause or resume with the hold's own sequence,
+    /// so a `resumed` always matches the `paused` it ends.
+    async fn dispatch_hold_changed(&self, change: &str, pause_seq: u64) {
         let runner = self.extension_runner.lock().await.clone();
         if let Some(mut runner) = runner {
             let holds = self
@@ -9247,7 +9382,7 @@ impl AgentSession {
             if let Err(error) = runner
                 .emit(maho_ext_api::ExtensionEvent::SessionHoldChanged {
                     change: change.into(),
-                    pause_seq: self.user_abort_generation.load(Ordering::SeqCst),
+                    pause_seq,
                     holds,
                 })
                 .await
@@ -16209,11 +16344,12 @@ impl AgentSession {
     }
 
     fn hydrate_runtime_messages_for_run(&self) {
-        if self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
             self.rehydrate_parked_transcript();
+            // Cleared only once the hydrated transcript is in: a reader that finds the flag clear
+            // reads the transcript as text and must never meet a token.
+            self.runtime_messages_tokenized
+                .store(false, Ordering::SeqCst);
         }
     }
 
@@ -16232,28 +16368,35 @@ impl AgentSession {
 
     /// `hydrate_runtime_messages_for_run` on the blocking pool, awaited before the provider request.
     ///
-    /// `swap(false)` happens on the caller's thread so a concurrent reader cannot start a second
-    /// pass. The snapshot is taken inside the blocking task as well: `Agent::state` deep-clones the
-    /// message list, and leaving that on the interactive thread kept most of the freeze.
+    /// The flag stays set until the hydrated copy is installed, so a reader meanwhile, or a prep
+    /// abort that drops this future mid-way, still finds the transcript tokenized and hydrates it
+    /// itself. The copy is installed only over the transcript it was read from; otherwise the inline
+    /// path hydrates what is there now. The snapshot is taken inside the blocking task as well:
+    /// `Agent::state` deep-clones the message list, and leaving that on the interactive thread kept
+    /// most of the freeze.
     async fn hydrate_runtime_messages_for_run_offloaded(&self) {
-        if !self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
+        if !self.runtime_messages_tokenized.load(Ordering::SeqCst) {
             return;
         }
         let session = self.clone();
         let rehydrated = tokio::task::spawn_blocking(move || {
-            let messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
-            session.materialize_resident_messages(messages)
+            let (revision, messages) = session
+                .agent
+                .with_messages_at_revision(|messages, revision| (revision, messages.to_vec()));
+            (revision, session.materialize_resident_messages(messages))
         })
         .await;
-        match rehydrated {
-            Ok(messages) => self.agent.set_messages(messages),
-            // A panicked or cancelled blocking task must not silently drop the transcript: fall back
-            // to the inline path, whose failure mode is the one callers already handle.
-            Err(_) => self.rehydrate_parked_transcript(),
+        // A panicked or cancelled blocking task must not silently drop the transcript: the inline
+        // path, whose failure mode callers already handle, hydrates it instead.
+        if let Ok((revision, messages)) = rehydrated
+            && self.runtime_messages_tokenized.load(Ordering::SeqCst)
+            && self.agent.set_messages_if_unchanged(revision, messages)
+        {
+            self.runtime_messages_tokenized
+                .store(false, Ordering::SeqCst);
+            return;
         }
+        self.hydrate_runtime_messages_for_run();
     }
 
     /// senpi `_runtimeMessages()`: the agent transcript with resident tokens hydrated. The idle
@@ -16263,13 +16406,12 @@ impl AgentSession {
         if !self.agent_run_active.load(Ordering::SeqCst) {
             return self.runtime_messages_read_only();
         }
-        if self
-            .runtime_messages_tokenized
-            .swap(false, Ordering::SeqCst)
-        {
+        if self.runtime_messages_tokenized.load(Ordering::SeqCst) {
             let messages = self
                 .materialize_resident_messages(self.agent.with_messages(<[AgentMessage]>::to_vec));
             self.agent.set_messages(messages.clone());
+            self.runtime_messages_tokenized
+                .store(false, Ordering::SeqCst);
             return messages;
         }
         self.agent.with_messages(<[AgentMessage]>::to_vec)
@@ -16373,10 +16515,28 @@ impl AgentSession {
                     .collect();
             }
         }
-        let store = self.with_session_manager(|manager| manager.resident_store().clone());
+        let (store, session_file) = self.with_session_manager(|manager| {
+            (
+                manager.resident_store().clone(),
+                manager.session_file().map(str::to_owned),
+            )
+        });
+        // A blob that went with its directory is still in the session file, read once on the first miss.
+        let persisted = std::cell::OnceCell::new();
+        let recover = |id: &str| -> Option<String> {
+            persisted
+                .get_or_init(|| {
+                    session_file
+                        .as_deref()
+                        .map(crate::session_resident_store::resident_strings_in_file)
+                        .unwrap_or_default()
+                })
+                .get(id)
+                .cloned()
+        };
         messages
             .into_iter()
-            .map(|message| materialize_resident_message(&store, message))
+            .map(|message| materialize_resident_message(&store, message, &recover))
             .collect()
     }
 
@@ -19243,14 +19403,14 @@ impl AgentSession {
                     });
                     // The idle path tokenizes the runtime messages in place; a provider request that
                     // starts before any reader re-hydrates them materializes here so tokens never reach a model.
-                    let messages = if session
-                        .runtime_messages_tokenized
-                        .swap(false, Ordering::SeqCst)
-                    {
+                    let messages = if session.runtime_messages_tokenized.load(Ordering::SeqCst) {
                         let state_messages = session.agent.with_messages(<[AgentMessage]>::to_vec);
                         session
                             .agent
                             .set_messages(session.materialize_resident_messages(state_messages));
+                        session
+                            .runtime_messages_tokenized
+                            .store(false, Ordering::SeqCst);
                         session.materialize_resident_messages(messages)
                     } else {
                         messages
@@ -23028,7 +23188,7 @@ impl AgentSession {
         let store = tokenized
             .then(|| self.with_session_manager(|manager| manager.resident_store().clone()));
         let hydrate = |message: AgentMessage| match &store {
-            Some(store) => materialize_resident_message(store, message),
+            Some(store) => materialize_resident_message(store, message, &|_| None),
             None => message,
         };
         let trailing_tokens: u64 = tail

@@ -80,6 +80,30 @@ pub fn name_from_task(task: &str) -> String {
     sanitize(&name)
 }
 
+/// A pointer to the terminal tools when `id` is no task but has the shape of a terminal session id
+/// (`bash_13`, `zsh_2`, `bash_Ab12_1`: a lowercase shell name, then a counter). The bash tool
+/// reports a background command under such an id, so the task tools get asked about it by mistake.
+pub fn terminal_session_pointer(id: &str) -> Option<String> {
+    let (shell, count) = id.rsplit_once('_')?;
+    let terminal = shell.starts_with(|c: char| c.is_ascii_lowercase())
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit());
+    terminal.then(|| {
+        format!(
+            "\"{id}\" is a terminal session, not a task: use bash_output to read it, bash_input to \
+             write to it and kill_bash to stop it (bash_id \"{id}\")."
+        )
+    })
+}
+
+/// The error for an id no task has.
+pub fn unknown_task(id: &str) -> String {
+    match terminal_session_pointer(id) {
+        Some(pointer) => format!("Unknown task \"{id}\". {pointer}"),
+        None => format!("Unknown task \"{id}\""),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,5 +134,20 @@ mod tests {
             "FixTheLoginBug"
         );
         assert_eq!(name_from_task("!!!"), "Task");
+    }
+
+    #[test]
+    fn terminal_session_ids_get_a_pointer_to_the_terminal_tools() {
+        for id in ["bash_13", "zsh_2", "bash_Ab12_1"] {
+            let text = unknown_task(id);
+            assert!(
+                text.starts_with(&format!("Unknown task \"{id}\"")),
+                "{text}"
+            );
+            assert!(text.contains("bash_output"), "{text}");
+        }
+        for id in ["Fix", "Fix-2", "LanePolish", "T_1", "bash_", "bash_x"] {
+            assert_eq!(unknown_task(id), format!("Unknown task \"{id}\""));
+        }
     }
 }

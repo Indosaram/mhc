@@ -162,40 +162,45 @@ impl maho_ext_api::Extension for CompactionExtension {
                             )
                         };
                         // The lock is released before applying: the resulting session_compact handler locks the same mutex.
+                        // DIVERGENCE(senpi message_end): senpi applies the recovery summary mid-run; here the run awaits
+                        // this handler and a summary cannot apply until it settles, so the recovery runs beside the run
+                        // and applies once it does, the way the turn_end recovery below already does.
                         if trigger {
-                            let result = match extension_wiring::apply_live_blocking_compaction(
-                                &live_api,
-                                context,
-                                &generation,
-                                &warm,
-                                &compaction_state,
-                                degradation_monitor::RECOVERY_INSTRUCTIONS.into(),
-                            )
-                            .await
-                            {
-                                Ok(result) => degradation_monitor::RecoveryResult {
-                                    applied: result
-                                        == speculative::SpeculativeCompactionResult::Applied,
-                                    reason: if result
-                                        == speculative::SpeculativeCompactionResult::Failed
-                                    {
-                                        "failed"
-                                    } else {
-                                        "rejected"
-                                    }
-                                    .into(),
-                                },
-                                Err(_) => degradation_monitor::RecoveryResult {
-                                    applied: false,
-                                    reason: "failed".into(),
-                                },
-                            };
-                            if degradation_monitor::should_notify_recovery(&result) {
-                                context.ui.notify(
-                                    degradation_monitor::RECOVERY_NOTIFICATION,
-                                    maho_ext_api::NotificationType::Warning,
+                            let context = context.clone();
+                            tokio::spawn(async move {
+                                let recovery = extension_wiring::apply_live_blocking_compaction(
+                                    &live_api,
+                                    &context,
+                                    &generation,
+                                    &warm,
+                                    &compaction_state,
+                                    degradation_monitor::RECOVERY_INSTRUCTIONS.into(),
                                 );
-                            }
+                                let result = match recovery.await {
+                                    Ok(result) => degradation_monitor::RecoveryResult {
+                                        applied: result
+                                            == speculative::SpeculativeCompactionResult::Applied,
+                                        reason: if result
+                                            == speculative::SpeculativeCompactionResult::Failed
+                                        {
+                                            "failed"
+                                        } else {
+                                            "rejected"
+                                        }
+                                        .into(),
+                                    },
+                                    Err(_) => degradation_monitor::RecoveryResult {
+                                        applied: false,
+                                        reason: "failed".into(),
+                                    },
+                                };
+                                if degradation_monitor::should_notify_recovery(&result) {
+                                    context.ui.notify(
+                                        degradation_monitor::RECOVERY_NOTIFICATION,
+                                        maho_ext_api::NotificationType::Warning,
+                                    );
+                                }
+                            });
                         }
                         Ok(maho_ext_api::EventResult::None)
                     })

@@ -6046,23 +6046,30 @@ async fn rejected_extension_compaction_ends_its_feedback_operation() {
         })
         .unwrap();
     let admission = session.prompt_admission.lock().await;
-    let result = actions
-        .apply_compaction(
-            maho_ext_api::CompactionResult {
-                summary: "summary".into(),
-                first_kept_entry_id: String::new(),
-                tokens_before: 100,
-                details: None,
-            },
-            maho_ext_api::ApplyCompactionOptions {
-                reason: maho_ext_api::CompactionReason::Extension,
-                expected_revision: None,
-                expected_warm_anchor: None,
-                signal: Some(signal),
-            },
+    // Inside an agent-event handler the run it would wait for awaits the handler, so it cannot wait.
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let (subscription, event_signal) = ExtensionEventSignalSubscription::new(controller.signal());
+    let result = EXTENSION_EVENT_SIGNAL
+        .scope(
+            event_signal,
+            actions.apply_compaction(
+                maho_ext_api::CompactionResult {
+                    summary: "summary".into(),
+                    first_kept_entry_id: String::new(),
+                    tokens_before: 100,
+                    details: None,
+                },
+                maho_ext_api::ApplyCompactionOptions {
+                    reason: maho_ext_api::CompactionReason::Extension,
+                    expected_revision: None,
+                    expected_warm_anchor: None,
+                    signal: Some(signal),
+                },
+            ),
         )
         .await
         .unwrap();
+    drop(subscription);
     drop(admission);
     assert_eq!(result, maho_ext_api::ApplyCompactionResult::Rejected);
     assert_eq!(
@@ -20364,4 +20371,157 @@ fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
     }
     // Both answers occur with a parked wake, so the comparison is not vacuous.
     assert!(outcomes.contains(&(1, true)) && outcomes.contains(&(1, false)));
+}
+
+#[tokio::test]
+async fn stop_then_typed_prompt_tells_extensions_the_hold_resumed() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "after stop",
+            Default::default(),
+        )],
+        0,
+    );
+    let (changes_tx, mut changes) = tokio::sync::mpsc::unbounded_channel::<(String, u64)>();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:hold-changed>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::SessionHoldChanged,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::SessionHoldChanged {
+                change, pause_seq, ..
+            } = event
+            {
+                let _ = changes_tx.send((change.clone(), *pause_seq));
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    session.stop().await;
+    let (change, paused_seq) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+            .await
+            .expect("stop announces the pause")
+            .expect("channel open");
+    assert_eq!(change, "paused");
+
+    // The typed prompt releases the Stop hold through the input release, not resume_session.
+    session
+        .prompt("carry on", PromptOptions::default())
+        .await
+        .expect("prompt after stop");
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), changes.recv())
+        .await
+        .expect("the input release announces the resume (maho-task/workpool release held work)")
+        .expect("channel open");
+    assert_eq!(resumed, ("resumed".to_owned(), paused_seq));
+    assert!(!lock(&session.engine_turn_hold).held());
+    session.dispose().await;
+}
+
+#[tokio::test]
+async fn busy_extension_compaction_waits_for_admission_and_applies() {
+    use maho_ext_api::ExtensionContextActions;
+    let session = test_session();
+    session.agent.set_model(test_model());
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":0}))
+    });
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let signal = actions
+        .begin_compaction(maho_ext_api::BeginCompactionOptions {
+            reason: maho_ext_api::CompactionReason::Extension,
+        })
+        .expect("feedback");
+    let admission = session.prompt_admission.lock().await;
+    let mut apply = actions.apply_compaction(
+        maho_ext_api::CompactionResult {
+            summary: "digest".to_owned(),
+            first_kept_entry_id: retained["id"].as_str().expect("retained").to_owned(),
+            tokens_before: 100,
+            details: None,
+        },
+        maho_ext_api::ApplyCompactionOptions {
+            reason: maho_ext_api::CompactionReason::Extension,
+            expected_revision: Some(session.message_revision()),
+            expected_warm_anchor: None,
+            signal: Some(signal),
+        },
+    );
+    // Admission is held elsewhere: the finished summary waits instead of being rejected as busy.
+    assert!(futures::poll!(&mut apply).is_pending());
+    drop(admission);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), apply)
+        .await
+        .expect("applies once admission frees")
+        .expect("application result");
+    assert_eq!(result, maho_ext_api::ApplyCompactionResult::Applied);
+    assert!(!session.is_compacting());
+    assert_eq!(
+        session.with_session_manager(|manager| {
+            manager.entries().last().expect("compaction")["type"].clone()
+        }),
+        "compaction"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_offloaded_hydrate_leaves_the_transcript_marked_tokenized() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "h".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    assert!(session.runtime_messages_tokenized.load(Ordering::SeqCst));
+
+    // A prep abort drops the hydrate while its blocking pass waits on the session manager.
+    let mut hydrate = Box::pin(session.hydrate_runtime_messages_for_run_offloaded());
+    let polled = session.with_session_manager(|_| {
+        hydrate
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    });
+    assert!(polled.is_pending());
+    drop(hydrate);
+
+    assert!(
+        session.runtime_messages_tokenized.load(Ordering::SeqCst),
+        "the transcript still holds tokens, so the next run must hydrate it"
+    );
+    assert_eq!(
+        user_message_text(&hydrate_for_the_next_run(&session)[0]),
+        large
+    );
+}
+
+#[test]
+fn a_token_whose_blob_and_session_file_are_gone_hydrates_as_lost_text() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let large = "g".repeat(40 * 1024);
+    let session = session_with_a_spilled_transcript(&dir, &large);
+    session.release_idle_runtime_messages();
+    let blobs = session
+        .with_session_manager(|manager| manager.resident_store().resolved_blobs_dir())
+        .expect("blobs dir");
+    std::fs::remove_dir_all(&blobs).expect("remove blobs");
+
+    let hydrated = hydrate_for_the_next_run(&session);
+    assert_eq!(
+        user_message_text(&hydrated[0]),
+        crate::session_resident_store::LOST_RESIDENT_TEXT
+    );
+    assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
 }

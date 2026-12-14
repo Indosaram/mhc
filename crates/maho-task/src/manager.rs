@@ -4,7 +4,7 @@
 //! `parallel.ts` semaphore + `restore.ts` follow-up turns), adapted to process children.
 use crate::agents::AgentDefinition;
 use crate::credentials::{CredentialFailure, annotate, classify, split_model};
-use crate::ids::{IdAllocator, name_from_task};
+use crate::ids::{IdAllocator, name_from_task, unknown_task};
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
@@ -385,11 +385,9 @@ impl TaskManager {
     ) -> Result<(TaskRecord, T), String> {
         let (record, value) = {
             let _io = lock(&self.io);
-            let mut record = self
-                .options
-                .state
-                .load(id)
-                .ok_or_else(|| format!("Unknown task \"{id}\""))?;
+            let Some(mut record) = self.options.state.load(id) else {
+                return Err(unknown_task(id));
+            };
             let value = change(&mut record);
             self.options
                 .state
@@ -834,7 +832,7 @@ impl TaskManager {
     ) -> Result<TaskRecord, String> {
         let _io = lock(&self.io);
         let Some(mut record) = self.options.state.load(id) else {
-            return Err(format!("Unknown task \"{id}\""));
+            return Err(unknown_task(id));
         };
         reconcile(&mut record, self.is_live(id));
         if record.status.is_active() {
@@ -1496,7 +1494,7 @@ impl TaskManager {
             return format!("Cancelling task {id}");
         }
         let Some(record) = self.options.state.load(id) else {
-            return format!("Unknown task \"{id}\"");
+            return unknown_task(id);
         };
         if !record.status.is_active() {
             return format!("Task {id} is already {}", record.status.as_str());

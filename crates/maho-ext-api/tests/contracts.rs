@@ -345,6 +345,37 @@ fn captured_api_event_bus_rejects_access_after_runtime_replacement() {
         .is_err()
     );
 }
+
+/// The stale guard is the intended cancellation of a retired runtime's work, so it keeps panicking;
+/// the report must point at the call that outlived its runtime, not at the guard inside this crate.
+#[test]
+fn a_stale_bus_panic_is_reported_at_the_offending_caller() {
+    let runtime = ExtensionRuntime::default();
+    let api = api(runtime.clone());
+    let captured = api.events.clone();
+    runtime.invalidate("replacement");
+    let reported: Arc<Mutex<Option<String>>> = Arc::default();
+    let sink = Arc::clone(&reported);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().is::<ExtensionFailure>() {
+            *sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                info.location().map(|location| location.file().to_owned());
+        }
+    }));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        captured.emit("late", &JsonValue::Null)
+    }));
+    std::panic::set_hook(previous);
+    assert!(outcome.is_err());
+    let file = reported
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    assert!(file.is_some_and(|file| file.ends_with("contracts.rs")));
+}
 #[derive(Default)]
 struct Providers(Mutex<Vec<String>>);
 impl ExtensionProviderActions for Providers {

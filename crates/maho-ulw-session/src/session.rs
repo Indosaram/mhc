@@ -221,9 +221,24 @@ struct RunSeen {
 }
 
 impl RunCompletion {
-    /// Returns `ulw-loop:<createdAt>` when this read is the first complete sighting of a run seen
-    /// incomplete earlier in this process.
-    pub fn observe(&self, read: &PlanRead) -> Option<String> {
+    /// Offers `report` `ulw-loop:<createdAt>` when this read shows a run seen incomplete earlier in
+    /// this process complete, and keeps offering it on later reads until `report` returns true (the
+    /// lifecycle recorded it): a report that fails is retried, not lost.
+    pub fn observe(&self, read: &PlanRead, report: impl FnOnce(&str) -> bool) {
+        let Some(created) = self.unreported(read) else {
+            return;
+        };
+        if report(&format!("ulw-loop:{created}")) {
+            let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, reported)) = seen.runs.get_mut(&created) {
+                *reported = true;
+            }
+        }
+    }
+
+    /// The `createdAt` of a run this read shows complete after it was seen incomplete, until its
+    /// completion is reported.
+    fn unreported(&self, read: &PlanRead) -> Option<String> {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         let plan = match read {
             PlanRead::Plan(plan) => plan,
@@ -248,11 +263,7 @@ impl RunCompletion {
             *open = true;
             return None;
         }
-        if *open && !*reported {
-            *reported = true;
-            return Some(format!("ulw-loop:{created}"));
-        }
-        None
+        (*open && !*reported).then_some(created)
     }
 }
 
@@ -393,14 +404,17 @@ impl UlwLoopExtension {
             return RunState::default();
         };
         let read = read_plan(&ctx.cwd, &session);
-        if let Some(run_id) = self.completion.observe(&read)
-            && let Err(error) = lifecycle.mark_run_completed(&run_id)
-        {
-            log_warn(
-                ctx,
-                &format!("ulw-loop: could not report {run_id} as completed: {error:?}"),
-            );
-        }
+        self.completion
+            .observe(&read, |run_id| match lifecycle.mark_run_completed(run_id) {
+                Ok(()) => true,
+                Err(error) => {
+                    log_warn(
+                        ctx,
+                        &format!("ulw-loop: could not report {run_id} as completed: {error:?}"),
+                    );
+                    false
+                }
+            });
         let run = RunState::from_read(&read);
         let stamp = (
             modified(&dir.join("goals.json")),

@@ -41,6 +41,8 @@ pub struct BackgroundSessionStart {
     pub command: String,
     pub started_at_ms: f64,
     pub auto_reap_minutes: Option<u64>,
+    /// A foreground command that auto-detached, not an explicit `run_in_background` launch.
+    pub auto_detached: bool,
 }
 
 pub fn background_start(
@@ -49,12 +51,14 @@ pub fn background_start(
     auto_reap_minutes: Option<f64>,
     configured_minutes: Option<u64>,
     started_at_ms: f64,
+    auto_detached: bool,
 ) -> BackgroundSessionStart {
     BackgroundSessionStart {
         description: description.unwrap_or(command).to_owned(),
         command: command.to_owned(),
         started_at_ms,
         auto_reap_minutes: resolve_auto_reap_minutes(auto_reap_minutes, configured_minutes),
+        auto_detached,
     }
 }
 
@@ -99,6 +103,7 @@ pub fn track_background_session(
             start.started_at_ms,
             Some(&start.command),
             start.auto_reap_minutes,
+            start.auto_detached,
         );
     }
     let minutes = start.auto_reap_minutes;
@@ -143,6 +148,7 @@ fn track_background_session_with_clock(
             start.started_at_ms,
             Some(&start.command),
             start.auto_reap_minutes,
+            start.auto_detached,
         );
     }
     let minutes = start.auto_reap_minutes;
@@ -319,7 +325,7 @@ mod tests {
         assert_eq!(resolve_auto_reap_minutes(Some(-2.0), Some(15)), None);
         assert_eq!(resolve_auto_reap_minutes(Some(3.9), Some(15)), Some(3));
         assert_eq!(resolve_auto_reap_minutes(Some(f64::NAN), Some(15)), None);
-        let started = background_start("sleep 60", None, Some(2.0), Some(10), 1_000.0);
+        let started = background_start("sleep 60", None, Some(2.0), Some(10), 1_000.0, false);
         assert_eq!(started.description, "sleep 60");
         assert_eq!(started.auto_reap_minutes, Some(2));
     }
@@ -341,7 +347,7 @@ mod tests {
         {
             let mut mgr = manager.lock().expect("manager");
             let runtime = mgr.get(&id).expect("runtime");
-            let start = background_start("sleep 60", Some("sleeper"), Some(2.0), None, 0.0);
+            let start = background_start("sleep 60", Some("sleeper"), Some(2.0), None, 0.0, false);
             track_background_session_with_clock(
                 &ctx,
                 Arc::clone(&manager),
@@ -382,7 +388,7 @@ mod tests {
         let runtime =
             TerminalRuntimeSession::start("sleep 60", crate::shared::test_sh_options("sleep 60"))
                 .expect("spawn");
-        let start = background_start("sleep 60", Some("orphan"), Some(1.0), None, 0.0);
+        let start = background_start("sleep 60", Some("orphan"), Some(1.0), None, 0.0, false);
         track_background_session_with_clock(
             &ctx,
             Arc::clone(&manager),

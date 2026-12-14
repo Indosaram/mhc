@@ -350,6 +350,7 @@ pub async fn execute_configured_bash_with_context(
                 auto_reap_minutes,
                 settings.background_auto_reap_minutes,
                 started_at_ms,
+                false,
             );
             super::background_auto_reap::track_background_session(
                 ctx,
@@ -632,6 +633,7 @@ pub async fn execute_configured_bash_with_context(
             auto_reap_minutes,
             settings.background_auto_reap_minutes,
             started_at,
+            true,
         );
         super::background_auto_reap::track_background_session(
             ctx,

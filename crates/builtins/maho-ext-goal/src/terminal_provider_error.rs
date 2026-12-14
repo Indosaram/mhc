@@ -93,9 +93,25 @@ pub fn did_terminal_provider_error_end_turn(event: &AgentEndEvent) -> bool {
                 && event.abort_source != Some(AbortSource::User)
     })
 }
+/// The turn ended in a provider error, terminal or about to be retried by the core.
+pub fn did_provider_error_end_turn(event: &AgentEndEvent) -> bool {
+    event.will_retry
+        || last_assistant_message(&event.messages)
+            .is_some_and(|message| message.stop_reason == StopReason::Error)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retried_and_terminal_errors_are_provider_error_turns() {
+        let terminal = event(StopReason::Error, "faux", "failure", "");
+        assert!(did_provider_error_end_turn(&terminal));
+        let mut retried = event(StopReason::Error, "faux", "failure", "");
+        retried.will_retry = true;
+        assert!(did_provider_error_end_turn(&retried));
+        let clean = event(StopReason::Stop, "faux", "", "done");
+        assert!(!did_provider_error_end_turn(&clean));
+    }
     fn event(stop_reason: StopReason, api: &str, error: &str, text: &str) -> AgentEndEvent {
         let message: maho_agent::types::AgentMessage = serde_json::from_value(serde_json::json!({"role":"assistant","content":[{"type":"text","text":text}],"api":api,"provider":"faux","model":"faux","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":stop_reason,"errorMessage":error,"timestamp":0})).unwrap();
         AgentEndEvent {

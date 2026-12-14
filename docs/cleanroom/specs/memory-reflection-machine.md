@@ -57,8 +57,9 @@ That is intentional: the run fetches those from disk.
 
 ## Completion
 
-`complete_transition` refuses an unknown `run_id`. `Merged` and `NoChanges` are success; everything else leaves the
-journals untouched so the work is retried.
+`complete_transition` takes the caller's clock as `now_millis` (the transition stays a pure function of its inputs)
+and refuses an unknown `run_id`. `Merged` and `NoChanges` are success; everything else leaves the journals
+untouched so the work is retried.
 
 On success:
 
@@ -70,5 +71,8 @@ On success:
   cursor rather than decremented.
 
 Then the pending run is checked against the **updated** journals: it launches only while its trigger is still
-satisfied. Manual and dream always do; compaction needs a still-pending conversation; step-count needs the
-threshold still met. A dropped pending run leaves both slots empty.
+satisfied. Manual always does, and so does a dream a person asked for; compaction needs a still-pending
+conversation; step-count needs the threshold still met. An automatic run (compaction, step-count, and a dream of
+idle, shutdown or pressure origin) also has to be eligible at `now_millis`: at least one of its conversations must
+not be backing off after failed runs (`cursor::backing_off`; a dream counts a conversation with no journal as
+eligible). A dropped pending run leaves both slots empty.

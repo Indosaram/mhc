@@ -7,6 +7,9 @@
 
 use serde::Serialize;
 
+use crate::failure_backoff::{PARK_AT_STREAK, delay_for};
+use crate::time_format::{format_millis_or_empty, parse_millis};
+
 /// Marks which step-counting rule produced a stored state.
 ///
 /// Bumped because the rule changed: an older value means the counters were computed by the previous
@@ -260,6 +263,45 @@ pub fn finalize_cursor(
     updated.reflected_completed_steps = count_completed_steps(&entries[..end_line]);
     updated.last_reflection_succeeded_at = Some(succeeded_at.to_owned());
     derive_state(&updated, entries)
+}
+
+/// Count a run that did not land its work against the conversation, and set when the next automatic run
+/// may start.
+///
+/// The wait follows the facts lane's schedule ([`crate::failure_backoff`]): a run that timed out or
+/// conflicted is most often stopped by something a retry seconds later meets again, and launching it at
+/// once is what kept one conversation's reflection timing out back to back for days. At
+/// [`PARK_AT_STREAK`] the conversation is parked: no automatic run starts until a manual run succeeds,
+/// which zeroes the streak.
+pub fn record_failure(
+    state: &ReflectionTranscriptState,
+    now_millis: i64,
+) -> ReflectionTranscriptState {
+    let streak = state.consecutive_failures.unwrap_or(0).saturating_add(1);
+    let mut updated = state.clone();
+    updated.consecutive_failures = Some(streak);
+    updated.next_eligible_at = (streak < PARK_AT_STREAK)
+        .then(|| format_millis_or_empty(now_millis.saturating_add(delay_for(streak))));
+    updated
+}
+
+/// Whether failed runs hold automatic reflection of this conversation back at `now_millis`.
+///
+/// A failure streak with no readable retry time counts as waiting, as in the facts lane: a corrupt
+/// timestamp must not turn a deliberate wait into an immediate relaunch.
+pub fn backing_off(state: &ReflectionTranscriptState, now_millis: i64) -> bool {
+    let streak = state.consecutive_failures.unwrap_or(0);
+    if streak == 0 {
+        return false;
+    }
+    if streak >= PARK_AT_STREAK {
+        return true;
+    }
+    state
+        .next_eligible_at
+        .as_deref()
+        .and_then(parse_millis)
+        .is_none_or(|next| now_millis < next)
 }
 
 pub fn initial_reflection_state() -> ReflectionTranscriptState {
@@ -571,6 +613,53 @@ mod tests {
     fn parsing_ignores_an_empty_message_id() {
         let parsed = parse_state(r#"{"reflected_through_message_id":""}"#).expect("parses");
         assert_eq!(parsed.reflected_through_message_id, None);
+    }
+
+    #[test]
+    fn failures_wait_longer_each_time_and_park_at_the_streak() {
+        let now = parse_millis("2026-11-10T00:00:00.000Z").expect("now");
+        let mut state = initial_reflection_state();
+        assert!(!backing_off(&state, now));
+        state = record_failure(&state, now);
+        assert_eq!(state.consecutive_failures, Some(1));
+        assert_eq!(
+            state.next_eligible_at.as_deref(),
+            Some("2026-11-10T00:01:00.000Z")
+        );
+        assert!(backing_off(&state, now));
+        assert!(!backing_off(&state, now + 60_000));
+        state = record_failure(&state, now);
+        assert_eq!(
+            state.next_eligible_at.as_deref(),
+            Some("2026-11-10T00:05:00.000Z")
+        );
+        for _ in 2..PARK_AT_STREAK {
+            state = record_failure(&state, now);
+        }
+        assert_eq!(state.consecutive_failures, Some(PARK_AT_STREAK));
+        assert_eq!(state.next_eligible_at, None);
+        assert!(backing_off(&state, now + 365 * 86_400_000));
+    }
+
+    #[test]
+    fn a_success_after_failures_lifts_the_wait() {
+        let entries = vec![assistant("m1", "one")];
+        let now = parse_millis("2026-11-10T00:00:00.000Z").expect("now");
+        let mut state = initial_reflection_state();
+        for _ in 0..PARK_AT_STREAK {
+            state = record_failure(&state, now);
+        }
+        let snapshot = capture_cursor_snapshot(&entries, &state).expect("captures");
+        let after = finalize_cursor(&state, &entries, &snapshot, true, "then");
+        assert!(!backing_off(&after, now));
+    }
+
+    #[test]
+    fn a_failure_streak_with_an_unreadable_retry_time_still_waits() {
+        let mut state = initial_reflection_state();
+        state.consecutive_failures = Some(1);
+        state.next_eligible_at = Some("not a time".to_owned());
+        assert!(backing_off(&state, i64::MAX));
     }
 
     #[test]

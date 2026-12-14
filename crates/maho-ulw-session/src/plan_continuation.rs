@@ -9,13 +9,15 @@ use crate::boulder::{
 use crate::checklist::Checklist;
 use crate::log_info;
 use maho_ext_api::{
-    CustomMessage, DeliverAs, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext,
-    ExtensionEvent, ExtensionHandler, ExtensionRuntime, FlagType, InputEventResult, InputSource,
-    LifecycleApi, SendMessageOptions, ToolContent,
+    BusSubscription, CustomMessage, DeliverAs, EventBus, EventKind, EventResult, Extension,
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionHandler, ExtensionRuntime, FlagType,
+    InputEventResult, InputSource, LifecycleApi, SendMessageOptions, ToolContent,
 };
+use maho_ext_goal::channel_state_subscriptions::subscribe_goal_channel_state;
+use maho_ext_goal::continuation::continuation_turn_used_tools;
 use maho_ultrawork::switches::component_disabled;
 use maho_ultrawork::turn_outcome::{TurnPayload, check_turn_outcome};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -37,6 +39,12 @@ pub enum PlanSkip {
     NoSession,
     NothingContinuable,
     RetryBudgetSpent,
+    /// The plan is unchanged and background work is live: its result wakes the session, so
+    /// repeating the prompt only costs a turn.
+    UnchangedWhileWaiting,
+    /// The plan is unchanged and the turn that just ended called no tool: it had nothing to act
+    /// on, and the same prompt gets the same answer.
+    UnchangedAfterIdleTurn,
 }
 
 impl PlanSkip {
@@ -47,6 +55,8 @@ impl PlanSkip {
             Self::NoSession => "no-session-id",
             Self::NothingContinuable => "no-open-plan",
             Self::RetryBudgetSpent => "unchanged-plan-retries-spent",
+            Self::UnchangedWhileWaiting => "unchanged-plan-waiting",
+            Self::UnchangedAfterIdleTurn => "unchanged-plan-idle-turn",
         }
     }
 }
@@ -63,12 +73,44 @@ struct PlanSessionState {
     last_signature: Option<String>,
     retries: u32,
     turn: Option<TurnPayload>,
+    /// Whether the recorded turn called any tool.
+    turn_used_tools: bool,
 }
 
 #[derive(Default)]
 struct WorkSeen {
     open: bool,
     reported: bool,
+}
+
+/// The live count each wake source (task children, terminal monitors, a pending question) last
+/// published on the session's event bus.
+#[derive(Clone, Default)]
+struct LiveWork(Arc<Mutex<BTreeMap<String, f64>>>);
+
+impl LiveWork {
+    /// Follows the sources published on `events` until the returned subscriptions drop.
+    fn follow(&self, events: &EventBus) -> Vec<BusSubscription> {
+        let counts = Arc::clone(&self.0);
+        subscribe_goal_channel_state(
+            events,
+            Arc::new(move |source, count, _| {
+                counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(source.to_owned(), count);
+            }),
+            Arc::new(|_, _| {}),
+        )
+    }
+
+    fn is_live(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .any(|count| *count > 0.0)
+    }
 }
 
 /// Per-process plan continuation state, keyed by session id (works are tracked per session too, so
@@ -167,14 +209,19 @@ impl PlanContinuation {
         });
     }
 
-    /// Records the finished turn (from `agent_end`).
-    pub fn record_turn(&self, session: &str, turn: TurnPayload) {
-        self.with_session(session, |state| state.turn = Some(turn));
+    /// Records the finished turn (from `agent_end`) and whether it called any tool.
+    pub fn record_turn(&self, session: &str, turn: TurnPayload, used_tools: bool) {
+        self.with_session(session, |state| {
+            state.turn = Some(turn);
+            state.turn_used_tools = used_tools;
+        });
     }
 
-    /// Decides whether the settled turn is followed by a plan continuation.
-    pub fn on_settled(&self, cwd: &Path, session: &str) -> PlanDecision {
-        let turn = self.with_session(session, |state| state.turn.take());
+    /// Decides whether the settled turn is followed by a plan continuation. `background_live` is
+    /// true while task children, monitors or a pending question can still wake the session.
+    pub fn on_settled(&self, cwd: &Path, session: &str, background_live: bool) -> PlanDecision {
+        let (turn, used_tools) =
+            self.with_session(session, |state| (state.turn.take(), state.turn_used_tools));
         if turn
             .as_ref()
             .is_none_or(|turn| check_turn_outcome(turn).is_err())
@@ -205,8 +252,16 @@ impl PlanContinuation {
         );
         let allowed = self.with_session(session, |state| {
             if state.last_signature.as_deref() == Some(signature.as_str()) {
+                // Repeating the prompt for an unchanged plan can only help when the turn it
+                // started did work and nothing running will wake the session on its own.
+                if background_live {
+                    return Err(PlanSkip::UnchangedWhileWaiting);
+                }
+                if !used_tools {
+                    return Err(PlanSkip::UnchangedAfterIdleTurn);
+                }
                 if state.retries >= SAME_STATE_RETRIES {
-                    return false;
+                    return Err(PlanSkip::RetryBudgetSpent);
                 }
                 state.retries += 1;
             } else {
@@ -214,10 +269,10 @@ impl PlanContinuation {
                 state.retries = 0;
             }
             state.consecutive += 1;
-            true
+            Ok(())
         });
-        if !allowed {
-            return PlanDecision::Skip(PlanSkip::RetryBudgetSpent);
+        if let Err(skip) = allowed {
+            return PlanDecision::Skip(skip);
         }
         PlanDecision::Continue(continuation_text(&work, &checklist, cwd, session))
     }
@@ -247,25 +302,41 @@ impl PlanContinuation {
                 .contains_key(session)
     }
 
-    /// Returns the run id to report when this session's work just turned `completed`.
-    pub fn observe_completion(&self, cwd: &Path, session: &str) -> Option<String> {
+    /// Offers `report` the run id of this session's work once it turned `completed` after being
+    /// seen open, and keeps offering it on later calls until `report` returns true (the lifecycle
+    /// recorded it): a report that fails is retried, not lost.
+    pub fn observe_completion(&self, cwd: &Path, session: &str, report: impl FnOnce(&str) -> bool) {
         let BoulderRead::Work(work) = read_work(cwd, session) else {
-            return None;
+            return;
         };
+        let run_id = {
+            let mut all = self.works.lock().unwrap_or_else(PoisonError::into_inner);
+            let works = all.entry(session.to_owned()).or_default();
+            let first_sight = !works.contains_key(&work.work_id);
+            let seen = works.entry(work.work_id.clone()).or_default();
+            match work.status.as_deref() {
+                Some("active" | "paused") => {
+                    seen.open = true;
+                    None
+                }
+                Some("completed") if !first_sight && seen.open && !seen.reported => {
+                    Some(format!("ulw-execute:{}", work.work_id))
+                }
+                _ => None,
+            }
+        };
+        let Some(run_id) = run_id else {
+            return;
+        };
+        if !report(&run_id) {
+            return;
+        }
         let mut all = self.works.lock().unwrap_or_else(PoisonError::into_inner);
-        let works = all.entry(session.to_owned()).or_default();
-        let first_sight = !works.contains_key(&work.work_id);
-        let seen = works.entry(work.work_id.clone()).or_default();
-        match work.status.as_deref() {
-            Some("active" | "paused") => {
-                seen.open = true;
-                None
-            }
-            Some("completed") if !first_sight && seen.open && !seen.reported => {
-                seen.reported = true;
-                Some(format!("ulw-execute:{}", work.work_id))
-            }
-            _ => None,
+        if let Some(seen) = all
+            .get_mut(session)
+            .and_then(|works| works.get_mut(&work.work_id))
+        {
+            seen.reported = true;
         }
     }
 }
@@ -286,14 +357,17 @@ fn session_of(ctx: &ExtensionContext) -> String {
     ctx.session_manager.session_id().to_owned()
 }
 
-fn report_completion(lifecycle: &dyn LifecycleApi, ctx: &ExtensionContext, run_id: Option<String>) {
-    if let Some(run_id) = run_id
-        && let Err(error) = lifecycle.mark_run_completed(&run_id)
-    {
-        crate::log_warn(
-            ctx,
-            &format!("ulw-execute: could not report {run_id} as completed: {error:?}"),
-        );
+/// Reports `run_id` through the lifecycle; true when it was recorded.
+fn report_completion(lifecycle: &dyn LifecycleApi, ctx: &ExtensionContext, run_id: &str) -> bool {
+    match lifecycle.mark_run_completed(run_id) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::log_warn(
+                ctx,
+                &format!("ulw-execute: could not report {run_id} as completed: {error:?}"),
+            );
+            false
+        }
     }
 }
 
@@ -326,11 +400,9 @@ impl Extension for PlanContinuationExtension {
                 }
                 let session = session_of(ctx);
                 state.on_user_input(&session);
-                report_completion(
-                    life.as_ref(),
-                    ctx,
-                    state.observe_completion(&ctx.cwd, &session),
-                );
+                state.observe_completion(&ctx.cwd, &session, |run_id| {
+                    report_completion(life.as_ref(), ctx, run_id)
+                });
                 if input.streaming_behavior.is_some() && has_continuable_work(&ctx.cwd, &session) {
                     return Ok(EventResult::Input(InputEventResult::Transform {
                         text: format!("{}\n\n{}", input.text, steering_reminder()),
@@ -354,7 +426,8 @@ impl Extension for PlanContinuationExtension {
                 } = event
                 {
                     let turn = TurnPayload::from_agent_end(messages, *aborted, *will_retry);
-                    state.record_turn(&session_of(ctx), turn);
+                    let used_tools = continuation_turn_used_tools(messages);
+                    state.record_turn(&session_of(ctx), turn, used_tools);
                 }
                 Ok(EventResult::None)
             })
@@ -363,24 +436,27 @@ impl Extension for PlanContinuationExtension {
 
         let (state, disabled, life) = (self.state.clone(), off, lifecycle);
         let sender = crate::sender(api);
+        let live = LiveWork::default();
+        let subscriptions = live.follow(&api.events);
         let on_settled: ExtensionHandler = Arc::new(move |event, ctx| {
-            let (state, disabled, life, sender) = (
+            // The subscriptions follow the session's wake sources for as long as this handler lives.
+            let _following = &subscriptions;
+            let (state, disabled, life, sender, live) = (
                 state.clone(),
                 Arc::clone(&disabled),
                 Arc::clone(&life),
                 Arc::clone(&sender),
+                live.clone(),
             );
             Box::pin(async move {
                 if !matches!(event, ExtensionEvent::AgentSettled) || disabled() {
                     return Ok(EventResult::None);
                 }
                 let session = session_of(ctx);
-                report_completion(
-                    life.as_ref(),
-                    ctx,
-                    state.observe_completion(&ctx.cwd, &session),
-                );
-                match state.on_settled(&ctx.cwd, &session) {
+                state.observe_completion(&ctx.cwd, &session, |run_id| {
+                    report_completion(life.as_ref(), ctx, run_id)
+                });
+                match state.on_settled(&ctx.cwd, &session, live.is_live()) {
                     PlanDecision::Skip(reason) => {
                         log_info(
                             ctx,

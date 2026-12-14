@@ -611,6 +611,7 @@ mod tests {
                 "signature",
                 Some(&goal.id),
                 true,
+                true,
             )
             .await
             .unwrap()

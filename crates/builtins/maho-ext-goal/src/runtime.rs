@@ -355,13 +355,23 @@ impl GoalRuntime {
                 let route =
                     crate::agent_end_continuation::goal_agent_end_route(goal.as_ref(), &ended);
                 if route == crate::agent_end_continuation::GoalAgentEndRoute::AgentEnd {
+                    // A turn the provider refused was not the model choosing to skip tools, and
+                    // the provider has not recovered (senpi#3975).
+                    // SAFETY-DIVERGENCE(goal/monitor-continuation.ts): upstream `afterAgentEnd`
+                    // resets the provider backoff on every end, including the core-retried error
+                    // ends of an outage, so each recovery restarts at the immediate first retry;
+                    // mhc keeps the backoff until a turn ends without a provider error.
+                    let provider_error =
+                        crate::terminal_provider_error::did_provider_error_end_turn(&ended);
                     let mut monitor = self
                         .monitor
                         .lock()
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
                     monitor.sync_goal(goal.as_ref());
                     monitor.reset_length_recovery_after_clean_stop(goal.as_ref(), messages);
-                    monitor.reset_provider_retry_backoff();
+                    if !provider_error {
+                        monitor.reset_provider_retry_backoff();
+                    }
                     monitor.last_turn_progress = (false, false);
                     if let Some(goal) = goal
                         .as_ref()
@@ -378,7 +388,9 @@ impl GoalRuntime {
                             &crate::lifecycle_helpers::last_assistant_text(messages),
                             used_tools,
                         );
-                        monitor.record_toolless_continuation_turn(&goal.id, used_tools);
+                        if !provider_error {
+                            monitor.record_toolless_continuation_turn(&goal.id, used_tools);
+                        }
                         let tool_effect = monitor.record_tool_effect(messages);
                         monitor.last_turn_progress = (tool_effect, human_input);
                     }
@@ -1073,8 +1085,68 @@ mod tests {
             }
             assert!(monitor.after_agent_settled(2000.0).is_none());
             assert!(monitor.recent_normalized_output_hashes.is_empty());
-            assert_eq!(monitor.toolless_continuation_streak, u64::from(will_retry));
+            assert_eq!(monitor.toolless_continuation_streak, 0);
         }
+    }
+    #[tokio::test]
+    async fn provider_error_turns_keep_backoff_growing_and_skip_toolless_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let runtime = GoalRuntime::new(Arc::new(move |_| stored.clone()), Arc::new(|| 2000.0));
+        let context = crate::test_context::context();
+        let mut assistant =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        assistant.stop_reason = maho_ai::types::StopReason::Error;
+        assistant.error_message = Some("transport error: connection closed".into());
+        let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            std::sync::Arc::new(assistant),
+        ));
+        let error_end = |will_retry| ExtensionEvent::AgentEnd {
+            messages: vec![message.clone()],
+            aborted: Some(false),
+            abort_source: None,
+            will_retry: Some(will_retry),
+        };
+        // Each outage cycle: the core retries once, then the turn ends in a terminal error.
+        for will_retry in [true, false] {
+            runtime
+                .event(&error_end(will_retry), &context)
+                .await
+                .unwrap();
+        }
+        {
+            let mut monitor = runtime.monitor.lock().unwrap();
+            let (path, _) = monitor.after_agent_settled(2000.0).unwrap();
+            assert_eq!(
+                path,
+                crate::continuation::GoalContinuationPath::ProviderRecovery
+            );
+        }
+        for will_retry in [true, false] {
+            runtime
+                .event(&error_end(will_retry), &context)
+                .await
+                .unwrap();
+        }
+        let mut monitor = runtime.monitor.lock().unwrap();
+        assert!(monitor.after_agent_settled(2000.0).is_none());
+        let timer = monitor.armed_timer.unwrap();
+        assert_eq!(
+            timer.kind,
+            crate::wait_progress::GoalWaitKind::ProviderRetry
+        );
+        assert_eq!(
+            timer.due_at_ms,
+            2000.0 + crate::provider_retry::PROVIDER_RETRY_BASE_MS as f64
+        );
+        assert_eq!(monitor.toolless_continuation_streak, 0);
     }
     #[tokio::test]
     async fn agent_end_clean_stop_clears_runtime_length_recovery() {

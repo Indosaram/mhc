@@ -4,6 +4,7 @@ use crate::{
     protocol::*,
     watch_engine::{NativeWatchEngine, WatchClock},
 };
+use maho_core::stale_extension_containment::is_stale_extension_context_error;
 use maho_ext_api::{
     EventBus, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionFailure,
     ExtensionMode, NotificationType,
@@ -739,17 +740,18 @@ async fn flush(
             }
             state.veto.defer(veto.reason.as_deref())
         };
+        // A veto that lasts is noticed and logged once per reason, not on every recheck.
         if let Some(notice) = notice {
             ctx.ui.notify(&notice, NotificationType::Info);
+            let mut logger = ConfigReloadLogger::new(&ctx.agent_dir, None)
+                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+            logger.log(
+                LogLevel::Info,
+                LogEvent::ReloadDeferred {
+                    reason: veto.reason.as_deref().unwrap_or("extension veto"),
+                },
+            );
         }
-        let mut logger = ConfigReloadLogger::new(&ctx.agent_dir, None)
-            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-        logger.log(
-            LogLevel::Info,
-            LogEvent::ReloadDeferred {
-                reason: veto.reason.as_deref().unwrap_or("extension veto"),
-            },
-        );
         return Ok(Some(VETO_RECHECK));
     }
     let (paths, handoff) = {
@@ -813,15 +815,24 @@ async fn flush(
         state.in_flight = false;
     }
     if let Err(error) = result {
-        logger.log(
-            LogLevel::Error,
-            LogEvent::WatcherError {
-                path: "reload",
-                message: &error.to_string(),
-            },
-        );
+        log_reload_failure(&mut logger, &error);
     }
     Ok(None)
+}
+/// A reload replaces the runtime that requested it, so once the reload lands that runtime's own
+/// context is stale: the request succeeded and the replacement's watcher takes over. Only another
+/// failure is a watcher error.
+fn log_reload_failure(logger: &mut ConfigReloadLogger, error: &ExtensionFailure) {
+    if is_stale_extension_context_error(&error.message) {
+        return;
+    }
+    logger.log(
+        LogLevel::Error,
+        LogEvent::WatcherError {
+            path: "reload",
+            message: &error.to_string(),
+        },
+    );
 }
 fn admit_native_registration(
     state: &Arc<Mutex<State>>,
@@ -910,5 +921,31 @@ fn format_paths<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> String {
         "configuration".into()
     } else {
         paths.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maho_core::stale_extension_containment::STALE_EXTENSION_CONTEXT_ERROR_PREFIX;
+
+    #[test]
+    fn a_stale_context_after_the_reload_landed_is_not_a_watcher_error() {
+        let agent_dir = tempfile::tempdir().expect("tempdir");
+        let mut logger = ConfigReloadLogger::new(agent_dir.path(), None).expect("logger");
+        log_reload_failure(
+            &mut logger,
+            &ExtensionFailure::new(format!("{STALE_EXTENSION_CONTEXT_ERROR_PREFIX} Reloaded.")),
+        );
+        log_reload_failure(&mut logger, &ExtensionFailure::new("reload failed"));
+        let entries: Vec<serde_json::Value> =
+            std::fs::read_to_string(agent_dir.path().join("logs/config-reload.log"))
+                .expect("config reload log")
+                .lines()
+                .map(|line| serde_json::from_str(line).expect("log line is json"))
+                .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["event"], "watcher_error");
+        assert_eq!(entries[0]["message"], "reload failed");
     }
 }

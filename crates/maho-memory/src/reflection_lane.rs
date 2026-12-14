@@ -31,8 +31,13 @@ use crate::reflection_reservation::{ReservationPaths, ReservationResult, Reserva
 
 /// Snapshot budget and dream-pressure threshold.
 pub const SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// Most conversation text one run reads.
-pub const MAX_PAYLOAD_CHARS: usize = 150_000;
+/// Most conversation text one run reads, in characters.
+///
+/// A run that reads more than it can work through before `memory.reflection.timeout_minutes` loses
+/// everything it did, and the next run starts from an even larger backlog: runs handed 150,000
+/// characters were still editing when the 25-minute deadline killed them, run after run. A larger
+/// backlog is read over several runs instead ([`fit_to_budget`]).
+pub const MAX_PAYLOAD_CHARS: usize = 60_000;
 const BRANCH_PREFIX: &str = "memory-run/";
 const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
 
@@ -509,6 +514,9 @@ pub fn on_settled(
     sessions_dir: Option<&Path>,
 ) -> Result<Option<ReservationResult>, String> {
     let snapshot = journal(store, session, entries);
+    if crate::cursor::backing_off(&snapshot.state, chrono::Utc::now().timestamp_millis()) {
+        return Ok(None);
+    }
     let reservation = {
         let _guard = scheduler_lock(store)?;
         reservations(store, config)
@@ -651,38 +659,77 @@ pub fn request_dream(
     reserve(store, config, request).map(Some)
 }
 
-fn payload(request: &ReflectionRequest) -> String {
-    let mut all: Vec<(String, Turn)> = Vec::new();
-    for captured in &request.snapshots {
-        for entry in &captured.snapshot.entries {
-            if let Some(text) = &entry.text {
-                all.push((
-                    captured.conversation_id.clone(),
-                    Turn {
-                        id: entry.source_message_id.clone(),
-                        role: entry.kind.clone(),
-                        text: text.clone(),
-                    },
-                ));
-            }
-        }
-    }
-    let mut kept = Vec::new();
+/// The characters one transcript entry contributes to `conversations.md`.
+fn entry_chars(entry: &TranscriptEntry) -> usize {
+    entry
+        .text
+        .as_ref()
+        .map_or(0, |text| text.chars().count() + entry.kind.len() + 4)
+}
+
+/// Cut `request` down to what one run reads: whole messages from the start of each captured
+/// conversation, in order, until [`MAX_PAYLOAD_CHARS`] is used up.
+///
+/// The cut keeps the oldest text because a cursor only advances contiguously: the run finalizes
+/// exactly the snapshots returned here, so the part left out stays unreflected and a later run
+/// picks it up. A first message larger than the whole budget is still kept, or reflection would
+/// stall on it forever; a conversation that gets no room at all is left out of this run.
+fn fit_to_budget(request: &ReflectionRequest) -> ReflectionRequest {
     let mut used = 0usize;
-    for (conversation, turn) in all.into_iter().rev() {
-        let size = turn.text.chars().count() + turn.role.len() + 4;
-        if used + size > MAX_PAYLOAD_CHARS {
-            break;
+    let mut snapshots = Vec::new();
+    for captured in &request.snapshots {
+        let entries = &captured.snapshot.entries;
+        let mut kept = 0;
+        while kept < entries.len() {
+            let id = &entries[kept].source_message_id;
+            let mut group_end = kept + 1;
+            while group_end < entries.len() && entries[group_end].source_message_id == *id {
+                group_end += 1;
+            }
+            let size: usize = entries[kept..group_end].iter().map(entry_chars).sum();
+            if used > 0 && used + size > MAX_PAYLOAD_CHARS {
+                break;
+            }
+            used += size;
+            kept = group_end;
         }
-        used += size;
-        kept.push((conversation, turn));
+        if kept == 0 {
+            continue;
+        }
+        let mut fitted = captured.clone();
+        if kept < entries.len() {
+            let snapshot = &mut fitted.snapshot;
+            snapshot.end_message_id = entries[kept - 1].source_message_id.clone();
+            snapshot.end_snapshot_line = snapshot.start_line + kept;
+            snapshot.backlog_remaining =
+                Some(snapshot.backlog_remaining.unwrap_or(0) + entries.len() - kept);
+            snapshot.entries.truncate(kept);
+        }
+        snapshots.push(fitted);
     }
-    kept.reverse();
+    ReflectionRequest {
+        snapshots,
+        ..request.clone()
+    }
+}
+
+fn payload(request: &ReflectionRequest) -> String {
     let mut grouped: Vec<(String, Vec<Turn>)> = Vec::new();
-    for (conversation, turn) in kept {
-        match grouped.last_mut() {
-            Some((id, turns)) if *id == conversation => turns.push(turn),
-            _ => grouped.push((conversation, vec![turn])),
+    for captured in &request.snapshots {
+        let turns: Vec<Turn> = captured
+            .snapshot
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                Some(Turn {
+                    id: entry.source_message_id.clone(),
+                    role: entry.kind.clone(),
+                    text: entry.text.clone()?,
+                })
+            })
+            .collect();
+        if !turns.is_empty() {
+            grouped.push((captured.conversation_id.clone(), turns));
         }
     }
     if grouped.is_empty() {
@@ -1108,6 +1155,7 @@ fn execute(
     if integration_merge(config) {
         return finish(Executed::new(ReflectionOutcome::AwaitingMerge, paths.len()));
     }
+    let mut conflict = None;
     let merged = store
         .writer_lock("memory-reflection-merge")
         .and_then(|_guard| {
@@ -1115,19 +1163,57 @@ fn execute(
                 return Ok(ReflectionOutcome::ParentDirty);
             }
             let subject = format!("merge(reflection): {trigger} {}", run.run_id);
-            let merge = store.git(&["merge", "--no-ff", "--no-edit", "-m", &subject, &branch])?;
+            let merge_args: [&str; 6] = ["merge", "--no-ff", "--no-edit", "-m", &subject, &branch];
+            let merge = store.git(&merge_args)?;
             if merge.success {
                 return Ok(ReflectionOutcome::Merged);
             }
             let _ignored = store.git(&["merge", "--abort"]);
+            if absorb_head(store, &worktree, &run_dir, &paths)? {
+                if store.git(&merge_args)?.success {
+                    return Ok(ReflectionOutcome::Merged);
+                }
+                let _ignored = store.git(&["merge", "--abort"]);
+            }
+            conflict = Some(format!("git merge: {}", merge.reason()));
             Ok(ReflectionOutcome::MergeConflict)
         });
     Executed {
         outcome: merged.unwrap_or(ReflectionOutcome::Failed),
         files_changed: paths.len(),
         sandboxed,
-        detail,
+        detail: match (conflict, detail) {
+            (Some(conflict), Some(warning)) => Some(format!("{conflict}; {warning}")),
+            (conflict, warning) => conflict.or(warning),
+        },
     }
+}
+
+/// Bring the memory repository's current `HEAD` into the run branch inside the run's worktree, and
+/// report whether the result is still valid memory.
+///
+/// The child works from the `HEAD` of its start, and the session's own memory edits keep committing
+/// there while it runs; when both sides changed the same lines, most often by appending to the same
+/// note, the merge into the repository conflicts and the whole run would be thrown away. Where the
+/// two sides overlap git's `union` driver keeps both sides' lines, and the merged files are checked
+/// again exactly like the child's own output, so a union that breaks a file's front matter is still
+/// a conflict. The repository itself is not touched: everything happens on the run branch.
+fn absorb_head(
+    store: &MemoryStore,
+    worktree: &Path,
+    run_dir: &Path,
+    paths: &BTreeSet<String>,
+) -> Result<bool, String> {
+    let head = store.git_ok(&store.paths.repo, &["rev-parse", "HEAD"])?;
+    let attributes = run_dir.join("union.gitattributes");
+    std::fs::write(&attributes, "* merge=union\n").map_err(|error| error.to_string())?;
+    let union = format!("core.attributesFile={}", attributes.display());
+    let merged = store.git_in(worktree, &["-c", &union, "merge", "--no-edit", head.trim()])?;
+    if !merged.success {
+        let _ignored = store.git_in(worktree, &["merge", "--abort"]);
+        return Ok(false);
+    }
+    Ok(invalid_changes(store, worktree, paths).is_empty())
 }
 
 fn previous_streak(store: &MemoryStore) -> usize {
@@ -1157,6 +1243,7 @@ fn finalize_journals(store: &MemoryStore, run: &ReservedRun, at: &str) {
             .saturating_sub(state.reflected_completed_steps);
         state.last_reflection_succeeded_at = Some(at.to_owned());
         state.consecutive_failures = Some(0);
+        state.next_eligible_at = None;
         if run.request.trigger == ReflectionTrigger::Compaction {
             state.pending_compaction = Some(false);
         }
@@ -1173,6 +1260,11 @@ fn run_one(
 ) -> Result<RunReport, String> {
     let started = Instant::now();
     let started_at = now_iso();
+    // Only what fits this run's budget is read, and only that is finalized below.
+    let run = &ReservedRun {
+        request: fit_to_budget(&run.request),
+        ..run.clone()
+    };
     let model = child_model(store, config);
     let mut executed = execute(store, config, child, run, model.as_deref(), sandbox);
     let worktree = store.paths.worktrees.join(&run.run_id);
@@ -1219,6 +1311,13 @@ fn run_one(
         &completions.join(format!("{}.json", run.run_id)),
         rendered.as_bytes(),
     )?;
+    if executed.outcome.is_failure() {
+        let now_millis = crate::time_format::parse_millis(&finished_at).unwrap_or(0);
+        for id in &run.request.conversation_ids {
+            let state = crate::cursor::record_failure(&read_journal_state(store, id), now_millis);
+            write_journal_state(store, id, &state);
+        }
+    }
     let journals: BTreeMap<String, JournalSnapshot> = run
         .request
         .conversation_ids
@@ -1662,6 +1761,166 @@ mod tests {
         assert_eq!(reserved.run.request.trigger, ReflectionTrigger::StepCount);
         let second = on_settled(&store, &config, "s1", &entries(), None).expect("settle");
         assert!(second.is_none());
+    }
+
+    struct TimesOut;
+
+    impl ReflectionChild for TimesOut {
+        fn run(&self, _launch: &ChildLaunch) -> ChildExit {
+            ChildExit::TimedOut
+        }
+    }
+
+    #[test]
+    fn a_backlog_larger_than_one_run_is_read_over_several_runs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        let third = MAX_PAYLOAD_CHARS * 2 / 5;
+        let mut backlog = vec![
+            serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "start"}}),
+        ];
+        for (id, fill) in [("a1", "x"), ("a2", "y"), ("a3", "z")] {
+            backlog.push(serde_json::json!({"type": "message", "id": id, "message": {"role": "assistant", "content": [{"type": "text", "text": fill.repeat(third)}]}}));
+        }
+        let note = Writes(vec![(
+            "notes/testing.md",
+            "---\ndescription: testing habits\n---\nRun the tests before committing.\n",
+        )]);
+        let first = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &backlog,
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let reports = run_lane(&store, &config, &note).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Merged);
+        let read = std::fs::read_to_string(
+            store
+                .paths
+                .reflection
+                .join("runs")
+                .join(&first.run.run_id)
+                .join("conversations.md"),
+        )
+        .expect("payload");
+        assert!(read.contains(&"y".repeat(third)));
+        assert!(!read.contains(&"z".repeat(third)));
+        assert_eq!(
+            read_journal_state(&store, "s1")
+                .reflected_through_message_id
+                .as_deref(),
+            Some("a2")
+        );
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &backlog,
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        run_lane(&store, &config, &Writes(Vec::new())).expect("run");
+        assert_eq!(
+            read_journal_state(&store, "s1")
+                .reflected_through_message_id
+                .as_deref(),
+            Some("a3")
+        );
+    }
+
+    #[test]
+    fn a_timed_out_run_holds_automatic_reflection_back_but_not_a_manual_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let view = serde_json::json!({"memory": {"reflection": {"trigger": {"step_count": 1}}}});
+        let config = EngineConfig::for_identity(&view, &store.identity);
+        on_settled(&store, &config, "s1", &entries(), None)
+            .expect("settle")
+            .expect("reserved");
+        let reports = run_lane(&store, &config, &TimesOut).expect("run");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].outcome, ReflectionOutcome::TimedOut);
+        let state = read_journal_state(&store, "s1");
+        assert_eq!(state.consecutive_failures, Some(1));
+        assert!(state.next_eligible_at.is_some());
+        let again = on_settled(&store, &config, "s1", &entries(), None).expect("settle");
+        assert!(again.is_none(), "relaunched right after a timeout");
+        let manual = request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        assert_eq!(manual.status, "active");
+    }
+
+    const LOG_SEED: &str = "---\ndescription: running log\n---\n- first\n";
+
+    /// Appends to the same note as the child while it runs, as a session's own memory edit does.
+    struct RacesTheSession {
+        dir: PathBuf,
+    }
+
+    impl ReflectionChild for RacesTheSession {
+        fn run(&self, launch: &ChildLaunch) -> ChildExit {
+            std::fs::write(
+                launch.worktree.join("notes/log.md"),
+                format!("{LOG_SEED}- from reflection\n"),
+            )
+            .expect("write");
+            let session = MemoryStore::new(&self.dir, "proj-12345678");
+            std::fs::write(
+                session.paths.repo.join("notes/log.md"),
+                format!("{LOG_SEED}- from the session\n"),
+            )
+            .expect("write");
+            session
+                .commit_paths_in(
+                    &session.paths.repo,
+                    &["notes/log.md".to_owned()],
+                    "memory: session edit",
+                )
+                .expect("commit");
+            ChildExit::Exited { success: true }
+        }
+    }
+
+    #[test]
+    fn a_run_whose_note_the_session_appended_to_meanwhile_still_merges() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(store.paths.repo.join("notes/log.md"), LOG_SEED).expect("seed");
+        store
+            .commit_paths_in(&store.paths.repo, &["notes/log.md".to_owned()], "seed")
+            .expect("seed commit");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = RacesTheSession {
+            dir: dir.path().to_path_buf(),
+        };
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Merged);
+        let note = std::fs::read_to_string(store.paths.repo.join("notes/log.md")).expect("note");
+        assert!(note.contains("- from reflection\n"), "{note}");
+        assert!(note.contains("- from the session\n"), "{note}");
+        assert!(branches(&store).trim().is_empty());
     }
 
     struct Probe {

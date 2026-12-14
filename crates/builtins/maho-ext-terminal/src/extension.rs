@@ -48,7 +48,7 @@ fn bind_completion(
             .lock()
             .expect("terminal backgrounds")
             .shift_remove(&id);
-        publish_backgrounds(&backgrounds, &sender);
+        publish_backgrounds(&backgrounds, &sender, &delivery);
         // Upstream `onBackgroundExit`: the manifest forgets the exited background session.
         if let Some(lifecycle) = lifecycle.lock().await.as_mut() {
             lifecycle
@@ -1038,6 +1038,7 @@ impl TerminalExtension {
         let telemetry_sender = sender.clone();
         let start_telemetry = telemetry_task.clone();
         let telemetry_lifecycle = state_lifecycle.clone();
+        let telemetry_delivery = completion_delivery.clone();
         let first_sync = FirstMonitorSync::default();
         let telemetry_first_sync = first_sync.clone();
         api.on(
@@ -1047,6 +1048,7 @@ impl TerminalExtension {
                 let sender = telemetry_sender.clone();
                 let task = start_telemetry.clone();
                 let lifecycle = telemetry_lifecycle.clone();
+                let delivery = telemetry_delivery.clone();
                 let first_sync = telemetry_first_sync.clone();
                 Box::pin(async move {
                     let mut task = task
@@ -1062,6 +1064,7 @@ impl TerminalExtension {
                             .subscribe_state(),
                         sender,
                         lifecycle,
+                        delivery,
                         Some(first_sync.arm()),
                     ));
                     Ok(EventResult::None)
@@ -1376,11 +1379,8 @@ impl TerminalExtension {
                         .lock()
                         .map_err(|_| ExtensionFailure::new("monitor notifier state poisoned"))?
                         .take();
-                    if !ctx.is_loop_remote()
-                        && matches!(ctx.mode, ExtensionMode::Print | ExtensionMode::Json)
-                    {
-                        return Ok(EventResult::None);
-                    }
+                    // DIVERGENCE(terminal/extension.ts): upstream binds no monitor notifier for a
+                    // `print`/`json` run; mhc's print runner waits for its monitors, so they wake it.
                     let available = lifecycle_delivery.clone();
                     monitors
                         .lock()
@@ -1518,7 +1518,7 @@ impl TerminalExtension {
                 let lifecycle = restored_lifecycle.clone();
                 let recorded = restored_recorded.clone();
                 Box::pin(async move {
-                    publish_backgrounds(&backgrounds, &sender);
+                    publish_backgrounds(&backgrounds, &sender, &delivery);
                     let entries = backgrounds
                         .lock()
                         .map_err(|_| ExtensionFailure::new("terminal backgrounds poisoned"))?
@@ -1691,16 +1691,31 @@ impl TerminalExtension {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .as_ref(),
                             );
-                            return tool_result(
+                            // DIVERGENCE(terminal/tools/kill-bash.ts): upstream ignores the abort
+                            // signal. A kill that cannot finish (a stuck teardown) then held the
+                            // turn past its deadline abort; the kill runs on its own task, so an
+                            // abort ends the tool call while the kill still completes.
+                            let (manager, monitors, id) =
+                                (manager.clone(), monitors.clone(), id.map(str::to_owned));
+                            let mut kill = tokio::spawn(async move {
                                 crate::tools::kill_bash::execute_kill_bash_with_monitors(
                                     &manager,
                                     &monitors,
                                     terminal_dir.as_deref(),
-                                    id,
+                                    id.as_deref(),
                                     all,
                                 )
-                                .await,
-                            );
+                                .await
+                            });
+                            return tokio::select! {
+                                joined = &mut kill => tool_result(
+                                    joined.map_err(|error| ToolError::Message(error.to_string()))?,
+                                ),
+                                () = call.signal.cancelled() => Err(ToolError::Message(
+                                    "kill_bash aborted; the kill continues in the background."
+                                        .to_owned(),
+                                )),
+                            };
                         }
                         let mut manager = manager
                             .lock()
@@ -2134,7 +2149,7 @@ impl TerminalExtension {
                     let payload=monitor_state_payload(&[]);
                     sender.events.emit("terminal_monitor_state",&payload);
                     if let Err(error)=sender.rpc_emit("terminal_monitor_state",&payload) {maho_ext_api::diagnostic(&format!("monitor state RPC delivery failed: {error}"));}
-                    sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"monitors":[]}));
+                    sender.events.emit("wake_source_state",&serde_json::json!({"source":"terminal-monitors","activeCount":0,"awaitedCount":0,"monitors":[]}));
                 }
                 if let Some(manager)=manager {crate::manager::teardown_shared(&manager).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;}
                 crate::session_bundle::teardown_parked_bundle_async(&session_id).await.map_err(|error|ExtensionFailure::new(error.to_string()))?;
@@ -2330,6 +2345,7 @@ mod tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
             None,
         );
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -2580,6 +2596,7 @@ mod tests {
                 id: id1.clone(),
                 description: "test".to_owned(),
                 started_at_ms: 0.0,
+                auto_detached: false,
             },
         );
         let delivery = Arc::new(Mutex::new(Some(crate::notify::NotificationDelivery::Steer)));
@@ -4007,6 +4024,7 @@ mod persistence_tests {
             registry.subscribe_state(),
             api,
             Arc::new(tokio::sync::Mutex::new(None)),
+            Arc::default(),
             None,
         );
         let (id, monitor_id) = registry

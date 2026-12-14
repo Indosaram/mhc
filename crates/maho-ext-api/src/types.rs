@@ -2650,6 +2650,7 @@ pub struct ExtensionContext {
     pub compaction_signal: Arc<Mutex<Option<AbortSignal>>>,
 }
 impl ExtensionContext {
+    #[track_caller]
     fn assert_active_or_panic(&self) {
         if let Some(actions) = self.session_manager.extension_context_actions()
             && let Err(error) = actions.assert_active()
@@ -2950,6 +2951,7 @@ impl ExtensionContext {
         self.actions()?
             .take_approved_monitor_parent(tool_call_id, input)
     }
+    #[track_caller]
     pub fn is_idle(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -2961,6 +2963,7 @@ impl ExtensionContext {
         (self.wait_for_idle_fn)().await;
         self.assert_active_or_panic();
     }
+    #[track_caller]
     pub fn is_project_trusted(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -2970,6 +2973,7 @@ impl ExtensionContext {
                 ExtensionContextActions::is_project_trusted,
             )
     }
+    #[track_caller]
     pub fn is_compacting(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -2979,14 +2983,17 @@ impl ExtensionContext {
                 ExtensionContextActions::is_compacting,
             )
     }
+    #[track_caller]
     pub fn get_system_prompt(&self) -> String {
         self.assert_active_or_panic();
         (self.get_system_prompt_fn)()
     }
+    #[track_caller]
     pub fn get_system_prompt_options(&self) -> BuildSystemPromptOptions {
         self.assert_active_or_panic();
         (self.get_system_prompt_options_fn)()
     }
+    #[track_caller]
     pub fn get_registered_mcp_servers(&self) -> Vec<RegisteredMcpServerDeclaration> {
         self.assert_active_or_panic();
         self.session_manager
@@ -2996,6 +3003,7 @@ impl ExtensionContext {
     }
     /// Whether a loaded extension handles `mcp_servers_change` and therefore connects registered
     /// servers itself.
+    #[track_caller]
     pub fn extension_connects_mcp_servers(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -3003,6 +3011,7 @@ impl ExtensionContext {
             .is_some_and(ExtensionContextActions::extension_connects_mcp_servers)
     }
     /// Whether this context runs on a remote hand whose agent loop runs elsewhere (S29 stub).
+    #[track_caller]
     pub fn is_loop_remote(&self) -> bool {
         self.assert_active_or_panic();
         self.session_manager
@@ -5043,6 +5052,7 @@ impl EventBus {
             .as_ref()
             .map_or(Ok(()), ExtensionRuntime::assert_active)
     }
+    #[track_caller]
     fn assert_active_or_panic(&self) {
         if let Err(error) = self.assert_active() {
             std::panic::panic_any(error);
@@ -5088,6 +5098,7 @@ impl EventBus {
         *state = checkpoint.0;
         state.next_id = next_id;
     }
+    #[track_caller]
     pub fn on(&self, channel: &str, handler: BusHandler) -> BusSubscription {
         self.assert_active_or_panic();
         let mut state = self
@@ -5111,6 +5122,7 @@ impl EventBus {
             id,
         }
     }
+    #[track_caller]
     pub fn emit(&self, channel: &str, data: &JsonValue) {
         self.assert_active_or_panic();
         self.deliver(channel, data);
@@ -5147,6 +5159,7 @@ impl EventBus {
         }
     }
     /// Subscribe to native payloads without serializing contexts or callback objects.
+    #[track_caller]
     pub fn on_native<T: Send + Sync + 'static>(
         &self,
         channel: &str,
@@ -5180,6 +5193,7 @@ impl EventBus {
         }
     }
     /// Publish the same borrowed native object to every matching subscriber.
+    #[track_caller]
     pub fn emit_native<T: Send + Sync + 'static>(&self, channel: &str, data: &T) {
         self.assert_active_or_panic();
         self.deliver_native(channel, data);
@@ -5211,6 +5225,7 @@ impl EventBus {
         }
     }
     /// Retain callable registrations in the same checkpointed, scoped bus state.
+    #[track_caller]
     pub fn publish_config_watch(&self, path: &str, registration: RegisteredConfigWatch) {
         self.assert_active_or_panic();
         {
@@ -5240,6 +5255,7 @@ impl EventBus {
             &config_watch_registration_json(&registration),
         );
     }
+    #[track_caller]
     pub fn config_watch_registrations(&self) -> Vec<(String, RegisteredConfigWatch)> {
         self.assert_active_or_panic();
         self.state
