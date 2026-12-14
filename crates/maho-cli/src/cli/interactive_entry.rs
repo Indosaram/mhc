@@ -689,7 +689,11 @@ pub async fn run(
             // paint) is due at a set time, like senpi's `scheduleRender` timer: the wait ends then,
             // or that paint would trail by a whole idle interval.
             let frame_ms = screen.base().min_render_interval_ms();
-            let wait_ms = if mode.frame_is_animating() || mode.has_parked_actions() || mode.has_pending_autocomplete() {
+            // An exit (`app.exit`, `/quit`) handled this frame ends the loop at its next check;
+            // waiting for input first held the exit for a whole idle interval.
+            let wait_ms = if mode.shutdown_requested {
+                0
+            } else if mode.frame_is_animating() || mode.has_parked_actions() || mode.has_pending_autocomplete() {
                 frame_ms
             } else {
                 frame_ms.max(IDLE_POLL_INTERVAL_MS)
