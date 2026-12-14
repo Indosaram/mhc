@@ -11,27 +11,35 @@ struct McpExtension {
 }
 impl Extension for McpExtension {
     fn register(&self, api: &mut ExtensionApi) {
-        let service = maho_ext_mcp::index::register_mcp_lifecycle(api, self.registry.clone(), 1);
-        *self
-            .capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service.clone());
-        // Registered after the lifecycle's session_start so this observes the attach before the quit teardown disposes it.
+        // Registered before the lifecycle's shutdown so this observes the attach before the quit
+        // teardown disposes it. The session_start attach runs in the background; the `/mcp` command
+        // waits for it.
+        let capture = self.capture.clone();
         let attached = self.attached.clone();
         api.on(
-            EventKind::SessionStart,
+            EventKind::SessionShutdown,
             Arc::new(move |_, _| {
-                let service = service.clone();
+                let service = capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let attached = attached.clone();
                 Box::pin(async move {
-                    *attached
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        service.lock().await.config.is_some();
+                    if let Some(service) = service {
+                        *attached
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            service.lock().await.config.is_some();
+                    }
                     Ok(EventResult::None)
                 })
             }),
         );
+        let service = maho_ext_mcp::index::register_mcp_lifecycle(api, self.registry.clone(), 1);
+        *self
+            .capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(service);
     }
 }
 #[tokio::test]

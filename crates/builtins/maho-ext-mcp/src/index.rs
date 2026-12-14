@@ -14,10 +14,11 @@ use std::{
     },
 };
 
-type ScopeAttachRx = (
-    tokio::sync::watch::Receiver<Option<Result<(), String>>>,
-    bool,
-);
+/// One attach's outcome, published once it settles.
+type AttachRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+/// A scope's attach, whether it is the runtime's primary attach, and whether prompt preparation
+/// bounds its wait (a first-use attach) or awaits it whole (session_start's, as upstream does).
+type ScopeAttachRx = (AttachRx, bool, bool);
 
 pub fn register_mcp_lifecycle(
     api: &mut ExtensionApi,
@@ -65,6 +66,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     );
     let command_events = publish_events.clone();
     let pending_service = service.clone();
+    // upstream `registerMcpCommands(pi, service, () => attachPromise)`: the commands wait for the
+    // session_start attach, which runs in the background.
+    let latest_attach: Arc<Mutex<Option<AttachRx>>> = Arc::default();
+    let pending_latest = latest_attach.clone();
     let entry_api = Arc::new(ExtensionApi::new(
         api.registered.clone(),
         api.profile.clone(),
@@ -77,7 +82,17 @@ pub fn register_mcp_lifecycle_with_tool_search(
             service: service.clone(),
             pending_attach: Arc::new(move || {
                 let service = pending_service.clone();
-                Box::pin(async move { wait_for_startup_registration(&service).await })
+                let attach = pending_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                Box::pin(async move {
+                    if let Some(attach) = attach {
+                        // A failed attach is reported by session_start and the next turn.
+                        let _settled = wait_for_attach(attach).await;
+                    }
+                    wait_for_startup_registration(&service).await
+                })
             }),
             append_entry: Some(Arc::new(move |message| {
                 if let Err(error) = entry_api.append_entry(
@@ -210,7 +225,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             scopes
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .insert(session_id.clone(), (rx, is_primary));
+                                .insert(session_id.clone(), (rx, is_primary, true));
                             let service_for_task = service_handle.clone();
                             let ctx_for_task = ctx.clone();
                             let registrar = registrar.clone();
@@ -296,6 +311,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let start_sessions = attached_session_ids.clone();
         let start_contexts = attached_contexts.clone();
         let start_scopes = scope_attaches.clone();
+        let start_tasks = scope_tasks.clone();
+        let start_latest = latest_attach;
         let start_session_flag = session_started.clone();
         let start_attach_flag = attach_started.clone();
         api.on(
@@ -323,17 +340,23 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 start_scopes
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(session_id, (rx, true));
+                    .insert(session_id.clone(), (rx.clone(), true, false));
+                *start_latest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rx);
                 let start_binding = start_binding.clone();
                 let service_handle = start.clone();
                 let registrar = start_registrar.clone();
                 let tool_search = start_search.clone();
                 let events = start_events.clone();
                 let attach_publisher = start_publisher.clone();
-                Box::pin(async move {
+                let ctx = ctx.clone();
+                // index.ts `void work`: first paint does not wait for the attach; prompt preparation
+                // (BeforeAgentStart) and the /mcp commands wait for its outcome instead.
+                let task = tokio::spawn(async move {
                     let result = attach_context(
                         &service_handle,
-                        ctx,
+                        &ctx,
                         registrar,
                         tool_search,
                         events.clone(),
@@ -341,7 +364,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     )
                     .await;
                     tx.send_replace(Some(result.clone().map_err(|error| error.message)));
-                    result?;
+                    if let Err(error) = result {
+                        report_session_start_error(&ctx.agent_dir, &error.message);
+                        return;
+                    }
                     if ctx.mode != maho_ext_api::ExtensionMode::Rpc {
                         // Non-RPC sessions still publish the settled snapshot after the deferred race settles.
                         let publish_service = service_handle.clone();
@@ -360,8 +386,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             previous.abort();
                         }
                     }
-                    Ok(EventResult::None)
-                })
+                });
+                if let Some(previous) = start_tasks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(session_id, task.abort_handle())
+                {
+                    previous.abort();
+                }
+                Box::pin(async { Ok(EventResult::None) })
             }),
         );
     }
@@ -455,26 +488,21 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&session_id)
                         .cloned();
-                    if let Some((mut rx, is_primary)) = own_attach {
-                        let outcome = tokio::time::timeout(
-                            std::time::Duration::from_millis(
-                                crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
-                            ),
-                            async {
-                                loop {
-                                    if let Some(result) = rx.borrow().clone() {
-                                        break result.map_err(ExtensionFailure::new);
-                                    }
-                                    rx.changed().await.map_err(|_| {
-                                        ExtensionFailure::new(
-                                            "MCP attach task ended without a result",
-                                        )
-                                    })?;
-                                }
-                            },
-                        )
-                        .await
-                        .unwrap_or_else(|_| Err(ExtensionFailure::new("MCP attach timed out")));
+                    if let Some((rx, is_primary, bounded)) = own_attach {
+                        let attach = wait_for_attach(rx);
+                        let outcome = if bounded {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(
+                                    crate::startup_race::MCP_ATTACH_SETTLE_TIMEOUT_MS,
+                                ),
+                                attach,
+                            )
+                            .await
+                            .unwrap_or_else(|_| Err("MCP attach timed out".into()))
+                        } else {
+                            attach.await
+                        }
+                        .map_err(ExtensionFailure::new);
                         if let Err(error) = outcome {
                             if let Some(task) = tasks
                                 .lock()
@@ -624,6 +652,40 @@ pub fn register_mcp_lifecycle_with_tool_search(
     }
 
     service
+}
+
+/// The outcome of one attach, once it settles; an attach task that ended without one (aborted by a
+/// shutdown) reports that.
+async fn wait_for_attach(mut attach: AttachRx) -> Result<(), String> {
+    loop {
+        if let Some(result) = attach.borrow().clone() {
+            return result;
+        }
+        if attach.changed().await.is_err() {
+            return Err("MCP attach task ended without a result".into());
+        }
+    }
+}
+
+/// upstream `wrapAsync("mcp.session_start", ..., sink)`: a background attach failure is logged to the
+/// MCP service log; the next turn's prompt preparation reports it to the session.
+fn report_session_start_error(agent_dir: &std::path::Path, message: &str) {
+    let data = serde_json::json!({ "name": "Error", "message": message });
+    match crate::log::McpLogger::new("service", agent_dir, None) {
+        Ok(mut logger) => {
+            if logger
+                .log("error", "mcp.session_start", Some(&data), None)
+                .is_err()
+            {
+                maho_ext_api::diagnostic(
+                    "MCP mcp.session_start logger failed; suppressed async error details",
+                );
+            }
+        }
+        Err(_) => maho_ext_api::diagnostic(
+            "MCP mcp.session_start logger failed; suppressed async error details",
+        ),
+    }
 }
 
 async fn wait_for_startup_registration(service_handle: &tokio::sync::Mutex<McpService>) {
