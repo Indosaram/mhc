@@ -89,7 +89,7 @@ fn is_alive(pid: u32, group: bool) -> Result<bool> {
         Ok(maho_rpc::host_reservations::process_is_live(pid))
     }
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(windows)]
 async fn probe_command(command: &str, args: &[String]) -> Result<Option<String>> {
     let mut command = tokio::process::Command::new(command);
     command
@@ -132,16 +132,16 @@ pub async fn read_process_start_ms(pid: u32) -> Result<Option<u64>> {
     }
     #[cfg(target_os = "macos")]
     {
-        let Some(text) = probe_command(
-            "ps",
-            &["-o".into(), "lstart=".into(), "-p".into(), pid.to_string()],
-        )
-        .await?
-        else {
+        // In process via libproc (arg 1 = zombies too, like `ps`): a `ps` spawn fails with EPERM
+        // inside the macOS sandbox. Second precision, matching the holder identity maho-core writes.
+        let Ok(pid) = i32::try_from(pid) else {
             return Ok(None);
         };
-        let date = parse_local_process_start(&text).await?;
-        Ok(date)
+        Ok(
+            libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1)
+                .ok()
+                .and_then(|info| info.pbi_start_tvsec.checked_mul(1000)),
+        )
     }
     #[cfg(windows)]
     {
@@ -178,20 +178,6 @@ async fn read_linux_boot_ms() -> Result<u64> {
         .map(|seconds| seconds * 1000)
         .ok_or_else(|| ScheduleError::Invalid("/proc/stat has no boot instant".into()))
 }
-#[cfg(target_os = "macos")]
-async fn parse_local_process_start(text: &str) -> Result<Option<u64>> {
-    let args = [
-        "-j".into(),
-        "-f".into(),
-        "%a %b %e %T %Y".into(),
-        text.into(),
-        "+%s".into(),
-    ];
-    Ok(probe_command("date", &args)
-        .await?
-        .and_then(|text| text.parse::<u64>().ok())
-        .map(|seconds| seconds * 1000))
-}
 async fn boot_at_ms() -> Result<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -199,16 +185,7 @@ async fn boot_at_ms() -> Result<u64> {
     }
     #[cfg(target_os = "macos")]
     {
-        let text = probe_command("sysctl", &["-n".into(), "kern.boottime".into()])
-            .await?
-            .ok_or_else(|| ScheduleError::Invalid("cannot read boot instant".into()))?;
-        let seconds = text
-            .split("sec = ")
-            .nth(1)
-            .and_then(|tail| tail.split(',').next())
-            .and_then(|seconds| seconds.trim().parse::<u64>().ok())
-            .ok_or_else(|| ScheduleError::Invalid("invalid boot instant".into()))?;
-        Ok(seconds * 1000)
+        maho_core::schedule::runner_lease::darwin_boot_at_ms().map_err(ScheduleError::Invalid)
     }
     #[cfg(windows)]
     {

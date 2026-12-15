@@ -45,6 +45,11 @@ unicode-normalization = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "user", "feature", "fs"] }
 
+# darwin process start and boot instants without a `ps`/`sysctl` spawn (EPERM inside the macOS sandbox).
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "=0.14.11"
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
