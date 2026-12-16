@@ -35,6 +35,16 @@ impl CancelToken {
     }
 }
 
+/// The permission mode a child inherits from the session that started it: that session's
+/// `--permission-preset` and `--permission` values (`None` = not set there). A child never runs
+/// with less restriction than its parent; with no UI to ask, the child's "ask" answers are
+/// denials.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildPermissions {
+    pub preset: Option<String>,
+    pub rules: Option<String>,
+}
+
 /// Everything one run needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSpec {
@@ -60,6 +70,8 @@ pub struct RunSpec {
     pub root_session: Option<String>,
     /// Session that spawned the task (passed to the child as `MAHO_TASK_PARENT_SESSION`).
     pub parent_session: Option<String>,
+    /// The spawning session's permission mode, read when the run starts.
+    pub permissions: ChildPermissions,
 }
 
 impl RunSpec {
@@ -163,6 +175,14 @@ impl ProcessRunner {
             args.push("--exclude-tools".into());
             args.push(spec.exclude_tools.join(",").into());
         }
+        if let Some(preset) = &spec.permissions.preset {
+            args.push("--permission-preset".into());
+            args.push(preset.into());
+        }
+        if let Some(rules) = &spec.permissions.rules {
+            args.push("--permission".into());
+            args.push(rules.into());
+        }
         args.push("--".into());
         args.push(spec.prompt.clone().into());
         args
@@ -255,6 +275,7 @@ mod tests {
             sessions_dir: dir.join("sessions"),
             root_session: None,
             parent_session: None,
+            permissions: ChildPermissions::default(),
         }
     }
 
@@ -312,6 +333,34 @@ mod tests {
                 "read,grep",
                 "--exclude-tools",
                 "bash",
+                "--",
+                "-starts with a dash"
+            ]
+        );
+    }
+
+    /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
+    /// the session that started it.
+    #[test]
+    fn carries_the_parent_permission_mode() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions = ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("bash=deny,edit:src/*=ask".into()),
+        };
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let end = args.iter().position(|a| a == "--").expect("--");
+        assert_eq!(
+            &args[end - 4..],
+            [
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny,edit:src/*=ask",
                 "--",
                 "-starts with a dash"
             ]

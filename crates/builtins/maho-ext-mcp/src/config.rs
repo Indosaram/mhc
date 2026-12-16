@@ -1154,8 +1154,9 @@ pub fn merge_extension_mcp_servers_in(
 const MCP_CONFIG_PATH_MAX_BYTES: usize = 4096;
 
 /// The file a `--mcp-config` value names; a relative path resolves against the process cwd. A bare
-/// flag is refused, and a value that looks like inline content is refused without being echoed, so a
-/// token pasted in its place never reaches stderr or a notify record.
+/// flag is refused, and a value that looks like inline content is refused without being echoed. A
+/// value that names no file is not echoed either ([`merge_flag_mcp_servers`]), so a token pasted in
+/// place of the path never reaches stderr or a notify record.
 pub fn mcp_config_file(
     value: &maho_ext_api::FlagValue,
 ) -> Result<std::path::PathBuf, McpConfigValidationError> {
@@ -1197,7 +1198,8 @@ pub fn merge_session_mcp_config(
 /// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
 /// references); each of its servers replaces a same-named server of any source and trust state, so an
 /// untrusted project server of that name is never spawned. The servers live only in this session's
-/// config: nothing is written. A file that cannot be used merges nothing, and the error names it.
+/// config: nothing is written. A file that cannot be used merges nothing, and the error names it; a
+/// value that names no existing file is not shown, since it may be a secret pasted in place of a path.
 pub fn merge_flag_mcp_servers(
     result: &mut ResolvedMcpConfig,
     file: &Path,
@@ -1209,9 +1211,14 @@ pub fn merge_flag_mcp_servers(
         McpConfigValidationError(format!("--mcp-config {}: {reason}", file.display()))
     };
     let raw = read(file)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
-        .map_err(|reason| flag_error(&reason))?;
+        .map_err(|error| {
+            if file.exists() {
+                flag_error(&error.to_string())
+            } else {
+                McpConfigValidationError(format!("--mcp-config <value omitted>: {error}"))
+            }
+        })
+        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| flag_error(&e.to_string())))?;
     let config = trusted_config(Some(raw), env, file)
         .map_err(|error| flag_error(&error.0))?
         .unwrap_or_default();

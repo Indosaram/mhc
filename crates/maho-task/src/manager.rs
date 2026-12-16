@@ -10,7 +10,7 @@ use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
     OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
-use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
+use crate::runner::{CancelToken, ChildPermissions, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
 use crate::steering::{
     ACT_ON_RECEIVED, Admission, RunEnd, Transcript, last_run_end, read_transcript, session_file,
@@ -52,6 +52,9 @@ pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 
 /// A notice to the parent kept back while its session is held; it reports whether it was sent.
 pub type HeldNotice = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// Reads a session's current permission mode for the children it starts.
+pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 
 pub struct TaskManagerOptions {
     pub state: StateDir,
@@ -195,6 +198,9 @@ pub struct TaskManager {
     single_run_agents: Mutex<Vec<String>>,
     /// Tool calls waiting to return a task's result themselves (`task_output` with `wait`), by id.
     readers: Mutex<HashMap<String, usize>>,
+    /// The permission mode of each session that starts tasks here, by session id; a run takes
+    /// its owner's mode when it starts.
+    permissions: Mutex<HashMap<String, PermissionSource>>,
 }
 
 /// One registered reader of a task's result; dropping it (also when the waiting call is
@@ -299,7 +305,19 @@ impl TaskManager {
             held_notices: Mutex::default(),
             single_run_agents: Mutex::default(),
             readers: Mutex::default(),
+            permissions: Mutex::default(),
         })
+    }
+
+    /// Sets where `session`'s permission mode is read for the tasks it owns.
+    pub fn set_permission_source(&self, session: &str, source: PermissionSource) {
+        lock(&self.permissions).insert(session.to_owned(), source);
+    }
+
+    /// The permission mode a run of a task owned by `owner` inherits.
+    fn child_permissions(&self, owner: Option<&str>) -> ChildPermissions {
+        let source = owner.and_then(|owner| lock(&self.permissions).get(owner).cloned());
+        source.map(|read| read()).unwrap_or_default()
     }
 
     /// Sets the agents whose settled tasks [`TaskManager::resume`] refuses to continue.
@@ -1195,6 +1213,7 @@ impl TaskManager {
             sessions_dir: state.sessions_dir(),
             root_session: record.root_session.clone(),
             parent_session: record.owner_session.clone(),
+            permissions: self.child_permissions(record.owner_session.as_deref()),
         };
         let pid_slot: Arc<Mutex<Option<(u32, u64)>>> = Arc::default();
         let pid_writer = Arc::clone(&pid_slot);

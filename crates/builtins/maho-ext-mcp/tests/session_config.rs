@@ -254,19 +254,19 @@ fn flag_command_substitution_is_rejected_and_merges_nothing() {
     }
 }
 
+/// F2 M1: a value that names no file may be a token pasted in place of the path; it is not echoed.
 #[test]
-fn a_missing_flag_file_fails_with_its_path() {
+fn a_missing_flag_file_fails_without_echoing_the_value() {
     let root = tempfile::tempdir().unwrap();
-    let file = root.path().join("absent.json");
+    let file = root.path().join("sk-live-bare-token");
     let mut result = load(root.path(), true, &BTreeMap::new());
     let error = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap_err();
     assert!(
-        error
-            .0
-            .starts_with(&format!("--mcp-config {}:", file.display())),
+        error.0.starts_with("--mcp-config <value omitted>:"),
         "{}",
         error.0
     );
+    assert!(!error.0.contains("sk-live-bare-token"), "{}", error.0);
 }
 
 #[test]
@@ -297,12 +297,12 @@ async fn a_bad_flag_file_still_attaches_the_configured_servers() {
     attached.unwrap();
     let config = service.config.clone().unwrap();
     assert_eq!(config.servers["own"].source, McpServerSource::Global);
-    let prefix = format!("--mcp-config {}:", file.display());
+    let prefix = "--mcp-config <value omitted>:";
     assert!(
         config
             .diagnostics
             .iter()
-            .any(|line| line.starts_with(&prefix)),
+            .any(|line| line.starts_with(prefix)),
         "{:?}",
         config.diagnostics
     );

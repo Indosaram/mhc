@@ -33,8 +33,12 @@ to a normal mhc run, and lets a background child outlive the parent process.
 
 `<current exe> -p --mode text --session-dir <root>/sessions --session-id <session id> --name <id>
 [--model <provider/id>] [--thinking <level>] [--append-system-prompt <root>/<id>.prompt.md]
-[--tools a,b] [--exclude-tools x,y] -- <prompt>`
+[--tools a,b] [--exclude-tools x,y] [--permission-preset <preset>] [--permission <rules>] -- <prompt>`
 
+- `--permission-preset` and `--permission` carry the spawning session's own values of those flags
+  (CLI, launch profile or a later `set_permission_preset`), read when each run starts, so a
+  child never runs with more access than its parent. The child has no UI, so a call its preset
+  would ask about is denied.
 - cwd = the task cwd (or the isolated workspace's cwd); stdin = null; stdout → `<id>.md`;
   stderr → `<id>.log`; environment inherited plus `MHC_TASK_DEPTH=<parent depth + 1>` and
   `MHC_TASK_ID=<id>`. The child is not killed when the parent process exits.

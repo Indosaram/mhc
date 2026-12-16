@@ -309,15 +309,17 @@ impl LegacySse {
             if response.status().is_success() {
                 return Ok(response);
             }
-            let challenge = crate::auth::challenge::step_up_required(
-                status,
-                response
-                    .headers()
-                    .get(header::WWW_AUTHENTICATE)
-                    .and_then(|v| v.to_str().ok()),
-            );
+            let www_authenticate = response
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let challenge =
+                crate::auth::challenge::step_up_required(status, www_authenticate.as_deref());
             drop(response);
-            let error = owner.http_status_error(status, None, auth.is_some());
+            // As streamable HTTP: a 403 `insufficient_scope` under OAuth is an auth error.
+            let error =
+                owner.http_status_error(status, www_authenticate.as_deref(), auth.is_some());
             let Some(refresh) = &auth else {
                 return Err(error);
             };

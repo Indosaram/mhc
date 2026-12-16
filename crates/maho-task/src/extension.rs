@@ -578,6 +578,9 @@ impl Shared {
         };
         manager.set_steer_channel(self.steer.clone());
         manager.set_single_run_agents(self.agents().non_resumable());
+        if let Some(runtime) = &self.runtime {
+            manager.set_permission_source(session_id, permission_source(runtime.clone()));
+        }
         if let Some(sender) = &self.sender {
             let events = Arc::clone(sender);
             crate::rpc::bind_updates(
@@ -1846,6 +1849,37 @@ fn register_delegated_inbox(api: &mut ExtensionApi) {
 /// Whether `--no-omo-task` switched the delegation tools off in `runtime`'s session.
 fn switched_off(runtime: &ExtensionRuntime) -> bool {
     runtime.get_flag(TASK_FLAG) == Some(FlagValue::Boolean(false))
+}
+
+/// The permission system's flags (`maho-ext-permission-system`), passed on to every child.
+const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+const PERMISSION_RULES_FLAG: &str = "permission";
+
+/// The session's permission mode for its children, read live so a run that starts later (queued,
+/// resumed) gets the mode the session has then. Once the session's runtime is gone, the last mode
+/// read while it was active is kept rather than none.
+fn permission_source(runtime: ExtensionRuntime) -> crate::manager::PermissionSource {
+    let read = move || {
+        let text = |name| match runtime.get_flag(name) {
+            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value),
+            _ => None,
+        };
+        runtime
+            .assert_active()
+            .is_ok()
+            .then(|| crate::runner::ChildPermissions {
+                preset: text(PERMISSION_PRESET_FLAG),
+                rules: text(PERMISSION_RULES_FLAG),
+            })
+    };
+    let last = Mutex::new(read().unwrap_or_default());
+    Arc::new(move || {
+        let mut last = lock(&last);
+        if let Some(current) = read() {
+            *last = current;
+        }
+        last.clone()
+    })
 }
 
 const SWITCHED_OFF_NOTICE: &str =
@@ -3189,6 +3223,14 @@ mod delegation_tests {
         fn new(view: Value) -> Self {
             Self::in_dir(tempfile::tempdir().expect("tmp"), view)
         }
+        /// A harness whose session has `runtime` (its flags), as a live session does.
+        fn with_runtime(view: Value, runtime: ExtensionRuntime) -> Self {
+            let mut harness = Self::new(view);
+            Arc::get_mut(&mut harness.scope.shared)
+                .expect("a new scope is not shared yet")
+                .runtime = Some(runtime);
+            harness
+        }
         fn in_dir(dir: tempfile::TempDir, view: Value) -> Self {
             let (sender, started) = mpsc::unbounded_channel();
             let fake = Arc::new(Fake {
@@ -3566,6 +3608,63 @@ mod delegation_tests {
         assert!(
             error.contains("explore") && !error.contains("librarian,"),
             "{error}"
+        );
+    }
+
+    /// F4: a child runs under the permission preset and rules of the session that started it,
+    /// read when each run starts, so neither the first run nor a resume escapes a stricter mode.
+    #[tokio::test]
+    async fn children_inherit_the_session_permission_mode() {
+        let runtime = ExtensionRuntime::default();
+        runtime.set_flag(
+            PERMISSION_PRESET_FLAG,
+            FlagValue::String("read-only".into()),
+        );
+        runtime.set_flag(
+            PERMISSION_RULES_FLAG,
+            FlagValue::String("bash=deny,edit=ask".into()),
+        );
+        let harness = Harness::with_runtime(
+            json!({"agents": {"explore": {"models": ["x/y"]}}}),
+            runtime.clone(),
+        );
+        let argv = |id: &str| -> Vec<String> {
+            crate::runner::ProcessRunner::args(&harness.spec_of(id))
+                .into_iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let value_of = |args: &[String], flag: &str| {
+            let end = args.iter().position(|arg| arg == "--").expect("--");
+            let at = args[..end].iter().position(|arg| arg == flag)?;
+            Some(args[at + 1].clone())
+        };
+        let result = harness
+            .task(json!({"agent": "explore", "task": "where is it"}))
+            .await
+            .expect("explore");
+        let id = ids(&result).pop().expect("id");
+        harness.settle(&id).await;
+        let args = argv(&id);
+        assert_eq!(
+            value_of(&args, "--permission-preset").as_deref(),
+            Some("read-only")
+        );
+        assert_eq!(
+            value_of(&args, "--permission").as_deref(),
+            Some("bash=deny,edit=ask")
+        );
+
+        runtime.set_flag(PERMISSION_PRESET_FLAG, FlagValue::String("ask".into()));
+        harness
+            .scope
+            .manager()
+            .resume(&id, Some("more"), true)
+            .expect("resumed");
+        harness.settle(&id).await;
+        assert_eq!(
+            value_of(&argv(&id), "--permission-preset").as_deref(),
+            Some("ask")
         );
     }
 
