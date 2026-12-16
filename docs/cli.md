@@ -59,6 +59,7 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |
+| MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
 | RPC host | `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
@@ -68,6 +69,39 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 Extensions can register more flags; they are listed at the end of `mhc --help`. The delegation
 tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
 `"workpool"` for the worker side).
+
+## Session MCP servers
+
+`--mcp-config <file>` attaches MCP servers to one run without touching any settings file. The file
+is JSON of the form `{"mcpServers": {"<name>": {...}}}`, and each entry uses the same schema as an
+entry in `~/.omo/agent/mcp.json` (see [configuration.md](configuration.md#locations)): `command`,
+`args` and `env` for a stdio server, or `url`, `headers`, `bearerTokenEnv` and `auth` for a remote
+one.
+
+```json
+{
+  "mcpServers": {
+    "docs": { "url": "https://mcp.example.com/mcp", "bearerTokenEnv": "DOCS_MCP_TOKEN" },
+    "local": { "command": "my-mcp-server", "args": ["--stdio"] }
+  }
+}
+```
+
+The flag takes a single file path: inline JSON is not accepted, so a token kept in the file never
+shows up in the process list, and if the flag is repeated only the last value is used. A relative
+path is resolved from the directory mhc was started in. The servers are held in memory for that
+process only: mhc never writes them to `mcp.json` or any other file, and it re-attaches them
+whenever the session restarts in the same process (`/new`, resume, fork, session switch). `${VAR}`,
+`${VAR:-default}` and `bearerTokenEnv` are read from the environment of the mhc process; command
+substitution (`$(...)` or a leading `!`) is rejected. For that session a server from the flag
+replaces a same-named server from any other source (global, project, Claude Code or extension
+config), and a diagnostic names the source it replaced.
+
+A file that is missing, unreadable or invalid is reported as an error (on stderr and, with
+`--mode rpc`, on the RPC stream) in a message that starts with `--mcp-config <path>:`. The session
+still starts and every other MCP server still loads; only the servers from the flag are absent.
+Servers from the flag are trusted like the global `mcp.json`, not gated by project trust, and a
+stdio entry runs its command with the caller's trust, so only pass files you control.
 
 ## Interactive slash commands
 
