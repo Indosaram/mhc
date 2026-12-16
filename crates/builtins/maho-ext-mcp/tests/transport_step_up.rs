@@ -222,7 +222,8 @@ async fn step_up_reauthorizes_once_renews_and_retries_on_the_renewed_client() {
 async fn failed_reauthorization_never_retries_with_the_stale_token() {
     let rig = rig(Some("fresh"), None).await;
     let error = call(&rig.client).await.expect_err("expected an error");
-    assert_eq!(error.kind, McpErrorKind::Protocol);
+    // Upstream `send`: a 403 `insufficient_scope` that authorization cannot clear throws `UnauthorizedError`.
+    assert_eq!(error.kind, McpErrorKind::Auth);
     assert_eq!(error.cause.as_ref().expect("test fixture")["status"], 403);
     assert_eq!(rig.handler.renews.load(Ordering::SeqCst), 0);
     assert_eq!(

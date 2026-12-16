@@ -317,7 +317,7 @@ impl LegacySse {
                     .and_then(|v| v.to_str().ok()),
             );
             drop(response);
-            let error = owner.http_status_error(status, None);
+            let error = owner.http_status_error(status, None, auth.is_some());
             let Some(refresh) = &auth else {
                 return Err(error);
             };

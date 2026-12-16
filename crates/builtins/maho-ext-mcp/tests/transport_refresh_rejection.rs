@@ -179,7 +179,8 @@ async fn a_second_401_fails_with_the_status_in_the_cause() {
 async fn a_403_with_challenge_reports_header_and_required_scopes() {
     let rig = rig(Reject::Always403Scope).await;
     let error = call(&rig).await.expect_err("expected an error");
-    assert_eq!(error.kind, McpErrorKind::Protocol);
+    // Upstream `send`: a 403 `insufficient_scope` that authorization cannot clear throws `UnauthorizedError`.
+    assert_eq!(error.kind, McpErrorKind::Auth);
     let cause = error.cause.expect("test fixture");
     assert_eq!(cause["status"], 403);
     assert_eq!(
