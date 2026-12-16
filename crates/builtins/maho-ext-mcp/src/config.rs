@@ -1155,8 +1155,9 @@ const MCP_CONFIG_PATH_MAX_BYTES: usize = 4096;
 
 /// The file a `--mcp-config` value names; a relative path resolves against the process cwd. A bare
 /// flag is refused, and a value that looks like inline content is refused without being echoed. A
-/// value that names no file is not echoed either ([`merge_flag_mcp_servers`]), so a token pasted in
-/// place of the path never reaches stderr or a notify record.
+/// value that cannot be resolved (no working directory) or names no file
+/// ([`merge_flag_mcp_servers`]) is not echoed either, so a token pasted in place of the path never
+/// reaches stderr or a notify record.
 pub fn mcp_config_file(
     value: &maho_ext_api::FlagValue,
 ) -> Result<std::path::PathBuf, McpConfigValidationError> {
@@ -1174,7 +1175,7 @@ pub fn mcp_config_file(
         ));
     }
     std::path::absolute(path)
-        .map_err(|error| McpConfigValidationError(format!("--mcp-config {path}: {error}")))
+        .map_err(|error| McpConfigValidationError(format!("--mcp-config <value omitted>: {error}")))
 }
 
 /// Reads a `--mcp-config` file; the service passes `std::fs::read_to_string`.

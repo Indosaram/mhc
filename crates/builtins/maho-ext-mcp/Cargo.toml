@@ -60,3 +60,8 @@ workspace = true
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# Changes the process working directory, so it must not share a process with other tests.
+[[test]]
+name = "mcp_config_cwd_gone"
+path = "tests/mcp_config_cwd_gone.rs"
