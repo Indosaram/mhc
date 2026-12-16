@@ -1444,3 +1444,36 @@ async fn first_turn_does_not_wait_for_a_slow_server_whose_tools_and_instructions
         .expect("stub stops in time")
         .unwrap();
 }
+
+#[tokio::test]
+async fn session_start_attaches_the_servers_of_the_mcp_config_flag() {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("session-mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}}}).to_string(),
+    )
+    .unwrap();
+    let (api, service, ctx) = session_start_setup(root.path());
+    api.runtime.set_flag(
+        maho_ext_mcp::index::MCP_CONFIG_FLAG,
+        FlagValue::String(file.to_string_lossy().into_owned()),
+    );
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut session_start_event(), &ctx)
+        .await
+        .expect("session_start succeeds");
+    let turn = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        (api.registered.handlers[&EventKind::BeforeAgentStart][0])(&mut turn_event(), &ctx),
+    )
+    .await
+    .expect("attach settles");
+    assert!(turn.is_ok(), "{:?}", turn.err().map(|error| error.message));
+    let guard = service.lock().await;
+    let server = &guard.config.as_ref().expect("attached").servers["goat"];
+    assert_eq!(
+        server.source,
+        maho_ext_mcp::config_schema::McpServerSource::Flag
+    );
+    assert_eq!(server.source_path, file);
+}

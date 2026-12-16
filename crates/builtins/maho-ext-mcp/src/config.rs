@@ -1176,6 +1176,23 @@ pub fn mcp_config_file(
         .map_err(|error| McpConfigValidationError(format!("--mcp-config {path}: {error}")))
 }
 
+/// Reads a `--mcp-config` file; the service passes `std::fs::read_to_string`.
+pub type McpConfigReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
+
+/// The session's `--mcp-config` step of an attach: without a flag value it returns before any I/O.
+pub fn merge_session_mcp_config(
+    result: &mut ResolvedMcpConfig,
+    flag: Option<&maho_ext_api::FlagValue>,
+    env: &BTreeMap<String, String>,
+    agent_dir: &Path,
+    read: McpConfigReader<'_>,
+) -> Result<(), McpConfigValidationError> {
+    let Some(flag) = flag else {
+        return Ok(());
+    };
+    merge_flag_mcp_servers(result, &mcp_config_file(flag)?, env, agent_dir, read)
+}
+
 /// Merges the servers of the session's `--mcp-config` file into `result`. The file is the user's own
 /// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
 /// references); each of its servers replaces a same-named server of any source and trust state, so an
@@ -1186,11 +1203,12 @@ pub fn merge_flag_mcp_servers(
     file: &Path,
     env: &BTreeMap<String, String>,
     agent_dir: &Path,
+    read: McpConfigReader<'_>,
 ) -> Result<(), McpConfigValidationError> {
     let flag_error = |reason: &str| {
         McpConfigValidationError(format!("--mcp-config {}: {reason}", file.display()))
     };
-    let raw = std::fs::read_to_string(file)
+    let raw = read(file)
         .map_err(|e| e.to_string())
         .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
         .map_err(|reason| flag_error(&reason))?;

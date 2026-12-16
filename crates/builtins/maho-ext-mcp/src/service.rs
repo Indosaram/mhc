@@ -902,16 +902,13 @@ impl McpService {
             }
             // The session's own servers win over every file and extension source; a file that cannot
             // be used costs only its own servers, and the error reaches the user, not just the log.
-            if let Some(flag) = options.mcp_config
-                && let Err(error) = crate::config::mcp_config_file(flag).and_then(|file| {
-                    crate::config::merge_flag_mcp_servers(
-                        &mut config,
-                        &file,
-                        options.env,
-                        options.agent_dir,
-                    )
-                })
-            {
+            if let Err(error) = crate::config::merge_session_mcp_config(
+                &mut config,
+                options.mcp_config,
+                options.env,
+                options.agent_dir,
+                &|path: &Path| std::fs::read_to_string(path),
+            ) {
                 maho_ext_api::diagnostic(&error.0);
                 if let Some(ui) = &options.ui {
                     ui.notify(&error.0, maho_ext_api::NotificationType::Error);

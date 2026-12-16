@@ -36,7 +36,9 @@ fn merge(
     file: &Path,
     env: &BTreeMap<String, String>,
 ) -> Result<(), McpConfigValidationError> {
-    merge_flag_mcp_servers(result, file, env, &root.join("agent"))
+    merge_flag_mcp_servers(result, file, env, &root.join("agent"), &|path: &Path| {
+        fs::read_to_string(path)
+    })
 }
 fn flag_file(root: &Path, data: Value) -> std::path::PathBuf {
     let file = root.join("session/mcp-config.json");
@@ -330,6 +332,21 @@ async fn without_the_flag_the_session_config_is_the_loaded_config() {
         serde_json::to_value(&loaded).unwrap()
     );
     service.dispose().await.unwrap();
+    let opened = std::cell::RefCell::new(Vec::new());
+    let mut merged = loaded.clone();
+    merge_session_mcp_config(
+        &mut merged,
+        None,
+        &BTreeMap::new(),
+        &root.path().join("agent"),
+        &|path: &Path| {
+            opened.borrow_mut().push(path.to_path_buf());
+            fs::read_to_string(path)
+        },
+    )
+    .unwrap();
+    assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
+    assert_eq!(merged, loaded);
 }
 
 #[tokio::test]
@@ -388,6 +405,48 @@ async fn an_inline_value_is_refused_without_echoing_it() {
     );
     assert!(
         config.diagnostics.iter().all(|line| !line.contains(token)),
+        "{:?}",
+        config.diagnostics
+    );
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_merges_the_flag_over_an_extension_declared_server() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    fs::create_dir_all(&agent_dir).unwrap();
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{"x":{"command":"flag","enabled":false}}}),
+    );
+    let flag = path_flag(&file);
+    let mut service = McpService::new(Arc::new(HostMcpRegistry::default()), 78);
+    service
+        .attach_session_with_options(McpAttachOptions {
+            cwd: root.path(),
+            agent_dir: &agent_dir,
+            env: &BTreeMap::new(),
+            project_trusted: true,
+            declarations: &[declaration("x")],
+            mode: Some(ExtensionMode::Print),
+            session_id: Some("session"),
+            ui: None,
+            has_ui: false,
+            extension_connects_mcp_servers: false,
+            mcp_config: Some(&flag),
+        })
+        .await
+        .unwrap();
+    let config = service.config.clone().unwrap();
+    assert_eq!(config.servers["x"].source, McpServerSource::Flag);
+    assert_eq!(command_of(&config, "x").as_deref(), Some("flag"));
+    let expected = format!(
+        "MCP server 'x' from --mcp-config {} overrides extension config at <ext>.",
+        file.display()
+    );
+    assert!(
+        config.diagnostics.contains(&expected),
         "{:?}",
         config.diagnostics
     );
