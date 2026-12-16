@@ -3415,6 +3415,24 @@ async fn plain_bash_exclusion_keeps_user_bash() {
     session.dispose().await;
 }
 
+/// Extensions read the session's `--exclude-tools` entries through the bound runtime (delegated
+/// children inherit them), past the host's gated actions wrapper.
+#[tokio::test]
+async fn extensions_read_the_session_tool_exclusions() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let session = bash_excluded_session(&temp);
+    let runner = maho_ext_host::ExtensionRunner::new(
+        Vec::new(),
+        Default::default(),
+        Default::default(),
+        test_extension_context(&session),
+    );
+    let runtime = runner.runtime.clone();
+    session.set_extension_runner(runner).await;
+    assert_eq!(runtime.excluded_tool_names(), Ok(vec!["bash".to_owned()]));
+    session.dispose().await;
+}
+
 #[test]
 fn idle_release_tokenizes_spilled_runtime_strings_and_the_next_read_rehydrates_them() {
     let temp = tempfile::tempdir().expect("tempdir");

@@ -3955,6 +3955,9 @@ impl maho_ext_api::ExtensionActions for SessionExtensionActions {
     fn has_tool(&self, name: &str) -> Result<bool, maho_ext_api::ExtensionFailure> {
         Ok(self.session()?.has_tool(name))
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, maho_ext_api::ExtensionFailure> {
+        Ok(self.session()?.excluded_tool_names().unwrap_or_default())
+    }
 }
 
 impl maho_ext_api::ExtensionSessionActions for SessionExtensionActions {

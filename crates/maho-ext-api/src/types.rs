@@ -4597,6 +4597,11 @@ pub trait ExtensionActions: Send + Sync {
     fn has_tool(&self, name: &str) -> Result<bool, ExtensionFailure> {
         Ok(self.get_all_tools()?.iter().any(|tool| tool.name == name))
     }
+    /// The session's tool exclusion entries (`--exclude-tools`: names and `prefix*` patterns). A
+    /// session overrides it and a wrapper must forward it: delegated children inherit this list.
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        Ok(Vec::new())
+    }
     /// `send_user_message` with the origin captured at call admission.
     fn send_user_message_with_origin(
         &self,
@@ -6265,6 +6270,18 @@ impl ExtensionRuntime {
             .ok_or_else(|| {
                 ExtensionFailure::new("Extension actions are unavailable during registration")
             })
+    }
+    /// The bound session's tool exclusion entries; none before a session is bound. Fails once the
+    /// runtime is retired.
+    pub fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.assert_active()?;
+        let actions = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .actions
+            .clone();
+        actions.map_or_else(|| Ok(Vec::new()), |actions| actions.excluded_tool_names())
     }
     pub fn get_flag(&self, name: &str) -> Option<FlagValue> {
         self.assert_active_or_panic();

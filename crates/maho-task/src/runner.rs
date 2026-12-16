@@ -36,13 +36,14 @@ impl CancelToken {
 }
 
 /// The permission mode a child inherits from the session that started it: that session's
-/// `--permission-preset` and `--permission` values (`None` = not set there). A child never runs
-/// with less restriction than its parent; with no UI to ask, the child's "ask" answers are
-/// denials.
+/// `--permission-preset` and `--permission` values (`None` = not set there) and its
+/// `--exclude-tools` entries, added to the child's own exclusions. A child never runs with less
+/// restriction than its parent; with no UI to ask, the child's "ask" answers are denials.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChildPermissions {
     pub preset: Option<String>,
     pub rules: Option<String>,
+    pub exclude_tools: Vec<String>,
 }
 
 /// Everything one run needs.
@@ -171,9 +172,15 @@ impl ProcessRunner {
             args.push("--tools".into());
             args.push(tools.join(",").into());
         }
-        if !spec.exclude_tools.is_empty() {
+        let mut exclude = spec.exclude_tools.clone();
+        for tool in &spec.permissions.exclude_tools {
+            if !exclude.contains(tool) {
+                exclude.push(tool.clone());
+            }
+        }
+        if !exclude.is_empty() {
             args.push("--exclude-tools".into());
-            args.push(spec.exclude_tools.join(",").into());
+            args.push(exclude.join(",").into());
         }
         if let Some(preset) = &spec.permissions.preset {
             args.push("--permission-preset".into());
@@ -348,6 +355,7 @@ mod tests {
         run.permissions = ChildPermissions {
             preset: Some("read-only".into()),
             rules: Some("bash=deny,edit:src/*=ask".into()),
+            ..ChildPermissions::default()
         };
         let args: Vec<String> = ProcessRunner::args(&run)
             .into_iter()
@@ -365,6 +373,24 @@ mod tests {
                 "-starts with a dash"
             ]
         );
+    }
+
+    /// The parent's `--exclude-tools` entries reach the child, added once to its own exclusions.
+    #[test]
+    fn adds_the_parent_exclusions_to_the_child_exclusions() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        run.permissions.exclude_tools = vec!["computer".into(), "bash".into(), "computer_*".into()];
+        let args: Vec<String> = ProcessRunner::args(&run)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args
+            .iter()
+            .position(|a| a == "--exclude-tools")
+            .expect("--exclude-tools");
+        assert_eq!(args[at + 1], "bash,computer,computer_*");
+        assert_eq!(args.iter().filter(|a| *a == "--exclude-tools").count(), 1);
     }
 
     #[cfg(unix)]

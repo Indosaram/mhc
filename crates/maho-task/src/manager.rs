@@ -53,7 +53,7 @@ pub type ChangeListener = Arc<dyn Fn() + Send + Sync>;
 /// A notice to the parent kept back while its session is held; it reports whether it was sent.
 pub type HeldNotice = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
-/// Reads a session's current permission mode for the children it starts.
+/// Reads a session's current permission mode and tool exclusions for the children it starts.
 pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 
 pub struct TaskManagerOptions {

@@ -57,6 +57,9 @@ impl ExtensionActions for GatedActions {
     fn get_all_tools(&self) -> Result<Vec<ToolInfo>, ExtensionFailure> {
         self.inner.get_all_tools()
     }
+    fn excluded_tool_names(&self) -> Result<Vec<String>, ExtensionFailure> {
+        self.inner.excluded_tool_names()
+    }
     fn lifecycle(&self) -> Result<Arc<dyn LifecycleApi>, ExtensionFailure> {
         self.inner.lifecycle()
     }
