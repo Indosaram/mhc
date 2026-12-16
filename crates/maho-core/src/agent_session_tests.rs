@@ -8494,6 +8494,61 @@ async fn unbound_reload_keeps_flag_values_and_skips_session_start() {
     session.dispose().await;
 }
 
+#[tokio::test]
+async fn new_session_keeps_the_launch_flag_values() {
+    let session = test_session();
+    let extension = maho_ext_api::LoadedExtension::new(
+        "<inline:new-session-flags>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    let retained = extension.clone();
+    let runtime = maho_ext_api::ExtensionRuntime::default();
+    runtime.set_flag(
+        "mcp-config",
+        FlagValue::String("/tmp/session-mcp.json".into()),
+    );
+    runtime.set_flag("permission-preset", FlagValue::String("read-only".into()));
+    let mut runner = maho_ext_host::ExtensionRunner::new(
+        vec![extension],
+        runtime,
+        Default::default(),
+        test_extension_context(&session),
+    );
+    runner.set_runtime_factory(Arc::new(move |context| {
+        let extension = retained.clone();
+        Box::pin(async move {
+            Ok(maho_ext_host::ExtensionRunner::new(
+                vec![extension],
+                Default::default(),
+                Default::default(),
+                context,
+            ))
+        })
+    }));
+    session.set_extension_runner(runner).await;
+    assert!(session.new_session(None).await.expect("new session"));
+    let flags = session
+        .extension_runner
+        .lock()
+        .await
+        .as_ref()
+        .map(|runner| {
+            (
+                runner.runtime.get_flag("mcp-config"),
+                runner.runtime.get_flag("permission-preset"),
+            )
+        });
+    assert_eq!(
+        flags,
+        Some((
+            Some(FlagValue::String("/tmp/session-mcp.json".into())),
+            Some(FlagValue::String("read-only".into())),
+        ))
+    );
+    session.dispose().await;
+}
+
 fn register_window(runtime: &mut ModelRuntime, window: f64) {
     runtime
         .register_provider(

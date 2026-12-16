@@ -15346,13 +15346,6 @@ impl AgentSession {
     async fn rebuild_runtime_for_reload(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
         self.ensure_extension_recreation().await?;
         self.abort().await;
-        let previous_flag_values = self
-            .extension_runner
-            .lock()
-            .await
-            .as_ref()
-            .map(|runner| runner.runtime.flag_values())
-            .unwrap_or_default();
         let session_flag_values = self.state().flag_values.clone();
         self.emit_session_shutdown(maho_ext_api::SessionReason::Reload)
             .await;
@@ -15385,10 +15378,8 @@ impl AgentSession {
             .await;
         self.retire_session_control(retiring).await;
         renewed?;
+        // The renewal carried the retired runtime's flag values over (`recreate_with_context`).
         if let Some(runner) = self.extension_runner.lock().await.as_ref() {
-            for (name, value) in previous_flag_values {
-                runner.runtime.set_flag(&name, value);
-            }
             // A flag set while this reload ran (a permission preset change) reached only the session
             // and the retired runner; it carries over to the fresh one (senpi#2842, #3420).
             let current = self.state().flag_values.clone();

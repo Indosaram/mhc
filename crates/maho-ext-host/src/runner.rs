@@ -1313,6 +1313,11 @@ impl ExtensionRunner {
             .as_ref()
             .ok_or_else(|| ExtensionFailure::new("Extension runtime factory is not bound"))?;
         let mut runner = factory(context).await?;
+        // Launch flag values (`--mcp-config`, `--permission-preset`, ...) belong to the process, not
+        // to one runtime: every renewal (new session, fork, resume, reload) starts with them.
+        for (name, value) in self.runtime.flag_values() {
+            runner.runtime.set_flag(&name, value);
+        }
         runner.runtime_factory = self.runtime_factory.clone();
         runner.error_listeners = self.error_listeners.clone();
         runner.session_error_listener = self.session_error_listener.clone();
