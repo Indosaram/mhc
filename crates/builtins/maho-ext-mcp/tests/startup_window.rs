@@ -112,6 +112,7 @@ async fn unbound_service_releases_startup_window_after_connect() {
             ui: None,
             has_ui: false,
             extension_connects_mcp_servers: false,
+            mcp_config: None,
         })
         .await
         .unwrap();
@@ -269,6 +270,7 @@ async fn forward_mcp_control_inventory_filters_by_attached_and_forwards_startup_
             ui: None,
             has_ui: false,
             extension_connects_mcp_servers: false,
+            mcp_config: None,
         })
         .await
         .unwrap();

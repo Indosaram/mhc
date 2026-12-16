@@ -240,4 +240,21 @@ mod tests {
             matches!(refused, HeldSessionAttachPlan::Refusal(ref msg) if msg.contains("--system-prompt"))
         );
     }
+
+    #[tokio::test]
+    async fn refuses_a_session_mcp_config_for_a_held_session() {
+        let args = Args {
+            unknown_flags: std::collections::BTreeMap::from([(
+                "mcp-config".to_owned(),
+                super::super::args::FlagValue::String("/tmp/goat-mcp.json".to_owned()),
+            )]),
+            ..Default::default()
+        };
+        let refused = held_session_attach_plan(&args, Path::new("."), true)
+            .await
+            .expect("refused");
+        assert!(
+            matches!(refused, HeldSessionAttachPlan::Refusal(ref msg) if msg.contains("--mcp-config"))
+        );
+    }
 }

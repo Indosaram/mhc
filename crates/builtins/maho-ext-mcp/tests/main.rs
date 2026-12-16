@@ -98,6 +98,8 @@ pub mod service_register;
 pub mod service_skill_sse;
 #[path = "service_snapshot.rs"]
 pub mod service_snapshot;
+#[path = "session_config.rs"]
+pub mod session_config;
 #[path = "session_exposure.rs"]
 pub mod session_exposure;
 #[path = "shared_connection.rs"]

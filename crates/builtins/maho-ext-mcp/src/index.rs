@@ -34,6 +34,15 @@ pub fn register_mcp_lifecycle_with_tool_search(
     owner: u64,
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
 ) -> Arc<tokio::sync::Mutex<McpService>> {
+    api.register_flag(
+        MCP_CONFIG_FLAG,
+        maho_ext_api::FlagType::String { default: None },
+        Some(
+            "Attach MCP servers for this session only from a JSON file ({\"mcpServers\":{...}})"
+                .into(),
+        ),
+    );
+    let flag_runtime = api.runtime.clone();
     let mut service = McpService::new(registry, owner);
     if crate::config::role_restricted(&api.profile.session_context) {
         service.restrict_to_builtin_servers();
@@ -185,6 +194,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let tc_events = publish_events.clone();
         let tc_binding = binding.clone();
         let tc_reveal = skill_reveal.clone();
+        let tc_runtime = flag_runtime.clone();
         api.on(
             EventKind::ToolCall,
             Arc::new(move |event, ctx| {
@@ -201,6 +211,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let events = tc_events.clone();
                 let binding = tc_binding.clone();
                 let reveal = tc_reveal.clone();
+                let flag_runtime = tc_runtime.clone();
                 let read_path = match &event {
                     ExtensionEvent::ToolCall(call) if call.tool_name == "read" => call
                         .input
@@ -233,6 +244,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             let events = events.clone();
                             let binding = binding.clone();
                             let session_id_for_task = session_id.clone();
+                            let mcp_config = session_mcp_config(&flag_runtime);
                             let task = tokio::spawn(async move {
                                 let outcome = if is_primary {
                                     attach_context(
@@ -242,6 +254,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                                         tool_search,
                                         events,
                                         binding,
+                                        mcp_config,
                                     )
                                     .await
                                     .map_err(|error| error.message)
@@ -315,6 +328,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let start_latest = latest_attach;
         let start_session_flag = session_started.clone();
         let start_attach_flag = attach_started.clone();
+        let start_runtime = flag_runtime.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |event, ctx| {
@@ -351,6 +365,8 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let events = start_events.clone();
                 let attach_publisher = start_publisher.clone();
                 let ctx = ctx.clone();
+                // Read on every attach, so /new, a switch, fork or resume keep the session's servers.
+                let mcp_config = session_mcp_config(&start_runtime);
                 // index.ts `void work`: first paint does not wait for the attach; prompt preparation
                 // (BeforeAgentStart) and the /mcp commands wait for its outcome instead.
                 let task = tokio::spawn(async move {
@@ -361,6 +377,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                         tool_search,
                         events.clone(),
                         start_binding,
+                        mcp_config,
                     )
                     .await;
                     tx.send_replace(Some(result.clone().map_err(|error| error.message)));
@@ -459,6 +476,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let before_tasks = scope_tasks;
         let before_attach_flag = attach_started;
         let before_registrar = registrar;
+        let before_runtime = flag_runtime;
         let before_search = tool_search;
         let before_binding = binding;
         let before_reveal = skill_reveal;
@@ -480,6 +498,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let elicitation_ui = before_elicitation.clone();
                 let instructions = before_instructions.clone();
                 let session_binding = before_session_binding.clone();
+                let flag_runtime = before_runtime.clone();
                 Box::pin(async move {
                     // index.ts `onBeforeAgentStart`: an error (a failed attach included) is reported to
                     // the MCP log and the turn goes on without the MCP block; a failed attach is not
@@ -530,6 +549,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                             let service_handle = service.clone();
                             let task_ctx = ctx.clone();
                             let task_events = events.clone();
+                            let mcp_config = session_mcp_config(&flag_runtime);
                             let task = tokio::spawn(async move {
                                 let result = attach_context(
                                     &service_handle,
@@ -538,6 +558,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                                     tool_search,
                                     task_events,
                                     binding,
+                                    mcp_config,
                                 )
                                 .await;
                                 tx.send_replace(Some(result.map_err(|error| error.message)));
@@ -720,6 +741,21 @@ async fn wait_for_startup_registration(service_handle: &tokio::sync::Mutex<McpSe
     registration.wait(timeout).await;
 }
 
+/// The launch flag naming the session's MCP config file (`--mcp-config <path>`).
+pub const MCP_CONFIG_FLAG: &str = "mcp-config";
+
+/// The session's `--mcp-config` file, read from the live runtime when an attach starts; a relative
+/// path resolves against the process cwd.
+fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<std::path::PathBuf> {
+    match runtime.get_flag(MCP_CONFIG_FLAG) {
+        Some(maho_ext_api::FlagValue::String(value)) => {
+            // `absolute` fails only for an empty path, which the read then reports by name.
+            Some(std::path::absolute(&value).unwrap_or_else(|_| value.into()))
+        }
+        Some(maho_ext_api::FlagValue::Boolean(_)) | None => None,
+    }
+}
+
 async fn attach_context(
     service_handle: &Arc<tokio::sync::Mutex<McpService>>,
     ctx: &maho_ext_api::ExtensionContext,
@@ -727,6 +763,7 @@ async fn attach_context(
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
     events: maho_ext_api::EventBus,
     binding: Arc<Mutex<Option<Arc<crate::service::McpSessionBinding>>>>,
+    mcp_config: Option<std::path::PathBuf>,
 ) -> Result<(), ExtensionFailure> {
     let env = std::env::vars().collect();
     let declarations = if ctx.extension_connects_mcp_servers() {
@@ -760,6 +797,7 @@ async fn attach_context(
             ui,
             has_ui: ctx.has_ui,
             extension_connects_mcp_servers: ctx.extension_connects_mcp_servers(),
+            mcp_config: mcp_config.as_deref(),
         })
         .await
         .map_err(|error| ExtensionFailure::new(error.to_string()))?;

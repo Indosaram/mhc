@@ -1150,6 +1150,63 @@ pub fn merge_extension_mcp_servers_in(
     Ok(())
 }
 
+/// Merges the servers of the session's `--mcp-config` file into `result`. The file is the user's own
+/// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
+/// references); each of its servers replaces a same-named server of any source and trust state, so an
+/// untrusted project server of that name is never spawned. The servers live only in this session's
+/// config: nothing is written. A file that cannot be used merges nothing, and the error names it.
+pub fn merge_flag_mcp_servers(
+    result: &mut ResolvedMcpConfig,
+    file: &Path,
+    env: &BTreeMap<String, String>,
+    agent_dir: &Path,
+) -> Result<(), McpConfigValidationError> {
+    let flag_error = |reason: &str| {
+        McpConfigValidationError(format!("--mcp-config {}: {reason}", file.display()))
+    };
+    let raw = std::fs::read_to_string(file)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+        .map_err(|reason| flag_error(&reason))?;
+    let config = trusted_config(Some(raw), env, file)
+        .map_err(|error| flag_error(&error.0))?
+        .unwrap_or_default();
+    if config.settings.is_some() {
+        result.diagnostics.push(format!(
+            "--mcp-config {}: settings are ignored; only mcpServers apply to the session.",
+            file.display()
+        ));
+    }
+    let servers = config
+        .mcp_servers
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, declaration)| {
+            resolved_server(
+                name,
+                McpServerSource::Flag,
+                file.to_path_buf(),
+                normalize_server(declaration),
+                Some(agent_dir),
+            )
+            .map_err(|error| flag_error(&error.0))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for server in servers {
+        if let Some(existing) = result.servers.get(&server.name) {
+            result.diagnostics.push(format!(
+                "MCP server '{}' from --mcp-config {} overrides {} config at {}.",
+                server.name,
+                file.display(),
+                existing.source,
+                existing.source_path.display()
+            ));
+        }
+        result.servers.insert(server.name.clone(), server);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod role_restriction_tests {
     use super::*;

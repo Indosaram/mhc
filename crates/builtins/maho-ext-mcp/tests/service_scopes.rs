@@ -126,6 +126,7 @@ async fn service_scopes_route_origins_and_refuse_concurrent_cross_scope_legacy_e
             ui: None,
             has_ui: true,
             extension_connects_mcp_servers: false,
+            mcp_config: None,
         })
         .await
         .unwrap();
