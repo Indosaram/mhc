@@ -34,6 +34,8 @@ pub mod faux_session;
 pub mod health;
 #[path = "host_registry.rs"]
 pub mod host_registry;
+#[path = "http_unauthenticated_connect.rs"]
+pub mod http_unauthenticated_connect;
 #[path = "idle.rs"]
 pub mod idle;
 #[path = "index.rs"]

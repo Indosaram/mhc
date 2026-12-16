@@ -360,33 +360,24 @@ impl LegacySse {
         auth: Option<&crate::auth::oauth_refresh::McpRefreshManager>,
     ) -> Result<Response, McpError> {
         let mut headers = self.headers.clone();
-        if let Some(refresh) = auth {
-            let tokens = refresh
-                .ensure_fresh()
-                .await
-                .map_err(|error| {
-                    let terminal = crate::needs_auth::is_oauth_needs_auth_error(&error);
-                    let mut err = failure(
-                        &owner.server,
-                        if terminal {
-                            McpErrorKind::Auth
-                        } else {
-                            McpErrorKind::Connect
-                        },
-                        "MCP OAuth refresh failed",
-                        "request",
-                    );
-                    err.retriable = !terminal;
-                    err
-                })?
-                .ok_or_else(|| {
-                    failure(
-                        &owner.server,
-                        McpErrorKind::Auth,
-                        "MCP requires authorization",
-                        "request",
-                    )
-                })?;
+        if let Some(refresh) = auth
+            && let Some(tokens) = refresh.ensure_fresh().await.map_err(|error| {
+                let terminal = crate::needs_auth::is_oauth_needs_auth_error(&error);
+                let mut err = failure(
+                    &owner.server,
+                    if terminal {
+                        McpErrorKind::Auth
+                    } else {
+                        McpErrorKind::Connect
+                    },
+                    "MCP OAuth refresh failed",
+                    "request",
+                );
+                err.retriable = !terminal;
+                err
+            })?
+        {
+            // Without a stored token the request goes out unauthenticated, as upstream; a 401 asks for auth.
             let mut value =
                 header::HeaderValue::from_str(&format!("Bearer {}", tokens.access_token)).map_err(
                     |_| {
