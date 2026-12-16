@@ -1150,6 +1150,32 @@ pub fn merge_extension_mcp_servers_in(
     Ok(())
 }
 
+/// Values longer than this are taken for inline content, not a path.
+const MCP_CONFIG_PATH_MAX_BYTES: usize = 4096;
+
+/// The file a `--mcp-config` value names; a relative path resolves against the process cwd. A bare
+/// flag is refused, and a value that looks like inline content is refused without being echoed, so a
+/// token pasted in its place never reaches stderr or a notify record.
+pub fn mcp_config_file(
+    value: &maho_ext_api::FlagValue,
+) -> Result<std::path::PathBuf, McpConfigValidationError> {
+    let path = match value {
+        maho_ext_api::FlagValue::String(path) if !path.trim().is_empty() => path,
+        maho_ext_api::FlagValue::String(_) | maho_ext_api::FlagValue::Boolean(_) => {
+            return Err(McpConfigValidationError(
+                "--mcp-config requires a file path".into(),
+            ));
+        }
+    };
+    if path.contains('{') || path.contains('\n') || path.len() > MCP_CONFIG_PATH_MAX_BYTES {
+        return Err(McpConfigValidationError(
+            "--mcp-config <inline value omitted>: expected a file path".into(),
+        ));
+    }
+    std::path::absolute(path)
+        .map_err(|error| McpConfigValidationError(format!("--mcp-config {path}: {error}")))
+}
+
 /// Merges the servers of the session's `--mcp-config` file into `result`. The file is the user's own
 /// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
 /// references); each of its servers replaces a same-named server of any source and trust state, so an

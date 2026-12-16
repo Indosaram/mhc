@@ -744,16 +744,10 @@ async fn wait_for_startup_registration(service_handle: &tokio::sync::Mutex<McpSe
 /// The launch flag naming the session's MCP config file (`--mcp-config <path>`).
 pub const MCP_CONFIG_FLAG: &str = "mcp-config";
 
-/// The session's `--mcp-config` file, read from the live runtime when an attach starts; a relative
-/// path resolves against the process cwd.
-fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<std::path::PathBuf> {
-    match runtime.get_flag(MCP_CONFIG_FLAG) {
-        Some(maho_ext_api::FlagValue::String(value)) => {
-            // `absolute` fails only for an empty path, which the read then reports by name.
-            Some(std::path::absolute(&value).unwrap_or_else(|_| value.into()))
-        }
-        Some(maho_ext_api::FlagValue::Boolean(_)) | None => None,
-    }
+/// The session's `--mcp-config` value, read from the live runtime when an attach starts. A bare flag
+/// arrives as a boolean and is kept, so the attach reports it instead of skipping it.
+fn session_mcp_config(runtime: &maho_ext_api::ExtensionRuntime) -> Option<maho_ext_api::FlagValue> {
+    runtime.get_flag(MCP_CONFIG_FLAG)
 }
 
 async fn attach_context(
@@ -763,7 +757,7 @@ async fn attach_context(
     tool_search: Option<Arc<tokio::sync::Mutex<maho_ext_tool_search::service::ToolSearchService>>>,
     events: maho_ext_api::EventBus,
     binding: Arc<Mutex<Option<Arc<crate::service::McpSessionBinding>>>>,
-    mcp_config: Option<std::path::PathBuf>,
+    mcp_config: Option<maho_ext_api::FlagValue>,
 ) -> Result<(), ExtensionFailure> {
     let env = std::env::vars().collect();
     let declarations = if ctx.extension_connects_mcp_servers() {
@@ -797,7 +791,7 @@ async fn attach_context(
             ui,
             has_ui: ctx.has_ui,
             extension_connects_mcp_servers: ctx.extension_connects_mcp_servers(),
-            mcp_config: mcp_config.as_deref(),
+            mcp_config: mcp_config.as_ref(),
         })
         .await
         .map_err(|error| ExtensionFailure::new(error.to_string()))?;

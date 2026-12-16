@@ -139,8 +139,8 @@ pub struct McpAttachOptions<'a> {
     pub ui: Option<Arc<dyn maho_ext_api::ExtensionUi>>,
     pub has_ui: bool,
     pub extension_connects_mcp_servers: bool,
-    /// The session's `--mcp-config` file; `None` reads nothing beyond the configured files.
-    pub mcp_config: Option<&'a Path>,
+    /// The session's `--mcp-config` value; `None` reads nothing beyond the configured files.
+    pub mcp_config: Option<&'a maho_ext_api::FlagValue>,
 }
 
 pub struct McpService {
@@ -902,13 +902,15 @@ impl McpService {
             }
             // The session's own servers win over every file and extension source; a file that cannot
             // be used costs only its own servers, and the error reaches the user, not just the log.
-            if let Some(file) = options.mcp_config
-                && let Err(error) = crate::config::merge_flag_mcp_servers(
-                    &mut config,
-                    file,
-                    options.env,
-                    options.agent_dir,
-                )
+            if let Some(flag) = options.mcp_config
+                && let Err(error) = crate::config::mcp_config_file(flag).and_then(|file| {
+                    crate::config::merge_flag_mcp_servers(
+                        &mut config,
+                        &file,
+                        options.env,
+                        options.agent_dir,
+                    )
+                })
             {
                 maho_ext_api::diagnostic(&error.0);
                 if let Some(ui) = &options.ui {

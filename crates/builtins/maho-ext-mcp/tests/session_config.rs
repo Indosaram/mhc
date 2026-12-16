@@ -1,7 +1,7 @@
 //! `--mcp-config`: a session's own MCP servers, merged over every configured source and never written.
 use maho_ext_api::{
     EventBus, ExtensionApi, ExtensionMode, ExtensionRuntime, ExtensionSessionProfile, FlagType,
-    LoadedExtension, SourceInfo,
+    FlagValue, LoadedExtension, SourceInfo,
 };
 use maho_ext_mcp::{
     config::*,
@@ -61,9 +61,12 @@ fn declaration(name: &str) -> maho_ext_api::RegisteredMcpServerDeclaration {
         registration_cwd: "/tmp/ext".into(),
     }
 }
+fn path_flag(file: &Path) -> FlagValue {
+    FlagValue::String(file.to_string_lossy().into_owned())
+}
 async fn attach(
     root: &Path,
-    mcp_config: Option<&Path>,
+    mcp_config: Option<FlagValue>,
 ) -> (
     McpService,
     Result<(), maho_ext_mcp::service::McpServiceError>,
@@ -83,7 +86,7 @@ async fn attach(
             ui: None,
             has_ui: false,
             extension_connects_mcp_servers: false,
-            mcp_config,
+            mcp_config: mcp_config.as_ref(),
         })
         .await;
     (service, attached)
@@ -288,7 +291,7 @@ async fn a_bad_flag_file_still_attaches_the_configured_servers() {
         json!({"mcpServers":{"own":{"command":"never-run","enabled":false}}}),
     );
     let file = root.path().join("absent.json");
-    let (mut service, attached) = attach(root.path(), Some(&file)).await;
+    let (mut service, attached) = attach(root.path(), Some(path_flag(&file))).await;
     attached.unwrap();
     let config = service.config.clone().unwrap();
     assert_eq!(config.servers["own"].source, McpServerSource::Global);
@@ -337,7 +340,7 @@ async fn the_flag_file_is_read_only_and_no_config_file_is_written() {
         json!({"mcpServers":{"goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}}}),
     );
     let before = fs::read(&file).unwrap();
-    let (mut service, attached) = attach(root.path(), Some(&file)).await;
+    let (mut service, attached) = attach(root.path(), Some(path_flag(&file))).await;
     attached.unwrap();
     assert_eq!(
         service.config.as_ref().unwrap().servers["goat"].source,
@@ -346,5 +349,47 @@ async fn the_flag_file_is_read_only_and_no_config_file_is_written() {
     assert_eq!(fs::read(&file).unwrap(), before);
     assert!(!root.path().join("agent/mcp.json").exists());
     assert!(!root.path().join(".omo/mcp.json").exists());
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_bare_flag_is_reported_instead_of_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut service, attached) = attach(root.path(), Some(FlagValue::Boolean(true))).await;
+    attached.unwrap();
+    let diagnostics = &service.config.as_ref().unwrap().diagnostics;
+    assert!(
+        diagnostics
+            .iter()
+            .any(|line| line == "--mcp-config requires a file path"),
+        "{diagnostics:?}"
+    );
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_inline_value_is_refused_without_echoing_it() {
+    let root = tempfile::tempdir().unwrap();
+    let token = "inline-secret-token";
+    let inline = format!(
+        r#"{{"mcpServers":{{"goat":{{"url":"http://127.0.0.1:9/mcp","headers":{{"Authorization":"Bearer {token}"}}}}}}}}"#
+    );
+    let (mut service, attached) = attach(root.path(), Some(FlagValue::String(inline))).await;
+    attached.unwrap();
+    let config = service.config.as_ref().unwrap();
+    assert!(!config.servers.contains_key("goat"));
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .any(|line| line == "--mcp-config <inline value omitted>: expected a file path"),
+        "{:?}",
+        config.diagnostics
+    );
+    assert!(
+        config.diagnostics.iter().all(|line| !line.contains(token)),
+        "{:?}",
+        config.diagnostics
+    );
     service.dispose().await.unwrap();
 }
