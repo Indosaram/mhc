@@ -35,7 +35,7 @@ fn merge(
     root: &Path,
     file: &Path,
     env: &BTreeMap<String, String>,
-) -> Result<(), McpConfigValidationError> {
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
     merge_flag_mcp_servers(result, file, env, &root.join("agent"), &|path: &Path| {
         fs::read_to_string(path)
     })
