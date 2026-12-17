@@ -189,6 +189,7 @@ impl ProcessModel {
             log: self.work_dir.join("child.log"),
             output: self.work_dir.join("reply.jsonl"),
             wrapper,
+            extra_rules: None,
         })
     }
 }

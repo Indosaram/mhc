@@ -38,6 +38,8 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# The reflection lane's worktree rules are checked against the real permission evaluation.
+maho-ext-permission-system = { path = "../builtins/maho-ext-permission-system" }
 
 [lints]
 workspace = true

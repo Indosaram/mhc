@@ -7,7 +7,7 @@
 //! [`crate::cursor`]. This module captures snapshots, runs a reserved run end to end, and backs
 //! `mhc memory run-lane`.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -93,6 +93,9 @@ pub struct ChildLaunch {
     pub output: PathBuf,
     /// An argv prefix the child runs under (the OS sandbox); empty starts it directly.
     pub wrapper: Vec<String>,
+    /// `--permission` rules appended after the session's own, so they win on a match (the last
+    /// matching rule decides).
+    pub extra_rules: Option<String>,
 }
 
 /// Starts the reflection child; tests substitute one that edits the worktree directly.
@@ -104,14 +107,22 @@ pub trait ReflectionChild: Send + Sync {
 pub struct ProcessChild {
     pub executable: PathBuf,
     /// The permission mode and tool exclusions of the session that started the lane, which every
-    /// child keeps: a lane child never runs with less restriction than that session.
+    /// child keeps; only a launch's `extra_rules` add to it.
     pub permissions: maho_task::ChildPermissions,
 }
 
 impl ProcessChild {
     /// The child's command line: the sandbox prefix, this executable, the session's permission
-    /// flags, then the launch's own arguments.
+    /// flags with the launch's extra rules after the session's rules, then the launch's own
+    /// arguments. `--permission` keeps only its last value, so the rules go in one value.
     fn command(&self, launch: &ChildLaunch) -> Command {
+        let mut permissions = self.permissions.clone();
+        if let Some(extra) = &launch.extra_rules {
+            permissions.rules = Some(match permissions.rules.as_deref() {
+                Some(rules) if !rules.trim().is_empty() => format!("{rules},{extra}"),
+                _ => extra.clone(),
+            });
+        }
         let mut command = match launch.wrapper.split_first() {
             Some((program, prefix)) => {
                 let mut command = Command::new(program);
@@ -120,9 +131,7 @@ impl ProcessChild {
             }
             None => Command::new(&self.executable),
         };
-        command
-            .args(self.permissions.flag_args())
-            .args(&launch.args);
+        command.args(permissions.flag_args()).args(&launch.args);
         command
     }
 }
@@ -919,6 +928,92 @@ pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
     Ok(orphans)
 }
 
+/// The memory homes a reflection child edits: the directories [`crate::engine::is_content_path`]
+/// accepts, so a change anywhere else fails the run anyway. Neither the worktree root nor its
+/// `.git` link is among them.
+const MEMORY_HOMES: [&str; 6] = [
+    "system",
+    "notes",
+    "people",
+    "project",
+    "reference",
+    "skills",
+];
+
+/// `text` as a `--permission` pattern, when a rule can carry it: a `,` or `=` would split the
+/// flag value, and a `*` or `?` would widen the rule.
+fn rule_pattern(text: &str) -> Result<String, String> {
+    if text.contains([',', '=', '*', '?']) {
+        return Err(format!("{text} cannot be written as a permission rule"));
+    }
+    Ok(text.to_owned())
+}
+
+/// The canonical spelling of the existing `path` as a `--permission` pattern.
+fn canonical_rule_pattern(path: &Path) -> Result<String, String> {
+    let resolved = path
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let text = resolved
+        .to_str()
+        .ok_or_else(|| format!("{} is not valid UTF-8", resolved.display()))?;
+    // Tools never spell a path with the verbatim prefix of a Windows canonical path.
+    let text = match text.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => rest,
+        _ => text,
+    };
+    rule_pattern(text)
+}
+
+/// The `--permission` rules that let a reflection child do its job under any session mode. They
+/// go after the session's own rules, so they decide wherever they match (the last matching rule
+/// wins); everything else, bash and eval included, keeps the session's decision.
+///
+/// The child may read and edit (`edit` covers edit, write, apply_patch and multiedit) the memory
+/// homes of its worktree, and read the conversations file, which lies outside the worktree. `read`
+/// and `edit` are matched against the path as the model wrote it, not the resolved path, so each
+/// home is allowed relative (`notes/*`, `./notes/*`) and under the worktree's canonical absolute
+/// path. A wildcard matches `/` and `..` too, so the spellings with `..` under a home, which could
+/// leave the worktree, are denied again after the allows. A path that no rule can carry fails the
+/// whole set, and the child then runs under the session's mode alone.
+fn worktree_permission_rules(worktree: &Path, conversations: &Path) -> Result<String, String> {
+    let root = canonical_rule_pattern(worktree)?;
+    let mut files = vec![canonical_rule_pattern(conversations)?];
+    // The task names the file as given, and an external path is allowed only when every spelling
+    // of it is.
+    if conversations.is_absolute() {
+        let given = rule_pattern(&conversations.to_string_lossy())?;
+        if !files.contains(&given) {
+            files.push(given);
+        }
+    }
+    // Windows tools take `/` as well as `\`.
+    let mut separators = vec![MAIN_SEPARATOR, '/'];
+    separators.dedup();
+    let mut homes = Vec::new();
+    for separator in separators {
+        let root = root.replace(MAIN_SEPARATOR, &separator.to_string());
+        for home in MEMORY_HOMES {
+            homes.push(format!("{root}{separator}{home}{separator}"));
+            homes.push(format!("{home}{separator}"));
+            homes.push(format!(".{separator}{home}{separator}"));
+        }
+    }
+    let mut rules = Vec::new();
+    for file in &files {
+        rules.push(format!("read:{file}=allow"));
+        rules.push(format!("external_directory:{file}=allow"));
+    }
+    for (wildcard, action) in [("*", "allow"), ("*..*", "deny")] {
+        for permission in ["read", "edit"] {
+            for home in &homes {
+                rules.push(format!("{permission}:{home}{wildcard}={action}"));
+            }
+        }
+    }
+    Ok(rules.join(","))
+}
+
 fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
     let mut paths = BTreeSet::new();
     for entry in store.status_in(worktree, &[])? {
@@ -1116,6 +1211,19 @@ fn execute(
             };
         }
     }
+    // With no UI to answer, an ask is a refusal: these rules let the child edit its worktree under
+    // a session mode that asks first. Without them it runs under that mode alone.
+    let extra_rules = match worktree_permission_rules(&worktree, &conversations) {
+        Ok(rules) => Some(rules),
+        Err(error) => {
+            let reason = format!("worktree edits follow the session's mode alone: {error}");
+            detail = Some(match detail.take() {
+                Some(warning) => format!("{warning}; {reason}"),
+                None => reason,
+            });
+            None
+        }
+    };
     let launch = ChildLaunch {
         worktree: worktree.clone(),
         args,
@@ -1124,6 +1232,7 @@ fn execute(
         log: run_dir.join("child.log"),
         output: run_dir.join("child.log"),
         wrapper,
+        extra_rules,
     };
     let finish = |executed: Executed| Executed {
         sandboxed,
@@ -1718,32 +1827,53 @@ mod tests {
         );
     }
 
-    /// A lane child's command line puts the session's permission flags after the sandbox prefix
-    /// and the executable, ahead of the launch's own arguments; an empty mode adds none.
-    #[test]
-    fn a_process_child_runs_under_the_session_permission_mode() {
-        let launch = ChildLaunch {
+    /// A run's worktree and its conversations file, which lies outside the worktree.
+    fn run_paths(dir: &Path) -> (PathBuf, PathBuf) {
+        let worktree = dir.join("worktrees").join("run-1");
+        let run_dir = dir.join("runs").join("run-1");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let conversations = run_dir.join("conversations.md");
+        std::fs::write(&conversations, "## Conversation s1\n").expect("conversations");
+        (worktree, conversations)
+    }
+
+    fn launch_with(extra_rules: Option<String>) -> ChildLaunch {
+        ChildLaunch {
             worktree: PathBuf::from("/w"),
             args: vec!["-p".to_owned(), "--".to_owned(), "go".to_owned()],
             env: Vec::new(),
             timeout: Duration::from_secs(1),
             log: PathBuf::from("/w/log"),
             output: PathBuf::from("/w/log"),
+            wrapper: Vec::new(),
+            extra_rules,
+        }
+    }
+
+    /// A child's command line, the program first.
+    fn command_line(child: &ProcessChild, launch: &ChildLaunch) -> Vec<String> {
+        let command = child.command(launch);
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// A lane child's command line puts the session's permission flags after the sandbox prefix
+    /// and the executable, ahead of the launch's own arguments; an empty mode adds none.
+    #[test]
+    fn a_process_child_runs_under_the_session_permission_mode() {
+        let launch = ChildLaunch {
             wrapper: vec!["bwrap".to_owned(), "--ro-bind".to_owned()],
-        };
-        let argv = |child: &ProcessChild| -> Vec<String> {
-            let command = child.command(&launch);
-            std::iter::once(command.get_program())
-                .chain(command.get_args())
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect()
+            ..launch_with(None)
         };
         let mut child = ProcessChild {
             executable: PathBuf::from("/bin/mhc"),
             permissions: maho_task::ChildPermissions::default(),
         };
         assert_eq!(
-            argv(&child),
+            command_line(&child, &launch),
             ["bwrap", "--ro-bind", "/bin/mhc", "-p", "--", "go"]
         );
         child.permissions = maho_task::ChildPermissions {
@@ -1752,7 +1882,7 @@ mod tests {
             exclude_tools: vec!["computer".to_owned()],
         };
         assert_eq!(
-            argv(&child),
+            command_line(&child, &launch),
             [
                 "bwrap",
                 "--ro-bind",
@@ -1766,6 +1896,179 @@ mod tests {
                 "go"
             ]
         );
+    }
+
+    /// The reflection child of a read-only session gets the session's preset, then a single
+    /// `--permission` value: the session's rules, then the worktree rules, which therefore decide
+    /// where they match. The last allow among them is an edit allow for the worktree, and only the
+    /// denies of `..` spellings follow it.
+    #[test]
+    fn the_worktree_rules_follow_the_session_rules_in_one_permission_value() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (worktree, conversations) = run_paths(dir.path());
+        let rules = worktree_permission_rules(&worktree, &conversations).expect("rules");
+        let child = ProcessChild {
+            executable: PathBuf::from("/bin/mhc"),
+            permissions: maho_task::ChildPermissions {
+                preset: Some("read-only".to_owned()),
+                rules: Some("bash:git status=allow".to_owned()),
+                exclude_tools: vec!["computer".to_owned()],
+            },
+        };
+        let value = format!("bash:git status=allow,{rules}");
+        assert_eq!(
+            command_line(&child, &launch_with(Some(rules))),
+            [
+                "/bin/mhc",
+                "--exclude-tools",
+                "computer",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                value.as_str(),
+                "-p",
+                "--",
+                "go"
+            ]
+        );
+        let entries: Vec<&str> = value.split(',').collect();
+        let root = canonical_rule_pattern(&worktree).expect("root");
+        let allow = format!("edit:{root}{MAIN_SEPARATOR}notes{MAIN_SEPARATOR}*=allow");
+        assert!(entries[1..].contains(&allow.as_str()), "{value}");
+        let last_allow = entries
+            .iter()
+            .rposition(|entry| entry.ends_with("=allow"))
+            .expect("an allow");
+        assert!(entries[last_allow].starts_with("edit:"), "{value}");
+        assert!(
+            entries[last_allow + 1..]
+                .iter()
+                .all(|entry| entry.ends_with("*..*=deny")),
+            "{value}"
+        );
+    }
+
+    /// Against the real permission evaluation, under a read-only session and under plan rules: the
+    /// worktree rules let the child edit and read the memory homes of its worktree and read its
+    /// conversations file, every other edit, bash and eval keeps the session's decision, and a
+    /// spelling with `..` under a home is denied.
+    #[cfg(unix)]
+    #[test]
+    fn the_worktree_rules_open_the_worktree_and_nothing_else() {
+        use maho_ext_permission_system::{
+            cli::{parse_permission_flag, parse_permission_preset_flag},
+            config::{DEFAULT_PERMISSION_PRESET, rules_for_preset},
+            events::PermissionEventEmitter,
+            parsers::create_builtin_parser_registry_in,
+            service::{DecisionOptions, PermissionService},
+            types::Action,
+        };
+
+        let dir = tempfile::tempdir().expect("dir");
+        let (worktree, conversations) = run_paths(dir.path());
+        let rules = worktree_permission_rules(&worktree, &conversations).expect("rules");
+        let root = worktree.canonicalize().expect("canonical");
+        let home = dir.path().join("home");
+        let registry = create_builtin_parser_registry_in(&dir.path().join("agent"));
+        // What a child resolves from its command line: the default preset, then
+        // `--permission-preset`, then `--permission` (no settings file adds rules here).
+        let resolve = |argv: &[String]| {
+            let flag = |name: &str| {
+                let at = argv.iter().position(|arg| arg == name)?;
+                Some(argv[at + 1].as_str())
+            };
+            let mut resolved = rules_for_preset(DEFAULT_PERMISSION_PRESET);
+            if let Some(preset) = flag("--permission-preset") {
+                let preset = parse_permission_preset_flag(preset).expect("preset");
+                resolved.extend(rules_for_preset(preset));
+            }
+            if let Some(value) = flag("--permission") {
+                resolved.extend(parse_permission_flag(value));
+            }
+            PermissionService::new(resolved, Vec::new(), PermissionEventEmitter::default())
+        };
+        // A call runs only when every request it makes is allowed: with no UI an ask refuses it.
+        let decide = |service: &PermissionService, tool: &str, input: &Value| {
+            let mut action = Action::Allow;
+            for request in registry.parse(tool, input, (root.as_path(), home.as_path())) {
+                let options = DecisionOptions {
+                    rule_aliases: request.rule_aliases.clone(),
+                    original_paths: request.original_paths.clone(),
+                };
+                for pattern in &request.patterns {
+                    let decision = service.decide(&request.permission, pattern, &options);
+                    match decision.action {
+                        Action::Deny => return Action::Deny,
+                        Action::Ask if !request.auto_approve_ask => action = Action::Ask,
+                        Action::Ask | Action::Allow => {}
+                    }
+                }
+            }
+            action
+        };
+        let elsewhere = dir.path().join("elsewhere").join("notes.md");
+        let inside = [
+            "notes/testing.md".to_owned(),
+            "./system/self-aware.md".to_owned(),
+            format!("{}/reference/self/observations.md", root.display()),
+        ];
+        let outside = [
+            "README.md".to_owned(),
+            "../escape.md".to_owned(),
+            format!("{}/.git", root.display()),
+            elsewhere.display().to_string(),
+        ];
+        let escapes = [
+            "notes/../../escape.md".to_owned(),
+            format!("{}/notes/../../escape.md", root.display()),
+        ];
+        let plan_rules = "edit=deny,bash=deny,eval=deny,ast_grep_replace=deny";
+        let read_only = maho_task::ChildPermissions {
+            preset: Some("read-only".to_owned()),
+            ..maho_task::ChildPermissions::default()
+        };
+        let plan = maho_task::ChildPermissions {
+            rules: Some(plan_rules.to_owned()),
+            ..maho_task::ChildPermissions::default()
+        };
+        for (session, refused) in [(read_only, Action::Ask), (plan, Action::Deny)] {
+            let own: Vec<String> = session
+                .flag_args()
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let parent = resolve(&own);
+            let process = ProcessChild {
+                executable: PathBuf::from("/bin/mhc"),
+                permissions: session,
+            };
+            let child = resolve(&command_line(&process, &launch_with(Some(rules.clone()))));
+            for path in &inside {
+                let call = serde_json::json!({"path": path, "content": "x"});
+                assert_eq!(decide(&parent, "write", &call), refused, "{path}");
+                for tool in ["write", "edit", "read"] {
+                    assert_eq!(decide(&child, tool, &call), Action::Allow, "{tool} {path}");
+                }
+            }
+            for path in &outside {
+                let call = serde_json::json!({"path": path, "content": "x"});
+                assert_eq!(decide(&parent, "write", &call), refused, "{path}");
+                assert_eq!(decide(&child, "write", &call), refused, "{path}");
+            }
+            for path in &escapes {
+                let call = serde_json::json!({"path": path, "content": "x"});
+                assert_eq!(decide(&child, "write", &call), Action::Deny, "{path}");
+                assert_eq!(decide(&child, "read", &call), Action::Deny, "{path}");
+            }
+            let bash = serde_json::json!({"command": "git status"});
+            assert_eq!(decide(&parent, "bash", &bash), refused);
+            assert_eq!(decide(&child, "bash", &bash), refused);
+            let eval = serde_json::json!({"code": "1 + 1"});
+            assert_eq!(decide(&parent, "eval", &eval), refused);
+            assert_eq!(decide(&child, "eval", &eval), refused);
+            let read = serde_json::json!({"path": conversations.display().to_string()});
+            assert_eq!(decide(&child, "read", &read), Action::Allow);
+        }
     }
 
     #[test]
@@ -2267,28 +2570,25 @@ mod tests {
 
     struct Recording {
         writes: Vec<(&'static str, &'static str)>,
-        wrappers: std::sync::Mutex<Vec<Vec<String>>>,
+        launches: std::sync::Mutex<Vec<ChildLaunch>>,
     }
 
     impl Recording {
         fn new(writes: Vec<(&'static str, &'static str)>) -> Self {
             Self {
                 writes,
-                wrappers: std::sync::Mutex::default(),
+                launches: std::sync::Mutex::default(),
             }
         }
 
-        fn launches(&self) -> Vec<Vec<String>> {
-            self.wrappers.lock().expect("wrappers").clone()
+        fn launches(&self) -> Vec<ChildLaunch> {
+            self.launches.lock().expect("launch").clone()
         }
     }
 
     impl ReflectionChild for Recording {
         fn run(&self, launch: &ChildLaunch) -> ChildExit {
-            self.wrappers
-                .lock()
-                .expect("wrappers")
-                .push(launch.wrapper.clone());
+            self.launches.lock().expect("launch").push(launch.clone());
             Writes(self.writes.clone()).run(launch)
         }
     }
@@ -2339,6 +2639,45 @@ mod tests {
         .expect("run")
     }
 
+    /// The child gets the worktree rules, unless a run path holds a character that no
+    /// `--permission` rule can carry (`,` and `=` split the flag value): then it gets none and
+    /// runs under the session's mode alone, and the run records why.
+    #[test]
+    fn a_worktree_path_no_permission_rule_can_carry_gets_no_rules_and_says_so() {
+        for (name, carried) in [("memory", true), ("mem,ory", false), ("mem=ory", false)] {
+            let dir = tempfile::tempdir().expect("dir");
+            let root = dir.path().join(name);
+            std::fs::create_dir_all(&root).expect("root");
+            let store = store(&root);
+            let config = sandbox_config("off");
+            request_reflection(
+                &store,
+                &config,
+                "s1",
+                &entries(),
+                None,
+                &RunSelection::default(),
+            )
+            .expect("reserve");
+            let child = Recording::new(Vec::new());
+            let reports = run_with(&store, &config, &child, false);
+            assert_eq!(reports[0].outcome, ReflectionOutcome::NoChanges, "{name}");
+            let rules = child.launches()[0].extra_rules.clone();
+            assert_eq!(rules.is_some(), carried, "{name}");
+            if let Some(rules) = rules {
+                assert!(rules.contains("edit:notes/*=allow"), "{rules}");
+            }
+            let detail = newest_record(&store)
+                .and_then(|record| record.detail)
+                .unwrap_or_default();
+            assert_eq!(
+                detail.contains("cannot be written as a permission rule"),
+                !carried,
+                "{name}: {detail}"
+            );
+        }
+    }
+
     #[test]
     fn sandbox_off_starts_the_child_without_a_wrapper() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2355,7 +2694,9 @@ mod tests {
         .expect("reserve");
         let child = Recording::new(Vec::new());
         run_with(&store, &config, &child, true);
-        assert_eq!(child.launches(), vec![Vec::<String>::new()]);
+        let launches = child.launches();
+        assert_eq!(launches.len(), 1);
+        assert!(launches[0].wrapper.is_empty());
         assert!(!newest_record(&store).expect("record").sandboxed);
     }
 
@@ -2378,7 +2719,7 @@ mod tests {
         let launches = child.launches();
         assert_eq!(launches.len(), 1);
         assert_eq!(
-            launches[0].first().map(String::as_str),
+            launches[0].wrapper.first().map(String::as_str),
             Some("/usr/bin/bwrap")
         );
         assert!(newest_record(&store).expect("record").sandboxed);
