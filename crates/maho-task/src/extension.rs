@@ -24,8 +24,9 @@ use crate::warnings::{first_warning, warning_details, warning_text};
 use maho_ext_api::{
     BeforeAgentStartEventResult, CustomMessage, DeliverAs, EvalHandleKind, EventKind, EventResult,
     Extension, ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionRuntime, ExtensionUi,
-    FlagType, FlagValue, NotificationType, SendMessageOptions, ServiceTier, SharedEvalHandleHost,
-    ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    FlagType, FlagValue, NotificationType, PERMISSION_PRESET_FLAG, PERMISSION_RULES_FLAG,
+    SendMessageOptions, ServiceTier, SharedEvalHandleHost, ToolCall, ToolContent, ToolDefinition,
+    ToolError, ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};
@@ -578,7 +579,13 @@ impl Shared {
         };
         manager.set_steer_channel(self.steer.clone());
         manager.set_single_run_agents(self.agents().non_resumable());
-        // A stale instance whose runtime a reload retired must not replace the live session's source.
+        // An instance whose runtime a reload retired (the process-wide workflow scheduler still
+        // holds it) leaves the live session's permission source, update emitter, settled batcher
+        // and change listeners alone: its sender could only fail as stale.
+        let active = self.runtime.as_ref().map(ExtensionRuntime::assert_active);
+        if matches!(active, Some(Err(_))) {
+            return manager;
+        }
         if let Some(source) = self.runtime.clone().and_then(permission_source) {
             manager.set_permission_source(session_id, source);
         }
@@ -1852,10 +1859,6 @@ fn switched_off(runtime: &ExtensionRuntime) -> bool {
     runtime.get_flag(TASK_FLAG) == Some(FlagValue::Boolean(false))
 }
 
-/// The permission system's flags (`maho-ext-permission-system`), passed on to every child.
-const PERMISSION_PRESET_FLAG: &str = "permission-preset";
-const PERMISSION_RULES_FLAG: &str = "permission";
-
 /// The session's permission mode and tool exclusions for its children, read live so a run that
 /// starts later (queued, resumed) gets what the session has then. Once the session's runtime is
 /// gone, the last values read while it was active are kept rather than none. `None` when the
@@ -2871,6 +2874,62 @@ mod tests {
         assert_ne!(thread, std::thread::current().id());
     }
 
+    /// F3: a retired instance asking for the manager (as the process-wide workflow scheduler does
+    /// after a reload) leaves the live session's update emitter and settled batcher in place.
+    #[tokio::test]
+    async fn a_retired_instance_leaves_the_live_bindings_in_place() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let runner = Arc::new(GateRunner::default());
+        let instance = |sink: &Arc<Sink>| {
+            let mut built = shared(dir.path(), &runner, sink);
+            let unique = Arc::get_mut(&mut built).expect("unshared");
+            unique.runtime = unique.sender.as_ref().map(|sender| sender.runtime.clone());
+            built
+        };
+        let (old_sink, _old_rx) = Sink::new();
+        let old = instance(&old_sink);
+        old.manager(SESSION);
+        let (live_sink, mut delivered) = Sink::new();
+        let live = instance(&live_sink);
+        let (tx, mut updates) = mpsc::unbounded_channel();
+        let bus = &live.sender.as_ref().expect("sender").events;
+        let _subscription = bus.on(
+            "senpi:extension-rpc-event",
+            Arc::new(move |event: &Value| {
+                let _ = tx.send(event["name"].clone());
+            }),
+        );
+        live.manager(SESSION);
+        let retired = old.sender.as_ref().expect("sender").runtime.clone();
+        retired.invalidate("session replaced");
+        old.manager(SESSION);
+        run_task_tool(
+            Arc::clone(&live),
+            json!({"task": "quick", "name": "Quick", "model": "p/m", "background": true}),
+            info(dir.path(), None),
+            CancelToken::default(),
+        )
+        .await
+        .expect("started");
+        let updated = tokio::time::timeout(LIMIT, async {
+            while let Some(name) = updates.recv().await {
+                if name == crate::rpc::TASK_UPDATED {
+                    return true;
+                }
+            }
+            false
+        })
+        .await
+        .expect("an update in time");
+        assert!(updated, "the live bus closed");
+        tokio::time::timeout(LIMIT, delivered.recv())
+            .await
+            .expect("the result is delivered")
+            .expect("sink open");
+        assert_eq!(lock(&live_sink.sent)[0].0.custom_type, RESULT_MESSAGE_TYPE);
+        assert!(lock(&old_sink.sent).is_empty());
+    }
+
     /// task-integration.md §8 test 1: a foreground run that outlasts the budget is promoted, and
     /// its result arrives later as a `task-result` message.
     #[tokio::test(start_paused = true)]
@@ -3779,6 +3838,110 @@ mod delegation_tests {
         assert_eq!(
             harness.spec_of(&id).permissions.preset.as_deref(),
             Some("read-only")
+        );
+    }
+
+    /// NF-1: a reload builds a second, live instance on the same state root and retires the old
+    /// runtime; the retired instance asking for the manager must not replace the live instance's
+    /// source. The live mode differs from the old one, so a clobber by the old keep-last or by an
+    /// empty source is visible.
+    #[tokio::test]
+    async fn a_retired_instance_cannot_clobber_a_different_live_instance() {
+        let view = json!({"agents": {"explore": {"models": ["x/y"]}}});
+        let old = ExtensionRuntime::default();
+        old.set_flag(
+            PERMISSION_PRESET_FLAG,
+            FlagValue::String("read-only".into()),
+        );
+        let harness = Harness::with_runtime(view.clone(), old.clone());
+        let result = harness
+            .task(json!({"agent": "explore", "task": "first"}))
+            .await
+            .expect("explore");
+        let id = ids(&result).pop().expect("id");
+        harness.settle(&id).await;
+        let live = ExtensionRuntime::default();
+        live.set_flag(
+            PERMISSION_PRESET_FLAG,
+            FlagValue::String("accept-edits".into()),
+        );
+        let mut scope = TaskScope::detached(
+            harness.scope.shared.config.clone(),
+            harness._dir.path().to_path_buf(),
+            "S",
+            view,
+        );
+        Arc::get_mut(&mut scope.shared).expect("unshared").runtime = Some(live);
+        let manager = scope.manager();
+        old.invalidate("reload");
+        let _stale = harness.scope.manager();
+        manager.resume(&id, Some("more"), true).expect("resumed");
+        tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+            .await
+            .expect("settled in time");
+        assert_eq!(
+            harness.spec_of(&id).permissions.preset.as_deref(),
+            Some("accept-edits")
+        );
+    }
+
+    /// Once the runtime is retired, a run that starts later still gets the parent's exclusions and
+    /// mode (the last values read while it was active), not an empty exclusion list.
+    #[tokio::test]
+    async fn a_retired_runtime_keeps_the_last_exclusions_and_mode() {
+        let excluded = vec!["computer".to_owned(), "computer_*".to_owned()];
+        let runtime = ExtensionRuntime::default();
+        runtime.bind(Arc::new(Excluding(excluded.clone())));
+        runtime.set_flag(
+            PERMISSION_PRESET_FLAG,
+            FlagValue::String("read-only".into()),
+        );
+        let harness = Harness::with_runtime(
+            json!({"agents": {"explore": {"models": ["x/y"]}}}),
+            runtime.clone(),
+        );
+        let result = harness
+            .task(json!({"agent": "explore", "task": "first"}))
+            .await
+            .expect("explore");
+        let id = ids(&result).pop().expect("id");
+        harness.settle(&id).await;
+        let manager = harness.scope.manager();
+        runtime.invalidate("session replaced");
+        manager.resume(&id, Some("more"), true).expect("resumed");
+        tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+            .await
+            .expect("settled in time");
+        let spec = harness.spec_of(&id);
+        assert_eq!(spec.permissions.preset.as_deref(), Some("read-only"));
+        assert_eq!(spec.permissions.exclude_tools, excluded);
+    }
+
+    /// Exclusions of a session bound after the source was registered are read live when a later
+    /// run starts.
+    #[tokio::test]
+    async fn exclusions_bound_after_registration_are_read_live() {
+        let runtime = ExtensionRuntime::default();
+        let harness = Harness::with_runtime(
+            json!({"agents": {"explore": {"models": ["x/y"]}}}),
+            runtime.clone(),
+        );
+        let result = harness
+            .task(json!({"agent": "explore", "task": "first"}))
+            .await
+            .expect("explore");
+        let id = ids(&result).pop().expect("id");
+        harness.settle(&id).await;
+        assert!(harness.spec_of(&id).permissions.exclude_tools.is_empty());
+        let manager = harness.scope.manager();
+        runtime.bind(Arc::new(Excluding(vec!["computer".into()])));
+        manager.resume(&id, Some("more"), true).expect("resumed");
+        tokio::time::timeout(LIMIT, manager.wait(&id, Some(LIMIT)))
+            .await
+            .expect("settled in time");
+        assert_eq!(
+            harness.spec_of(&id).permissions.exclude_tools,
+            vec!["computer".to_owned()]
         );
     }
 
