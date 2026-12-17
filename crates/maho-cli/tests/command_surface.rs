@@ -155,6 +155,38 @@ fn every_listed_command_answers_its_own_short_help() {
 }
 
 #[test]
+fn top_level_help_lists_mcp_config_even_after_a_stale_cache_from_another_build() {
+    let mcp_config_line = "--mcp-config <value>        Attach MCP servers for this session only";
+    // Given a fresh sandbox, whose first help loads the extensions for their flags.
+    let sandbox = Sandbox::new();
+    let first = sandbox.run(&["--help"]);
+    assert!(first.status.success(), "{}", stderr_of(&first));
+    assert!(stdout_of(&first).contains(mcp_config_line));
+    // And a cache entry rewritten as if another build of the same version had written it.
+    let cache = sandbox.agent_dir().join("cache/help-flags.json");
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&cache).expect("help cache")).unwrap();
+    let executable = Path::new(env!("CARGO_BIN_EXE_mhc")).file_name().unwrap();
+    for entry in file["scopes"].as_object_mut().unwrap().values_mut() {
+        entry["flags"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|flag| flag["name"] != "mcp-config");
+        for input in entry["inputs"].as_array_mut().unwrap() {
+            if Path::new(input["path"].as_str().unwrap()).file_name() == Some(executable) {
+                input["state"] = serde_json::json!("f:0:0");
+            }
+        }
+    }
+    std::fs::write(&cache, serde_json::to_vec(&file).unwrap()).unwrap();
+    // When help runs again.
+    let second = sandbox.run(&["--help"]);
+    // Then the stale entry is not served and --mcp-config is listed with its description.
+    assert!(second.status.success(), "{}", stderr_of(&second));
+    assert!(stdout_of(&second).contains(mcp_config_line));
+}
+
+#[test]
 fn an_unknown_word_falls_through_to_the_top_level_help() {
     // Given the top-level help.
     let sandbox = Sandbox::new();

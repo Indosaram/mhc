@@ -115,6 +115,40 @@ fn help_cache_invalidates_when_discovery_inputs_appear() {
     assert!(read_help_flags_cache(&scope, "1.0").is_none());
 }
 #[test]
+fn help_cache_records_the_running_binary_as_an_input() {
+    use maho_cli::cli::help_flags_cache::*;
+    let home = tempfile::tempdir().unwrap();
+    let scope = HelpFlagsScope {
+        cwd: home.path().join("project"),
+        agent_dir: home.path().join("agent"),
+        cli_extension_paths: Vec::new(),
+        no_extensions: false,
+        project_trusted: true,
+    };
+    let flags = vec![serde_json::json!({"name":"native","type":"boolean"})];
+    write_help_flags_cache(&scope, &flags, &[], "1.0");
+    let path = scope.agent_dir.join("cache/help-flags.json");
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let entry = file["scopes"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    let input = entry["inputs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|input| input["path"] == serde_json::json!(executable))
+        .expect("the running binary is a cache input");
+    // A cache written by another build of the same version no longer answers.
+    input["state"] = serde_json::json!("f:0:0");
+    std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+    assert!(read_help_flags_cache(&scope, "1.0").is_none());
+}
+#[test]
 fn help_cache_keeps_the_file_when_the_scope_entry_is_unchanged() {
     use maho_cli::cli::help_flags_cache::*;
     let home = tempfile::tempdir().unwrap();

@@ -103,6 +103,13 @@ pub fn write_help_flags_cache(
                 .filter(|p| p.is_absolute())
                 .cloned(),
         );
+        // DIVERGENCE(packages/coding-agent/src/cli/help-flags-cache.ts): upstream builtins are dist
+        // files whose stamps invalidate the entry; natively they are compiled into the binary, and
+        // every dev build shares one app version, so the running binary is an input too. Without
+        // it a rebuilt mhc kept printing the flags of the build that wrote the cache.
+        if let Ok(executable) = std::env::current_exe() {
+            paths.insert(executable);
+        }
         let mut scopes: BTreeMap<String, Value> = read_file(scope)
             .and_then(|value| serde_json::from_value(value["scopes"].clone()).ok())
             .unwrap_or_default();
