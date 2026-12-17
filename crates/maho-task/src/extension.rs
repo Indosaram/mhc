@@ -25,7 +25,8 @@ use maho_ext_api::{
     BeforeAgentStartEventResult, ChildPermissions, CustomMessage, DeliverAs, EvalHandleKind,
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionRuntime, ExtensionUi, FlagType, FlagValue, NotificationType, SendMessageOptions,
-    ServiceTier, SharedEvalHandleHost, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+    ServiceTier, SharedEvalHandleHost, ToolCall, ToolContent, ToolDefinition, ToolError,
+    ToolResult,
 };
 use maho_lsp::hooks::HookChain;
 use serde_json::{Value, json};

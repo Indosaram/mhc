@@ -40,11 +40,23 @@ pub const EXCLUDE_TOOLS_OPTION: &str = "--exclude-tools";
 /// is optional there, so a record written before the mode was kept reads as no mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChildPermissions {
-    #[serde(rename = "permissionPreset", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "permissionPreset",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub preset: Option<String>,
-    #[serde(rename = "permission", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "permission",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub rules: Option<String>,
-    #[serde(rename = "excludeTools", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "excludeTools",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub exclude_tools: Vec<String>,
 }
 

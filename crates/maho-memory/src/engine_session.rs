@@ -1819,10 +1819,14 @@ pub async fn run_lane_command(
         lines.push(outcome.line());
     }
     let reports = tokio::task::spawn_blocking(move || {
-        crate::reflection_lane::run_lane(&store, &config, &ProcessChild {
-            executable,
-            permissions,
-        })
+        crate::reflection_lane::run_lane(
+            &store,
+            &config,
+            &ProcessChild {
+                executable,
+                permissions,
+            },
+        )
     })
     .await
     .map_err(|error| error.to_string())??;

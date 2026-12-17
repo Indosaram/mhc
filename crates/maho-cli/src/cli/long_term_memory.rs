@@ -31,9 +31,7 @@ impl RunLane {
         while let Some(arg) = iter.next() {
             match arg.as_str() {
                 "--identity" => identity = Some(iter.next().ok_or("--identity needs an id")?),
-                "--cwd" => {
-                    lane_cwd = PathBuf::from(iter.next().ok_or("--cwd needs a directory")?)
-                }
+                "--cwd" => lane_cwd = PathBuf::from(iter.next().ok_or("--cwd needs a directory")?),
                 "--facts-session" => {
                     facts_session = Some(PathBuf::from(
                         iter.next().ok_or("--facts-session needs a session file")?,
@@ -41,7 +39,11 @@ impl RunLane {
                 }
                 "--exclude-tools" => {
                     let list = iter.next().ok_or("--exclude-tools needs a tool list")?;
-                    for tool in list.split(',').map(str::trim).filter(|tool| !tool.is_empty()) {
+                    for tool in list
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|tool| !tool.is_empty())
+                    {
                         if !permissions.exclude_tools.iter().any(|known| known == tool) {
                             permissions.exclude_tools.push(tool.to_owned());
                         }

@@ -398,7 +398,10 @@ mod delivery_failure_tests {
         let stdin = serde_json::to_value(&event).expect("event json");
         assert_eq!(stdin["permissionPreset"], "read-only");
         assert_eq!(stdin["permission"], "bash=deny");
-        assert_eq!(stdin["excludeTools"], serde_json::json!(["computer", "bash"]));
+        assert_eq!(
+            stdin["excludeTools"],
+            serde_json::json!(["computer", "bash"])
+        );
     }
 
     #[test]
