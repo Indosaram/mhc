@@ -223,18 +223,170 @@ async fn lifecycle_ui_emits_prompt_pair_for_ephemeral_dialogs() {
     }
 }
 
+/// Records every fire-and-forget update that reaches the bound UI.
+#[derive(Default)]
+struct UpdateCountingUi(Mutex<Vec<&'static str>>);
+impl UpdateCountingUi {
+    fn record(&self, update: &'static str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(update);
+    }
+    fn updates(&self) -> Vec<&'static str> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+impl ExtensionUi for UpdateCountingUi {
+    fn factories(&self) -> Option<&dyn ExtensionUiFactories> {
+        Some(self)
+    }
+    fn select<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [String],
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn confirm<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, bool> {
+        Box::pin(async { false })
+    }
+    fn input<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<&'a str>,
+        _: ExtensionUiDialogOptions,
+    ) -> UiFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+    fn notify(&self, _: &str, _: NotificationType) {
+        self.record("notify");
+    }
+    fn set_status(&self, _: &str, _: Option<&str>) {
+        self.record("set_status");
+    }
+    fn set_widget(&self, _: &str, _: Option<WidgetContent>, _: ExtensionWidgetOptions) {
+        self.record("set_widget");
+    }
+    fn set_header(&self, _: Option<ComponentFactory>) {}
+    fn set_footer(&self, _: Option<ComponentFactory>) {}
+    fn set_title(&self, _: &str) {
+        self.record("set_title");
+    }
+    fn paste_to_editor(&self, _: &str) {}
+    fn set_editor_text(&self, _: &str) {}
+    fn get_editor_text(&self) -> String {
+        String::new()
+    }
+    fn custom(&self, _: ComponentFactory, _: CustomUiOptions) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+    fn theme(&self) -> Theme {
+        Theme::default()
+    }
+}
+impl ExtensionUiFactories for UpdateCountingUi {
+    fn set_widget_factory(
+        &self,
+        _: &str,
+        _: Option<TuiComponentFactory>,
+        _: ExtensionWidgetOptions,
+    ) {
+    }
+    fn set_header_factory(&self, _: Option<TuiComponentFactory>) {
+        self.record("set_header_factory");
+    }
+    fn set_footer_factory(&self, _: Option<FooterComponentFactory>) {}
+    fn custom_factory(
+        &self,
+        _: CustomComponentFactory,
+        _: CustomUiFactoryOptions,
+    ) -> ExtensionFuture<'_, JsonValue> {
+        Box::pin(async { Err("UI not available".into()) })
+    }
+}
+
+// A factory interface retained past retirement cannot reach the bound UI; the stale update is
+// dropped rather than raised as a panic.
 #[test]
 fn retained_ui_factory_interface_cannot_bypass_stale_guard() {
+    let inner = Arc::new(UpdateCountingUi::default());
     let runtime = ExtensionRuntime::default();
-    let ui =
-        maho_ext_host::ui::LifecycleUi::new(Arc::new(TestUi), runtime.clone(), Arc::new(|_| {}));
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
     let factories = ui.factories().unwrap();
     factories.set_header_factory(None);
     runtime.invalidate("replaced");
-    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        factories.set_header_factory(None)
-    }))
-    .unwrap_err();
+    factories.set_header_factory(None);
+    assert_eq!(inner.updates(), ["set_header_factory"]);
+}
+
+// Fire-and-forget updates reach the bound UI while live and are dropped once the runtime retires.
+#[test]
+fn lifecycle_ui_drops_fire_and_forget_updates_after_runtime_retires() {
+    let inner = Arc::new(UpdateCountingUi::default());
+    let runtime = ExtensionRuntime::default();
+    let ui = maho_ext_host::ui::LifecycleUi::new(inner.clone(), runtime.clone(), Arc::new(|_| {}));
+    let publish = |ui: &maho_ext_host::ui::LifecycleUi| {
+        ui.notify("message", NotificationType::Info);
+        ui.set_status("memory", Some("ok"));
+        ui.set_widget("widget", None, ExtensionWidgetOptions::default());
+        ui.set_title("title");
+    };
+    publish(&ui);
+    let live = ["notify", "set_status", "set_widget", "set_title"];
+    assert_eq!(inner.updates(), live);
+    runtime.invalidate("replaced");
+    publish(&ui);
+    assert_eq!(inner.updates(), live);
+}
+
+// The reported crash: a background blocking task publishing a footer status after session
+// replacement. The task must finish normally instead of unwinding with the stale failure.
+#[tokio::test]
+async fn stale_status_from_blocking_task_completes_without_panic() {
+    let inner = Arc::new(UpdateCountingUi::default());
+    let runtime = ExtensionRuntime::default();
+    let ui: Arc<dyn ExtensionUi> = Arc::new(maho_ext_host::ui::LifecycleUi::new(
+        inner.clone(),
+        runtime.clone(),
+        Arc::new(|_| {}),
+    ));
+    runtime.invalidate("replaced");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || ui.set_status("memory", Some("dirty"))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(inner.updates().is_empty());
+}
+
+// Requests and getters still report the stale context to their caller.
+#[tokio::test]
+async fn lifecycle_ui_requests_and_getters_still_report_stale_context() {
+    let runtime = ExtensionRuntime::default();
+    let ui =
+        maho_ext_host::ui::LifecycleUi::new(Arc::new(TestUi), runtime.clone(), Arc::new(|_| {}));
+    runtime.invalidate("replaced");
+    assert_eq!(
+        ExtensionUi::editor(&ui, "late", None)
+            .await
+            .unwrap_err()
+            .message,
+        "replaced"
+    );
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ui.get_editor_text()))
+        .unwrap_err();
     assert_eq!(
         failure.downcast_ref::<ExtensionFailure>().unwrap().message,
         "replaced"
