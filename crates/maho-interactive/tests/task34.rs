@@ -112,6 +112,71 @@ fn ask_user_option_replaces_previously_typed_answer() {
     assert_eq!(response.answers[&id].text, None);
 }
 
+fn multi_select_request(question_count: usize) -> QuestionRequest {
+    let questions: Vec<Value> = (0..question_count)
+        .map(|index| {
+            serde_json::json!({"id": format!("q{index}"), "header": format!("Q{index}"),
+                "question": "Pick?", "multiSelect": true,
+                "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]})
+        })
+        .collect();
+    serde_json::from_value(
+        serde_json::json!({"requestId": "multi", "questions": questions,
+        "waitForAnswer": true, "timeoutMs": 0}),
+    )
+    .expect("request")
+}
+
+#[test]
+fn ask_user_enter_advances_a_multi_select_question_keeping_its_checks() {
+    let _keybindings = install_keybindings();
+    let captured = Rc::new(RefCell::new(None));
+    let sink = Rc::clone(&captured);
+    let mut component = AskUserQuestionComponent::new(
+        multi_select_request(2),
+        Box::new(move |response| *sink.borrow_mut() = Some(response)),
+        AskUserQuestionOptions::new(theme()),
+    );
+
+    // Space checks A, digit 3 checks C, Enter on the highlighted A keeps both and advances.
+    component.handle_input(" ");
+    component.handle_input("3");
+    component.handle_input("\r");
+    assert_eq!(component.state.active_index, 1);
+    assert_eq!(component.state.selected_for("q0"), ["A", "C"]);
+
+    // With nothing checked, Enter checks the highlighted option before advancing to Submit.
+    component.handle_input("\x1b[B");
+    component.handle_input("\r");
+    assert_eq!(component.state.selected_for("q1"), ["B"]);
+    component.handle_input("\r");
+    let response = captured
+        .borrow()
+        .clone()
+        .expect("submitted from the Submit tab");
+    assert_eq!(response.answers["q0"].selected, ["A", "C"]);
+    assert_eq!(response.answers["q1"].selected, ["B"]);
+}
+
+#[test]
+fn ask_user_enter_submits_a_one_question_multi_select_card() {
+    let _keybindings = install_keybindings();
+    let captured = Rc::new(RefCell::new(None));
+    let sink = Rc::clone(&captured);
+    let mut component = AskUserQuestionComponent::new(
+        multi_select_request(1),
+        Box::new(move |response| *sink.borrow_mut() = Some(response)),
+        AskUserQuestionOptions::new(theme()),
+    );
+
+    component.handle_input("1");
+    component.handle_input("2");
+    assert!(captured.borrow().is_none(), "digits only toggle");
+    component.handle_input("\r");
+    let response = captured.borrow().clone().expect("Enter submits");
+    assert_eq!(response.answers["q0"].selected, ["A", "B"]);
+}
+
 #[test]
 fn ask_user_component_empty_questions_does_not_panic() {
     let request = QuestionRequest {

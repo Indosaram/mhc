@@ -244,13 +244,18 @@ fn activate_highlighted(component: &mut AskUserQuestionComponent, confirm: bool)
     let Some(option) = question.options.get(index) else {
         return;
     };
-    component.state.activate_option(&question.id, &option.label);
-    component.emit_progress();
-    component.update_all();
+    // mhc divergence UX-10: Enter on a multi-select question keeps the checks made with Space or
+    // the digits and advances like a single-select one; it checks the highlighted option only when
+    // nothing is checked yet. senpi's Enter only toggles there, so the card seemed not to advance.
+    if !confirm || !question.multi_select || !component.state.is_answered(&question.id) {
+        component.state.activate_option(&question.id, &option.label);
+        component.emit_progress();
+        component.update_all();
+    }
     if confirm {
-        if !question.multi_select && component.state.request.questions.len() == 1 {
+        if component.state.request.questions.len() == 1 {
             component.attempt_submit();
-        } else if !question.multi_select {
+        } else {
             component.state.advance();
             component.update_all();
         }
