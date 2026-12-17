@@ -91,7 +91,7 @@ impl CloudStatePublisher {
             "type": "agentState",
             "sessionId": self.session_id,
             "state": next.as_str(),
-            "agent": "omo",
+            "agent": "maho",
         });
         if let Some(id) = provider_session_id {
             payload["providerSession"] = json!({
@@ -142,5 +142,8 @@ mod tests {
             .as_str()
             .map(str::to_owned);
         assert_eq!(blocked_detail.as_deref(), Some("Approve deploy?"));
+        let payloads = seen.lock().expect("lock");
+        assert!(payloads.iter().all(|payload| payload["agent"] == "maho"));
+        assert_eq!(payloads[0]["providerSession"]["launcher"], "mhc");
     }
 }

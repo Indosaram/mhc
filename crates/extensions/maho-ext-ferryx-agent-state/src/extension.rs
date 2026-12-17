@@ -119,7 +119,7 @@ impl Delivery {
         let Some(next) = state.publish(force, id) else {
             return;
         };
-        let mut payload = json!({"type":"agentState","sessionId":self.config.session_id,"state":next.as_str(),"agent":"omo"});
+        let mut payload = json!({"type":"agentState","sessionId":self.config.session_id,"state":next.as_str(),"agent":"maho"});
         if let Some(mut provider) = provider {
             provider["launcher"] = json!("mhc");
             payload["providerSession"] = provider;
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(payload["state"], "idle");
         assert_eq!(payload["token"], "fixture-token");
         assert_eq!(payload["providerSession"]["id"], "provider-session");
-        assert_eq!(payload["agent"], "omo");
+        assert_eq!(payload["agent"], "maho");
         assert_eq!(payload["providerSession"]["launcher"], "mhc");
         drop(delivery);
     }
