@@ -47,6 +47,10 @@ async fn run_mhc(args: &[&str]) -> Run {
     std::fs::create_dir_all(dir.path().join(".omo")).expect("project state dir");
     std::fs::write(dir.path().join(".omo/onboarding-completed"), "{}\n")
         .expect("project onboarding marker");
+    // Long-term memory off: its detached `mhc memory run-lane` would outlive the run, send late
+    // requests and keep writing into the deleted home.
+    std::fs::write(dir.path().join(".omo/omo.jsonc"), "{\"memory\":{\"enabled\":false}}\n")
+        .expect("memory switched off");
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(agent.join("omo-senpi/omo-native")).expect("agent state dir");
     std::fs::write(
