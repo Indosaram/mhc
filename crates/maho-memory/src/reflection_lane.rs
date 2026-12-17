@@ -2724,6 +2724,7 @@ mod tests {
         let bound = |flag: &str, path: &Path| {
             let path = path.to_string_lossy().into_owned();
             launches[0]
+                .wrapper
                 .windows(3)
                 .position(|w| w[0] == flag && w[1] == path && w[2] == path)
         };
