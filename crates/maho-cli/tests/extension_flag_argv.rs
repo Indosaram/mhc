@@ -3,6 +3,7 @@
 //! `--no-<switch>` and `--<switch>=false` turn a switch off, and that the legacy switches owned
 //! by other extensions are effective and unlisted.
 
+use maho_task::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SAFETY_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
@@ -88,6 +89,11 @@ async fn run_mhc(args: &[&str]) -> Run {
         .kill_on_drop(true);
     if cfg!(windows) {
         command.env("USERPROFILE", dir.path());
+    }
+    // A run started from inside a delegated task inherits its nesting depth; at the default
+    // `task.max_depth` that depth may not delegate, so the task tools and hint would be missing.
+    for lineage in [DEPTH_ENV, TASK_ID_ENV, ROOT_SESSION_ENV, PARENT_SESSION_ENV] {
+        command.env_remove(lineage);
     }
     let child = command.spawn().expect("spawn mhc");
     let output = tokio::time::timeout(SAFETY_BOUND, child.wait_with_output())
