@@ -21,11 +21,7 @@ pub fn validate_raw(mut raw: Value) -> Result<RawConfig, McpConfigValidationErro
     }
     let mut config: RawConfig = serde_path_to_error::deserialize(raw).map_err(|e| {
         let path = e.path().to_string();
-        let message = if e.inner().to_string().contains("expected a sequence") {
-            "Expected array".into()
-        } else {
-            e.inner().to_string()
-        };
+        let message = value_free_serde_reason(&e.inner().to_string());
         McpConfigValidationError(format!(
             "Invalid MCP config at {}: {message}",
             if path == "." { "$" } else { &path }
@@ -69,6 +65,23 @@ pub fn validate_raw(mut raw: Value) -> Result<RawConfig, McpConfigValidationErro
         }
     }
     Ok(config)
+}
+/// DIVERGENCE: a serde message quotes the rejected value (`invalid type: string "Bearer sk-...",
+/// expected a map`), so a token put in a wrong-typed field would reach the UI and diagnostics. Only
+/// the expected kind is kept, the part after the value; a message without one becomes a fixed text.
+fn value_free_serde_reason(message: &str) -> String {
+    if message.contains("expected a sequence") {
+        return "Expected array".into();
+    }
+    if let Some(index) = message.rfind(", expected ") {
+        return message[index + 2..].to_owned();
+    }
+    if message.starts_with("missing field `")
+        || message.starts_with("data did not match any variant")
+    {
+        return message.to_owned();
+    }
+    "invalid value".into()
 }
 fn schema_error(path: &str, message: &str) -> McpConfigValidationError {
     McpConfigValidationError(format!("Invalid MCP config at {path}: {message}"))
@@ -1277,6 +1290,26 @@ pub fn merge_flag_mcp_servers(
         result.servers.insert(server.name.clone(), server);
     }
     Ok(skipped)
+}
+
+#[cfg(test)]
+mod value_free_serde_reason_tests {
+    #[test]
+    fn a_wrong_typed_value_keeps_only_the_expected_kind() {
+        let token = "Bearer sk-live-XYZ";
+        let error = serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+            serde_json::json!(token),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(token), "{error}");
+        assert_eq!(super::value_free_serde_reason(&error), "expected a map");
+        let error = serde_json::from_value::<bool>(serde_json::json!(token))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(super::value_free_serde_reason(&error), "expected a boolean");
+        assert_eq!(super::value_free_serde_reason(token), "invalid value");
+    }
 }
 
 #[cfg(test)]

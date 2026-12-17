@@ -289,6 +289,43 @@ fn a_server_with_a_schema_error_is_skipped_and_the_others_merge() {
 }
 
 #[test]
+fn a_token_in_a_wrong_typed_field_is_never_echoed_but_its_path_is() {
+    for (field, token) in [
+        ("headers", "Bearer sk-live-XYZ"),
+        ("env", "SECRET=sk-live-ABC"),
+        ("args", "sk-live-ARGS"),
+        ("enabled", "sk-live-BOOL"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let file = flag_file(
+            root.path(),
+            json!({"mcpServers":{
+                "bad":{"command":"flag", field: token},
+                "ok":{"command":"flag"}
+            }}),
+        );
+        let mut result = load(root.path(), true, &BTreeMap::new());
+        let skipped = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+        assert_eq!(skipped.len(), 1, "{field}: {skipped:?}");
+        assert!(
+            skipped[0].0.contains(&format!("mcpServers.bad.{field}")),
+            "{}",
+            skipped[0].0
+        );
+        assert!(!skipped[0].0.contains("sk-live"), "{}", skipped[0].0);
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .all(|line| !line.contains("sk-live")),
+            "{:?}",
+            result.diagnostics
+        );
+        assert_eq!(result.servers["ok"].source, McpServerSource::Flag);
+    }
+}
+
+#[test]
 fn a_flag_file_without_an_mcp_servers_object_fails_as_a_whole() {
     for data in [json!({}), json!({"mcpServers":[]}), json!([])] {
         let root = tempfile::tempdir().unwrap();
