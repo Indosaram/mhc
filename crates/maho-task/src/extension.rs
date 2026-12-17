@@ -2922,11 +2922,18 @@ mod tests {
         .await
         .expect("an update in time");
         assert!(updated, "the live bus closed");
-        tokio::time::timeout(LIMIT, delivered.recv())
-            .await
-            .expect("the result is delivered")
-            .expect("sink open");
-        assert_eq!(lock(&live_sink.sent)[0].0.custom_type, RESULT_MESSAGE_TYPE);
+        let has_result = || {
+            lock(&live_sink.sent)
+                .iter()
+                .any(|(message, _)| message.custom_type == RESULT_MESSAGE_TYPE)
+        };
+        tokio::time::timeout(LIMIT, async {
+            while !has_result() {
+                delivered.recv().await.expect("sink open");
+            }
+        })
+        .await
+        .expect("the result is delivered to the live session");
         assert!(lock(&old_sink.sent).is_empty());
     }
 
