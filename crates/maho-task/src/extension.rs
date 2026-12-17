@@ -1859,25 +1859,32 @@ fn switched_off(runtime: &ExtensionRuntime) -> bool {
     runtime.get_flag(TASK_FLAG) == Some(FlagValue::Boolean(false))
 }
 
+/// The session's permission mode and tool exclusions as a child inherits them: its
+/// `--permission-preset` and `--permission` values and its `--exclude-tools` entries. `None` once
+/// the runtime is retired.
+pub fn read_child_permissions(
+    runtime: &ExtensionRuntime,
+) -> Option<crate::runner::ChildPermissions> {
+    // Fails once the runtime is retired; the flag snapshot below never panics on a retired one.
+    let exclude_tools = runtime.excluded_tool_names().ok()?;
+    let flags = runtime.flag_values();
+    let text = |name| match flags.get(name) {
+        Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    };
+    Some(crate::runner::ChildPermissions {
+        preset: text(PERMISSION_PRESET_FLAG),
+        rules: text(PERMISSION_RULES_FLAG),
+        exclude_tools,
+    })
+}
+
 /// The session's permission mode and tool exclusions for its children, read live so a run that
 /// starts later (queued, resumed) gets what the session has then. Once the session's runtime is
 /// gone, the last values read while it was active are kept rather than none. `None` when the
 /// runtime is already retired: such a source could only ever report no mode.
 fn permission_source(runtime: ExtensionRuntime) -> Option<crate::manager::PermissionSource> {
-    let read = move || {
-        // Fails once the runtime is retired; the flag snapshot below never panics on a retired one.
-        let exclude_tools = runtime.excluded_tool_names().ok()?;
-        let flags = runtime.flag_values();
-        let text = |name| match flags.get(name) {
-            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
-            _ => None,
-        };
-        Some(crate::runner::ChildPermissions {
-            preset: text(PERMISSION_PRESET_FLAG),
-            rules: text(PERMISSION_RULES_FLAG),
-            exclude_tools,
-        })
-    };
+    let read = move || read_child_permissions(&runtime);
     let last = Mutex::new(read()?);
     let source: crate::manager::PermissionSource = Arc::new(move || {
         let mut last = lock(&last);

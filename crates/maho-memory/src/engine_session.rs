@@ -79,6 +79,8 @@ pub struct Engine {
     advisor: Arc<crate::recall_helper::Advisor>,
     /// The extension API session entries are appended through when a background task finishes.
     sender: Mutex<Option<Arc<maho_ext_api::ExtensionApi>>>,
+    /// The session's permission mode and tool exclusions as last read from the sender's runtime.
+    lane_permissions: Mutex<maho_task::ChildPermissions>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
@@ -399,6 +401,8 @@ pub struct LaneLaunch {
     pub identity: String,
     pub cwd: PathBuf,
     pub facts_session: Option<PathBuf>,
+    /// The launching session's permission mode and tool exclusions, which the lane's children keep.
+    pub permissions: maho_task::ChildPermissions,
 }
 
 impl LaneLaunch {
@@ -415,6 +419,7 @@ impl LaneLaunch {
             args.push("--facts-session".into());
             args.push(path.clone().into_os_string());
         }
+        args.extend(self.permissions.flag_args());
         args
     }
 }
@@ -469,6 +474,7 @@ pub fn shutdown_handoff(
     session: &str,
     entries: &[Value],
     sessions_dir: Option<&Path>,
+    permissions: maho_task::ChildPermissions,
 ) -> Option<LaneLaunch> {
     let facts_session = match crate::facts_lane::prepare_detached(store, config, session, entries) {
         Ok(path) => path,
@@ -500,6 +506,7 @@ pub fn shutdown_handoff(
         identity: store.identity.clone(),
         cwd: cwd.to_path_buf(),
         facts_session,
+        permissions,
     })
 }
 
@@ -526,6 +533,7 @@ impl Engine {
             role: Arc::default(),
             save_reminder: crate::save_reminder::SaveReminder::new(),
             sender: Mutex::default(),
+            lane_permissions: Mutex::default(),
         }
     }
 
@@ -542,6 +550,27 @@ impl Engine {
             .sender
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+    }
+
+    /// The permission mode and tool exclusions a lane launched now carries: the session's
+    /// `--permission-preset`, `--permission` and `--exclude-tools`, read live from the sender's
+    /// runtime. Once that runtime is retired the last values read are kept rather than none.
+    fn lane_permissions(&self) -> maho_task::ChildPermissions {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut last = self
+            .lane_permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(current) = sender
+            .and_then(|sender| maho_task::extension::read_child_permissions(&sender.runtime))
+        {
+            *last = current;
+        }
+        last.clone()
     }
 
     /// The mid-task advisor (`memory-surface.md` §6).
@@ -1035,6 +1064,7 @@ impl Engine {
         let sessions_dir = ctx.session_manager.get_session_dir();
         let entries = entries();
         let cwd = self.cwd.clone();
+        let permissions = self.lane_permissions();
         let sender = self
             .sender
             .lock()
@@ -1070,6 +1100,7 @@ impl Engine {
                             identity: state.store.identity.clone(),
                             cwd: cwd.clone(),
                             facts_session: None,
+                            permissions,
                         });
                     }
                 }
@@ -1135,6 +1166,7 @@ impl Engine {
                             identity: state.store.identity.clone(),
                             cwd: self.cwd.clone(),
                             facts_session: None,
+                            permissions: self.lane_permissions(),
                         });
                     }
                 }
@@ -1149,6 +1181,7 @@ impl Engine {
                 identity: state.store.identity.clone(),
                 cwd: self.cwd.clone(),
                 facts_session: None,
+                permissions: self.lane_permissions(),
             });
         }
         // The idle dream, run cards and footer belong to a session that was replaced meanwhile.
@@ -1198,6 +1231,7 @@ impl Engine {
         let entries = entries_of(ctx);
         let sessions_dir = ctx.session_manager.get_session_dir();
         let cwd = self.cwd.clone();
+        let permissions = self.lane_permissions();
         let handoff = move || {
             if let Some(launch) = shutdown_handoff(
                 &state.store,
@@ -1206,6 +1240,7 @@ impl Engine {
                 &session,
                 &entries,
                 sessions_dir.as_deref(),
+                permissions,
             ) {
                 launch_detached(&launch);
             }
@@ -1441,6 +1476,7 @@ impl Engine {
                 identity: state.store.identity.clone(),
                 cwd: self.cwd.clone(),
                 facts_session: None,
+                permissions: self.lane_permissions(),
             });
             Ok(format!(
                 "{kind} run {} started{scope_text}.",
@@ -1744,6 +1780,7 @@ pub async fn run_lane_command(
     identity: &str,
     cwd: &Path,
     facts_session: Option<&Path>,
+    permissions: maho_task::ChildPermissions,
 ) -> Result<Vec<String>, String> {
     if crate::engine::safe_form(identity) != identity {
         return Err(format!("not a memory identity: {identity}"));
@@ -1765,6 +1802,7 @@ pub async fn run_lane_command(
         let model = crate::facts_lane::ProcessModel {
             child: Arc::new(ProcessChild {
                 executable: executable.clone(),
+                permissions: permissions.clone(),
             }),
             model: config
                 .text("/facts/model")
@@ -1779,7 +1817,10 @@ pub async fn run_lane_command(
         lines.push(outcome.line());
     }
     let reports = tokio::task::spawn_blocking(move || {
-        crate::reflection_lane::run_lane(&store, &config, &ProcessChild { executable })
+        crate::reflection_lane::run_lane(&store, &config, &ProcessChild {
+            executable,
+            permissions,
+        })
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -1957,8 +1998,16 @@ mod tests {
         store.open().expect("open");
         let view = serde_json::json!({"memory": {"dream": {"enabled": false}}});
         let config = EngineConfig::for_identity(&view, &store.identity);
-        let launch = shutdown_handoff(&store, &config, dir.path(), "s1", &entries(), None)
-            .expect("a hand-off");
+        let launch = shutdown_handoff(
+            &store,
+            &config,
+            dir.path(),
+            "s1",
+            &entries(),
+            None,
+            maho_task::ChildPermissions::default(),
+        )
+        .expect("a hand-off");
         let snapshot = launch.facts_session.clone().expect("facts session");
         assert!(snapshot.is_file());
         let args: Vec<String> = launch
@@ -1983,7 +2032,15 @@ mod tests {
         let view = serde_json::json!({"memory": {"dream": {"enabled": false}}});
         let config = EngineConfig::for_identity(&view, &store.identity);
         assert_eq!(
-            shutdown_handoff(&store, &config, dir.path(), "s1", &[], None),
+            shutdown_handoff(
+                &store,
+                &config,
+                dir.path(),
+                "s1",
+                &[],
+                None,
+                maho_task::ChildPermissions::default()
+            ),
             None
         );
     }
@@ -2096,6 +2153,7 @@ mod tests {
             identity: "proj-12345678".to_owned(),
             cwd: PathBuf::from("/tmp/p"),
             facts_session: None,
+            permissions: maho_task::ChildPermissions::default(),
         };
         let args: Vec<String> = launch
             .args()
@@ -2113,6 +2171,76 @@ mod tests {
                 "/tmp/p"
             ]
         );
+    }
+
+    /// F4 follow-up: the detached lane carries the session's `--exclude-tools` and permission
+    /// mode, so its model sessions never get a tool the session excluded.
+    #[test]
+    fn a_lane_launch_carries_the_session_exclusions_and_permission_mode() {
+        let launch = LaneLaunch {
+            identity: "proj-12345678".to_owned(),
+            cwd: PathBuf::from("/tmp/p"),
+            facts_session: Some(PathBuf::from("/tmp/f.jsonl")),
+            permissions: maho_task::ChildPermissions {
+                preset: Some("read-only".to_owned()),
+                rules: Some("bash=deny".to_owned()),
+                exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+            },
+        };
+        let args: Vec<String> = launch
+            .args()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &args[6..],
+            [
+                "--facts-session",
+                "/tmp/f.jsonl",
+                "--exclude-tools",
+                "computer,computer_*",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny"
+            ]
+        );
+    }
+
+    /// The engine reads the mode from the runtime of the sender it was handed, live, and keeps
+    /// nothing when no sender is attached.
+    #[test]
+    fn lanes_read_the_permission_mode_of_the_attached_session() {
+        let dir = tempfile::tempdir().expect("dir");
+        let engine = Engine::new(dir.path(), &serde_json::json!({}));
+        assert_eq!(
+            engine.lane_permissions(),
+            maho_task::ChildPermissions::default()
+        );
+        let sender = Arc::new(maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<memory-test>",
+                dir.path().to_path_buf(),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            maho_ext_api::EventBus::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        ));
+        sender.runtime.set_flag(
+            "permission-preset",
+            maho_ext_api::FlagValue::String("read-only".into()),
+        );
+        engine.attach_sender(Arc::clone(&sender));
+        assert_eq!(
+            engine.lane_permissions().preset.as_deref(),
+            Some("read-only")
+        );
+        sender.runtime.set_flag(
+            "permission-preset",
+            maho_ext_api::FlagValue::String("ask".into()),
+        );
+        assert_eq!(engine.lane_permissions().preset.as_deref(), Some("ask"));
     }
 
     #[test]

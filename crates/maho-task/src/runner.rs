@@ -46,6 +46,27 @@ pub struct ChildPermissions {
     pub exclude_tools: Vec<String>,
 }
 
+impl ChildPermissions {
+    /// The `--exclude-tools`, `--permission-preset` and `--permission` arguments that give a child
+    /// this mode; none for a value that is not set.
+    pub fn flag_args(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        if !self.exclude_tools.is_empty() {
+            args.push(maho_ext_api::EXCLUDE_TOOLS_OPTION.into());
+            args.push(self.exclude_tools.join(",").into());
+        }
+        if let Some(preset) = &self.preset {
+            args.push(format!("--{}", maho_ext_api::PERMISSION_PRESET_FLAG).into());
+            args.push(preset.into());
+        }
+        if let Some(rules) = &self.rules {
+            args.push(format!("--{}", maho_ext_api::PERMISSION_RULES_FLAG).into());
+            args.push(rules.into());
+        }
+        args
+    }
+}
+
 /// Everything one run needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSpec {
@@ -172,24 +193,15 @@ impl ProcessRunner {
             args.push("--tools".into());
             args.push(tools.join(",").into());
         }
+        let mut permissions = spec.permissions.clone();
         let mut exclude = spec.exclude_tools.clone();
-        for tool in &spec.permissions.exclude_tools {
+        for tool in &permissions.exclude_tools {
             if !exclude.contains(tool) {
                 exclude.push(tool.clone());
             }
         }
-        if !exclude.is_empty() {
-            args.push(maho_ext_api::EXCLUDE_TOOLS_OPTION.into());
-            args.push(exclude.join(",").into());
-        }
-        if let Some(preset) = &spec.permissions.preset {
-            args.push(format!("--{}", maho_ext_api::PERMISSION_PRESET_FLAG).into());
-            args.push(preset.into());
-        }
-        if let Some(rules) = &spec.permissions.rules {
-            args.push(format!("--{}", maho_ext_api::PERMISSION_RULES_FLAG).into());
-            args.push(rules.into());
-        }
+        permissions.exclude_tools = exclude;
+        args.extend(permissions.flag_args());
         args.push("--".into());
         args.push(spec.prompt.clone().into());
         args

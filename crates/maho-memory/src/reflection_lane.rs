@@ -103,6 +103,28 @@ pub trait ReflectionChild: Send + Sync {
 /// The real child: an `mhc` executable in print mode.
 pub struct ProcessChild {
     pub executable: PathBuf,
+    /// The permission mode and tool exclusions of the session that started the lane, which every
+    /// child keeps: a lane child never runs with less restriction than that session.
+    pub permissions: maho_task::ChildPermissions,
+}
+
+impl ProcessChild {
+    /// The child's command line: the sandbox prefix, this executable, the session's permission
+    /// flags, then the launch's own arguments.
+    fn command(&self, launch: &ChildLaunch) -> Command {
+        let mut command = match launch.wrapper.split_first() {
+            Some((program, prefix)) => {
+                let mut command = Command::new(program);
+                command.args(prefix).arg(&self.executable);
+                command
+            }
+            None => Command::new(&self.executable),
+        };
+        command
+            .args(self.permissions.flag_args())
+            .args(&launch.args);
+        command
+    }
 }
 
 impl ReflectionChild for ProcessChild {
@@ -119,16 +141,8 @@ impl ReflectionChild for ProcessChild {
         let Ok(log) = out else {
             return ChildExit::StartFailed("cannot open the child output".to_owned());
         };
-        let mut command = match launch.wrapper.split_first() {
-            Some((program, prefix)) => {
-                let mut command = Command::new(program);
-                command.args(prefix).arg(&self.executable);
-                command
-            }
-            None => Command::new(&self.executable),
-        };
+        let mut command = self.command(launch);
         command
-            .args(&launch.args)
             .current_dir(&launch.worktree)
             .envs(launch.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
@@ -1701,6 +1715,56 @@ mod tests {
                 .reflected_through_message_id
                 .as_deref(),
             Some("a1")
+        );
+    }
+
+    /// A lane child's command line puts the session's permission flags after the sandbox prefix
+    /// and the executable, ahead of the launch's own arguments; an empty mode adds none.
+    #[test]
+    fn a_process_child_runs_under_the_session_permission_mode() {
+        let launch = ChildLaunch {
+            worktree: PathBuf::from("/w"),
+            args: vec!["-p".to_owned(), "--".to_owned(), "go".to_owned()],
+            env: Vec::new(),
+            timeout: Duration::from_secs(1),
+            log: PathBuf::from("/w/log"),
+            output: PathBuf::from("/w/log"),
+            wrapper: vec!["bwrap".to_owned(), "--ro-bind".to_owned()],
+        };
+        let argv = |child: &ProcessChild| -> Vec<String> {
+            let command = child.command(&launch);
+            std::iter::once(command.get_program())
+                .chain(command.get_args())
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect()
+        };
+        let mut child = ProcessChild {
+            executable: PathBuf::from("/bin/mhc"),
+            permissions: maho_task::ChildPermissions::default(),
+        };
+        assert_eq!(
+            argv(&child),
+            ["bwrap", "--ro-bind", "/bin/mhc", "-p", "--", "go"]
+        );
+        child.permissions = maho_task::ChildPermissions {
+            preset: Some("read-only".to_owned()),
+            rules: None,
+            exclude_tools: vec!["computer".to_owned()],
+        };
+        assert_eq!(
+            argv(&child),
+            [
+                "bwrap",
+                "--ro-bind",
+                "/bin/mhc",
+                "--exclude-tools",
+                "computer",
+                "--permission-preset",
+                "read-only",
+                "-p",
+                "--",
+                "go"
+            ]
         );
     }
 

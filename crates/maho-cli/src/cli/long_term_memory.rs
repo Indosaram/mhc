@@ -10,6 +10,68 @@ use maho_memory::{MemoryContext, MemoryExtension, ServerConfig};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// The options of `mhc memory run-lane`.
+#[derive(Debug, PartialEq, Eq)]
+struct RunLane {
+    identity: String,
+    cwd: PathBuf,
+    facts_session: Option<PathBuf>,
+    /// The launching session's `--exclude-tools`, `--permission-preset` and `--permission`,
+    /// passed on to every model session the lane starts.
+    permissions: maho_task::ChildPermissions,
+}
+
+impl RunLane {
+    fn parse(rest: &[String], cwd: &Path) -> Result<Self, String> {
+        let mut identity: Option<&str> = None;
+        let mut lane_cwd = cwd.to_path_buf();
+        let mut facts_session: Option<PathBuf> = None;
+        let mut permissions = maho_task::ChildPermissions::default();
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--identity" => identity = Some(iter.next().ok_or("--identity needs an id")?),
+                "--cwd" => {
+                    lane_cwd = PathBuf::from(iter.next().ok_or("--cwd needs a directory")?)
+                }
+                "--facts-session" => {
+                    facts_session = Some(PathBuf::from(
+                        iter.next().ok_or("--facts-session needs a session file")?,
+                    ))
+                }
+                "--exclude-tools" => {
+                    let list = iter.next().ok_or("--exclude-tools needs a tool list")?;
+                    for tool in list.split(',').map(str::trim).filter(|tool| !tool.is_empty()) {
+                        if !permissions.exclude_tools.iter().any(|known| known == tool) {
+                            permissions.exclude_tools.push(tool.to_owned());
+                        }
+                    }
+                }
+                "--permission-preset" => {
+                    let preset = iter.next().ok_or("--permission-preset needs a preset")?;
+                    permissions.preset = Some(preset.clone());
+                }
+                "--permission" => {
+                    let rules = iter.next().ok_or("--permission needs rules")?;
+                    permissions.rules = Some(rules.clone());
+                }
+                other => return Err(format!("unknown run-lane option: {other}")),
+            }
+        }
+        let identity = identity.ok_or_else(|| {
+            "usage: mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] \
+             [--exclude-tools <a,b>] [--permission-preset <name>] [--permission <rules>]"
+                .to_string()
+        })?;
+        Ok(Self {
+            identity: identity.to_owned(),
+            cwd: lane_cwd,
+            facts_session,
+            permissions,
+        })
+    }
+}
+
 /// Entry flags that start the memory MCP stdio server.
 pub const MCP_ENTRY_FLAGS: &[&str] = &["--memory-mcp", "--omo-memory-mcp"];
 
@@ -17,10 +79,12 @@ const USAGE: &str = "Usage: mhc memory <command>
 
 Commands:
   status                         Memory engine identity, then banks for this directory and their sizes
-  run-lane --identity <id> [--cwd <dir>] [--facts-session <file>]
+  run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] [--exclude-tools <a,b>]
+           [--permission-preset <name>] [--permission <rules>]
                                  Extract facts from a handed-off session file (when given), then
                                  run the identity's reserved reflection run (and any run it queues)
-                                 in the foreground; one line per run: id, trigger, outcome
+                                 in the foreground; one line per run: id, trigger, outcome. The
+                                 lane's model sessions keep the given exclusions and permission mode
   search [--at <iso>] <query>     Recall memories for this directory; --at asks what was
                                  true at that instant, against imported git history
   remember [--global] <text>     Store a memory in this project's bank (or the global bank)
@@ -195,36 +259,16 @@ pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         Some("run-lane") => {
-            let mut identity: Option<&str> = None;
-            let mut lane_cwd = cwd.clone();
-            let mut facts_session: Option<PathBuf> = None;
-            let mut iter = rest.iter();
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "--identity" => identity = Some(iter.next().ok_or("--identity needs an id")?),
-                    "--cwd" => {
-                        lane_cwd = PathBuf::from(iter.next().ok_or("--cwd needs a directory")?)
-                    }
-                    "--facts-session" => {
-                        facts_session = Some(PathBuf::from(
-                            iter.next().ok_or("--facts-session needs a session file")?,
-                        ))
-                    }
-                    other => return Err(format!("unknown run-lane option: {other}")),
-                }
-            }
-            let identity = identity.ok_or_else(|| {
-                "usage: mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>]"
-                    .to_string()
-            })?;
+            let lane = RunLane::parse(rest, &cwd)?;
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|error| error.to_string())?;
             let lines = runtime.block_on(maho_memory::engine_session::run_lane_command(
-                identity,
-                &lane_cwd,
-                facts_session.as_deref(),
+                &lane.identity,
+                &lane.cwd,
+                lane.facts_session.as_deref(),
+                lane.permissions,
             ))?;
             for line in lines {
                 print(&line);
@@ -443,5 +487,52 @@ mod tests {
         ] {
             assert!(super::USAGE.contains(command));
         }
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    /// The detached lane gets the launching session's exclusions and permission mode and hands
+    /// them on as they came.
+    #[test]
+    fn run_lane_forwards_the_exclusions_and_permission_mode() {
+        let lane = super::RunLane::parse(
+            &strings(&[
+                "--identity",
+                "proj-12345678",
+                "--exclude-tools",
+                "computer,computer_*,computer",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny",
+            ]),
+            std::path::Path::new("/p"),
+        )
+        .expect("parsed");
+        assert_eq!(lane.identity, "proj-12345678");
+        assert_eq!(lane.cwd, std::path::PathBuf::from("/p"));
+        assert_eq!(
+            lane.permissions,
+            maho_task::ChildPermissions {
+                preset: Some("read-only".to_owned()),
+                rules: Some("bash=deny".to_owned()),
+                exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+            }
+        );
+    }
+
+    #[test]
+    fn run_lane_without_permission_flags_carries_none() {
+        let lane = super::RunLane::parse(
+            &strings(&["--identity", "proj-12345678", "--cwd", "/q"]),
+            std::path::Path::new("/p"),
+        )
+        .expect("parsed");
+        assert_eq!(lane.cwd, std::path::PathBuf::from("/q"));
+        assert_eq!(lane.permissions, maho_task::ChildPermissions::default());
+        let missing = strings(&["--identity", "x", "--exclude-tools"]);
+        assert!(super::RunLane::parse(&missing, std::path::Path::new("/p")).is_err());
     }
 }
