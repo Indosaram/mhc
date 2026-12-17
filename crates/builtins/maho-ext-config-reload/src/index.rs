@@ -238,6 +238,19 @@ impl PendingChanges {
     pub fn delete(&mut self, registration_id: &str) {
         self.changes.retain(|(id, _)| id != registration_id);
     }
+    /// Drops the paths a completed reload consumed, keeping anything that arrived while it ran.
+    pub fn remove(&mut self, registration_id: &str, paths: &[PathBuf]) {
+        if let Some((_, existing)) = self
+            .changes
+            .iter_mut()
+            .find(|(id, _)| id == registration_id)
+        {
+            for path in paths {
+                existing.remove(path);
+            }
+        }
+        self.changes.retain(|(_, paths)| !paths.is_empty());
+    }
     pub fn clear(&mut self) {
         self.changes.clear();
     }

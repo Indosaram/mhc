@@ -182,6 +182,9 @@ type ReloadState = Arc<std::sync::Mutex<Option<Arc<ReloadRequest>>>>;
 struct CommandActions {
     inner: Arc<dyn ExtensionCommandContextActions>,
     reload: ReloadState,
+    /// The models-only slot: separate from `reload` so a catalog refresh never waits on (or is
+    /// answered by) a full reload that rebuilds the runtime.
+    models_reload: ReloadState,
     runtime: ExtensionRuntime,
     replaced: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -293,6 +296,20 @@ impl ExtensionCommandContextActions for CommandActions {
             self.replaced
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
+        })
+    }
+    fn reload_models(&self) -> ExtensionFuture<'_, ()> {
+        let actions = self.inner.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            // The runtime survives a catalog reload, so `replaced` stays clear: the command's own
+            // runtime is still the live one and the caller keeps using it.
+            coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.reload_models().await }),
+            )
+            .await?;
+            self.runtime.assert_active()
         })
     }
 }
@@ -433,6 +450,7 @@ struct ContextSessionManager {
     actions: Arc<dyn ExtensionContextActions>,
     runtime: ExtensionRuntime,
     reload: ReloadState,
+    models_reload: ReloadState,
     provider_runner: Option<ExtensionRunner>,
     /// The runner's error listeners, for failures raised outside a dispatch (`runner.emitError`).
     errors: ErrorListener,
@@ -772,6 +790,18 @@ impl ExtensionContextActions for ContextSessionManager {
             self.runtime.assert_active()
         })
     }
+    fn request_models_reload(&self) -> ExtensionFuture<'_, ()> {
+        let actions = self.actions.clone();
+        Box::pin(async move {
+            self.runtime.assert_active()?;
+            coalesced_reload(
+                self.models_reload.clone(),
+                Box::pin(async move { actions.request_models_reload().await }),
+            )
+            .await?;
+            self.runtime.assert_active()
+        })
+    }
     fn is_compacting(&self) -> bool {
         self.active();
         self.actions.is_compacting()
@@ -1055,6 +1085,9 @@ pub struct ExtensionRunner {
     next_hook_index: u64,
     context_actions: Option<Arc<dyn ExtensionContextActions>>,
     reload: ReloadState,
+    /// Shared by every clone, like `reload`; a recreated runner starts fresh (a models-only
+    /// reload never recreates one).
+    models_reload: ReloadState,
     shutdown_budget: Option<Arc<dyn Fn() -> (u64, u64) + Send + Sync>>,
     /// Total wait across every `session_shutdown` handler of a quit that exits the process (senpi#3711); 0 disables.
     shutdown_quit_budget: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
@@ -1149,6 +1182,7 @@ impl ExtensionRunner {
         runtime.mcp_registry().bind(registrars);
         let extensions = Arc::new(extensions);
         let reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
+        let models_reload: ReloadState = Arc::new(std::sync::Mutex::new(None));
         let live_bindings: Arc<std::sync::Mutex<LiveBindings>> = Arc::default();
         let shared_error_sinks = Arc::new(std::sync::Mutex::new((Vec::new(), None)));
         let shared_base_context = Arc::new(std::sync::Mutex::new(context.clone()));
@@ -1162,6 +1196,7 @@ impl ExtensionRunner {
             Arc::clone(&shared_base_context),
             Arc::clone(&shared_context_actions),
             Arc::clone(&reload),
+            Arc::clone(&models_reload),
             handle_ledgers.clone(),
             Arc::clone(&shared_error_sinks),
         );
@@ -1189,6 +1224,7 @@ impl ExtensionRunner {
             next_hook_index: 0,
             context_actions: None,
             reload,
+            models_reload,
             shutdown_budget: None,
             shutdown_quit_budget: None,
             process_exit_requested_at: Arc::new(std::sync::Mutex::new(None)),
@@ -1369,6 +1405,7 @@ impl ExtensionRunner {
             Arc::clone(&self.shared_base_context),
             Arc::clone(&self.shared_context_actions),
             Arc::clone(&self.reload),
+            Arc::clone(&self.models_reload),
             self.handle_ledgers.clone(),
             Arc::clone(&self.shared_error_sinks),
         );
@@ -1400,6 +1437,7 @@ impl ExtensionRunner {
             actions,
             runtime: self.runtime.clone(),
             reload: Arc::clone(&self.reload),
+            models_reload: Arc::clone(&self.models_reload),
             provider_runner: None,
             errors: self.error_sink(),
         });
@@ -1504,6 +1542,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: actions,
                 reload: self.reload.clone(),
+                models_reload: self.models_reload.clone(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::default(),
             }),
@@ -1579,6 +1618,7 @@ impl ExtensionRunner {
             actions: Arc::new(CommandActions {
                 inner: context.actions.clone(),
                 reload: Arc::default(),
+                models_reload: Arc::default(),
                 runtime: self.runtime.clone(),
                 replaced: Arc::clone(&replaced),
             }),
@@ -1763,6 +1803,7 @@ impl ExtensionRunner {
                         actions: Arc::clone(actions),
                         runtime: self.runtime.clone(),
                         reload: Arc::clone(&self.reload),
+                        models_reload: Arc::clone(&self.models_reload),
                         provider_runner: Some(provider_runner),
                         errors: self.error_sink(),
                     }) as Arc<dyn SessionManager>
@@ -3624,6 +3665,7 @@ fn build_detached_context(
     base_context: &Arc<std::sync::Mutex<ExtensionContext>>,
     context_actions: &Arc<std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>>,
     reload: &ReloadState,
+    models_reload: &ReloadState,
     error_sinks: &Arc<std::sync::Mutex<(Vec<ErrorListener>, Option<ErrorListener>)>>,
 ) -> Result<ExtensionContext, ExtensionFailure> {
     runtime.assert_active()?;
@@ -3664,6 +3706,7 @@ fn build_detached_context(
             actions: Arc::clone(&actions),
             runtime: runtime.clone(),
             reload: Arc::clone(reload),
+            models_reload: Arc::clone(models_reload),
             provider_runner: None,
             errors: sink,
         });
@@ -3719,6 +3762,7 @@ fn build_provider_login_start_hook(
     base_context: Arc<std::sync::Mutex<ExtensionContext>>,
     context_actions: Arc<std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>>,
     reload: ReloadState,
+    models_reload: ReloadState,
     handle_ledgers: crate::extension_handle_ledger::RunnerHandleLedgers,
     error_sinks: Arc<std::sync::Mutex<(Vec<ErrorListener>, Option<ErrorListener>)>>,
 ) -> ProviderLoginStartHook {
@@ -3728,6 +3772,7 @@ fn build_provider_login_start_hook(
         let base_context = Arc::clone(&base_context);
         let context_actions = Arc::clone(&context_actions);
         let reload = Arc::clone(&reload);
+        let models_reload = Arc::clone(&models_reload);
         let handle_ledgers = handle_ledgers.clone();
         let error_sinks = Arc::clone(&error_sinks);
         Box::pin(async move {
@@ -3747,6 +3792,7 @@ fn build_provider_login_start_hook(
                     &base_context,
                     &context_actions,
                     &reload,
+                    &models_reload,
                     &error_sinks,
                 ) {
                     Ok(context) => context,
@@ -3781,6 +3827,7 @@ fn build_mcp_change_hook(
     base_context: Arc<std::sync::Mutex<ExtensionContext>>,
     context_actions: Arc<std::sync::Mutex<Option<Arc<dyn ExtensionContextActions>>>>,
     reload: ReloadState,
+    models_reload: ReloadState,
     handle_ledgers: crate::extension_handle_ledger::RunnerHandleLedgers,
     error_sinks: Arc<std::sync::Mutex<(Vec<ErrorListener>, Option<ErrorListener>)>>,
 ) -> crate::mcp_server_registry::McpChangeListener {
@@ -3807,6 +3854,7 @@ fn build_mcp_change_hook(
                     &base_context,
                     &context_actions,
                     &reload,
+                    &models_reload,
                     &error_sinks,
                 ) {
                     Ok(context) => context,

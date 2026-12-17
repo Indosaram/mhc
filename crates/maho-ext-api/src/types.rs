@@ -1941,6 +1941,11 @@ pub trait ExtensionContextActions: Send + Sync {
         true
     }
     fn request_reload(&self) -> ExtensionFuture<'_, ()>;
+    /// Re-reads only the model catalog (`models.json`). The default falls back to a full
+    /// [`Self::request_reload`], so a host that cannot reload the catalog alone stays correct.
+    fn request_models_reload(&self) -> ExtensionFuture<'_, ()> {
+        self.request_reload()
+    }
     fn is_compacting(&self) -> bool;
     fn check_reload_veto(&self) -> ExtensionFuture<'_, ReloadVetoDecision>;
     fn shutdown(&self);
@@ -2792,6 +2797,9 @@ impl ExtensionContext {
     }
     pub async fn request_reload(&self) -> Result<(), ExtensionFailure> {
         self.actions()?.request_reload().await
+    }
+    pub async fn request_models_reload(&self) -> Result<(), ExtensionFailure> {
+        self.actions()?.request_models_reload().await
     }
     pub async fn check_reload_veto(&self) -> Result<ReloadVetoDecision, ExtensionFailure> {
         let result = self.actions()?.check_reload_veto().await?;
@@ -4159,6 +4167,10 @@ pub trait ExtensionCommandContextActions: Send + Sync {
         options: SwitchSessionOptions,
     ) -> ExtensionFuture<'a, SessionNavigationResult>;
     fn reload(&self) -> ExtensionFuture<'_, ()>;
+    /// Re-reads only the model catalog. The default falls back to a full [`Self::reload`].
+    fn reload_models(&self) -> ExtensionFuture<'_, ()> {
+        self.reload()
+    }
 }
 #[derive(Clone)]
 pub struct ExtensionCommandContext {
@@ -4242,6 +4254,10 @@ impl ExtensionCommandContext {
     pub async fn reload(&self) -> Result<(), ExtensionFailure> {
         self.runtime.assert_active()?;
         self.actions.reload().await
+    }
+    pub async fn reload_models(&self) -> Result<(), ExtensionFailure> {
+        self.runtime.assert_active()?;
+        self.actions.reload_models().await
     }
 }
 #[derive(Clone)]

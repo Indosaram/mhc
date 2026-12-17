@@ -359,6 +359,219 @@ async fn compacting_change_retries_and_completes_real_session_reload() {
     real_reload_with_options(0, true).await;
 }
 
+/// A `models.json` edit on its own must re-read the catalog in place: the session keeps its
+/// runtime (no reload `session_start`, same session id) while the new provider model is live.
+#[tokio::test]
+async fn models_only_change_reloads_catalog_without_replacing_session() {
+    let _handoff = CLASSIC_HANDOFF.lock().await;
+    // Records every `session_start` reason, so a full reload (reason `reload`) cannot hide.
+    struct StartProbe(tokio::sync::mpsc::UnboundedSender<SessionReason>);
+    impl Extension for StartProbe {
+        fn register(&self, api: &mut ExtensionApi) {
+            let sender = self.0.clone();
+            api.on(
+                EventKind::SessionStart,
+                Arc::new(move |event, _| {
+                    let sender = sender.clone();
+                    let reason = match event {
+                        ExtensionEvent::SessionStart(start) => Some(start.reason),
+                        _ => None,
+                    };
+                    Box::pin(async move {
+                        if let Some(reason) = reason {
+                            let _ = sender.send(reason);
+                        }
+                        Ok(EventResult::None)
+                    })
+                }),
+            );
+        }
+    }
+    use maho_core::{
+        model_runtime::{CreateModelRuntimeOptions, ModelRuntime},
+        sdk::{CreateAgentSessionOptions, create_agent_session},
+    };
+    use maho_ext_config_reload::protocol::*;
+    use maho_ext_host::{
+        ExtensionRunner,
+        loader::{NativeExtensionFactory, load_extensions},
+    };
+    let root = tempfile::tempdir().expect("reload fixture operation must succeed");
+    let cwd = root.path().to_string_lossy().into_owned();
+    let provider =
+        maho_ai::providers::faux::faux_provider(Default::default()).expect("valid faux provider");
+    let model = provider
+        .get_model(Some("faux-1"))
+        .expect("reload fixture operation must succeed");
+    let runtime = ModelRuntime::create_sync(CreateModelRuntimeOptions {
+        models_path: Some(root.path().join("models.json")),
+        auth_path: Some(root.path().join("auth.json")),
+        providers: Some(vec![provider.provider.clone()]),
+        ..Default::default()
+    })
+    .expect("valid model runtime");
+    let session = create_agent_session(CreateAgentSessionOptions {
+        cwd: Some(cwd.clone()),
+        agent_dir: Some(cwd.clone()),
+        model: Some(model),
+        model_runtime: Some(runtime),
+        session_manager: Some(maho_core::session_manager::SessionManager::in_memory(
+            &cwd, None, None,
+        )),
+        settings_manager: Some(maho_core::settings_manager::SettingsManager::from_storage(
+            Box::new(maho_core::settings_manager::InMemorySettingsStorage::default()),
+            false,
+        )),
+        auto_title_sessions: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("reload fixture operation must succeed")
+    .session;
+    let mut ctx = context(root.path());
+    ctx.mode = ExtensionMode::Tui;
+    ctx.session_manager = Arc::new(BoundSession(session.extension_context_actions()));
+    let (sender, mut reloaded) = tokio::sync::mpsc::unbounded_channel();
+    let (start_sender, mut starts) = tokio::sync::mpsc::unbounded_channel::<SessionReason>();
+    let (clock_sender, mut clock_armed) =
+        tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, tokio::time::Instant)>();
+    let clock_now = tokio::time::Instant::now();
+    let retry_clock = Arc::new(RetryClock {
+        now: Arc::new(std::sync::Mutex::new(clock_now)),
+        armed: clock_sender,
+        advanced: Arc::new(tokio::sync::Notify::new()),
+    });
+    // The injected clock also drives the watcher debounce (default 200ms); release each debounce
+    // deadline as soon as it is armed and hand only the reload rechecks to the test; the receiver
+    // stays alive so a recheck can never close the driver.
+    let (recheck_sender, _rechecks) = tokio::sync::mpsc::unbounded_channel();
+    let driver_clock = Arc::clone(&retry_clock);
+    let driver = tokio::spawn(async move {
+        while let Some((armed_at, deadline)) = clock_armed.recv().await {
+            if deadline - armed_at == std::time::Duration::from_millis(200) {
+                driver_clock.advance_to(deadline);
+            } else if recheck_sender.send((armed_at, deadline)).is_err() {
+                break;
+            }
+        }
+    });
+    let subscriptions = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let retained = Arc::clone(&subscriptions);
+    let factory_clock = Arc::clone(&retry_clock);
+    let factory: maho_ext_host::runner::RuntimeFactory = Arc::new(move |ctx| {
+        let sender = sender.clone();
+        let retained = Arc::clone(&retained);
+        let start_sender = start_sender.clone();
+        let retry_clock = Arc::clone(&factory_clock);
+        Box::pin(async move {
+            let loaded = load_extensions(
+                vec![
+                    NativeExtensionFactory {
+                        path: "config-reload".into(),
+                        source_info: Default::default(),
+                        extension: Box::new(maho_ext_config_reload::ConfigReload::with_clock(
+                            retry_clock,
+                        )),
+                    },
+                    NativeExtensionFactory {
+                        path: "start-probe".into(),
+                        source_info: Default::default(),
+                        extension: Box::new(StartProbe(start_sender)),
+                    },
+                ],
+                &ctx.cwd,
+                Default::default(),
+            );
+            assert!(loaded.errors.is_empty());
+            let subscription = loaded.events.on(
+                CONFIG_WATCH_RELOADED,
+                Arc::new(move |value| {
+                    sender
+                        .send(value.clone())
+                        .expect("reload fixture operation must succeed");
+                }),
+            );
+            retained
+                .lock()
+                .expect("reload fixture operation must succeed")
+                .push(subscription);
+            Ok(ExtensionRunner::new(
+                loaded.extensions,
+                loaded.runtime,
+                loaded.events,
+                ctx,
+            ))
+        })
+    });
+    let mut runner = factory(ctx)
+        .await
+        .expect("reload fixture operation must succeed");
+    runner.set_runtime_factory(factory);
+    session.set_extension_runner(runner).await;
+    session
+        .bind_extensions(maho_core::agent_session::ExtensionBindings {
+            mode: Some(ExtensionMode::Tui),
+            ..Default::default()
+        })
+        .await;
+    let before_id = session.session_id();
+    assert!(
+        session
+            .model_runtime()
+            .get_model("faux", "faux-2")
+            .is_none(),
+        "the catalog must not hold the new model before the change lands"
+    );
+    // One rename, so the watcher sees a single change for models.json and nothing else.
+    let staged = tempfile::NamedTempFile::new_in(root.path())
+        .expect("reload fixture operation must succeed");
+    std::fs::write(
+        staged.path(),
+        serde_json::json!({
+            "providers": {
+                "faux": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "models": [{"id": "faux-2", "name": "faux-2"}],
+                }
+            }
+        })
+        .to_string(),
+    )
+    .expect("reload fixture operation must succeed");
+    let path = root.path().join("models.json");
+    std::fs::rename(staged.path(), &path).expect("reload fixture operation must succeed");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reloaded.recv())
+        .await
+        .expect("models-only reload completed")
+        .expect("reload fixture operation must succeed");
+    assert_eq!(
+        result,
+        serde_json::json!({"registrationId":"builtin","paths":[path]})
+    );
+    assert!(
+        session
+            .model_runtime()
+            .get_model("faux", "faux-2")
+            .is_some(),
+        "the narrow path must re-read models.json into the live catalog"
+    );
+    assert_eq!(
+        session.session_id(),
+        before_id,
+        "a models-only reload must not replace the session"
+    );
+    while let Ok(reason) = starts.try_recv() {
+        assert_ne!(
+            reason,
+            SessionReason::Reload,
+            "a models-only reload must not dispatch a reload session_start"
+        );
+    }
+    driver.abort();
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn external_handoff_change_is_rejected_under_its_registration_id() {
     let _handoff = CLASSIC_HANDOFF.lock().await;

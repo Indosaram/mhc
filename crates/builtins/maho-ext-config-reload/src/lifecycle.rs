@@ -58,12 +58,14 @@ struct State {
     rebuild: Arc<tokio::sync::Notify>,
     subscriptions: Vec<maho_ext_api::BusSubscription>,
     session_owned: bool,
+    events: EventBus,
     clock: Option<Arc<dyn WatchClock>>,
 }
 impl Extension for ConfigReload {
     fn register(&self, api: &mut ExtensionApi) {
         let state = Arc::new(Mutex::new(State {
             session_owned: maho_ai::node::provider_scope::active_provider_scope().is_some(),
+            events: api.events.clone(),
             clock: self.clock.clone(),
             ..Default::default()
         }));
@@ -130,60 +132,7 @@ impl Extension for ConfigReload {
                 if reloading {
                     let handoff = HANDOFFS.get_or_init(Mutex::default).lock().map_err(|error| ExtensionFailure::new(error.to_string()))?.take(&handoff_key(&state, ctx)?);
                     if let Some(handoff) = handoff {
-                        let mut paths = std::collections::BTreeSet::new();
-                        for change in &handoff.changes {
-                            paths.extend(change.paths.iter().cloned());
-                            events.emit(CONFIG_WATCH_RELOADED, &serde_json::json!({"registrationId":change.registration_id,"paths":change.paths}));
-                        }
-                        ctx.ui.notify(&format!("Hot-reloaded: {}", format_paths(paths.iter())), NotificationType::Info);
-                        let mut logger = ConfigReloadLogger::new(&ctx.agent_dir, None).map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                        logger.log(LogLevel::Info, LogEvent::ReloadCompleted { duration_ms: handoff.requested.elapsed().as_secs_f64() * 1000.0 });
-                        let (generation, changed, groups, ungrouped) = {
-                            let mut state = state.lock().map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                            let generation = state.generation;
-                            let changed = compare_snapshots(&handoff.hashes, &state.hashes);
-                            let snapshot = state.hashes.clone();
-                            let mut groups = Vec::new();
-                            let mut ungrouped = Vec::new();
-                            if !changed.is_empty() {
-                                state.contents = handoff.contents;
-                                let significant = significant_changed_paths(&changed, &snapshot, &mut state.contents, &ctx.agent_dir, &ctx.cwd, &mut logger);
-                                let registrations = state.registrations.snapshot();
-                                let targets = build_external_watch_targets(&ctx.cwd, &registrations);
-                                for (registration_id, paths) in group_changed_paths(&significant, &targets, &[]) {
-                                    if registration_id == "builtin" {
-                                        ungrouped.extend(paths);
-                                    } else {
-                                        let validator = state.registrations.validator(&registration_id);
-                                        groups.push((registration_id, paths, validator));
-                                    }
-                                }
-                            }
-                            (generation, changed, groups, ungrouped)
-                        };
-
-                        for (registration_id, paths, validator) in groups {
-                            let errors = validate_external_paths(validator, &paths).await;
-                            let mut current = state.lock().map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                            if current.generation != generation { return Ok(EventResult::None); }
-                            if errors.is_empty() { current.pending.add(&registration_id, &paths); } else {
-                                drop(current);
-                                ctx.ui.notify(&format!("Config change rejected: {}", errors.join("; ")), NotificationType::Error);
-                                events.emit(CONFIG_WATCH_REJECTED, &serde_json::json!({"registrationId":registration_id,"paths":paths,"errors":errors}));
-                            }
-                        }
-                        if state.lock().map_err(|error| ExtensionFailure::new(error.to_string()))?.generation != generation { return Ok(EventResult::None); }
-                        if !ungrouped.is_empty() {
-                            let errors = validate_builtin_paths(&ungrouped, &ctx.agent_dir, &ctx.cwd);
-                            let mut current = state.lock().map_err(|error| ExtensionFailure::new(error.to_string()))?;
-                            if current.generation != generation { return Ok(EventResult::None); }
-                            if errors.is_empty() { current.pending.add("builtin", &ungrouped); } else {
-                                drop(current);
-                                ctx.ui.notify(&format!("Config change rejected: {}", errors.join("; ")), NotificationType::Error);
-                                events.emit(CONFIG_WATCH_REJECTED, &serde_json::json!({"registrationId":"builtin","paths":ungrouped,"errors":errors}));
-                            }
-                        }
-                        if !changed.is_empty() { schedule_flush(state, ctx.clone(), Some(generation))?; }
+                        complete_handoff(Arc::clone(&state), ctx.clone(), events.clone(), handoff).await?;
                     }
                 }
                 Ok(EventResult::None)
@@ -754,7 +703,7 @@ async fn flush(
         }
         return Ok(Some(VETO_RECHECK));
     }
-    let (paths, handoff) = {
+    let (paths, handoff, models_only) = {
         let mut state = state
             .lock()
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -767,6 +716,16 @@ async fn flush(
         state.veto.reset();
         state.in_flight = true;
         let changes = state.pending.snapshot();
+        // A models.json edit on its own re-reads the model catalog instead of rebuilding the session.
+        // Nothing replaces the runtime then, so `flush` completes the handoff itself below.
+        let models_only = !changes.is_empty()
+            && changes.iter().all(|change| {
+                change.registration_id == "builtin"
+                    && change
+                        .paths
+                        .iter()
+                        .all(|path| path == &ctx.agent_dir.join("models.json"))
+            });
         let paths = changes
             .iter()
             .flat_map(|change| change.paths.iter().cloned())
@@ -777,7 +736,7 @@ async fn flush(
             requested: std::time::Instant::now(),
             changes,
         };
-        (paths, handoff)
+        (paths, handoff, models_only)
     };
     let key = handoff_key(&state, &ctx)?;
     HANDOFFS
@@ -802,22 +761,175 @@ async fn flush(
         &format!("Hot-reloading: {}", format_paths(paths.iter())),
         NotificationType::Info,
     );
-    let result = ctx.request_reload().await;
-    HANDOFFS
-        .get_or_init(Mutex::default)
-        .lock()
-        .map_err(|error| ExtensionFailure::new(error.to_string()))?
-        .delete(&key);
-    let mut state = state
-        .lock()
-        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
-    if state.generation == generation {
-        state.in_flight = false;
+    // PERF-DIVERGENCE(extensions/config-reload/index.ts): a models-only edit re-reads the model
+    // catalog in place instead of reloading the session. Upstream sends every watched config change
+    // through one full reload, which replaces the runtime and dispatches `session_start` (reason
+    // `reload`); that rebuild runs on the session's single-thread runtime and holds up slash-command
+    // input while it lands, and `models.json` is the file written most often (model and provider
+    // selection). Nothing replaces the runtime here, so the handoff is completed below instead of by
+    // the replacement's `session_start`.
+    let result = if models_only {
+        ctx.request_models_reload().await
+    } else {
+        ctx.request_reload().await
+    };
+    // The replacement runtime takes the handoff from its own `session_start`; the narrow path keeps
+    // the runtime, so it takes the handoff here and finishes the bookkeeping itself.
+    let handoff = {
+        let mut handoffs = HANDOFFS
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if models_only && result.is_ok() {
+            handoffs.take(&key)
+        } else {
+            handoffs.delete(&key);
+            None
+        }
+    };
+    let events = {
+        let mut state = state
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if state.generation == generation {
+            state.in_flight = false;
+        }
+        state.events.clone()
+    };
+    if let Err(error) = &result {
+        log_reload_failure(&mut logger, error);
     }
-    if let Err(error) = result {
-        log_reload_failure(&mut logger, &error);
+    if let Some(handoff) = handoff {
+        // This state survives the narrow reload, so the changes it consumed leave `pending` here;
+        // anything that arrived while the catalog reloaded stays for the next flush.
+        {
+            let mut state = state
+                .lock()
+                .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+            for change in &handoff.changes {
+                state.pending.remove(&change.registration_id, &change.paths);
+            }
+        }
+        complete_handoff(state, ctx, events, handoff).await?;
     }
     Ok(None)
+}
+
+/// Completes a reload handoff once the reload landed: reports what was reloaded, then compares the
+/// post-reload snapshot with the one taken before the request and schedules another flush when a
+/// change landed while the reload ran. The full path runs it from the replacement runtime's
+/// `session_start`; the models-only path keeps the runtime, so `flush` runs it directly.
+async fn complete_handoff(
+    state: Arc<Mutex<State>>,
+    ctx: ExtensionContext,
+    events: EventBus,
+    handoff: ReloadHandoff,
+) -> Result<(), ExtensionFailure> {
+    let mut paths = std::collections::BTreeSet::new();
+    for change in &handoff.changes {
+        paths.extend(change.paths.iter().cloned());
+        events.emit(
+            CONFIG_WATCH_RELOADED,
+            &serde_json::json!({"registrationId":change.registration_id,"paths":change.paths}),
+        );
+    }
+    ctx.ui.notify(
+        &format!("Hot-reloaded: {}", format_paths(paths.iter())),
+        NotificationType::Info,
+    );
+    let mut logger = ConfigReloadLogger::new(&ctx.agent_dir, None)
+        .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+    logger.log(
+        LogLevel::Info,
+        LogEvent::ReloadCompleted {
+            duration_ms: handoff.requested.elapsed().as_secs_f64() * 1000.0,
+        },
+    );
+    let (generation, changed, groups, ungrouped) = {
+        let mut state = state
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        let generation = state.generation;
+        let changed = compare_snapshots(&handoff.hashes, &state.hashes);
+        let snapshot = state.hashes.clone();
+        let mut groups = Vec::new();
+        let mut ungrouped = Vec::new();
+        if !changed.is_empty() {
+            state.contents = handoff.contents;
+            let significant = significant_changed_paths(
+                &changed,
+                &snapshot,
+                &mut state.contents,
+                &ctx.agent_dir,
+                &ctx.cwd,
+                &mut logger,
+            );
+            let registrations = state.registrations.snapshot();
+            let targets = build_external_watch_targets(&ctx.cwd, &registrations);
+            for (registration_id, paths) in group_changed_paths(&significant, &targets, &[]) {
+                if registration_id == "builtin" {
+                    ungrouped.extend(paths);
+                } else {
+                    let validator = state.registrations.validator(&registration_id);
+                    groups.push((registration_id, paths, validator));
+                }
+            }
+        }
+        (generation, changed, groups, ungrouped)
+    };
+    for (registration_id, paths, validator) in groups {
+        let errors = validate_external_paths(validator, &paths).await;
+        let mut current = state
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if current.generation != generation {
+            return Ok(());
+        }
+        if errors.is_empty() {
+            current.pending.add(&registration_id, &paths);
+        } else {
+            drop(current);
+            ctx.ui.notify(
+                &format!("Config change rejected: {}", errors.join("; ")),
+                NotificationType::Error,
+            );
+            events.emit(CONFIG_WATCH_REJECTED, &serde_json::json!({"registrationId":registration_id,"paths":paths,"errors":errors}));
+        }
+    }
+    if state
+        .lock()
+        .map_err(|error| ExtensionFailure::new(error.to_string()))?
+        .generation
+        != generation
+    {
+        return Ok(());
+    }
+    if !ungrouped.is_empty() {
+        let errors = validate_builtin_paths(&ungrouped, &ctx.agent_dir, &ctx.cwd);
+        let mut current = state
+            .lock()
+            .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if current.generation != generation {
+            return Ok(());
+        }
+        if errors.is_empty() {
+            current.pending.add("builtin", &ungrouped);
+        } else {
+            drop(current);
+            ctx.ui.notify(
+                &format!("Config change rejected: {}", errors.join("; ")),
+                NotificationType::Error,
+            );
+            events.emit(
+                CONFIG_WATCH_REJECTED,
+                &serde_json::json!({"registrationId":"builtin","paths":ungrouped,"errors":errors}),
+            );
+        }
+    }
+    if !changed.is_empty() {
+        schedule_flush(state, ctx, Some(generation))?;
+    }
+    Ok(())
 }
 /// A reload replaces the runtime that requested it, so once the reload lands that runtime's own
 /// context is stale: the request succeeded and the replacement's watcher takes over. Only another

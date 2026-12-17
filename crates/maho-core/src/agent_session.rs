@@ -2767,6 +2767,15 @@ impl maho_ext_api::ExtensionContextActions for SessionExtensionActions {
                 .map_err(maho_ext_api::ExtensionFailure::new)
         })
     }
+    fn request_models_reload(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
+                .await
+                .map(|_| ())
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
     fn is_compacting(&self) -> bool {
         // The handoff window belongs here, not in `AgentSession::is_compacting`: send_message uses that
         // one to decide whether a wake may be admitted, and the compaction resume is sent from inside
@@ -4469,6 +4478,15 @@ impl maho_ext_api::ExtensionCommandContextActions for SessionExtensionActions {
         Box::pin(async move {
             self.session()?
                 .reload()
+                .await
+                .map(|_| ())
+                .map_err(maho_ext_api::ExtensionFailure::new)
+        })
+    }
+    fn reload_models(&self) -> maho_ext_api::ExtensionFuture<'_, ()> {
+        Box::pin(async move {
+            self.session()?
+                .reload_models()
                 .await
                 .map(|_| ())
                 .map_err(maho_ext_api::ExtensionFailure::new)
@@ -15336,6 +15354,28 @@ impl AgentSession {
         self.rebuild_runtime_for_reload().await
     }
 
+    /// Reloads only the model catalog (`models.json`): re-reads the provider config, then
+    /// re-applies the scoped and favorite selections to the live session. Extensions, resources,
+    /// the system prompt and the extension runtime are left alone, and no reload `session_start`
+    /// is dispatched. A config watcher uses this for a models-only edit so the reload no longer
+    /// rebuilds the whole session (and blocks the runtime) while a slash command is typed.
+    ///
+    /// Like [`Self::reload`] it probes `session_before_reload` and holds the reload admission, so a
+    /// veto and a concurrent full reload still serialize.
+    pub async fn reload_models(&self) -> Result<maho_ext_api::ReloadVetoDecision, String> {
+        let _reload = self.reload_admission.lock().await;
+        let veto = self.check_reload_veto().await?;
+        if veto.cancelled {
+            return Ok(veto);
+        }
+        // `modelRuntime.reloadConfig()` on a clone: the registry's runtime shares its config and
+        // provider state, so the session's live catalog re-reads models.json.
+        self.model_runtime().clone().reload_config().await;
+        self.refresh_model_scope_from_settings().await?;
+        self.refresh_current_model_from_registry();
+        Ok(veto)
+    }
+
     /// senpi `applyProjectTrustChange` (senpi#3420): loads or unloads the project's code after the
     /// session's project trust changed (Full access left or re-entered). It rebuilds the runtime exactly
     /// like [`Self::reload`], but nothing can cancel it: no `session_before_reload` handler runs, so a
@@ -15393,6 +15433,48 @@ impl AgentSession {
             }
         }
         // Scopes resolve after the runner renewal re-registered extension-native providers.
+        self.refresh_model_scope_from_settings().await?;
+        // senpi emits the reload `session_start` only once a host bound the extensions (UI,
+        // command actions, shutdown or error handlers); an unbound session stays silent.
+        let has_bindings = {
+            let state = self.state();
+            state.extension_lifecycle_started
+                || state.extension_ui_context.is_some()
+                || state.extension_abort_handler.is_some()
+                || state.extension_error_listener.is_some()
+        };
+        if has_bindings {
+            let _settlement = self.begin_session_start_settlement();
+            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
+                maho_ext_api::SessionStartEvent {
+                    sizes_only: false,
+                    reason: maho_ext_api::SessionReason::Reload,
+                    initial_model_provenance: None,
+                    previous_session_file: self.session_file(),
+                    attended: None,
+                },
+            ))
+            .await;
+            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
+                .await;
+        }
+        // senpi refreshes the live model when the rebuilt runner replays provider registration.
+        // A models.json edit has no provider payload, so reload itself also copies the catalog
+        // model back onto the session. Otherwise the footer and the next turn keep the old window.
+        self.refresh_current_model_from_registry();
+        self.event_bus.emit(
+            SESSION_REBIND_CHANNEL,
+            &serde_json::json!({"reason": "reload"}),
+        );
+        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
+        // session sitting on a resume that the old runtime refused to admit.
+        self.resume_parked_engine_wakes();
+        Ok(maho_ext_api::ReloadVetoDecision::default())
+    }
+
+    /// Resolves `enabledModels`/`favoriteModels` against the live catalog and applies both to the
+    /// session. Shared by [`Self::rebuild_runtime_for_reload`] and [`Self::reload_models`].
+    async fn refresh_model_scope_from_settings(&self) -> Result<(), String> {
         let available = self
             .model_runtime()
             .get_available(None)
@@ -15441,42 +15523,7 @@ impl AgentSession {
                 .to_vec(),
         ));
         self.set_favorite_models(resolve_scope(favorite_patterns));
-        // senpi emits the reload `session_start` only once a host bound the extensions (UI,
-        // command actions, shutdown or error handlers); an unbound session stays silent.
-        let has_bindings = {
-            let state = self.state();
-            state.extension_lifecycle_started
-                || state.extension_ui_context.is_some()
-                || state.extension_abort_handler.is_some()
-                || state.extension_error_listener.is_some()
-        };
-        if has_bindings {
-            let _settlement = self.begin_session_start_settlement();
-            self.dispatch_extension_event(maho_ext_api::ExtensionEvent::SessionStart(
-                maho_ext_api::SessionStartEvent {
-                    sizes_only: false,
-                    reason: maho_ext_api::SessionReason::Reload,
-                    initial_model_provenance: None,
-                    previous_session_file: self.session_file(),
-                    attended: None,
-                },
-            ))
-            .await;
-            self.extend_resources_from_extensions(maho_ext_api::SessionReason::Reload)
-                .await;
-        }
-        // senpi refreshes the live model when the rebuilt runner replays provider registration.
-        // A models.json edit has no provider payload, so reload itself also copies the catalog
-        // model back onto the session. Otherwise the footer and the next turn keep the old window.
-        self.refresh_current_model_from_registry();
-        self.event_bus.emit(
-            SESSION_REBIND_CHANNEL,
-            &serde_json::json!({"reason": "reload"}),
-        );
-        // The replacement is fully live: dispatch its parked wakes rather than leaving an idle
-        // session sitting on a resume that the old runtime refused to admit.
-        self.resume_parked_engine_wakes();
-        Ok(maho_ext_api::ReloadVetoDecision::default())
+        Ok(())
     }
 
     /// senpi `checkReloadVeto`: `{ cancelled, reason? }`, the reason only when cancelled.
