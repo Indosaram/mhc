@@ -1236,10 +1236,13 @@ impl TaskManager {
             }),
         );
         tokio::pin!(run);
-        // task-integration.md §2.2: the live counters are re-read at a bounded rate.
-        let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+        // task-integration.md §2.2: the live counters are re-read at a bounded rate. The first
+        // re-read is one interval out: an interval's immediate first tick still waits for the timer
+        // driver to pass the current millisecond, so runs released together would settle in
+        // different ticks and leave the settled batcher's same-tick coalescing to timer luck.
+        let first_refresh = tokio::time::Instant::now() + REFRESH_INTERVAL;
+        let mut refresh = tokio::time::interval_at(first_refresh, REFRESH_INTERVAL);
         refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        refresh.tick().await;
         let outcome = loop {
             tokio::select! {
                 outcome = &mut run => break outcome,
