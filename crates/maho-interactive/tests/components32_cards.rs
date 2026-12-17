@@ -13,6 +13,7 @@ use maho_interactive::components::tool_execution_types::ToolExecutionResult;
 use maho_interactive::components::user_message::UserMessageComponent;
 use maho_interactive::theme::{ColorMode, Theme};
 use maho_tools::definition::ToolContent;
+use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
 use maho_tui::tui::Component;
 use serde_json::Value;
 
@@ -38,6 +39,13 @@ fn trim(lines: Vec<String>) -> Vec<String> {
         .into_iter()
         .map(|line| line.trim_end().to_owned())
         .collect()
+}
+
+/// The pinned senpi cards were rendered without image or OSC 8 hyperlink support; pin that so the
+/// terminal running the suite (`TERM_PROGRAM`, `PI_IMAGE_PROTOCOL`) cannot add file links. The card
+/// styles its header while it is built and updated, so the whole sequence runs inside.
+fn on_plain_terminal<R>(render: impl FnOnce() -> R) -> R {
+    with_capabilities(TerminalCapabilities::default(), render)
 }
 
 /// The shell command header is syntax-highlighted by the crate's todo 31 `highlight_code`, whose
@@ -231,40 +239,42 @@ fn tool_cards_match_pinned_senpi_for_every_presentation_state() {
         let width = case["width"].as_u64().expect("width") as usize;
         let expanded = case["expanded"].as_bool().expect("expanded");
         let tool_name = case["toolName"].as_str().expect("toolName");
-        let mut component = ToolExecutionComponent::new(
-            tool_name,
-            "call-1",
-            case["args"].clone(),
-            ToolExecutionOptions {
-                show_images: Some(false),
-                image_width_cells: None,
-            },
-            None,
-            "/tmp/project",
-            ToolExecutionPresentation::Classic,
-            None,
-            theme.clone(),
-        );
-        component.set_expanded(expanded);
-        let result = &case["result"];
-        component.update_result(
-            ToolExecutionResult {
-                content: result["content"]
-                    .as_array()
-                    .expect("content")
-                    .iter()
-                    .map(|part| serde_json::from_value(part.clone()).expect("tool content"))
-                    .collect(),
-                details: result
-                    .get("details")
-                    .filter(|value| !value.is_null())
-                    .cloned(),
-                is_error: result["isError"].as_bool().expect("isError"),
-            },
-            false,
-        );
-        component.stop_animation();
-        let actual = trim(component.render(width));
+        let actual = trim(on_plain_terminal(|| {
+            let mut component = ToolExecutionComponent::new(
+                tool_name,
+                "call-1",
+                case["args"].clone(),
+                ToolExecutionOptions {
+                    show_images: Some(false),
+                    image_width_cells: None,
+                },
+                None,
+                "/tmp/project",
+                ToolExecutionPresentation::Classic,
+                None,
+                theme.clone(),
+            );
+            component.set_expanded(expanded);
+            let result = &case["result"];
+            component.update_result(
+                ToolExecutionResult {
+                    content: result["content"]
+                        .as_array()
+                        .expect("content")
+                        .iter()
+                        .map(|part| serde_json::from_value(part.clone()).expect("tool content"))
+                        .collect(),
+                    details: result
+                        .get("details")
+                        .filter(|value| !value.is_null())
+                        .cloned(),
+                    is_error: result["isError"].as_bool().expect("isError"),
+                },
+                false,
+            );
+            component.stop_animation();
+            component.render(width)
+        }));
         let wanted = expected(case);
         assert_eq!(
             actual.len(),
@@ -291,24 +301,25 @@ fn tool_card_progress_line_matches_pinned_senpi() {
     let theme = theme();
     for case in fixtures()["progress"].as_array().expect("progress") {
         let width = case["width"].as_u64().expect("width") as usize;
-        let mut component = ToolExecutionComponent::new(
-            "read",
-            "call-1",
-            serde_json::json!({ "file_path": "src/main.rs" }),
-            ToolExecutionOptions {
-                show_images: Some(false),
-                image_width_cells: None,
-            },
-            None,
-            "/tmp/project",
-            ToolExecutionPresentation::Classic,
-            None,
-            theme.clone(),
-        );
-        component.set_now_ms(case["nowMs"].as_f64().expect("nowMs"));
-        component.mark_execution_started();
-        component.set_args_complete();
-        component.update_result(
+        let rendered = on_plain_terminal(|| {
+            let mut component = ToolExecutionComponent::new(
+                "read",
+                "call-1",
+                serde_json::json!({ "file_path": "src/main.rs" }),
+                ToolExecutionOptions {
+                    show_images: Some(false),
+                    image_width_cells: None,
+                },
+                None,
+                "/tmp/project",
+                ToolExecutionPresentation::Classic,
+                None,
+                theme.clone(),
+            );
+            component.set_now_ms(case["nowMs"].as_f64().expect("nowMs"));
+            component.mark_execution_started();
+            component.set_args_complete();
+            component.update_result(
             ToolExecutionResult {
                 content: vec![ToolContent::text("partial")],
                 details: Some(serde_json::json!({
@@ -318,10 +329,8 @@ fn tool_card_progress_line_matches_pinned_senpi() {
             },
             true,
         );
-        assert_eq!(
-            trim(component.render(width)),
-            expected(case),
-            "progress at {width}"
-        );
+            component.render(width)
+        });
+        assert_eq!(trim(rendered), expected(case), "progress at {width}");
     }
 }

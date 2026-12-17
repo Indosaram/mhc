@@ -10,6 +10,7 @@ use std::rc::Rc;
 use maho_test_support::vterm::VirtualTerminal;
 use maho_tui::components::text::Text;
 use maho_tui::terminal::{InputHandler, ResizeHandler, Terminal, TerminalError};
+use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
 use maho_tui::tui::Component;
 use maho_tui::tui_alt_screen::TuiAltScreen;
 use maho_tui::tui_main_screen::TuiMainScreen;
@@ -173,7 +174,10 @@ fn trim_viewport(mut screen: Value) -> Value {
 }
 
 fn assert_case(name: &str) {
-    let (stream, columns, rows) = replay(name);
+    // The senpi fixtures were recorded by a terminal with no image or hyperlink support; pin that
+    // so the terminal running the suite cannot add Kitty image commands to the byte stream.
+    let (stream, columns, rows) =
+        with_capabilities(TerminalCapabilities::default(), || replay(name));
     let expected_stream = {
         let encoded = std::fs::read_to_string(fixture_path(&format!("{name}.ansi.json")))
             .unwrap_or_else(|error| panic!("{name}.ansi.json: {error}"));

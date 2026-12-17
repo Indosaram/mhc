@@ -4,6 +4,7 @@
 //! with the `chalk` theme and compared byte-for-byte with the `.ansi` fixture senpi produced.
 
 use maho_tui::components::markdown::{Markdown, MarkdownOptions, MarkdownTheme, ThemeFn};
+use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
 use serde_json::Value;
 
 fn wrap(open: &'static str, close: &'static str) -> ThemeFn {
@@ -63,70 +64,76 @@ fn golden(name: &str) -> String {
 
 #[test]
 fn renders_every_case_document_byte_for_byte_at_every_width() {
-    let case = case();
-    let widths: Vec<usize> = case["widths"]
-        .as_array()
-        .expect("widths")
-        .iter()
-        .map(|width| usize::try_from(width.as_u64().expect("width")).expect("fits usize"))
-        .collect();
-    let docs = case["docs"].as_array().expect("docs");
-    assert!(!docs.is_empty(), "case has no documents");
+    // The pinned senpi output was rendered on a terminal without image or OSC 8 hyperlink support;
+    // pin that so the terminal running the suite (`TERM_PROGRAM`, `PI_IMAGE_PROTOCOL`) cannot leak in.
+    with_capabilities(TerminalCapabilities::default(), || {
+        let case = case();
+        let widths: Vec<usize> = case["widths"]
+            .as_array()
+            .expect("widths")
+            .iter()
+            .map(|width| usize::try_from(width.as_u64().expect("width")).expect("fits usize"))
+            .collect();
+        let docs = case["docs"].as_array().expect("docs");
+        assert!(!docs.is_empty(), "case has no documents");
 
-    let mut checked = 0usize;
-    let mut failures: Vec<String> = Vec::new();
-    for doc in docs {
-        let id = doc["id"].as_str().expect("doc id");
-        let text = doc["text"].as_str().expect("doc text");
-        let padding_x = usize::try_from(doc["paddingX"].as_u64().unwrap_or(0)).expect("paddingX");
-        let padding_y = usize::try_from(doc["paddingY"].as_u64().unwrap_or(0)).expect("paddingY");
-        for &width in &widths {
-            let name = format!("tui-markdown.{id}.{width}");
-            let mut markdown = Markdown::new(
-                text,
-                padding_x,
-                padding_y,
-                chalk_theme(),
-                None,
-                MarkdownOptions::default(),
-            );
-            let actual = markdown.render(width).join("\n");
-            let expected = golden(&name);
-            checked += 1;
-            if actual != expected {
-                let index = actual
-                    .chars()
-                    .zip(expected.chars())
-                    .position(|(a, b)| a != b)
-                    .unwrap_or_else(|| actual.chars().count().min(expected.chars().count()));
-                let window = |text: &str| {
-                    text.chars()
-                        .skip(index.saturating_sub(30))
-                        .take(80)
-                        .collect::<String>()
-                        .escape_debug()
-                        .to_string()
-                };
-                failures.push(format!(
+        let mut checked = 0usize;
+        let mut failures: Vec<String> = Vec::new();
+        for doc in docs {
+            let id = doc["id"].as_str().expect("doc id");
+            let text = doc["text"].as_str().expect("doc text");
+            let padding_x =
+                usize::try_from(doc["paddingX"].as_u64().unwrap_or(0)).expect("paddingX");
+            let padding_y =
+                usize::try_from(doc["paddingY"].as_u64().unwrap_or(0)).expect("paddingY");
+            for &width in &widths {
+                let name = format!("tui-markdown.{id}.{width}");
+                let mut markdown = Markdown::new(
+                    text,
+                    padding_x,
+                    padding_y,
+                    chalk_theme(),
+                    None,
+                    MarkdownOptions::default(),
+                );
+                let actual = markdown.render(width).join("\n");
+                let expected = golden(&name);
+                checked += 1;
+                if actual != expected {
+                    let index = actual
+                        .chars()
+                        .zip(expected.chars())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or_else(|| actual.chars().count().min(expected.chars().count()));
+                    let window = |text: &str| {
+                        text.chars()
+                            .skip(index.saturating_sub(30))
+                            .take(80)
+                            .collect::<String>()
+                            .escape_debug()
+                            .to_string()
+                    };
+                    failures.push(format!(
                     "{name}: first difference at character {index}\n    senpi: {}\n    maho:  {}",
                     window(&expected),
                     window(&actual)
                 ));
+                }
             }
         }
-    }
 
-    assert_eq!(
-        checked,
-        docs.len() * widths.len(),
-        "every document at every width"
-    );
-    assert!(
-        failures.is_empty(),
-        "{} of {checked} mismatched:\n{}",
-        failures.len(),
-        failures.join("\n")
-    );
+        assert_eq!(
+            checked,
+            docs.len() * widths.len(),
+            "every document at every width"
+        );
+        assert!(
+            failures.is_empty(),
+            "{} of {checked} mismatched:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
 }
 
 #[test]

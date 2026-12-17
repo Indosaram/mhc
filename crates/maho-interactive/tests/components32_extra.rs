@@ -18,6 +18,7 @@ use maho_interactive::components::user_message_selector::{
 };
 use maho_interactive::theme::{ColorMode, Theme};
 use maho_tui::components::text::Text;
+use maho_tui::terminal_image::{TerminalCapabilities, with_capabilities};
 use maho_tui::tui::Component;
 use serde_json::Value;
 
@@ -163,25 +164,26 @@ fn tool_execution_images_match_pinned_senpi_without_image_support() {
     let theme = theme();
     for case in fixtures()["images"].as_array().expect("images") {
         let width = case["width"].as_u64().expect("width") as usize;
-        let mut images = ToolExecutionImages::new(theme.clone());
-        images.update_options(ToolExecutionImageOptions {
-            show_images: case["showImages"].as_bool().expect("showImages"),
-            max_width_cells: 60,
-            show_renderer_fallback: false,
+        // The images are laid out when the result arrives, so the whole sequence runs on the plain
+        // terminal the pinned senpi output was rendered for.
+        let rendered = with_capabilities(TerminalCapabilities::default(), || {
+            let mut images = ToolExecutionImages::new(theme.clone());
+            images.update_options(ToolExecutionImageOptions {
+                show_images: case["showImages"].as_bool().expect("showImages"),
+                max_width_cells: 60,
+                show_renderer_fallback: false,
+            });
+            images.update_result(Rc::new(ToolExecutionResult {
+                content: vec![maho_tools::definition::ToolContent::Image {
+                    data: String::from("aGVsbG8="),
+                    mime_type: String::from("image/png"),
+                }],
+                details: None,
+                is_error: false,
+            }));
+            images.render(width)
         });
-        images.update_result(Rc::new(ToolExecutionResult {
-            content: vec![maho_tools::definition::ToolContent::Image {
-                data: String::from("aGVsbG8="),
-                mime_type: String::from("image/png"),
-            }],
-            details: None,
-            is_error: false,
-        }));
-        assert_eq!(
-            trim(images.render(width)),
-            expected(case),
-            "images at {width}"
-        );
+        assert_eq!(trim(rendered), expected(case), "images at {width}");
     }
 }
 
