@@ -79,9 +79,9 @@ use maho_ai::types::{
 };
 use maho_ext_api::{
     AgentSessionEvent, CompactionRejectionCause, ExtensionError, ExtensionMode, ExtensionUi,
-    FlagValue, InputSource, ServiceTier, SessionReason, SessionStartEvent, SourceInfo,
-    SourceOrigin, SourceScope, StreamingBehavior, ToolCallEvent, ToolDefinition, ToolExposure,
-    ToolInfo, normalize_tool_exposure,
+    FlagValue, InputSource, PERMISSION_PRESET_FLAG, ServiceTier, SessionReason, SessionStartEvent,
+    SourceInfo, SourceOrigin, SourceScope, StreamingBehavior, ToolCallEvent, ToolDefinition,
+    ToolExposure, ToolInfo, normalize_tool_exposure,
 };
 use maho_ext_host::ExtensionRunner;
 use serde_json::{Map, Value, json};
@@ -13587,7 +13587,7 @@ impl AgentSession {
         if let Some(trusted) = host.trust_override {
             return (trusted, false);
         }
-        let preset_flag = self.flag_value("permission-preset");
+        let preset_flag = self.flag_value(PERMISSION_PRESET_FLAG);
         let full_access = crate::project_trust::preset_trusts_project(
             preset_flag.as_ref(),
             global_preset.as_ref(),

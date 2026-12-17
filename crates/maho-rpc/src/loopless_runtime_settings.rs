@@ -21,7 +21,7 @@ use maho_core::tool_dispatch::tool_dispatcher::ToolRuntimeKind;
 use maho_core::trust_manager::{
     ProjectTrustStore, get_saved_project_trust, has_trust_requiring_project_resources,
 };
-use maho_ext_api::FlagValue;
+use maho_ext_api::{FlagValue, PERMISSION_PRESET_FLAG};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -201,7 +201,7 @@ pub async fn resolve_loopless_settings(
         .get_global()
         .get("permissionPreset");
     let full_access_trust =
-        preset_trusts_project(flag_values.get("permission-preset"), global_preset)
+        preset_trusts_project(flag_values.get(PERMISSION_PRESET_FLAG), global_preset)
             && saved_project_trust != Some(false);
     let should_resolve_project_trust = configuration.project_trust_override.is_none()
         && !full_access_trust

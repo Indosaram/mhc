@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use maho_ext_api::FlagValue;
+use maho_ext_api::{FlagValue, PERMISSION_PRESET_FLAG};
 
 use crate::agent_session_runtime::AgentSessionLaunchProfile;
 
@@ -14,7 +14,7 @@ pub fn session_extension_flag_values(
     let mut flags = host_flags.clone();
     if let Some(preset) = launch_profile.and_then(|profile| profile.permission_preset.as_ref()) {
         flags.insert(
-            "permission-preset".to_owned(),
+            PERMISSION_PRESET_FLAG.to_owned(),
             FlagValue::String(preset.clone()),
         );
     }
@@ -40,14 +40,14 @@ mod tests {
     fn the_launch_preset_overrides_the_host_flag() {
         let host = BTreeMap::from([
             (
-                "permission-preset".to_owned(),
+                PERMISSION_PRESET_FLAG.to_owned(),
                 FlagValue::String("host".into()),
             ),
             ("verbose".to_owned(), FlagValue::Boolean(true)),
         ]);
         let flags = session_extension_flag_values(&host, Some(&profile(Some("strict"))));
         assert_eq!(
-            flags.get("permission-preset"),
+            flags.get(PERMISSION_PRESET_FLAG),
             Some(&FlagValue::String("strict".into()))
         );
         assert_eq!(flags.get("verbose"), Some(&FlagValue::Boolean(true)));

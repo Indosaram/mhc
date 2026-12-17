@@ -8526,7 +8526,10 @@ async fn new_session_keeps_the_launch_flag_values() {
         "mcp-config",
         FlagValue::String("/tmp/session-mcp.json".into()),
     );
-    runtime.set_flag("permission-preset", FlagValue::String("read-only".into()));
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
     let mut runner = maho_ext_host::ExtensionRunner::new(
         vec![extension],
         runtime,
@@ -8554,7 +8557,7 @@ async fn new_session_keeps_the_launch_flag_values() {
         .map(|runner| {
             (
                 runner.runtime.get_flag("mcp-config"),
-                runner.runtime.get_flag("permission-preset"),
+                runner.runtime.get_flag(PERMISSION_PRESET_FLAG),
             )
         });
     assert_eq!(

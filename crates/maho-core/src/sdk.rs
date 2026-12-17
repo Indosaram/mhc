@@ -9,6 +9,7 @@
 
 use maho_ai::model::Model;
 use maho_ai::types::{ModelThinkingLevel, ThinkingLevel, ThinkingSelection};
+use maho_ext_api::PERMISSION_PRESET_FLAG;
 
 use crate::agent_session::SessionModelEntry;
 use crate::auth_storage::AuthStorage;
@@ -811,7 +812,7 @@ pub async fn create_agent_session(
             parent_session_id,
             Arc::new(move || {
                 flag_session()
-                    .is_some_and(|session| session.flag_value("permission-preset").is_some())
+                    .is_some_and(|session| session.flag_value(PERMISSION_PRESET_FLAG).is_some())
             }),
             Arc::new(move || {
                 entries_session().map_or_else(Vec::new, |session| {

@@ -5,6 +5,7 @@ use crate::agent_session::AgentSession;
 use crate::agent_session_services::{AgentSessionRuntimeDiagnostic, MountedAgentSessionServices};
 use crate::session_cwd::assert_session_cwd_exists;
 use crate::session_holders::{SessionHolderEndpoint, hold_active_session, was_flushed};
+use maho_ext_api::PERMISSION_PRESET_FLAG;
 
 pub struct ExtensionModelRuntimeActions(pub std::sync::Mutex<crate::model_runtime::ModelRuntime>);
 impl maho_ext_api::ExtensionProviderActions for ExtensionModelRuntimeActions {
@@ -516,7 +517,7 @@ impl AgentSessionRuntime {
         crate::permission_mode::mark_client_permission_preset(&session_id, Some(&preset));
         self.session
             .set_extension_flag_value(
-                "permission-preset",
+                PERMISSION_PRESET_FLAG,
                 maho_ext_api::FlagValue::String(preset.clone()),
             )
             .await;
@@ -1102,7 +1103,7 @@ impl AgentSessionRuntime {
             .as_ref()
             .and_then(|profile| profile.permission_preset.clone())
             .map(maho_ext_api::FlagValue::String)
-            .or_else(|| self.session.flag_value("permission-preset"));
+            .or_else(|| self.session.flag_value(PERMISSION_PRESET_FLAG));
         let full_access = crate::project_trust::preset_trusts_project(
             preset_flag.as_ref(),
             global_preset.as_ref(),
@@ -1339,7 +1340,7 @@ impl AgentSessionRuntime {
             created
                 .session
                 .set_extension_flag_value(
-                    "permission-preset",
+                    PERMISSION_PRESET_FLAG,
                     maho_ext_api::FlagValue::String(preset.clone()),
                 )
                 .await;
@@ -2234,7 +2235,7 @@ mod tests {
         assert_eq!(replaced.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(retry(&runtime), Some(profile));
         assert_eq!(
-            runtime.session().flag_value("permission-preset"),
+            runtime.session().flag_value(PERMISSION_PRESET_FLAG),
             Some(maho_ext_api::FlagValue::String("read-only".to_owned()))
         );
         assert_eq!(
@@ -2709,7 +2710,7 @@ mod tests {
         assert!(!project_trusted(&runtime));
         assert!(!has_project_skill(&runtime));
         assert_eq!(
-            runtime.session().flag_value("permission-preset"),
+            runtime.session().flag_value(PERMISSION_PRESET_FLAG),
             Some(maho_ext_api::FlagValue::String("ask".to_owned()))
         );
         // Still a Full-access-only trust: going back restores it.
@@ -2736,7 +2737,7 @@ mod tests {
             Some("ask")
         );
         assert_eq!(
-            runtime.session().flag_value("permission-preset"),
+            runtime.session().flag_value(PERMISSION_PRESET_FLAG),
             Some(maho_ext_api::FlagValue::String("ask".to_owned()))
         );
         assert!(project_trusted(&runtime));
@@ -2751,7 +2752,7 @@ mod tests {
         // senpi: the next replacement goes live under the recorded preset, untrusted.
         assert!(runtime.new_session(Default::default()).await.expect("new"));
         assert_eq!(
-            runtime.session().flag_value("permission-preset"),
+            runtime.session().flag_value(PERMISSION_PRESET_FLAG),
             Some(maho_ext_api::FlagValue::String("ask".to_owned()))
         );
         assert!(!project_trusted(&runtime));
@@ -2778,7 +2779,7 @@ mod tests {
         assert!(project_trusted(&runtime));
         assert!(has_project_skill(&runtime));
         assert_eq!(
-            runtime.session().flag_value("permission-preset"),
+            runtime.session().flag_value(PERMISSION_PRESET_FLAG),
             Some(maho_ext_api::FlagValue::String("full-access".to_owned()))
         );
     }
