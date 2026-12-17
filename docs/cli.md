@@ -97,9 +97,13 @@ substitution (`$(...)` or a leading `!`) is rejected. For that session a server 
 replaces a same-named server from any other source (global, project, Claude Code or extension
 config), and a diagnostic names the source it replaced.
 
-A file that is missing, unreadable or invalid is reported as an error (on stderr and, with
-`--mode rpc`, on the RPC stream) in a message that starts with `--mcp-config <path>:`. The session
-still starts and every other MCP server still loads; only the servers from the flag are absent.
+A file that is missing, unreadable, not valid JSON or without an `mcpServers` object is reported
+as an error (on stderr and, with `--mode rpc`, on the RPC stream) in a message that starts with
+`--mcp-config <path>:`. The session still starts and every other MCP server still loads; only the
+servers from the flag are absent. A single invalid server entry (a schema error, or a value using
+command substitution) costs only that server: it is reported on the same channels as
+`--mcp-config <path>: skipped MCP server '<name>': <reason>`, the reason never quotes the rejected
+value, and the file's other servers still attach.
 Servers from the flag are trusted like the global `mcp.json`, not gated by project trust, and a
 stdio entry runs its command with the caller's trust, so only pass files you control.
 

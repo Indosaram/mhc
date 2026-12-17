@@ -236,21 +236,70 @@ fn flag_url_and_bearer_token_resolve_from_the_session_environment() {
 }
 
 #[test]
-fn flag_command_substitution_is_rejected_and_merges_nothing() {
-    for command in ["$(whoami)", "!whoami"] {
+fn flag_command_substitution_skips_only_that_server() {
+    for command in ["$(cat secret-file)", "!cat secret-file"] {
         let root = tempfile::tempdir().unwrap();
-        let file = flag_file(root.path(), json!({"mcpServers":{"x":{"command":command}}}));
+        let file = flag_file(
+            root.path(),
+            json!({"mcpServers":{"x":{"command":command},"ok":{"command":"flag"}}}),
+        );
+        let mut result = load(root.path(), true, &BTreeMap::new());
+        let skipped = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+        assert_eq!(skipped.len(), 1, "{command}: {skipped:?}");
+        assert!(
+            skipped[0].0.starts_with(&format!(
+                "--mcp-config {}: skipped MCP server 'x':",
+                file.display()
+            )),
+            "{command}: {}",
+            skipped[0].0
+        );
+        assert!(
+            skipped[0].0.contains("command substitution"),
+            "{}",
+            skipped[0].0
+        );
+        assert!(!skipped[0].0.contains("secret-file"), "{}", skipped[0].0);
+        assert!(!result.servers.contains_key("x"));
+        assert_eq!(result.servers["ok"].source, McpServerSource::Flag);
+        assert_eq!(command_of(&result, "ok").as_deref(), Some("flag"));
+    }
+}
+
+#[test]
+fn a_server_with_a_schema_error_is_skipped_and_the_others_merge() {
+    let root = tempfile::tempdir().unwrap();
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{"bad":{"command":"flag","unknownKey":1},"ok":{"command":"flag"}}}),
+    );
+    let mut result = load(root.path(), true, &BTreeMap::new());
+    let skipped = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap();
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].0.starts_with(&format!(
+            "--mcp-config {}: skipped MCP server 'bad':",
+            file.display()
+        )),
+        "{}",
+        skipped[0].0
+    );
+    assert!(!result.servers.contains_key("bad"));
+    assert_eq!(result.servers["ok"].source, McpServerSource::Flag);
+}
+
+#[test]
+fn a_flag_file_without_an_mcp_servers_object_fails_as_a_whole() {
+    for data in [json!({}), json!({"mcpServers":[]}), json!([])] {
+        let root = tempfile::tempdir().unwrap();
+        let file = flag_file(root.path(), data.clone());
         let mut result = load(root.path(), true, &BTreeMap::new());
         let error = merge(&mut result, root.path(), &file, &BTreeMap::new()).unwrap_err();
-        assert!(
-            error
-                .0
-                .starts_with(&format!("--mcp-config {}:", file.display())),
-            "{command}: {}",
-            error.0
+        assert_eq!(
+            error.0,
+            format!("--mcp-config {}: no mcpServers object", file.display()),
+            "{data}"
         );
-        assert!(error.0.contains("command substitution"), "{}", error.0);
-        assert!(!result.servers.contains_key("x"));
     }
 }
 
@@ -447,6 +496,48 @@ async fn the_attach_merges_the_flag_over_an_extension_declared_server() {
     );
     assert!(
         config.diagnostics.contains(&expected),
+        "{:?}",
+        config.diagnostics
+    );
+    service.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_attach_reports_a_skipped_flag_server_and_attaches_the_rest() {
+    let root = tempfile::tempdir().unwrap();
+    write(
+        &root.path().join("agent/mcp.json"),
+        json!({"mcpServers":{"own":{"command":"never-run","enabled":false}}}),
+    );
+    let file = flag_file(
+        root.path(),
+        json!({"mcpServers":{
+            "bad":{"command":"$(cat secret-file)"},
+            "goat":{"url":"http://127.0.0.1:9/mcp","enabled":false}
+        }}),
+    );
+    let (mut service, attached) = attach(root.path(), Some(path_flag(&file))).await;
+    attached.unwrap();
+    let config = service.config.clone().unwrap();
+    assert_eq!(config.servers["own"].source, McpServerSource::Global);
+    assert_eq!(config.servers["goat"].source, McpServerSource::Flag);
+    assert!(!config.servers.contains_key("bad"));
+    let prefix = format!("--mcp-config {}: skipped MCP server 'bad':", file.display());
+    assert_eq!(
+        config
+            .diagnostics
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count(),
+        1,
+        "{:?}",
+        config.diagnostics
+    );
+    assert!(
+        config
+            .diagnostics
+            .iter()
+            .all(|line| !line.contains("secret-file")),
         "{:?}",
         config.diagnostics
     );

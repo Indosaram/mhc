@@ -1182,15 +1182,16 @@ pub fn mcp_config_file(
 pub type McpConfigReader<'a> = &'a dyn Fn(&Path) -> std::io::Result<String>;
 
 /// The session's `--mcp-config` step of an attach: without a flag value it returns before any I/O.
+/// `Ok` carries one error per server of the file that was skipped; `Err` is a file that merged nothing.
 pub fn merge_session_mcp_config(
     result: &mut ResolvedMcpConfig,
     flag: Option<&maho_ext_api::FlagValue>,
     env: &BTreeMap<String, String>,
     agent_dir: &Path,
     read: McpConfigReader<'_>,
-) -> Result<(), McpConfigValidationError> {
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
     let Some(flag) = flag else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     merge_flag_mcp_servers(result, &mcp_config_file(flag)?, env, agent_dir, read)
 }
@@ -1199,19 +1200,22 @@ pub fn merge_session_mcp_config(
 /// launch input, so it loads through the trusted path the global file uses (`${VAR}` interpolation,
 /// references); each of its servers replaces a same-named server of any source and trust state, so an
 /// untrusted project server of that name is never spawned. The servers live only in this session's
-/// config: nothing is written. A file that cannot be used merges nothing, and the error names it; a
-/// value that names no existing file is not shown, since it may be a secret pasted in place of a path.
+/// config: nothing is written. A file that is unreadable, not JSON, invalid outside its servers or
+/// without an `mcpServers` object merges nothing, and the error names it; a value that names no
+/// existing file is not shown, since it may be a secret pasted in place of a path. An invalid server
+/// costs only itself, as in a Claude Code config: it is returned as one error naming the file and the
+/// server, and the other servers still merge.
 pub fn merge_flag_mcp_servers(
     result: &mut ResolvedMcpConfig,
     file: &Path,
     env: &BTreeMap<String, String>,
     agent_dir: &Path,
     read: McpConfigReader<'_>,
-) -> Result<(), McpConfigValidationError> {
+) -> Result<Vec<McpConfigValidationError>, McpConfigValidationError> {
     let flag_error = |reason: &str| {
         McpConfigValidationError(format!("--mcp-config {}: {reason}", file.display()))
     };
-    let raw = read(file)
+    let mut raw = read(file)
         .map_err(|error| {
             if file.exists() {
                 flag_error(&error.to_string())
@@ -1220,6 +1224,12 @@ pub fn merge_flag_mcp_servers(
             }
         })
         .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| flag_error(&e.to_string())))?;
+    let declared = match raw.get_mut("mcpServers").map(Value::take) {
+        Some(Value::Object(declared)) => declared,
+        _ => return Err(flag_error("no mcpServers object")),
+    };
+    // Everything but the servers is checked as a whole, with the servers left out.
+    raw["mcpServers"] = Value::Object(serde_json::Map::new());
     let config = trusted_config(Some(raw), env, file)
         .map_err(|error| flag_error(&error.0))?
         .unwrap_or_default();
@@ -1229,22 +1239,32 @@ pub fn merge_flag_mcp_servers(
             file.display()
         ));
     }
-    let servers = config
-        .mcp_servers
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(name, declaration)| {
+    let mut skipped = Vec::new();
+    for (name, declaration) in declared {
+        let alone = serde_json::json!({ "mcpServers": { name.clone(): declaration } });
+        let server = trusted_config(Some(alone), env, file).and_then(|config| {
+            let declaration = config
+                .and_then(|config| config.mcp_servers)
+                .and_then(|mut servers| servers.remove(&name))
+                .ok_or_else(|| McpConfigValidationError("no server declaration".into()))?;
             resolved_server(
-                name,
+                name.clone(),
                 McpServerSource::Flag,
                 file.to_path_buf(),
                 normalize_server(declaration),
                 Some(agent_dir),
             )
-            .map_err(|error| flag_error(&error.0))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    for server in servers {
+        });
+        let server = match server {
+            Ok(server) => server,
+            Err(error) => {
+                skipped.push(flag_error(&format!(
+                    "skipped MCP server '{name}': {}",
+                    error.0
+                )));
+                continue;
+            }
+        };
         if let Some(existing) = result.servers.get(&server.name) {
             result.diagnostics.push(format!(
                 "MCP server '{}' from --mcp-config {} overrides {} config at {}.",
@@ -1256,7 +1276,7 @@ pub fn merge_flag_mcp_servers(
         }
         result.servers.insert(server.name.clone(), server);
     }
-    Ok(())
+    Ok(skipped)
 }
 
 #[cfg(test)]
