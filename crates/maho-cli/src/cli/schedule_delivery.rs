@@ -1,8 +1,5 @@
-use maho_core::schedule::{
-    Result, ScheduleError,
-    runner_lease::*,
-    types::{JobPermissions, ScheduledJob},
-};
+use maho_core::schedule::{Result, ScheduleError, runner_lease::*, types::ScheduledJob};
+use maho_ext_api::ChildPermissions;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -27,7 +24,7 @@ pub struct ScheduledPromptEvent {
     pub fire_count: u64,
     /// The creating session's mode, applied to the delivering process; omitted when unset.
     #[serde(flatten)]
-    pub permissions: JobPermissions,
+    pub permissions: ChildPermissions,
 }
 #[async_trait::async_trait]
 pub trait Delivery: Sync {
@@ -359,7 +356,7 @@ async fn kill_tree(pid: u32) -> Result<()> {
 mod delivery_failure_tests {
     use super::*;
 
-    fn event(permissions: JobPermissions) -> ScheduledPromptEvent {
+    fn event(permissions: ChildPermissions) -> ScheduledPromptEvent {
         ScheduledPromptEvent {
             kind: "scheduled_prompt",
             id: "sch_000000000001".into(),
@@ -378,9 +375,9 @@ mod delivery_failure_tests {
 
     #[test]
     fn given_a_creator_permission_mode_when_a_job_is_delivered_then_mhc_runs_with_it() {
-        let event = event(JobPermissions {
-            permission_preset: Some("read-only".into()),
-            permission: Some("bash=deny".into()),
+        let event = event(ChildPermissions {
+            preset: Some("read-only".into()),
+            rules: Some("bash=deny".into()),
             exclude_tools: vec!["computer".into(), "bash".into()],
         });
         assert_eq!(
@@ -406,7 +403,7 @@ mod delivery_failure_tests {
 
     #[test]
     fn given_no_creator_permission_mode_when_a_job_is_delivered_then_the_command_is_unchanged() {
-        let event = event(JobPermissions::default());
+        let event = event(ChildPermissions::default());
         assert_eq!(
             delivery_args(&event),
             ["-p", "--session", "/s/a.jsonl", "message"]

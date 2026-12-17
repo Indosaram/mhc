@@ -3,6 +3,7 @@
 //! of the same task resumes it), its final answer on stdout redirected to the task's output file
 //! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
+use maho_ext_api::ChildPermissions;
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
@@ -35,38 +36,6 @@ impl CancelToken {
     }
 }
 
-/// The permission mode a child inherits from the session that started it: that session's
-/// `--permission-preset` and `--permission` values (`None` = not set there) and its
-/// `--exclude-tools` entries, added to the child's own exclusions. A child never runs with less
-/// restriction than its parent; with no UI to ask, the child's "ask" answers are denials.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChildPermissions {
-    pub preset: Option<String>,
-    pub rules: Option<String>,
-    pub exclude_tools: Vec<String>,
-}
-
-impl ChildPermissions {
-    /// The `--exclude-tools`, `--permission-preset` and `--permission` arguments that give a child
-    /// this mode; none for a value that is not set.
-    pub fn flag_args(&self) -> Vec<OsString> {
-        let mut args: Vec<OsString> = Vec::new();
-        if !self.exclude_tools.is_empty() {
-            args.push(maho_ext_api::EXCLUDE_TOOLS_OPTION.into());
-            args.push(self.exclude_tools.join(",").into());
-        }
-        if let Some(preset) = &self.preset {
-            args.push(format!("--{}", maho_ext_api::PERMISSION_PRESET_FLAG).into());
-            args.push(preset.into());
-        }
-        if let Some(rules) = &self.rules {
-            args.push(format!("--{}", maho_ext_api::PERMISSION_RULES_FLAG).into());
-            args.push(rules.into());
-        }
-        args
-    }
-}
-
 /// Everything one run needs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunSpec {
@@ -92,7 +61,8 @@ pub struct RunSpec {
     pub root_session: Option<String>,
     /// Session that spawned the task (passed to the child as `MAHO_TASK_PARENT_SESSION`).
     pub parent_session: Option<String>,
-    /// The spawning session's permission mode, read when the run starts.
+    /// The spawning session's permission mode, read when the run starts. Its `--exclude-tools`
+    /// entries are added to the child's own exclusions.
     pub permissions: ChildPermissions,
 }
 
@@ -201,7 +171,7 @@ impl ProcessRunner {
             }
         }
         permissions.exclude_tools = exclude;
-        args.extend(permissions.flag_args());
+        args.extend(permissions.args().into_iter().map(OsString::from));
         args.push("--".into());
         args.push(spec.prompt.clone().into());
         args

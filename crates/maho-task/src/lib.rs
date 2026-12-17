@@ -51,7 +51,7 @@ pub use manager::{
 };
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};
-pub use runner::{CancelToken, ChildPermissions, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
+pub use runner::{CancelToken, ProcessRunner, RunOutcome, RunSpec, TaskRunner};
 pub use settings::{Lineage, PARENT_SESSION_ENV, SpawnedBy, TaskSettings, current_spawned_by};
 pub use summary::{format_duration, format_result, format_result_envelope, status_line, task_row};
 pub use transport::{

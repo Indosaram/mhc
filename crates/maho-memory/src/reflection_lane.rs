@@ -11,6 +11,7 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use maho_ext_api::ChildPermissions;
 use serde_json::Value;
 
 use crate::cursor::{
@@ -108,7 +109,7 @@ pub struct ProcessChild {
     pub executable: PathBuf,
     /// The permission mode and tool exclusions of the session that started the lane, which every
     /// child keeps; only a launch's `extra_rules` add to it.
-    pub permissions: maho_task::ChildPermissions,
+    pub permissions: ChildPermissions,
 }
 
 impl ProcessChild {
@@ -131,7 +132,7 @@ impl ProcessChild {
             }
             None => Command::new(&self.executable),
         };
-        command.args(permissions.flag_args()).args(&launch.args);
+        command.args(permissions.args()).args(&launch.args);
         command
     }
 }
@@ -1870,13 +1871,13 @@ mod tests {
         };
         let mut child = ProcessChild {
             executable: PathBuf::from("/bin/mhc"),
-            permissions: maho_task::ChildPermissions::default(),
+            permissions: ChildPermissions::default(),
         };
         assert_eq!(
             command_line(&child, &launch),
             ["bwrap", "--ro-bind", "/bin/mhc", "-p", "--", "go"]
         );
-        child.permissions = maho_task::ChildPermissions {
+        child.permissions = ChildPermissions {
             preset: Some("read-only".to_owned()),
             rules: None,
             exclude_tools: vec!["computer".to_owned()],
@@ -1909,7 +1910,7 @@ mod tests {
         let rules = worktree_permission_rules(&worktree, &conversations).expect("rules");
         let child = ProcessChild {
             executable: PathBuf::from("/bin/mhc"),
-            permissions: maho_task::ChildPermissions {
+            permissions: ChildPermissions {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash:git status=allow".to_owned()),
                 exclude_tools: vec!["computer".to_owned()],
@@ -2023,21 +2024,16 @@ mod tests {
             format!("{}/notes/../../escape.md", root.display()),
         ];
         let plan_rules = "edit=deny,bash=deny,eval=deny,ast_grep_replace=deny";
-        let read_only = maho_task::ChildPermissions {
+        let read_only = ChildPermissions {
             preset: Some("read-only".to_owned()),
-            ..maho_task::ChildPermissions::default()
+            ..ChildPermissions::default()
         };
-        let plan = maho_task::ChildPermissions {
+        let plan = ChildPermissions {
             rules: Some(plan_rules.to_owned()),
-            ..maho_task::ChildPermissions::default()
+            ..ChildPermissions::default()
         };
         for (session, refused) in [(read_only, Action::Ask), (plan, Action::Deny)] {
-            let own: Vec<String> = session
-                .flag_args()
-                .iter()
-                .map(|arg| arg.to_string_lossy().into_owned())
-                .collect();
-            let parent = resolve(&own);
+            let parent = resolve(&session.args());
             let process = ProcessChild {
                 executable: PathBuf::from("/bin/mhc"),
                 permissions: session,

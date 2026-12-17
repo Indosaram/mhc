@@ -6,6 +6,7 @@ use crate::control::{ControlAction, ControlRecord, ControlReply, ReasoningScope}
 use crate::relay;
 use crate::store::{Delivery, Endpoint, Mode, Sender, Store, open_locked, valid_id, write_atomic};
 use crate::tools::ToolOutcome;
+use maho_ext_api::ChildPermissions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -87,39 +88,8 @@ pub struct ThreadCaller {
     pub hop: u32,
     /// Whether this session may start other sessions (not from print-mode children).
     pub can_launch: bool,
-    /// The permission mode every session this one starts inherits.
-    pub permissions: LaunchPermissions,
-}
-
-/// The permission mode a started session inherits from the session that started it: that
-/// session's `--permission-preset` and `--permission` values (`None` = not set there) and its
-/// `--exclude-tools` entries, read when the tool runs. A started session never runs with less
-/// restriction than the session that started it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct LaunchPermissions {
-    pub preset: Option<String>,
-    pub rules: Option<String>,
-    pub exclude_tools: Vec<String>,
-}
-
-impl LaunchPermissions {
-    /// The mhc arguments that apply this mode; none when nothing is set.
-    pub fn args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        if !self.exclude_tools.is_empty() {
-            args.push("--exclude-tools".to_owned());
-            args.push(self.exclude_tools.join(","));
-        }
-        if let Some(preset) = &self.preset {
-            args.push("--permission-preset".to_owned());
-            args.push(preset.clone());
-        }
-        if let Some(rules) = &self.rules {
-            args.push("--permission".to_owned());
-            args.push(rules.clone());
-        }
-        args
-    }
+    /// The permission mode every session this one starts inherits, read when the tool runs.
+    pub permissions: ChildPermissions,
 }
 
 /// What a launcher starts: a long-lived mhc session in `cwd` that reads its boot token from
@@ -132,7 +102,7 @@ pub struct LaunchSpec {
     /// Reopen this session file instead of starting a new session.
     pub session_file: Option<PathBuf>,
     /// The calling session's permission mode, passed on to the started session.
-    pub permissions: LaunchPermissions,
+    pub permissions: ChildPermissions,
 }
 
 /// Stops a launched session again.

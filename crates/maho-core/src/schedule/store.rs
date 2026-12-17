@@ -1,6 +1,7 @@
 //! coding-agent/src/core/extensions/builtin/schedule/store.ts.
 pub use super::types::is_scheduled_job_id;
 use super::{Result, ScheduleError, types::*};
+use maho_ext_api::ChildPermissions;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -224,7 +225,7 @@ pub struct NewScheduledJob {
     pub prompt: String,
     pub due_at: u64,
     pub every_ms: Option<u64>,
-    pub permissions: JobPermissions,
+    pub permissions: ChildPermissions,
 }
 pub fn create_scheduled_job(dir: &Path, input: NewScheduledJob, now: u64) -> Result<ScheduledJob> {
     let job = ScheduledJob {

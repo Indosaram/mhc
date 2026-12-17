@@ -1,5 +1,6 @@
 //! coding-agent/src/core/extensions/builtin/schedule/types.ts.
 use super::{Result, ScheduleError};
+use maho_ext_api::ChildPermissions;
 use serde::{Deserialize, Serialize};
 
 pub const SCHEDULED_JOB_VERSION: u32 = 1;
@@ -27,44 +28,12 @@ pub struct ScheduledJob {
     pub fire_count: u64,
     pub last_fired_at: Option<u64>,
     pub last_error: Option<String>,
-    /// The creating session's permission mode; absent in records written before it was kept.
+    /// The creating session's permission mode (`permissionPreset`, `permission`, `excludeTools`).
+    /// A process started to deliver the job runs with the same mode, so a scheduled prompt never
+    /// gets more than its creator had. Absent in records written before it was kept, which read
+    /// as no mode and deliver as before.
     #[serde(flatten)]
-    pub permissions: JobPermissions,
-}
-
-/// The permission mode of the session that created a job: its `--permission-preset` and
-/// `--permission` values and its `--exclude-tools` entries. A process started to deliver the job
-/// runs with the same mode, so a scheduled prompt never gets more than its creator had. Every
-/// field is optional on disk, so older records read as "no mode" and deliver as before.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct JobPermissions {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission_preset: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub permission: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub exclude_tools: Vec<String>,
-}
-
-impl JobPermissions {
-    /// The mhc arguments that apply this mode; none when nothing is set.
-    pub fn args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        if !self.exclude_tools.is_empty() {
-            args.push("--exclude-tools".to_owned());
-            args.push(self.exclude_tools.join(","));
-        }
-        if let Some(preset) = &self.permission_preset {
-            args.push("--permission-preset".to_owned());
-            args.push(preset.clone());
-        }
-        if let Some(rules) = &self.permission {
-            args.push("--permission".to_owned());
-            args.push(rules.clone());
-        }
-        args
-    }
+    pub permissions: ChildPermissions,
 }
 
 pub fn is_scheduled_job_id(id: &str) -> bool {

@@ -1,11 +1,11 @@
 //! Tests written from docs/cleanroom/specs/tool-integrations.md §9.7 (thread tools, stages A-C),
 //! using two in-process sessions on a temporary gateway root.
 
+use maho_ext_api::ChildPermissions;
 use maho_gateway::control::{ControlHost, ReasoningScope, apply_controls};
 use maho_gateway::store::TurnState;
 use maho_gateway::threads::{
-    self, LaunchPermissions, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv,
-    finish_boot, take_boot,
+    self, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
 };
 use maho_gateway::tools::ToolOutcome;
 use maho_gateway::{Endpoint, Mode, Sender, Store};
@@ -65,7 +65,7 @@ fn env(fx: &Fixture, id: &str) -> ThreadEnv {
             cwd: fx.cwd.clone(),
             hop: 0,
             can_launch: true,
-            permissions: LaunchPermissions::default(),
+            permissions: ChildPermissions::default(),
         },
         3,
     )
@@ -793,7 +793,7 @@ async fn given_a_caller_permission_mode_when_a_session_is_started_then_the_launc
         session_file: fx.cwd.join("new.jsonl"),
         launched: Mutex::new(Vec::new()),
     });
-    let permissions = LaunchPermissions {
+    let permissions = ChildPermissions {
         preset: Some("read-only".into()),
         rules: Some("bash=deny".into()),
         exclude_tools: vec!["computer".into(), "bash".into()],

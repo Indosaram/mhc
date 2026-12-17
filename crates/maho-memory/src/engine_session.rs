@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use maho_ext_api::{ExtensionContext, ExtensionEvent, Model, ModelRegistry, NotificationType};
+use maho_ext_api::{
+    ChildPermissions, ExtensionContext, ExtensionEvent, Model, ModelRegistry, NotificationType,
+};
 use serde_json::Value;
 
 use crate::engine::{
@@ -80,7 +82,7 @@ pub struct Engine {
     /// The extension API session entries are appended through when a background task finishes.
     sender: Mutex<Option<Arc<maho_ext_api::ExtensionApi>>>,
     /// The session's permission mode and tool exclusions as last read from the sender's runtime.
-    lane_permissions: Mutex<maho_task::ChildPermissions>,
+    lane_permissions: Mutex<ChildPermissions>,
 }
 
 fn process_env() -> BTreeMap<String, String> {
@@ -402,7 +404,7 @@ pub struct LaneLaunch {
     pub cwd: PathBuf,
     pub facts_session: Option<PathBuf>,
     /// The launching session's permission mode and tool exclusions, which the lane's children keep.
-    pub permissions: maho_task::ChildPermissions,
+    pub permissions: ChildPermissions,
 }
 
 impl LaneLaunch {
@@ -419,7 +421,9 @@ impl LaneLaunch {
             args.push("--facts-session".into());
             args.push(path.clone().into_os_string());
         }
-        args.extend(self.permissions.flag_args());
+        for arg in self.permissions.args() {
+            args.push(arg.into());
+        }
         args
     }
 }
@@ -474,7 +478,7 @@ pub fn shutdown_handoff(
     session: &str,
     entries: &[Value],
     sessions_dir: Option<&Path>,
-    permissions: maho_task::ChildPermissions,
+    permissions: ChildPermissions,
 ) -> Option<LaneLaunch> {
     let facts_session = match crate::facts_lane::prepare_detached(store, config, session, entries) {
         Ok(path) => path,
@@ -555,7 +559,7 @@ impl Engine {
     /// The permission mode and tool exclusions a lane launched now carries: the session's
     /// `--permission-preset`, `--permission` and `--exclude-tools`, read live from the sender's
     /// runtime. Once that runtime is retired the last values read are kept rather than none.
-    fn lane_permissions(&self) -> maho_task::ChildPermissions {
+    fn lane_permissions(&self) -> ChildPermissions {
         let sender = self
             .sender
             .lock()
@@ -565,9 +569,7 @@ impl Engine {
             .lane_permissions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(current) = sender
-            .and_then(|sender| maho_task::extension::read_child_permissions(&sender.runtime))
-        {
+        if let Some(Ok(current)) = sender.map(|sender| ChildPermissions::read(&sender.runtime)) {
             *last = current;
         }
         last.clone()
@@ -1780,7 +1782,7 @@ pub async fn run_lane_command(
     identity: &str,
     cwd: &Path,
     facts_session: Option<&Path>,
-    permissions: maho_task::ChildPermissions,
+    permissions: ChildPermissions,
 ) -> Result<Vec<String>, String> {
     if crate::engine::safe_form(identity) != identity {
         return Err(format!("not a memory identity: {identity}"));
@@ -2005,7 +2007,7 @@ mod tests {
             "s1",
             &entries(),
             None,
-            maho_task::ChildPermissions::default(),
+            ChildPermissions::default(),
         )
         .expect("a hand-off");
         let snapshot = launch.facts_session.clone().expect("facts session");
@@ -2039,7 +2041,7 @@ mod tests {
                 "s1",
                 &[],
                 None,
-                maho_task::ChildPermissions::default()
+                ChildPermissions::default()
             ),
             None
         );
@@ -2153,7 +2155,7 @@ mod tests {
             identity: "proj-12345678".to_owned(),
             cwd: PathBuf::from("/tmp/p"),
             facts_session: None,
-            permissions: maho_task::ChildPermissions::default(),
+            permissions: ChildPermissions::default(),
         };
         let args: Vec<String> = launch
             .args()
@@ -2181,7 +2183,7 @@ mod tests {
             identity: "proj-12345678".to_owned(),
             cwd: PathBuf::from("/tmp/p"),
             facts_session: Some(PathBuf::from("/tmp/f.jsonl")),
-            permissions: maho_task::ChildPermissions {
+            permissions: ChildPermissions {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
@@ -2213,10 +2215,7 @@ mod tests {
     fn lanes_read_the_permission_mode_of_the_attached_session() {
         let dir = tempfile::tempdir().expect("dir");
         let engine = Engine::new(dir.path(), &serde_json::json!({}));
-        assert_eq!(
-            engine.lane_permissions(),
-            maho_task::ChildPermissions::default()
-        );
+        assert_eq!(engine.lane_permissions(), ChildPermissions::default());
         let sender = Arc::new(maho_ext_api::ExtensionApi::new(
             maho_ext_api::LoadedExtension::new(
                 "<memory-test>",

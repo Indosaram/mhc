@@ -140,6 +140,26 @@ fn runtime_invalidation_preserves_first_reason_and_rejects_actions() {
     assert_eq!(runtime.assert_active().unwrap_err().message, "replacement");
 }
 
+/// The mode a started session inherits is read from the session's flags, a blank value counting as
+/// unset, and a retired runtime fails the read so each caller applies its own policy.
+#[test]
+fn child_permissions_read_the_session_flags_and_fail_on_a_retired_runtime() {
+    let runtime = ExtensionRuntime::default();
+    assert!(ChildPermissions::read(&runtime).expect("live").is_empty());
+    runtime.set_flag(
+        PERMISSION_PRESET_FLAG,
+        FlagValue::String("read-only".into()),
+    );
+    runtime.set_flag(PERMISSION_RULES_FLAG, FlagValue::String(" ".into()));
+    let read = ChildPermissions::read(&runtime).expect("live");
+    assert_eq!(read.preset.as_deref(), Some("read-only"));
+    assert_eq!(read.rules, None);
+    assert_eq!(read.args(), ["--permission-preset", "read-only"]);
+    runtime.invalidate("replaced");
+    let retired = ChildPermissions::read(&runtime).expect_err("retired");
+    assert_eq!(retired.message, "replaced");
+}
+
 #[test]
 fn stale_legacy_registration_throws_without_mutating_extension() {
     let runtime = ExtensionRuntime::default();

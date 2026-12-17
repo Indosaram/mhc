@@ -18,13 +18,13 @@ use maho_core::schedule::{
         schedule_dir,
     },
     types::{
-        JobPermissions, MAX_PENDING_JOBS_PER_SESSION, MAX_PENDING_JOBS_TOTAL, MAX_PROMPT_BYTES,
+        MAX_PENDING_JOBS_PER_SESSION, MAX_PENDING_JOBS_TOTAL, MAX_PROMPT_BYTES,
         MAX_SCHEDULE_AHEAD_MS, MIN_EVERY_SECONDS, ScheduledJob,
     },
 };
 use maho_ext_api::{
-    ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionRuntime, FlagValue, ToolDefinition,
-    ToolError, ToolExecutionMode, ToolExposure,
+    ChildPermissions, ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionRuntime,
+    ToolDefinition, ToolError, ToolExecutionMode, ToolExposure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -201,26 +201,6 @@ fn job_details(state: ScheduledJobState, job: &ScheduledJob) -> Value {
     json!({"state": state_name(state), "job": job})
 }
 
-/// The permission system's flags (`maho-ext-permission-system`), kept on the job.
-const PERMISSION_PRESET_FLAG: &str = "permission-preset";
-const PERMISSION_RULES_FLAG: &str = "permission";
-
-/// The creating session's permission mode and tool exclusions, read live from its runtime when the
-/// job is created, so the process that later delivers it runs with the same mode.
-fn job_permissions(runtime: &ExtensionRuntime) -> Result<JobPermissions, ExtensionFailure> {
-    let exclude_tools = runtime.excluded_tool_names()?;
-    let flags = runtime.flag_values();
-    let text = |name: &str| match flags.get(name) {
-        Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => None,
-    };
-    Ok(JobPermissions {
-        permission_preset: text(PERMISSION_PRESET_FLAG),
-        permission: text(PERMISSION_RULES_FLAG),
-        exclude_tools,
-    })
-}
-
 async fn create(
     args: &Value,
     ctx: &ExtensionContext,
@@ -287,7 +267,9 @@ async fn create(
             prompt,
             due_at,
             every_ms,
-            permissions: job_permissions(runtime)?,
+            // The creating session's mode, read live, so the process that later delivers the job
+            // runs with the same mode. A retired runtime fails the call.
+            permissions: ChildPermissions::read(runtime)?,
         },
         now,
     )

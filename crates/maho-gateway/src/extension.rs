@@ -7,15 +7,13 @@ use crate::message::{InboxWake, Receiver};
 use crate::rules::{RulesInjector, rules_db_path, scopes_from_view};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, TurnState, VERSION, now};
-use crate::threads::{
-    self, BOOT_ENV, LaunchPermissions, SessionLauncher, THREAD_TOOL_NAMES, ThreadCaller, ThreadEnv,
-};
+use crate::threads::{self, BOOT_ENV, SessionLauncher, THREAD_TOOL_NAMES, ThreadCaller, ThreadEnv};
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
 use maho_ext_api::{
-    AbortSource, AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension,
-    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure, ExtensionMode,
-    ExtensionRuntime, FlagValue, InputSource, ModelThinkingLevel, SendUserMessageOptions,
-    ToolDefinition, ToolError, ToolExposure, UserMessageContent,
+    AbortSource, AgentToolResult, BeforeAgentStartEventResult, ChildPermissions, EventKind,
+    EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure,
+    ExtensionMode, InputSource, ModelThinkingLevel, SendUserMessageOptions, ToolDefinition,
+    ToolError, ToolExposure, UserMessageContent,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -370,32 +368,13 @@ impl State {
             cwd: ctx.cwd.clone(),
             hop: self.hop.load(Ordering::SeqCst),
             can_launch: receives_in(ctx.mode),
-            permissions: launch_permissions(&self.sender.runtime)?,
+            // A retired runtime fails the tool rather than start a session with no mode.
+            permissions: ChildPermissions::read(&self.sender.runtime)?,
         };
         let mut env = ThreadEnv::new(self.store_for(ctx), caller, self.settings.max_hops);
         env.launcher = self.launcher.clone();
         Ok(env)
     }
-}
-
-/// The permission system's flags (`maho-ext-permission-system`), passed on to started sessions.
-const PERMISSION_PRESET_FLAG: &str = "permission-preset";
-const PERMISSION_RULES_FLAG: &str = "permission";
-
-/// The calling session's permission mode and tool exclusions, read live from its runtime when a
-/// thread tool runs. Fails on a retired runtime rather than starting a session with no mode.
-fn launch_permissions(runtime: &ExtensionRuntime) -> Result<LaunchPermissions, ExtensionFailure> {
-    let exclude_tools = runtime.excluded_tool_names()?;
-    let flags = runtime.flag_values();
-    let text = |name: &str| match flags.get(name) {
-        Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
-        _ => None,
-    };
-    Ok(LaunchPermissions {
-        preset: text(PERMISSION_PRESET_FLAG),
-        rules: text(PERMISSION_RULES_FLAG),
-        exclude_tools,
-    })
 }
 
 fn definition(

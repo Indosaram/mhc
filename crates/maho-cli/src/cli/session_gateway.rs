@@ -240,10 +240,11 @@ pub fn run_gateway_command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use maho_gateway::threads::{LaunchPermissions, LaunchSpec};
+    use maho_ext_api::ChildPermissions;
+    use maho_gateway::threads::LaunchSpec;
     use std::path::{Path, PathBuf};
 
-    fn spec(permissions: LaunchPermissions, session_file: Option<&str>) -> LaunchSpec {
+    fn spec(permissions: ChildPermissions, session_file: Option<&str>) -> LaunchSpec {
         LaunchSpec {
             cwd: PathBuf::from("/work"),
             boot: "token".to_owned(),
@@ -253,8 +254,8 @@ mod tests {
         }
     }
 
-    fn restricted() -> LaunchPermissions {
-        LaunchPermissions {
+    fn restricted() -> ChildPermissions {
+        ChildPermissions {
             preset: Some("read-only".to_owned()),
             rules: Some("bash=deny".to_owned()),
             exclude_tools: vec!["computer".to_owned(), "bash".to_owned()],
@@ -289,7 +290,7 @@ mod tests {
 
     #[test]
     fn given_no_caller_permission_mode_when_a_pane_session_starts_then_no_flags_are_added() {
-        let spec = spec(LaunchPermissions::default(), None);
+        let spec = spec(ChildPermissions::default(), None);
         assert_eq!(
             super::pane_command(Path::new("/bin/mhc"), &spec),
             strings(&[
@@ -328,7 +329,7 @@ mod tests {
 
     #[test]
     fn given_no_caller_permission_mode_when_a_headless_session_starts_then_no_flags_are_added() {
-        let spec = spec(LaunchPermissions::default(), Some("/s/old.jsonl"));
+        let spec = spec(ChildPermissions::default(), Some("/s/old.jsonl"));
         assert_eq!(
             super::headless_args(&spec),
             strings(&["--mode", "rpc", "--session", "/s/old.jsonl"])

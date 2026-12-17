@@ -30,6 +30,67 @@ pub const PERMISSION_PRESET_FLAG: &str = "permission-preset";
 /// The CLI option that keeps tools out of a session (`--exclude-tools a,b`); children inherit it.
 pub const EXCLUDE_TOOLS_OPTION: &str = "--exclude-tools";
 
+/// The permission mode a session hands on to every session it starts (a delegated task, a memory
+/// lane worker, a thread, the delivery of a scheduled job): its `--permission-preset` and
+/// `--permission` values (`None` = not set there) and its `--exclude-tools` entries. A started
+/// session never runs with less restriction than the session that started it; with no UI to ask,
+/// a print-mode child's "ask" answers are denials.
+///
+/// The serde names are the fields of a scheduled job record, which keeps its creator's mode. Each
+/// is optional there, so a record written before the mode was kept reads as no mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChildPermissions {
+    #[serde(rename = "permissionPreset", default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(rename = "permission", default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<String>,
+    #[serde(rename = "excludeTools", default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_tools: Vec<String>,
+}
+
+impl ChildPermissions {
+    /// The mode of the session `runtime` belongs to, read live. Fails once the runtime is retired;
+    /// each caller decides whether the last values it read stand in.
+    pub fn read(runtime: &ExtensionRuntime) -> Result<Self, ExtensionFailure> {
+        // The exclusions fail on a retired runtime; the flag snapshot never panics on one.
+        let exclude_tools = runtime.excluded_tool_names()?;
+        let flags = runtime.flag_values();
+        let text = |name: &str| match flags.get(name) {
+            Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+            _ => None,
+        };
+        Ok(Self {
+            preset: text(PERMISSION_PRESET_FLAG),
+            rules: text(PERMISSION_RULES_FLAG),
+            exclude_tools,
+        })
+    }
+
+    /// The mhc arguments that apply this mode: `--exclude-tools`, `--permission-preset`, then
+    /// `--permission`; none for a value that is not set.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if !self.exclude_tools.is_empty() {
+            args.push(EXCLUDE_TOOLS_OPTION.to_owned());
+            args.push(self.exclude_tools.join(","));
+        }
+        if let Some(preset) = &self.preset {
+            args.push(format!("--{PERMISSION_PRESET_FLAG}"));
+            args.push(preset.clone());
+        }
+        if let Some(rules) = &self.rules {
+            args.push(format!("--{PERMISSION_RULES_FLAG}"));
+            args.push(rules.clone());
+        }
+        args
+    }
+
+    /// Whether no mode is set: no preset, no rules and no exclusions.
+    pub fn is_empty(&self) -> bool {
+        self.preset.is_none() && self.rules.is_none() && self.exclude_tools.is_empty()
+    }
+}
+
 /// Write one diagnostic line to the process stderr sink. While the interactive TUI owns the
 /// terminal this lands in the hidden debug log instead of corrupting the rendered frame.
 pub fn diagnostic(message: &str) {

@@ -18,7 +18,7 @@ struct RunLane {
     facts_session: Option<PathBuf>,
     /// The launching session's `--exclude-tools`, `--permission-preset` and `--permission`,
     /// passed on to every model session the lane starts.
-    permissions: maho_task::ChildPermissions,
+    permissions: maho_ext_api::ChildPermissions,
 }
 
 impl RunLane {
@@ -26,7 +26,7 @@ impl RunLane {
         let mut identity: Option<&str> = None;
         let mut lane_cwd = cwd.to_path_buf();
         let mut facts_session: Option<PathBuf> = None;
-        let mut permissions = maho_task::ChildPermissions::default();
+        let mut permissions = maho_ext_api::ChildPermissions::default();
         let mut iter = rest.iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(lane.cwd, std::path::PathBuf::from("/p"));
         assert_eq!(
             lane.permissions,
-            maho_task::ChildPermissions {
+            maho_ext_api::ChildPermissions {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
@@ -531,7 +531,7 @@ mod tests {
         )
         .expect("parsed");
         assert_eq!(lane.cwd, std::path::PathBuf::from("/q"));
-        assert_eq!(lane.permissions, maho_task::ChildPermissions::default());
+        assert_eq!(lane.permissions, maho_ext_api::ChildPermissions::default());
         let missing = strings(&["--identity", "x", "--exclude-tools"]);
         assert!(super::RunLane::parse(&missing, std::path::Path::new("/p")).is_err());
     }

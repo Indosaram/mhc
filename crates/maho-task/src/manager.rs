@@ -10,7 +10,7 @@ use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
     OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
-use crate::runner::{CancelToken, ChildPermissions, RunOutcome, RunSpec, TaskRunner};
+use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
 use crate::steering::{
     ACT_ON_RECEIVED, Admission, RunEnd, Transcript, last_run_end, read_transcript, session_file,
@@ -18,6 +18,7 @@ use crate::steering::{
 use crate::summary::format_result;
 use crate::transport::SettledBatcher;
 use crate::usage::{REFRESH_INTERVAL, UsageTracker};
+use maho_ext_api::ChildPermissions;
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
