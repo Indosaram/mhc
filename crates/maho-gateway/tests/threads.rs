@@ -804,7 +804,10 @@ async fn given_a_caller_permission_mode_when_a_session_is_started_then_the_launc
 
     let created = call(&caller, "thread_create", json!({"message": "hi"})).await;
     assert_eq!(ok(&created)["thread"], "eeee5555");
-    assert_eq!(launcher.launched.lock().unwrap()[0].permissions, permissions);
+    assert_eq!(
+        launcher.launched.lock().unwrap()[0].permissions,
+        permissions
+    );
 }
 
 #[tokio::test]
