@@ -1,3 +1,4 @@
+use crate::context_support::context_with_ui;
 use maho_ext_api::{
     EventBus, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionFailure, ExtensionMode, ExtensionRuntime, ExtensionSessionActions,
@@ -6,7 +7,7 @@ use maho_ext_api::{
     SourceInfo, Theme, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolPermissionRequest,
     ToolResult, ToolSessionManager, UiFuture,
 };
-use maho_ext_permission_system::PermissionSystem;
+use maho_ext_permission_system::{PermissionSystem, cli::parse_permission_flag_entries};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -82,7 +83,16 @@ impl ModelRegistry for TestModels {
     }
 }
 
-struct TestUi;
+#[derive(Default)]
+struct TestUi {
+    /// Every notification, in order.
+    notices: Mutex<Vec<(String, NotificationType)>>,
+}
+impl TestUi {
+    fn notices(&self) -> Vec<(String, NotificationType)> {
+        self.notices.lock().expect("notices").clone()
+    }
+}
 impl ExtensionUi for TestUi {
     fn select<'a>(
         &'a self,
@@ -108,7 +118,10 @@ impl ExtensionUi for TestUi {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, _: &str, _: NotificationType) {}
+    fn notify(&self, message: &str, kind: NotificationType) {
+        let mut notices = self.notices.lock().expect("notices");
+        notices.push((message.into(), kind));
+    }
     fn set_status(&self, _: &str, _: Option<&str>) {}
     fn set_widget(
         &self,
@@ -216,7 +229,7 @@ impl ExtensionSessionActions for TestSessionActions {
 async fn custom_extension_permission_parser_integration_tool_call() {
     let project_dir = tempfile::tempdir().expect("tempdir");
     let ctx = ExtensionContext {
-        ui: Arc::new(TestUi),
+        ui: Arc::new(TestUi::default()),
         mode: ExtensionMode::Print,
         has_ui: false,
         cwd: project_dir.path().to_path_buf(),
@@ -390,4 +403,109 @@ async fn custom_extension_permission_parser_integration_tool_call() {
         .await
         .expect("reloaded call ok");
     assert!(matches!(reloaded_res, EventResult::None));
+}
+
+/// Registers the permission extension with `flags` and runs its `session_start` in a TUI
+/// context whose notifications the returned UI records.
+async fn start_with_flags(
+    project: &std::path::Path,
+    flags: &[(&str, &str)],
+) -> (ExtensionApi, Arc<TestUi>, ExtensionContext) {
+    let ui = Arc::new(TestUi::default());
+    let session = Arc::new(TestSession(project.display().to_string()));
+    let ctx = context_with_ui(ui.clone(), session, project);
+    let runtime = ExtensionRuntime::default();
+    let actions = Arc::new(TestSessionActions {
+        active: Mutex::new(vec!["bash".into(), "read".into()]),
+    });
+    runtime.bind_session_actions(actions);
+    let scoped = runtime.registration_scope();
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("permission", project.to_path_buf(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        scoped.clone(),
+    );
+    PermissionSystem.register(&mut api);
+    for (name, value) in flags {
+        scoped.set_flag(name, FlagValue::String((*value).into()));
+    }
+    scoped.commit_registration().expect("commit registration");
+    let mut start = ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+        sizes_only: false,
+        reason: maho_ext_api::SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    for handler in api.registered.handlers[&EventKind::SessionStart].clone() {
+        handler(&mut start, &ctx).await.expect("session_start");
+    }
+    (api, ui, ctx)
+}
+
+/// Runs the extension's `tool_call` hook for one call.
+async fn tool_call(
+    api: &ExtensionApi,
+    ctx: &ExtensionContext,
+    tool: &str,
+    input: JsonValue,
+) -> EventResult {
+    let mut event = ExtensionEvent::ToolCall(ToolCallEvent {
+        tool_name: tool.into(),
+        tool_call_id: format!("{tool}-call"),
+        input,
+        parent_tool_call_id: None,
+    });
+    let handler = &api.registered.handlers[&EventKind::ToolCall][0];
+    handler(&mut event, ctx).await.expect("tool_call")
+}
+
+/// Why the `tool_call` hook blocks a call, or `None` when the call may run.
+fn block_reason(result: EventResult) -> Option<String> {
+    match result {
+        EventResult::ToolCall(ToolCallEventResult {
+            block: Some(true),
+            reason,
+            ..
+        }) => Some(reason.unwrap_or_default()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn session_start_reports_each_dropped_permission_entry_and_keeps_the_valid_ones() {
+    let project = tempfile::tempdir().expect("project");
+    // Given the default `full-access` and one valid deny entry between two malformed ones.
+    let flag = "bash=deny,edit=denied,read";
+    let (api, ui, ctx) = start_with_flags(project.path(), &[("permission", flag)]).await;
+    // Then session_start reported each dropped entry once, as a warning.
+    let expected: Vec<_> = parse_permission_flag_entries(flag)
+        .dropped
+        .iter()
+        .map(|entry| (entry.to_string(), NotificationType::Warning))
+        .collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(ui.notices(), expected);
+    // And the valid entry still applies: only that rule overrides `full-access` for bash.
+    let result = tool_call(&api, &ctx, "bash", json!({"command": "ls"})).await;
+    assert!(block_reason(result).is_some(), "bash=deny is applied");
+}
+
+#[tokio::test]
+async fn an_unknown_permission_preset_is_reported_and_refuses_every_call() {
+    let project = tempfile::tempdir().expect("project");
+    // Given a preset name that names no preset (`read-only` does).
+    let flags = [("permission-preset", "readonly")];
+    let (api, ui, ctx) = start_with_flags(project.path(), &flags).await;
+    // Then session_start reported the failure once, as an error naming the value.
+    let notices = ui.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (text, kind) = &notices[0];
+    assert_eq!(*kind, NotificationType::Error);
+    assert!(text.contains("readonly"), "{text}");
+    // And no call runs unchecked: before the fix the policy stayed unloaded and this read ran.
+    let result = tool_call(&api, &ctx, "read", json!({"path": "notes.txt"})).await;
+    let reason = block_reason(result).expect("the read is refused");
+    assert!(reason.contains("readonly"), "{reason}");
 }

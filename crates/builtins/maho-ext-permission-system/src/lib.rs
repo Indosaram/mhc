@@ -31,7 +31,7 @@ pub mod wildcard;
 
 use maho_ext_api::{
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
-    ExtensionFailure, FlagType, FlagValue, ToolCallEvent, ToolCallEventResult,
+    ExtensionFailure, FlagType, FlagValue, NotificationType, ToolCallEvent, ToolCallEventResult,
 };
 use std::sync::{
     Arc, Mutex,
@@ -43,16 +43,30 @@ struct SessionPolicy {
     preset_bound: bool,
     initial_approved: usize,
 }
-type PolicyState = Arc<Mutex<Option<SessionPolicy>>>;
+/// The policy the last loading `session_start` installed, and why a later load failed.
+#[derive(Default)]
+struct PolicySlot {
+    policy: Option<SessionPolicy>,
+    /// senpi `setupError` (#2617): the rules failed to load, so every call is refused until a
+    /// later `session_start` loads them. The runner keeps a session running past a failed
+    /// handler, so without it the calls would run unchecked. An earlier policy stays for
+    /// `session_shutdown`.
+    setup_error: Option<String>,
+}
+type PolicyState = Arc<Mutex<PolicySlot>>;
 fn home_dir() -> Result<String, ExtensionFailure> {
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|error| ExtensionFailure::new(error.to_string()))
 }
-fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, Option<SessionPolicy>> {
+fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, PolicySlot> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// senpi's refusal while the rules failed to load.
+fn setup_failed(reason: &str) -> String {
+    format!("Permission setup failed: {reason}")
 }
 /// Rejects a request whose prompt was abandoned before it was answered.
 struct PendingRequest<'a> {
@@ -62,7 +76,7 @@ struct PendingRequest<'a> {
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
-        if let Some(policy) = lock_state(self.state).as_mut() {
+        if let Some(policy) = lock_state(self.state).policy.as_mut() {
             policy.service.reply(types::ReplyInput {
                 request_id: id,
                 reply: types::Reply::Reject,
@@ -81,11 +95,19 @@ async fn authorize_tool_call(
 ) -> Result<Option<ToolCallEventResult>, ExtensionFailure> {
     let home = home_dir()?;
     // The parser may call back into the host (definition resolver, custom permission parsers): run it unlocked.
-    let Some(registry) = lock_state(state)
-        .as_ref()
-        .map(|policy| policy.registry.clone())
-    else {
-        return Ok(None);
+    let registry = {
+        let slot = lock_state(state);
+        if let Some(reason) = &slot.setup_error {
+            return Ok(Some(ToolCallEventResult {
+                block: Some(true),
+                reason: Some(setup_failed(reason)),
+                terminate: None,
+            }));
+        }
+        let Some(policy) = slot.policy.as_ref() else {
+            return Ok(None);
+        };
+        policy.registry.clone()
     };
     let requests = registry.parse(
         &event.tool_name,
@@ -143,7 +165,7 @@ async fn authorize_tool_call(
         };
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
-            let Some(policy) = guard.as_mut() else {
+            let Some(policy) = guard.policy.as_mut() else {
                 return Ok(None);
             };
             let future = policy.service.ask_with(request.clone(), ask);
@@ -173,7 +195,7 @@ async fn authorize_tool_call(
                 .map_err(|error| ExtensionFailure::new(error.to_string()))?
             };
             unanswered.id = None;
-            if let Some(policy) = lock_state(state).as_mut() {
+            if let Some(policy) = lock_state(state).policy.as_mut() {
                 policy.service.reply(reply);
             }
         }
@@ -196,7 +218,7 @@ impl Extension for PermissionSystem {
             Some("Set permission rules (format: tool=action or tool:pattern=action)".into()),
         );
         api.register_flag(maho_ext_api::PERMISSION_PRESET_FLAG,FlagType::String{default:None},Some("Set permission preset (guarded, full-access, workspace, accept-edits, auto, read-only, or ask)".into()));
-        let state: PolicyState = Arc::new(Mutex::new(None));
+        let state = PolicyState::default();
         let counter = Arc::new(AtomicU64::new(0));
         // senpi createDispatchAuthorizer: tools that dispatch a prepared operation re-check live permission at dispatch.
         let policy_state = Arc::clone(&state);
@@ -206,10 +228,18 @@ impl Extension for PermissionSystem {
             Arc::new(move |request, ctx| {
                 let home = home_dir().map_err(|error| error.message)?;
                 // Parse unlocked: the parser calls the definition resolver and custom permission parsers.
-                let registry = lock_state(&policy_state)
-                    .as_ref()
-                    .map(|policy| policy.registry.clone())
-                    .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
+                let registry = {
+                    let slot = lock_state(&policy_state);
+                    // senpi dispatch-policy.ts: a failed rules load refuses the dispatch.
+                    if let Some(reason) = &slot.setup_error {
+                        return Err(setup_failed(reason));
+                    }
+                    let policy = slot
+                        .policy
+                        .as_ref()
+                        .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
+                    policy.registry.clone()
+                };
                 let requests = registry.parse(
                     &request.tool_name,
                     &request.input,
@@ -217,6 +247,7 @@ impl Extension for PermissionSystem {
                 );
                 let guard = lock_state(&policy_state);
                 let policy = guard
+                    .policy
                     .as_ref()
                     .ok_or_else(|| "Permission authorizer is not initialized".to_owned())?;
                 Ok(dispatch_policy::decide_dispatch_policy(
@@ -244,11 +275,22 @@ impl Extension for PermissionSystem {
             Box::pin(async move{
                 let home=home_dir()?;
                 let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,ctx.is_project_trusted());
-                let cli=match runtime.get_flag(maho_ext_api::PERMISSION_RULES_FLAG){Some(FlagValue::String(value))=>cli::parse_permission_flag(&value),_=>Vec::new()};
+                let flag=match runtime.get_flag(maho_ext_api::PERMISSION_RULES_FLAG){Some(FlagValue::String(value))=>cli::parse_permission_flag_entries(&value),_=>cli::PermissionFlag::default()};
+                // SAFETY-DIVERGENCE(permission-system/index.ts): upstream applies the well-formed `--permission` entries and drops the rest unseen; mhc reports each dropped entry with its reason, as a warning notice or a diagnostic line.
+                let dropped:Vec<String>=flag.dropped.iter().map(ToString::to_string).collect();
+                cli::report_problems(ctx.has_ui,&|line|ctx.ui.notify(line,NotificationType::Warning),&maho_ext_api::diagnostic,&dropped);
                 let preset=match runtime.get_flag(maho_ext_api::PERMISSION_PRESET_FLAG){
-                    Some(FlagValue::String(value))=>Some(cli::parse_permission_preset_flag(&value).ok_or_else(||ExtensionFailure::new(format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")))?),_=>None,
+                    Some(FlagValue::String(value))=>cli::parse_permission_preset_flag(&value).map(Some).ok_or_else(||format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")),_=>Ok(None),
                 };
-                let resolved=settings::resolve_permission_config(&manager,&cli,&home,preset).map_err(|error|ExtensionFailure::new(error.to_string()))?;
+                let resolved=match preset.and_then(|preset|settings::resolve_permission_config(&manager,&flag.rules,&home,preset).map_err(|error|error.to_string())){
+                    Ok(resolved)=>resolved,
+                    Err(reason)=>{
+                        // SAFETY-DIVERGENCE(permission-system/index.ts): upstream rethrows the failure for the runner's error listener, which the mhc TUI does not bind; mhc reports it as an error notice or a diagnostic line and returns, still refusing every call.
+                        cli::report_problems(ctx.has_ui,&|line|ctx.ui.notify(line,NotificationType::Error),&maho_ext_api::diagnostic,&[format!("Permission setup failed, so every tool call is refused: {reason}")]);
+                        lock_state(&state).setup_error=Some(reason);
+                        return Ok(EventResult::None);
+                    }
+                };
                 let preset_bound=resolved.preset==types::PermissionPresetName::Auto;let rules=resolved.rules;
                 let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
@@ -256,7 +298,7 @@ impl Extension for PermissionSystem {
                 let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
-                *lock_state(&state)=Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved});
+                *lock_state(&state)=PolicySlot{policy:Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved}),setup_error:None};
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 Ok(EventResult::None)
@@ -322,7 +364,7 @@ impl Extension for PermissionSystem {
                         retirement.retire();
                     }
                     let mut guard = lock_state(&state);
-                    if let Some(policy) = guard.as_mut() {
+                    if let Some(policy) = guard.policy.as_mut() {
                         let approved = policy.service.get_approved();
                         // A reload can compact the store, moving this index past the end; the
                         // storage layer dedupes, so re-offering known rules costs nothing.
