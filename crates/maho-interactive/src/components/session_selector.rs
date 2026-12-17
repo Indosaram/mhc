@@ -20,8 +20,8 @@ use maho_tui::utils::{truncate_to_width, visible_width};
 
 use super::keybinding_hints::{key_hint, key_text};
 use super::session_selector_search::{
-    NameFilter, SessionInfo, SortMode, filter_and_sort_sessions_with_text, get_session_search_text,
-    has_session_name,
+    NameFilter, SessionInfo, SessionSearchText, SortMode, filter_and_sort_sessions_with_text,
+    get_session_search_text, has_session_name,
 };
 use super::theme_selector::dynamic_border;
 use crate::theme::theme::{Theme, ThemeBg, ThemeColor};
@@ -59,19 +59,19 @@ enum LoadUpdate {
     },
 }
 
-/// A loaded row and its `get_session_search_text`.
+/// A loaded row and its [`SessionSearchText`] carrier.
 // PERF-DIVERGENCE(components/session-selector-search.ts): upstream builds each session's search
-// text on the UI thread when it filters; the loader thread builds it as rows are published, so the
-// first search keystroke only matches.
+// text and its lower-cased copy on the UI thread when it filters; the loader thread builds both as
+// rows are published, so the first search keystroke only matches.
 #[derive(Clone)]
 struct LoadedSession {
     info: SessionInfo,
-    search_text: String,
+    search_text: SessionSearchText,
 }
 
 impl LoadedSession {
     fn new(info: SessionInfo) -> Self {
-        let search_text = get_session_search_text(&info);
+        let search_text = SessionSearchText::new(get_session_search_text(&info));
         Self { info, search_text }
     }
 }
@@ -529,9 +529,9 @@ pub struct SessionList {
     all_sessions: Vec<Rc<SessionInfo>>,
     /// Canonical path of each session in `all_sessions`, resolved once per session set.
     canonical_paths: HashMap<String, String>,
-    /// Search text of each session in `all_sessions`: built by the loader thread for loaded rows,
-    /// else on the first non-empty query.
-    search_texts: Option<Vec<String>>,
+    /// Search text carrier of each session in `all_sessions`: built by the loader thread for
+    /// loaded rows, else on the first non-empty query.
+    search_texts: Option<Vec<SessionSearchText>>,
     filtered_sessions: Vec<FlatSessionNode>,
     selected_index: usize,
     search_input: Input,
@@ -647,7 +647,7 @@ impl SessionList {
 
     /// [`Self::set_sessions`] with the search texts the loader thread already built.
     fn set_loaded_sessions(&mut self, sessions: Vec<LoadedSession>, show_cwd: bool) {
-        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<String>) = sessions
+        let (sessions, search_texts): (Vec<Rc<SessionInfo>>, Vec<SessionSearchText>) = sessions
             .into_iter()
             .map(|session| (Rc::new(session.info), session.search_text))
             .unzip();
@@ -657,7 +657,7 @@ impl SessionList {
     fn install_sessions(
         &mut self,
         sessions: Vec<Rc<SessionInfo>>,
-        search_texts: Option<Vec<String>>,
+        search_texts: Option<Vec<SessionSearchText>>,
         show_cwd: bool,
     ) {
         self.canonical_paths = canonical_session_paths(&sessions);
@@ -692,12 +692,12 @@ impl SessionList {
                 self.search_texts = Some(
                     self.all_sessions
                         .iter()
-                        .map(|session| get_session_search_text(session))
+                        .map(|session| SessionSearchText::new(get_session_search_text(session)))
                         .collect(),
                 );
             }
             let search_texts = self.search_texts.as_deref();
-            let candidates: Vec<(&Rc<SessionInfo>, &str)> = self
+            let candidates: Vec<(&Rc<SessionInfo>, &SessionSearchText)> = self
                 .all_sessions
                 .iter()
                 .enumerate()
@@ -707,7 +707,7 @@ impl SessionList {
                         session,
                         search_texts
                             .and_then(|texts| texts.get(index))
-                            .map_or("", String::as_str),
+                            .unwrap_or_else(|| SessionSearchText::empty()),
                     )
                 })
                 .collect();
@@ -1868,8 +1868,8 @@ mod tests {
         let list = component.session_list();
         assert_eq!(
             list.borrow().search_texts.as_deref(),
-            Some(&[expected][..]),
-            "loaded rows must arrive with their search text"
+            Some(&[SessionSearchText::new(expected)][..]),
+            "loaded rows must arrive with their search text carrier"
         );
         list.borrow_mut().filter_sessions("needle");
         assert_eq!(

@@ -5,8 +5,9 @@
 //! todo-35 mode converts its session records into `SessionInfo`.
 
 use std::borrow::Borrow;
+use std::sync::OnceLock;
 
-use maho_tui::fuzzy::fuzzy_match;
+use maho_tui::fuzzy::fuzzy_match_lower;
 use regex::Regex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,53 +27,60 @@ pub struct SessionInfo {
     pub all_messages_text: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct SessionSearchCache {
-    text_by_session: std::collections::HashMap<String, String>,
-    prepared_tokens: Option<(String, Vec<SearchToken>)>,
-    parsed_query: Option<(String, ParsedSearchQuery)>,
+/// One session's search text plus the copies matching needs, built once per row.
+///
+/// Upstream `getSessionSearchText` caches `{text, lower}` on a WeakMap keyed by the session
+/// object and fills `normalized` on the first phrase match (senpi#2087); this carrier holds the
+/// same three values for a row the picker already owns.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionSearchText {
+    text: String,
+    lower: String,
+    /// Filled on the first phrase token; whitespace-collapsed, lower-cased `text`.
+    normalized: OnceLock<String>,
 }
 
-impl SessionSearchCache {
-    pub fn search_text<'a>(&'a mut self, session: &'a SessionInfo) -> &'a str {
-        let key = session.path.clone();
-        self.text_by_session
-            .entry(key)
-            .or_insert_with(|| get_session_search_text(session))
-            .as_str()
+/// Two carriers are equal when they hold the same row text; the lazy `normalized` copy is a
+/// cache, not identity.
+impl PartialEq for SessionSearchText {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.lower == other.lower
+    }
+}
+
+impl Eq for SessionSearchText {}
+
+impl SessionSearchText {
+    /// Empty carrier for a row that arrived without loaded text; it matches no non-empty query.
+    pub(crate) fn empty() -> &'static Self {
+        static EMPTY: SessionSearchText = SessionSearchText {
+            text: String::new(),
+            lower: String::new(),
+            normalized: OnceLock::new(),
+        };
+        &EMPTY
     }
 
-    pub fn parsed_query(&mut self, query: &str) -> &ParsedSearchQuery {
-        if self
-            .parsed_query
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != query)
-        {
-            self.parsed_query = Some((query.to_owned(), parse_search_query(query)));
-        }
-        match self.parsed_query.as_ref() {
-            Some((_, parsed)) => parsed,
-            None => unreachable!(),
-        }
-    }
-
-    pub fn prepared_tokens(&mut self, query: &str) -> &[SearchToken] {
-        if self
-            .prepared_tokens
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != query)
-        {
-            let tokens = parse_search_query(query).tokens;
-            self.prepared_tokens = Some((query.to_owned(), tokens));
-        }
-        match self.prepared_tokens.as_ref() {
-            Some((_, tokens)) => tokens,
-            None => &[],
+    pub(crate) fn new(text: String) -> Self {
+        let lower = text.to_lowercase();
+        Self {
+            text,
+            lower,
+            normalized: OnceLock::new(),
         }
     }
 
-    pub fn clear_session(&mut self, path: &str) {
-        self.text_by_session.remove(path);
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn lower(&self) -> &str {
+        &self.lower
+    }
+
+    fn normalized(&self) -> &str {
+        self.normalized
+            .get_or_init(|| normalize_whitespace_lower(&self.text))
     }
 }
 
@@ -260,11 +268,39 @@ pub fn parse_search_query(query: &str) -> ParsedSearchQuery {
 }
 
 pub fn match_session(session: &SessionInfo, parsed: &ParsedSearchQuery) -> MatchResult {
-    match_session_text(&get_session_search_text(session), parsed)
+    let search_text = SessionSearchText::new(get_session_search_text(session));
+    match_session_text(&search_text, parsed, &prepare_tokens(parsed))
 }
 
-/// [`match_session`] against a precomputed `get_session_search_text`.
-fn match_session_text(text: &str, parsed: &ParsedSearchQuery) -> MatchResult {
+/// A query token folded once per filter call (upstream `prepareTokens`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreparedToken {
+    Fuzzy { lower: String },
+    Phrase { normalized: String },
+}
+
+/// Upstream `prepareTokens`: lower-case fuzzy values and whitespace-normalize phrases once.
+fn prepare_tokens(parsed: &ParsedSearchQuery) -> Vec<PreparedToken> {
+    parsed
+        .tokens
+        .iter()
+        .map(|token| match token.kind {
+            TokenKind::Phrase => PreparedToken::Phrase {
+                normalized: normalize_whitespace_lower(&token.value),
+            },
+            TokenKind::Fuzzy => PreparedToken::Fuzzy {
+                lower: token.value.to_lowercase(),
+            },
+        })
+        .collect()
+}
+
+/// [`match_session`] against a precomputed row carrier and prepared query tokens.
+fn match_session_text(
+    search_text: &SessionSearchText,
+    parsed: &ParsedSearchQuery,
+    tokens: &[PreparedToken],
+) -> MatchResult {
     if parsed.mode == SearchMode::Regex {
         let Some(regex) = &parsed.regex else {
             return MatchResult {
@@ -272,7 +308,7 @@ fn match_session_text(text: &str, parsed: &ParsedSearchQuery) -> MatchResult {
                 score: 0.0,
             };
         };
-        return match regex.find(text) {
+        return match regex.find(search_text.text()) {
             Some(found) => MatchResult {
                 matches: true,
                 score: found.start() as f64 * 0.1,
@@ -284,7 +320,7 @@ fn match_session_text(text: &str, parsed: &ParsedSearchQuery) -> MatchResult {
         };
     }
 
-    if parsed.tokens.is_empty() {
+    if tokens.is_empty() {
         return MatchResult {
             matches: true,
             score: 0.0,
@@ -292,34 +328,33 @@ fn match_session_text(text: &str, parsed: &ParsedSearchQuery) -> MatchResult {
     }
 
     let mut total_score = 0.0;
-    let mut normalized_text: Option<String> = None;
 
-    for token in &parsed.tokens {
-        if token.kind == TokenKind::Phrase {
-            let normalized =
-                normalized_text.get_or_insert_with(|| normalize_whitespace_lower(text));
-            let phrase = normalize_whitespace_lower(&token.value);
-            if phrase.is_empty() {
-                continue;
-            }
-            let Some(index) = normalized.find(&phrase) else {
-                return MatchResult {
-                    matches: false,
-                    score: 0.0,
+    for token in tokens {
+        match token {
+            PreparedToken::Phrase { normalized: phrase } => {
+                if phrase.is_empty() {
+                    continue;
+                }
+                let normalized = search_text.normalized();
+                let Some(index) = normalized.find(phrase.as_str()) else {
+                    return MatchResult {
+                        matches: false,
+                        score: 0.0,
+                    };
                 };
-            };
-            total_score += normalized[..index].chars().count() as f64 * 0.1;
-            continue;
+                total_score += normalized[..index].chars().count() as f64 * 0.1;
+            }
+            PreparedToken::Fuzzy { lower } => {
+                let matched = fuzzy_match_lower(lower, search_text.lower());
+                if !matched.matches {
+                    return MatchResult {
+                        matches: false,
+                        score: 0.0,
+                    };
+                }
+                total_score += matched.score;
+            }
         }
-
-        let matched = fuzzy_match(&token.value, text);
-        if !matched.matches {
-            return MatchResult {
-                matches: false,
-                score: 0.0,
-            };
-        }
-        total_score += matched.score;
     }
 
     MatchResult {
@@ -340,12 +375,17 @@ pub fn filter_and_sort_sessions(
     if query.trim().is_empty() {
         return name_filtered.cloned().collect();
     }
-    let texts: Vec<(&SessionInfo, String)> = name_filtered
-        .map(|session| (session, get_session_search_text(session)))
+    let texts: Vec<(&SessionInfo, SessionSearchText)> = name_filtered
+        .map(|session| {
+            (
+                session,
+                SessionSearchText::new(get_session_search_text(session)),
+            )
+        })
         .collect();
-    let candidates: Vec<(&SessionInfo, &str)> = texts
+    let candidates: Vec<(&SessionInfo, &SessionSearchText)> = texts
         .iter()
-        .map(|(session, text)| (*session, text.as_str()))
+        .map(|(session, search_text)| (*session, search_text))
         .collect();
     filter_and_sort_sessions_with_text(candidates, query, sort_mode)
         .into_iter()
@@ -353,10 +393,10 @@ pub fn filter_and_sort_sessions(
         .collect()
 }
 
-/// [`filter_and_sort_sessions`] over already name-filtered sessions paired with their
-/// `get_session_search_text`, returning borrowed sessions in result order.
+/// [`filter_and_sort_sessions`] over already name-filtered sessions paired with their search
+/// carriers, returning borrowed sessions in result order.
 pub(crate) fn filter_and_sort_sessions_with_text<'a, S: Borrow<SessionInfo>>(
-    candidates: Vec<(&'a S, &str)>,
+    candidates: Vec<(&'a S, &SessionSearchText)>,
     query: &str,
     sort_mode: SortMode,
 ) -> Vec<&'a S> {
@@ -369,12 +409,13 @@ pub(crate) fn filter_and_sort_sessions_with_text<'a, S: Borrow<SessionInfo>>(
     if parsed.error.is_some() {
         return Vec::new();
     }
+    let tokens = prepare_tokens(&parsed);
 
     // Recent mode: filter only, keep incoming order.
     if sort_mode == SortMode::Recent {
         return candidates
             .into_iter()
-            .filter(|(_, text)| match_session_text(text, &parsed).matches)
+            .filter(|(_, search_text)| match_session_text(search_text, &parsed, &tokens).matches)
             .map(|(session, _)| session)
             .collect();
     }
@@ -382,8 +423,8 @@ pub(crate) fn filter_and_sort_sessions_with_text<'a, S: Borrow<SessionInfo>>(
     // Relevance mode: sort by score, tie-break by modified desc.
     let mut scored: Vec<(&S, f64)> = candidates
         .into_iter()
-        .filter_map(|(session, text)| {
-            let result = match_session_text(text, &parsed);
+        .filter_map(|(session, search_text)| {
+            let result = match_session_text(search_text, &parsed, &tokens);
             result.matches.then_some((session, result.score))
         })
         .collect();
@@ -396,4 +437,66 @@ pub(crate) fn filter_and_sort_sessions_with_text<'a, S: Borrow<SessionInfo>>(
     });
 
     scored.into_iter().map(|(session, _)| session).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_case_session() -> SessionInfo {
+        SessionInfo {
+            path: "/s/mixed.jsonl".to_owned(),
+            id: "MixedID".to_owned(),
+            cwd: "/Work/Dir".to_owned(),
+            name: Some("ResumePicker   LATENCY".to_owned()),
+            parent_session_path: None,
+            modified_ms: 1,
+            message_count: 1,
+            first_message: "ResumePicker   LATENCY".to_owned(),
+            all_messages_text: "ALPHA βeta GAMMA AB1 ready".to_owned(),
+        }
+    }
+
+    #[test]
+    fn mixed_case_fuzzy_tokens_match_on_the_lower_cased_carrier() {
+        let session = mixed_case_session();
+        let carrier = SessionSearchText::new(get_session_search_text(&session));
+        for query in ["RESUME", "resumepicker", "aLpHa", "WORKDIR", "1aB"] {
+            let parsed = parse_search_query(query);
+            let tokens = prepare_tokens(&parsed);
+            let via_carrier = match_session_text(&carrier, &parsed, &tokens);
+            let via_public = match_session(&session, &parsed);
+            assert!(
+                via_carrier.matches,
+                "{query} must match through the lower-cased carrier"
+            );
+            assert_eq!(via_carrier, via_public, "{query} score");
+        }
+        let parsed = parse_search_query("ABSENT");
+        assert!(!match_session_text(&carrier, &parsed, &prepare_tokens(&parsed)).matches);
+    }
+
+    #[test]
+    fn phrase_matching_caches_the_normalized_carrier() {
+        let session = mixed_case_session();
+        let carrier = SessionSearchText::new(get_session_search_text(&session));
+        assert!(carrier.normalized.get().is_none());
+        let parsed = parse_search_query("\"ResumePicker   LATENCY\"");
+        assert!(
+            match_session_text(&carrier, &parsed, &prepare_tokens(&parsed)).matches,
+            "collapsed phrase must match across the padded name"
+        );
+        let cached_ptr = carrier
+            .normalized
+            .get()
+            .expect("first phrase match fills normalized")
+            .as_ptr();
+        let later = parse_search_query("\"gamma ab1\"");
+        assert!(match_session_text(&carrier, &later, &prepare_tokens(&later)).matches);
+        assert_eq!(
+            carrier.normalized.get().expect("still cached").as_ptr(),
+            cached_ptr,
+            "later phrase queries must reuse the cached normalized text"
+        );
+    }
 }
