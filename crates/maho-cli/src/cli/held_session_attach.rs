@@ -43,7 +43,7 @@ fn unapplied_flags(parsed: &Args) -> Vec<String> {
         ("--api-key", parsed.api_key.is_some()),
         ("--models", parsed.models.is_some()),
         ("--tools", parsed.tools.is_some()),
-        ("--exclude-tools", parsed.exclude_tools.is_some()),
+        (maho_ext_api::EXCLUDE_TOOLS_OPTION, parsed.exclude_tools.is_some()),
         ("--no-tools", parsed.no_tools),
         ("--no-builtin-tools", parsed.no_builtin_tools),
         ("--tool-runtime", parsed.tool_runtime.is_some()),

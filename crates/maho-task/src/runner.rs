@@ -179,15 +179,15 @@ impl ProcessRunner {
             }
         }
         if !exclude.is_empty() {
-            args.push("--exclude-tools".into());
+            args.push(maho_ext_api::EXCLUDE_TOOLS_OPTION.into());
             args.push(exclude.join(",").into());
         }
         if let Some(preset) = &spec.permissions.preset {
-            args.push("--permission-preset".into());
+            args.push(format!("--{}", maho_ext_api::PERMISSION_PRESET_FLAG).into());
             args.push(preset.into());
         }
         if let Some(rules) = &spec.permissions.rules {
-            args.push("--permission".into());
+            args.push(format!("--{}", maho_ext_api::PERMISSION_RULES_FLAG).into());
             args.push(rules.into());
         }
         args.push("--".into());

@@ -477,7 +477,7 @@ pub async fn resolve_launch_project_trust_with(
         launch_profile,
     );
     let full_access_trust = maho_core::project_trust::preset_trusts_project(
-        flags.get("permission-preset"),
+        flags.get(maho_ext_api::PERMISSION_PRESET_FLAG),
         bootstrap.get_global().get("permissionPreset"),
     ) && saved_read.is_ok()
         && saved != Some(false);

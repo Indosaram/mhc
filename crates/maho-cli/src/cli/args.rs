@@ -186,7 +186,7 @@ fn string_option(arg: &str) -> bool {
             | "--models"
             | "--tools"
             | "-t"
-            | "--exclude-tools"
+            | maho_ext_api::EXCLUDE_TOOLS_OPTION
             | "-xt"
             | "--thinking"
             | "--export"
@@ -441,7 +441,7 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
                                     .collect(),
                             )
                         }
-                        "--exclude-tools" | "-xt" => {
+                        maho_ext_api::EXCLUDE_TOOLS_OPTION | "-xt" => {
                             result.exclude_tools = Some(
                                 value
                                     .split(',')

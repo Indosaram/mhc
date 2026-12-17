@@ -23,6 +23,13 @@ pub use maho_tui::utils::wrap_text_with_ansi as notice_wrap_text;
 pub use offload::*;
 pub use types::*;
 
+/// The permission system's flags: `maho-ext-permission-system` registers them, the CLI reads the
+/// preset and a delegated child inherits both.
+pub const PERMISSION_RULES_FLAG: &str = "permission";
+pub const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+/// The CLI option that keeps tools out of a session (`--exclude-tools a,b`); children inherit it.
+pub const EXCLUDE_TOOLS_OPTION: &str = "--exclude-tools";
+
 /// Write one diagnostic line to the process stderr sink. While the interactive TUI owns the
 /// terminal this lands in the hidden debug log instead of corrupting the rendered frame.
 pub fn diagnostic(message: &str) {

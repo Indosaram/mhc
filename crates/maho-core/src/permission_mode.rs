@@ -39,7 +39,7 @@ pub struct PermissionModeReply {
     pub permission_preset_status: PermissionPresetStatus,
 }
 
-pub const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+pub use maho_ext_api::PERMISSION_PRESET_FLAG;
 pub const PERMISSION_PRESET_CHANGED_CHANNEL: &str = "permission_preset_changed";
 pub const PERMISSION_MODE_ENTRY: &str = "permission_mode";
 
