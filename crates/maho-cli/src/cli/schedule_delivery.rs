@@ -1,4 +1,8 @@
-use maho_core::schedule::{Result, ScheduleError, runner_lease::*, types::ScheduledJob};
+use maho_core::schedule::{
+    Result, ScheduleError,
+    runner_lease::*,
+    types::{JobPermissions, ScheduledJob},
+};
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
@@ -21,6 +25,9 @@ pub struct ScheduledPromptEvent {
     pub fired_at: u64,
     pub every_ms: Option<u64>,
     pub fire_count: u64,
+    /// The creating session's mode, applied to the delivering process; omitted when unset.
+    #[serde(flatten)]
+    pub permissions: JobPermissions,
 }
 #[async_trait::async_trait]
 pub trait Delivery: Sync {
@@ -47,6 +54,22 @@ pub struct ProcessDelivery {
 /// admission can never disagree about the number.
 pub use maho_cli::cli::session_opening::SESSION_HELD_EXIT_CODE;
 pub const SESSION_HELD_ERROR_PREFIX: &str = "\0senpi_session_held:";
+
+/// The mhc arguments that deliver a job into its session: print mode, the creating session's
+/// permission mode, the session to resume and the scheduled message.
+fn delivery_args(event: &ScheduledPromptEvent) -> Vec<String> {
+    let mut args = vec!["-p".to_owned()];
+    args.extend(event.permissions.args());
+    args.push("--session".to_owned());
+    args.push(
+        event
+            .session_file
+            .clone()
+            .unwrap_or_else(|| event.session_id.clone()),
+    );
+    args.push(event.message.clone());
+    args
+}
 
 pub fn moved_job_paths(job: &ScheduledJob) -> ScheduledJob {
     ScheduledJob {
@@ -139,15 +162,7 @@ impl ProcessDelivery {
             }
             (
                 self.executable.clone(),
-                vec![
-                    "-p".into(),
-                    "--session".into(),
-                    event
-                        .session_file
-                        .clone()
-                        .unwrap_or_else(|| event.session_id.clone()),
-                    event.message.clone(),
-                ],
+                delivery_args(event),
                 PathBuf::from(&event.cwd),
                 String::new(),
             )
@@ -343,6 +358,64 @@ async fn kill_tree(pid: u32) -> Result<()> {
 #[cfg(test)]
 mod delivery_failure_tests {
     use super::*;
+
+    fn event(permissions: JobPermissions) -> ScheduledPromptEvent {
+        ScheduledPromptEvent {
+            kind: "scheduled_prompt",
+            id: "sch_000000000001".into(),
+            session_id: "session-a".into(),
+            session_file: Some("/s/a.jsonl".into()),
+            cwd: "/work".into(),
+            prompt: "stretch".into(),
+            message: "message".into(),
+            due_at: 1,
+            fired_at: 2,
+            every_ms: None,
+            fire_count: 1,
+            permissions,
+        }
+    }
+
+    #[test]
+    fn given_a_creator_permission_mode_when_a_job_is_delivered_then_mhc_runs_with_it() {
+        let event = event(JobPermissions {
+            permission_preset: Some("read-only".into()),
+            permission: Some("bash=deny".into()),
+            exclude_tools: vec!["computer".into(), "bash".into()],
+        });
+        assert_eq!(
+            delivery_args(&event),
+            [
+                "-p",
+                "--exclude-tools",
+                "computer,bash",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny",
+                "--session",
+                "/s/a.jsonl",
+                "message",
+            ]
+        );
+        let stdin = serde_json::to_value(&event).expect("event json");
+        assert_eq!(stdin["permissionPreset"], "read-only");
+        assert_eq!(stdin["permission"], "bash=deny");
+        assert_eq!(stdin["excludeTools"], serde_json::json!(["computer", "bash"]));
+    }
+
+    #[test]
+    fn given_no_creator_permission_mode_when_a_job_is_delivered_then_the_command_is_unchanged() {
+        let event = event(JobPermissions::default());
+        assert_eq!(
+            delivery_args(&event),
+            ["-p", "--session", "/s/a.jsonl", "message"]
+        );
+        let stdin = serde_json::to_value(&event).expect("event json");
+        for key in ["permissionPreset", "permission", "excludeTools"] {
+            assert!(stdin.get(key).is_none(), "{key} must be omitted");
+        }
+    }
 
     #[test]
     fn a_failed_delivery_reports_the_status_and_only_a_non_empty_stderr_tail() {

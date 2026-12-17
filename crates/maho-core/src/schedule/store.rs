@@ -224,6 +224,7 @@ pub struct NewScheduledJob {
     pub prompt: String,
     pub due_at: u64,
     pub every_ms: Option<u64>,
+    pub permissions: JobPermissions,
 }
 pub fn create_scheduled_job(dir: &Path, input: NewScheduledJob, now: u64) -> Result<ScheduledJob> {
     let job = ScheduledJob {
@@ -239,6 +240,7 @@ pub fn create_scheduled_job(dir: &Path, input: NewScheduledJob, now: u64) -> Res
         fire_count: 0,
         last_fired_at: None,
         last_error: None,
+        permissions: input.permissions,
     };
     let job = parse_scheduled_job(serde_json::to_value(job)?)?;
     write_atomic(

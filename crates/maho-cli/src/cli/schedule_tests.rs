@@ -40,6 +40,7 @@ fn create(dir: &Path, session: &str, every: Option<u64>) -> Result<ScheduledJob>
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: every,
+            permissions: JobPermissions::default(),
         },
         10,
     )
@@ -145,6 +146,7 @@ async fn moved_paths_reach_guard_and_delivery_without_rewriting_recurring_job() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: Some(60_000),
+            permissions: JobPermissions::default(),
         },
         10,
     )?;
@@ -198,6 +200,7 @@ async fn native_session_holder_defers_default_delivery_until_manager_disposes() 
             prompt: "stretch".into(),
             due_at: 1_000_000,
             every_ms: None,
+            permissions: JobPermissions::default(),
         },
         10,
     )?;

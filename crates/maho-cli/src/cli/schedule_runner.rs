@@ -74,6 +74,7 @@ async fn fire_one<D: Delivery + ?Sized>(
             kind: "scheduled_prompt", id: job.id.clone(), session_id: job.session_id.clone(),
             session_file: delivery_job.session_file, cwd: delivery_job.cwd, prompt: job.prompt.clone(), message,
             due_at: job.due_at, fired_at, every_ms: job.every_ms, fire_count: occurrence,
+            permissions: job.permissions.clone(),
         };
         let outcome = options.delivery.deliver(&event, &mut lock, options.probes, options.delivery_timeout_ms).await;
         if let Err(error) = &outcome

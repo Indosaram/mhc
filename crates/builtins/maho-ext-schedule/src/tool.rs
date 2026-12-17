@@ -18,13 +18,13 @@ use maho_core::schedule::{
         schedule_dir,
     },
     types::{
-        MAX_PENDING_JOBS_PER_SESSION, MAX_PENDING_JOBS_TOTAL, MAX_PROMPT_BYTES,
+        JobPermissions, MAX_PENDING_JOBS_PER_SESSION, MAX_PENDING_JOBS_TOTAL, MAX_PROMPT_BYTES,
         MAX_SCHEDULE_AHEAD_MS, MIN_EVERY_SECONDS, ScheduledJob,
     },
 };
 use maho_ext_api::{
-    ExtensionApi, ExtensionContext, ExtensionFailure, ToolDefinition, ToolError, ToolExecutionMode,
-    ToolExposure,
+    ExtensionApi, ExtensionContext, ExtensionFailure, ExtensionRuntime, FlagValue, ToolDefinition,
+    ToolError, ToolExecutionMode, ToolExposure,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -201,9 +201,30 @@ fn job_details(state: ScheduledJobState, job: &ScheduledJob) -> Value {
     json!({"state": state_name(state), "job": job})
 }
 
+/// The permission system's flags (`maho-ext-permission-system`), kept on the job.
+const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+const PERMISSION_RULES_FLAG: &str = "permission";
+
+/// The creating session's permission mode and tool exclusions, read live from its runtime when the
+/// job is created, so the process that later delivers it runs with the same mode.
+fn job_permissions(runtime: &ExtensionRuntime) -> Result<JobPermissions, ExtensionFailure> {
+    let exclude_tools = runtime.excluded_tool_names()?;
+    let flags = runtime.flag_values();
+    let text = |name: &str| match flags.get(name) {
+        Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    };
+    Ok(JobPermissions {
+        permission_preset: text(PERMISSION_PRESET_FLAG),
+        permission: text(PERMISSION_RULES_FLAG),
+        exclude_tools,
+    })
+}
+
 async fn create(
     args: &Value,
     ctx: &ExtensionContext,
+    runtime: &ExtensionRuntime,
     now_fn: &NowFn,
     live: &LiveDelivery,
 ) -> Result<AgentToolResult, ExtensionFailure> {
@@ -266,6 +287,7 @@ async fn create(
             prompt,
             due_at,
             every_ms,
+            permissions: job_permissions(runtime)?,
         },
         now,
     )
@@ -389,13 +411,14 @@ pub fn register_schedule_tool(api: &mut ExtensionApi, now: NowFn, live: LiveDeli
         .to_vec(),
     );
     definition.execution_mode = Some(ToolExecutionMode::Sequential);
+    let runtime = api.runtime.clone();
     if let Err(error) = api.register_tool_with_extension_context(
         definition,
         Arc::new(move |_id, args, _signal, _update, ctx| {
-            let (now, live) = (now.clone(), live.clone());
+            let (now, live, runtime) = (now.clone(), live.clone(), runtime.clone());
             Box::pin(async move {
                 match args.get("action").and_then(Value::as_str) {
-                    Some("create") => create(&args, ctx, &now, &live).await,
+                    Some("create") => create(&args, ctx, &runtime, &now, &live).await,
                     Some("list") => list(ctx),
                     Some("cancel") => cancel(&args, ctx, &live).await,
                     _ => Err(fail("action must be one of create, list, cancel.")),

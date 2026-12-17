@@ -7,12 +7,15 @@ use crate::message::{InboxWake, Receiver};
 use crate::rules::{RulesInjector, rules_db_path, scopes_from_view};
 use crate::settings::Settings;
 use crate::store::{Endpoint, Store, TurnState, VERSION, now};
-use crate::threads::{self, BOOT_ENV, SessionLauncher, THREAD_TOOL_NAMES, ThreadCaller, ThreadEnv};
+use crate::threads::{
+    self, BOOT_ENV, LaunchPermissions, SessionLauncher, THREAD_TOOL_NAMES, ThreadCaller, ThreadEnv,
+};
 use crate::tools::{self, Caller, LIST_TOOL, SEND_TOOL, ToolOutcome};
 use maho_ext_api::{
     AbortSource, AgentToolResult, BeforeAgentStartEventResult, EventKind, EventResult, Extension,
-    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionMode, InputSource, ModelThinkingLevel,
-    SendUserMessageOptions, ToolDefinition, ToolError, ToolExposure, UserMessageContent,
+    ExtensionApi, ExtensionContext, ExtensionEvent, ExtensionFailure, ExtensionMode,
+    ExtensionRuntime, FlagValue, InputSource, ModelThinkingLevel, SendUserMessageOptions,
+    ToolDefinition, ToolError, ToolExposure, UserMessageContent,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -360,18 +363,39 @@ impl State {
         self.update_own_endpoint(|endpoint| endpoint.turn = turn);
     }
 
-    fn thread_env(&self, ctx: &ExtensionContext) -> ThreadEnv {
+    fn thread_env(&self, ctx: &ExtensionContext) -> Result<ThreadEnv, ExtensionFailure> {
         let caller = ThreadCaller {
             session_id: ctx.session_manager.session_id().to_owned(),
             name: self.sender.get_session_name().ok().flatten(),
             cwd: ctx.cwd.clone(),
             hop: self.hop.load(Ordering::SeqCst),
             can_launch: receives_in(ctx.mode),
+            permissions: launch_permissions(&self.sender.runtime)?,
         };
         let mut env = ThreadEnv::new(self.store_for(ctx), caller, self.settings.max_hops);
         env.launcher = self.launcher.clone();
-        env
+        Ok(env)
     }
+}
+
+/// The permission system's flags (`maho-ext-permission-system`), passed on to started sessions.
+const PERMISSION_PRESET_FLAG: &str = "permission-preset";
+const PERMISSION_RULES_FLAG: &str = "permission";
+
+/// The calling session's permission mode and tool exclusions, read live from its runtime when a
+/// thread tool runs. Fails on a retired runtime rather than starting a session with no mode.
+fn launch_permissions(runtime: &ExtensionRuntime) -> Result<LaunchPermissions, ExtensionFailure> {
+    let exclude_tools = runtime.excluded_tool_names()?;
+    let flags = runtime.flag_values();
+    let text = |name: &str| match flags.get(name) {
+        Some(FlagValue::String(value)) if !value.trim().is_empty() => Some(value.clone()),
+        _ => None,
+    };
+    Ok(LaunchPermissions {
+        preset: text(PERMISSION_PRESET_FLAG),
+        rules: text(PERMISSION_RULES_FLAG),
+        exclude_tools,
+    })
 }
 
 fn definition(
@@ -477,7 +501,7 @@ impl Extension for GatewayExtension {
                 Arc::new(move |_id, params, _signal, _update, ctx| {
                     let state = Arc::clone(&tool_state);
                     Box::pin(async move {
-                        let env = state.thread_env(ctx);
+                        let env = state.thread_env(ctx)?;
                         Ok(to_result(threads::run(&env, name, &params).await))
                     })
                 }),

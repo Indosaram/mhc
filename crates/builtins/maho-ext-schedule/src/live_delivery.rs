@@ -442,6 +442,7 @@ mod tests {
             prompt: "stretch".into(),
             due_at,
             every_ms,
+            permissions: Default::default(),
         };
         let created = (now)();
         create_scheduled_job(dir.path(), job(created, None), created).expect("due job");

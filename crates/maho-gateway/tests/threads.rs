@@ -4,7 +4,8 @@
 use maho_gateway::control::{ControlHost, ReasoningScope, apply_controls};
 use maho_gateway::store::TurnState;
 use maho_gateway::threads::{
-    self, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv, finish_boot, take_boot,
+    self, LaunchPermissions, LaunchSpec, Launched, SessionLauncher, ThreadCaller, ThreadEnv,
+    finish_boot, take_boot,
 };
 use maho_gateway::tools::ToolOutcome;
 use maho_gateway::{Endpoint, Mode, Sender, Store};
@@ -64,6 +65,7 @@ fn env(fx: &Fixture, id: &str) -> ThreadEnv {
             cwd: fx.cwd.clone(),
             hop: 0,
             can_launch: true,
+            permissions: LaunchPermissions::default(),
         },
         3,
     )
@@ -779,6 +781,30 @@ async fn b2_handoff_to_an_inactive_session_reopens_it() {
             .unwrap()
             .contains("user: continue the migration")
     );
+}
+
+#[tokio::test]
+async fn given_a_caller_permission_mode_when_a_session_is_started_then_the_launch_carries_it() {
+    let fx = fixture();
+    register(&fx, CALLER, None, false);
+    let launcher = Arc::new(FakeLauncher {
+        store: fx.store.clone(),
+        session_id: "eeee5555".into(),
+        session_file: fx.cwd.join("new.jsonl"),
+        launched: Mutex::new(Vec::new()),
+    });
+    let permissions = LaunchPermissions {
+        preset: Some("read-only".into()),
+        rules: Some("bash=deny".into()),
+        exclude_tools: vec!["computer".into(), "bash".into()],
+    };
+    let mut caller = env(&fx, CALLER);
+    caller.caller.permissions = permissions.clone();
+    caller.launcher = Some(launcher.clone());
+
+    let created = call(&caller, "thread_create", json!({"message": "hi"})).await;
+    assert_eq!(ok(&created)["thread"], "eeee5555");
+    assert_eq!(launcher.launched.lock().unwrap()[0].permissions, permissions);
 }
 
 #[tokio::test]

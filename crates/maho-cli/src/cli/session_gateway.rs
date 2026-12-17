@@ -37,32 +37,12 @@ impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
     ) -> Result<maho_gateway::threads::Launched, String> {
         let exe = std::env::current_exe()
             .map_err(|error| format!("cannot locate the mhc executable: {error}"))?;
-        let mut session_args: Vec<String> = Vec::new();
-        if let Some(file) = &spec.session_file {
-            session_args.push("--session".to_owned());
-            session_args.push(file.to_string_lossy().into_owned());
-        }
-        let env_pairs = [
-            (maho_gateway::threads::BOOT_ENV, spec.boot.clone()),
-            (
-                maho_gateway::store::DIR_ENV,
-                spec.store_root.to_string_lossy().into_owned(),
-            ),
-        ];
         let settings = maho_team::PaneSettings::from_process_env();
         if let Some(backend) = maho_team::detect(&settings, &|key| std::env::var(key).ok()) {
-            let mut command = vec!["env".to_owned()];
-            command.extend(
-                env_pairs
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}")),
-            );
-            command.push(exe.to_string_lossy().into_owned());
-            command.extend(session_args.iter().cloned());
             let request = maho_team::PaneRequest {
                 title: "mhc session".to_owned(),
                 cwd: spec.cwd.clone(),
-                command,
+                command: pane_command(&exe, spec),
                 placement: settings.placement,
                 anchor: None,
                 first: true,
@@ -79,14 +59,54 @@ impl maho_gateway::threads::SessionLauncher for ProcessLauncher {
                 )),
             }
         }
-        let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
-        args.extend(session_args);
-        let session = launch_headless(&exe, &args, &spec.cwd, &env_pairs)?;
+        let session = launch_headless(&exe, &headless_args(spec), &spec.cwd, &launch_env(spec))?;
         Ok(maho_gateway::threads::Launched {
             pane: None,
             abort: Box::new(move || session.stop()),
         })
     }
+}
+
+/// The variables a started session reads its boot token and gateway store from.
+fn launch_env(spec: &maho_gateway::threads::LaunchSpec) -> [(&'static str, String); 2] {
+    [
+        (maho_gateway::threads::BOOT_ENV, spec.boot.clone()),
+        (
+            maho_gateway::store::DIR_ENV,
+            spec.store_root.to_string_lossy().into_owned(),
+        ),
+    ]
+}
+
+/// The mhc arguments of a started session: the calling session's permission mode, then the
+/// session file to reopen, if any.
+fn session_args(spec: &maho_gateway::threads::LaunchSpec) -> Vec<String> {
+    let mut args = spec.permissions.args();
+    if let Some(file) = &spec.session_file {
+        args.push("--session".to_owned());
+        args.push(file.to_string_lossy().into_owned());
+    }
+    args
+}
+
+/// The command run in a new pane: `env` sets the launch variables, then mhc starts interactive.
+fn pane_command(exe: &std::path::Path, spec: &maho_gateway::threads::LaunchSpec) -> Vec<String> {
+    let mut command = vec!["env".to_owned()];
+    command.extend(
+        launch_env(spec)
+            .iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
+    command.push(exe.to_string_lossy().into_owned());
+    command.extend(session_args(spec));
+    command
+}
+
+/// The arguments of a headless session, which runs in RPC mode.
+fn headless_args(spec: &maho_gateway::threads::LaunchSpec) -> Vec<String> {
+    let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
+    args.extend(session_args(spec));
+    args
 }
 
 /// A session started without a pane, in its own process group.
@@ -220,6 +240,101 @@ pub fn run_gateway_command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use maho_gateway::threads::{LaunchPermissions, LaunchSpec};
+    use std::path::{Path, PathBuf};
+
+    fn spec(permissions: LaunchPermissions, session_file: Option<&str>) -> LaunchSpec {
+        LaunchSpec {
+            cwd: PathBuf::from("/work"),
+            boot: "token".to_owned(),
+            store_root: PathBuf::from("/gateway"),
+            session_file: session_file.map(PathBuf::from),
+            permissions,
+        }
+    }
+
+    fn restricted() -> LaunchPermissions {
+        LaunchPermissions {
+            preset: Some("read-only".to_owned()),
+            rules: Some("bash=deny".to_owned()),
+            exclude_tools: vec!["computer".to_owned(), "bash".to_owned()],
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn given_a_caller_permission_mode_when_a_pane_session_starts_then_its_command_carries_it() {
+        let spec = spec(restricted(), Some("/s/old.jsonl"));
+        assert_eq!(
+            super::pane_command(Path::new("/bin/mhc"), &spec),
+            strings(&[
+                "env",
+                "MAHO_GATEWAY_BOOT=token",
+                "MAHO_GATEWAY_DIR=/gateway",
+                "/bin/mhc",
+                "--exclude-tools",
+                "computer,bash",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny",
+                "--session",
+                "/s/old.jsonl",
+            ])
+        );
+    }
+
+    #[test]
+    fn given_no_caller_permission_mode_when_a_pane_session_starts_then_no_flags_are_added() {
+        let spec = spec(LaunchPermissions::default(), None);
+        assert_eq!(
+            super::pane_command(Path::new("/bin/mhc"), &spec),
+            strings(&[
+                "env",
+                "MAHO_GATEWAY_BOOT=token",
+                "MAHO_GATEWAY_DIR=/gateway",
+                "/bin/mhc",
+            ])
+        );
+    }
+
+    #[test]
+    fn given_a_caller_permission_mode_when_a_headless_session_starts_then_its_args_carry_it() {
+        let spec = spec(restricted(), None);
+        assert_eq!(
+            super::headless_args(&spec),
+            strings(&[
+                "--mode",
+                "rpc",
+                "--exclude-tools",
+                "computer,bash",
+                "--permission-preset",
+                "read-only",
+                "--permission",
+                "bash=deny",
+            ])
+        );
+        assert_eq!(
+            super::launch_env(&spec),
+            [
+                ("MAHO_GATEWAY_BOOT", "token".to_owned()),
+                ("MAHO_GATEWAY_DIR", "/gateway".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn given_no_caller_permission_mode_when_a_headless_session_starts_then_no_flags_are_added() {
+        let spec = spec(LaunchPermissions::default(), Some("/s/old.jsonl"));
+        assert_eq!(
+            super::headless_args(&spec),
+            strings(&["--mode", "rpc", "--session", "/s/old.jsonl"])
+        );
+    }
+
     #[test]
     fn the_store_lives_under_the_agent_dir_by_default() {
         if std::env::var_os(maho_gateway::store::DIR_ENV).is_none() {
