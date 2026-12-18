@@ -1628,6 +1628,12 @@ impl Component for SessionSelectorComponent {
         true
     }
 
+    /// A session list load runs on a worker thread and is drained on the next frame, so the
+    /// host keeps the frame cadence while it is in flight and idles once it lands.
+    fn is_animating(&self) -> bool {
+        self.current_load_inflight || self.all_load_inflight
+    }
+
     fn focusable_get(&self) -> Option<bool> {
         Some(self.focused)
     }

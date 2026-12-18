@@ -157,6 +157,11 @@ pub struct InteractiveExtensionUi {
     pub registered_themes: Mutex<Vec<crate::theme::Theme>>,
     /// Themes contributed by extension `resources_discover` (senpi `extendResources` theme paths).
     pub discovered_themes: Mutex<Vec<crate::theme::Theme>>,
+    /// Wakes the host's input wait when a request is queued from outside the render loop
+    /// (extension worker threads, tool tasks). Without it a request sits in the channel until
+    /// the next frame or the idle poll interval, so an extension repaint trails by up to that
+    /// interval.
+    pub wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 pub type BlockedEmitter = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
@@ -179,7 +184,28 @@ impl Drop for BlockedHostDialog {
 
 impl InteractiveExtensionUi {
     fn send(&self, request: UiRequest) {
-        drop(self.sender.send(request));
+        if self.sender.send(request).is_ok() {
+            self.wake_sender();
+        }
+    }
+    /// Installs the host's wake callback (the interactive entry's parked-waker signal).
+    pub fn set_request_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wake);
+    }
+    /// Signals the host after a request was queued. The callback is cloned out and the lock is
+    /// released before it runs: a wake may re-enter this UI (a drain can queue another request).
+    fn wake_sender(&self) {
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
     /// senpi `setBeforeSessionInvalidate(() => resetExtensionUI())`: the synchronously shared parts
     /// (`clearExtensionStatuses`, `clearExtensionTerminalInputListeners`) reset at once; the mode-owned
@@ -358,6 +384,7 @@ impl InteractiveExtensionUi {
                 blocked_emitter: Mutex::new(None),
                 registered_themes: Mutex::new(Vec::new()),
                 discovered_themes: Mutex::new(Vec::new()),
+                wake: Mutex::new(None),
                 sender,
                 editor_text: Mutex::new(String::new()),
                 statuses: Mutex::new(BTreeMap::new()),
@@ -551,12 +578,16 @@ impl ExtensionUi for InteractiveExtensionUi {
     fn request_render(&self) -> Result<(), ExtensionFailure> {
         self.sender
             .send(UiRequest::WidgetFrame)
-            .map_err(|_| ExtensionFailure::new("Interactive UI request channel is closed"))
+            .map_err(|_| ExtensionFailure::new("Interactive UI request channel is closed"))?;
+        self.wake_sender();
+        Ok(())
     }
     fn set_side_column(&self, column: Option<ExtensionSideColumn>) -> Result<(), ExtensionFailure> {
         self.sender
             .send(UiRequest::SideColumn(column))
-            .map_err(|_| ExtensionFailure::new("Interactive UI request channel is closed"))
+            .map_err(|_| ExtensionFailure::new("Interactive UI request channel is closed"))?;
+        self.wake_sender();
+        Ok(())
     }
     fn notify(&self, message: &str, kind: NotificationType) {
         self.send(UiRequest::Notify(message.into(), kind));

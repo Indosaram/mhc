@@ -77,6 +77,12 @@ impl maho_tui::tui::Component for BoxedComponent {
     fn has_input_handler(&self) -> bool {
         self.0.has_input_handler()
     }
+    fn wants_key_release(&self) -> bool {
+        self.0.wants_key_release()
+    }
+    fn is_animating(&self) -> bool {
+        self.0.is_animating()
+    }
     fn invalidate(&mut self) {
         self.0.invalidate();
     }

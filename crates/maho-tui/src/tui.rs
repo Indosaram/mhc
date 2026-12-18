@@ -262,6 +262,13 @@ pub trait Component {
         false
     }
 
+    /// `true` while the component holds time-driven state that must repaint every frame
+    /// (an in-flight load, a spinner). A static component returns `false` so the host can idle
+    /// between input instead of rebuilding the frame at the render cadence.
+    fn is_animating(&self) -> bool {
+        false
+    }
+
     /// Invalidate any cached rendering state.
     fn invalidate(&mut self) {}
 

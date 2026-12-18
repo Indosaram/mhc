@@ -413,6 +413,9 @@ struct ParsedModifyOtherKeysSequence {
     modifier: i64,
 }
 
+// senpi's `isKeyRelease`/`isKeyRepeat` finals: `u` (printable, escape), `~` (insert, delete,
+// page, F5+), `A`-`D` (arrows) and `F`/`H` (end/home). F1-F4 (`P`-`S`) are deliberately absent:
+// Kitty sends those as `CSI 1;<mods> P`..`S` and senpi does not classify them as releases.
 const RELEASE_MARKERS: [&str; 8] = [":3u", ":3~", ":3A", ":3B", ":3C", ":3D", ":3H", ":3F"];
 const REPEAT_MARKERS: [&str; 8] = [":2u", ":2~", ":2A", ":2B", ":2C", ":2D", ":2H", ":2F"];
 
@@ -422,6 +425,52 @@ pub fn is_key_release(data: &str) -> bool {
         return false;
     }
     RELEASE_MARKERS.iter().any(|m| data.contains(m))
+}
+
+/// Whether the whole chunk is Kitty key release events and nothing else.
+///
+/// A terminal with `report_event_types` on sends the release of every physical key as its own
+/// read. The release still has to reach a focused component that asked for releases, but it
+/// carries no new key content, so a host must not treat it as input that changes the screen.
+/// Bracketed paste, plain text and any press or repeat sequence make this `false`.
+pub fn is_release_only(data: &str) -> bool {
+    if data.contains("\x1b[200~") {
+        return false;
+    }
+    let bytes = data.as_bytes();
+    let mut index = 0;
+    let mut saw_release = false;
+    while index < bytes.len() {
+        if bytes[index] != 0x1b || bytes.get(index + 1) != Some(&b'[') {
+            return false;
+        }
+        let start = index;
+        index += 2;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_digit() || matches!(bytes[index], b';' | b':'))
+        {
+            index += 1;
+        }
+        let Some(&final_byte) = bytes.get(index) else {
+            return false;
+        };
+        if !matches!(
+            final_byte,
+            b'u' | b'~' | b'A' | b'B' | b'C' | b'D' | b'F' | b'H'
+        ) {
+            return false;
+        }
+        index += 1;
+        let sequence = &data[start..index];
+        if !RELEASE_MARKERS
+            .iter()
+            .any(|marker| sequence.contains(marker))
+        {
+            return false;
+        }
+        saw_release = true;
+    }
+    saw_release
 }
 
 /// Whether the data is a Kitty key repeat event (flag 2). Bracketed paste is never a repeat.

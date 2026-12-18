@@ -1879,6 +1879,115 @@ async fn idle_mode_skips_frame_rebuilds_until_a_state_change() {
     );
 }
 
+/// A mounted dialog used to keep the frame cadence for as long as it stayed mounted, so a static
+/// selector rebuilt and repainted the whole screen every frame. Only a dialog with work in flight
+/// (`Component::is_animating`) may hold the cadence now.
+#[tokio::test]
+async fn static_selectors_do_not_hold_the_frame_cadence() {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    let frame = |mode: &mut maho_interactive::interactive_mode::InteractiveMode, now_ms: f64| {
+        let rebuild = mode.take_frame_rebuild(now_ms);
+        if rebuild {
+            mode.render(120);
+        }
+        rebuild
+    };
+    // `/model` paints a static list: the mount repaints once, then the host idles.
+    mode.submit("/model", Default::default())
+        .await
+        .expect("selector");
+    assert!(frame(&mut mode, 0.0), "the mounted selector paints once");
+    assert!(
+        !frame(&mut mode, 16.0),
+        "a static selector asks for no further rebuilds"
+    );
+    mode.handle_input_at("\x1b", 0);
+
+    // `/resume` starts its session-list load on a worker thread: the cadence holds until that
+    // result is drained on a frame, then idles.
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    maho_interactive::components::session_selector::arm_session_load_finished(finished_tx);
+    mode.submit("/resume", Default::default())
+        .await
+        .expect("resume");
+    assert!(
+        mode.frame_is_animating(),
+        "an in-flight session load holds the cadence"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || finished_rx.recv()),
+    )
+    .await
+    .expect("bounded session load")
+    .expect("join the session load")
+    .expect("the session load finished");
+    assert!(
+        mode.frame_is_animating(),
+        "the queued load result still holds the cadence until a frame drains it"
+    );
+    assert!(
+        frame(&mut mode, 48.0),
+        "the queued load result is painted on the next frame"
+    );
+    let mut settled = false;
+    for step in 0..64 {
+        if !frame(&mut mode, 64.0 + f64::from(step)) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "idle once the session list has landed");
+    mode.handle_input_at("\x1b", 0);
+
+    // `/scoped-models` animates only while its catalog refresh is pending; the applied outcome
+    // clears the receiver and the settled selector is static again.
+    let (refreshed_tx, refreshed_rx) = std::sync::mpsc::channel();
+    maho_interactive::interactive_mode::arm_scoped_refresh_finished(refreshed_tx);
+    mode.submit("/scoped-models", Default::default())
+        .await
+        .expect("scoped models");
+    assert!(
+        mode.frame_is_animating(),
+        "the pending catalog refresh holds the cadence"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || refreshed_rx.recv()),
+    )
+    .await
+    .expect("bounded catalog refresh")
+    .expect("join the catalog refresh")
+    .expect("the catalog refresh finished");
+    assert!(
+        mode.frame_is_animating(),
+        "the queued refresh outcome still holds the cadence until a frame drains it"
+    );
+    assert!(
+        frame(&mut mode, 128.0),
+        "the queued refresh outcome is painted on the next frame"
+    );
+    assert!(
+        mode.render(120)
+            .join("\n")
+            .contains("Model catalogs refreshed."),
+        "the applied outcome replaces the refreshing line"
+    );
+    assert!(
+        !mode.frame_is_animating(),
+        "the applied refresh clears the only thing that animated"
+    );
+    let mut settled = false;
+    for step in 0..64 {
+        if !frame(&mut mode, 144.0 + f64::from(step)) {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the settled scoped-models selector is static");
+}
+
 #[tokio::test]
 async fn native_shell_submission_renders_and_persists_without_model_turn() {
     use maho_tui::tui::Component;
@@ -3196,6 +3305,8 @@ async fn model_management_commands_cancel_without_consuming_provider_turn() {
 async fn scoped_models_selector_refreshes_catalogs_while_open() {
     use maho_tui::tui::Component;
     let (mut mode, _directory) = native_mode();
+    let (refreshed_tx, refreshed_rx) = std::sync::mpsc::channel();
+    maho_interactive::interactive_mode::arm_scoped_refresh_finished(refreshed_tx);
     mode.submit("/scoped-models", Default::default())
         .await
         .expect("selector");
@@ -3204,20 +3315,18 @@ async fn scoped_models_selector_refreshes_catalogs_while_open() {
             .join("\n")
             .contains("Refreshing model catalogs…")
     );
-    let mut refreshed = false;
-    for _ in 0..100_000 {
-        if mode
-            .render(80)
-            .join("\n")
-            .contains("Model catalogs refreshed.")
-        {
-            refreshed = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || refreshed_rx.recv()),
+    )
+    .await
+    .expect("bounded catalog refresh")
+    .expect("join the catalog refresh")
+    .expect("the refresh task finished");
     assert!(
-        refreshed,
+        mode.render(80)
+            .join("\n")
+            .contains("Model catalogs refreshed."),
         "the refresh outcome replaces the refreshing line"
     );
     mode.handle_input_at("\x1b", 0);
@@ -3721,9 +3830,31 @@ async fn custom_factory_completion_restores_editor_and_returns_value() {
         Box::pin(async move { Ok(Box::new(CustomChoice { done }) as Box<dyn Component>) })
     });
     let result = ui.custom_factory(factory, Default::default());
+    // The host drains queued UI requests before deciding whether to rebuild: the mount must ask
+    // for the frame that paints the dialog, and a static custom dialog does not hold the cadence.
+    mode.drain_events();
+    assert!(
+        mode.take_frame_rebuild(0.0),
+        "the completed builder asks for the frame that mounts its dialog"
+    );
     assert!(mode.render(80).join("\n").contains("custom-choice"));
+    assert!(
+        !mode.take_frame_rebuild(16.0),
+        "a static custom dialog does not hold the cadence"
+    );
     mode.handle_input_at("select", 0);
+    // Taking the completed dialog happens on the next drain and must ask for the frame that
+    // restores the editor instead of leaving it to the idle backstop.
+    mode.drain_events();
+    assert!(
+        mode.take_frame_rebuild(32.0),
+        "the completed dialog asks for the frame that restores the editor"
+    );
     mode.render(80);
+    assert!(
+        !mode.take_frame_rebuild(48.0),
+        "the restored editor is static again"
+    );
     assert_eq!(
         result.await.expect("completed factory"),
         serde_json::json!({"selected":7})

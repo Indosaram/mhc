@@ -144,7 +144,6 @@ pub struct ModelSelectorComponent {
     on_cancel: Box<dyn FnMut()>,
     /// senpi's `settingsManager.setDefaultModelAndProvider`.
     on_default_model_change: Option<DefaultModelChangeHandler>,
-    request_render: Option<Box<dyn FnMut()>>,
 }
 
 impl ModelSelectorComponent {
@@ -199,7 +198,6 @@ impl ModelSelectorComponent {
             on_select,
             on_cancel,
             on_default_model_change: None,
-            request_render: None,
         };
         component.load_models_from_snapshot(available_models);
         if let Some(initial) = initial_search_input {
@@ -212,10 +210,6 @@ impl ModelSelectorComponent {
 
     pub fn set_default_model_change_handler(&mut self, handler: Box<dyn FnMut(&ModelEntry)>) {
         self.on_default_model_change = Some(handler);
-    }
-
-    pub fn set_request_render(&mut self, request_render: Box<dyn FnMut()>) {
-        self.request_render = Some(request_render);
     }
 
     pub fn search_input(&self) -> &Input {
@@ -247,12 +241,6 @@ impl ModelSelectorComponent {
 
     pub fn favorite_ids(&self) -> &FavoriteModelIds {
         &self.favorite_ids
-    }
-
-    fn request_render(&mut self) {
-        if let Some(render) = &mut self.request_render {
-            render();
-        }
     }
 
     fn load_models_from_snapshot(&mut self, available_models: &[ModelEntry]) {
@@ -344,7 +332,6 @@ impl ModelSelectorComponent {
         }
         let query = self.search_input.get_value().to_owned();
         self.filter_models(&query);
-        self.request_render();
     }
 
     /// Record a refresh failure raised by the host (senpi's `catch` branch).
@@ -359,7 +346,6 @@ impl ModelSelectorComponent {
             format!("Could not refresh model catalogs: {error}")
         });
         self.update_list();
-        self.request_render();
     }
 
     pub fn dispose(&mut self) {
@@ -554,7 +540,6 @@ impl ModelSelectorComponent {
         if let Some(callback) = &mut self.on_favorite_change {
             callback(next_favorite_ids, &all_models, &toggled);
         }
-        self.request_render();
     }
 }
 

@@ -662,3 +662,47 @@ fn should_parse_legacy_function_and_modifier_sequences() {
 fn should_parse_double_bracket_pageup() {
     assert_eq!(parse_key("\x1b[[5~").as_deref(), Some("pageUp"));
 }
+
+/// `is_release_only` decides whether a read carries new key content. A terminal with
+/// `report_event_types` on sends a release for every key, and treating that as input made a
+/// static screen rebuild and repaint twice per keystroke.
+#[test]
+fn should_treat_only_kitty_release_reads_as_contentless() {
+    for release in [
+        "\x1b[97;1:3u",
+        "\x1b[1;1:3A",
+        "\x1b[1;1:3B",
+        "\x1b[1;1:3C",
+        "\x1b[1;1:3D",
+        "\x1b[1;1:3F",
+        "\x1b[1;1:3H",
+        "\x1b[1;1:3~",
+        "\x1b[97;1:3u\x1b[98;1:3u",
+    ] {
+        assert!(is_release_only(release), "{release:?} is release-only");
+        assert!(is_key_release(release), "{release:?} is a release");
+    }
+    for content in [
+        "",
+        "a",
+        "\x1b[97u",
+        "\x1b[97;1:1u",
+        "\x1b[97;1:2u",
+        // A cursor-position report carries no event-type field, and senpi does not classify F1-F4
+        // as releases: those finals stay content here, costing one extra rebuild per F1-F4 press
+        // rather than ever skipping a needed one.
+        "\x1b[12;3R",
+        "\x1b[1;1:2R",
+        "\x1b[1;1:3P",
+        "\x1b[1;1:3Q",
+        "\x1b[1;1:3R",
+        "\x1b[1;1:3S",
+        "\x1b[97;1:3u\x1b[97;1:1u",
+        "\x1b[1;1:3X",
+        "\x1b[1;1:3E",
+        "\x1b[200~paste\x1b[201~",
+        "\x1b[201~",
+    ] {
+        assert!(!is_release_only(content), "{content:?} carries content");
+    }
+}

@@ -1422,6 +1422,9 @@ impl<T: Component> Component for SharedDialog<T> {
     fn wants_key_release(&self) -> bool {
         self.0.borrow().wants_key_release()
     }
+    fn is_animating(&self) -> bool {
+        self.0.borrow().is_animating()
+    }
     fn invalidate(&mut self) {
         self.0.borrow_mut().invalidate();
     }
@@ -1510,10 +1513,19 @@ impl InteractiveMode {
         u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
     /// Whether a time-driven element repaints every frame: the working row, spinners, reveal
-    /// pacing, dialogs, animations, or the transcript warm-up. The host uses this to keep a fast
-    /// frame cadence while something animates and to idle-sleep when nothing does.
+    /// pacing, animations, or the transcript warm-up. The host uses this to keep a fast frame
+    /// cadence while something animates and to idle-sleep when nothing does. A mounted dialog
+    /// only counts while it reports [`Component::is_animating`]: a static selector (the model
+    /// picker) does not need the frame cadence.
     pub fn frame_is_animating(&self) -> bool {
         self.frame_animating()
+    }
+
+    /// Installs the wake callback the extension UI signals after queueing a request, so a
+    /// request raised off the render loop (an extension worker thread) cuts the input wait
+    /// short instead of trailing to the next frame or idle interval.
+    pub fn set_ui_request_wake(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.extension_ui.set_request_wake(wake);
     }
 
     /// Whether an editor autocomplete request is debouncing or awaiting its worker. The host keeps
@@ -1530,7 +1542,9 @@ impl InteractiveMode {
     /// Whether the host must rebuild the mode's lines this frame. senpi repaints only when
     /// something calls `requestRender`: here a state change the frame reads sets `frame_dirty`,
     /// footer sources and UI intervals are polled, and a running time-driven element (working row,
-    /// spinners, reveal pacing, dialogs, animations, transcript warm-up) repaints every frame.
+    /// spinners, reveal pacing, reveal timers, transcript warm-up, or a dialog that reports
+    /// `is_animating`) repaints every frame. A static dialog does not: it paints on the frame
+    /// that mounted it (from input, or from a frame that already marked itself dirty) and on input.
     pub fn take_frame_rebuild(&mut self, now_ms: f64) -> bool {
         if self.poll_footer_sources(now_ms) {
             self.frame_dirty = true;
@@ -1558,7 +1572,10 @@ impl InteractiveMode {
             || self.share.is_some()
             || self.reload_box.is_some()
             || self.login_dialog.is_some()
-            || self.ui_dialog.is_some()
+            || self
+                .ui_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.is_animating())
             || self.question.is_some()
             || self.async_question_widget.is_some()
             || self.dialog_countdown.is_some()
@@ -8324,6 +8341,9 @@ impl InteractiveMode {
     }
 
     /// Serves the dialogs the `/share` task asked for.
+    ///
+    /// The task runs in the background, so a request can land on a frame no input caused: each
+    /// handled request asks for the frame that shows it.
     fn drain_share_requests(&mut self) {
         loop {
             let request = match self
@@ -8366,6 +8386,7 @@ impl InteractiveMode {
                 }
                 ShareUiRequest::EndUpload => self.restore_editor_after_share(),
             }
+            self.frame_dirty = true;
         }
     }
 
@@ -10934,6 +10955,7 @@ impl InteractiveMode {
                     let session = self.session.clone();
                     let task_controller = controller.clone();
                     let runtime_key = Arc::as_ptr(&self.session) as usize as u64;
+                    let finished = take_scoped_refresh_finished_hook();
                     tokio::spawn(async move {
                         let signal = task_controller.signal();
                         let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -10966,6 +10988,9 @@ impl InteractiveMode {
                             timed_out.load(std::sync::atomic::Ordering::SeqCst),
                             session.model_registry().get_available(),
                         ));
+                        if let Some(finished) = finished {
+                            let _ = finished.send(());
+                        }
                     });
                     receiver
                 });
@@ -13405,6 +13430,9 @@ impl InteractiveMode {
             self.handle_ui_request(request);
         }
         self.settle_questions();
+        // A custom-UI builder can finish on a frame no input caused; the mount below must show
+        // up on this frame instead of waiting for the idle backstop.
+        let mut dialog_changed = false;
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         let mut index = 0;
         while index < self.custom_ui_builds.len() {
@@ -13418,6 +13446,7 @@ impl InteractiveMode {
                                 component.dispose();
                             } else {
                                 self.ui_dialog = Some(component);
+                                dialog_changed = true;
                             }
                         }
                         Err(error) => {
@@ -13438,6 +13467,7 @@ impl InteractiveMode {
             self.ui_reply.borrow_mut().take();
             if let Some(mut dialog) = self.ui_dialog.take() {
                 dialog.dispose();
+                dialog_changed = true;
             }
         }
         let result = self.custom_ui_result.borrow_mut().take();
@@ -13448,10 +13478,14 @@ impl InteractiveMode {
             self.custom_ui_builds.clear();
             if let Some(mut component) = self.ui_dialog.take() {
                 component.dispose();
+                dialog_changed = true;
             }
             if let Some(reply) = self.custom_ui_reply.take() {
                 drop(reply.send(Ok(result)));
             }
+        }
+        if dialog_changed {
+            self.frame_dirty = true;
         }
     }
 
@@ -16573,6 +16607,24 @@ impl InteractiveMode {
     }
 }
 
+std::thread_local! {
+    static NEXT_SCOPED_REFRESH_FINISHED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// One-shot test seam for the next `/scoped-models` catalog refresh.
+///
+/// `tx` is sent on the refresh task after its outcome is queued in its oneshot and before the
+/// task exits. Render after `recv` to apply it. Production frames drain the receiver in
+/// `render` / `handle_input` and do not arm this.
+pub fn arm_scoped_refresh_finished(tx: std::sync::mpsc::Sender<()>) {
+    NEXT_SCOPED_REFRESH_FINISHED.with(|slot| *slot.borrow_mut() = Some(tx));
+}
+
+fn take_scoped_refresh_finished_hook() -> Option<std::sync::mpsc::Sender<()>> {
+    NEXT_SCOPED_REFRESH_FINISHED.with(|slot| slot.borrow_mut().take())
+}
+
 /// senpi `showScopedModelsSelector`'s refresh outcome: the shared refresh result, whether the 15s
 /// timeout fired, and the available snapshot read after the refresh.
 type ScopedModelsRefreshOutcome = (
@@ -16592,13 +16644,22 @@ struct ScopedModelsRefreshDialog {
 
 impl ScopedModelsRefreshDialog {
     fn apply_refresh(&mut self) {
-        let outcome = self
-            .refresh
-            .as_mut()
-            .and_then(|receiver| receiver.try_recv().ok());
-        if let Some(outcome) = outcome {
-            self.refresh = None;
-            (self.on_refreshed)(&mut self.selector, outcome);
+        let outcome = self.refresh.as_mut().map(|receiver| receiver.try_recv());
+        match outcome {
+            Some(Ok(outcome)) => {
+                self.refresh = None;
+                (self.on_refreshed)(&mut self.selector, outcome);
+            }
+            // The sender was dropped without a result: the refresh can never land, so stop
+            // repainting for it instead of polling a closed receiver every frame.
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Closed)) => {
+                self.refresh = None;
+                self.selector.set_refresh_status(
+                    "Could not refresh model catalogs; showing cached models.",
+                    crate::theme::ThemeColor::Warning,
+                );
+            }
+            Some(Err(tokio::sync::oneshot::error::TryRecvError::Empty)) | None => {}
         }
     }
 }
@@ -16614,6 +16675,9 @@ impl Component for ScopedModelsRefreshDialog {
     }
     fn has_input_handler(&self) -> bool {
         true
+    }
+    fn is_animating(&self) -> bool {
+        self.refresh.is_some()
     }
     fn invalidate(&mut self) {
         self.selector.invalidate();
