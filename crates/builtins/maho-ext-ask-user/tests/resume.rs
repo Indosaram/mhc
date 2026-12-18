@@ -23,7 +23,7 @@ fn invalid_dangling_questions_are_found_for_orphan_settlement() {
 
 #[test]
 fn recovery_preserves_reverse_branch_order_and_ignores_incomplete_foreign_calls() {
-    let call = |id: &str, name: &str, incomplete: bool| json!({"type":"toolCall","id":id,"name":name,"incomplete":incomplete,"arguments":{"waitForAnswer":false,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false}]}});
+    let call = |id: &str, name: &str, incomplete: bool| json!({"type":"toolCall","id":id,"name":name,"incomplete":incomplete,"arguments":{"waitForAnswer":false,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}});
     let entries = [
         json!({"type":"message","message":{"role":"assistant","content":[call("old","ask_user_question",false)]}}),
         json!({"type":"message","message":{"role":"assistant","content":[call("first","ask_user_question",false),call("second","ask_user_question",false),call("partial","ask_user_question",true),call("foreign","other_tool",false)]}}),
@@ -40,7 +40,7 @@ fn recovery_preserves_reverse_branch_order_and_ignores_incomplete_foreign_calls(
 
 #[test]
 fn async_recovery_requires_successfully_accepted_pending_result() {
-    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":false,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false}]}}]}});
+    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":false,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}]}});
     for (is_error, accepted, status) in [
         (true, true, "pending"),
         (false, false, "pending"),
@@ -54,7 +54,7 @@ fn async_recovery_requires_successfully_accepted_pending_result() {
 }
 #[test]
 fn pending_async_result_recovers_until_settled() {
-    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":false,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false}]}}]}});
+    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":false,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}]}});
     let result = json!({"type":"message","message":{"role":"toolResult","toolCallId":"r","details":{"accepted":true,"status":"pending"}}});
     assert_eq!(
         find_dangling_questions(&[call.clone(), result.clone()]).len(),
@@ -70,7 +70,7 @@ fn pending_async_result_recovers_until_settled() {
 }
 #[test]
 fn result_blocks_waiting_call_recovery() {
-    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":true,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false}]}}]}});
+    let call = json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"r","name":"ask_user_question","arguments":{"waitForAnswer":true,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}]}});
     assert_eq!(
         find_dangling_questions(std::slice::from_ref(&call)).len(),
         1

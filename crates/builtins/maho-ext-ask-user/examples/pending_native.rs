@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request = to_canonical(
         AskUserVariant::Claude,
-        &json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Which?","multiSelect":false}]}),
+        &json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Which?","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]}),
         "native".into(),
         Some(0),
     )?;

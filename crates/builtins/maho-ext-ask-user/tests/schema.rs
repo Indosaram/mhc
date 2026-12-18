@@ -8,7 +8,7 @@ fn missing_wait_rejected() {
 }
 #[test]
 fn required_question_flag_is_optional_boolean() {
-    let claude_question = json!({"header":"Choice","question":"Proceed?","multiSelect":false});
+    let claude_question = json!({"header":"Choice","question":"Proceed?","multiSelect":false,"options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]});
     let codex_question = json!({"id":"choice","header":"Choice","question":"Proceed?","options":[{"label":"Yes","description":"Proceed"},{"label":"No","description":"Stop"}]});
     for variant in [AskUserVariant::Codex, AskUserVariant::Claude] {
         let wait = if variant == AskUserVariant::Codex {
@@ -34,8 +34,8 @@ fn required_question_flag_is_optional_boolean() {
     }
 }
 #[test]
-fn claude_generated_ids_and_optional_options() {
-    let question = json!({"header":" Auth ","question":" Pick? ","multiSelect":false});
+fn claude_generated_ids_and_required_options() {
+    let question = json!({"header":" Auth ","question":" Pick? ","multiSelect":false,"options":[{"label":" A ","description":" Alpha "},{"label":"B"}]});
     let request = to_canonical(
         AskUserVariant::Claude,
         &json!({"waitForAnswer":false,"questions":[question,question]}),
@@ -51,9 +51,36 @@ fn claude_generated_ids_and_optional_options() {
             .collect::<Vec<_>>(),
         ["q1", "q2"]
     );
-    assert!(request.questions[0].options.is_empty());
+    assert_eq!(request.questions[0].options.len(), 2);
+    assert_eq!(request.questions[0].options[0].label, "A");
+    assert_eq!(
+        request.questions[0].options[0].description.as_deref(),
+        Some("Alpha")
+    );
     assert_eq!(request.questions[0].header, "Auth");
     assert_eq!(request.timeout_ms, 1_800_000);
+}
+#[test]
+fn claude_rejects_missing_or_short_options() {
+    let question = json!({"header":"Auth","question":"Pick?","multiSelect":false});
+    let absent = to_canonical(
+        AskUserVariant::Claude,
+        &json!({"waitForAnswer":true,"questions":[question.clone()]}),
+        "r".into(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(absent, "options must contain 2 to 4 items");
+    let mut empty = question;
+    empty["options"] = json!([]);
+    let empty = to_canonical(
+        AskUserVariant::Claude,
+        &json!({"waitForAnswer":true,"questions":[empty]}),
+        "r".into(),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(empty, "options must contain 2 to 4 items");
 }
 #[test]
 fn codex_ids_options_and_multiselect() {
@@ -69,7 +96,7 @@ fn codex_ids_options_and_multiselect() {
 }
 #[test]
 fn claude_bounds() {
-    let question = json!({"header":"Auth","question":"Pick?","multiSelect":false});
+    let question = json!({"header":"Auth","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]});
     for count in [0, 5] {
         assert!(
             to_canonical(
@@ -87,7 +114,7 @@ fn claude_bounds() {
 }
 #[test]
 fn option_bounds_and_empty_headers_follow_upstream() {
-    let question = json!({"header":"Auth","question":"Pick?","multiSelect":false});
+    let question = json!({"header":"Auth","question":"Pick?","multiSelect":false,"options":[{"label":"A","description":"Choice"},{"label":"B","description":"Other"}]});
     for count in [1, 5] {
         let mut q = question.clone();
         q["options"] = json!(vec![json!({"label":"A","description":"Choice"}); count]);

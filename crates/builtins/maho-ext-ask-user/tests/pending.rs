@@ -6,7 +6,7 @@ use maho_ext_ask_user::{
 use serde_json::json;
 use std::collections::BTreeMap;
 fn pending() -> PendingQuestion {
-    PendingQuestion::new(to_canonical(AskUserVariant::Claude,&json!({"waitForAnswer":true,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false}]}),"r".into(),None).expect("valid request"),100,30,Some(80))
+    PendingQuestion::new(to_canonical(AskUserVariant::Claude,&json!({"waitForAnswer":true,"questions":[{"header":"Auth","question":"Pick?","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]}),"r".into(),None).expect("valid request"),100,30,Some(80))
 }
 #[test]
 fn progress_extends_idle_not_hard_cap() {

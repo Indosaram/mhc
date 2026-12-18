@@ -98,6 +98,7 @@ pub fn claude_params() -> Value {
             "required": [
               "question",
               "header",
+              "options",
               "multiSelect"
             ],
             "properties": {

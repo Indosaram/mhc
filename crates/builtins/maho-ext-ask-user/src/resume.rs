@@ -559,7 +559,7 @@ mod tests {
         let call = |id: &str, wait: bool| {
             serde_json::json!({"type":"message","message":{"role":"assistant","content":[
                 {"type":"text","text":"asking"},
-                {"type":"toolCall","id":id,"name":"ask_user_question","arguments":{"waitForAnswer":wait,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false}]}},
+                {"type":"toolCall","id":id,"name":"ask_user_question","arguments":{"waitForAnswer":wait,"questions":[{"header":"Choice","question":"Pick?","multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}},
                 {"type":"toolCall","id":format!("{id}-read"),"name":"read","arguments":{}}
             ]}})
         };
@@ -598,7 +598,7 @@ mod tests {
             vec![call(&token, true)],
             vec![call("a", true), result(&token, false, false, "answered")],
             vec![
-                serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"ask_user_question","arguments":{"waitForAnswer":true,"questions":[{"header":"Choice","question":token,"multiSelect":false}]}}]}}),
+                serde_json::json!({"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"ask_user_question","arguments":{"waitForAnswer":true,"questions":[{"header":"Choice","question":token,"multiSelect":false,"options":[{"label":"A"},{"label":"B"}]}]}}]}}),
                 result("a", false, false, "answered"),
             ],
         ] {

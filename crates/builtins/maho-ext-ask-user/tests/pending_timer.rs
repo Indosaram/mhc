@@ -7,7 +7,7 @@ use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 fn request() -> maho_ext_api::QuestionRequest {
-    to_canonical(AskUserVariant::Claude, &json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Which?","multiSelect":false}]}), "timer".into(), Some(100)).expect("request")
+    to_canonical(AskUserVariant::Claude, &json!({"waitForAnswer":true,"questions":[{"header":"Choice","question":"Which?","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]}]}), "timer".into(), Some(100)).expect("request")
 }
 #[tokio::test(start_paused = true)]
 async fn authoritative_deadline_preserves_draft_and_fires_once() {

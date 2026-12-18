@@ -178,6 +178,47 @@ fn ask_user_enter_submits_a_one_question_multi_select_card() {
 }
 
 #[test]
+fn ask_user_card_renders_every_option_as_a_numbered_row() {
+    let _keybindings = install_keybindings();
+    let request: QuestionRequest =
+        serde_json::from_value(golden("task34-ask.json")["happy"]["request"].clone())
+            .expect("request");
+    let mut component = AskUserQuestionComponent::new(
+        request,
+        Box::new(|_response| {}),
+        AskUserQuestionOptions::new(theme()),
+    );
+    let option_rows = |component: &mut AskUserQuestionComponent| -> Vec<String> {
+        component
+            .render(80)
+            .into_iter()
+            .map(|line| {
+                maho_tui::utils::strip_terminal_sequences(&line)
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|line| {
+                let row = line.strip_prefix("→ ").unwrap_or(line);
+                row.split_once(". ").is_some_and(|(number, _)| {
+                    !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+                })
+            })
+            .collect()
+    };
+    assert_eq!(
+        option_rows(&mut component),
+        ["→ 1. React", "2. Vue", "3. Svelte"],
+        "every option renders as a numbered row with the first highlighted"
+    );
+    component.handle_input("\x1b[B");
+    assert_eq!(
+        option_rows(&mut component),
+        ["1. React", "→ 2. Vue", "3. Svelte"],
+        "arrow-down moves the highlight to the second option"
+    );
+}
+
+#[test]
 fn ask_user_component_empty_questions_does_not_panic() {
     let request = QuestionRequest {
         request_id: "req1".into(),

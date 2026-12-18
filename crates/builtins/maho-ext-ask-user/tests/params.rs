@@ -18,13 +18,17 @@ fn codex_schema_requires_wait_flag_and_bounded_choices() {
 }
 
 #[test]
-fn claude_schema_requires_multi_select_but_not_options() {
+fn claude_schema_requires_options_and_multi_select() {
     let schema = claude_params();
     assert_eq!(schema["required"], json!(["questions", "waitForAnswer"]));
     assert_eq!(schema["properties"]["questions"]["maxItems"], 4);
     assert_eq!(
         schema["properties"]["questions"]["items"]["required"],
-        json!(["question", "header", "multiSelect"])
+        json!(["question", "header", "options", "multiSelect"])
+    );
+    assert_eq!(
+        schema["properties"]["questions"]["items"]["properties"]["options"]["minItems"],
+        2
     );
     assert_eq!(
         schema["properties"]["questions"]["items"]["properties"]["options"]["maxItems"],

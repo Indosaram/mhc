@@ -72,37 +72,30 @@ pub fn to_canonical(
             return Err("question must be non-empty".into());
         }
         let mut options = Vec::new();
-        if let Some(raw_options) = raw.get("options") {
-            let raw_options = raw_options.as_array().ok_or("options must be an array")?;
-            if raw_options.len() < 2 || raw_options.len() > max {
-                return Err(format!(
-                    "options must contain 2 to {max} items{}",
-                    if variant == AskUserVariant::Claude {
-                        " when present"
-                    } else {
-                        ""
-                    }
-                ));
+        let raw_options = raw
+            .get("options")
+            .ok_or_else(|| format!("options must contain 2 to {max} items"))?
+            .as_array()
+            .ok_or("options must be an array")?;
+        if raw_options.len() < 2 || raw_options.len() > max {
+            return Err(format!("options must contain 2 to {max} items"));
+        }
+        for option in raw_options {
+            if !option.is_object() {
+                return Err("each option must be an object".into());
             }
-            for option in raw_options {
-                if !option.is_object() {
-                    return Err("each option must be an object".into());
-                }
-                let label = text(option, "label");
-                if label.is_empty() {
-                    return Err("option label must be non-empty".into());
-                }
-                let description = text(option, "description");
-                if variant == AskUserVariant::Codex && description.is_empty() {
-                    return Err("option description is required".into());
-                }
-                options.push(QuestionOption {
-                    label,
-                    description: (!description.is_empty()).then_some(description),
-                });
+            let label = text(option, "label");
+            if label.is_empty() {
+                return Err("option label must be non-empty".into());
             }
-        } else if variant == AskUserVariant::Codex {
-            return Err("options must contain 2 to 3 items".into());
+            let description = text(option, "description");
+            if variant == AskUserVariant::Codex && description.is_empty() {
+                return Err("option description is required".into());
+            }
+            options.push(QuestionOption {
+                label,
+                description: (!description.is_empty()).then_some(description),
+            });
         }
         let id = if variant == AskUserVariant::Claude {
             format!("q{}", index + 1)

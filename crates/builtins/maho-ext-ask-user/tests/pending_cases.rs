@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 const MINUTE: u64 = 60_000;
 fn pending() -> PendingQuestion {
-    let request = to_canonical(AskUserVariant::Claude,&json!({"waitForAnswer":true,"questions":[{"header":"Approach","question":"Which?","multiSelect":false},{"header":"Library","question":"Which?","multiSelect":false}]}),"req-1".into(),Some(30*MINUTE)).expect("valid request");
+    let request = to_canonical(AskUserVariant::Claude,&json!({"waitForAnswer":true,"questions":[{"header":"Approach","question":"Which?","multiSelect":false,"options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]},{"header":"Library","question":"Which?","multiSelect":false,"options":[{"label":"C","description":"First"},{"label":"D","description":"Second"}]}]}),"req-1".into(),Some(30*MINUTE)).expect("valid request");
     PendingQuestion::new(request, 0, 30 * MINUTE, None)
 }
 fn answers() -> BTreeMap<String, QuestionAnswer> {
