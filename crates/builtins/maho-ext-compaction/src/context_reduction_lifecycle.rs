@@ -338,7 +338,13 @@ fn context_handler(
     if !live {
         return Ok(result);
     }
-    let managed = !policy.lane_owns_compaction && !policy.append_only_transcript && !native;
+    // `compaction.enabled: false` turns off every automatic summarizing compaction, this handoff
+    // included; the projection above still prunes, it just never pauses the turn to compact
+    // (oh-my-openagent#17047).
+    let managed = settings.enabled
+        && !policy.lane_owns_compaction
+        && !policy.append_only_transcript
+        && !native;
     if !managed {
         inner.pending = None;
         return Ok(result);

@@ -696,6 +696,56 @@ async fn does_not_trigger_proactive_compaction_when_resolved_user_settings_disab
     assert!(lock(&actions.applied).is_empty());
 }
 
+/// senpi test/compaction/hard-limit-emergency.test.ts: the context hook over a 2k window whose
+/// last tool result alone overflows it; returns how many summarizing compactions it requested.
+async fn hard_limit_context_compactions(enabled: bool) -> usize {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let settings = ResolvedCompactionSettings {
+        enabled,
+        tool_admission_enabled: false,
+        ..default_settings()
+    };
+    let actions = Arc::new(Actions::new(settings, 2_001, 2_000, Arc::clone(&order)));
+    let session = Arc::new(Session {
+        actions: Arc::clone(&actions),
+        branch: Vec::new(),
+    });
+    let registry = Arc::new(Registry::new(order, Vec::new()));
+    let model: Model = serde_json::from_value(serde_json::json!({"id":"claude-sonnet-4-5","name":"claude-sonnet-4-5","api":"anthropic-messages","provider":"anthropic","baseUrl":"https://api.anthropic.com","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":2000,"maxTokens":2000})).expect("small-window model");
+    let ctx = context(session, registry, Some(model));
+    let api = register(no_tools());
+    let user = |text: &str, timestamp: u64| serde_json::json!({"role":"user","content":[{"type":"text","text":text}],"timestamp":timestamp});
+    let messages: Vec<AgentMessage> = [
+        user("Run a command", 1),
+        serde_json::json!({"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"bash","arguments":{"command":"produce output"}}],"api":"anthropic-messages","provider":"anthropic","model":"claude-sonnet-4-5","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"toolUse","timestamp":2}),
+        serde_json::json!({"role":"toolResult","toolCallId":"call-1","toolName":"bash","content":[{"type":"text","text":"A".repeat(20_000)}],"isError":false,"timestamp":3}),
+        user("Continue from this result", 4),
+    ]
+    .into_iter()
+    .map(|message| serde_json::from_value::<AgentMessage>(message).expect("context message"))
+    .collect();
+    let event = ExtensionEvent::Context {
+        messages,
+        entry_ids: ContextEntryIds::default(),
+        source: ContextEventSource::Agent,
+    };
+
+    dispatch(&api, event, &ctx).await;
+
+    actions.compacts.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn context_hook_prunes_and_requests_compaction_when_hard_limit_context_overflows() {
+    assert_eq!(hard_limit_context_compactions(true).await, 1);
+}
+
+/// oh-my-openagent#17047: `compaction.enabled: false` also stops the context-reduction handoff.
+#[tokio::test]
+async fn context_hook_never_requests_compaction_when_compaction_is_disabled() {
+    assert_eq!(hard_limit_context_compactions(false).await, 0);
+}
+
 #[tokio::test]
 async fn synchronously_applies_compaction_via_apply_compaction_in_before_agent_start_when_above_threshold()
  {
