@@ -1,3 +1,4 @@
+pub mod apply_patch_paths;
 pub mod cache;
 pub mod constants;
 pub mod engine;

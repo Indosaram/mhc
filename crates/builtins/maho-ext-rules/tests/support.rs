@@ -119,3 +119,58 @@ fn read_paths_are_resolved_and_deduplicated() {
         vec![std::path::PathBuf::from("/workspace/file")]
     );
 }
+fn apply_patch_event(input: serde_json::Value) -> ToolResultEvent {
+    ToolResultEvent {
+        tool_name: "apply_patch".into(),
+        tool_call_id: "c".into(),
+        input,
+        content: vec![],
+        details: None,
+        is_error: false,
+        usage: None,
+    }
+}
+#[test]
+fn apply_patch_collects_added_updated_and_moved_targets_but_not_deleted() {
+    let patch = "*** Begin Patch\n*** Add File: src/new.rs\n+fn a() {}\n*** Update File: src/old.rs\n*** Move to: src/renamed.rs\n@@\n-a\n+b\n*** Delete File: src/gone.rs\n*** Update File: /abs/kept.rs\r\n@@\n-x\n+y\n*** Add File: src/new.rs\n+dup\n*** End Patch";
+    assert_eq!(
+        extract_tool_paths(
+            &apply_patch_event(serde_json::json!({ "input": patch })),
+            std::path::Path::new("/workspace")
+        ),
+        vec![
+            std::path::PathBuf::from("/workspace/src/new.rs"),
+            std::path::PathBuf::from("/workspace/src/renamed.rs"),
+            std::path::PathBuf::from("/abs/kept.rs"),
+        ]
+    );
+}
+#[test]
+fn apply_patch_move_after_another_header_does_not_rename_it() {
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n*** Delete File: b.rs\n*** Move to: c.rs\n*** End Patch";
+    assert_eq!(
+        extract_tool_paths(
+            &apply_patch_event(serde_json::json!({ "input": patch })),
+            std::path::Path::new("/workspace")
+        ),
+        vec![std::path::PathBuf::from("/workspace/a.rs")]
+    );
+}
+#[test]
+fn malformed_apply_patch_input_has_no_paths() {
+    for input in [
+        serde_json::json!({ "input": "not a patch at all\n*** Add File:   \n*** Move to: x.rs" }),
+        serde_json::json!({ "input": 42 }),
+        serde_json::json!("*** Add File: raw.rs"),
+        serde_json::Value::Null,
+    ] {
+        assert!(
+            extract_tool_paths(
+                &apply_patch_event(input.clone()),
+                std::path::Path::new("/workspace")
+            )
+            .is_empty(),
+            "{input}"
+        );
+    }
+}
