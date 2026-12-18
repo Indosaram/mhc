@@ -2085,6 +2085,7 @@ fn build_params(
         params.insert("fallbacks".into(), mapped);
     }
 
+    crate::api::anthropic_cache_breakpoints::cap_cache_breakpoints(&mut params);
     Ok(params)
 }
 

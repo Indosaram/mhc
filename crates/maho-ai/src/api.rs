@@ -1,6 +1,7 @@
 //! Module directory for senpi packages/ai/src/api/.
 // ported by todo 10
 
+pub mod anthropic_cache_breakpoints;
 pub mod anthropic_messages;
 pub mod anthropic_messages_lazy;
 pub mod anthropic_request_shape_log;
