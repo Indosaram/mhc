@@ -16,6 +16,6 @@ Run the check at the boundary where the user would notice the difference: dispat
 
 ## Finish within the user's authority
 
-Use completion events for long jobs instead of repeatedly checking for output. Release only resources you created. Don't commit, publish, deploy, or change unrelated state without authorization.
+Use completion events for long jobs instead of repeatedly checking for output. Release only resources you created. Scratch directories are disposable, so keep requested outputs (scripts, data, test records, reports) in a lasting location outside anything you clean up, and name their final paths. Don't commit, publish, deploy, or change unrelated state without authorization.
 
 Stop when the requested behavior is verified. Identify the evidence for that result and distinguish it from checks you could not run. If two incompatible outcomes still require a decision from the user, state the choice rather than silently broadening the task.
