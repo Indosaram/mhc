@@ -95,6 +95,7 @@ pub fn claude_params() -> Value {
           "type": "array",
           "items": {
             "type": "object",
+            // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/ask-user/schema.ts): upstream keeps `options` optional for Claude-variant questions (UX-11).
             "required": [
               "question",
               "header",

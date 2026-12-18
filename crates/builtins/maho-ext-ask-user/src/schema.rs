@@ -72,6 +72,7 @@ pub fn to_canonical(
             return Err("question must be non-empty".into());
         }
         let mut options = Vec::new();
+        // SAFETY-DIVERGENCE(packages/coding-agent/src/core/extensions/builtin/ask-user/schema.ts): upstream LIMITS.claude.optionsRequired is false and omitted options yield a question with no choices; mhc requires 2-4 options for both variants (UX-11).
         let raw_options = raw
             .get("options")
             .ok_or_else(|| format!("options must contain 2 to {max} items"))?

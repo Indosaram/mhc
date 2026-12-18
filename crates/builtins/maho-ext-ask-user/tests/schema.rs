@@ -71,7 +71,7 @@ fn claude_rejects_missing_or_short_options() {
     )
     .unwrap_err();
     assert_eq!(absent, "options must contain 2 to 4 items");
-    let mut empty = question;
+    let mut empty = question.clone();
     empty["options"] = json!([]);
     let empty = to_canonical(
         AskUserVariant::Claude,
@@ -81,6 +81,30 @@ fn claude_rejects_missing_or_short_options() {
     )
     .unwrap_err();
     assert_eq!(empty, "options must contain 2 to 4 items");
+    let mut null_options = question.clone();
+    null_options["options"] = json!(null);
+    assert_eq!(
+        to_canonical(
+            AskUserVariant::Claude,
+            &json!({"waitForAnswer":true,"questions":[null_options]}),
+            "r".into(),
+            None,
+        )
+        .unwrap_err(),
+        "options must be an array"
+    );
+    let mut wrong_type = question;
+    wrong_type["options"] = json!("React");
+    assert_eq!(
+        to_canonical(
+            AskUserVariant::Claude,
+            &json!({"waitForAnswer":true,"questions":[wrong_type]}),
+            "r".into(),
+            None,
+        )
+        .unwrap_err(),
+        "options must be an array"
+    );
 }
 #[test]
 fn codex_ids_options_and_multiselect() {
@@ -118,14 +142,15 @@ fn option_bounds_and_empty_headers_follow_upstream() {
     for count in [1, 5] {
         let mut q = question.clone();
         q["options"] = json!(vec![json!({"label":"A","description":"Choice"}); count]);
-        assert!(
+        assert_eq!(
             to_canonical(
                 AskUserVariant::Claude,
                 &json!({"waitForAnswer":true,"questions":[q]}),
                 "r".into(),
                 None
             )
-            .is_err()
+            .unwrap_err(),
+            "options must contain 2 to 4 items"
         );
     }
     let mut q = question;
