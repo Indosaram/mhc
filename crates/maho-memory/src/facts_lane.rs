@@ -190,6 +190,7 @@ impl ProcessModel {
             output: self.work_dir.join("reply.jsonl"),
             wrapper,
             extra_rules: None,
+            without_repository_credentials: false,
         })
     }
 }

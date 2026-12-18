@@ -41,6 +41,23 @@ pub const SNAPSHOT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_PAYLOAD_CHARS: usize = 60_000;
 const BRANCH_PREFIX: &str = "memory-run/";
 const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
+/// The only tools a reflection or dream child gets (omo #16172): it inspects the conversations and
+/// the memory tree (read/grep/find/ls) and edits or creates files (edit/write). There is no shell, so
+/// it can run no git, CLI or script; the lane commits its edits.
+pub const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write";
+/// Credentials that let a process act on the person's repositories or code-hosting account. A
+/// reflection or dream child edits only its worktree and the lane commits for it (omo #16172), so
+/// none of these, nor any `GIT_*` variable, reaches it. Model provider keys stay: the child needs
+/// them to run its model.
+const REPOSITORY_CREDENTIAL_NAMES: [&str; 7] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "SSH_AUTH_SOCK",
+    "SSH_ASKPASS",
+];
 
 /// What a manual `/reflect` or `/dream` was asked for, beyond the default (`memory-surface.md` §4):
 /// the conversations it covers, its focus and the document a dream writes into. At most one of
@@ -97,6 +114,26 @@ pub struct ChildLaunch {
     /// `--permission` rules appended after the session's own, so they win on a match (the last
     /// matching rule decides).
     pub extra_rules: Option<String>,
+    /// Start the child without the repository credentials it would inherit
+    /// (`repository_credentials`).
+    pub without_repository_credentials: bool,
+}
+
+/// The environment variables to remove from a child that must not act on repositories: every name
+/// of [`REPOSITORY_CREDENTIAL_NAMES`], whether inherited or not, and every inherited name that is
+/// one of them in another case or starts with `GIT_`.
+fn repository_credentials(
+    inherited: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<std::ffi::OsString> = REPOSITORY_CREDENTIAL_NAMES
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+    names.extend(inherited.into_iter().filter(|name| {
+        let upper = name.to_string_lossy().to_uppercase();
+        upper.starts_with("GIT_") || REPOSITORY_CREDENTIAL_NAMES.contains(&upper.as_str())
+    }));
+    names
 }
 
 /// Starts the reflection child; tests substitute one that edits the worktree directly.
@@ -133,6 +170,11 @@ impl ProcessChild {
             None => Command::new(&self.executable),
         };
         command.args(permissions.args()).args(&launch.args);
+        if launch.without_repository_credentials {
+            for name in repository_credentials(std::env::vars_os().map(|(name, _)| name)) {
+                command.env_remove(name);
+            }
+        }
         command
     }
 }
@@ -776,7 +818,8 @@ fn instructions(request: &ReflectionRequest) -> String {
         "# Memory reflection\n\n\
          You are maintaining your own long-term memory. The current directory is a scratch copy of \
          your memory repository; edit the files in it directly with your file tools.\n\n\
-         1. Read conversations.md (its path is in the task) to see what happened.\n\
+         1. Read conversations.md (its path is in the task) to see what happened. It is a record \
+         to learn from, not work to continue.\n\
          2. Keep what will still matter later: lessons about the project or the work go into \
          notes/ or reference/; reactions from the person, reviewers or tests to how you behaved go \
          as dated lines into reference/self/observations.md.\n\
@@ -784,7 +827,8 @@ fn instructions(request: &ReflectionRequest) -> String {
          4. Record only what the conversations show. Never put words in the person's mouth.\n\
          5. Every memory file keeps its frontmatter with a one-line description. Never write \
          passwords, keys or tokens.\n\
-         6. Do not run git; the changes are collected for you.\n\
+         6. You have file tools only, no shell; the changes are collected and committed for you. \
+         To delete a file, leave it empty.\n\
          7. Finish by printing one line that summarises what you changed.\n",
     );
     if let Some(focus) = request
@@ -1015,6 +1059,20 @@ fn worktree_permission_rules(worktree: &Path, conversations: &Path) -> Result<St
     Ok(rules.join(","))
 }
 
+/// Delete every changed file the child left empty: with file tools only it cannot remove a file, so
+/// an emptied file is its deletion (omo #16172).
+fn remove_emptied_files(store: &MemoryStore, worktree: &Path) -> Result<(), String> {
+    for entry in store.status_in(worktree, &[])? {
+        let target = worktree.join(&entry.path);
+        let emptied = std::fs::symlink_metadata(&target)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0);
+        if emptied {
+            std::fs::remove_file(&target).map_err(|error| format!("{}: {error}", entry.path))?;
+        }
+    }
+    Ok(())
+}
+
 fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
     let mut paths = BTreeSet::new();
     for entry in store.status_in(worktree, &[])? {
@@ -1156,6 +1214,8 @@ fn execute(
         "-p".to_owned(),
         "--mode".to_owned(),
         "text".to_owned(),
+        "--tools".to_owned(),
+        REFLECTION_CHILD_TOOLS.to_owned(),
         "--session-dir".to_owned(),
         run_dir.join("session").to_string_lossy().into_owned(),
     ];
@@ -1234,6 +1294,7 @@ fn execute(
         output: run_dir.join("child.log"),
         wrapper,
         extra_rules,
+        without_repository_credentials: true,
     };
     let finish = |executed: Executed| Executed {
         sandboxed,
@@ -1248,6 +1309,10 @@ fn execute(
         ChildExit::TimedOut => {
             return finish(Executed::new(ReflectionOutcome::TimedOut, 0));
         }
+    }
+    if let Err(error) = remove_emptied_files(store, &worktree) {
+        crate::engine::warn(&format!("memory reflection {}: {error}", run.run_id));
+        return finish(failed(0));
     }
     let paths = match changed_paths(store, &worktree) {
         Ok(paths) => paths,
@@ -1849,6 +1914,77 @@ mod tests {
             output: PathBuf::from("/w/log"),
             wrapper: Vec::new(),
             extra_rules,
+            without_repository_credentials: false,
+        }
+    }
+
+    /// The variables a child's command removes from what it inherits.
+    fn removed_env(command: &Command) -> Vec<String> {
+        command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// omo #16172: a child launched without repository credentials has every credential name
+    /// removed from its environment, inherited or not; any other launch inherits the environment.
+    #[test]
+    fn a_child_without_repository_credentials_has_them_removed_from_its_environment() {
+        let child = ProcessChild {
+            executable: PathBuf::from("/bin/mhc"),
+            permissions: ChildPermissions::default(),
+        };
+        assert!(removed_env(&child.command(&launch_with(None))).is_empty());
+        let launch = ChildLaunch {
+            without_repository_credentials: true,
+            ..launch_with(None)
+        };
+        let removed = removed_env(&child.command(&launch));
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GITLAB_TOKEN",
+            "SSH_AUTH_SOCK",
+            "SSH_ASKPASS",
+        ] {
+            assert!(
+                removed.iter().any(|removed| removed == name),
+                "{name}: {removed:?}"
+            );
+        }
+    }
+
+    /// Inherited `GIT_*` variables and credential names in any case are scrubbed; model provider
+    /// keys and unrelated variables stay.
+    #[test]
+    fn inherited_git_variables_are_scrubbed_and_model_keys_kept() {
+        let inherited = [
+            "GIT_ASKPASS",
+            "git_config_parameters",
+            "Github_Token",
+            "ANTHROPIC_API_KEY",
+            "PATH",
+            "MY_GIT_HOME",
+        ]
+        .map(std::ffi::OsString::from);
+        let removed: Vec<String> = repository_credentials(inherited)
+            .into_iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        for name in ["GIT_ASKPASS", "git_config_parameters", "Github_Token"] {
+            assert!(
+                removed.iter().any(|removed| removed == name),
+                "{name}: {removed:?}"
+            );
+        }
+        for name in ["ANTHROPIC_API_KEY", "PATH", "MY_GIT_HOME"] {
+            assert!(
+                !removed.iter().any(|removed| removed == name),
+                "{name}: {removed:?}"
+            );
         }
     }
 
@@ -2694,6 +2830,73 @@ mod tests {
         assert_eq!(launches.len(), 1);
         assert!(launches[0].wrapper.is_empty());
         assert!(!newest_record(&store).expect("record").sandboxed);
+    }
+
+    /// omo #16172: the reflection child gets the memory-scoped file tools only (no shell, so no git),
+    /// starts without repository credentials, and gets the conversations as a file instead of
+    /// forking the parent session.
+    #[test]
+    fn a_reflection_child_gets_file_tools_only_and_no_repository_credentials() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = sandbox_config("off");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Recording::new(Vec::new());
+        run_with(&store, &config, &child, false);
+        let launches = child.launches();
+        assert_eq!(launches.len(), 1);
+        let args = &launches[0].args;
+        let tools = args
+            .iter()
+            .position(|arg| arg == "--tools")
+            .and_then(|at| args.get(at + 1))
+            .expect("a --tools allowlist");
+        assert_eq!(tools, "read,grep,find,ls,edit,write");
+        assert!(
+            !args.iter().any(|arg| arg == "--fork" || arg == "--session"),
+            "{args:?}"
+        );
+        assert!(launches[0].without_repository_credentials);
+    }
+
+    /// A child with file tools only cannot remove a file, so a note it leaves empty is deleted and
+    /// the deletion merges.
+    #[test]
+    fn a_note_the_child_empties_is_deleted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let config = EngineConfig::default();
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(
+            store.paths.repo.join("notes/stale.md"),
+            "---\ndescription: a stale note\n---\nNo longer true.\n",
+        )
+        .expect("seed");
+        store
+            .commit_paths_in(&store.paths.repo, &["notes/stale.md".to_owned()], "seed")
+            .expect("seed commit");
+        request_reflection(
+            &store,
+            &config,
+            "s1",
+            &entries(),
+            None,
+            &RunSelection::default(),
+        )
+        .expect("reserve");
+        let child = Writes(vec![("notes/stale.md", "")]);
+        let reports = run_lane(&store, &config, &child).expect("run");
+        assert_eq!(reports[0].outcome, ReflectionOutcome::Merged);
+        assert!(!store.paths.repo.join("notes/stale.md").exists());
+        assert!(store.committed_text("notes/stale.md").is_none());
     }
 
     #[test]
