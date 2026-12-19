@@ -30,6 +30,8 @@ pub struct GrepOptions {
     pub line_start: Option<u32>,
     pub line_end: Option<u32>,
     pub pcre2: Option<bool>,
+    /// Search only candidates whose display path sorts (bytes) after this walk position.
+    pub resume_after: Option<String>,
 }
 
 impl GrepOptions {
@@ -79,10 +81,12 @@ pub struct GrepResult {
     pub file_counts: Vec<GrepFileCount>,
     pub counts: GrepCounts,
     pub files_searched: u32,
+    /// Candidates in the whole ordered walk; None when the walk did not finish.
+    pub files_total: Option<u32>,
+    /// Display path of the last covered candidate when the walk stopped early.
+    pub resume_after: Option<String>,
     pub limit_reached: bool,
     pub per_file_limit_reached: bool,
-    pub skipped_oversized: u32,
-    pub prefix_searched: u32,
     pub skipped_binary: u32,
     pub missing_paths: Vec<String>,
     pub warnings: Vec<GrepWarning>,
@@ -104,10 +108,10 @@ impl GrepResult {
                 exact: true,
             },
             files_searched: 0,
+            files_total: None,
+            resume_after: None,
             limit_reached: false,
             per_file_limit_reached: false,
-            skipped_oversized: 0,
-            prefix_searched: 0,
             skipped_binary: 0,
             missing_paths: Vec::new(),
             warnings: Vec::new(),

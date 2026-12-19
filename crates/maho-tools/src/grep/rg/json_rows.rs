@@ -49,7 +49,6 @@ pub fn collect_segment_rows<'a>(
     output: &[u8],
     segment: &[&'a Candidate],
     request: &GrepEngineRequest,
-    oversized: bool,
 ) -> Result<SegmentRows<'a>, GrepEngineError> {
     let first = segment[0];
     let by_path: BTreeMap<&Path, &'a Candidate> = segment
@@ -67,14 +66,10 @@ pub fn collect_segment_rows<'a>(
             continue;
         }
         let data = &event["data"];
-        let candidate = if oversized {
-            first
-        } else {
-            let path = super::enumerate::resolve(&first.root.cwd, &decode(&data["path"])?);
-            *by_path.get(path.as_path()).ok_or_else(|| {
-                malformed("Error: ripgrep searched a file outside the ordered segment")
-            })?
-        };
+        let path = super::enumerate::resolve(&first.root.cwd, &decode(&data["path"])?);
+        let candidate = *by_path.get(path.as_path()).ok_or_else(|| {
+            malformed("Error: ripgrep searched a file outside the ordered segment")
+        })?;
         match kind {
             "begin" => {
                 collected.files.insert(

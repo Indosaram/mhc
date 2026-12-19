@@ -1,7 +1,6 @@
 use super::{
     argv::{argv_budget, argv_cost, pack_argv, platform, room_after},
     paths::{path_order, relative_path},
-    prefix_pass::MAX_FILE_BYTES,
     process::{check, run},
 };
 use crate::{definition::AbortSignal, grep::engine::*};
@@ -189,12 +188,6 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    // rg ignores --max-filesize for explicit file roots (the facade's second phase).
-    // Oversized roots must be classified solely by the bounded prefix pass.
-    let scanned: Vec<&Arc<Root>> = roots
-        .iter()
-        .filter(|root| candidates.get(&root.path).map_or(0, |c| c.size) <= MAX_FILE_BYTES as u64)
-        .collect();
     // Explicit files share one scan per batch; a directory root keeps its own anchored walk.
     let mut nul_scan: Vec<String> = [
         "-a",
@@ -204,15 +197,14 @@ pub async fn enumerate_candidates(
         "path",
         "--encoding",
         "none",
-        "--max-filesize",
+        "--no-mmap",
     ]
     .map(str::to_owned)
     .to_vec();
-    nul_scan.push(MAX_FILE_BYTES.to_string());
     nul_scan.extend(walk.iter().cloned());
     nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
     let room = room_after(&nul_scan, budget, platform);
-    let files: Vec<&Arc<Root>> = scanned.iter().copied().filter(|root| root.file).collect();
+    let files: Vec<&Arc<Root>> = roots.iter().filter(|root| root.file).collect();
     let mut scans: Vec<(PathBuf, Vec<String>)> = pack_argv(
         files,
         |root| argv_cost(&root.path.to_string_lossy(), platform),
@@ -229,7 +221,7 @@ pub async fn enumerate_candidates(
         )
     })
     .collect();
-    scans.extend(scanned.iter().filter(|root| !root.file).map(|root| {
+    scans.extend(roots.iter().filter(|root| !root.file).map(|root| {
         (
             root.cwd.clone(),
             vec![root.path.to_string_lossy().into_owned()],

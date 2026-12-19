@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use maho_tools::definition::ToolResult;
-use maho_tools::grep::format::display_path;
+use maho_tools::grep::format::{display_path, incomplete_headline};
 use maho_tui::components::text::Text;
 use serde_json::Value;
 
@@ -121,8 +121,11 @@ fn no_match_text(details: &Value) -> String {
             "No more results (skip={})",
             details.get("skip").and_then(Value::as_u64).unwrap_or(0)
         ),
-        Some("partial") => String::from("No matches found in searched portion"),
-        _ => String::from("No matches found"),
+        Some("partial") => String::from("0 matches in the files searched so far."),
+        _ => match details.get("resumedAfter").and_then(Value::as_str) {
+            Some(cursor) => format!("No matches found after {}", Value::from(cursor)),
+            None => String::from("No matches found"),
+        },
     }
 }
 
@@ -200,7 +203,10 @@ fn format_grouped_result(
     theme: &Theme,
     cwd: &str,
 ) -> String {
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = incomplete_headline(details)
+        .map(|headline| theme.fg(ThemeColor::Warning, &headline))
+        .into_iter()
+        .collect();
     let groups = groups_from_details(details);
     if groups.is_empty() {
         lines.push(theme.fg(ThemeColor::ToolOutput, &no_match_text(details)));
@@ -338,5 +344,57 @@ impl ToolRenderers for GrepRenderers {
     ) -> Option<RenderedComponent> {
         let text = format_grep_result(result, options, theme, context.show_images, context.cwd);
         Some(Rc::new(RefCell::new(Text::with_padding(text, 0, 0))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::ColorMode;
+    use serde_json::json;
+
+    fn theme() -> Theme {
+        Theme::builtin("dark", ColorMode::Truecolor).expect("builtin dark theme")
+    }
+
+    fn details(status: &str, resume: Option<&str>, resumed_after: Option<&str>) -> Value {
+        json!({
+            "version": 1, "engine": "native", "status": status, "complete": status != "partial",
+            "resume": resume, "resumedAfter": resumed_after, "timeoutMs": 30000,
+            "cwd": "/tmp/project", "paths": ["/tmp/project"], "matches": [], "fileMatches": [],
+            "matchCount": 0, "fileCount": 0, "skip": 0, "nextSkip": null,
+            "scan": {"timedOut": status == "partial", "filesSearched": 398, "filesTotal": 1533, "resumeAfter": resume}
+        })
+    }
+
+    #[test]
+    fn incomplete_search_leads_with_incomplete_never_a_no_match_headline() {
+        // senpi#7252/#8031: the renderer shows the same first line the model receives.
+        let rendered = format_grouped_result(
+            &details("partial", Some("logs/0398.jsonl"), None),
+            ToolRenderResultOptions::default(),
+            &theme(),
+            "/tmp/project",
+        );
+        let first = rendered.lines().next().unwrap_or_default();
+        assert!(first.contains(
+            "INCOMPLETE (timed out after 30000 ms): searched 398 of 1533 candidate files; continue with resume: \"logs/0398.jsonl\"."
+        ));
+        assert!(rendered.contains("0 matches in the files searched so far."));
+        assert!(!rendered.contains("No matches"));
+    }
+
+    #[test]
+    fn resumed_complete_search_names_its_cursor() {
+        let resumed = details("noMatch", None, Some("0080.txt"));
+        assert_eq!(
+            no_match_text(&resumed),
+            "No matches found after \"0080.txt\""
+        );
+        assert_eq!(
+            no_match_text(&details("noMatch", None, None)),
+            "No matches found"
+        );
+        assert_eq!(incomplete_headline(&resumed), None);
     }
 }

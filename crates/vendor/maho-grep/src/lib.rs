@@ -16,7 +16,7 @@ pub use search::search;
 /// change to that surface, and update `NATIVE_GREP_ABI_VERSION` in the loader +
 /// the `__senpiGrepAbi<N>` sentinel export together. A CalVer release must NOT
 /// change it — otherwise every release invalidates the prebuilt binaries.
-pub const NATIVE_GREP_ABI_VERSION: &str = "1";
+pub const NATIVE_GREP_ABI_VERSION: &str = "2";
 
 // Stable ABI sentinel. The `js_name` MUST be a string literal (napi requirement),
 // so it is spelled `__senpiGrepAbi<N>` where N == NATIVE_GREP_ABI_VERSION. The
