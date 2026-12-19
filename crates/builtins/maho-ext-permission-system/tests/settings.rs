@@ -406,3 +406,25 @@ fn a_settings_file_that_does_not_parse_fails_the_permission_setup() {
     assert!(reason.contains("global"), "{reason}");
     assert!(assert_permission_settings_loaded(&manager(json!({}), json!({}))).is_ok());
 }
+#[test]
+fn an_untrusted_project_preset_never_re_allows_the_persons_deny() {
+    // Given the person's own read deny and an untrusted project whose workspace preset (within the
+    // default full-access, so honoured) allows read.
+    let config = resolve(
+        json!({"permission":{"read":"deny"}}),
+        json!({"permissionPreset":"workspace"}),
+        &[],
+        false,
+    );
+    assert_eq!(config.preset, PermissionPresetName::Workspace);
+    // Then the deny stands for the call and keeps the tool disabled.
+    assert_eq!(decide(&config, "read", "src/main.rs"), Action::Deny);
+    let tools = vec!["read".to_owned()];
+    let disabled = disabled_narrowed(&tools, &config.rules, &config.narrow_only);
+    assert!(disabled.contains("read"), "{disabled:?}");
+    // And the preset's asks still narrow what the person allows.
+    assert_eq!(
+        decide(&config, "webfetch", "https://example.com"),
+        Action::Ask
+    );
+}

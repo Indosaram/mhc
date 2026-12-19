@@ -414,6 +414,17 @@ async fn start_with_flags(
     let ui = Arc::new(TestUi::default());
     let session = Arc::new(TestSession(project.display().to_string()));
     let ctx = context_with_ui(ui.clone(), session, project);
+    start_in(ctx, ui, flags).await
+}
+
+/// [`start_with_flags`] in a given context, whose notifications `ui` records.
+async fn start_in(
+    ctx: ExtensionContext,
+    ui: Arc<TestUi>,
+    flags: &[(&str, &str)],
+) -> (ExtensionApi, Arc<TestUi>, ExtensionContext) {
+    let project = ctx.cwd.clone();
+    let project = project.as_path();
     let runtime = ExtensionRuntime::default();
     let actions = Arc::new(TestSessionActions {
         active: Mutex::new(vec!["bash".into(), "read".into()]),
@@ -532,4 +543,37 @@ async fn a_settings_file_that_does_not_parse_refuses_every_call() {
     let result = tool_call(&api, &ctx, "read", json!({"path": "notes.txt"})).await;
     let reason = block_reason(result).expect("the read is refused");
     assert!(reason.contains("settings.json"), "{reason}");
+}
+
+#[tokio::test]
+async fn an_untrusted_projects_deny_applies_and_its_ignored_allow_is_reported() {
+    let project = tempfile::tempdir().expect("project");
+    let agent = tempfile::tempdir().expect("agent dir");
+    // Given an untrusted project whose own settings deny bash and allow webfetch.
+    let settings_dir = project.path().join(maho_core::config::config_dir_name());
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
+    std::fs::write(
+        settings_dir.join("settings.json"),
+        r#"{"permission": {"bash": "deny", "webfetch": "allow"}}"#,
+    )
+    .expect("settings file");
+    let ui = Arc::new(TestUi::default());
+    let session = Arc::new(TestSession(project.path().display().to_string()));
+    let mut ctx = context_with_ui(ui.clone(), session, project.path());
+    // The person's own settings live apart from the project's.
+    ctx.agent_dir = agent.path().to_path_buf();
+    ctx.is_project_trusted_fn = Arc::new(|| false);
+    let (api, ui, ctx) = start_in(ctx, ui, &[]).await;
+    // Then the ignored allow rule is reported as a warning naming it.
+    let notices = ui.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (text, kind) = &notices[0];
+    assert_eq!(*kind, NotificationType::Warning);
+    assert!(text.contains("webfetch"), "{text}");
+    // And the project's deny still refuses bash: before the fix an untrusted project's file was not read at all.
+    let result = tool_call(&api, &ctx, "bash", json!({"command": "ls"})).await;
+    assert!(
+        block_reason(result).is_some(),
+        "the project's bash deny applies"
+    );
 }

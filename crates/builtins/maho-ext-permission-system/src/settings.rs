@@ -53,8 +53,8 @@ fn permission_rules(settings: &Map<String, Value>, home: &str) -> Result<Ruleset
 pub struct ResolvedPermissionConfig {
     pub rules: Ruleset,
     pub preset: PermissionPresetName,
-    /// senpi#8333 `narrowOnly`: the untrusted project's own rules in `rules`, which apply only where they are
-    /// stricter than the person's own layers before them (empty for a trusted project).
+    /// senpi#8333 `narrowOnly`: the untrusted project's honoured preset and own rules in `rules`, which apply only
+    /// where they are stricter than the person's own layers before them (empty for a trusted project).
     pub narrow_only: Range<usize>,
     /// The project preset and allow rules ignored because the project is not trusted (senpi#8324, senpi#8333),
     /// shown as a warning.
@@ -97,15 +97,18 @@ pub fn resolve_permission_config(
         settings_preset(project, "project")?,
         global_preset,
     );
+    // An untrusted project's honoured preset narrows like its rules: senpi's decision lets a person's own rules
+    // outrank preset rules (decide-target.ts `isPresetRule`), so a project `workspace` cannot re-allow a person's deny.
+    let project_start = rules.len();
     rules.extend(project_preset.map(rules_for_preset).unwrap_or_default());
     let (project_rules, rules_notice) =
         honoured_project_rules(project_trusted, permission_rules(project, home)?);
+    rules.extend(project_rules);
     let narrow_only = if project_trusted {
         rules.len()..rules.len()
     } else {
-        rules.len()..rules.len() + project_rules.len()
+        project_start..rules.len()
     };
-    rules.extend(project_rules);
     if let Some(preset) = preset {
         rules.extend(rules_for_preset(preset));
     }
