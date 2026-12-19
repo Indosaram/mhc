@@ -573,6 +573,7 @@ impl Extension for UlwLoopExtension {
         if off() {
             return;
         }
+        crate::evidence::register(api);
         let lifecycle: Arc<dyn LifecycleApi> = Arc::new(api.lifecycle());
         let sender = crate::sender(api);
 
