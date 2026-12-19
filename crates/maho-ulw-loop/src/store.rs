@@ -441,6 +441,7 @@ pub fn publish(
         .collect();
     ledger.extend(entries.iter().cloned());
     materialize(paths, &plan, &ledger)?;
+    crate::evidence_ignore::ensure_evidence_ignored_or_warn(&paths.repo_root);
     Ok((plan, entries))
 }
 

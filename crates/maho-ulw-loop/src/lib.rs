@@ -11,6 +11,7 @@ pub mod cli;
 pub mod commands;
 pub mod driver;
 pub mod error;
+pub mod evidence_ignore;
 pub mod gate;
 pub mod handoff;
 pub mod model;
