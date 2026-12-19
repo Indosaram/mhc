@@ -12820,47 +12820,14 @@ impl AgentSession {
             branch.pop();
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
-        // Twin of `maho_ext_compaction::resume_slice::plan_resume_slice` (maho-core cannot depend
-        // on that crate): the cut targets and the charged fit below change together with it.
         let keep_budget = model.context_window.saturating_sub(overhead);
-        if keep_budget < 1_024 {
-            return Ok(for_guard(measured));
-        }
-        // The cut targets are per-message estimates, so the budget in charged tokens is converted.
-        let to_estimate = |tokens: u64| (tokens as f64 / token_scale).floor() as u64;
-        let min_target = to_estimate(1_024).max(1);
-        let mut target = to_estimate(keep_budget);
-        let mut last_cut = None;
-        let mut slice = None;
-        while target >= min_target {
-            let cut = crate::compaction::compaction::find_cut_point(
-                &entries,
-                start,
-                entries.len(),
-                target as i64,
-            )
-            .first_kept_entry_index;
-            if last_cut != Some(cut) {
-                last_cut = Some(cut);
-                slice = fit(&mut entries, cut);
-                if slice.is_some() {
-                    break;
-                }
-            }
-            target /= 2;
-        }
-        // `find_cut_point` keeps the entry that crosses its budget, so halving the budget never
-        // drops one oldest turn larger than the window (senpi#3447): the earliest user turn whose
-        // slice fits is the fallback.
-        let slice = slice.or_else(|| {
-            let user_turns =
-                crate::compaction::resume_slice::resume_slice_user_turns(&entries, start);
-            crate::compaction::resume_slice::plan_at_earliest_fitting_user_turn(
-                &user_turns,
-                |cut| fit(&mut entries, cut),
-            )
-        });
-        let Some((cut, id, after)) = slice else {
+        let Some((cut, id, after)) = crate::compaction::resume_slice::plan_resume_slice_with(
+            &mut entries,
+            start,
+            keep_budget as f64,
+            token_scale,
+            fit,
+        ) else {
             return Ok(for_guard(measured));
         };
         let id = id.as_str();
