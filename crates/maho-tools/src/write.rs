@@ -10,13 +10,13 @@ use crate::filesystem_policy::{FilesystemPolicyChecker, canonicalize_filesystem_
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
 use crate::machine::{ToolMachine, default_tool_machine};
 use crate::write_core::{CoreWriteToolOptions, create_core_write_tool_definition};
-use maho_machine_ops::{FILESYSTEM_ANSWER_DEADLINE_MS, open_answered_ms};
+use maho_machine_ops::{FILESYSTEM_ANSWER_DEADLINE_MS, OpErrorCode, open_tool_file_ms};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 
-/// The file's content before the write. A filesystem that does not answer fails the write now instead of again on
-/// the write itself (senpi#6736).
+/// The file's content before the write, read through the identity guard. A refused identity file and a filesystem
+/// that does not answer both fail the write now instead of again on the write itself (senpi#6736, senpi#7528).
 pub async fn read_local_write_baseline(path: &Path) -> Result<WriteBaseline, ToolError> {
     read_write_baseline_within(path, FILESYSTEM_ANSWER_DEADLINE_MS).await
 }
@@ -27,9 +27,11 @@ async fn read_write_baseline_within(
 ) -> Result<WriteBaseline, ToolError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
-    let mut file = match open_answered_ms(path, &options, None, deadline_ms).await {
+    let mut file = match open_tool_file_ms(path, &options, None, deadline_ms).await {
         Ok(file) => file,
-        Err(error) if error.is_filesystem_not_answering() => {
+        Err(error)
+            if error.is_filesystem_not_answering() || error.code == OpErrorCode::PolicyDenied =>
+        {
             return Err(tool_error_from_machine(error));
         }
         Err(error) if machine_error_fs_code(&error) == "ENOENT" => {

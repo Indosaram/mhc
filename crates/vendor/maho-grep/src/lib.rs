@@ -8,7 +8,7 @@ pub use cancel::CancelToken;
 pub use options::{
     GrepCounts, GrepError, GrepFileCount, GrepMatch, GrepMode, GrepOptions, GrepResult, GrepWarning,
 };
-pub use search::search;
+pub use search::{search, search_guarded};
 
 /// Native ABI version. This is INTENTIONALLY decoupled from the package/CalVer
 /// version: it identifies the shape of the native surface (exports + signatures)

@@ -3,6 +3,8 @@ use super::harness::{Fixture, INSIDE_TEXT, READ_LIMIT, SECRET_TEXT, write_oversi
 use maho_machine_ops::FileOps;
 #[cfg(unix)]
 use maho_machine_ops::files::local_files::LocalFileOps;
+#[cfg(unix)]
+use maho_machine_ops::with_device_identity_directory;
 use maho_machine_ops::{
     EditRequest, EntryType, GlobRequest, GrepRequest, ListRequest, MachineOpError, OpContext,
     OpErrorCode, PolicyDecision, PolicyHooks, ReadRequest, StatRequest, WriteRequest,
@@ -965,4 +967,199 @@ async fn files_edit_whose_open_the_filesystem_holds_fails_naming_the_path() {
     meet_held_open(&fifo, true).await;
 
     assert_not_answering(&outcome.expect_err("a held open fails the edit"), &fifo);
+}
+
+#[cfg(unix)]
+const IDENTITY_TEXT: &str = "{\"kind\":\"device\",\"v\":1}\n";
+
+/// A device-service state directory inside the fixture root, holding its identity file (senpi#7528).
+#[cfg(unix)]
+async fn identity_service(f: &Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
+    let service = f.root.join("svc");
+    tokio::fs::create_dir_all(&service)
+        .await
+        .expect("mkdir svc");
+    let identity = service.join("device-identity.json");
+    tokio::fs::write(&identity, IDENTITY_TEXT)
+        .await
+        .expect("write identity");
+    (service, identity)
+}
+
+#[cfg(unix)]
+fn assert_identity_refused(
+    outcome: Result<impl std::fmt::Debug, MachineOpError>,
+    name: &std::path::Path,
+) {
+    let error = outcome.expect_err("a protected identity is refused");
+    assert_eq!(op_error_code(&error), OpErrorCode::PolicyDenied, "{error}");
+    assert_eq!(
+        error.message,
+        format!("IDENTITY_FILE_REFUSED {}", name.display())
+    );
+}
+
+#[cfg(unix)]
+fn read_request(path: &str) -> ReadRequest {
+    ReadRequest {
+        path: path.to_owned(),
+        offset: None,
+        limit_bytes: None,
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_refuse_a_protected_identity_and_its_aliases() {
+    let f = Fixture::create(false).await;
+    let (service, identity) = identity_service(&f).await;
+    std::fs::hard_link(&identity, f.root.join("alias.txt")).expect("hard link");
+    tokio::fs::symlink(&identity, f.root.join("link.json"))
+        .await
+        .expect("symlink");
+    let rotation = service.join("device-identity.json.bak");
+    tokio::fs::write(&rotation, IDENTITY_TEXT)
+        .await
+        .expect("write rotation");
+    let files = f.ops.files();
+    let ctx = f.ctx();
+
+    with_device_identity_directory(Some(service.clone()), async {
+        assert_identity_refused(
+            files
+                .read(read_request("svc/device-identity.json"), &ctx)
+                .await,
+            &identity,
+        );
+        assert_identity_refused(files.read(read_request("alias.txt"), &ctx).await, &identity);
+        assert_identity_refused(files.read(read_request("link.json"), &ctx).await, &identity);
+        assert_identity_refused(
+            files
+                .read(read_request("svc/device-identity.json.bak"), &ctx)
+                .await,
+            &rotation,
+        );
+        assert_identity_refused(
+            files
+                .stat(
+                    StatRequest {
+                        path: "alias.txt".to_owned(),
+                        access: None,
+                    },
+                    &ctx,
+                )
+                .await,
+            &identity,
+        );
+        assert_identity_refused(
+            files
+                .write(
+                    WriteRequest {
+                        path: "alias.txt".to_owned(),
+                        bytes: b"overwritten".to_vec(),
+                        create_parent_dirs: false,
+                        offset: None,
+                        total: None,
+                    },
+                    &ctx,
+                )
+                .await,
+            &identity,
+        );
+    })
+    .await;
+
+    assert_eq!(
+        tokio::fs::read_to_string(&identity)
+            .await
+            .expect("read identity"),
+        IDENTITY_TEXT
+    );
+    // Control: without the service directory the same alias is an ordinary file.
+    let plain = files
+        .read(read_request("alias.txt"), &ctx)
+        .await
+        .expect("an unprotected alias reads");
+    assert_eq!(String::from_utf8_lossy(&plain.bytes), IDENTITY_TEXT);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_enumeration_skips_a_protected_identity_directory() {
+    let f = Fixture::create(false).await;
+    let (service, _identity) = identity_service(&f).await;
+    tokio::fs::write(service.join("notes.txt"), "needle\n")
+        .await
+        .expect("write notes");
+    tokio::fs::write(f.root.join("plain.txt"), "needle\n")
+        .await
+        .expect("write plain");
+    let walking = LocalFileOps::new_walking();
+    let ctx = f.ctx();
+    let glob = |pattern: &str| GlobRequest {
+        pattern: pattern.to_owned(),
+        cwd: None,
+        limit: None,
+    };
+
+    with_device_identity_directory(Some(service.clone()), async {
+        let listed = f
+            .ops
+            .files()
+            .list(
+                ListRequest {
+                    path: ".".to_owned(),
+                },
+                &ctx,
+            )
+            .await
+            .expect("list the root");
+        let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"plain.txt"), "{names:?}");
+        assert!(!names.contains(&"svc"), "{names:?}");
+
+        assert_identity_refused(
+            f.ops
+                .files()
+                .list(
+                    ListRequest {
+                        path: "svc".to_owned(),
+                    },
+                    &ctx,
+                )
+                .await,
+            &service,
+        );
+
+        let grepped = f
+            .ops
+            .files()
+            .grep(
+                GrepRequest {
+                    path: ".".to_owned(),
+                    pattern: "needle".to_owned(),
+                    limit: None,
+                },
+                &ctx,
+            )
+            .await
+            .expect("grep the root");
+        let paths: Vec<_> = grepped.matches.iter().map(|m| m.path.clone()).collect();
+        assert_eq!(paths, vec![f.root.join("plain.txt")]);
+
+        for files in [f.ops.files(), &walking as &dyn FileOps] {
+            let globbed = files
+                .glob(glob("**/*.txt"), &ctx)
+                .await
+                .expect("glob the root");
+            let paths: Vec<_> = globbed
+                .entries
+                .iter()
+                .map(|e| f.root.join(&e.path))
+                .collect();
+            assert!(paths.contains(&f.root.join("plain.txt")), "{paths:?}");
+            assert!(paths.iter().all(|p| !p.starts_with(&service)), "{paths:?}");
+        }
+    })
+    .await;
 }

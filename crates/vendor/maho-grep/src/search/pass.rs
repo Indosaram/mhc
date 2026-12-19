@@ -1,4 +1,4 @@
-use super::read::{search_one, FileResult};
+use super::read::{FileResult, search_one};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
 use crate::matcher;
@@ -80,12 +80,25 @@ fn commit_file(result: &mut GrepResult, mut file: FileResult, candidate: &Candid
 /// ignore and rayon create search workers. Results cross the commit boundary
 /// in path order, never in worker completion order.
 pub fn search(options: &GrepOptions, cancel: &CancelToken) -> Result<GrepResult, GrepError> {
+    search_guarded(options, cancel, &[], &[])
+}
+
+/// [`search`] that never walks into `excluded_directories` and never reads one of `identities` (senpi#7528).
+pub fn search_guarded(
+    options: &GrepOptions,
+    cancel: &CancelToken,
+    identities: &[String],
+    excluded_directories: &[String],
+) -> Result<GrepResult, GrepError> {
     let start = Instant::now();
     if cancel.is_aborted() {
         return Err(GrepError::Aborted);
     }
     let regex = matcher::compile(options)?;
-    let candidates = walk::collect(options, cancel)?;
+    let mut candidates = walk::collect(options, cancel, excluded_directories)?;
+    candidates
+        .files
+        .retain(|candidate| !walk::is_identity(&candidate.path, identities));
     let mut result = GrepResult::empty(options);
     result.missing_paths = candidates.missing;
     result.warnings = candidates.warnings;

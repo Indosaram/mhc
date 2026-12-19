@@ -41,6 +41,19 @@ pub async fn resolve_grep_roots(
     cwd: &Path,
     policy: Option<&FilesystemPolicyChecker>,
 ) -> Result<GrepRoots, ToolError> {
+    // senpi#7528 (identity-read.ts): a grep root that is, aliases or lies inside a protected identity is refused
+    // before the engine opens anything.
+    for raw in requested {
+        let root = crate::path_utils::resolve_to_cwd(raw, cwd);
+        maho_machine_ops::check_identity_access(&root, None)
+            .await
+            .map_err(crate::fs_error_code::tool_error_from_machine)?;
+        if tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
+            maho_machine_ops::identity_walk(&root)
+                .await
+                .map_err(crate::fs_error_code::tool_error_from_machine)?;
+        }
+    }
     let mut paths = Vec::new();
     let mut missing = Vec::new();
     let mut single_file = false;
@@ -90,4 +103,65 @@ pub async fn resolve_grep_roots(
         line_end,
         single_file,
     })
+}
+
+/// The protected identities a recursive grep must neither walk into nor read (senpi#7528): the identity directories,
+/// with their canonical and bind-mount aliases, and the identity files with their rotation siblings.
+pub(crate) struct IdentityGuard {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+impl IdentityGuard {
+    pub async fn load() -> Result<Self, super::engine::GrepEngineError> {
+        let unavailable = |error: maho_machine_ops::MachineOpError| {
+            super::engine::GrepEngineError::EngineUnavailable(error.message)
+        };
+        Ok(Self {
+            dirs: maho_machine_ops::protected_directories()
+                .await
+                .map_err(unavailable)?,
+            files: maho_machine_ops::identity_files_for_native_search()
+                .await
+                .map_err(unavailable)?,
+        })
+    }
+
+    fn strings(paths: &[PathBuf]) -> Vec<String> {
+        paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    pub fn dir_strings(&self) -> Vec<String> {
+        Self::strings(&self.dirs)
+    }
+
+    pub fn file_strings(&self) -> Vec<String> {
+        Self::strings(&self.files)
+    }
+
+    /// Whether a canonical candidate lies in an identity directory or is an identity file, by name or, on Unix, by
+    /// device and inode (a hard link need not resemble the identity).
+    pub fn hides(&self, canonical: &Path) -> bool {
+        if self.dirs.iter().any(|dir| canonical.starts_with(dir))
+            || self.files.iter().any(|f| f == canonical)
+        {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(info) = std::fs::metadata(canonical) else {
+                return false;
+            };
+            self.files.iter().any(|file| {
+                std::fs::metadata(file)
+                    .is_ok_and(|id| id.dev() == info.dev() && id.ino() == info.ino())
+            })
+        }
+        #[cfg(not(unix))]
+        false
+    }
 }

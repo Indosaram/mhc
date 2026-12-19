@@ -899,6 +899,7 @@ impl HostCore {
             PEER_AGENT_ROLE_CAPABILITY,
             SAME_ACCOUNT_DELEGATION_CAPABILITY,
             crate::machine_op::wire::MACHINE_OP_CAPABILITY,
+            crate::machine_op::wire::MACHINE_OP_IDENTITY_GUARD_CAPABILITY,
             crate::host_capabilities::FIND_SESSION_CAPABILITY,
             crate::host_capabilities::SET_PERMISSION_PRESET_CAPABILITY,
             crate::secret_input_presentations::SECRET_INPUT_CAPABILITY,

@@ -10,14 +10,17 @@ use crate::edit_diff::{
 };
 use crate::file_tool_host::{
     ToolPathCanonicalizer, ToolPathResolver, default_posix_path_resolver, lexical_canonical_path,
-    run_in_process_file_mutation_queue,
+    refuse_special_file, run_in_process_file_mutation_queue,
 };
 use crate::filesystem_policy::{
     FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
 };
 use crate::fs_error_code::{fs_error_code, io_error_fs_code, tool_error_from_machine};
 use crate::tool_machine::ToolMachine;
-use maho_machine_ops::{OpName, PathLockMode, ReadRequest, StatAccess, StatRequest, WriteRequest};
+use maho_machine_ops::{
+    IDENTITY_FILE_REFUSED, OpErrorCode, OpName, PathLockMode, ReadRequest, StatAccess, StatRequest,
+    WriteRequest,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -179,8 +182,11 @@ impl EditOperations for MachineEditOperations {
                 .map(|_| ())
                 .map_err(|op_err| {
                     // A filesystem that did not answer says so in its message, which its io_error code alone
-                    // would hide (senpi#6736).
-                    if op_err.is_filesystem_not_answering() {
+                    // would hide (senpi#6736). A refused identity file keeps its own message (senpi#7528).
+                    if op_err.is_filesystem_not_answering()
+                        || (op_err.code == OpErrorCode::PolicyDenied
+                            && op_err.message.starts_with(IDENTITY_FILE_REFUSED))
+                    {
                         return ToolError::Message(op_err.message);
                     }
                     ToolError::Message(format!("Error code: {}", fs_error_code(&op_err)))
@@ -233,6 +239,7 @@ pub fn create_core_edit_tool_definition(
                 admitted.await?;
             }
 
+            let machine_owned = custom_ops.is_none();
             let ops: Arc<dyn EditOperations> = custom_ops.unwrap_or_else(|| {
                 Arc::new(MachineEditOperations {
                     machine: machine.clone(),
@@ -261,6 +268,11 @@ pub fn create_core_edit_tool_definition(
                         }
                         if let Err(error) = ops.access(&fut_path).await {
                             call.signal.check()?;
+                            if matches!(&error, ToolError::Message(message)
+                                if message.starts_with(IDENTITY_FILE_REFUSED))
+                            {
+                                return Err(error);
+                            }
                             let message = match &error {
                                 ToolError::Io(io_err) => {
                                     format!("Error code: {}", io_error_fs_code(io_err))
@@ -273,6 +285,15 @@ pub fn create_core_edit_tool_definition(
                             )));
                         }
                         call.signal.check()?;
+                        // Custom operations own their filesystem; the machine's would block opening a FIFO or a
+                        // device.
+                        if machine_owned {
+                            let ctx =
+                                machine.context(Some(&call.signal), Some(PathLockMode::Caller));
+                            refuse_special_file(&machine, &ctx, &fut_path, &input.path, "edit")
+                                .await?;
+                            call.signal.check()?;
+                        }
                         let buffer = ops.read_file(&fut_path).await?;
                         call.signal.check()?;
                         let raw = String::from_utf8_lossy(&buffer);

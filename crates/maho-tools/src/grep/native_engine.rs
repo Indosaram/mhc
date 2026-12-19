@@ -12,9 +12,13 @@ pub async fn search(
             "Native grep does not support PCRE2".into(),
         ));
     }
+    let guard = super::roots::IdentityGuard::load().await?;
+    let (identities, excluded_directories) = (guard.file_strings(), guard.dir_strings());
     let cancel = maho_grep::CancelToken::new(request.timeout_ms);
     let aborted = std::sync::Arc::clone(&cancel.aborted);
-    let mut operation = tokio::task::spawn_blocking(move || maho_grep::search(&request, &cancel));
+    let mut operation = tokio::task::spawn_blocking(move || {
+        maho_grep::search_guarded(&request, &cancel, &identities, &excluded_directories)
+    });
     tokio::select! {
         result = &mut operation => result.map_err(|e| GrepEngineError::EngineUnavailable(e.to_string()))?,
         () = signal.cancelled() => {

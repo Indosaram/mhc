@@ -1,6 +1,9 @@
 //! Port of `packages/machine-ops/src/files/glob.ts`.
 
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::identity_walk::identity_walk;
+use crate::policy::filesystem::canonicalize_filesystem_path;
+use crate::policy::gate::normalize_resolve;
 use crate::types::{AbortSignal, GlobEntry, GlobResult};
 use regex::Regex;
 use std::collections::VecDeque;
@@ -83,6 +86,15 @@ async fn run_fd_glob(
         "--color=never".to_owned(),
         "--hidden".to_owned(),
     ];
+    let walk = identity_walk(search_path).await?;
+    // Preserve ENOENT for a missing search root rather than reporting a missing fd executable.
+    tokio::fs::metadata(&walk.start)
+        .await
+        .map_err(|err| MachineOpError::from_io(&err, Some("stat"), Some(walk.start.as_path())))?;
+    for glob in &walk.globs {
+        args.push("--exclude".to_owned());
+        args.push(glob.clone());
+    }
 
     let mut inside_git_repo = false;
     let mut current: Option<&Path> = Some(search_path);
@@ -122,6 +134,7 @@ async fn run_fd_glob(
 
     let mut cmd = tokio::process::Command::new(fd_path);
     cmd.args(&args)
+        .current_dir(&walk.start)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -194,14 +207,20 @@ async fn run_fd_glob(
         return Err(MachineOpError::new(code, message));
     }
 
-    let entries: Vec<GlobEntry> = lines
-        .into_iter()
-        .map(|raw| raw.trim_end_matches('\r').trim().to_owned())
-        .filter(|line| !line.is_empty())
-        .map(|line| GlobEntry {
+    let mut entries: Vec<GlobEntry> = Vec::new();
+    for raw in lines {
+        let line = raw.trim_end_matches('\r').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let resolved = normalize_resolve(search_path, Path::new(line));
+        if walk.hidden(&canonicalize_filesystem_path(&resolved).await?) {
+            continue;
+        }
+        entries.push(GlobEntry {
             path: PathBuf::from(line),
-        })
-        .collect();
+        });
+    }
     let truncated = entries.len() >= limit;
     Ok(GlobResult { entries, truncated })
 }
@@ -298,6 +317,7 @@ pub async fn walk_glob(
     let match_basename = !pattern.contains('/');
     let mut entries = Vec::new();
     let mut pending = VecDeque::new();
+    let walk = identity_walk(search_path).await?;
     tokio::fs::metadata(search_path)
         .await
         .map_err(|err| MachineOpError::from_io(&err, Some("stat"), Some(search_path)))?;
@@ -323,6 +343,19 @@ pub async fn walk_glob(
                 continue;
             }
             let full = dirent.path();
+            if walk.hidden(
+                &walk
+                    .start
+                    .join(full.strip_prefix(search_path).unwrap_or(&full)),
+            ) {
+                continue;
+            }
+            let file_type = dirent.file_type().await.ok();
+            if file_type.is_some_and(|ft| ft.is_symlink())
+                && walk.hidden(&canonicalize_filesystem_path(&full).await?)
+            {
+                continue;
+            }
             let rel = full
                 .strip_prefix(search_path)
                 .unwrap_or(&full)
@@ -339,9 +372,7 @@ pub async fn walk_glob(
                     break;
                 }
             }
-            if let Ok(ft) = dirent.file_type().await
-                && ft.is_dir()
-            {
+            if file_type.is_some_and(|ft| ft.is_dir()) {
                 pending.push_back(full);
             }
         }

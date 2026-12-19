@@ -182,6 +182,7 @@ pub fn multi_session_host_capabilities_with_park(
         PEER_AGENT_ROLE_CAPABILITY,
         SAME_ACCOUNT_DELEGATION_CAPABILITY,
         crate::machine_op::wire::MACHINE_OP_CAPABILITY,
+        crate::machine_op::wire::MACHINE_OP_IDENTITY_GUARD_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_REVOKE_CAPABILITY,
         crate::session_move_wire::MOVE_SESSION_COPY_CAPABILITY,
