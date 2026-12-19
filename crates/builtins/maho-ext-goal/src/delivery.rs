@@ -99,8 +99,9 @@ impl GoalDelivery {
     ) -> Result<(), ExtensionFailure> {
         self.queue_waiting_out_limit(ctx, goal, path, false).await
     }
-    /// `queueGoalContinuationForCurrentSession(..., limitWait)`: `session_limit_wait` marks a session-start wake of a
-    /// session opened in the middle of a limit wait, which re-checks that limit (senpi#4085).
+    /// `queueGoalContinuationForCurrentSession(..., limitWait)`: `session_limit_wait` marks a session-start wake that
+    /// re-checks a limit the goal is waiting out: the wake of a session opened, or of a hold released, in the middle of
+    /// that wait (senpi#4085).
     async fn queue_waiting_out_limit(
         &self,
         ctx: &ExtensionContext,
@@ -207,6 +208,25 @@ impl GoalDelivery {
         self.runtime
             .sync_continuation_goal(ctx, recorded.as_ref())
             .await
+    }
+    /// The wake of a released hold (`held_wakes_released` in goal/index.ts) reads the branch again: the goal may have
+    /// been waiting out a limit when the hold was taken, and the wake then re-checks that limit instead of spending
+    /// continuation budget (senpi#4085).
+    async fn queue_released_wake(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+    ) -> Result<(), ExtensionFailure> {
+        let trailing = crate::session_start_continuation::read_trailing_goal_continuations(
+            &ctx.session_manager.get_branch(),
+        );
+        self.queue_waiting_out_limit(
+            ctx,
+            goal,
+            GoalContinuationPath::SessionStart,
+            trailing.waiting_out_limit,
+        )
+        .await
     }
     /// `#armLimitWait`'s park: a limit that outlasted its re-checks leaves the goal active but waiting for input.
     ///
@@ -816,8 +836,7 @@ impl GoalDelivery {
                         && crate::stop_pause::paused_by_stop(ctx, &goal.id)
                 }) {
                     crate::stop_pause::mark_stop_resumed(&self.api, &goal.id)?;
-                    self.queue(ctx, goal, GoalContinuationPath::SessionStart)
-                        .await?;
+                    self.queue_released_wake(ctx, goal).await?;
                     return self.reconcile(ctx).await;
                 }
                 if !sources.contains_key("goal") {
@@ -832,8 +851,7 @@ impl GoalDelivery {
                     .lock()
                     .map_err(failure)?
                     .note_continuation_started();
-                self.queue(ctx, &goal, GoalContinuationPath::SessionStart)
-                    .await?;
+                self.queue_released_wake(ctx, &goal).await?;
             }
             ExtensionEvent::AgentSettled { fallback_exhausted } => {
                 // A provider failure backs off into an armed `providerRetry` timer instead of
@@ -2064,6 +2082,110 @@ mod tests {
         let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
         assert_eq!(recorded.status, crate::types::GoalStatus::Active);
         assert_eq!(recorded.no_progress_continuations, Some(spent));
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// A goal whose continuation cap and stall budget are both spent, and the branch of a session whose newest
+    /// continuations the provider refused for a limit: the goal is waiting that limit out.
+    async fn spent_goal_in_a_limit_wait(
+        reference: &crate::types::GoalStoreRef,
+        mut goal: Goal,
+    ) -> (Goal, Vec<maho_ext_api::SessionEntry>) {
+        goal.consecutive_continuations = Some(crate::continuation::GOAL_CONTINUATION_CAP);
+        goal.no_progress_continuations =
+            Some(crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT);
+        crate::store::write_goal(reference, Some(&goal))
+            .await
+            .unwrap();
+        let mut branch = vec![kind_entry(
+            "message",
+            serde_json::json!({"message":{"role":"user","content":"go","timestamp":1}}),
+        )];
+        for _ in 0..2 {
+            branch.extend(refused_continuation(1_000, None));
+        }
+        (goal, branch)
+    }
+    // senpi#4085 (83b8fc2bb9): a wake held while the goal waited out a limit still waits it out once the hold is
+    // released: the release reads the branch again and the wake re-checks the limit, spending neither the continuation
+    // cap nor the stall budget, although both are spent.
+    #[tokio::test]
+    async fn a_hold_released_in_a_limit_wait_queues_its_wake_without_spending_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, reference, goal) = settle_fixture(&dir).await;
+        let (goal, branch) = spent_goal_in_a_limit_wait(&reference, goal).await;
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        crate::test_context::set_branch(&mut context, &session, branch);
+        // The session opens held, so its start wake is recorded in the hold's ledger instead of being delivered.
+        session.hold_for_close();
+        let start = session_start(maho_ext_api::SessionReason::Resume);
+        runtime.event(&start, &context).await.unwrap();
+        owner.event(&start, &context, Some(&goal)).await.unwrap();
+        assert!(capture.0.lock().unwrap().is_empty());
+        assert_eq!(
+            session.holds()[0].source_counts,
+            std::collections::BTreeMap::from([("goal".to_owned(), 1)])
+        );
+        session.release_close_hold();
+        let released = ExtensionEvent::HeldWakesReleased {
+            sources: std::collections::BTreeMap::from([("goal".to_owned(), 1)]),
+        };
+        owner.event(&released, &context, Some(&goal)).await.unwrap();
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
+        assert_eq!(recorded.status, crate::types::GoalStatus::Active);
+        assert_eq!(
+            recorded.consecutive_continuations,
+            goal.consecutive_continuations
+        );
+        assert_eq!(
+            recorded.no_progress_continuations,
+            goal.no_progress_continuations
+        );
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    // The wake that follows the release of a Stop is queued the same way: the goal it resumes was waiting out a limit
+    // when the Stop paused it.
+    #[tokio::test]
+    async fn a_stop_released_in_a_limit_wait_queues_its_wake_without_spending_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_runtime, owner, capture, _api, reference, goal) = settle_fixture(&dir).await;
+        let (goal, mut branch) = spent_goal_in_a_limit_wait(&reference, goal).await;
+        branch.push(kind_entry(
+            "custom",
+            serde_json::json!({
+                "customType": crate::stop_pause::GOAL_STOP_PAUSED_ENTRY,
+                "data": {"goalId": goal.id},
+            }),
+        ));
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        crate::test_context::set_branch(&mut context, &session, branch);
+        let released = ExtensionEvent::HeldWakesReleased {
+            sources: Default::default(),
+        };
+        owner.event(&released, &context, Some(&goal)).await.unwrap();
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
+        assert_eq!(recorded.status, crate::types::GoalStatus::Active);
+        assert_eq!(
+            recorded.consecutive_continuations,
+            goal.consecutive_continuations
+        );
+        assert_eq!(
+            recorded.no_progress_continuations,
+            goal.no_progress_continuations
+        );
         owner
             .event(&shutdown_event(), &context, Some(&goal))
             .await
