@@ -7,10 +7,12 @@ use crate::agents::{DEFAULT_AGENT, Discovery, PLAN_REVIEWER, discover, plan_targ
 use crate::control::{self, Caller, ContextUi, GatewaySteer, SteerChannel};
 use crate::ids::unknown_task;
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
-use crate::manager::{SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions};
+use crate::manager::{
+    AllowedProvidersSource, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
+};
 use crate::models::{
     CatalogModel, CategoryUnavailable, ModelContext, ModelRequest, category_description,
-    category_names, choose_model, inherit_fast_tier,
+    category_names, choose_model_under, inherit_fast_tier,
 };
 use crate::progress::{ProgressSink, wait_with_progress};
 use crate::record::{StateDir, TaskRecord, default_state_root, now_ms, sweep_expired};
@@ -21,6 +23,7 @@ use crate::skills::{DirSkillResolver, skill_block, skill_roots};
 use crate::summary::{status_line, task_row};
 use crate::usage_hint::{USAGE_HINT_FLAG, usage_message};
 use crate::warnings::{first_warning, warning_details, warning_text};
+use maho_config::allowed_providers::stricter_allowed_providers;
 use maho_ext_api::{
     BeforeAgentStartEventResult, ChildPermissions, CustomMessage, DeliverAs, EvalHandleKind,
     EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
@@ -136,6 +139,7 @@ impl TaskScope {
             cwd: cwd.clone(),
             view,
             settings,
+            live_allowed_providers: Arc::new(|| None),
             discovery,
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
@@ -404,6 +408,9 @@ struct Shared {
     cwd: PathBuf,
     view: Value,
     settings: TaskSettings,
+    /// What a fresh read of the configuration yields for `task.allowedProviders` now; a scope
+    /// outside a live session (embedding, tests) reads none.
+    live_allowed_providers: AllowedProvidersSource,
     /// The agents of a trusted project: its own `.omo/agents`, the user's and the bundled ones.
     discovery: Discovery,
     /// The agents of an untrusted project: the user's and the bundled ones only.
@@ -479,6 +486,18 @@ impl Shared {
     fn available(&self) -> &[String] {
         self.available
             .get_or_init(|| (self.config.available_models)())
+    }
+
+    /// The `task.allowedProviders` this session holds launches to: the list it started with, held to
+    /// the one a fresh read of the configuration yields now (omo #16403). A hot reload that rejects
+    /// what was saved keeps the running runtime, and a malformed list reads as an empty one (which
+    /// allows no provider), so reading it at each launch keeps the session from being less
+    /// restricted than a fresh load of the same files.
+    fn allowed_providers(&self) -> Option<Vec<String>> {
+        held_to_live_list(
+            self.settings.allowed_providers.as_deref(),
+            &self.live_allowed_providers,
+        )
     }
 
     /// Whether `--no-omo-task` switched the tools off for this session.
@@ -589,6 +608,14 @@ impl Shared {
         if let Some(source) = self.runtime.clone().and_then(permission_source) {
             manager.set_permission_source(session_id, source);
         }
+        let (kept, live) = (
+            self.settings.allowed_providers.clone(),
+            Arc::clone(&self.live_allowed_providers),
+        );
+        manager.set_allowed_providers_source(
+            session_id,
+            Arc::new(move || held_to_live_list(kept.as_deref(), &live)),
+        );
         if let Some(sender) = &self.sender {
             let events = Arc::clone(sender);
             crate::rpc::bind_updates(
@@ -996,7 +1023,7 @@ fn spawn_request(
         }
         IsolationOverrides::default()
     };
-    let mut choice = choose_model(
+    let mut choice = choose_model_under(
         agent,
         &ModelRequest {
             explicit_model: str_param(item, "model"),
@@ -1007,6 +1034,7 @@ fn spawn_request(
             available: shared.available(),
             parent_model: info.parent_model.as_deref(),
         },
+        shared.allowed_providers(),
     )?;
     if let Some(catalog) = &info.fast_catalog {
         inherit_fast_tier(&mut choice, catalog);
@@ -1660,6 +1688,7 @@ impl TaskExtension {
             cwd: api.cwd.clone(),
             view,
             settings,
+            live_allowed_providers: configured_allowed_providers(api.cwd.clone()),
             discovery,
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
@@ -1874,6 +1903,24 @@ fn permission_source(runtime: ExtensionRuntime) -> Option<crate::manager::Permis
         last.clone()
     });
     Some(source)
+}
+
+/// The allowlist a session holds launches to: `kept`, the list it started with, held to what `live`
+/// reads now (omo `stricterAllowedProviders`, #16403).
+fn held_to_live_list(
+    kept: Option<&[String]>,
+    live: &AllowedProvidersSource,
+) -> Option<Vec<String>> {
+    stricter_allowed_providers(kept, live().as_deref())
+}
+
+/// The live source of a session at `cwd`: the `task.allowedProviders` a fresh read of the
+/// configuration there yields, a malformed value included (it reads as an empty list).
+fn configured_allowed_providers(cwd: PathBuf) -> AllowedProvidersSource {
+    Arc::new(move || {
+        let loaded = maho_config::load_native_cached(&cwd, &maho_config::process_env());
+        maho_config::allowed_providers::allowed_providers(Some(&loaded.view))
+    })
 }
 
 const SWITCHED_OFF_NOTICE: &str =
@@ -2653,6 +2700,7 @@ mod tests {
             },
             cwd: dir.to_path_buf(),
             settings: TaskSettings::from_view(Some(&view)),
+            live_allowed_providers: Arc::new(|| None),
             discovery: discover(dir, None, None, true),
             without_project: discover(dir, None, None, false),
             project_trusted: std::sync::atomic::AtomicBool::new(false),
@@ -2738,6 +2786,72 @@ mod tests {
         let sent = lock(&sink.sent);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].0.custom_type, "team-update");
+    }
+
+    /// omo #16403 (F3): the list a fresh read of the configuration yields mid-session holds the
+    /// launches of the session to the stricter of it and the list the session started with. A
+    /// malformed value reads as an empty list, so it allows no provider, and a list that lists more
+    /// never widens the session's.
+    #[tokio::test]
+    async fn a_list_read_mid_session_holds_the_model_choice_to_the_stricter_list() {
+        let list = |ids: &[&str]| Some(ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+        for (started, live, model, allowed) in [
+            // No list at start and one now: only its providers.
+            (None, list(&["p"]), "p/m", true),
+            (None, list(&["p"]), "x/y", false),
+            // A malformed list reads as an empty one: no provider, whether or not the session had one.
+            (None, list(&[]), "p/m", false),
+            (list(&["p"]), list(&[]), "p/m", false),
+            // A list that lists more does not widen the one the session started with.
+            (list(&["p"]), list(&["p", "x"]), "p/m", true),
+            (list(&["p"]), list(&["p", "x"]), "x/y", false),
+            // Nothing read keeps the list the session started with.
+            (list(&["p"]), None, "p/m", true),
+            (list(&["p"]), None, "x/y", false),
+        ] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let (sink, _rx) = Sink::new();
+            let mut shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+            let inner = Arc::get_mut(&mut shared).expect("unshared");
+            inner.settings.allowed_providers.clone_from(&started);
+            let read = live.clone();
+            inner.live_allowed_providers = Arc::new(move || read.clone());
+            let scope = TaskScope {
+                shared,
+                info: Arc::new(info(dir.path(), None)),
+            };
+            let chosen = scope.request(&json!({"task": "go", "model": model}), None);
+            assert_eq!(
+                chosen.is_ok(),
+                allowed,
+                "started {started:?}, read {live:?}, model {model}: {chosen:?}"
+            );
+        }
+    }
+
+    /// omo #16403 (F3): the manager holds a launch and a resume to the list the session reads now,
+    /// whatever chose the model.
+    #[tokio::test]
+    async fn the_manager_holds_a_launch_to_the_list_its_session_reads() {
+        // Given a session that started without a list and whose configuration now lists `p`.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let mut shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        Arc::get_mut(&mut shared)
+            .expect("unshared")
+            .live_allowed_providers = Arc::new(|| Some(vec!["p".to_owned()]));
+        let scope = TaskScope {
+            shared,
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let mut request = scope
+            .request(&json!({"task": "go", "model": "p/m"}), None)
+            .expect("listed");
+        // When a launch names an unlisted model, as one the planner chose before the list changed.
+        request.choice.model = Some("x/y".to_owned());
+        let error = scope.manager().start(request).expect_err("unlisted launch");
+        // Then the manager refuses it with the setting named.
+        assert!(error.contains("task.allowedProviders"), "{error}");
     }
 
     /// RevTask #11: a warning about a task a feature starts reaches the parent as a displayed

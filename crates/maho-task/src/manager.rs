@@ -62,6 +62,9 @@ pub type HeldNotice = Box<dyn FnOnce() -> Result<(), String> + Send>;
 /// Reads a session's current permission mode and tool exclusions for the children it starts.
 pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 
+/// Reads the `task.allowedProviders` a session holds its launches to (`None` = every provider).
+pub type AllowedProvidersSource = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
+
 pub struct TaskManagerOptions {
     pub state: StateDir,
     pub settings: TaskSettings,
@@ -207,6 +210,10 @@ pub struct TaskManager {
     /// The permission mode of each session that starts tasks here, by session id; a run takes
     /// its owner's mode when it starts.
     permissions: Mutex<HashMap<String, PermissionSource>>,
+    /// Where each session that starts tasks here reads its `task.allowedProviders`, by session id;
+    /// a launch is held to what its owner reads then, and a session with no source to the list this
+    /// manager started with.
+    allowed_providers: Mutex<HashMap<String, AllowedProvidersSource>>,
 }
 
 /// One registered reader of a task's result; dropping it (also when the waiting call is
@@ -312,6 +319,7 @@ impl TaskManager {
             single_run_agents: Mutex::default(),
             readers: Mutex::default(),
             permissions: Mutex::default(),
+            allowed_providers: Mutex::default(),
         })
     }
 
@@ -324,6 +332,12 @@ impl TaskManager {
     fn child_permissions(&self, owner: Option<&str>) -> ChildPermissions {
         let source = owner.and_then(|owner| lock(&self.permissions).get(owner).cloned());
         source.map(|read| read()).unwrap_or_default()
+    }
+
+    /// Sets where `session`'s `task.allowedProviders` is read when a task it owns is launched or
+    /// resumed, so a list a reload narrowed holds the next launch at once.
+    pub fn set_allowed_providers_source(&self, session: &str, source: AllowedProvidersSource) {
+        lock(&self.allowed_providers).insert(session.to_owned(), source);
     }
 
     /// Sets the agents whose settled tasks [`TaskManager::resume`] refuses to continue.
@@ -432,16 +446,26 @@ impl TaskManager {
     }
 
     /// `task.allowedProviders` at launch (omo #16403): a child whose `model` is unlisted, names no
-    /// provider or is unset cannot be proven to stay on the list, so it is refused.
-    fn refuse_unlisted_model(&self, model: Option<&str>) -> Result<(), String> {
-        let Some(allowed) = &self.options.settings.allowed_providers else {
+    /// provider or is unset cannot be proven to stay on the list, so it is refused. The list is the
+    /// one the `owner` session reads now, else the one this manager started with.
+    fn refuse_unlisted_model(
+        &self,
+        owner: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(), String> {
+        let source = owner.and_then(|owner| lock(&self.allowed_providers).get(owner).cloned());
+        let allowed = match source {
+            Some(read) => read(),
+            None => self.options.settings.allowed_providers.clone(),
+        };
+        let Some(allowed) = allowed else {
             return Ok(());
         };
         let model = model.unwrap_or_default();
         if is_provider_allowed(model, Some(allowed.as_slice())) {
             Ok(())
         } else {
-            Err(allowed_providers_refusal(model, allowed))
+            Err(allowed_providers_refusal(model, &allowed))
         }
     }
 
@@ -758,7 +782,10 @@ impl TaskManager {
     /// # Errors
     /// Isolation requested without a backend, or the state directory cannot be written.
     pub fn start(self: &Arc<Self>, request: SpawnRequest) -> Result<TaskRecord, String> {
-        self.refuse_unlisted_model(request.choice.model.as_deref())?;
+        self.refuse_unlisted_model(
+            request.owner_session.as_deref(),
+            request.choice.model.as_deref(),
+        )?;
         if request.isolated && self.options.isolation.is_none() {
             return Err(
                 "isolated tasks need a workspace isolation backend, which this build does not provide"
@@ -895,7 +922,7 @@ impl TaskManager {
             ));
         }
         // A record kept from before the allowlist narrowed is held to it like a new task.
-        self.refuse_unlisted_model(record.model.as_deref())?;
+        self.refuse_unlisted_model(record.owner_session.as_deref(), record.model.as_deref())?;
         let prompt = prompt
             .map(str::trim)
             .filter(|p| !p.is_empty())

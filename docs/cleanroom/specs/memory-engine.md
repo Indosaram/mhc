@@ -394,10 +394,14 @@ run's launcher in `active.lock`, so its own crash is detectable the same way.
    never invent what the person said, keep frontmatter, no secrets; a manual focus or a dream's
    cross-conversation scope is stated when present; finish by printing a one-line summary.
 4. Child: the current executable,
-   `-p --mode text --session-dir runtime/reflection/runs/<run-id>/session`
+   `-p --mode text --tools read,grep,find,ls,edit,write [--no-extensions] --no-skills`
+   `--no-prompt-templates --no-context-files --session-dir runtime/reflection/runs/<run-id>/session`
    `[--model <m>] --append-system-prompt instructions.md -- "<short task line naming conversations.md>"`,
    cwd = the worktree, environment `MHC_MEMORY_LANE=reflection` (§1) and `MHC_TASK_DEPTH` = parent
-   depth + 1. Model: the first candidate of category `memory.reflection.category` (default
+   depth + 1. The child starts with discovery off: no skills, prompt templates or context files,
+   and no user extensions (`--no-extensions`) unless its model may come from one, which holds for a
+   model of a provider outside the built-in catalog and for a child with no `--model`.
+   Model: the first candidate of category `memory.reflection.category` (default
    `quick`; configured models first, then the built-in category's lane) that the session recorded
    credentials for (`runtime/reflection/lane.json` `available`, written each turn with the session
    model), else the recorded session model. Without a credentials record only a configured category
