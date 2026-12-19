@@ -29,6 +29,7 @@ pub mod model_search;
 pub mod model_search_rank;
 pub mod pause_footer;
 pub mod provider_error_presentation;
+pub mod provider_wait_status;
 pub mod question_registry;
 pub mod replay_assistant_tools;
 pub mod resume_rebind;

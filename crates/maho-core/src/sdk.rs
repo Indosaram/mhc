@@ -624,6 +624,7 @@ pub async fn create_agent_session(
         timeout_ms: settings.get_agent_stream_idle_timeout_ms()?,
         stream_start_timeout_ms: settings.get_agent_stream_start_timeout_ms()?,
         stream_keep_alive_timeout_ms: settings.get_agent_stream_keep_alive_timeout_ms(),
+        transport_silence_timeout_ms: settings.get_agent_transport_silence_timeout_ms(),
         max_retry_delay_ms: Some(provider_retry_settings.max_retry_delay_ms),
         on_execution_pipeline: crate::execution::pipeline_witness_sink::resolve_witness_sink(
             None, None,
@@ -1642,6 +1643,7 @@ mod tests {
             (Some(60_000), Some(60_000))
         );
         assert_eq!(agent.max_retry_delay_ms(), Some(60_000));
+        assert_eq!(agent.transport_silence_timeout_ms(), Some(60_000));
         assert_eq!(agent.transport(), Some(maho_ai::types::Transport::Auto));
         assert_eq!(agent.steering_mode(), maho_agent::types::QueueMode::All);
         assert_eq!(agent.follow_up_mode(), maho_agent::types::QueueMode::All);

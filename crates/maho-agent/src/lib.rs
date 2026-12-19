@@ -28,6 +28,7 @@ pub mod testing;
 pub mod tool_arguments;
 pub mod tool_name_alias;
 pub mod transport;
+pub mod transport_silence;
 pub mod types;
 
 #[cfg(not(target_arch = "wasm32"))]

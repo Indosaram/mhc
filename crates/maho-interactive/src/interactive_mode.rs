@@ -1187,6 +1187,8 @@ pub struct InteractiveMode {
     )>,
     working_started_ms: Option<f64>,
     working_message: Option<String>,
+    /// senpi `providerWait` (senpi#4608): when the active provider request last received a byte, while the wait shows.
+    provider_wait_since: Option<i64>,
     working_visible: bool,
     /// senpi `turnWorkingTip`: one working tip per turn, resolved once and reset at turn start.
     turn_working_tip: crate::tips::working_tip::WorkingTipCache,
@@ -3340,6 +3342,7 @@ impl InteractiveMode {
             pending_auth_select: None,
             working_started_ms: None,
             working_message: None,
+            provider_wait_since: None,
             working_visible: true,
             turn_working_tip: crate::tips::working_tip::WorkingTipCache::new(),
             session_shown_tip_ids: std::collections::HashSet::new(),
@@ -13183,6 +13186,8 @@ impl InteractiveMode {
                     self.show_error(&format!("Retry failed after {attempt} attempts: {}", final_error.as_deref().filter(|error| !error.is_empty()).unwrap_or("Unknown error")));
                 }
             }
+            // senpi `provider_wait` -> `ProviderWaitStatus.update`: the working line shows the wait until it clears.
+            AgentSessionEvent::ProviderWait { silent_since } => self.provider_wait_since = *silent_since,
             AgentSessionEvent::SummarizationRetryScheduled { attempt, max_attempts, delay_ms, error_message } => { self.show_error(error_message); self.show_retry_status_indicator(*attempt, *max_attempts, *delay_ms, error_message); }
             AgentSessionEvent::SummarizationRetryAttemptStart { source, reason } => {
                 self.clear_status_indicator(Some(StatusIndicatorKind::Retry));
@@ -13518,6 +13523,7 @@ impl InteractiveMode {
         self.active_tool_execution_terminal_title = None;
         self.terminal_title = None;
         self.working_message = None;
+        self.provider_wait_since = None;
         self.working_visible = true;
         self.working_indicator = None;
         self.handle_ui_request(UiRequest::HiddenThinkingLabel(None));
@@ -15467,8 +15473,17 @@ impl InteractiveMode {
         let glow = |text: &str| self.theme.fg(crate::theme::ThemeColor::Text, text);
         let highlight = |text: &str| self.theme.bold(&glow(text));
         let shimmer = self.working_status_shimmer();
+        let provider_wait = self.provider_wait_since.map(|silent_since| {
+            crate::provider_wait_status::provider_wait_message(
+                silent_since,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        });
         Some(crate::working_status::format_working_status_message_frame(
-            self.working_message.as_deref().unwrap_or("Working"),
+            provider_wait
+                .as_deref()
+                .or(self.working_message.as_deref())
+                .unwrap_or("Working"),
             elapsed / 1000.0,
             &crate::components::keybinding_hints::key_display_text("app.interrupt"),
             elapsed,

@@ -252,6 +252,9 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
             attempt: get(record, "attempt")?,
             final_error: get(record, "finalError"),
         }),
+        "provider_wait" => Some(E::ProviderWait {
+            silent_since: get(record, "silentSince"),
+        }),
         "retry_fallback_applied" => Some(E::RetryFallbackApplied {
             from: get(record, "from")?,
             to: get(record, "to")?,
@@ -543,6 +546,10 @@ mod tests {
                 attempt: 3,
                 final_error: Some("f".into()),
             },
+            AgentSessionEvent::ProviderWait {
+                silent_since: Some(1_767_225_600_000),
+            },
+            AgentSessionEvent::ProviderWait { silent_since: None },
             AgentSessionEvent::ThinkingLevelChanged {
                 level: maho_ai::types::ThinkingLevel::High,
                 thinking_selection: None,

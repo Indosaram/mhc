@@ -170,6 +170,11 @@ pub fn session_event_record(
             optional!(record, "finalError", final_error);
             record
         }
+        E::ProviderWait { silent_since } => {
+            let mut record = json!({"type":"provider_wait"});
+            optional!(record, "silentSince", silent_since);
+            record
+        }
         E::SessionToolChild {
             state,
             generation,

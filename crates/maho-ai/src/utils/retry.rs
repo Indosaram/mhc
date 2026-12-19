@@ -418,7 +418,7 @@ pub fn is_retryable_assistant_error(message: &AssistantMessage) -> bool {
 }
 
 static PROVIDER_STREAM_STALL_ERROR_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
+    RegexBuilder::new(r"^(?:Idle timeout waiting for provider stream after [0-9]+ms|Provider stream start timed out after [0-9]+ms(?: \([^)]*\))?|Provider stream sent only keep-alives and timed out after [0-9]+ms(?: \([^)]*\))?|Provider transport went silent and timed out after [0-9]+ms(?: \([^)]*\))?|WebSocket liveness timeout after [0-9]+ms \([0-9]+ pings unanswered\)|Provider stream stalled after the last output item: response\.completed timed out after [0-9]+ms)$")
         .case_insensitive(true)
         .build()
         .unwrap_or_else(|e| panic!("stall pattern: {e}"))
@@ -462,6 +462,16 @@ static PROVIDER_STALL_PHASES: LazyLock<Vec<StallPhase>> = LazyLock::new(|| {
             r"^Provider stream start timed out after (\d+)ms",
             "accepted the request but never started sending a response",
             Some("retry.provider.streamStartTimeoutMs"),
+        ),
+        phase(
+            r"^Provider stream sent only keep-alives and timed out after (\d+)ms",
+            "kept the connection alive but sent no response",
+            Some("retry.provider.keepAliveTimeoutMs"),
+        ),
+        phase(
+            r"^Provider transport went silent and timed out after (\d+)ms",
+            "sent no bytes at all (not even keep-alives)",
+            Some("retry.provider.transportSilenceTimeoutMs"),
         ),
         phase(
             r"^Idle timeout waiting for provider stream after (\d+)ms",
@@ -1925,5 +1935,36 @@ mod tests {
             "Request timed out."
         )));
         assert!(!is_provider_timeout_error(&error_message("boom")));
+    }
+
+    /// retry.test.ts "classifies ... as a provider stream stall" and provider-failure-description.test.ts
+    /// "describes a request held only by keep-alives" / "describes a request that received no bytes at all".
+    #[test]
+    fn keep_alive_and_transport_silence_timeouts_are_retryable_stalls() {
+        let keep_alive = "Provider stream sent only keep-alives and timed out after 900000ms (raise streamKeepAliveTimeoutMs: retry.provider.keepAliveTimeoutMs in senpi settings; 0 disables)";
+        let silence = "Provider transport went silent and timed out after 60000ms (raise transportSilenceTimeoutMs: retry.provider.transportSilenceTimeoutMs in senpi settings; 0 disables)";
+        for message in [keep_alive, silence] {
+            assert!(
+                is_provider_stream_stall_error(&error_message(message)),
+                "{message}"
+            );
+            assert!(
+                is_retryable_assistant_error(&error_message(message)),
+                "{message}"
+            );
+        }
+        let options = ProviderStallDescriptionOptions::default();
+        assert_eq!(
+            describe_provider_stall_for_user(Some(keep_alive), &options).as_deref(),
+            Some(
+                "The provider kept the connection alive but sent no response within 15m, so the request was cancelled."
+            )
+        );
+        assert_eq!(
+            describe_provider_stall_for_user(Some(silence), &options).as_deref(),
+            Some(
+                "The provider sent no bytes at all (not even keep-alives) within 60s, so the request was cancelled."
+            )
+        );
     }
 }

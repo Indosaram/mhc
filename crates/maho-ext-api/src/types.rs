@@ -7767,6 +7767,11 @@ pub enum AgentSessionEvent {
         attempt: u32,
         final_error: Option<String>,
     },
+    /// `provider_wait`: the active provider request received no bytes since `silent_since` (epoch ms), or
+    /// resumed (`None`) (senpi#4608).
+    ProviderWait {
+        silent_since: Option<i64>,
+    },
     RetryFallbackApplied {
         from: String,
         to: String,

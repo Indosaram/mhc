@@ -138,12 +138,19 @@ impl TurnDeadlineWarning {
 }
 
 pub type DeadlineAbort = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+pub type DeadlineAbandon = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The reason a deadline-stopped run no abort could end is force-settled with (senpi#8804).
+pub const DEADLINE_ABANDONED_RUN_MESSAGE: &str =
+    "Turn stopped by its deadline; the run did not end after the abort and was force-settled";
 
 /// The narrow AgentSession surface the tracker needs.
 pub trait DeadlineSessionOwner: Send + Sync {
     fn record_deadline_stop(&self, deadline: &TurnDeadline) -> Result<(), String>;
     /// End the turn through the normal system abort; resolves once the session is idle.
     fn abort_turn_for_deadline(&self) -> DeadlineAbort;
+    /// Force-settle a stopped run no abort could end (senpi `abandonTurnForDeadline`).
+    fn abandon_turn_for_deadline(&self) -> DeadlineAbandon;
     /// Stop waiting on extension handlers that still hold the turn; returns how many were released.
     fn release_held_extension_handlers(&self) -> usize;
     /// True while a provider retry is in flight; the engine is actively recovering the turn.
@@ -158,6 +165,8 @@ pub type DeadlineSettingsSource = Arc<dyn Fn() -> TurnDeadlineSettings + Send + 
 #[derive(Default)]
 struct TrackerState {
     deadline: Option<TurnDeadline>,
+    /// The stopped run did not settle after both graces and was force-settled (senpi#8804).
+    unsettled: bool,
     started_at_ms: u64,
     inactivity_generation: u64,
     max_runtime_generation: u64,
@@ -215,6 +224,11 @@ impl AgentDeadlineTracker {
         self.state.lock().ok().and_then(|state| state.deadline)
     }
 
+    /// senpi `unsettled`: the stopped run did not settle after both graces and was force-settled.
+    pub fn unsettled(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.unsettled)
+    }
+
     fn schedule(&self, state: &mut TrackerState, kind: TurnDeadlineKind, ms: u64) {
         let generation = match kind {
             TurnDeadlineKind::Inactivity => {
@@ -247,6 +261,7 @@ impl AgentDeadlineTracker {
         };
         state.clear_timers();
         state.deadline = None;
+        state.unsettled = false;
         state.started_at_ms = (self.now)().max(1);
         if settings.inactivity_ms > 0 {
             self.schedule(
@@ -301,6 +316,7 @@ impl AgentDeadlineTracker {
         }
         if self.session.is_idle() {
             state.deadline = None;
+            state.unsettled = false;
         }
     }
 
@@ -383,19 +399,26 @@ impl AgentDeadlineTracker {
         if outcome.is_some() && abort_error.is_none() {
             return Ok(());
         }
-        if !self.session.is_idle() {
-            let kind_name = match kind {
-                TurnDeadlineKind::Inactivity => "inactivity",
-                TurnDeadlineKind::MaxRuntime => "max_runtime",
-            };
-            self.session.warn_deadline(
-                TurnDeadlineWarning::Unsettled,
-                &format!(
-                    "turn still running {} ms after the {kind_name} deadline abort",
-                    (self.now)().saturating_sub(abort_started_at)
-                ),
-            );
+        if self.session.is_idle() {
+            return Ok(());
         }
+        // Something the run awaits ignores the abort. Left alone, the session stays streaming forever and every
+        // later delivery queues behind a run that never ends (senpi#8804): force-settle it.
+        let kind_name = match kind {
+            TurnDeadlineKind::Inactivity => "inactivity",
+            TurnDeadlineKind::MaxRuntime => "max_runtime",
+        };
+        self.session.warn_deadline(
+            TurnDeadlineWarning::Unsettled,
+            &format!(
+                "turn still running {} ms after the {kind_name} deadline abort; force-settling it",
+                (self.now)().saturating_sub(abort_started_at)
+            ),
+        );
+        if let Ok(mut state) = self.state.lock() {
+            state.unsettled = true;
+        }
+        self.session.abandon_turn_for_deadline().await;
         Ok(())
     }
 }
@@ -498,6 +521,9 @@ mod tests {
         records: AtomicUsize,
         retrying: AtomicBool,
         warnings: Mutex<Vec<&'static str>>,
+        held: AtomicBool,
+        abandoned: tokio::sync::Notify,
+        abandons: AtomicUsize,
     }
 
     impl DeadlineSessionOwner for FakeSession {
@@ -507,7 +533,15 @@ mod tests {
             Ok(())
         }
         fn abort_turn_for_deadline(&self) -> DeadlineAbort {
+            if self.held.load(Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
             Box::pin(async { Ok(()) })
+        }
+        fn abandon_turn_for_deadline(&self) -> DeadlineAbandon {
+            self.abandons.fetch_add(1, Ordering::SeqCst);
+            self.abandoned.notify_one();
+            Box::pin(async {})
         }
         fn release_held_extension_handlers(&self) -> usize {
             0
@@ -516,7 +550,7 @@ mod tests {
             self.retrying.load(Ordering::SeqCst)
         }
         fn is_idle(&self) -> bool {
-            true
+            !self.held.load(Ordering::SeqCst)
         }
         fn warn_deadline(&self, event: TurnDeadlineWarning, _detail: &str) {
             if let Ok(mut warnings) = self.warnings.lock() {
@@ -531,7 +565,48 @@ mod tests {
             records: AtomicUsize::new(0),
             retrying: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
+            held: AtomicBool::new(false),
+            abandoned: tokio::sync::Notify::new(),
+            abandons: AtomicUsize::new(0),
         })
+    }
+
+    // senpi#8804: a stopped turn still running after both abort graces is force-settled through the owner.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_no_abort_ends_is_force_settled_after_both_graces() {
+        let session = fake();
+        session.held.store(true, Ordering::SeqCst);
+        let tracker = AgentDeadlineTracker::new(
+            session.clone(),
+            Arc::new(|| TurnDeadlineSettings {
+                inactivity_ms: 0,
+                max_runtime_ms: 50,
+            }),
+            None,
+        );
+        let recorded = session.recorded.notified();
+        let abandoned = session.abandoned.notified();
+        tracker.arm();
+        tokio::time::timeout(Duration::from_secs(60), recorded)
+            .await
+            .expect("the max-runtime stop is recorded");
+        let stopped_at = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(60), abandoned)
+            .await
+            .expect("the held turn is force-settled");
+        assert!(stopped_at.elapsed() >= Duration::from_millis(2 * TURN_DEADLINE_GRACE_MS));
+        assert_eq!(session.abandons.load(Ordering::SeqCst), 1);
+        assert!(tracker.unsettled());
+        tracker.arm();
+        assert!(!tracker.unsettled());
+        assert_eq!(
+            session
+                .warnings
+                .lock()
+                .map(|warnings| warnings.clone())
+                .ok(),
+            Some(vec!["turn_deadline_unsettled"])
+        );
     }
 
     #[tokio::test]
