@@ -85,7 +85,15 @@ async fn default_read_uses_the_supplied_machine_for_paths_and_image_detection() 
     std::fs::create_dir_all(&visible_root).unwrap();
     std::fs::create_dir_all(&remote_root).unwrap();
     std::fs::write(remote_root.join("remote report.txt"), b"remote_only_token").unwrap();
-    std::fs::write(visible_root.join("\"remote report.txt\""), b"local shadow").unwrap();
+    // A quote cannot be part of a Windows file name, so the local shadow of the quoted path exists only where the
+    // filesystem accepts one.
+    match std::fs::write(visible_root.join("\"remote report.txt\""), b"local shadow") {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidFilename => {
+            eprintln!("no local shadow for the quoted path: {error}");
+        }
+        Err(error) => panic!("write local shadow: {error}"),
+    }
     std::fs::write(visible_root.join("collision.png"), b"local text").unwrap();
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::new_rgb8(1, 1)
@@ -293,6 +301,12 @@ fn seed(cwd: &Path) {
     std::fs::write(cwd.join("same.txt"), "unchanged\n").expect("write same.txt");
 }
 
+/// `path` as it appears inside a JSON string: Windows separators are escaped there.
+fn json_escaped(path: &Path) -> String {
+    let quoted = serde_json::to_string(&path.to_string_lossy()).expect("quote path");
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 fn normalize_outcome(
     val: Result<maho_tools::definition::ToolResult, ToolError>,
     cwd: &Path,
@@ -303,13 +317,12 @@ fn normalize_outcome(
         Err(err) => json!({ "error": err.to_string() }),
     };
     let s = serde_json::to_string(&raw).expect("serialize");
-    let log_re = regex::Regex::new(r"/[^\s\]\x22]*pi-bash-[^.\x22]+\.log").expect("regex");
+    let log_re =
+        regex::Regex::new(r"(?:[A-Za-z]:)?[/\\][^\s\]\x22]*pi-bash-[^.\x22]+\.log").expect("regex");
     let s = log_re.replace_all(&s, "<SPILL>");
-    let cwd_s = cwd.to_string_lossy();
-    let dir_s = dir.to_string_lossy();
     let s = s
-        .replace(cwd_s.as_ref(), "<CWD>")
-        .replace(dir_s.as_ref(), "<DIR>");
+        .replace(&json_escaped(cwd), "<CWD>")
+        .replace(&json_escaped(dir), "<DIR>");
     let wall_re = regex::Regex::new(r#""wall_time_seconds":[0-9.]+"#).expect("regex");
     let s = wall_re
         .replace_all(&s, r#""wall_time_seconds":0"#)
@@ -378,6 +391,15 @@ async fn parity_between_core_and_local_tools_across_fs_and_op_error_modes() {
                 dir,
             );
             assert_eq!(c_out, l_out, "bash parity mismatch for {cmd}");
+        }
+
+        // The core tools resolve paths POSIX-style, as the machine they serve may be a remote POSIX host; their
+        // defaults cannot address a Windows directory, so the path-based cases below run on POSIX hosts only.
+        if cfg!(windows) {
+            eprintln!(
+                "skipping the read, write and edit parity cases: the core tools' default path resolution is POSIX"
+            );
+            continue;
         }
 
         // 2. read parity cases
