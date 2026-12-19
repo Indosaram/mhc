@@ -12,7 +12,7 @@ use maho_agent::{AgentTool, AgentToolExecute, AgentToolResult, ToolExecutionMode
 use maho_ai::types::{BoxFuture, ContentBlock, Tool};
 use maho_ai::utils::abort::AbortSignal;
 use maho_ext_ferryx_agent_state::CloudStatePublisher;
-use maho_rpc_proto::machine_op::wire::{MachineOpRequest, OpOutcome, OpScope, OpState};
+use maho_rpc_proto::machine_op::wire::{MachineOpRequest, OpError, OpOutcome, OpScope, OpState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -320,6 +320,16 @@ pub struct SessionToolContext {
 
 fn ok_result(text: impl Into<String>) -> AgentToolResult {
     AgentToolResult::text(text)
+}
+
+/// What a remote op that did not apply tells the model. A lookup the device's filesystem left unanswered reads
+/// like the local stall (its message alone, senpi#6736) instead of a plain `io_error`.
+fn failure_text(op_name: &str, error: Option<OpError>) -> String {
+    match error {
+        Some(err) if err.unanswered_path.is_some() => err.message,
+        Some(err) => format!("{}: {}", err.code, err.message),
+        None => format!("{op_name} did not apply"),
+    }
 }
 
 fn err_result(text: impl Into<String>) -> AgentToolResult {
@@ -667,13 +677,7 @@ fn make_remote_hand_tool(
                         ok_result(Value::Object(resp).to_string())
                     }
                 }
-                _ => {
-                    if let Some(err) = outcome.error {
-                        err_result(format!("{}: {}", err.code, err.message))
-                    } else {
-                        err_result(format!("{op_name} did not apply"))
-                    }
-                }
+                _ => err_result(failure_text(op_name, outcome.error)),
             }
         })
     });
@@ -758,4 +762,28 @@ fn make_ask_user_tool(ctx: &SessionToolContext, seq: Arc<AtomicU64>) -> AgentToo
         }),
         exec,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remote_unanswered_lookup_reads_as_a_stall_not_an_io_error() {
+        let message = "/mnt/stalled/a.txt: the filesystem did not answer within 5 s, so the call was abandoned";
+        let stalled = OpError {
+            code: "io_error".to_owned(),
+            message: message.to_owned(),
+            unanswered_path: Some("/mnt/stalled/a.txt".to_owned()),
+        };
+        assert_eq!(failure_text("fs.read", Some(stalled)), message);
+
+        let plain = OpError {
+            code: "io_error".to_owned(),
+            message: "EIO".to_owned(),
+            unanswered_path: None,
+        };
+        assert_eq!(failure_text("fs.read", Some(plain)), "io_error: EIO");
+        assert_eq!(failure_text("fs.read", None), "fs.read did not apply");
+    }
 }

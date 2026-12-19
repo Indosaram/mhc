@@ -58,6 +58,7 @@ fn os_refusal(error: &MachineOpError) -> Option<OpError> {
     Some(OpError {
         code: "os_permission_denied".to_owned(),
         message: truncate_message(&message),
+        unanswered_path: None,
     })
 }
 
@@ -90,7 +91,11 @@ fn failure(error: &MachineOpError, confined: bool) -> OpOutcome {
     if error.code == OpErrorCode::Aborted {
         OpOutcome::cancelled("aborted", message)
     } else {
-        OpOutcome::failed(error.code.as_str(), message)
+        let mut outcome = OpOutcome::failed(error.code.as_str(), message);
+        if let (Some(path), Some(wire)) = (&error.unanswered_path, outcome.error.as_mut()) {
+            wire.unanswered_path = Some(path.to_string_lossy().into_owned());
+        }
+        outcome
     }
 }
 
@@ -265,6 +270,35 @@ mod tests {
         assert_eq!(denied.error.expect("err").code, "policy_denied");
 
         terminals.dispose().await;
+    }
+
+    #[test]
+    fn an_unanswered_lookup_keeps_its_stall_marker_on_the_wire() {
+        let stalled = Path::new("/mnt/stalled/a.txt");
+        let mop_err = MachineOpError::from(maho_machine_ops::FilesystemNotAnsweringError {
+            path: stalled.to_path_buf(),
+            deadline_ms: 5000,
+        });
+        for confined in [true, false] {
+            let outcome = failure(&mop_err, confined);
+            assert_eq!(outcome.state, OpState::Failed);
+            let decoded: OpOutcome =
+                serde_json::from_value(serde_json::to_value(&outcome).expect("encode"))
+                    .expect("decode");
+            let err = decoded.error.expect("err");
+            assert_eq!(err.code, "io_error");
+            assert_eq!(err.unanswered_path.as_deref(), Some("/mnt/stalled/a.txt"));
+            assert!(
+                err.message
+                    .contains("the filesystem did not answer within 5 s")
+            );
+        }
+
+        let plain = MachineOpError::new(OpErrorCode::IoError, "EIO");
+        assert_eq!(
+            failure(&plain, true).error.expect("err").unanswered_path,
+            None
+        );
     }
 
     #[test]
