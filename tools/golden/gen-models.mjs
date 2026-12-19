@@ -2,12 +2,14 @@
 // models.generated.ts) at SENPI_CATALOG_PIN, which may be newer than the parity pin (docs/divergences.md CAT-1).
 // Output is generated data; never hand-edit it. Usage: SENPI_SRC=<senpi at SENPI_CATALOG_PIN> bun tools/golden/gen-models.mjs [--check]
 //
-// The embedded catalog is senpi's `MODELS` with three load-time facts of crates/maho-ai left out:
+// The embedded catalog is senpi's `MODELS` with four load-time facts of crates/maho-ai left out:
 // - `meta`, `radius` and `typesafe` are not written: maho-ai inserts Meta from providers/data/meta.json, Radius
 //   comes from providers/data/radius.json, and Typesafe serves only the classifier catalog.
 // - `type: "chat"` is not written: every `MODELS` row is a chat model.
 // - an `inputLimits` that is only the default image resize is not written: maho-ai's MODELS loader applies it to
 //   every image-input model.
+// - `"audio"` is dropped from `input`: maho-ai has no audio content path (senpi 734e040691 is not ported) and its
+//   `InputModality` enum would reject the catalog, so advertising audio input would be wrong either way.
 // crates/maho-ai/data/image-models.json predates senpi's unified catalog (senpi#9948) and is not written here.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -34,6 +36,7 @@ for (const [provider, models] of Object.entries(MODELS)) {
 		const { type, ...row } = model;
 		if (type !== "chat") throw new Error(`${provider}/${id}: unexpected model type ${type}`);
 		if (JSON.stringify(row.inputLimits) === DEFAULT_IMAGE_LIMITS) delete row.inputLimits;
+		if (row.input?.includes("audio")) row.input = row.input.filter((input) => input !== "audio");
 		catalog[provider][id] = row;
 	}
 }

@@ -18,9 +18,12 @@ use crate::utils::capture_test_server::{
 const STRING_ARGUMENTS: [&str; 2] = [r#"{ "text": "#, r#""a\tb" }"#];
 
 fn catalog_model() -> Model {
-    crate::models_generated::get_builtin_model("mistral", "devstral-medium-latest")
-        .expect("devstral-medium-latest")
-        .clone()
+    // devstral-medium-latest left the catalog; the recorded requests keep its id on the same-shape Codestral row.
+    let mut model = crate::models_generated::get_builtin_model("mistral", "codestral-latest")
+        .expect("codestral-latest")
+        .clone();
+    model.id = "devstral-medium-latest".into();
+    model
 }
 
 fn chunk(model_id: &str, delta: Value, finish_reason: Option<&str>) -> Value {

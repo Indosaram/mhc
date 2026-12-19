@@ -205,6 +205,7 @@ fn unserved_swe2_lanes_are_not_routed() {
 #[test]
 fn upstream_prompt_preset_model_cases_resolve() {
     for (provider, id, preset) in [
+        ("openai", "gpt-6.3-astra", P::Gpt63),
         ("openai", "gpt-6.2-sol", P::Gpt62),
         ("openai", "gpt-6-astra", P::Gpt6Astra),
         ("openai", "gpt-5.6", P::Gpt56),

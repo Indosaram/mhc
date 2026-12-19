@@ -4111,7 +4111,7 @@ mod cache_checkpoint_tests {
         crate::models_generated::get_builtin_provider_models("anthropic")
             .expect("models")
             .into_iter()
-            .find(|model| model.id == "claude-sonnet-4-5")
+            .find(|model| model.id == "claude-sonnet-4-6")
             .expect("sonnet")
             .clone()
     }

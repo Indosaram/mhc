@@ -17,7 +17,7 @@ fn builtin(provider: &str, id: &str) -> Model {
 #[test]
 fn catalog_matches_senpi_generated_counts_and_order() {
     assert_eq!(get_builtin_providers().len(), 43);
-    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 1999);
+    assert_eq!(MODELS.values().map(IndexMap::len).sum::<usize>(), 2002);
     assert_eq!(
         get_builtin_providers().first().copied(),
         Some("alibaba-token-plan")
@@ -140,7 +140,7 @@ fn anthropic_claude_models_resolve_with_senpi_context_windows() {
         .into_iter()
         .filter(|m| m.id.starts_with("claude-"))
         .collect();
-    assert_eq!(claude.len(), 18);
+    assert_eq!(claude.len(), 16);
     let expected = [
         ("claude-fable-5", 1_000_000, 128_000),
         ("claude-fable-5-1", 1_000_000, 128_000),
@@ -256,7 +256,7 @@ fn thinking_levels_match_senpi() {
     );
     assert_eq!(clamp_thinking_level(&astra, L::Minimal), L::Low);
     assert_eq!(clamp_thinking_level(&astra, L::Off), L::Low);
-    let gpt4 = builtin("openai", "gpt-4");
+    let gpt4 = builtin("openai", "gpt-4.1");
     assert_eq!(get_supported_thinking_levels(&gpt4), vec![L::Off]);
     assert_eq!(clamp_thinking_level(&gpt4, L::High), L::Off);
     assert!(supports_xhigh(&opus) && supports_max(&opus));
@@ -2479,9 +2479,9 @@ const CATALOG_CASES: &[CatalogCase] = &[
         checks: &[Check::Has(&["off", "xhigh", "max"])],
     },
     CatalogCase {
-        title: "does not include xhigh or max for Claude Sonnet 4.5",
+        title: "does not include xhigh or max for a model on budget-based thinking (Haiku 4.5)",
         provider: "anthropic",
-        ids: &["claude-sonnet-4-5"],
+        ids: &["claude-haiku-4-5"],
         checks: &[Check::Lacks(&["xhigh", "max"])],
     },
     CatalogCase {
