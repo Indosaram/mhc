@@ -190,17 +190,25 @@ impl Identities {
         #[cfg(unix)]
         {
             // With no identity on disk there is nothing to compare with, so no stat per candidate either.
-            self.0.iter().any(|identity| identity.object.is_some())
-                && object_at(path).is_some_and(|object| self.named_by(&object).is_some())
+            self.has_objects() && object_at(path).is_some_and(|object| self.named_by(&object).is_some())
         }
         #[cfg(not(unix))]
         false
     }
 
     /// The identity file an open descriptor is, if any; `info` is its `fstat`. A candidate can become one after the
-    /// walk (a hard link swapped in), so the descriptor that will be read is the one checked.
+    /// walk (a hard link swapped in), so the descriptor that will be read is the one checked. With no identity on disk
+    /// there is nothing to compare with, so the descriptor is not probed: an unguarded search pays nothing per file.
     pub(crate) fn of_open_file(&self, file: &fs::File, info: &fs::Metadata) -> io::Result<Option<&Path>> {
+        if !self.has_objects() {
+            return Ok(None);
+        }
         Ok(object_of(file, info)?.and_then(|object| self.named_by(&object)))
+    }
+
+    /// Whether any identity file exists to be told from a candidate by the object it names.
+    fn has_objects(&self) -> bool {
+        self.0.iter().any(|identity| identity.object.is_some())
     }
 
     fn named_by(&self, object: &Object) -> Option<&Path> {
