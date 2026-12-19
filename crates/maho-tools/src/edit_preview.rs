@@ -5,7 +5,7 @@ use crate::edit_diff::{
     Edit, EditDiffResult, apply_edits_to_normalized_content, generate_diff_string, normalize_to_lf,
 };
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
-use maho_machine_ops::open_answered;
+use maho_machine_ops::{OpErrorCode, open_tool_file};
 use tokio::io::AsyncReadExt;
 
 /// Compute the diff for one or more edit operations without applying them.
@@ -18,11 +18,13 @@ pub async fn compute_edits_diff(
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
-    let mut file = match open_answered(&absolute, &options, None).await {
+    let mut file = match open_tool_file(&absolute, &options, None).await {
         Ok(file) => file,
         // A filesystem that did not answer says so in its message, which its io_error code alone would hide
-        // (senpi#6736).
-        Err(error) if error.is_filesystem_not_answering() => {
+        // (senpi#6736); a refused identity file keeps its own message (senpi#7528).
+        Err(error)
+            if error.is_filesystem_not_answering() || error.code == OpErrorCode::PolicyDenied =>
+        {
             return Err(tool_error_from_machine(error));
         }
         Err(error) => {

@@ -1,10 +1,13 @@
 //! Port of `packages/machine-ops/src/files/grep.ts`.
 
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::identity_access::{check_identity_access, open_tool_file};
+use crate::files::identity_walk::identity_walk;
 use crate::types::{AbortSignal, GrepMatch, GrepResult};
 use regex::Regex;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LINE_CHARS: usize = 500;
@@ -36,6 +39,8 @@ pub async fn local_grep(
         ));
     }
 
+    check_identity_access(root, None).await?;
+    let walk = identity_walk(root).await?;
     let info = tokio::fs::metadata(root)
         .await
         .map_err(|err| MachineOpError::from_io(&err, Some("stat"), Some(root)))?;
@@ -67,13 +72,17 @@ pub async fn local_grep(
                 if WALK_SKIP.contains(&name.to_string_lossy().as_ref()) {
                     continue;
                 }
+                let full = dirent.path();
+                if walk.hidden(&walk.start.join(full.strip_prefix(root).unwrap_or(&full))) {
+                    continue;
+                }
                 let Ok(ft) = dirent.file_type().await else {
                     continue;
                 };
                 if ft.is_dir() {
-                    pending.push_back(dirent.path());
+                    pending.push_back(full);
                 } else if ft.is_file() {
-                    files.push(dirent.path());
+                    files.push(full);
                 }
             }
         }
@@ -87,26 +96,13 @@ pub async fn local_grep(
                 "Operation aborted",
             ));
         }
-        if file != root
-            && let Some(max_bytes) = read_max_bytes
-        {
-            let Ok(meta) = tokio::fs::metadata(&file).await else {
-                continue;
-            };
-            if meta.len() > max_bytes as u64 {
-                continue;
+        let content = match read_grep_file(&file, root, read_max_bytes).await {
+            Ok(Some(content)) => content,
+            Ok(None) => continue,
+            Err(error) if file == root || error.code == OpErrorCode::PolicyDenied => {
+                return Err(error);
             }
-        }
-        let Ok(content) = tokio::fs::read(&file).await else {
-            if file == root {
-                let err = tokio::fs::read(&file)
-                    .await
-                    .err()
-                    .map(|e| MachineOpError::from_io(&e, Some("open"), Some(&file)))
-                    .unwrap_or_else(|| MachineOpError::new(OpErrorCode::IoError, "read failed"));
-                return Err(err);
-            }
-            continue;
+            Err(_) => continue,
         };
         if content.contains(&0) {
             continue;
@@ -134,4 +130,32 @@ pub async fn local_grep(
         matches,
         truncated: false,
     })
+}
+
+/// The bytes of one searched file, read through the identity guard; `None` skips a non-root file above the limit.
+async fn read_grep_file(
+    file: &Path,
+    root: &Path,
+    read_max_bytes: Option<usize>,
+) -> Result<Option<Vec<u8>>, MachineOpError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    let mut handle = open_tool_file(file, &options, None).await?;
+    if file != root
+        && let Some(max_bytes) = read_max_bytes
+    {
+        let meta = handle
+            .metadata()
+            .await
+            .map_err(|err| MachineOpError::from_io(&err, Some("fstat"), Some(file)))?;
+        if meta.len() > max_bytes as u64 {
+            return Ok(None);
+        }
+    }
+    let mut content = Vec::new();
+    handle
+        .read_to_end(&mut content)
+        .await
+        .map_err(|err| MachineOpError::from_io(&err, Some("read"), Some(file)))?;
+    Ok(Some(content))
 }

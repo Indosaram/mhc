@@ -6,14 +6,14 @@ use crate::definition::{
 };
 use crate::file_tool_host::{
     ToolPathCanonicalizer, ToolPathResolver, default_posix_path_resolver, lexical_canonical_path,
-    posix_dirname, run_in_process_file_mutation_queue,
+    posix_dirname, refuse_special_file, run_in_process_file_mutation_queue,
 };
 use crate::filesystem_policy::{
     FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
 };
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
 use crate::tool_machine::ToolMachine;
-use maho_machine_ops::{OpName, PathLockMode, ReadRequest, WriteRequest};
+use maho_machine_ops::{OpErrorCode, OpName, PathLockMode, ReadRequest, WriteRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::future::Future;
@@ -172,9 +172,12 @@ fn machine_write_baseline(machine: ToolMachine) -> WriteBaselineReader {
                 Ok(res) => Ok(WriteBaseline::Present {
                     content: String::from_utf8_lossy(&res.bytes).into_owned(),
                 }),
-                // A filesystem that does not answer fails the write now instead of again on the write itself
-                // (senpi#6736).
-                Err(op_err) if op_err.is_filesystem_not_answering() => {
+                // A refused identity file and a filesystem that does not answer both fail the write now instead of
+                // again on the write itself (senpi#6736, senpi#7528).
+                Err(op_err)
+                    if op_err.is_filesystem_not_answering()
+                        || op_err.code == OpErrorCode::PolicyDenied =>
+                {
                     Err(tool_error_from_machine(op_err))
                 }
                 Err(op_err) if machine_error_fs_code(&op_err) == "ENOENT" => {
@@ -235,6 +238,7 @@ pub fn create_core_write_tool_definition(
             {
                 admitted.await?;
             }
+            let machine_owned = custom_ops.is_none();
             let ops: Arc<dyn WriteOperations> = custom_ops.unwrap_or_else(|| {
                 Arc::new(MachineWriteOperations {
                     machine: machine.clone(),
@@ -274,6 +278,15 @@ pub fn create_core_write_tool_definition(
                             true
                         };
                         call.signal.check()?;
+                        // Before the baseline read: custom operations own their filesystem; the machine's would block
+                        // on a FIFO.
+                        if machine_owned {
+                            let ctx =
+                                machine.context(Some(&call.signal), Some(PathLockMode::Caller));
+                            refuse_special_file(&machine, &ctx, &fut_path, &input.path, "write")
+                                .await?;
+                            call.signal.check()?;
+                        }
                         let baseline = if may_read && let Some(reader) = &read_baseline {
                             reader(fut_path.clone()).await?
                         } else {

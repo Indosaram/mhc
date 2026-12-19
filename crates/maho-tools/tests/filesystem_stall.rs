@@ -131,6 +131,8 @@ async fn write_fails_on_an_unanswered_baseline_before_it_writes() {
         message.contains("the filesystem did not answer"),
         "{message}"
     );
-    assert_eq!(fake.call_log(), vec!["files.read"]);
+    // The special-file probe stats first (senpi#2888); a stat the filesystem leaves unanswered lets the call through
+    // to the baseline read, which fails it.
+    assert_eq!(fake.call_log(), vec!["files.stat", "files.read"]);
     assert!(!directory.path().join("held.txt").exists());
 }

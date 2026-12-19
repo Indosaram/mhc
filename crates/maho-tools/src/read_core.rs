@@ -8,7 +8,7 @@ use crate::definition::{
 };
 use crate::encoding::encode_base64;
 use crate::file_tool_host::{
-    ToolPathCanonicalizer, lexical_canonical_path, resolve_posix_tool_path,
+    ToolPathCanonicalizer, lexical_canonical_path, refuse_special_file, resolve_posix_tool_path,
     resolve_read_path_variants,
 };
 use crate::filesystem_policy::{
@@ -436,6 +436,14 @@ pub fn create_core_read_tool_definition(
                         "read",
                     )
                     .await?;
+                    call.signal.check()?;
+                }
+
+                // Custom operations own their filesystem; the machine's would block opening a FIFO or a device.
+                if custom_ops.is_none() {
+                    let ctx = machine.context(Some(&call.signal), None);
+                    refuse_special_file(&machine, &ctx, &absolute_path, &input.path, "read")
+                        .await?;
                     call.signal.check()?;
                 }
 

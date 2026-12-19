@@ -11,6 +11,9 @@ mod edit_parity;
 mod filesystem_stall;
 #[path = "grep_parity.rs"]
 mod grep_parity;
+#[cfg(unix)]
+#[path = "identity_files.rs"]
+mod identity_files;
 #[path = "policy.rs"]
 mod policy;
 #[path = "read_blocking.rs"]
@@ -23,6 +26,9 @@ mod read_window;
 mod sandbox;
 #[path = "shell_parity.rs"]
 mod shell_parity;
+#[cfg(unix)]
+#[path = "special_files.rs"]
+mod special_files;
 #[path = "tool_path_agent_dir.rs"]
 mod tool_path_agent_dir;
 #[path = "tool_path_before_op.rs"]

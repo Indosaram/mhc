@@ -2,6 +2,8 @@
 
 use crate::definition::ToolError;
 use crate::file_mutation_queue::with_file_mutation_queue;
+use crate::tool_machine::ToolMachine;
+use maho_machine_ops::{EntryType, OpContext, StatRequest};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
@@ -146,6 +148,37 @@ pub fn default_posix_path_resolver() -> ToolPathResolver {
 
 pub fn lexical_canonical_path() -> ToolPathCanonicalizer {
     Arc::new(|path| Box::pin(async move { Ok(path) }))
+}
+
+/// Refuses a target the machine's `files.stat` reports as `Other`: neither a regular file, a directory nor a symlink,
+/// such as a FIFO, a device or a socket. Opening a FIFO waits for a peer that may never come and a device may never
+/// reach end of file, so the file tools refuse such a target before they open it (senpi#2888). A target the machine
+/// cannot stat passes, so the tool's own access check or open still reports it as before.
+pub async fn refuse_special_file(
+    machine: &ToolMachine,
+    ctx: &OpContext,
+    absolute_path: &Path,
+    display_path: &str,
+    verb: &str,
+) -> Result<(), ToolError> {
+    let entry_type = machine
+        .ops()
+        .files()
+        .stat(
+            StatRequest {
+                path: absolute_path.to_string_lossy().into_owned(),
+                access: None,
+            },
+            ctx,
+        )
+        .await
+        .map(|stat| stat.entry_type);
+    if !matches!(entry_type, Ok(EntryType::Other)) {
+        return Ok(());
+    }
+    Err(ToolError::Message(format!(
+        "Could not {verb} file: {display_path}. It is a special file, not a regular file."
+    )))
 }
 
 const NARROW_NO_BREAK_SPACE: &str = "\u{202F}";

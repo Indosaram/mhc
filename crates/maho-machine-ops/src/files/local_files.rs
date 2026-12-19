@@ -1,13 +1,13 @@
 //! Port of `packages/machine-ops/src/files/local-files.ts`.
 
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::filesystem_answer::{
-    FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms, open_answered_ms,
-};
+use crate::files::filesystem_answer::{FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms};
 use crate::files::glob::{FdResolver, local_glob, walk_glob};
 use crate::files::grep::local_grep;
+use crate::files::identity_access::{check_identity_access, open_tool_file_ms};
+use crate::files::identity_walk::identity_walk;
 use crate::files::mutation_queue::acquire_file_mutation_lock;
-use crate::policy::filesystem::FilesystemOperation;
+use crate::policy::filesystem::{FilesystemOperation, canonicalize_filesystem_path};
 use crate::policy::gate::{check_path, gated, normalize_resolve, resolve_op_path};
 use crate::types::{
     AbortSignal, EditRequest, EditResult, EntryType, FileOps, GlobRequest, GlobResult, GrepRequest,
@@ -129,7 +129,7 @@ async fn read_within_limit(
     signal: &AbortSignal,
     deadline_ms: u64,
 ) -> Result<Vec<u8>, MachineOpError> {
-    let mut file = open_answered_ms(path, &read_options(), Some(signal), deadline_ms).await?;
+    let mut file = open_tool_file_ms(path, &read_options(), Some(signal), deadline_ms).await?;
     // An unbounded limit (the tool path) reads the whole file, with no extra stat.
     if let Some(limit) = limit {
         let info = file
@@ -147,8 +147,9 @@ async fn read_within_limit(
     Ok(bytes)
 }
 
-/// Replace the file's contents with `bytes`, like `std::fs::write`. The open does not truncate: a write whose open
-/// the filesystem answers only after the call gave up must not empty the file then, so truncation waits for the handle.
+/// Replace the file's contents with `bytes`, like `std::fs::write`. The open does not truncate: the descriptor must be
+/// authorized before even a destructive write, and a write whose open the filesystem answers only after the call gave
+/// up must not empty the file then, so truncation waits for the handle.
 async fn write_whole(
     path: &Path,
     bytes: &[u8],
@@ -157,7 +158,7 @@ async fn write_whole(
 ) -> Result<(), MachineOpError> {
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
-    let mut file = open_answered_ms(path, &options, Some(signal), deadline_ms).await?;
+    let mut file = open_tool_file_ms(path, &options, Some(signal), deadline_ms).await?;
     file.set_len(0)
         .await
         .map_err(|err| MachineOpError::from_io(&err, Some("ftruncate"), Some(path)))?;
@@ -176,7 +177,7 @@ async fn read_range(
     signal: &AbortSignal,
     deadline_ms: u64,
 ) -> Result<ReadResult, MachineOpError> {
-    let mut handle = open_answered_ms(path, &read_options(), Some(signal), deadline_ms).await?;
+    let mut handle = open_tool_file_ms(path, &read_options(), Some(signal), deadline_ms).await?;
     let info = handle
         .metadata()
         .await
@@ -237,7 +238,7 @@ async fn write_range(
     }
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
-    let mut handle = open_answered_ms(path, &options, Some(signal), deadline_ms).await?;
+    let mut handle = open_tool_file_ms(path, &options, Some(signal), deadline_ms).await?;
     if offset > 0 {
         handle
             .seek(std::io::SeekFrom::Start(offset))
@@ -548,17 +549,23 @@ impl FileOps for LocalFileOps {
             check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
             let args = json!({ "pattern": req.pattern, "cwd": req.cwd });
             gated(OpName::FilesGlob, &args, ctx, || async {
-                if self.force_walk {
-                    return walk_glob(&pattern, &cwd, req.limit.unwrap_or(1000), &ctx.signal).await;
+                check_identity_access(&cwd, None).await?;
+                let result = if self.force_walk {
+                    walk_glob(&pattern, &cwd, req.limit.unwrap_or(1000), &ctx.signal).await?
+                } else {
+                    local_glob(
+                        &pattern,
+                        &cwd,
+                        req.limit,
+                        &ctx.signal,
+                        self.resolve_fd.as_ref(),
+                    )
+                    .await?
+                };
+                for entry in &result.entries {
+                    check_identity_access(&normalize_resolve(&cwd, &entry.path), None).await?;
                 }
-                local_glob(
-                    &pattern,
-                    &cwd,
-                    req.limit,
-                    &ctx.signal,
-                    self.resolve_fd.as_ref(),
-                )
-                .await
+                Ok(result)
             })
             .await
         })
@@ -595,6 +602,7 @@ impl FileOps for LocalFileOps {
             let args = json!({ "path": req.path });
             let deadline_ms = self.answer_deadline_ms;
             gated(OpName::FilesStat, &args, ctx, || async {
+                check_identity_access(&path, None).await?;
                 if let Some(access_mode) = req.access {
                     filesystem_answer_ms(
                         check_access(path.clone(), access_mode),
@@ -613,6 +621,7 @@ impl FileOps for LocalFileOps {
                     deadline_ms,
                 )
                 .await?;
+                check_identity_access(&path, Some(&meta)).await?;
                 Ok(StatResult {
                     path,
                     entry_type: entry_type(&meta.file_type()),
@@ -638,14 +647,28 @@ impl FileOps for LocalFileOps {
             let args = json!({ "path": req.path });
             let deadline_ms = self.answer_deadline_ms;
             gated(OpName::FilesList, &args, ctx, || async {
-                let entries = filesystem_answer_ms(
+                check_identity_access(&path, None).await?;
+                let walk = identity_walk(&path).await?;
+                let mut entries = Vec::new();
+                for entry in filesystem_answer_ms(
                     read_dir_entries(&path),
                     "scandir",
                     &path,
                     Some(&ctx.signal),
                     deadline_ms,
                 )
-                .await?;
+                .await?
+                {
+                    let file = walk.start.join(&entry.name);
+                    if walk.hidden(&file)
+                        || (entry.entry_type == EntryType::Symlink
+                            && walk.hidden(&canonicalize_filesystem_path(&file).await?))
+                    {
+                        continue;
+                    }
+                    check_identity_access(&file, None).await?;
+                    entries.push(entry);
+                }
                 Ok(ListResult { path, entries })
             })
             .await
