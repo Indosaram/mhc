@@ -78,6 +78,8 @@ pub fn sweep_expired_evidence(
         match newest_timestamp(&path) {
             Ok(newest) if newest >= cutoff => continue,
             Ok(_) => {}
+            // Another session sweeping the same project removed it (or part of it) meanwhile.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 result.failed.push(SweepFailure {
                     path: display,
