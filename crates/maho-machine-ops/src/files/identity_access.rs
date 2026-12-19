@@ -179,17 +179,47 @@ async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpErr
     }
 }
 
-/// The filesystem object a metadata record names: device and inode where the platform reports them.
-fn file_key(info: &std::fs::Metadata) -> Option<(u64, u64)> {
+/// A file opened for its identity alone: no access rights are requested, so a file another process holds open cannot
+/// refuse the open.
+#[cfg(windows)]
+fn object_handle(path: &Path) -> std::io::Result<same_file::Handle> {
+    use std::os::windows::fs::OpenOptionsExt;
+    same_file::Handle::from_file(std::fs::OpenOptions::new().access_mode(0).open(path)?)
+}
+
+/// Whether `name` is the very file `canonical` names, `info` being its metadata: the same device and inode where the
+/// platform reports them.
+async fn is_same_object(
+    canonical: &Path,
+    info: &std::fs::Metadata,
+    name: &Path,
+) -> Result<bool, MachineOpError> {
+    let Some(identity) = metadata(name).await? else {
+        return Ok(false);
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some((info.dev(), info.ino()))
+        let _ = canonical;
+        Ok((identity.dev(), identity.ino()) == (info.dev(), info.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = info;
-        None
+        // std reports no volume serial number or file index on stable, so the two files are compared as handles
+        // (`same_file`) opened by path. Hard links are the same size, which spares the opens for every other file.
+        if !info.is_file() || !identity.is_file() || info.len() != identity.len() {
+            return Ok(false);
+        }
+        match object_handle(canonical).and_then(|target| Ok(target == object_handle(name)?)) {
+            Ok(same) => Ok(same),
+            Err(error) if is_missing_path_error(&error) => Ok(false),
+            Err(error) => Err(MachineOpError::from_io(&error, Some("stat"), Some(name))),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (canonical, info, identity);
+        Ok(false)
     }
 }
 
@@ -220,9 +250,8 @@ pub async fn check_identity_access(
         {
             return Err(refused(&name));
         }
-        if let Some(key) = info.and_then(file_key)
-            && let Some(identity) = metadata(&name).await?
-            && file_key(&identity) == Some(key)
+        if let Some(info) = info
+            && is_same_object(&canonical, info, &name).await?
         {
             return Err(refused(&name));
         }
@@ -287,5 +316,42 @@ mod tests {
         ] {
             assert!(!variant(name, "device-identity.json"), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_hard_link_to_an_identity_file_is_refused_and_a_look_alike_is_not() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let service = root.join("svc");
+        tokio::fs::create_dir(&service).await.expect("mkdir svc");
+        let identity = service.join("device-identity.json");
+        tokio::fs::write(&identity, "{}\n")
+            .await
+            .expect("write identity");
+        let alias = root.join("alias.txt");
+        std::fs::hard_link(&identity, &alias).expect("hard link");
+        // The same size as the identity, but another file.
+        let look_alike = root.join("look-alike.txt");
+        tokio::fs::write(&look_alike, "{}\n")
+            .await
+            .expect("write look-alike");
+
+        with_device_identity_directory(Some(service), async {
+            let error = check_identity_access(&alias, None)
+                .await
+                .expect_err("a hard link to an identity is refused");
+            assert_eq!(error.code, OpErrorCode::PolicyDenied);
+            assert!(
+                error.message.starts_with(IDENTITY_FILE_REFUSED),
+                "{}",
+                error.message
+            );
+            check_identity_access(&look_alike, None)
+                .await
+                .expect("a file of the same size is not an identity");
+        })
+        .await;
     }
 }

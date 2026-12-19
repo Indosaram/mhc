@@ -89,11 +89,13 @@ pub async fn search_with_options(
                 options.batch_budget,
                 deadline,
                 signal,
+                |canonical, info| guard.hides(canonical, info),
             )
             .await?,
         );
-        // rg receives only enumerated files, so dropping identities here keeps it from opening them (senpi#7528).
-        super::rg::enumerate::drop_hidden(walked, |canonical| guard.hides(canonical));
+        // Identities are dropped while the candidates are collected (senpi#7528): before the ordinals, the binary scan
+        // and the search name any file, so rg is only ever handed files that survive. The `--files` listing still
+        // walks identity directories, reading directory entries and ignore files but no file contents.
         let candidates: Vec<_> = match &request.resume_after {
             None => walked.clone(),
             Some(cursor) => walked

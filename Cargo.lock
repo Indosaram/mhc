@@ -4553,6 +4553,7 @@ dependencies = [
  "memchr",
  "rayon",
  "regex-syntax",
+ "same-file",
  "tempfile",
 ]
 
@@ -4638,6 +4639,7 @@ dependencies = [
  "maho-pty",
  "nix 0.28.0",
  "regex",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

@@ -3,6 +3,8 @@ use crate::{
     machine::ToolMachine,
 };
 use maho_machine_ops::{EntryType, OpErrorCode, StatRequest};
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Path probe through the shared operation layer; the search engine itself stays in this tool. The probe ignores
@@ -110,6 +112,10 @@ pub async fn resolve_grep_roots(
 pub(crate) struct IdentityGuard {
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
+    /// Device and inode of every identity file that exists, read once: a candidate is compared with these instead of
+    /// stat-ing each identity per candidate. Where std reports no such pair the guard compares names only.
+    #[cfg(unix)]
+    objects: HashSet<(u64, u64)>,
 }
 
 impl IdentityGuard {
@@ -117,13 +123,28 @@ impl IdentityGuard {
         let unavailable = |error: maho_machine_ops::MachineOpError| {
             super::engine::GrepEngineError::EngineUnavailable(error.message)
         };
+        let dirs = maho_machine_ops::protected_directories()
+            .await
+            .map_err(unavailable)?;
+        let files = maho_machine_ops::identity_files_for_native_search()
+            .await
+            .map_err(unavailable)?;
+        #[cfg(unix)]
+        let objects = {
+            use std::os::unix::fs::MetadataExt;
+            let mut objects = HashSet::new();
+            for file in &files {
+                if let Ok(info) = tokio::fs::metadata(file).await {
+                    objects.insert((info.dev(), info.ino()));
+                }
+            }
+            objects
+        };
         Ok(Self {
-            dirs: maho_machine_ops::protected_directories()
-                .await
-                .map_err(unavailable)?,
-            files: maho_machine_ops::identity_files_for_native_search()
-                .await
-                .map_err(unavailable)?,
+            dirs,
+            files,
+            #[cfg(unix)]
+            objects,
         })
     }
 
@@ -142,9 +163,9 @@ impl IdentityGuard {
         Self::strings(&self.files)
     }
 
-    /// Whether a canonical candidate lies in an identity directory or is an identity file, by name or, on Unix, by
-    /// device and inode (a hard link need not resemble the identity).
-    pub fn hides(&self, canonical: &Path) -> bool {
+    /// Whether a canonical candidate, whose metadata is `info`, lies in an identity directory or is an identity file, by
+    /// name or, on Unix, by device and inode (a hard link need not resemble the identity). It does no I/O.
+    pub fn hides(&self, canonical: &Path, info: &std::fs::Metadata) -> bool {
         if self.dirs.iter().any(|dir| canonical.starts_with(dir))
             || self.files.iter().any(|f| f == canonical)
         {
@@ -153,15 +174,12 @@ impl IdentityGuard {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let Ok(info) = std::fs::metadata(canonical) else {
-                return false;
-            };
-            self.files.iter().any(|file| {
-                std::fs::metadata(file)
-                    .is_ok_and(|id| id.dev() == info.dev() && id.ino() == info.ino())
-            })
+            self.objects.contains(&(info.dev(), info.ino()))
         }
         #[cfg(not(unix))]
-        false
+        {
+            let _ = info;
+            false
+        }
     }
 }
