@@ -148,6 +148,8 @@ fn with_context_provenance(source: &Value, target: Value) -> Value {
 
 // PERF-DIVERGENCE(senpi coding-agent messages.ts): convertToLlm maps the input array, sharing passthrough message objects; we take the history by value and move passthrough messages and custom content blocks into the output instead of deep-copying them.
 pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
+    // omo#11527: a reply-language note follows long stretches of tool output.
+    let messages = crate::user_language::insert_reply_language_notes(messages);
     let mut converted: Vec<Value> = Vec::with_capacity(messages.len());
     for mut message in messages {
         let role = message
@@ -206,11 +208,23 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                // The summary replaces the user's own turns, so it names their reply language (omo#11527).
+                let note = crate::user_language::recorded_reply_language(
+                    message.get("userLanguage"),
+                    message.get("userLanguageRequested"),
+                )
+                .map(|language| {
+                    format!(
+                        "\n\n{}",
+                        crate::user_language::reply_language_note(&language)
+                    )
+                })
+                .unwrap_or_default();
                 converted.push(with_context_provenance(
                     &message,
                     user_message(
                         vec![text_block(format!(
-                            "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
+                            "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}{note}"
                         ))],
                         timestamp,
                     ),
@@ -537,6 +551,9 @@ pub fn convert_agent_messages_for_transport(
     if messages.iter().any(has_non_canonical_custom_role) {
         return convert_agent_messages_via_json(messages, options);
     }
+    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts.
+    let messages =
+        crate::user_language::insert_reply_language_notes_typed(&messages).unwrap_or(messages);
     // Same projection and failed-turn filter as the JSON `convert_to_llm` (the bash text, the
     // summary wrappers and the custom content are built from the same fields).
     let mut converted = match normalize_as_json_round_trips(
@@ -564,7 +581,12 @@ pub fn convert_agent_messages_to_llm(messages: &[AgentMessage]) -> Option<Vec<Me
     if messages.iter().any(has_non_canonical_custom_role) {
         return None;
     }
-    normalize_as_json_round_trips(maho_agent::harness::messages::convert_to_llm_ref(messages)).ok()
+    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts.
+    let converted = match crate::user_language::insert_reply_language_notes_typed(messages) {
+        Some(noted) => maho_agent::harness::messages::convert_to_llm(noted),
+        None => maho_agent::harness::messages::convert_to_llm_ref(messages),
+    };
+    normalize_as_json_round_trips(converted).ok()
 }
 
 /// `serde_json::from_value(serde_json::to_value(message))` for each provider message, without the
@@ -1367,6 +1389,44 @@ mod tests {
         assert!(matches!(
             &typed[..],
             [Message::User(UserMessage { content: UserContent::Text(text), .. })] if text == "x"
+        ));
+    }
+
+    #[test]
+    fn typed_transport_conversion_inserts_the_json_reply_language_note() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        let transcript = vec![
+            agent_message(
+                json!({ "role": "user", "content": "이 파일 좀 읽어줘", "timestamp": 1 }),
+            ),
+            agent_message(assistant_value(
+                "toolUse",
+                json!([{ "type": "toolCall", "id": "call_1", "name": "read", "arguments": { "path": "a" } }]),
+                2,
+            )),
+            agent_message(
+                json!({ "role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+                "content": [{ "type": "text", "text": "x ".repeat(2_500) }], "isError": false, "timestamp": 3 }),
+            ),
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "done" }]),
+                4,
+            )),
+        ];
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(
+            typed,
+            convert_agent_messages_via_json(transcript.clone(), &options)
+        );
+        assert_eq!(typed.len(), transcript.len() + 1);
+        assert!(has_text_starting_with(
+            &typed,
+            "Reply language: Korean (the language of the user's messages)."
+        ));
+        assert!(has_text_starting_with(
+            &convert_agent_messages_to_llm(&transcript).expect("typed conversion"),
+            "Reply language: Korean"
         ));
     }
 

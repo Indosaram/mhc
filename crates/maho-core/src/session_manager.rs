@@ -629,13 +629,16 @@ fn build_session_context_from_path<'a>(
                 .filter_map(|entry| entry.get("id").and_then(Value::as_str))
                 .collect()
         });
-    let selected = context_entry_refs(path);
-    let projected: Vec<(&Value, Vec<Value>)> = selected
+    let selected = context_entry_refs(path.clone());
+    let mut projected: Vec<(&Value, Vec<Value>)> = selected
         .iter()
         .copied()
         .zip(materialize(selected.clone()))
         .map(|(entry, full)| (entry, session_entry_to_context_messages(&full)))
         .collect();
+    if let Some((head, messages)) = projected.first_mut() {
+        crate::compaction_reply_language::annotate_compaction_user_language(head, messages, &path);
+    }
     let mut retained_messages: Vec<Value> = Vec::new();
     if let Some(retained_ids) = &retained_ids {
         for (entry, messages) in &projected {
@@ -3065,6 +3068,32 @@ impl SessionManager {
         usage: Option<Value>,
         from_hook: Option<bool>,
     ) -> Value {
+        self.append_compaction_with_reply_language(
+            summary,
+            first_kept_entry_id,
+            tokens_before,
+            details,
+            usage,
+            from_hook,
+            crate::compaction_reply_language::CompactionReplyLanguageFields::default(),
+        )
+    }
+
+    /// senpi `appendCompaction(..., replyLanguage)`: `reply_language` is the reply language the
+    /// caller read from the context the compaction replaces (`compaction_reply_language_fields`,
+    /// omo#11527); the append itself reads no history for it (senpi#8472). The entry also pins the
+    /// session's first user message when the kept window starts after it (oh-my-openagent#9570).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_compaction_with_reply_language(
+        &mut self,
+        summary: &str,
+        first_kept_entry_id: &str,
+        tokens_before: i64,
+        details: Option<Value>,
+        usage: Option<Value>,
+        from_hook: Option<bool>,
+        reply_language: crate::compaction_reply_language::CompactionReplyLanguageFields,
+    ) -> Value {
         let first_user_message = self.brief_before_kept_window(first_kept_entry_id);
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
@@ -3082,6 +3111,7 @@ impl SessionManager {
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
         }
+        reply_language.insert_into(&mut entry);
         if let Some(first_user_message) = first_user_message {
             entry.insert("firstUserMessage".to_owned(), first_user_message.to_value());
         }
@@ -6664,6 +6694,71 @@ mod tests {
             None,
         );
         assert!(entry.get("firstUserMessage").is_none());
+    }
+
+    #[test]
+    fn a_compaction_records_the_reply_language_and_its_summary_names_it() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(
+            json!({ "role": "user", "content": "이 함수 좀 고쳐줘", "timestamp": 1 }),
+        );
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept = manager
+            .append_message(json!({ "role": "user", "content": "계속 진행해줘", "timestamp": 2 }));
+        let replaced = manager.current_context().messages;
+        let entry = manager.append_compaction_with_reply_language(
+            "digest",
+            kept["id"].as_str().expect("kept"),
+            10,
+            None,
+            None,
+            None,
+            crate::compaction_reply_language::compaction_reply_language_fields(&replaced),
+        );
+        assert_eq!(entry["userLanguage"], "Korean");
+        assert_eq!(entry["userLanguageRequested"], false);
+        let context = manager.current_context();
+        let summary = context
+            .messages
+            .iter()
+            .find(|message| message["role"] == "compactionSummary")
+            .expect("summary");
+        assert_eq!(summary["userLanguage"], "Korean");
+        let converted = crate::messages::convert_to_llm(context.messages.clone());
+        let summary_text = converted
+            .iter()
+            .filter_map(|message| message["content"][0]["text"].as_str())
+            .find(|text| text.contains("<summary>"))
+            .expect("summary text");
+        assert!(
+            summary_text.contains("Reply language: Korean (the language of the user's messages).")
+        );
+
+        // An entry written before the record existed reads the language from the user turns on its path.
+        let mut legacy = SessionManager::in_memory("/tmp", None, None);
+        legacy.append_message(
+            json!({ "role": "user", "content": "이 함수 좀 고쳐줘", "timestamp": 1 }),
+        );
+        let kept = legacy
+            .append_message(json!({ "role": "user", "content": "계속 진행해줘", "timestamp": 2 }));
+        let entry = legacy.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(entry.get("userLanguage").is_none());
+        let summary = legacy
+            .current_context()
+            .messages
+            .into_iter()
+            .find(|message| message["role"] == "compactionSummary")
+            .expect("summary");
+        assert_eq!(summary["userLanguage"], "Korean");
     }
 
     #[test]

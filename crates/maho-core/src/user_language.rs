@@ -1,0 +1,550 @@
+//! Port of senpi `packages/coding-agent/src/core/user-language.ts`.
+//!
+//! The user's reply language, carried through long English stretches of context (omo#11527).
+//!
+//! A long session puts a lot of English between the user's last message and the next reply: tool
+//! results, skill bodies, harness notices, and after a compaction an English summary in place of the
+//! user's own turns. The model then answers in the language of the most recent context. Each request
+//! therefore carries a short note naming the reply language after such a stretch: the language the
+//! user explicitly asked for, else the non-Latin language they write in. The note is derived only
+//! from the messages themselves, at fixed positions, so every request extends the previous one
+//! unchanged and the provider's cache prefix stays valid.
+
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex, PoisonError};
+
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::reply_language_reading::{
+    ReplyLanguageReading, SCRIPT_LANGUAGE_NAMES, read_reply_language,
+};
+use crate::reply_language_request::{read_reply_language_request, requestable_language_names};
+use crate::tool_result_user_words::{details_user_words, follower_message, tool_result_user_words};
+use maho_agent::harness::messages::CustomMessageContent;
+use maho_agent::types::{AgentMessage, CustomAgentMessage};
+use maho_ai::types::{ContentBlock, Message, TextContent, UserContent, UserMessage};
+
+/// Harness text (tool output, notices, summaries) since the user's last message that earns a note.
+pub const REPLY_LANGUAGE_NOTE_MIN_CHARS: usize = 4000;
+
+/// The reply language and whether the user explicitly asked for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyLanguage {
+    pub language: &'static str,
+    pub requested: bool,
+}
+
+/// Every language name a note can carry; a note never carries any other text.
+static REPLY_LANGUAGE_NAMES: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut names: Vec<&'static str> = SCRIPT_LANGUAGE_NAMES.to_vec();
+    for name in requestable_language_names() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+});
+
+const WRITTEN: &str = "the language of the user's messages";
+const REQUESTED: &str = "the user asked for it";
+
+pub fn reply_language_note(reply_language: &ReplyLanguage) -> String {
+    let ReplyLanguage {
+        language,
+        requested,
+    } = reply_language;
+    let source = if *requested { REQUESTED } else { WRITTEN };
+    format!(
+        "Reply language: {language} ({source}). The text since the user's last message is tool output, files, notices or a summary; keep writing to the user in {language}."
+    )
+}
+
+static NOTED_LANGUAGE: LazyLock<Regex> = LazyLock::new(|| {
+    let names = REPLY_LANGUAGE_NAMES
+        .iter()
+        .map(|name| regex::escape(name))
+        .collect::<Vec<_>>()
+        .join("|");
+    Regex::new(&format!(
+        r"Reply language: ({names}) \(({}|{})\)",
+        regex::escape(WRITTEN),
+        regex::escape(REQUESTED)
+    ))
+    .expect("NOTED_LANGUAGE is a valid regex")
+});
+
+fn known_language(name: &str) -> Option<&'static str> {
+    REPLY_LANGUAGE_NAMES
+        .iter()
+        .copied()
+        .find(|known| *known == name)
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReplyLanguageState {
+    requested: Option<&'static str>,
+    written: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+struct UserMessageReading {
+    noted: Option<ReplyLanguage>,
+    request: Option<&'static str>,
+    reading: ReplyLanguageReading,
+}
+
+/// Session files are parsed without validation, so content may be missing or malformed.
+fn text_of(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .map(|block| {
+                block
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// Readings of user-message text, keyed by the text's hash and length.
+// PERF-DIVERGENCE(senpi user-language.ts): upstream keeps each reading in a WeakMap keyed by the
+// message object and revalidated by a content hash; JSON values have no identity here, so the
+// reading (a pure function of the text) is cached by the text's hash and length, and the cache is
+// dropped whole once it reaches `READING_CACHE_LIMIT` entries.
+static READINGS: LazyLock<Mutex<HashMap<(u64, usize), UserMessageReading>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+const READING_CACHE_LIMIT: usize = 4096;
+
+fn read_user_text(text: &str) -> UserMessageReading {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = (hasher.finish(), text.len());
+    if let Some(cached) = READINGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return cached.clone();
+    }
+    let noted = NOTED_LANGUAGE.captures(text).and_then(|captures| {
+        Some(ReplyLanguage {
+            language: known_language(captures.get(1)?.as_str())?,
+            requested: captures.get(2).map(|source| source.as_str()) == Some(REQUESTED),
+        })
+    });
+    let reading = match noted {
+        Some(noted) => UserMessageReading {
+            noted: Some(noted),
+            request: None,
+            reading: ReplyLanguageReading::None,
+        },
+        None => UserMessageReading {
+            noted: None,
+            request: read_reply_language_request(text),
+            reading: read_reply_language(text),
+        },
+    };
+    let mut readings = READINGS.lock().unwrap_or_else(PoisonError::into_inner);
+    if readings.len() >= READING_CACHE_LIMIT {
+        readings.clear();
+    }
+    readings.insert(key, reading.clone());
+    reading
+}
+
+fn advance(state: ReplyLanguageState, text: &str) -> ReplyLanguageState {
+    let UserMessageReading {
+        noted,
+        request,
+        reading,
+    } = read_user_text(text);
+    if let Some(noted) = noted {
+        return if noted.requested {
+            ReplyLanguageState {
+                requested: Some(noted.language),
+                ..state
+            }
+        } else {
+            ReplyLanguageState {
+                requested: None,
+                written: Some(noted.language),
+            }
+        };
+    }
+    let written = match reading {
+        ReplyLanguageReading::None => state.written,
+        ReplyLanguageReading::Latin => None,
+        ReplyLanguageReading::Language(language) => Some(language),
+    };
+    ReplyLanguageState {
+        requested: request.or(state.requested),
+        written,
+    }
+}
+
+fn summary_state(summary: &Value) -> ReplyLanguageState {
+    let Some(language) = summary
+        .get("userLanguage")
+        .and_then(Value::as_str)
+        .and_then(known_language)
+    else {
+        return ReplyLanguageState::default();
+    };
+    if summary
+        .get("userLanguageRequested")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        ReplyLanguageState {
+            requested: Some(language),
+            written: None,
+        }
+    } else {
+        ReplyLanguageState {
+            requested: None,
+            written: Some(language),
+        }
+    }
+}
+
+/// A reply language read back from a session file; only one of the fixed names is ever accepted.
+pub fn recorded_reply_language(
+    language: Option<&Value>,
+    requested: Option<&Value>,
+) -> Option<ReplyLanguage> {
+    Some(ReplyLanguage {
+        language: known_language(language?.as_str()?)?,
+        requested: requested.and_then(Value::as_bool) == Some(true),
+    })
+}
+
+fn current(state: &ReplyLanguageState) -> Option<ReplyLanguage> {
+    if let Some(language) = state.requested {
+        return Some(ReplyLanguage {
+            language,
+            requested: true,
+        });
+    }
+    state.written.map(|language| ReplyLanguage {
+        language,
+        requested: false,
+    })
+}
+
+fn role_of(message: &Value) -> &str {
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+/// The reply language a context establishes, oldest to newest: a compaction summary carries the
+/// language of the turns it replaced, and each later user message advances it.
+pub fn reply_language_of<'a>(
+    messages: impl IntoIterator<Item = &'a Value>,
+) -> Option<ReplyLanguage> {
+    let mut state = ReplyLanguageState::default();
+    for message in messages {
+        match role_of(message) {
+            "user" => state = advance(state, &text_of(message.get("content"))),
+            "compactionSummary" => state = summary_state(message),
+            _ => {}
+        }
+    }
+    current(&state)
+}
+
+/// What the note pass reads from one message, from its JSON or its typed form alike, so the typed
+/// transport conversion inserts exactly the notes the JSON `convert_to_llm` does.
+enum NoteView {
+    User(String),
+    CompactionSummary(ReplyLanguageState),
+    ToolResult { user_words: bool, harness: usize },
+    Assistant,
+    Other { harness: usize },
+}
+
+fn harness_text_length(message: &Value) -> usize {
+    match role_of(message) {
+        "toolResult" | "custom" => utf16_len(&text_of(message.get("content"))),
+        "bashExecution" => {
+            if message.get("excludeFromContext").and_then(Value::as_bool) == Some(true) {
+                0
+            } else {
+                utf16_len(&text_of(message.get("command")))
+                    + utf16_len(&text_of(message.get("output")))
+            }
+        }
+        "branchSummary" => utf16_len(&text_of(message.get("summary"))),
+        _ => 0,
+    }
+}
+
+fn json_view(message: &Value) -> NoteView {
+    match role_of(message) {
+        "user" => NoteView::User(text_of(message.get("content"))),
+        "compactionSummary" => NoteView::CompactionSummary(summary_state(message)),
+        "toolResult" if !tool_result_user_words(message).is_empty() => NoteView::ToolResult {
+            user_words: true,
+            harness: 0,
+        },
+        "toolResult" => NoteView::ToolResult {
+            user_words: false,
+            harness: harness_text_length(message),
+        },
+        "assistant" => NoteView::Assistant,
+        _ => NoteView::Other {
+            harness: harness_text_length(message),
+        },
+    }
+}
+
+/// `text_of` over typed content blocks: each block's text (none for a non-text block), joined by newlines.
+fn blocks_text(blocks: &[ContentBlock]) -> String {
+    blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => text.text.as_str(),
+            _ => "",
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn typed_view(message: &AgentMessage) -> NoteView {
+    match message {
+        AgentMessage::Llm(Message::User(user)) => NoteView::User(match &user.content {
+            UserContent::Text(text) => text.clone(),
+            UserContent::Blocks(blocks) => blocks_text(blocks),
+        }),
+        AgentMessage::Llm(Message::Assistant(_)) => NoteView::Assistant,
+        AgentMessage::Llm(Message::ToolResult(result)) => {
+            if details_user_words(result.details.as_ref()).is_empty() {
+                NoteView::ToolResult {
+                    user_words: false,
+                    harness: utf16_len(&blocks_text(&result.content)),
+                }
+            } else {
+                NoteView::ToolResult {
+                    user_words: true,
+                    harness: 0,
+                }
+            }
+        }
+        AgentMessage::Llm(_) => NoteView::Other { harness: 0 },
+        AgentMessage::Custom(CustomAgentMessage::Custom(custom)) => NoteView::Other {
+            harness: utf16_len(&match &custom.content {
+                CustomMessageContent::Text(text) => text.clone(),
+                CustomMessageContent::Blocks(blocks) => blocks_text(blocks),
+            }),
+        },
+        AgentMessage::Custom(CustomAgentMessage::BashExecution(bash)) => NoteView::Other {
+            harness: if bash.exclude_from_context == Some(true) {
+                0
+            } else {
+                utf16_len(&bash.command) + utf16_len(&bash.output)
+            },
+        },
+        AgentMessage::Custom(CustomAgentMessage::BranchSummary(branch)) => NoteView::Other {
+            harness: utf16_len(&branch.summary),
+        },
+        // The typed summary carries no reply language, as its JSON form read back would not.
+        AgentMessage::Custom(CustomAgentMessage::CompactionSummary(_)) => {
+            NoteView::CompactionSummary(ReplyLanguageState::default())
+        }
+    }
+}
+
+/// The positions a reply-language note follows, each with the language it names. A note follows a
+/// tool-result run that the next assistant message (or the end) follows, once harness text since
+/// the user's last message reaches the threshold. The user's own message resets the count. A run
+/// that carries words the user typed into a tool's answer gets no note: those words already follow
+/// the run as a user message (senpi#2920), and a second user message right after them would break
+/// strict alternation (senpi#2118). A compaction summary names the language in its own text block
+/// instead (`convert_to_llm`).
+fn note_positions(views: &[NoteView]) -> Vec<(usize, ReplyLanguage)> {
+    let mut state = ReplyLanguageState::default();
+    let mut pending = 0usize;
+    let mut run_has_user_words = false;
+    let mut positions = Vec::new();
+    for (index, view) in views.iter().enumerate() {
+        if !matches!(view, NoteView::ToolResult { .. }) {
+            run_has_user_words = false;
+        }
+        let harness = match view {
+            NoteView::User(text) => {
+                state = advance(state, text);
+                pending = 0;
+                continue;
+            }
+            NoteView::CompactionSummary(summary) => {
+                state = summary.clone();
+                pending = 0;
+                continue;
+            }
+            NoteView::ToolResult {
+                user_words: true, ..
+            } => {
+                run_has_user_words = true;
+                pending = 0;
+                continue;
+            }
+            NoteView::ToolResult { harness, .. } | NoteView::Other { harness } => *harness,
+            NoteView::Assistant => 0,
+        };
+        pending += harness;
+        let next_is_assistant_or_end = views
+            .get(index + 1)
+            .is_none_or(|next| matches!(next, NoteView::Assistant));
+        if let (NoteView::ToolResult { .. }, Some(language)) = (view, current(&state))
+            && !run_has_user_words
+            && pending >= REPLY_LANGUAGE_NOTE_MIN_CHARS
+            && next_is_assistant_or_end
+        {
+            positions.push((index, language));
+            pending = 0;
+        }
+    }
+    positions
+}
+
+/// Inserts each reply-language note `note_positions` finds after the tool result it follows.
+pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
+    let views: Vec<NoteView> = messages.iter().map(json_view).collect();
+    let positions = note_positions(&views);
+    if positions.is_empty() {
+        return messages;
+    }
+    let mut notes = positions.into_iter().peekable();
+    let mut result = Vec::with_capacity(messages.len() + notes.len());
+    for (index, message) in messages.into_iter().enumerate() {
+        let note = notes
+            .next_if(|(position, _)| *position == index)
+            .map(|(_, language)| {
+                // The note belongs to the results it follows, like the words a user types into a tool's answer.
+                follower_message(
+                    vec![json!({"type": "text", "text": reply_language_note(&language)})],
+                    &message,
+                )
+            });
+        result.push(message);
+        result.extend(note);
+    }
+    result
+}
+
+/// `insert_reply_language_notes` over typed agent messages, for the typed transport conversion;
+/// `None` when no note applies, so the caller keeps its messages untouched.
+pub fn insert_reply_language_notes_typed(messages: &[AgentMessage]) -> Option<Vec<AgentMessage>> {
+    let views: Vec<NoteView> = messages.iter().map(typed_view).collect();
+    let positions = note_positions(&views);
+    if positions.is_empty() {
+        return None;
+    }
+    let mut notes = positions.into_iter().peekable();
+    let mut result = Vec::with_capacity(messages.len() + notes.len());
+    for (index, message) in messages.iter().enumerate() {
+        result.push(message.clone());
+        if let Some((_, language)) = notes.next_if(|(position, _)| *position == index) {
+            // A typed tool result carries no request-local provenance, so its note is a plain user turn.
+            result.push(AgentMessage::Llm(Message::User(UserMessage {
+                content: UserContent::Blocks(vec![ContentBlock::Text(TextContent {
+                    text: reply_language_note(&language),
+                    audience: None,
+                    text_signature: None,
+                })]),
+                timestamp: match message {
+                    AgentMessage::Llm(Message::ToolResult(tool_result)) => tool_result.timestamp,
+                    _ => 0,
+                },
+            })));
+        }
+    }
+    Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": [{"type": "text", "text": text}], "timestamp": 1})
+    }
+
+    fn tool_result(text: &str) -> Value {
+        json!({"role": "toolResult", "toolCallId": "c", "toolName": "read", "content": [{"type": "text", "text": text}], "isError": false, "timestamp": 2})
+    }
+
+    fn assistant() -> Value {
+        json!({"role": "assistant", "content": [], "timestamp": 3})
+    }
+
+    #[test]
+    fn korean_user_text_sets_the_reply_language_and_an_explicit_request_outranks_it() {
+        let written = reply_language_of(&[user("이 함수 좀 고쳐줘")]);
+        assert_eq!(
+            written,
+            Some(ReplyLanguage {
+                language: "Korean",
+                requested: false
+            })
+        );
+        let requested = reply_language_of(&[user("이 함수 좀 고쳐줘"), user("영어로 답해줘")]);
+        assert_eq!(
+            requested,
+            Some(ReplyLanguage {
+                language: "English",
+                requested: true
+            })
+        );
+        assert_eq!(reply_language_of(&[user("fix this function")]), None);
+    }
+
+    #[test]
+    fn a_long_tool_output_before_the_reply_earns_one_note() {
+        let long = "x".repeat(REPLY_LANGUAGE_NOTE_MIN_CHARS);
+        let messages = vec![user("이 함수 좀 고쳐줘"), tool_result(&long), assistant()];
+        let noted = insert_reply_language_notes(messages);
+        assert_eq!(noted.len(), 4);
+        assert_eq!(noted[2]["role"], "user");
+        let note = noted[2]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(note.starts_with("Reply language: Korean (the language of the user's messages)."));
+        assert_eq!(
+            reply_language_of(&noted),
+            Some(ReplyLanguage {
+                language: "Korean",
+                requested: false
+            })
+        );
+        let short = insert_reply_language_notes(vec![
+            user("이 함수 좀 고쳐줘"),
+            tool_result("short"),
+            assistant(),
+        ]);
+        assert_eq!(short.len(), 3);
+    }
+
+    #[test]
+    fn a_summary_carries_the_recorded_language() {
+        let summary = json!({"role": "compactionSummary", "summary": "s", "tokensBefore": 1, "timestamp": 0, "userLanguage": "Korean"});
+        assert_eq!(
+            reply_language_of(&[summary]),
+            Some(ReplyLanguage {
+                language: "Korean",
+                requested: false
+            })
+        );
+        assert_eq!(recorded_reply_language(Some(&json!("Klingon")), None), None);
+    }
+}
