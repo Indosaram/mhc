@@ -13,6 +13,8 @@ const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
 /// Advertised in `get_protocol_info` by a host that answers these records.
 pub const MACHINE_OP_CAPABILITY: &str = "machine_op_v1";
+/// senpi#7528: this engine's file effects refuse protected identity files.
+pub const MACHINE_OP_IDENTITY_GUARD_CAPABILITY: &str = "machine_op_identity_guard_v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

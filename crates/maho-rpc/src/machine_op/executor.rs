@@ -166,7 +166,18 @@ pub async fn run_machine_op(
         terminal: deps.terminal,
         pid_of: deps.pid_of,
     };
-    match entry.run(&effective_args, &call).await {
+    // senpi#7528: the authenticated device service's state directory adds identity protection for this op.
+    let service_dir = request
+        .env_overlay
+        .get("OMO_DEVICE_SERVICE_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from);
+    let outcome = maho_machine_ops::with_device_identity_directory(
+        service_dir,
+        entry.run(&effective_args, &call),
+    )
+    .await;
+    match outcome {
         Ok(outcome) => outcome,
         Err(err) => failure(&err, confined),
     }
@@ -195,6 +206,64 @@ mod tests {
         fn close(&self) -> OpFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
+    }
+
+    #[tokio::test]
+    async fn the_device_service_state_directory_protects_its_identity() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service = temp.path().join("svc");
+        std::fs::create_dir_all(&service).expect("mkdir");
+        std::fs::write(service.join("device-identity.json"), "{}").expect("write identity");
+        let ops = create_local_machine_ops(LocalMachineOpsOptions {
+            state_dir: Some(temp.path().to_path_buf()),
+            holder: Arc::new(DummyHolder),
+            limits: Some(DEFAULT_LIMITS),
+            kill_process_tree: None,
+            resolve_fd: None,
+        });
+        let terminals = MachineTerminals::new(tokio_after());
+        let term_ops = TerminalOps::new(Arc::clone(&terminals), tokio_after());
+        let deps = ExecutorDeps {
+            ops: &ops,
+            terminal: &term_ops,
+            pid_of: &|_| None,
+            owner_of: &|_| None,
+        };
+        let read = |env_overlay: BTreeMap<String, String>| MachineOpRequest {
+            op: "fs.read".into(),
+            args: json!({ "path": "svc/device-identity.json" })
+                .as_object()
+                .expect("obj")
+                .clone(),
+            op_id: "op-identity".into(),
+            deadline_ms: None,
+            scope: OpScope {
+                root: temp.path().to_string_lossy().into_owned(),
+                confined: false,
+            },
+            sender: "dev-1".into(),
+            env_overlay,
+            cross_owner: false,
+        };
+        let overlay = BTreeMap::from([(
+            "OMO_DEVICE_SERVICE_STATE_DIR".to_owned(),
+            service.to_string_lossy().into_owned(),
+        )]);
+
+        let guarded = run_machine_op(&read(overlay), &AbortSignal::default(), &deps).await;
+        let plain = run_machine_op(&read(BTreeMap::new()), &AbortSignal::default(), &deps).await;
+
+        assert_ne!(guarded.state, OpState::Applied);
+        let error = guarded.error.expect("a refused read reports its error");
+        assert!(
+            format!("{error:?}").contains("IDENTITY_FILE_REFUSED"),
+            "{error:?}"
+        );
+        assert_eq!(plain.state, OpState::Applied);
+        assert_eq!(
+            crate::machine_op::wire::MACHINE_OP_IDENTITY_GUARD_CAPABILITY,
+            "machine_op_identity_guard_v1"
+        );
     }
 
     #[tokio::test]

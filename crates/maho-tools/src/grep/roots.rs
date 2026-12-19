@@ -41,6 +41,19 @@ pub async fn resolve_grep_roots(
     cwd: &Path,
     policy: Option<&FilesystemPolicyChecker>,
 ) -> Result<GrepRoots, ToolError> {
+    // senpi#7528 (identity-read.ts): a grep root that is, aliases or lies inside a protected identity is refused
+    // before the engine opens anything.
+    for raw in requested {
+        let root = crate::path_utils::resolve_to_cwd(raw, cwd);
+        maho_machine_ops::check_identity_access(&root, None)
+            .await
+            .map_err(crate::fs_error_code::tool_error_from_machine)?;
+        if tokio::fs::metadata(&root).await.is_ok_and(|m| m.is_dir()) {
+            maho_machine_ops::identity_walk(&root)
+                .await
+                .map_err(crate::fs_error_code::tool_error_from_machine)?;
+        }
+    }
     let mut paths = Vec::new();
     let mut missing = Vec::new();
     let mut single_file = false;

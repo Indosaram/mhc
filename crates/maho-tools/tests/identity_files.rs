@@ -3,6 +3,7 @@
 use maho_machine_ops::with_device_identity_directory;
 use maho_tools::definition::{AbortSignal, ToolCall, ToolDefinition, ToolError, ToolResult};
 use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
+use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -79,5 +80,29 @@ async fn write_fails_on_the_identity_baseline_before_it_writes() {
     assert_eq!(
         std::fs::read_to_string(&identity).expect("read identity"),
         IDENTITY_TEXT
+    );
+}
+
+#[tokio::test]
+async fn grep_refuses_an_identity_root_and_its_directory() {
+    let (_directory, root, service, identity) = identity_root();
+    let grep = create_grep_tool_definition(root, GrepToolOptions::default());
+
+    let (file, dir) = with_device_identity_directory(Some(service.clone()), async {
+        (
+            run(&grep, json!({"pattern": "device", "path": "alias.txt"})).await,
+            run(&grep, json!({"pattern": "device", "path": "svc"})).await,
+        )
+    })
+    .await;
+
+    assert_eq!(
+        file.expect_err("an identity alias is refused").to_string(),
+        format!("IDENTITY_FILE_REFUSED {}", identity.display())
+    );
+    assert_eq!(
+        dir.expect_err("an identity directory is refused")
+            .to_string(),
+        format!("IDENTITY_FILE_REFUSED {}", service.display())
     );
 }
