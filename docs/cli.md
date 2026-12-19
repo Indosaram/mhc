@@ -55,7 +55,7 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 
 | Area | Flags |
 | --- | --- |
-| Model | `--provider <name>`, `--model <pattern>` (`provider/id`, optional `:<thinking>` suffix), `--thinking off\|minimal\|low\|medium\|high\|xhigh\|max`, `--models <patterns>` (the session's model scope: startup choice, model selectors and Ctrl+P cycling are limited to the matches, globs allowed), `--api-key <key>`, `--list-models [search]` |
+| Model | `--provider <name>`, `--model <pattern>` (`provider/id`, optional `:<thinking>` suffix), `--thinking off\|minimal\|low\|medium\|high\|xhigh\|max`, `--models <patterns>` (narrows the default model of a new session, Ctrl+P cycling and the model selector's first view to the matches, globs allowed; an explicit `--model` still applies), `--api-key <key>`, `--list-models [search]` |
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |

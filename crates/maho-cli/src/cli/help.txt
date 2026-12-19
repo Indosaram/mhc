@@ -50,8 +50,9 @@ Options:
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
-  --models <patterns>            Comma-separated model patterns that scope the session to those models
-                                 (startup choice, model selectors, Ctrl+P cycling)
+  --models <patterns>            Comma-separated model patterns that narrow the default model of a new session,
+                                 Ctrl+P cycling and the model selector's first view to those models
+                                 An explicit --model still applies
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
   --no-tools, -nt                Disable all tools by default (built-in and extension)
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
