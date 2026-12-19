@@ -794,6 +794,69 @@ pub fn find_cut_point(
     }
 }
 
+/// senpi findCutPointWithPinnedBrief: the cut point once the compaction pins the session's first
+/// user message (oh-my-openagent#9570). A brief outside the kept window is charged against
+/// `keep_recent_tokens`, but the charge never shrinks the window below the newest whole turn. A
+/// brief inside the window that alone reaches the budget is never dropped or cut at: the window
+/// moves past it (to the newest whole turn at most) so the brief is pinned and the rest summarized.
+fn find_cut_point_with_pinned_brief(
+    entries: &[Value],
+    start_index: usize,
+    end_index: usize,
+    keep_recent_tokens: i64,
+) -> CutPointResult {
+    let cut_point = find_cut_point(entries, start_index, end_index, keep_recent_tokens);
+    let projection = crate::session_manager::context_entry_refs(entries.iter().collect());
+    let Some(located) = crate::session_brief::find_session_brief(&projection) else {
+        return cut_point;
+    };
+    let brief_tokens = estimate_tokens(&located.brief.message) as i64;
+    let brief_index: Option<usize> = if located.holder_is_message() {
+        entries
+            .iter()
+            .position(|entry| entry.get("id").and_then(Value::as_str) == located.holder_id())
+    } else {
+        None
+    };
+    let brief_in_window =
+        brief_index.is_some_and(|index| index >= cut_point.first_kept_entry_index);
+    if brief_in_window && brief_tokens < keep_recent_tokens {
+        return cut_point;
+    }
+    let window_start = match brief_index {
+        Some(index) if brief_in_window => index + 1,
+        _ => start_index,
+    };
+    if brief_in_window && find_valid_cut_points(entries, window_start, end_index).is_empty() {
+        return cut_point;
+    }
+    let charged = find_cut_point(
+        entries,
+        window_start,
+        end_index,
+        (keep_recent_tokens - brief_tokens).max(0),
+    );
+    let newest_turn = match end_index.checked_sub(1) {
+        Some(last) => find_turn_start_index(entries, last, window_start),
+        None => -1,
+    };
+    if !brief_in_window && cut_point.first_kept_entry_index as i64 >= newest_turn {
+        return if charged.first_kept_entry_index > cut_point.first_kept_entry_index {
+            cut_point
+        } else {
+            charged
+        };
+    }
+    if newest_turn >= window_start as i64 && charged.first_kept_entry_index as i64 > newest_turn {
+        return CutPointResult {
+            first_kept_entry_index: newest_turn as usize,
+            turn_start_index: -1,
+            is_split_turn: false,
+        };
+    }
+    charged
+}
+
 /// senpi getSummarizationFailure.
 pub fn get_summarization_failure(response: &AssistantMessage, label: &str) -> Option<String> {
     if response.stop_reason == StopReason::Error {
@@ -1760,7 +1823,7 @@ pub fn prepare_compaction(
 
     let tokens_before = estimate_projected_context_tokens(path_entries).tokens as i64;
 
-    let mut cut_point = find_cut_point(
+    let mut cut_point = find_cut_point_with_pinned_brief(
         path_entries,
         boundary_start,
         boundary_end,
@@ -2383,6 +2446,29 @@ mod tests {
         assert!(preparation.file_ops.edited.contains("/edited"));
         assert!(preparation.tokens_before > 0);
         assert_eq!(preparation.previous_summary, None);
+    }
+
+    #[test]
+    fn preparation_charges_the_pinned_first_user_message_against_the_kept_window() {
+        let entries = vec![
+            message_entry("a", None, user(&"b ".repeat(250))),
+            message_entry("b", Some("a"), assistant_text("ok")),
+            message_entry("c", Some("b"), user(&"w ".repeat(200))),
+            message_entry("d", Some("c"), assistant_text("ok")),
+            message_entry("e", Some("d"), user(&"w ".repeat(200))),
+            message_entry("f", Some("e"), assistant_text("ok")),
+        ];
+        let mut settings = crate::compaction::settings::default_compaction_settings();
+        settings.keep_recent_tokens = 150;
+        // Uncharged, 150 tokens keep from "c"; the 125-token brief the compaction pins leaves room for "e" only.
+        assert_eq!(
+            find_cut_point(&entries, 0, 6, 150).first_kept_entry_index,
+            2
+        );
+        let preparation =
+            prepare_compaction(&entries, &settings, false, false).expect("preparation");
+        assert_eq!(preparation.first_kept_entry_id, "e");
+        assert!(!preparation.is_split_turn);
     }
 
     #[test]

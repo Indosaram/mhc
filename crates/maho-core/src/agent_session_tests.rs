@@ -18178,8 +18178,12 @@ fn compaction_application_rebuilds_only_summary_and_retained_suffix() {
             details: None,
         })
         .expect("apply");
-    assert_eq!(session.messages().len(), 2);
-    assert_eq!(user_message_text(&session.messages()[1]), "recent");
+    // The pinned first user message, the summary, the retained suffix (oh-my-openagent#9570).
+    let messages = session.messages();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(user_message_text(&messages[0]), "old");
+    assert_eq!(messages[1].role(), "compactionSummary");
+    assert_eq!(user_message_text(&messages[2]), "recent");
     assert_eq!(
         session.with_session_manager(|manager| {
             manager.entries().last().expect("entry")["type"].clone()
@@ -18256,6 +18260,93 @@ fn oversized_compaction_is_rejected_without_mutating_history() {
         session.with_session_manager(|manager| manager.entries().len()),
         1
     );
+}
+
+#[test]
+fn the_overflow_check_counts_the_pinned_first_user_message() {
+    let session = test_session();
+    session.agent.set_model(test_model());
+    // A first user message larger than the window: the appended compaction would pin it verbatim.
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"x".repeat(600_000),"timestamp":0}),
+        )
+    });
+    let retained = session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"recent","timestamp":1}))
+    });
+    let error = session
+        .apply_compaction(&crate::compaction::compaction::CompactionResult {
+            summary: "summary".to_owned(),
+            first_kept_entry_id: retained["id"].as_str().expect("id").to_owned(),
+            tokens_before: 100,
+            estimated_tokens_after: None,
+            usage: None,
+            details: None,
+        })
+        .expect_err("the pinned message overflows");
+    assert_eq!(error, "Compaction rejected: summary-would-overflow");
+    assert_eq!(
+        session.with_session_manager(|manager| manager.entries().len()),
+        2
+    );
+}
+
+#[test]
+fn chained_compactions_of_a_persisted_session_record_the_reply_language() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().to_str().expect("utf8 dir").to_owned();
+    let session = test_session_with_manager(SessionManager::create("/workspace", Some(&dir), None));
+    session.agent.set_model(test_model());
+    let assistant = |timestamp: i64| {
+        serde_json::json!({"role":"assistant","content":[{"type":"text","text":"ok"}],
+            "provider":"faux","model":"faux-1","timestamp":timestamp})
+    };
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"이 함수 좀 고쳐줘","timestamp":0}),
+        );
+        manager.append_message(assistant(1));
+    });
+    let kept = session.with_session_manager_mut(|manager| {
+        manager.append_message(
+            serde_json::json!({"role":"user","content":"계속 진행해줘","timestamp":2}),
+        )
+    });
+    session.with_session_manager_mut(|manager| manager.append_message(assistant(3)));
+    let compact = |first_kept: &Value| {
+        session
+            .apply_compaction(&crate::compaction::compaction::CompactionResult {
+                summary: "digest".to_owned(),
+                first_kept_entry_id: first_kept["id"].as_str().expect("id").to_owned(),
+                tokens_before: 100,
+                estimated_tokens_after: None,
+                usage: None,
+                details: None,
+            })
+            .expect("apply")
+    };
+    let first = compact(&kept);
+    // The compaction trimmed the resident mirror, so the second one reads the persisted branch.
+    assert!(session.with_session_manager(|manager| manager.entries_after(0).is_none()));
+    let later = session.with_session_manager_mut(|manager| manager.append_message(assistant(4)));
+    let second = compact(&later);
+    for entry in [&first, &second] {
+        assert_eq!(entry["type"], "compaction");
+        assert_eq!(entry["userLanguage"], "Korean");
+        assert_eq!(entry["userLanguageRequested"], false);
+    }
+    let file = session
+        .with_session_manager(|manager| manager.session_file().map(str::to_owned))
+        .expect("persisted session file");
+    let written = std::fs::read_to_string(file).expect("session file");
+    let recorded = written
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["type"] == "compaction")
+        .map(|entry| entry["userLanguage"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(recorded, [Value::from("Korean"), Value::from("Korean")]);
 }
 
 #[test]

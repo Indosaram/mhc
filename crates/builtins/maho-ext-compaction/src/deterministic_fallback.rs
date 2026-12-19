@@ -467,6 +467,22 @@ pub fn create_required_compaction_fallback(
         .iter()
         .map(|(_, message)| message.clone())
         .collect();
+    // The checkpoint pins the session's first user message unless the retained suffix holds it (oh-my-openagent#9570).
+    let branch_context = build_context_entries(branch_entries, None);
+    let branch_projection: Vec<&serde_json::Value> = branch_context.iter().collect();
+    let brief = maho_core::session_brief::find_session_brief(&branch_projection);
+    let brief_tokens = brief
+        .as_ref()
+        .map_or(0, |located| estimate_tokens(&located.brief.message));
+    let retained_brief_position = brief
+        .as_ref()
+        .filter(|located| located.holder_is_message())
+        .and_then(|located| located.holder_id())
+        .and_then(|holder_id| {
+            projected
+                .iter()
+                .rposition(|(entry_id, _)| entry_id.as_str() == Some(holder_id))
+        });
     let mut retained_positions = Vec::new();
     for (index, message) in projected_messages.iter().enumerate() {
         if message["role"] == "assistant"
@@ -601,6 +617,14 @@ pub fn create_required_compaction_fallback(
                     )
                 })
                 .sum();
+            let pinned_brief_tokens = if retained_brief_position
+                .is_some_and(|position| start.is_some_and(|start| position >= start))
+            {
+                0
+            } else {
+                brief_tokens
+            };
+            let tokens = tokens + pinned_brief_tokens;
             rejection_details["estimatedTokens"] = json!(tokens);
             if tokens > diagnostics.budget_tokens {
                 diagnostics.budget_exceeded = true;

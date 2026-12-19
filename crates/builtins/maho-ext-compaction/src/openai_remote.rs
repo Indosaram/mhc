@@ -731,10 +731,19 @@ pub fn mark_openai_remote_replay_boundary(
     {
         return (messages, None);
     }
+    // One id per message: a compaction entry contributes its pinned first user message beside its summary.
     let checkpoint_ids: Vec<String> = checkpoint_context_entries(branch_entries, &remote)
         .iter()
-        .filter(|entry| !session_entry_to_context_messages(entry).is_empty())
-        .filter_map(|entry| entry.get("id").and_then(Value::as_str).map(str::to_owned))
+        .flat_map(|entry| {
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            session_entry_to_context_messages(entry)
+                .into_iter()
+                .map(move |_| id.clone())
+        })
         .collect();
     if checkpoint_ids.is_empty() || messages.len() < checkpoint_ids.len() {
         return (messages, None);
@@ -1030,6 +1039,30 @@ mod replay_boundary_tests {
         );
         assert!(marked[1][CONTEXT_PROVENANCE_FIELD]["integrity"].is_string());
         assert!(marked[2].get(CONTEXT_PROVENANCE_FIELD).is_none());
+    }
+
+    #[test]
+    fn a_pinned_first_user_message_gets_its_own_replay_id() {
+        let mut branch = branch();
+        branch[2]["firstUserMessage"] =
+            json!({"entryId":"a","message":{"role":"user","content":"old","timestamp":0}});
+        let (messages, entry_ids) = context(&branch);
+        assert_eq!(
+            entry_ids,
+            ["c", "c", "b", "d"].map(|id| Some(id.to_owned())).to_vec()
+        );
+        let (marked, boundary) = mark_openai_remote_replay_boundary(
+            messages,
+            |_| entry_ids,
+            Some(&model()),
+            &branch,
+            &[],
+        );
+        let boundary = boundary.expect("the pinned checkpoint is still marked");
+        assert_eq!(boundary.compaction_entry_id, "c");
+        assert_eq!(boundary.expected_ordinals, vec![0, 1, 2]);
+        assert_eq!(marked[2][CONTEXT_PROVENANCE_FIELD]["ordinal"], 2);
+        assert!(marked[3].get(CONTEXT_PROVENANCE_FIELD).is_none());
     }
 
     fn origin() -> OpenAiRemoteCompactionOrigin {

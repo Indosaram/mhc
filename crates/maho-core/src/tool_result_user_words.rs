@@ -16,8 +16,12 @@ pub struct ToolResultUserWord {
 }
 
 pub fn tool_result_user_words(message: &Value) -> Vec<ToolResultUserWord> {
-    let Some(words) = message
-        .get("details")
+    details_user_words(message.get("details"))
+}
+
+/// `tool_result_user_words` over a tool result's `details`, for a typed tool result.
+pub fn details_user_words(details: Option<&Value>) -> Vec<ToolResultUserWord> {
+    let Some(words) = details
         .and_then(|details| details.get("userWords"))
         .and_then(Value::as_array)
     else {
@@ -71,7 +75,7 @@ pub fn append_tool_result_user_words(messages: Vec<Value>) -> Vec<Value> {
         if let Some(from) = source.take()
             && !starts_with_blocks(next, pending)
         {
-            result.push(word_message(std::mem::take(pending), &from));
+            result.push(follower_message(std::mem::take(pending), &from));
         }
         pending.clear();
     };
@@ -95,7 +99,7 @@ pub fn append_tool_result_user_words(messages: Vec<Value>) -> Vec<Value> {
 /// The word message belongs to its tool result: it carries its own copy of that result's request-local
 /// provenance. A sealed result passes its seal on only while the result still matches it; the copy is
 /// then sealed with the word message's own fingerprint.
-fn word_message(content: Vec<Value>, source: &Value) -> Value {
+pub fn follower_message(content: Vec<Value>, source: &Value) -> Value {
     let mut message = json!({"role": "user", "content": content, "timestamp": source.get("timestamp").cloned().unwrap_or(Value::Null)});
     let Some(provenance) = get_context_provenance(source) else {
         return message;

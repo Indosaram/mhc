@@ -343,10 +343,13 @@ enum CopyOutcome {
 enum ReplayEntry {
     /// A `custom` entry, materialized: it renders as a whole in its transcript position.
     Custom(serde_json::Value),
-    /// An entry projecting one context message. `compaction` is a `compaction` entry;
-    /// `cost_notice` is (is a compaction, usage) for a compaction or branch summary with a usage.
+    /// An entry projecting context messages. `compaction` is a `compaction` entry, whose
+    /// `pinned_brief` says it projects the session's first user message before its summary
+    /// (oh-my-openagent#9570); every other entry projects one message. `cost_notice` is
+    /// (is a compaction, usage) for a compaction or branch summary with a usage.
     Message {
         compaction: bool,
+        pinned_brief: bool,
         cost_notice: Option<(bool, serde_json::Value)>,
     },
 }
@@ -4897,16 +4900,22 @@ impl InteractiveMode {
         self.history_cache_misses = self.collect_history_cache_misses_from_session();
         let mut messages = self.session.messages().into_iter();
         for entry in &entries {
-            let (compaction, cost_notice) = match entry {
+            let (compaction, pinned_brief, cost_notice) = match entry {
                 ReplayEntry::Custom(entry) => {
                     self.add_custom_entry_to_chat(entry);
                     continue;
                 }
                 ReplayEntry::Message {
                     compaction,
+                    pinned_brief,
                     cost_notice,
-                } => (*compaction, cost_notice),
+                } => (*compaction, *pinned_brief, cost_notice),
             };
+            // senpi `sessionEntryItemsOf` flat-maps each entry's messages: a pinned compaction yields
+            // the first user message, then the summary. Skipping compactions hides only the summary.
+            if pinned_brief && let Some(brief) = messages.next() {
+                self.add_history_message(&brief);
+            }
             let message = messages.next();
             if skip_compaction && compaction {
                 continue;
@@ -4950,7 +4959,8 @@ impl InteractiveMode {
         if kind == Some("custom") {
             return Some(ReplayEntry::Custom(materialize(entry)));
         }
-        if !Self::entry_projects_message(entry) {
+        let count = Self::entry_message_count(entry);
+        if count == 0 {
             return None;
         }
         let cost_notice = match kind {
@@ -4963,17 +4973,24 @@ impl InteractiveMode {
         };
         Some(ReplayEntry::Message {
             compaction: kind == Some("compaction"),
+            pinned_brief: count == 2,
             cost_notice,
         })
     }
 
-    /// Cardinality of `session_entry_to_context_messages` without constructing its sole message.
-    fn entry_projects_message(entry: &serde_json::Value) -> bool {
+    /// Cardinality of `session_entry_to_context_messages` without constructing its messages: a
+    /// compaction that pins the session's first user message projects it beside its summary.
+    fn entry_message_count(entry: &serde_json::Value) -> usize {
         match entry["type"].as_str() {
-            Some("message") => entry.get("message").is_some(),
-            Some("configuration_update" | "custom_message" | "compaction") => true,
-            Some("branch_summary") => entry["summary"].as_str().is_some_and(|s| !s.is_empty()),
-            _ => false,
+            Some("message") => usize::from(entry.get("message").is_some()),
+            Some("configuration_update" | "custom_message") => 1,
+            Some("compaction") => {
+                1 + usize::from(maho_core::session_brief::compaction_pins_brief(entry))
+            }
+            Some("branch_summary") => {
+                usize::from(entry["summary"].as_str().is_some_and(|s| !s.is_empty()))
+            }
+            _ => 0,
         }
     }
 
@@ -17035,11 +17052,16 @@ mod tests {
             json!({"type": "configuration_update"}),
             json!({"type": "custom_message", "display": false}),
             json!({"type": "compaction", "summary": ""}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": {"role": "user", "content": "first"}}}),
+            json!({"type": "compaction", "summary": "digest",
+                "firstUserMessage": {"entryId": "u1", "message": null}}),
+            json!({"type": "compaction", "summary": "digest", "firstUserMessage": {"message": {"role": "user"}}}),
             json!({"type": "custom"}),
             json!({"type": "thinking_level_change"}),
             json!({"type": "unknown"}),
         ] {
-            let consumed = usize::from(InteractiveMode::entry_projects_message(&entry));
+            let consumed = InteractiveMode::entry_message_count(&entry);
             eprintln!(
                 "RP2_OWNER {}",
                 serde_json::json!({"tag": "projection", "argv": std::env::args().collect::<Vec<_>>(), "exe": std::env::current_exe().expect("current test executable"), "data": {"entry":entry,"count":consumed,"materialized":session_entry_to_context_messages(&entry)}})
@@ -17128,6 +17150,7 @@ mod tests {
             ReplayEntry::Message {
                 compaction: true,
                 cost_notice: Some((true, _)),
+                ..
             }
         )));
 
@@ -17147,6 +17170,7 @@ mod tests {
             ReplayEntry::Message {
                 compaction: false,
                 cost_notice: Some((false, _)),
+                ..
             }
         )));
         manager.drop_materialized_cache();

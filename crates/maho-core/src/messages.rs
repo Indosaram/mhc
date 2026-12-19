@@ -148,6 +148,8 @@ fn with_context_provenance(source: &Value, target: Value) -> Value {
 
 // PERF-DIVERGENCE(senpi coding-agent messages.ts): convertToLlm maps the input array, sharing passthrough message objects; we take the history by value and move passthrough messages and custom content blocks into the output instead of deep-copying them.
 pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
+    // omo#11527: a reply-language note follows long stretches of tool output.
+    let messages = crate::user_language::insert_reply_language_notes(messages);
     let mut converted: Vec<Value> = Vec::with_capacity(messages.len());
     for mut message in messages {
         let role = message
@@ -206,11 +208,23 @@ pub fn convert_to_llm(messages: Vec<Value>) -> Vec<Value> {
                     .get("summary")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                // The summary replaces the user's own turns, so it names their reply language (omo#11527).
+                let note = crate::user_language::recorded_reply_language(
+                    message.get("userLanguage"),
+                    message.get("userLanguageRequested"),
+                )
+                .map(|language| {
+                    format!(
+                        "\n\n{}",
+                        crate::user_language::reply_language_note(&language)
+                    )
+                })
+                .unwrap_or_default();
                 converted.push(with_context_provenance(
                     &message,
                     user_message(
                         vec![text_block(format!(
-                            "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}"
+                            "{COMPACTION_SUMMARY_PREFIX}{summary}{COMPACTION_SUMMARY_SUFFIX}{note}"
                         ))],
                         timestamp,
                     ),
@@ -538,10 +552,16 @@ pub fn convert_agent_messages_for_transport(
         return convert_agent_messages_via_json(messages, options);
     }
     // Same projection and failed-turn filter as the JSON `convert_to_llm` (the bash text, the
-    // summary wrappers and the custom content are built from the same fields).
-    let mut converted = match normalize_as_json_round_trips(
-        maho_agent::harness::messages::convert_to_llm(messages),
-    ) {
+    // summary wrappers and the custom content are built from the same fields), with the same
+    // reply-language notes (omo#11527); the messages are moved, not copied, either way.
+    let projected = match crate::user_language::reply_language_edits(&messages) {
+        Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
+            messages.into_iter().map(std::borrow::Cow::Owned),
+            edits,
+        ),
+        None => maho_agent::harness::messages::convert_to_llm(messages),
+    };
+    let mut converted = match normalize_as_json_round_trips(projected) {
         Ok(converted) => converted,
         // A non-finite cost serializes as null and fails to deserialize, which sent the whole
         // JSON conversion to this projection without the image policy.
@@ -564,7 +584,16 @@ pub fn convert_agent_messages_to_llm(messages: &[AgentMessage]) -> Option<Vec<Me
     if messages.iter().any(has_non_canonical_custom_role) {
         return None;
     }
-    normalize_as_json_round_trips(maho_agent::harness::messages::convert_to_llm_ref(messages)).ok()
+    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts, each message
+    // still cloned once.
+    let converted = match crate::user_language::reply_language_edits(messages) {
+        Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
+            messages.iter().map(std::borrow::Cow::Borrowed),
+            edits,
+        ),
+        None => maho_agent::harness::messages::convert_to_llm_ref(messages),
+    };
+    normalize_as_json_round_trips(converted).ok()
 }
 
 /// `serde_json::from_value(serde_json::to_value(message))` for each provider message, without the
@@ -1367,6 +1396,76 @@ mod tests {
         assert!(matches!(
             &typed[..],
             [Message::User(UserMessage { content: UserContent::Text(text), .. })] if text == "x"
+        ));
+    }
+
+    #[test]
+    fn typed_transport_conversion_inserts_the_json_reply_language_note() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        let transcript = vec![
+            agent_message(
+                json!({ "role": "user", "content": "이 파일 좀 읽어줘", "timestamp": 1 }),
+            ),
+            agent_message(assistant_value(
+                "toolUse",
+                json!([{ "type": "toolCall", "id": "call_1", "name": "read", "arguments": { "path": "a" } }]),
+                2,
+            )),
+            agent_message(
+                json!({ "role": "toolResult", "toolCallId": "call_1", "toolName": "read",
+                "content": [{ "type": "text", "text": "x ".repeat(2_500) }], "isError": false, "timestamp": 3 }),
+            ),
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "done" }]),
+                4,
+            )),
+        ];
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(
+            typed,
+            convert_agent_messages_via_json(transcript.clone(), &options)
+        );
+        assert_eq!(typed.len(), transcript.len() + 1);
+        assert!(has_text_starting_with(
+            &typed,
+            "Reply language: Korean (the language of the user's messages)."
+        ));
+        assert!(has_text_starting_with(
+            &convert_agent_messages_to_llm(&transcript).expect("typed conversion"),
+            "Reply language: Korean"
+        ));
+    }
+
+    #[test]
+    fn typed_transport_conversion_keeps_the_compaction_summary_reply_language() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        // The live path: the session's summary JSON read into the typed agent message.
+        let summary = crate::agent_session::session_message_from_value(json!({
+            "role": "compactionSummary", "summary": "digest", "tokensBefore": 10,
+            "timestamp": 1, "userLanguage": "Korean"
+        }))
+        .expect("typed summary");
+        let transcript = vec![
+            summary,
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "ok" }]),
+                2,
+            )),
+        ];
+        let expected = format!(
+            "{COMPACTION_SUMMARY_PREFIX}digest{COMPACTION_SUMMARY_SUFFIX}\n\nReply language: Korean (the language of the user's messages)."
+        );
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(
+            typed,
+            convert_agent_messages_via_json(transcript.clone(), &options)
+        );
+        assert!(has_text_starting_with(&typed, &expected));
+        assert!(has_text_starting_with(
+            &convert_agent_messages_to_llm(&transcript).expect("typed conversion"),
+            &expected
         ));
     }
 

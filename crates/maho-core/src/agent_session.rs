@@ -10431,10 +10431,22 @@ impl AgentSession {
             .and_then(|entry| entry.get("id"))
             .cloned()
             .unwrap_or(Value::Null);
+        // The reply language is read here, off the branch already in hand, so the append reads no history (omo#11527).
+        let reply_language = crate::compaction_reply_language::compaction_reply_language_fields(
+            &crate::session_manager::build_session_context(&branch, parent.as_str()).messages,
+        );
         let simulated_id = format!("simulated-{}", uuid::Uuid::new_v4());
-        branch.push(serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
+        let mut simulated = serde_json::json!({"type":"compaction","id":simulated_id,"parentId":parent,
             "timestamp":"1970-01-01T00:00:00.000Z","summary":result.summary,
-            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details}));
+            "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details});
+        // The appended entry pins the session's first user message (oh-my-openagent#9570), so the overflow check counts it.
+        // DIVERGENCE(senpi agent-session.ts): upstream's simulated entry omits the pin; see `pinned_brief_field`.
+        if let Some(brief) =
+            crate::session_brief::pinned_brief_field(&branch, &result.first_kept_entry_id)
+        {
+            simulated["firstUserMessage"] = brief;
+        }
+        branch.push(simulated);
         let context = crate::session_manager::build_session_context(&branch, Some(&simulated_id));
         let tokens = context
             .messages
@@ -10482,13 +10494,14 @@ impl AgentSession {
                     .map(str::to_owned)
             });
         let entry = self.with_session_manager_mut(|manager| {
-            manager.append_compaction(
+            manager.append_compaction_with_reply_language(
                 &result.summary,
                 &result.first_kept_entry_id,
                 result.tokens_before,
                 result.details.clone(),
                 usage,
                 from_hook,
+                reply_language,
             )
         });
         if let Some(effort) = latest_configuration_effort
@@ -12694,9 +12707,15 @@ impl AgentSession {
                     let id = id.as_str();
                     // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
                     let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    entries.push(serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
                         "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false}));
+                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+                    // The appended slice pins the session's first user message (oh-my-openagent#9570).
+                    // DIVERGENCE(senpi agent-session.ts): upstream's preview omits the pin; see `pinned_brief_field`.
+                    if let Some(brief) = crate::session_brief::pinned_brief_field(&entries, id) {
+                        preview["firstUserMessage"] = brief;
+                    }
+                    entries.push(preview);
                     let after: u64 = crate::session_manager::build_session_context(
                         &entries,
                         Some("__senpi_resume_slice_preview__"),
@@ -12707,8 +12726,17 @@ impl AgentSession {
                     .sum();
                     entries.pop();
                     if after.saturating_add(overhead) <= model.context_window {
-                        self.with_session_manager_mut(|manager| manager.append_compaction(&summary, id, measured as i64,
-                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None));
+                        // The restored context this slice replaces names the reply language (omo#11527).
+                        let reply_language =
+                            crate::compaction_reply_language::compaction_reply_language_fields(
+                                &crate::session_manager::build_session_context(
+                                    &entries,
+                                    entries.last().and_then(|entry| entry["id"].as_str()),
+                                )
+                                .messages,
+                            );
+                        self.with_session_manager_mut(|manager| manager.append_compaction_with_reply_language(&summary, id, measured as i64,
+                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, reply_language));
                         let context =
                             self.with_session_manager(|manager| manager.current_context());
                         self.agent.set_messages(
