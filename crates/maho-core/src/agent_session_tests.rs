@@ -8575,37 +8575,10 @@ async fn a_silent_provider_request_is_a_provider_wait_session_event() {
 // and releases the turn's held handler waits after the grace so the run settles.
 #[tokio::test(start_paused = true)]
 async fn the_turn_deadline_stops_a_held_run_and_releases_its_handlers() {
-    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
     let agent_dir = tempfile::tempdir().expect("agent dir");
-    let session = test_session_in_agent_dir(agent_dir.path());
-    let provider = faux_provider(RegisterFauxProviderOptions {
-        tokens_per_second: Some(0.0),
-        ..Default::default()
-    })
-    .expect("valid faux provider");
-    provider.set_responses(vec![
-        maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()).into(),
-    ]);
-    let streams = faux_streams(provider.core.clone());
-    let mut runtime = session.model_runtime().clone();
-    runtime.register_native_provider(provider.provider.clone());
-    session
-        .agent
-        .set_model(provider.get_model(Some("faux-1")).expect("model"));
-    session
-        .agent
-        .set_stream_function(Arc::new(move |model, context, options| {
-            streams.stream_simple(model, context, options.map(|options| options.simple))
-        }));
-    // No handler budget and no inactivity lease: only the max-runtime cap can end the held run.
-    handler_budget_settings(&session, 0, 0);
-    session.with_settings_manager_mut(|manager| {
-        manager.apply_overrides(&Map::from_iter([
-            ("turn_inactivity_ms".to_owned(), json!(0)),
-            ("turn_max_runtime_ms".to_owned(), json!(1_000)),
-        ]))
-    });
+    let session = max_runtime_deadline_session(agent_dir.path());
     let errors = collect_extension_errors(&session);
+    let (run_ends, _subscription) = record_run_ends(&session);
     let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
     let extension = held_turn_start_extension(&session, started);
     session
@@ -8665,6 +8638,16 @@ async fn the_turn_deadline_stops_a_held_run_and_releases_its_handlers() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].event, "turn_start");
     assert_eq!(errors[0].error, "handler released by the turn deadline");
+    // senpi `agent_end`: the stopped run's `agent_end` names the deadline that stopped it; its abort ended it, so it
+    // was not force-settled (senpi#8804).
+    let run_ends = lock(&run_ends).clone();
+    let (deadline, unsettled) = run_ends.last().expect("the stopped run's agent_end");
+    let deadline = deadline
+        .as_ref()
+        .expect("the deadline that stopped the run");
+    assert_eq!(deadline["kind"], "max_runtime");
+    assert_eq!(deadline["limitMs"], 1_000);
+    assert!(!*unsettled);
     session.dispose().await;
 }
 
@@ -21184,4 +21167,298 @@ async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
     let run_limit = session.state().run_limit.clone();
     assert!(run_limit.failure);
     assert_eq!(run_limit.resets, [reset_at]);
+}
+
+/// A faux session whose turn only a 1 s max-runtime deadline can end: no handler budget and no inactivity lease.
+fn max_runtime_deadline_session(agent_dir: &Path) -> AgentSession {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let session = test_session_in_agent_dir(agent_dir);
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("unreached", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(1_000)),
+        ]))
+    });
+    session
+}
+
+/// The deadline each `agent_end` of a session names, and whether its run was force-settled (senpi#8804).
+type RunEnds = Arc<Mutex<Vec<(Option<Value>, bool)>>>;
+
+fn record_run_ends(session: &AgentSession) -> (RunEnds, AgentSessionSubscription) {
+    let ends: RunEnds = Arc::default();
+    let captured = ends.clone();
+    let subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::AgentEnd {
+            deadline,
+            deadline_unsettled,
+            ..
+        } = event
+        {
+            lock(&captured).push((deadline.clone(), *deadline_unsettled));
+        }
+    }));
+    (ends, subscription)
+}
+
+// senpi#8804 (turn-deadline.ts:274, agent-session.ts:4749): a stopped run nothing can end after the abort is
+// force-settled, and its `agent_end` names the deadline and says it was force-settled.
+#[tokio::test(start_paused = true)]
+async fn a_force_settled_deadline_stop_marks_its_agent_end_unsettled() {
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = max_runtime_deadline_session(agent_dir.path());
+    let (run_ends, _subscription) = record_run_ends(&session);
+    // An unbounded agent subscriber that never returns holds the run where neither the abort nor the release of
+    // held handlers reaches it; only abandoning the run frees it.
+    let (hold, mut holds) = tokio::sync::mpsc::unbounded_channel();
+    let _hold = session
+        .agent
+        .subscribe_unbounded(Arc::new(move |event, _signal| {
+            let hold = hold.clone();
+            Box::pin(async move {
+                if matches!(event, maho_agent::types::AgentEvent::TurnStart) {
+                    let _ = hold.send(());
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+    let held = async { holds.recv().await.expect("the run is held") };
+    // Without the force-settle the held run never ends and this times out.
+    let (_prompted, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(session.prompt("start", Default::default()), held)
+    })
+    .await
+    .expect("the deadline force-settles the held run");
+
+    assert!(!session.is_streaming());
+    let run_ends = lock(&run_ends).clone();
+    let (deadline, unsettled) = run_ends.last().expect("the force-settled run's agent_end");
+    let deadline = deadline
+        .as_ref()
+        .expect("the deadline that stopped the run");
+    assert_eq!(deadline["kind"], "max_runtime");
+    assert_eq!(deadline["limitMs"], 1_000);
+    assert!(*unsettled);
+    session.dispose().await;
+}
+
+// senpi `agent_end`: a run no deadline stopped carries neither the deadline nor the unsettled mark.
+#[tokio::test]
+async fn an_agent_end_no_deadline_stopped_names_no_deadline() {
+    let session = retry_session(
+        vec![maho_ai::providers::faux::faux_assistant_message(
+            "done",
+            Default::default(),
+        )],
+        0,
+    );
+    let (run_ends, _subscription) = record_run_ends(&session);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .expect("prompt");
+    let run_ends = lock(&run_ends).clone();
+    assert!(!run_ends.is_empty());
+    assert!(run_ends.iter().all(|end| *end == (None, false)));
+}
+
+/// Records the `fallbackExhausted` each `agent_settled` handler call receives.
+async fn record_settled_fallback_exhaustion(
+    session: &AgentSession,
+) -> Arc<Mutex<Vec<Option<maho_ext_api::FallbackExhausted>>>> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:settled-recorder>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::AgentSettled,
+        vec![Arc::new(move |event, _| {
+            if let maho_ext_api::ExtensionEvent::AgentSettled { fallback_exhausted } = event {
+                lock(&captured).push(*fallback_exhausted);
+            }
+            Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(session),
+        ))
+        .await;
+    seen
+}
+
+/// A faux assistant turn that ended in a provider error with `error_message`.
+fn provider_error_turn(error_message: &str) -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some(error_message.to_owned()),
+            ..Default::default()
+        },
+    )
+}
+
+// senpi#3709: a run whose fallback ladder ran out on a limit settles with the soonest reset its failures named,
+// once; an exhaustion that is only an outage keeps ordinary provider recovery.
+#[tokio::test]
+async fn a_spent_ladder_on_a_limit_settles_with_its_reset_once() {
+    let session = test_session();
+    let seen = record_settled_fallback_exhaustion(&session).await;
+    let reset_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+    {
+        let mut state = session.state();
+        state.run_limit.failure = true;
+        state.run_limit.resets.push(reset_at);
+    }
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "429 usage limit reached".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    // The next run's ladder runs out on an outage: nothing limit-shaped failed, and the first report was consumed.
+    session.emit(AgentSessionEvent::RetryFallbackExhausted {
+        chain_key: "faux/faux-1".to_owned(),
+        last_error: "HTTP 503".to_owned(),
+    });
+    session.agent_run_active.store(true, Ordering::SeqCst);
+    session.emit_agent_settled().await;
+    assert_eq!(
+        *lock(&seen),
+        [
+            Some(maho_ext_api::FallbackExhausted {
+                resume_at: Some(reset_at)
+            }),
+            None
+        ]
+    );
+    session.dispose().await;
+}
+
+// senpi#8758: a usage limit on a model no fallback chain governs is reported once, and the run settles as
+// exhausted with the reset the provider named, so a goal waits for it.
+#[tokio::test]
+async fn a_usage_limit_no_chain_covers_is_reported_and_settles_the_run_exhausted() {
+    const USAGE_LIMIT: &str = r#"429 {"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"pro"} resets in 5 hours"#;
+    let session = retry_session(vec![provider_error_turn(USAGE_LIMIT)], 0);
+    let seen = record_settled_fallback_exhaustion(&session).await;
+    let unavailable = Arc::new(Mutex::new(Vec::new()));
+    let captured = unavailable.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::RetryFallbackUnavailable {
+            model,
+            error,
+            reset_at,
+        } = event
+        {
+            lock(&captured).push((model.clone(), error.clone(), *reset_at));
+        }
+    }));
+    let started_at = maho_ai::utils::diagnostics::now_ms();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    let unavailable = lock(&unavailable).clone();
+    assert_eq!(unavailable.len(), 1);
+    assert_eq!(unavailable[0].0, "faux/faux-1");
+    assert_eq!(unavailable[0].1, USAGE_LIMIT);
+    assert!(
+        unavailable[0]
+            .2
+            .is_some_and(|reset_at| reset_at > started_at)
+    );
+    let settled = lock(&seen).clone();
+    assert_eq!(settled.len(), 1);
+    let exhausted = settled[0].expect("the run settles as exhausted");
+    assert!(
+        exhausted
+            .resume_at
+            .is_some_and(|resume_at| resume_at > started_at)
+    );
+    session.dispose().await;
+}
+
+// senpi#8758: a plain outage on a model no chain governs stays quiet and does not settle the run as exhausted.
+#[tokio::test]
+async fn an_outage_no_chain_covers_stays_quiet() {
+    let session = retry_session(
+        vec![provider_error_turn("HTTP 503: upstream unavailable")],
+        0,
+    );
+    let seen = record_settled_fallback_exhaustion(&session).await;
+    let unavailable = Arc::new(Mutex::new(0_usize));
+    let captured = unavailable.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::RetryFallbackUnavailable { .. }) {
+            *lock(&captured) += 1;
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    assert_eq!(*lock(&unavailable), 0);
+    assert_eq!(*lock(&seen), [None]);
+    session.dispose().await;
+}
+
+// senpi#3709 `is429Class`: a rate-limit-shaped failure marks the run limited even when it names no reset.
+#[tokio::test]
+async fn a_rate_limited_failure_marks_the_run_limited() {
+    let session = retry_session(vec![provider_error_turn("429 rate limit exceeded")], 0);
+    let observed = Arc::new(Mutex::new(None));
+    let captured = observed.clone();
+    let probing = session.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::AutoRetryEnd { .. }) {
+            *lock(&captured) = Some(probing.state().run_limit.clone());
+        }
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.prompt("start", Default::default()),
+    )
+    .await
+    .expect("bounded turn")
+    .ok();
+    let run_limit = lock(&observed).clone().expect("the retry episode ended");
+    assert!(run_limit.failure);
+    assert!(run_limit.resets.is_empty());
 }

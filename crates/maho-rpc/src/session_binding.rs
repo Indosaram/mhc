@@ -78,11 +78,21 @@ pub fn session_event_record(
         }
         E::Agent(event) => serde_json::to_value(event)?,
         // senpi agent-session.ts: subscribers get `{ ...agent_end, willRetry }`; abort provenance is RPC enrichment.
+        // A run its deadline stopped adds `deadline`, and `deadlineUnsettled` once it had to be force-settled (senpi#8804).
         E::AgentEnd {
             messages,
             will_retry,
+            deadline,
+            deadline_unsettled,
             ..
-        } => json!({"type":"agent_end","messages":messages,"willRetry":will_retry}),
+        } => {
+            let mut record = json!({"type":"agent_end","messages":messages,"willRetry":will_retry});
+            optional!(record, "deadline", deadline);
+            if *deadline_unsettled {
+                record["deadlineUnsettled"] = true.into();
+            }
+            record
+        }
         E::MessageUpdate {
             message,
             assistant_message_event,
@@ -209,6 +219,16 @@ pub fn session_event_record(
             chain_key,
             last_error,
         } => json!({"type":"retry_fallback_exhausted","chainKey":chain_key,"lastError":last_error}),
+        E::RetryFallbackUnavailable {
+            model,
+            error,
+            reset_at,
+        } => {
+            let mut record =
+                json!({"type":"retry_fallback_unavailable","model":model,"error":error});
+            optional!(record, "resetAt", reset_at);
+            record
+        }
         E::RetryFallbackSucceeded { model, chain_key } => {
             json!({"type":"retry_fallback_succeeded","model":model,"chainKey":chain_key})
         }

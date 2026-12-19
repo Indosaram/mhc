@@ -4398,6 +4398,8 @@ mod new_session_tests {
             aborted: true,
             will_retry: false,
             abort_source: Some(maho_ext_api::AbortSource::User),
+            deadline: None,
+            deadline_unsettled: false,
         };
         let routed =
             rpc_session_event_record_routed(&session, &aborted_end, &last, Some(route)).unwrap();
@@ -4433,6 +4435,8 @@ mod new_session_tests {
                 aborted: false,
                 will_retry: false,
                 abort_source: None,
+                deadline: None,
+                deadline_unsettled: false,
             },
             &last,
         )
@@ -4445,6 +4449,8 @@ mod new_session_tests {
                 aborted: true,
                 will_retry: false,
                 abort_source: Some(maho_ext_api::AbortSource::User),
+                deadline: None,
+                deadline_unsettled: false,
             },
             &last,
         )
@@ -4460,6 +4466,43 @@ mod new_session_tests {
         )
         .unwrap();
         assert_eq!(state["data"]["lastAbortSource"], "user");
+    }
+    // senpi#8804: the `agent_end` of a run its deadline stopped names the deadline, and `deadlineUnsettled` rides on it
+    // once the run had to be force-settled; any other `agent_end` carries neither key.
+    #[tokio::test]
+    async fn a_deadline_stopped_agent_end_record_carries_the_deadline_and_the_unsettled_flag() {
+        let session = session();
+        let last: LastAbortSource = Default::default();
+        let deadline = serde_json::json!({"kind":"max_runtime","limitMs":1000,"elapsedMs":1001});
+        let stopped = |deadline_unsettled| maho_ext_api::AgentSessionEvent::AgentEnd {
+            messages: vec![],
+            aborted: true,
+            will_retry: false,
+            abort_source: Some(maho_ext_api::AbortSource::System),
+            deadline: Some(deadline.clone()),
+            deadline_unsettled,
+        };
+        let stopped_in_time = rpc_session_event_record(&session, &stopped(false), &last).unwrap();
+        assert_eq!(stopped_in_time["deadline"], deadline);
+        assert!(stopped_in_time.get("deadlineUnsettled").is_none());
+        let force_settled = rpc_session_event_record(&session, &stopped(true), &last).unwrap();
+        assert_eq!(force_settled["deadline"], deadline);
+        assert_eq!(force_settled["deadlineUnsettled"], true);
+        let clean = rpc_session_event_record(
+            &session,
+            &maho_ext_api::AgentSessionEvent::AgentEnd {
+                messages: vec![],
+                aborted: false,
+                will_retry: false,
+                abort_source: None,
+                deadline: None,
+                deadline_unsettled: false,
+            },
+            &last,
+        )
+        .unwrap();
+        assert!(clean.get("deadline").is_none());
+        assert!(clean.get("deadlineUnsettled").is_none());
     }
     #[tokio::test]
     async fn get_loaded_surfaces_dispatches_inventory() {

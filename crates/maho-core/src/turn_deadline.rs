@@ -40,6 +40,18 @@ pub struct TurnDeadline {
     pub elapsed_ms: u64,
 }
 
+impl TurnDeadline {
+    /// The wire form of senpi's `TurnDeadline`: `{ kind, limitMs, elapsedMs }`, as the durable stop entry and the
+    /// `agent_end` of a deadline-stopped run carry it.
+    pub fn to_value(&self) -> Value {
+        serde_json::json!({
+            "kind": self.kind,
+            "limitMs": self.limit_ms,
+            "elapsedMs": self.elapsed_ms,
+        })
+    }
+}
+
 /// The recorded form of a deadline stop, durable on the session branch so a config reload or session
 /// reopen keeps suppressing goal continuations until admitted user input.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

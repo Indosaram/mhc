@@ -4,6 +4,8 @@ pub const GOAL_CONTINUATION_SCHEDULED_EVENT: &str = "goal_continuation_scheduled
 pub const GOAL_CONTINUATION_RESUMED_EVENT: &str = "goal_continuation_resumed";
 pub const GOAL_CONTINUATION_TIMER_STATE_EVENT: &str = "goal_continuation_timer_state";
 pub const GOAL_MONITOR_STALL_EVENT: &str = "goal_monitor_continuation_stall";
+/// A limit outlasted `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks: the goal waits for input.
+pub const GOAL_LIMIT_WAIT_PARKED_EVENT: &str = "goal_limit_wait_parked";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeldTimer {
     pub kind: GoalWaitKind,
@@ -45,6 +47,13 @@ pub struct MonitorAwareGoalContinuation {
     provider_retry_attempts: u32,
     /// The delay the armed `providerRetry` timer was scheduled with (`#providerRetryDelayMs`).
     provider_retry_delay_ms: Option<f64>,
+    /// The armed provider retry waits out a usage or rate limit, so its wake spends no continuation budget
+    /// (`#limitWait`, senpi#4085).
+    pub limit_wait: bool,
+    /// Limit re-checks armed since the last turn that ended without a provider error (`#limitWakes`).
+    limit_wakes: u32,
+    /// The goal a limit that outlasted its re-checks just parked, until `take_limit_wait_parked` announces it.
+    limit_wait_parked: Option<String>,
 }
 #[derive(Clone)]
 pub struct PendingGoalRecovery {
@@ -197,16 +206,23 @@ impl MonitorAwareGoalContinuation {
     /// `afterAgentSettled`: a staged system recovery queues at once; a staged provider recovery
     /// first backs off so a provider that is certainly down is not hammered, and the goal is still
     /// there when it comes back (senpi#3264). The first retry is immediate unless the failure named
-    /// the instant it frees up.
+    /// the instant it frees up. A refusal for a usage or rate limit never retries sooner than the
+    /// provider backoff, and a run whose fallback ladder ran out replaces the recovery altogether:
+    /// every rung failed, so a continuation now would hit the same limits (senpi#3709, #4085).
     pub fn after_agent_settled(
         &mut self,
         now: f64,
+        fallback_exhausted: Option<maho_ext_api::FallbackExhausted>,
     ) -> Option<(
         crate::continuation::GoalContinuationPath,
         PendingGoalRecovery,
     )> {
         let system = self.pending_system_recovery.take();
         let provider = self.pending_provider_recovery.take();
+        if let Some(exhausted) = fallback_exhausted {
+            self.park_until_ladder_reset(exhausted.resume_at, now);
+            return None;
+        }
         if let Some(pending) = system
             .filter(|pending| pending.event.abort_source != Some(maho_ext_api::AbortSource::User))
         {
@@ -220,15 +236,19 @@ impl MonitorAwareGoalContinuation {
         })?;
         self.provider_retry_attempts = self.provider_retry_attempts.saturating_add(1);
         let attempt = self.provider_retry_attempts;
+        self.limit_wait = crate::provider_retry::is_limit_refusal(&pending.event.messages);
         let delay_ms = crate::provider_retry::provider_retry_delay_ms(
             attempt,
             crate::provider_retry::provider_retry_at(&pending.event.messages, now as i64),
             now as i64,
         ) as f64;
+        if self.limit_wait {
+            self.cancel_timer();
+            self.arm_limit_wait(delay_ms, now);
+            return None;
+        }
         if delay_ms > 0.0 {
-            self.armed_timer = None;
-            self.held_timer = None;
-            self.scheduled_cache = None;
+            self.cancel_timer();
             self.provider_retry_delay_ms = Some(delay_ms);
             self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
             return None;
@@ -237,6 +257,48 @@ impl MonitorAwareGoalContinuation {
             crate::continuation::GoalContinuationPath::ProviderRecovery,
             pending,
         ))
+    }
+    fn cancel_timer(&mut self) {
+        self.armed_timer = None;
+        self.held_timer = None;
+        self.scheduled_cache = None;
+    }
+    /// `#armLimitWait`: arms the next re-check of a limit wait, never sooner than the provider backoff. A limit
+    /// that outlasts `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks parks the goal, still active, until input.
+    fn arm_limit_wait(&mut self, delay_ms: f64, now: f64) {
+        self.limit_wait = true;
+        self.limit_wakes = self.limit_wakes.saturating_add(1);
+        if self.limit_wakes > crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT {
+            self.limit_wait_parked = self.goal.as_ref().map(|goal| goal.id.clone());
+            return;
+        }
+        let delay_ms = delay_ms
+            .max(crate::provider_retry::limit_wait_floor_ms(self.provider_retry_attempts) as f64);
+        self.provider_retry_delay_ms = Some(delay_ms);
+        self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
+    }
+    /// `#parkUntilLadderReset` (senpi#3709): every fallback rung failed, so a continuation now would hit the same
+    /// limits. Park on the soonest reset the run named; with no known reset, re-check on the provider backoff
+    /// (15 s doubling to 30 min) rather than wait for input (senpi#4085).
+    fn park_until_ladder_reset(&mut self, resume_at: Option<i64>, now: f64) {
+        if !self
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == crate::types::GoalStatus::Active)
+        {
+            return;
+        }
+        self.cancel_timer();
+        self.provider_retry_attempts = self.provider_retry_attempts.saturating_add(1);
+        let delay_ms = resume_at.map_or(0, |resume_at| {
+            crate::provider_retry::exhausted_ladder_resume_delay_ms(resume_at, now as i64)
+        });
+        self.arm_limit_wait(delay_ms as f64, now);
+    }
+    /// The goal a limit that never cleared just parked until input, once: the caller announces it
+    /// (`goal_limit_wait_parked`).
+    pub fn take_limit_wait_parked(&mut self) -> Option<String> {
+        self.limit_wait_parked.take()
     }
     pub fn take_due_continuation(
         &mut self,
@@ -434,6 +496,8 @@ impl MonitorAwareGoalContinuation {
     pub fn reset_provider_retry_backoff(&mut self) {
         self.provider_retry_attempts = 0;
         self.provider_retry_delay_ms = None;
+        self.limit_wait = false;
+        self.limit_wakes = 0;
     }
     pub fn record_assistant_output(&mut self, text: &str, turn_used_tools: bool) {
         if turn_used_tools {
@@ -480,6 +544,9 @@ impl MonitorAwareGoalContinuation {
         self.pending_provider_recovery = None;
         self.provider_retry_attempts = 0;
         self.provider_retry_delay_ms = None;
+        self.limit_wait = false;
+        self.limit_wakes = 0;
+        self.limit_wait_parked = None;
         self.cache_warm_iteration = 0.0;
         self.consecutive_length_recoveries.clear();
         self.recent_normalized_output_hashes.clear();
@@ -712,7 +779,7 @@ mod tests {
             };
             let mut monitor = MonitorAwareGoalContinuation::default();
             monitor.after_provider_failure(&context, Some(&goal), &event);
-            let recovery = monitor.after_agent_settled(0.0);
+            let recovery = monitor.after_agent_settled(0.0, None);
             assert_eq!(recovery.is_some(), expected);
             if let Some((path, pending)) = recovery {
                 assert_eq!(
@@ -722,7 +789,7 @@ mod tests {
                 assert_eq!(pending.goal, goal);
                 assert_eq!(pending.event, event);
             }
-            assert!(monitor.after_agent_settled(0.0).is_none());
+            assert!(monitor.after_agent_settled(0.0, None).is_none());
         }
     }
     #[test]
@@ -739,12 +806,12 @@ mod tests {
         // The first consecutive recovery is immediate.
         monitor.after_provider_failure(&context, Some(&goal), &event);
         assert_eq!(
-            monitor.after_agent_settled(0.0).unwrap().0,
+            monitor.after_agent_settled(0.0, None).unwrap().0,
             crate::continuation::GoalContinuationPath::ProviderRecovery
         );
         // The second one arms a delayed wake instead of sealing the turn.
         monitor.after_provider_failure(&context, Some(&goal), &event);
-        assert!(monitor.after_agent_settled(0.0).is_none());
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
         assert_eq!(
             monitor.scheduled_continuation(),
             Some(GoalWaitKind::ProviderRetry)
@@ -767,12 +834,187 @@ mod tests {
         assert!(!monitor.has_active_wake_sources());
         // The third consecutive recovery doubles the backoff.
         monitor.after_provider_failure(&context, Some(&goal), &event);
-        assert!(monitor.after_agent_settled(15_000.0).is_none());
+        assert!(monitor.after_agent_settled(15_000.0, None).is_none());
         assert_eq!(monitor.armed_timer.unwrap().due_at_ms, 45_000.0);
         // A turn that did not end in a provider failure starts the backoff over.
         monitor.reset_provider_retry_backoff();
         monitor.after_provider_failure(&context, Some(&goal), &event);
-        assert!(monitor.after_agent_settled(45_000.0).is_some());
+        assert!(monitor.after_agent_settled(45_000.0, None).is_some());
+    }
+    fn active_goal() -> crate::types::Goal {
+        serde_json::from_value(serde_json::json!({"id":"g","threadId":"s","objective":"work","status":"active","tokensUsed":0,"timeUsedSeconds":0,"createdAt":0,"updatedAt":0})).unwrap()
+    }
+    /// The end of a run on a provider failure, as the provider's diagnostic classified it.
+    fn provider_failure_end(
+        category: maho_ai::types::ProviderDiagnosticCategory,
+    ) -> maho_core::agent_abort_provenance::AgentEndEvent {
+        let mut assistant =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        assistant.stop_reason = maho_ai::types::StopReason::Error;
+        assistant.error_message = Some("provider refused".into());
+        assistant.provider_diagnostic = Some(maho_ai::types::ProviderDiagnostic {
+            category,
+            http_status: Some(429),
+            code: None,
+            evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at: None,
+        });
+        maho_core::agent_abort_provenance::AgentEndEvent {
+            messages: vec![maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(std::sync::Arc::new(assistant)),
+            )],
+            will_retry: false,
+            aborted: false,
+            abort_source: None,
+        }
+    }
+    // senpi#4085: a refusal for a usage or rate limit never recovers at once, unlike an outage: it waits the provider
+    // backoff floor, and the wake it arms spends no continuation budget.
+    #[test]
+    fn a_limit_refusal_waits_out_the_provider_backoff_instead_of_recovering_at_once() {
+        use maho_ai::types::ProviderDiagnosticCategory as Category;
+        let goal = active_goal();
+        let context = crate::test_context::context();
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.after_provider_failure(
+            &context,
+            Some(&goal),
+            &provider_failure_end(Category::ProviderUnavailable),
+        );
+        assert!(monitor.after_agent_settled(0.0, None).is_some());
+        assert!(!monitor.limit_wait);
+        monitor.reset_provider_retry_backoff();
+
+        monitor.after_provider_failure(
+            &context,
+            Some(&goal),
+            &provider_failure_end(Category::RateLimit),
+        );
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
+        assert!(monitor.limit_wait);
+        let timer = monitor.armed_timer.unwrap();
+        assert_eq!(timer.kind, GoalWaitKind::ProviderRetry);
+        assert_eq!(
+            timer.due_at_ms,
+            crate::provider_retry::PROVIDER_RETRY_BASE_MS as f64
+        );
+        assert!(
+            monitor
+                .take_due_continuation(14_999.0, true, false)
+                .is_none()
+        );
+        let due = monitor
+            .take_due_continuation(15_000.0, true, false)
+            .unwrap();
+        assert_eq!(
+            due.path,
+            crate::continuation::GoalContinuationPath::ProviderRecovery
+        );
+        assert!(monitor.limit_wait);
+
+        // The next failure is an outage: it is not a limit wait, whatever the one before it was.
+        monitor.after_provider_failure(
+            &context,
+            Some(&goal),
+            &provider_failure_end(Category::ProviderUnavailable),
+        );
+        assert!(monitor.after_agent_settled(15_000.0, None).is_none());
+        assert!(!monitor.limit_wait);
+        assert_eq!(monitor.armed_timer.unwrap().due_at_ms, 30_000.0);
+    }
+    // senpi#3709: a run whose fallback ladder ran out waits for the soonest reset it named and resumes once; the
+    // recovery it had staged is replaced, not queued.
+    #[test]
+    fn a_spent_ladder_parks_the_goal_on_its_reset_instead_of_recovering_now() {
+        use maho_ai::types::ProviderDiagnosticCategory as Category;
+        let goal = active_goal();
+        let context = crate::test_context::context();
+        let hours = |count: i64| count * 3_600_000;
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.after_provider_failure(
+            &context,
+            Some(&goal),
+            &provider_failure_end(Category::RateLimit),
+        );
+        let exhausted = maho_ext_api::FallbackExhausted {
+            resume_at: Some(hours(5)),
+        };
+        assert!(monitor.after_agent_settled(0.0, Some(exhausted)).is_none());
+        assert!(!monitor.has_staged_recovery());
+        let timer = monitor.armed_timer.unwrap();
+        assert_eq!(timer.kind, GoalWaitKind::ProviderRetry);
+        // The wake is the reset plus the margin: the 6 h wake cap of an ordinary provider backoff does not apply.
+        assert_eq!(timer.due_at_ms, (hours(5) + 1_000) as f64);
+        assert!(monitor.limit_wait);
+        assert!(
+            monitor
+                .take_due_continuation(hours(5) as f64, true, false)
+                .is_none()
+        );
+        let due = monitor
+            .take_due_continuation((hours(5) + 1_000) as f64, true, false)
+            .unwrap();
+        assert_eq!(
+            due.path,
+            crate::continuation::GoalContinuationPath::ProviderRecovery
+        );
+        // It resumes once: nothing is armed again.
+        assert!(monitor.armed_timer.is_none());
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
+        assert!(monitor.armed_timer.is_none());
+    }
+    // senpi#4085: a ladder that named no reset, or whose reset already passed, re-checks on the provider backoff, which
+    // doubles with every spent ladder.
+    #[test]
+    fn a_spent_ladder_without_a_future_reset_rechecks_on_the_provider_backoff() {
+        let base = crate::provider_retry::PROVIDER_RETRY_BASE_MS as f64;
+        for resume_at in [None, Some(500)] {
+            let mut monitor = MonitorAwareGoalContinuation::default();
+            monitor.sync_goal(Some(&active_goal()));
+            let exhausted = Some(maho_ext_api::FallbackExhausted { resume_at });
+            assert!(monitor.after_agent_settled(10_000.0, exhausted).is_none());
+            assert_eq!(monitor.armed_timer.unwrap().due_at_ms, 10_000.0 + base);
+            assert!(monitor.after_agent_settled(10_000.0, exhausted).is_none());
+            assert_eq!(
+                monitor.armed_timer.unwrap().due_at_ms,
+                10_000.0 + 2.0 * base
+            );
+        }
+    }
+    #[test]
+    fn a_spent_ladder_arms_nothing_for_a_goal_that_is_not_active() {
+        let exhausted = Some(maho_ext_api::FallbackExhausted { resume_at: None });
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
+        assert!(monitor.armed_timer.is_none());
+        let mut paused = active_goal();
+        paused.status = crate::types::GoalStatus::Paused;
+        monitor.sync_goal(Some(&paused));
+        assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
+        assert!(monitor.armed_timer.is_none());
+    }
+    // senpi#4085: a limit that outlasts its re-checks parks the goal, still active, until input; a turn that ends
+    // without a provider error starts the re-checks over.
+    #[test]
+    fn a_limit_that_outlasts_its_rechecks_parks_the_goal_until_input() {
+        let limit = crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT;
+        let exhausted = Some(maho_ext_api::FallbackExhausted { resume_at: None });
+        let mut monitor = MonitorAwareGoalContinuation::default();
+        monitor.sync_goal(Some(&active_goal()));
+        for wake in 1..=limit {
+            assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
+            assert!(monitor.armed_timer.is_some(), "re-check {wake} is armed");
+            assert_eq!(monitor.take_limit_wait_parked(), None);
+        }
+        assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
+        assert!(monitor.armed_timer.is_none());
+        assert_eq!(monitor.take_limit_wait_parked().as_deref(), Some("g"));
+        assert_eq!(monitor.take_limit_wait_parked(), None);
+
+        monitor.reset_provider_retry_backoff();
+        assert!(!monitor.limit_wait);
+        assert!(monitor.after_agent_settled(0.0, exhausted).is_none());
+        assert!(monitor.armed_timer.is_some());
     }
     #[test]
     fn system_settlement_takes_precedence_and_consumes_both_staged_routes() {
@@ -794,10 +1036,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            monitor.after_agent_settled(0.0).unwrap().0,
+            monitor.after_agent_settled(0.0, None).unwrap().0,
             crate::continuation::GoalContinuationPath::SystemRecovery
         );
-        assert!(monitor.after_agent_settled(0.0).is_none());
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
     }
     #[test]
     fn system_recovery_requires_error_and_reset_discards_staged_recovery() {
@@ -823,18 +1065,18 @@ mod tests {
                 .is_none()
         );
         assert_eq!(
-            monitor.after_agent_settled(0.0).unwrap().0,
+            monitor.after_agent_settled(0.0, None).unwrap().0,
             crate::continuation::GoalContinuationPath::SystemRecovery
         );
         monitor.after_provider_failure(&context, Some(&goal), &event);
         monitor.reset_continuation_state();
-        assert!(monitor.after_agent_settled(0.0).is_none());
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
         monitor.set_wake_source_count("task", 1.0, &[], 0.0, 1000.0);
         let schedule = monitor
             .after_system_abort(&context, Some(&goal), &event, 0.0, 270.0, 1000.0)
             .unwrap();
         assert_eq!(schedule.cache.unwrap().cached_tokens, 150.0);
-        assert!(monitor.after_agent_settled(0.0).is_none());
+        assert!(monitor.after_agent_settled(0.0, None).is_none());
     }
     #[test]
     fn restored_schedule_publishes_event_without_duplicate_card() {

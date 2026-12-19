@@ -192,6 +192,11 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
                         .get("abortSource")
                         .and_then(Value::as_str)
                         .and_then(abort_source),
+                    deadline: record.get("deadline").cloned(),
+                    deadline_unsettled: record
+                        .get("deadlineUnsettled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 })
             } else {
                 agent(record)
@@ -265,6 +270,11 @@ pub fn session_event_from_record(record: &Value) -> Option<AgentSessionEvent> {
         "retry_fallback_exhausted" => Some(E::RetryFallbackExhausted {
             chain_key: get(record, "chainKey")?,
             last_error: get(record, "lastError")?,
+        }),
+        "retry_fallback_unavailable" => Some(E::RetryFallbackUnavailable {
+            model: get(record, "model")?,
+            error: get(record, "error")?,
+            reset_at: get(record, "resetAt"),
         }),
         "retry_fallback_succeeded" => Some(E::RetryFallbackSucceeded {
             model: get(record, "model")?,
@@ -499,6 +509,64 @@ mod tests {
             ),
             "a bare agent_end decodes as the agent lifecycle event"
         );
+    }
+
+    // senpi#8804: `deadline` and `deadlineUnsettled` ride on the `agent_end` of a run its deadline stopped; a record
+    // written before them decodes with neither.
+    #[test]
+    fn a_deadline_stopped_agent_end_roundtrips_and_an_older_record_decodes_without_it() {
+        let deadline = json!({"kind": "inactivity", "limitMs": 60000, "elapsedMs": 60001});
+        let stopped = AgentSessionEvent::AgentEnd {
+            messages: Vec::new(),
+            aborted: true,
+            will_retry: false,
+            abort_source: Some(AbortSource::System),
+            deadline: Some(deadline.clone()),
+            deadline_unsettled: true,
+        };
+        let record = session_event_record(&stopped).expect("serialize");
+        assert_eq!(record["deadline"], deadline);
+        assert_eq!(record["deadlineUnsettled"], true);
+        assert_roundtrips(&stopped);
+        assert!(
+            matches!(
+                session_event_from_record(&record),
+                Some(AgentSessionEvent::AgentEnd {
+                    deadline: Some(decoded),
+                    deadline_unsettled: true,
+                    ..
+                }) if decoded == deadline
+            ),
+            "the deadline decodes back onto the event"
+        );
+        let older = json!({"type": "agent_end", "messages": [], "willRetry": false, "aborted": true, "abortSource": "system"});
+        assert!(matches!(
+            session_event_from_record(&older),
+            Some(AgentSessionEvent::AgentEnd {
+                deadline: None,
+                deadline_unsettled: false,
+                ..
+            })
+        ));
+    }
+
+    // senpi#8758: the usage-limit notice of a model no chain governs, with and without the reset the provider named.
+    #[test]
+    fn retry_fallback_unavailable_roundtrips_with_and_without_a_reset() {
+        for reset_at in [None, Some(1_797_892_076_000)] {
+            assert_roundtrips(&AgentSessionEvent::RetryFallbackUnavailable {
+                model: "openai/gpt-6.3-astra".into(),
+                error: "429 usage limit reached".into(),
+                reset_at,
+            });
+        }
+        let record = session_event_record(&AgentSessionEvent::RetryFallbackUnavailable {
+            model: "openai/gpt-6.3-astra".into(),
+            error: "429 usage limit reached".into(),
+            reset_at: None,
+        })
+        .expect("serialize");
+        assert!(record.get("resetAt").is_none());
     }
 
     #[test]

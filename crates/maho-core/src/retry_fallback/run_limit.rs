@@ -2,6 +2,7 @@
 //! (`_runLimitResets`, `_runLimitFailure`, `_runFallbackExhausted`, `_takeRunFallbackExhaustion`).
 
 use maho_ai::types::{AssistantMessage, ProviderDiagnosticCategory};
+use maho_ext_api::{AgentSessionEvent, FallbackExhausted};
 
 use super::limit_reset::limit_reset_at;
 use super::usage_limit::usage_limit_scope;
@@ -12,11 +13,6 @@ pub struct RunLimit {
     pub resets: Vec<i64>,
     pub failure: bool,
     pub fallback_exhausted: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunFallbackExhaustion {
-    pub resume_at: Option<i64>,
 }
 
 impl RunLimit {
@@ -40,15 +36,29 @@ impl RunLimit {
                 });
     }
 
+    /// agent-session.ts `_emit`: a spent fallback ladder marks the run exhausted, and a usage limit no chain
+    /// governs (`retry_fallback_unavailable`, senpi#8758) is exhausted on a limit by definition: nothing can take
+    /// the turn, so the run settles as exhausted and a goal waits for the reset.
+    pub fn observe_event(&mut self, event: &AgentSessionEvent) {
+        match event {
+            AgentSessionEvent::RetryFallbackExhausted { .. } => self.fallback_exhausted = true,
+            AgentSessionEvent::RetryFallbackUnavailable { .. } => {
+                self.fallback_exhausted = true;
+                self.failure = true;
+            }
+            _ => {}
+        }
+    }
+
     /// `_takeRunFallbackExhaustion` (senpi#3709): a run whose fallback ladder ran out on a limit
     /// failure reports the soonest upcoming reset, else the latest known one. Consumed once.
-    pub fn take_fallback_exhaustion(&mut self, now: i64) -> Option<RunFallbackExhaustion> {
+    pub fn take_fallback_exhaustion(&mut self, now: i64) -> Option<FallbackExhausted> {
         let run = std::mem::take(self);
         if !run.fallback_exhausted || !run.failure {
             return None;
         }
         let upcoming = run.resets.iter().copied().filter(|at| *at > now).min();
-        Some(RunFallbackExhaustion {
+        Some(FallbackExhausted {
             resume_at: upcoming.or_else(|| run.resets.iter().copied().max()),
         })
     }
@@ -127,7 +137,7 @@ mod tests {
         };
         assert_eq!(
             run.take_fallback_exhaustion(1_000),
-            Some(RunFallbackExhaustion {
+            Some(FallbackExhausted {
                 resume_at: Some(2_000)
             })
         );
@@ -140,7 +150,7 @@ mod tests {
         };
         assert_eq!(
             passed.take_fallback_exhaustion(1_000),
-            Some(RunFallbackExhaustion {
+            Some(FallbackExhausted {
                 resume_at: Some(700)
             })
         );
@@ -150,5 +160,48 @@ mod tests {
             fallback_exhausted: true,
         };
         assert_eq!(outage.take_fallback_exhaustion(1_000), None);
+    }
+
+    // senpi#3709 / #8758: the spent ladder and the unavailable chain are what set the run's exhausted flag.
+    #[test]
+    fn a_spent_ladder_or_an_unavailable_chain_marks_the_run_exhausted() {
+        let mut ladder = RunLimit::default();
+        ladder.observe_event(&AgentSessionEvent::RetryFallbackExhausted {
+            chain_key: "anthropic/claude-sonnet-4-6".into(),
+            last_error: "429 Rate limited".into(),
+        });
+        // A spent ladder alone is not a limit: an outage-only exhaustion keeps ordinary provider recovery.
+        assert_eq!(
+            ladder,
+            RunLimit {
+                fallback_exhausted: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(ladder.take_fallback_exhaustion(1_000), None);
+
+        let mut unavailable = RunLimit::default();
+        unavailable.observe_event(&AgentSessionEvent::RetryFallbackUnavailable {
+            model: "anthropic/claude-sonnet-4-6".into(),
+            error: "usage limit reached".into(),
+            reset_at: None,
+        });
+        assert_eq!(
+            unavailable,
+            RunLimit {
+                failure: true,
+                fallback_exhausted: true,
+                ..Default::default()
+            }
+        );
+        // No reset was collected: the run still settles exhausted, without a resume time.
+        assert_eq!(
+            unavailable.take_fallback_exhaustion(1_000),
+            Some(FallbackExhausted { resume_at: None })
+        );
+
+        let mut other = RunLimit::default();
+        other.observe_event(&AgentSessionEvent::AgentIdle);
+        assert_eq!(other, RunLimit::default());
     }
 }

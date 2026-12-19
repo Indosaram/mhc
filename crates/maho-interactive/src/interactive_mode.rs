@@ -13176,6 +13176,15 @@ impl InteractiveMode {
                 }
                 self.set_extension_status(FALLBACK_STATUS_KEY, None);
             }
+            // senpi `retry_fallback_unavailable` (senpi#8758): a usage limit ended the turn on a model no chain governs.
+            AgentSessionEvent::RetryFallbackUnavailable { model, .. } => {
+                self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
+                    title: format!("✕ No fallback model · {model}"), tone: Some(crate::theme::ThemeColor::Error),
+                    why: "Its usage limit ended the turn and no fallback chain governs it, so every turn fails until the limit resets. Switch models, or add a chain in retry.fallbackChains.".into(),
+                    extra: Vec::new(), expanded_line: None,
+                });
+                self.set_extension_status(FALLBACK_STATUS_KEY, None);
+            }
             AgentSessionEvent::ServerFallbackAborted { from, to, chain_configured } => self.show_notice_box(crate::components::earendil_announcement::NoticeSpec {
                 title: format!("⚠ Server fallback aborted · {from} → {to}"), tone: Some(crate::theme::ThemeColor::Warning),
                 why: if *chain_configured { "Retrying on your configured fallback chain.".into() } else { "No fallback chain configured — set one with /fallback.".into() },

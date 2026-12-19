@@ -187,7 +187,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 abort_source: None,
             }
         } else {
-            ExtensionEvent::AgentSettled
+            ExtensionEvent::AgentSettled {
+                fallback_exhausted: None,
+            }
         },
     ];
     for event in events {

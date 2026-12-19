@@ -125,7 +125,7 @@ impl GoalDelivery {
                 &branch,
             )),
         );
-        let (hashes, streak, lengths) = {
+        let (hashes, streak, lengths, limit_wait) = {
             let monitor = self.runtime.monitor.lock().map_err(failure)?;
             (
                 monitor.recent_normalized_output_hashes.clone(),
@@ -135,6 +135,7 @@ impl GoalDelivery {
                     .get(&goal.id)
                     .copied()
                     .unwrap_or(0),
+                monitor.limit_wait,
             )
         };
         let input = GoalContinuationInput {
@@ -158,6 +159,8 @@ impl GoalDelivery {
                     ctx,
                     assistant.as_ref(),
                 ),
+            // The armed provider retry that fired waits out a usage or rate limit (senpi#4085).
+            limit_wait: path == GoalContinuationPath::ProviderRecovery && limit_wait,
         };
         let (recorded, verdict) = crate::lifecycle_helpers::admit_and_report_goal_continuation(
             &self.api,
@@ -192,6 +195,29 @@ impl GoalDelivery {
         self.runtime
             .sync_continuation_goal(ctx, recorded.as_ref())
             .await
+    }
+    /// `#armLimitWait`'s park: a limit that outlasted its re-checks leaves the goal active but waiting for input.
+    ///
+    /// ADAPTATION(goal/monitor-continuation.ts): upstream's notice also names a sign-in and an account block reset as
+    /// ways back, which wake the wait through the provider account events; mhc has no such wake, so input is the only
+    /// way back and the notice says so.
+    fn announce_limit_wait_parked(&self, ctx: &ExtensionContext, goal_id: &str) {
+        self.api.events.emit(
+            crate::monitor_continuation::GOAL_LIMIT_WAIT_PARKED_EVENT,
+            &serde_json::json!({
+                "goalId": goal_id,
+                "wakes": crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT,
+            }),
+        );
+        if ctx.has_ui {
+            ctx.ui.notify(
+                &format!(
+                    "Goal paused: the provider kept refusing for a usage limit through {} re-checks. It resumes on your next message.",
+                    crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT
+                ),
+                maho_ext_api::NotificationType::Warning,
+            );
+        }
     }
     async fn backstop(
         &self,
@@ -761,15 +787,18 @@ impl GoalDelivery {
                 self.queue(ctx, &goal, GoalContinuationPath::SessionStart)
                     .await?;
             }
-            ExtensionEvent::AgentSettled => {
+            ExtensionEvent::AgentSettled { fallback_exhausted } => {
                 // A provider failure backs off into an armed `providerRetry` timer instead of
                 // sealing the turn; `reconcile` below arms it and its delivery queues the recovery.
-                let recovery = self
-                    .runtime
-                    .monitor
-                    .lock()
-                    .map_err(failure)?
-                    .after_agent_settled((self.now)());
+                // A run whose fallback ladder ran out parks on its reset the same way (senpi#3709).
+                let (recovery, parked) = {
+                    let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
+                    let recovery = monitor.after_agent_settled((self.now)(), *fallback_exhausted);
+                    (recovery, monitor.take_limit_wait_parked())
+                };
+                if let Some(goal_id) = parked {
+                    self.announce_limit_wait_parked(ctx, &goal_id);
+                }
                 if let Some((path, recovery)) = recovery {
                     self.queue(ctx, &recovery.goal, path).await?;
                 }
@@ -1594,7 +1623,13 @@ mod tests {
             .await
             .unwrap();
         owner
-            .event(&ExtensionEvent::AgentSettled, &context, Some(&goal))
+            .event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+                Some(&goal),
+            )
             .await
             .unwrap();
         assert_eq!(capture.0.lock().unwrap().len(), 1);
@@ -1615,6 +1650,182 @@ mod tests {
                 }),
                 &context,
             )
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// A goal on a fresh store and a delivery owner over it, with the transport its continuations go through.
+    async fn settle_fixture(
+        dir: &tempfile::TempDir,
+    ) -> (
+        Arc<GoalRuntime>,
+        Arc<GoalDelivery>,
+        Arc<Capture>,
+        maho_ext_api::ExtensionApi,
+        crate::types::GoalStoreRef,
+        Goal,
+    ) {
+        use maho_ext_api::*;
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let stored = reference.clone();
+        let resolver: crate::accounting_hooks::GoalStoreReference =
+            Arc::new(move |_| stored.clone());
+        let runtime = Arc::new(GoalRuntime::new(resolver.clone(), Arc::new(|| 2000.0)));
+        let goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        let capture = Arc::new(Capture(Mutex::new(Vec::new())));
+        let transport = ExtensionRuntime::default();
+        transport.bind(capture.clone());
+        let api = ExtensionApi::new(
+            LoadedExtension::new("goal", "/tmp".into(), Default::default()),
+            Default::default(),
+            Default::default(),
+            transport,
+        );
+        let owner = Arc::new(GoalDelivery::new(
+            runtime.clone(),
+            resolver,
+            Arc::new(|| 2000.0),
+            &api,
+        ));
+        (runtime, owner, capture, api, reference, goal)
+    }
+    fn shutdown_event() -> ExtensionEvent {
+        ExtensionEvent::SessionShutdown(maho_ext_api::SessionShutdownEvent {
+            reason: maho_ext_api::SessionReason::Quit,
+            target_session_file: None,
+            signal: None,
+        })
+    }
+    // senpi#3709: a run whose fallback ladder ran out parks the goal on its reset: the provider recovery its failure
+    // staged is not delivered, and the armed wake is the reset plus the margin.
+    #[tokio::test]
+    async fn agent_settled_parks_a_spent_ladder_on_its_reset_instead_of_recovering() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, _reference, goal) = settle_fixture(&dir).await;
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        let mut assistant =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        assistant.stop_reason = maho_ai::types::StopReason::Error;
+        assistant.error_message = Some("provider transport unavailable".into());
+        let message = maho_agent::types::AgentMessage::Llm(maho_ai::types::Message::Assistant(
+            std::sync::Arc::new(assistant),
+        ));
+        runtime
+            .event(
+                &ExtensionEvent::AgentEnd {
+                    messages: vec![message],
+                    aborted: Some(false),
+                    abort_source: None,
+                    will_retry: Some(false),
+                },
+                &context,
+            )
+            .await
+            .unwrap();
+        let resets_at = 2000 + 3_600_000;
+        owner
+            .event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: Some(maho_ext_api::FallbackExhausted {
+                        resume_at: Some(resets_at),
+                    }),
+                },
+                &context,
+                Some(&goal),
+            )
+            .await
+            .unwrap();
+        assert!(capture.0.lock().unwrap().is_empty());
+        let timer = runtime.monitor.lock().unwrap().armed_timer.unwrap();
+        assert_eq!(
+            timer.kind,
+            crate::wait_progress::GoalWaitKind::ProviderRetry
+        );
+        assert_eq!(timer.due_at_ms, (resets_at + 1_000) as f64);
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    // senpi#4085: a limit that outlasts its re-checks parks the goal until input, and says so once it does.
+    #[tokio::test]
+    async fn agent_settled_announces_a_limit_wait_that_outlasted_its_rechecks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, api, _reference, goal) = settle_fixture(&dir).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let captured = seen.clone();
+        let _subscription = api.events.on(
+            crate::monitor_continuation::GOAL_LIMIT_WAIT_PARKED_EVENT,
+            Arc::new(move |data| captured.lock().unwrap().push(data.clone())),
+        );
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        runtime.monitor.lock().unwrap().sync_goal(Some(&goal));
+        let exhausted = ExtensionEvent::AgentSettled {
+            fallback_exhausted: Some(maho_ext_api::FallbackExhausted { resume_at: None }),
+        };
+        let rechecks = crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT;
+        for _ in 0..rechecks {
+            owner
+                .event(&exhausted, &context, Some(&goal))
+                .await
+                .unwrap();
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(runtime.monitor.lock().unwrap().armed_timer.is_some());
+        owner
+            .event(&exhausted, &context, Some(&goal))
+            .await
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![serde_json::json!({"goalId": goal.id, "wakes": rechecks})]
+        );
+        assert!(runtime.monitor.lock().unwrap().armed_timer.is_none());
+        assert!(capture.0.lock().unwrap().is_empty());
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    // senpi#4085: the wake of a limit wait is admitted although the stall budget is spent, and spends none of it.
+    #[tokio::test]
+    async fn a_limit_wait_wake_is_admitted_with_the_stall_budget_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, reference, mut goal) = settle_fixture(&dir).await;
+        let spent = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT;
+        goal.no_progress_continuations = Some(spent);
+        crate::store::write_goal(&reference, Some(&goal))
+            .await
+            .unwrap();
+        runtime.monitor.lock().unwrap().limit_wait = true;
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        owner
+            .queue(
+                &context,
+                &goal,
+                crate::continuation::GoalContinuationPath::ProviderRecovery,
+            )
+            .await
+            .unwrap();
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
+        assert_eq!(recorded.status, crate::types::GoalStatus::Active);
+        assert_eq!(recorded.no_progress_continuations, Some(spent));
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
             .await
             .unwrap();
         session.dispose().await;

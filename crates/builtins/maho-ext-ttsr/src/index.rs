@@ -370,7 +370,7 @@ fn handle(
                 state.repetitive_turns.record_completed_turn(&text);
             }
         }
-        ExtensionEvent::AgentSettled => {
+        ExtensionEvent::AgentSettled { .. } => {
             let nudge = state.pending_nudge.take();
             if state.generation_state.user_cancelled || state.settling_user_abort {
                 state.settling_user_abort = false;

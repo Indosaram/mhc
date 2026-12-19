@@ -295,6 +295,7 @@ pub trait RetryFallbackDeps {
 pub enum FallbackLogLevel {
     Debug,
     Info,
+    Warn,
 }
 pub struct RetryFallbackController<D> {
     pub deps: D,
@@ -470,6 +471,15 @@ impl<D: RetryFallbackDeps> RetryFallbackController<D> {
     /// senpi `tryFallback(.., {refusedProvider})`: records the refused provider for the rest of the turn.
     pub fn note_refused_provider(&mut self, provider: &str) {
         self.refused_providers.insert(provider.to_owned());
+    }
+    /// senpi `noteUnavailable`: a usage limit ended a turn on a model no chain governs, so an operator must hear it,
+    /// not only a debug line (senpi#8758).
+    pub fn note_unavailable(&mut self, selector: &str) {
+        self.deps.log(
+            FallbackLogLevel::Warn,
+            "no_fallback_for_limit",
+            &[("selector", Some(selector))],
+        );
     }
     pub fn has_configured_chain(&mut self) -> bool {
         let Some((model, thinking)) = self.deps.current() else {

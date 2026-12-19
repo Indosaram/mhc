@@ -708,7 +708,7 @@ impl Extension for UlwLoopExtension {
             let (this, disabled, sender) =
                 (this.clone(), Arc::clone(&disabled), Arc::clone(&sender));
             Box::pin(async move {
-                if !matches!(event, ExtensionEvent::AgentSettled) || disabled() {
+                if !matches!(event, ExtensionEvent::AgentSettled { .. }) || disabled() {
                     return Ok(EventResult::None);
                 }
                 let session = session_of(ctx);

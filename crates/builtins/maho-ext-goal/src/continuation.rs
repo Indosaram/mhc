@@ -34,6 +34,20 @@ pub struct GoalContinuationInput<'a> {
     pub toolless_continuation_streak: u64,
     pub continuation_pending: bool,
     pub last_turn_stuck_on_context_overflow: bool,
+    /// The wake re-checks a provider that refused for a usage or rate limit (the armed provider retry, or the first
+    /// wake of a session opened in the middle of that wait). Waiting out a limit is not a stall, so it spends neither
+    /// the continuation cap nor the no-progress budget (senpi#4085).
+    pub limit_wait: bool,
+}
+impl GoalContinuationInput<'_> {
+    /// `(path === "providerRecovery" || path === "sessionStart") && limitWait === true`.
+    pub fn waits_out_limit(&self) -> bool {
+        self.limit_wait
+            && matches!(
+                self.path,
+                GoalContinuationPath::ProviderRecovery | GoalContinuationPath::SessionStart
+            )
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenyReason {
@@ -184,8 +198,11 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     {
         return Deny(DenyReason::Repetition);
     }
-    // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer.
-    if input.path != GoalContinuationPath::MonitorDelayed
+    // Monitor-delayed deliveries are exempt: armed-wake waiting is rate-limited by the cache-aware timer. So is a
+    // wait on a provider limit (senpi#4085).
+    let limit_wait = input.waits_out_limit();
+    if !limit_wait
+        && input.path != GoalContinuationPath::MonitorDelayed
         && input
             .goal
             .and_then(|g| g.no_progress_continuations)
@@ -196,8 +213,10 @@ pub fn evaluate_goal_continuation(input: &GoalContinuationInput<'_>) -> GoalCont
     }
     // SAFETY-DIVERGENCE(goal/continuation.ts): upstream exempts only a usage-limit wait from the
     // cap, so an ordinary provider outage spends it and stops the goal; mhc exempts every provider
-    // recovery, which already backs off and still counts toward the no-progress budget.
-    if input.path != GoalContinuationPath::ProviderRecovery
+    // recovery, which already backs off and still counts toward the no-progress budget (a limit
+    // wait does not, above).
+    if !limit_wait
+        && input.path != GoalContinuationPath::ProviderRecovery
         && input.consecutive_continuations >= GOAL_CONTINUATION_CAP
     {
         return Deny(DenyReason::Cap);
@@ -389,6 +408,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     #[test]
@@ -414,6 +434,37 @@ mod tests {
             evaluate_goal_continuation(&input),
             GoalContinuationVerdict::Continue { .. }
         ));
+    }
+    // senpi#4085: a wake that re-checks a provider limit spends neither the cap nor the no-progress budget, so a goal
+    // that waited out a limit is not stopped for the stall it was parked through.
+    #[test]
+    fn a_limit_wait_spends_neither_the_cap_nor_the_no_progress_budget() {
+        let mut stalled = goal();
+        stalled.no_progress_continuations = Some(GOAL_NO_PROGRESS_CONTINUATION_LIMIT);
+        for path in [
+            GoalContinuationPath::ProviderRecovery,
+            GoalContinuationPath::SessionStart,
+        ] {
+            let mut input = input(&stalled);
+            input.path = path;
+            input.consecutive_continuations = GOAL_CONTINUATION_CAP;
+            assert_eq!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Deny(DenyReason::NoProgress)
+            );
+            input.limit_wait = true;
+            assert!(matches!(
+                evaluate_goal_continuation(&input),
+                GoalContinuationVerdict::Continue { .. }
+            ));
+        }
+        // The flag excuses only the wakes that re-check the provider.
+        let mut input = input(&stalled);
+        input.limit_wait = true;
+        assert_eq!(
+            evaluate_goal_continuation(&input),
+            GoalContinuationVerdict::Deny(DenyReason::NoProgress)
+        );
     }
     #[test]
     fn only_active_idle_goal_without_pending_messages_queues() {
