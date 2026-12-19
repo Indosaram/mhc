@@ -672,7 +672,18 @@ pub fn choose_model(
     request: &ModelRequest<'_>,
     context: &ModelContext<'_>,
 ) -> Result<ModelChoice, String> {
-    let Some(allowed) = allowed_providers(context.view) else {
+    choose_model_under(agent, request, context, allowed_providers(context.view))
+}
+
+/// [`choose_model`] under `allowed`, the `task.allowedProviders` the caller resolved itself: a
+/// running session's list can be stricter than the one its configuration view carries.
+pub(crate) fn choose_model_under(
+    agent: &AgentDefinition,
+    request: &ModelRequest<'_>,
+    context: &ModelContext<'_>,
+    allowed: Option<Vec<String>>,
+) -> Result<ModelChoice, String> {
+    let Some(allowed) = allowed else {
         return choose_within(agent, request, context, None);
     };
     let listed = Some(allowed.as_slice());

@@ -45,6 +45,12 @@ const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
 /// the memory tree (read/grep/find/ls) and edits or creates files (edit/write). There is no shell, so
 /// it can run no git, CLI or script; the lane commits its edits.
 pub const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write";
+/// The discovery a reflection or dream child switches off: it works from the files it is given, so
+/// the person's skills, prompt templates and context files (`AGENTS.md`) have no place in it
+/// (oh-my-openagent `spawn-payload.ts`). User extensions go too, unless its model needs one
+/// ([`needs_extensions`]).
+const REFLECTION_CHILD_DISCOVERY_OFF: [&str; 3] =
+    ["--no-skills", "--no-prompt-templates", "--no-context-files"];
 /// Credentials that let a process act on the person's repositories or code-hosting account. A
 /// reflection or dream child edits only its worktree and the lane commits for it (omo #16172), so
 /// none of these, nor any `GIT_*` variable, reaches it. Model provider keys stay: the child needs
@@ -1173,6 +1179,17 @@ fn withhold_suppressed(
     Ok(())
 }
 
+/// Whether a child serving `model` must load user extensions to find it. Only a model of a
+/// provider the built-in catalog lists is sure to resolve without them; any other provider may be
+/// one an extension registers, and a child with no model of its own picks a default that an
+/// extension may provide too (omo #9175).
+fn needs_extensions(model: Option<&str>) -> bool {
+    let Some((provider, _)) = model.and_then(|model| model.split_once('/')) else {
+        return true;
+    };
+    !maho_ai::providers::all::get_builtin_providers().contains(&provider)
+}
+
 fn execute(
     store: &MemoryStore,
     config: &EngineConfig,
@@ -1216,9 +1233,17 @@ fn execute(
         "text".to_owned(),
         "--tools".to_owned(),
         REFLECTION_CHILD_TOOLS.to_owned(),
-        "--session-dir".to_owned(),
-        run_dir.join("session").to_string_lossy().into_owned(),
     ];
+    if !needs_extensions(model) {
+        args.push("--no-extensions".to_owned());
+    }
+    args.extend(
+        REFLECTION_CHILD_DISCOVERY_OFF
+            .iter()
+            .map(|flag| (*flag).to_owned()),
+    );
+    args.push("--session-dir".to_owned());
+    args.push(run_dir.join("session").to_string_lossy().into_owned());
     if let Some(model) = model {
         args.push("--model".to_owned());
         args.push(model.to_owned());
@@ -2865,6 +2890,75 @@ mod tests {
             "{args:?}"
         );
         assert!(launches[0].without_repository_credentials);
+    }
+
+    /// A reflection or dream child starts with discovery off (oh-my-openagent `spawn-payload.ts`):
+    /// none of the person's skills, prompt templates or context files reach it, and no user
+    /// extension does either, unless its model may come from one (omo #9175). The machine-consumed
+    /// arguments are pinned in order; the task line after `--` is prose and is not.
+    #[test]
+    fn a_reflection_child_starts_with_discovery_off() {
+        for (model, no_extensions) in [
+            // A provider of the built-in catalog resolves without extensions.
+            (Some("anthropic/claude-sonnet-4-5"), true),
+            // Any other provider may be one an extension registers.
+            (Some("acme/small"), false),
+            // With no model the child picks its own default, which an extension may provide.
+            (None, false),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = store(dir.path());
+            let config = sandbox_config("off");
+            if let Some(model) = model {
+                remember_session_model(&store, Some(model), &[]);
+            }
+            request_reflection(
+                &store,
+                &config,
+                "s1",
+                &entries(),
+                None,
+                &RunSelection::default(),
+            )
+            .expect("reserve");
+            let child = Recording::new(Vec::new());
+            run_with(&store, &config, &child, false);
+            let launches = child.launches();
+            assert_eq!(launches.len(), 1, "{model:?}");
+            let run_dir = launches[0].log.parent().expect("run directory");
+            let in_run = |name: &str| run_dir.join(name).to_string_lossy().into_owned();
+            let mut expected: Vec<String> =
+                ["-p", "--mode", "text", "--tools", REFLECTION_CHILD_TOOLS]
+                    .map(str::to_owned)
+                    .to_vec();
+            if no_extensions {
+                expected.push("--no-extensions".to_owned());
+            }
+            expected.extend(
+                [
+                    "--no-skills",
+                    "--no-prompt-templates",
+                    "--no-context-files",
+                    "--session-dir",
+                ]
+                .map(str::to_owned),
+            );
+            expected.push(in_run("session"));
+            if let Some(model) = model {
+                expected.extend(["--model".to_owned(), model.to_owned()]);
+            }
+            expected.extend([
+                "--append-system-prompt".to_owned(),
+                in_run("instructions.md"),
+                "--".to_owned(),
+            ]);
+            let args = &launches[0].args;
+            assert_eq!(
+                args.split_last().map(|(_task_line, flags)| flags),
+                Some(expected.as_slice()),
+                "{model:?}"
+            );
+        }
     }
 
     /// A child with file tools only cannot remove a file, so a note it leaves empty is deleted and

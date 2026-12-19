@@ -7,7 +7,8 @@
 //!
 //! Layers only narrow it: the effective list is the intersection of every layer, harness block
 //! and active profile that sets it. A value that is not a list of provider ids allows no provider
-//! until it is fixed, and an empty list allows none.
+//! until it is fixed, and an empty list allows none. A reload keeps the stricter of the list a
+//! session has and the one it just read ([`stricter_allowed_providers`]).
 
 use crate::load::{Harness, Layer};
 use serde_json::Value;
@@ -89,6 +90,27 @@ fn provider_ids(value: &Value) -> Option<Vec<String>> {
 pub fn allowed_providers(view: Option<&Value>) -> Option<Vec<String>> {
     let value = view?.get("task")?.get(ALLOWED_PROVIDERS_KEY)?;
     Some(provider_ids(value).unwrap_or_default())
+}
+
+/// The stricter of the allowlist a session `kept` and the one a reload of the configuration
+/// yielded (omo `stricterAllowedProviders`, #16403): their intersection in the kept list's order,
+/// or the one list when only one sets it. A reload can narrow what delegated children may run on
+/// and never widen it, and a malformed value saved mid-session (read as an empty list, which a
+/// fresh load treats as allowing no provider) holds a session that started without a list too.
+pub fn stricter_allowed_providers(
+    kept: Option<&[String]>,
+    reloaded: Option<&[String]>,
+) -> Option<Vec<String>> {
+    match (kept, reloaded) {
+        (Some(kept), Some(reloaded)) => Some(
+            kept.iter()
+                .filter(|provider| reloaded.contains(provider))
+                .cloned()
+                .collect(),
+        ),
+        (Some(only), None) | (None, Some(only)) => Some(only.to_vec()),
+        (None, None) => None,
+    }
 }
 
 /// The scopes of one document that may set `task`: the root, its `[harness]` blocks and every
@@ -248,6 +270,47 @@ mod tests {
         assert_ne!(
             allowed_providers_refusal("", &allowed),
             allowed_providers_refusal("m", &allowed)
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_stricter_list() {
+        let (wide, other, narrow) = (list(&["a", "b"]), list(&["b", "c"]), list(&["a"]));
+        let (wide, other, narrow) = (wide.as_slice(), other.as_slice(), narrow.as_slice());
+        // Both set: the intersection, in the order of the list the session kept.
+        assert_eq!(
+            stricter_allowed_providers(Some(wide), Some(other)),
+            Some(list(&["b"]))
+        );
+        assert_eq!(
+            stricter_allowed_providers(Some(other), Some(wide)),
+            Some(list(&["b"]))
+        );
+        // A reload that lists more never widens the list the session has.
+        assert_eq!(
+            stricter_allowed_providers(Some(narrow), Some(wide)),
+            Some(list(&["a"]))
+        );
+        // A reload that sets none keeps the list; a session without one takes the reload's.
+        assert_eq!(
+            stricter_allowed_providers(Some(wide), None),
+            Some(wide.to_vec())
+        );
+        assert_eq!(
+            stricter_allowed_providers(None, Some(other)),
+            Some(other.to_vec())
+        );
+        assert_eq!(stricter_allowed_providers(None, None), None);
+        // A malformed value reads as an empty list, which holds both kinds of session.
+        let malformed = allowed_providers(Some(&json!({"task": {"allowedProviders": "a"}})));
+        assert_eq!(malformed, Some(Vec::new()));
+        assert_eq!(
+            stricter_allowed_providers(Some(wide), malformed.as_deref()),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            stricter_allowed_providers(None, malformed.as_deref()),
+            Some(Vec::new())
         );
     }
 

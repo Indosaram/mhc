@@ -606,6 +606,43 @@ async fn allowed_providers_refuse_an_unlisted_launch_and_resume() {
     assert!(fx.started.try_recv().is_err(), "no run started");
 }
 
+/// omo #16403 (F3): a session's list is read when a task it owns is launched or resumed, so a
+/// list a reload narrowed holds that session's next launch at once, and no other session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_launch_is_held_to_the_list_its_session_reads_now() {
+    let mut fx = Fixture::new();
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice.clone()))
+        .expect("start");
+    fx.next_start().await;
+    assert_eq!(fx.settle(&record.id).await.status, TaskStatus::Completed);
+    // The session's configuration now lists another provider.
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["b".to_owned()])));
+    let error = fx
+        .manager
+        .start(request(&fx.root, "Again", "do it", choice.clone()))
+        .expect_err("unlisted launch");
+    assert!(
+        error.contains("\"a\"") && error.contains("\"b\""),
+        "{error}"
+    );
+    let error = fx
+        .manager
+        .resume(&record.id, Some("more"), true)
+        .expect_err("unlisted resume");
+    assert!(error.contains("task.allowedProviders"), "{error}");
+    // A task of a session with no source keeps the list the manager started with, which is none.
+    let mut other = request(&fx.root, "Other", "do it", choice);
+    other.owner_session = Some("Q".into());
+    let other = fx.manager.start(other).expect("another session's launch");
+    fx.next_start().await;
+    assert_eq!(fx.settle(&other.id).await.status, TaskStatus::Completed);
+    assert!(fx.started.try_recv().is_err(), "only that launch ran");
+}
+
 // ------------------------------------------------- designated chain walk (omo #11355, #12182)
 
 fn rung_choice(

@@ -47,8 +47,8 @@ pub use extension::{
 };
 pub use isolation::{IsolatedWorkspace, IsolationOverrides, TaskObserver, WorkspaceIsolation};
 pub use manager::{
-    ChangeListener, PermissionSource, RecordListener, SpawnRequest, TaskManager,
-    TaskManagerOptions, TaskOptions, unique_listener_key,
+    AllowedProvidersSource, ChangeListener, PermissionSource, RecordListener, SpawnRequest,
+    TaskManager, TaskManagerOptions, TaskOptions, unique_listener_key,
 };
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};
