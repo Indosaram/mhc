@@ -18,6 +18,28 @@ pub struct Fixture {
     pub outside: PathBuf,
     pub state_dir: PathBuf,
     pub ops: Arc<dyn MachineOps>,
+    /// Whether `root/escape` links to `outside`. Windows creates a symlink only with Developer Mode or an elevated
+    /// token; without it the checks that cross the link skip themselves (`escape_link_or_skip`).
+    pub escape_linked: bool,
+}
+
+#[cfg(unix)]
+async fn link_escape(outside: &Path, link: &Path) -> bool {
+    tokio::fs::symlink(outside, link)
+        .await
+        .expect("symlink escape");
+    true
+}
+
+/// `false` when Windows refuses the link for want of the privilege; any other failure is the fixture's own bug.
+#[cfg(windows)]
+async fn link_escape(outside: &Path, link: &Path) -> bool {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    match tokio::fs::symlink_dir(outside, link).await {
+        Ok(()) => true,
+        Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => false,
+        Err(error) => panic!("symlink escape: {error}"),
+    }
 }
 
 impl Fixture {
@@ -44,10 +66,7 @@ impl Fixture {
         tokio::fs::write(outside.join("secret.txt"), SECRET_TEXT)
             .await
             .expect("write secret.txt");
-        #[cfg(unix)]
-        tokio::fs::symlink(&outside, root.join("escape"))
-            .await
-            .expect("symlink escape");
+        let escape_linked = link_escape(&outside, &root.join("escape")).await;
 
         let holder = create_in_process_holder_link();
         let ops = create_local_machine_ops(maho_machine_ops::LocalMachineOpsOptions {
@@ -65,7 +84,18 @@ impl Fixture {
             outside,
             state_dir,
             ops,
+            escape_linked,
         }
+    }
+
+    /// Whether the `root/escape` symlink exists; otherwise says on stderr that the checks crossing it are skipped.
+    pub fn escape_link_or_skip(&self, what: &str) -> bool {
+        if !self.escape_linked {
+            eprintln!(
+                "skipping {what}: no symlink privilege on this host, so root/escape could not be created"
+            );
+        }
+        self.escape_linked
     }
 
     pub fn ctx(&self) -> OpContext {

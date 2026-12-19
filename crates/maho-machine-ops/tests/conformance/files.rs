@@ -64,6 +64,9 @@ async fn files_read_outside_root_denied() {
 #[tokio::test]
 async fn files_read_escape_symlink_denied() {
     let f = Fixture::create(true).await;
+    if !f.escape_link_or_skip("files_read_escape_symlink_denied") {
+        return;
+    }
     let err = f
         .ops
         .files()
@@ -83,6 +86,9 @@ async fn files_read_escape_symlink_denied() {
 #[tokio::test]
 async fn canonicalize_obeys_machine_scope() {
     let f = Fixture::create(true).await;
+    if !f.escape_link_or_skip("canonicalize_obeys_machine_scope") {
+        return;
+    }
     let error = f
         .ops
         .files()
@@ -180,23 +186,25 @@ async fn files_write_inside_and_denials_and_ranges() {
         SECRET_TEXT
     );
 
-    let err = f
-        .ops
-        .files()
-        .write(
-            WriteRequest {
-                path: "escape/planted.txt".to_owned(),
-                bytes: b"x".to_vec(),
-                create_parent_dirs: false,
-                offset: None,
-                total: None,
-            },
-            &f.ctx(),
-        )
-        .await
-        .expect_err("escape denied");
-    assert_code(err, OpErrorCode::PolicyDenied);
-    assert!(!f.outside.join("planted.txt").exists());
+    if f.escape_link_or_skip("files_write through root/escape") {
+        let err = f
+            .ops
+            .files()
+            .write(
+                WriteRequest {
+                    path: "escape/planted.txt".to_owned(),
+                    bytes: b"x".to_vec(),
+                    create_parent_dirs: false,
+                    offset: None,
+                    total: None,
+                },
+                &f.ctx(),
+            )
+            .await
+            .expect_err("escape denied");
+        assert_code(err, OpErrorCode::PolicyDenied);
+        assert!(!f.outside.join("planted.txt").exists());
+    }
 
     let err = f
         .ops
@@ -330,20 +338,22 @@ async fn files_edit_cases() {
         .expect_err("outside denied");
     assert_code(err, OpErrorCode::PolicyDenied);
 
-    let err = f
-        .ops
-        .files()
-        .edit(
-            EditRequest {
-                path: "escape/secret.txt".to_owned(),
-                exact: "secret".to_owned(),
-                replacement: "x".to_owned(),
-            },
-            &f.ctx(),
-        )
-        .await
-        .expect_err("escape denied");
-    assert_code(err, OpErrorCode::PolicyDenied);
+    if f.escape_link_or_skip("files_edit through root/escape") {
+        let err = f
+            .ops
+            .files()
+            .edit(
+                EditRequest {
+                    path: "escape/secret.txt".to_owned(),
+                    exact: "secret".to_owned(),
+                    replacement: "x".to_owned(),
+                },
+                &f.ctx(),
+            )
+            .await
+            .expect_err("escape denied");
+        assert_code(err, OpErrorCode::PolicyDenied);
+    }
 
     let err = f
         .ops
@@ -485,20 +495,22 @@ async fn files_glob_cases() {
         .expect_err("dotdot after wildcard");
     assert_code(err, OpErrorCode::PolicyDenied);
 
-    let err = f
-        .ops
-        .files()
-        .glob(
-            GlobRequest {
-                pattern: f.root.join("escape/*").to_string_lossy().into_owned(),
-                cwd: None,
-                limit: None,
-            },
-            &f.ctx(),
-        )
-        .await
-        .expect_err("glob through escape");
-    assert_code(err, OpErrorCode::PolicyDenied);
+    if f.escape_link_or_skip("files_glob through root/escape") {
+        let err = f
+            .ops
+            .files()
+            .glob(
+                GlobRequest {
+                    pattern: f.root.join("escape/*").to_string_lossy().into_owned(),
+                    cwd: None,
+                    limit: None,
+                },
+                &f.ctx(),
+            )
+            .await
+            .expect_err("glob through escape");
+        assert_code(err, OpErrorCode::PolicyDenied);
+    }
 
     let err = f
         .ops
@@ -519,6 +531,7 @@ async fn files_glob_cases() {
 #[tokio::test]
 async fn files_grep_stat_list_cases() {
     let f = Fixture::create(true).await;
+    let escape = f.escape_link_or_skip("files_grep_stat_list_cases through root/escape");
 
     let grep_res = f
         .ops
@@ -537,20 +550,22 @@ async fn files_grep_stat_list_cases() {
     assert_eq!(grep_res.matches[0].line, 2);
     assert_eq!(grep_res.matches[0].text, "second line");
 
-    let err = f
-        .ops
-        .files()
-        .grep(
-            GrepRequest {
-                path: "escape".to_owned(),
-                pattern: "secret".to_owned(),
-                limit: None,
-            },
-            &f.ctx(),
-        )
-        .await
-        .expect_err("grep escape");
-    assert_code(err, OpErrorCode::PolicyDenied);
+    if escape {
+        let err = f
+            .ops
+            .files()
+            .grep(
+                GrepRequest {
+                    path: "escape".to_owned(),
+                    pattern: "secret".to_owned(),
+                    limit: None,
+                },
+                &f.ctx(),
+            )
+            .await
+            .expect_err("grep escape");
+        assert_code(err, OpErrorCode::PolicyDenied);
+    }
 
     let stat_res = f
         .ops
@@ -584,7 +599,9 @@ async fn files_grep_stat_list_cases() {
         .map(|e| (e.name, e.entry_type))
         .collect();
     assert_eq!(map.get("dir"), Some(&EntryType::Directory));
-    assert_eq!(map.get("escape"), Some(&EntryType::Symlink));
+    if escape {
+        assert_eq!(map.get("escape"), Some(&EntryType::Symlink));
+    }
     assert_eq!(map.get("inside.txt"), Some(&EntryType::File));
 }
 
