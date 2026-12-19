@@ -17,6 +17,7 @@ pub mod pin;
 pub mod probe_scheduler;
 pub mod profile_override;
 pub mod request_shape;
+pub mod run_limit;
 pub mod settings;
 pub mod transient_network;
 pub mod unusable;
