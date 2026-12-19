@@ -3,7 +3,7 @@
 //! its own session. Design ported from the oh-my-pi task model (executor + async job delivery +
 //! `parallel.ts` semaphore + `restore.ts` follow-up turns), adapted to process children.
 use crate::agents::AgentDefinition;
-use crate::child_model_scope::child_model_scope;
+use crate::child_model_scope::{ChildModelScopeUnknownError, child_model_scope};
 use crate::credentials::{
     CredentialFailure, annotate, classify, describe_exhausted_chain, refusal_detail, refusal_of,
     split_model, tail_chars,
@@ -66,7 +66,9 @@ pub type PermissionSource = Arc<dyn Fn() -> ChildPermissions + Send + Sync>;
 /// Reads the `task.allowedProviders` a session holds its launches to (`None` = every provider).
 pub type AllowedProvidersSource = Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>;
 
-/// Reads the `provider/id` models with usable credentials of a session that starts tasks.
+/// Reads the `provider/id` models with usable credentials of a session that starts tasks. Under a
+/// `task.allowedProviders` list it is read at each launch, resume and run, so it must report the
+/// credentials as they are then (a login made since the session started included).
 pub type AvailableModelsSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 pub struct TaskManagerOptions {
@@ -463,7 +465,8 @@ impl TaskManager {
     /// provider or is unset cannot be proven to stay on the list, so it is refused. The list is the
     /// one the `owner` session reads now, else the one this manager started with. A list that
     /// matches none of the owner's available models is refused too (omo #16712): the child's scope
-    /// would be empty, which means every model.
+    /// would be empty, which means every model. So is an owner that has no source of available
+    /// models, which is no fault of the list.
     fn refuse_unlisted_model(
         &self,
         owner: Option<&str>,
@@ -476,9 +479,7 @@ impl TaskManager {
         if !is_provider_allowed(model, Some(allowed.as_slice())) {
             return Err(allowed_providers_refusal(model, &allowed));
         }
-        child_model_scope(&self.available_models_for(owner), Some(allowed.as_slice()))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        self.scope_under(owner, &allowed).map(|_| ())
     }
 
     /// The `task.allowedProviders` the `owner` session reads now, else the one this manager started
@@ -491,17 +492,36 @@ impl TaskManager {
         }
     }
 
-    /// The `owner` session's available models (empty when it has no source).
-    fn available_models_for(&self, owner: Option<&str>) -> Vec<String> {
-        let source = owner.and_then(|owner| lock(&self.available_models).get(owner).cloned());
-        source.map(|read| read()).unwrap_or_default()
+    /// The `owner` session's available models, read now; `None` when no source reports them for it.
+    fn available_models_for(&self, owner: Option<&str>) -> Option<Vec<String>> {
+        let source = owner.and_then(|owner| lock(&self.available_models).get(owner).cloned())?;
+        Some(source())
     }
 
-    /// The model scope a run of a task owned by `owner` starts with (omo #16712).
+    /// The model scope a run of a task owned by `owner` starts with (omo #16712). The models are
+    /// read only under a list: without one the child keeps its own scope.
     fn child_scope(&self, owner: Option<&str>) -> Result<Option<Vec<String>>, String> {
-        let allowed = self.allowed_providers_for(owner);
-        child_model_scope(&self.available_models_for(owner), allowed.as_deref())
-            .map_err(|error| error.to_string())
+        match self.allowed_providers_for(owner) {
+            Some(allowed) => self.scope_under(owner, &allowed),
+            None => Ok(None),
+        }
+    }
+
+    /// The scope of a child of `owner` under the list `allowed`: the listed models among those
+    /// `owner` can use now. Refused when the list matches none, and when `owner` has no source of
+    /// available models (no scope can be computed, which is not the list's doing).
+    fn scope_under(
+        &self,
+        owner: Option<&str>,
+        allowed: &[String],
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some(available) = self.available_models_for(owner) else {
+            return Err(ChildModelScopeUnknownError {
+                allowed_providers: allowed.to_vec(),
+            }
+            .to_string());
+        };
+        child_model_scope(&available, Some(allowed)).map_err(|error| error.to_string())
     }
 
     /// Sets the delivery callback for background results.

@@ -3,6 +3,7 @@
 //! of the same task resumes it), its final answer on stdout redirected to the task's output file
 //! and stderr to its log. Behavior spec: `docs/cleanroom/specs/task.md` §3.
 use crate::settings::{DEPTH_ENV, PARENT_SESSION_ENV, ROOT_SESSION_ENV, TASK_ID_ENV};
+use maho_config::allowed_providers::ALLOWED_PROVIDERS_SETTING;
 use maho_ext_api::ChildPermissions;
 use std::ffi::OsString;
 use std::future::Future;
@@ -11,6 +12,12 @@ use std::pin::Pin;
 use std::process::Stdio;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The longest `--models` value one launch passes. The scope travels as a single command-line
+/// argument and the operating systems cap those: Windows allows 32 KiB for the whole line, Linux
+/// 128 KiB for one argument. The bound is half of each, which leaves the rest of the line to the
+/// prompt.
+const MAX_SCOPE_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 64 * 1024 };
 
 /// Cancellation shared between a run and whoever may stop it.
 #[derive(Clone, Debug)]
@@ -49,7 +56,8 @@ pub struct RunSpec {
     pub model: Option<String>,
     pub thinking: Option<String>,
     /// The `provider/id` models the child is scoped to under `task.allowedProviders` (never
-    /// empty; see [`crate::child_model_scope::child_model_scope`]), passed as `--models`.
+    /// empty; see [`crate::child_model_scope::child_model_scope`]), passed as `--models`. A scope
+    /// too long for one command-line argument refuses the run.
     pub scoped_models: Option<Vec<String>>,
     /// Tool allowlist (`None` = the child's defaults).
     pub tools: Option<Vec<String>>,
@@ -137,6 +145,21 @@ impl ProcessRunner {
         std::env::current_exe().map(Self::new)
     }
 
+    /// Refuses a run whose model scope is too long to pass as one `--models` argument. An unscoped
+    /// child would use every model, so the scope is neither cut nor dropped.
+    fn check_scope(spec: &RunSpec) -> Result<(), String> {
+        let Some(scope) = &spec.scoped_models else {
+            return Ok(());
+        };
+        let bytes = scope.join(",").len();
+        if bytes <= MAX_SCOPE_BYTES {
+            return Ok(());
+        }
+        Err(format!(
+            "The model scope of this child is {bytes} bytes, over the {MAX_SCOPE_BYTES} bytes one command-line argument may carry on this system, so the child was not started (an unscoped child would use every model). List fewer providers in {ALLOWED_PROVIDERS_SETTING}."
+        ))
+    }
+
     /// The child's command-line arguments (after `leading_args`).
     pub fn args(spec: &RunSpec) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
@@ -204,6 +227,9 @@ impl TaskRunner for ProcessRunner {
                 error: Some(error),
                 ..RunOutcome::default()
             };
+            if let Err(error) = Self::check_scope(spec) {
+                return failed(error);
+            }
             let (stdout, stderr) = match (open(&spec.output_path), open(&spec.log_path)) {
                 (Ok(out), Ok(err)) => (out, err),
                 (Err(error), _) | (_, Err(error)) => {
@@ -336,8 +362,6 @@ mod tests {
         );
     }
 
-    /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
-    /// the session that started it.
     /// omo #16712: a child under `task.allowedProviders` starts scoped to the listed models.
     #[test]
     fn passes_the_child_model_scope_as_models() {
@@ -357,6 +381,40 @@ mod tests {
         assert!(at < args.iter().position(|a| a == "--").expect("--"));
     }
 
+    /// The scope travels as one `--models` argument, which an operating system caps: a scope past
+    /// the cap refuses the run before anything is created or spawned instead of starting the child
+    /// unscoped, and one at the cap is passed on.
+    #[tokio::test]
+    async fn refuses_a_model_scope_too_long_for_one_argument() {
+        let dir = tempfile::tempdir().expect("tmp");
+        // The executable is missing, so only a refusal made before the spawn can name the scope.
+        let runner = ProcessRunner::new(dir.path().join("missing"));
+        let mut run = spec(dir.path());
+        run.scoped_models = Some(vec!["m".repeat(MAX_SCOPE_BYTES + 1)]);
+        let outcome = runner
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        let error = outcome.error.expect("refused");
+        assert!(error.contains(ALLOWED_PROVIDERS_SETTING), "{error}");
+        assert!(!error.contains("cannot start"), "{error}");
+        assert!(
+            !run.output_path.exists(),
+            "no output file for a refused run"
+        );
+        run.scoped_models = Some(vec!["m".repeat(MAX_SCOPE_BYTES)]);
+        let outcome = runner
+            .run(&run, CancelToken::default(), Box::new(|_| {}))
+            .await;
+        assert!(
+            outcome
+                .error
+                .is_some_and(|error| error.contains("cannot start")),
+            "a scope at the cap goes on to the spawn"
+        );
+    }
+
+    /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
+    /// the session that started it.
     #[test]
     fn carries_the_parent_permission_mode() {
         let dir = std::path::Path::new("/s");

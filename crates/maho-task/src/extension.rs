@@ -70,7 +70,10 @@ pub struct TaskExtension {
     /// mhc's agent dir: user agents in `<dir>/agents`, task state in `<dir>/tasks`.
     pub agent_dir: Option<PathBuf>,
     pub runner: Arc<dyn TaskRunner>,
-    /// `provider/id` of the models with usable credentials (called once, lazily).
+    /// `provider/id` of the models with usable credentials, as they are when it is called. The
+    /// delegation tools call it lazily and keep what it returned, except while
+    /// `task.allowedProviders` holds launches to a list: then it is called again at each launch and
+    /// run, so a login made since the session started puts its models in a child's scope.
     pub available_models: ModelLister,
     pub isolation: Option<Arc<dyn WorkspaceIsolation>>,
     pub observers: Vec<Arc<dyn TaskObserver>>,
@@ -144,7 +147,7 @@ impl TaskScope {
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
-            available: Arc::default(),
+            available: OnceLock::new(),
             sender: None,
             steer,
             spend: Arc::default(),
@@ -422,8 +425,9 @@ struct Shared {
     project_trusted: std::sync::atomic::AtomicBool,
     /// Depth and root session of this process.
     lineage: Lineage,
-    /// The available models, read once and shared with the managers this session starts tasks on.
-    available: Arc<OnceLock<Vec<String>>>,
+    /// The available models as first read, kept while no `task.allowedProviders` list holds
+    /// launches (see [`Shared::available`]).
+    available: OnceLock<Vec<String>>,
     sender: Option<Arc<ExtensionApi>>,
     /// Steering channel into running children (task-control.md §1.1).
     steer: Option<Arc<dyn SteerChannel>>,
@@ -484,9 +488,18 @@ impl SpendPublisher {
 }
 
 impl Shared {
-    fn available(&self) -> &[String] {
+    /// `provider/id` of the models with usable credentials. Reading them builds a model runtime, so
+    /// they are read once and kept, except while `task.allowedProviders` holds this session's
+    /// launches to a list: that list scopes every child to the listed models available to the
+    /// session, so each read asks the host again and a login made since the session started puts
+    /// its models in scope. The manager reads them the same way, at each launch and run.
+    fn available(&self) -> Vec<String> {
+        if self.allowed_providers().is_some() {
+            return (self.config.available_models)();
+        }
         self.available
             .get_or_init(|| (self.config.available_models)())
+            .clone()
     }
 
     /// The `task.allowedProviders` this session holds launches to: the list it started with, held to
@@ -617,14 +630,8 @@ impl Shared {
             session_id,
             Arc::new(move || held_to_live_list(kept.as_deref(), &live)),
         );
-        let (available, lister) = (
-            Arc::clone(&self.available),
-            Arc::clone(&self.config.available_models),
-        );
-        manager.set_available_models_source(
-            session_id,
-            Arc::new(move || available.get_or_init(|| (*lister)()).clone()),
-        );
+        // Read at each launch and run under a list, so a login made mid-session counts.
+        manager.set_available_models_source(session_id, Arc::clone(&self.config.available_models));
         if let Some(sender) = &self.sender {
             let events = Arc::clone(sender);
             crate::rpc::bind_updates(
@@ -1032,6 +1039,7 @@ fn spawn_request(
         }
         IsolationOverrides::default()
     };
+    let available = shared.available();
     let mut choice = choose_model_under(
         agent,
         &ModelRequest {
@@ -1040,7 +1048,7 @@ fn spawn_request(
         },
         &ModelContext {
             view: Some(&shared.view),
-            available: shared.available(),
+            available: &available,
             parent_model: info.parent_model.as_deref(),
         },
         shared.allowed_providers(),
@@ -1702,7 +1710,7 @@ impl TaskExtension {
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
-            available: Arc::default(),
+            available: OnceLock::new(),
             steer,
             spend: Arc::default(),
             runtime: Some(api.runtime.clone()),
@@ -2151,12 +2159,13 @@ fn register_rpc(api: &mut ExtensionApi, shared: &Arc<Shared>, slot: &AttachedSlo
                 })
                 .map(|diagnostic| diagnostic.message.clone())
                 .collect();
+            let available = shared.available();
             let answer = crate::rpc::model_routing(&crate::rpc::RoutingInputs {
                 cwd: &shared.cwd,
                 view: &loaded.view,
                 config_errors,
                 discovery: shared.agents(),
-                available: shared.available(),
+                available: &available,
                 parent_model: attached.parent_model.as_deref(),
                 fast_catalog: attached.fast_catalog.as_deref().map(Vec::as_slice),
             });
@@ -2715,7 +2724,7 @@ mod tests {
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             view,
             lineage: Lineage::default(),
-            available: Arc::default(),
+            available: OnceLock::new(),
             sender: Some(sender),
             steer: None,
             spend: Arc::default(),
@@ -2861,6 +2870,70 @@ mod tests {
         let error = scope.manager().start(request).expect_err("unlisted launch");
         // Then the manager refuses it with the setting named.
         assert!(error.contains("task.allowedProviders"), "{error}");
+    }
+
+    /// omo #16712: the available models are read once and kept, except while `task.allowedProviders`
+    /// holds the session's launches to a list: then every read asks the host again, so a login made
+    /// since the session started puts its models in the scope of the next child.
+    #[tokio::test]
+    async fn available_models_are_read_again_only_under_a_list() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let mut shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let models = Arc::new(Mutex::new(vec!["x/y".to_owned()]));
+        let list: Arc<Mutex<Option<Vec<String>>>> = Arc::default();
+        let inner = Arc::get_mut(&mut shared).expect("unshared");
+        let read = Arc::clone(&models);
+        inner.config.available_models = Arc::new(move || lock(&read).clone());
+        let live = Arc::clone(&list);
+        inner.live_allowed_providers = Arc::new(move || lock(&live).clone());
+        // Without a list the first read is kept: a login made since changes nothing.
+        assert_eq!(shared.available(), ["x/y"]);
+        lock(&models).push("p/m".to_owned());
+        assert_eq!(shared.available(), ["x/y"]);
+        // Under a list every read asks again.
+        *lock(&list) = Some(vec!["p".to_owned()]);
+        assert_eq!(shared.available(), ["x/y", "p/m"]);
+        lock(&models).push("p/n".to_owned());
+        assert_eq!(shared.available(), ["x/y", "p/m", "p/n"]);
+    }
+
+    /// omo #16712: the manager reads the session's available models at each launch under a list, so
+    /// a login made since the session started lets the next launch through instead of leaving every
+    /// launch refused until a reload.
+    #[tokio::test]
+    async fn a_login_made_since_the_session_started_puts_its_models_in_the_childs_scope() {
+        use crate::record::TaskStatus;
+        // Given a session whose list names `p` while the only credentials it can use are `x`'s.
+        let dir = tempfile::tempdir().expect("tmp");
+        let (sink, _rx) = Sink::new();
+        let mut shared = shared(dir.path(), &Arc::new(GateRunner::default()), &sink);
+        let models = Arc::new(Mutex::new(vec!["x/y".to_owned()]));
+        let inner = Arc::get_mut(&mut shared).expect("unshared");
+        let read = Arc::clone(&models);
+        inner.config.available_models = Arc::new(move || lock(&read).clone());
+        inner.live_allowed_providers = Arc::new(|| Some(vec!["p".to_owned()]));
+        let scope = TaskScope {
+            shared,
+            info: Arc::new(info(dir.path(), None)),
+        };
+        let request = scope
+            .request(&json!({"task": "go", "model": "p/m"}), None)
+            .expect("listed model");
+        // When the launch finds no listed model available, it is refused.
+        let manager = scope.manager();
+        let error = manager
+            .start(request.clone())
+            .expect_err("nothing listed is available");
+        let empty = crate::child_model_scope::ChildModelScopeEmptyError {
+            allowed_providers: vec!["p".to_owned()],
+        };
+        assert_eq!(error, empty.to_string());
+        // And once a login adds one, the next launch starts.
+        lock(&models).push("p/m".to_owned());
+        let record = manager.start(request).expect("the new model is in scope");
+        let settled = manager.wait(&record.id, Some(LIMIT)).await.expect("record");
+        assert_eq!(settled.status, TaskStatus::Completed, "{settled:?}");
     }
 
     /// RevTask #11: a warning about a task a feature starts reaches the parent as a displayed

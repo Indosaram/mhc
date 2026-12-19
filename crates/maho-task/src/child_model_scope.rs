@@ -4,7 +4,8 @@
 //! Children run as `mhc -p` processes, so the scope reaches the child as its `--models` list
 //! ([`crate::runner::ProcessRunner::args`]); the child narrows its model selectors to it. An empty
 //! scope means every model to the child, so a list that matches no available model fails closed
-//! with [`ChildModelScopeEmptyError`] instead of starting the child unscoped.
+//! with [`ChildModelScopeEmptyError`] instead of starting the child unscoped, and so does a session
+//! that cannot list its available models at all ([`ChildModelScopeUnknownError`]).
 
 use maho_config::allowed_providers::{ALLOWED_PROVIDERS_SETTING, is_provider_allowed};
 
@@ -16,15 +17,7 @@ pub struct ChildModelScopeEmptyError {
 
 impl std::fmt::Display for ChildModelScopeEmptyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let listed = if self.allowed_providers.is_empty() {
-            "no provider".to_owned()
-        } else {
-            self.allowed_providers
-                .iter()
-                .map(|provider| format!("\"{provider}\""))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let listed = listed_providers(&self.allowed_providers);
         write!(
             f,
             "{ALLOWED_PROVIDERS_SETTING} in omo.json (allowing {listed}) matches no available model, so a delegated child would have no model scope; an empty scope means every model, so the task was refused."
@@ -33,6 +26,38 @@ impl std::fmt::Display for ChildModelScopeEmptyError {
 }
 
 impl std::error::Error for ChildModelScopeEmptyError {}
+
+/// `task.allowedProviders` is set, but the session that starts the child has no way to list its
+/// available models, so no scope can be computed. That is not a list matching none of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildModelScopeUnknownError {
+    pub allowed_providers: Vec<String>,
+}
+
+impl std::fmt::Display for ChildModelScopeUnknownError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let listed = listed_providers(&self.allowed_providers);
+        write!(
+            f,
+            "{ALLOWED_PROVIDERS_SETTING} in omo.json (allowing {listed}) scopes a delegated child to the models available to the session that starts it, but this session has no way to list them, so the child's model scope cannot be computed; an empty scope means every model, so the task was refused."
+        )
+    }
+}
+
+impl std::error::Error for ChildModelScopeUnknownError {}
+
+/// The providers of a list as a refusal names them (`"a", "b"`), or `no provider` for an empty one.
+fn listed_providers(allowed: &[String]) -> String {
+    if allowed.is_empty() {
+        "no provider".to_owned()
+    } else {
+        allowed
+            .iter()
+            .map(|provider| format!("\"{provider}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
 
 /// The model scope a delegated child starts with under `task.allowedProviders` (omo #10378): every
 /// `provider/id` of the parent's `available` models (those with usable credentials) that routes to
