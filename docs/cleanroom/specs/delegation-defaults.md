@@ -2,7 +2,7 @@
 
 Clean-room behaviour spec for the MIT tree. It restores what users and the shipped skills lost when
 the OmO delegation engine was removed: eval-cell delegation (`agent()`, `output()`, `handle()`,
-`wait()`, workpool handles), the four built-in subagent types, the ten built-in categories, and the
+`wait()`, workpool handles), the four built-in subagent types, the nine built-in categories, and the
 tool/argument names the skills still call. Exception to README rules 3/4 (decided by the repository
 owner): these features are specified even where they are OmO-original; externally visible names are
 kept verbatim, internal identifiers stay neutral.
@@ -12,7 +12,7 @@ kept verbatim, internal identifiers stay neutral.
 | A4 | Eval `agent()`/`output()` bridges send argument names the task tools reject; no eval handle host, so `handle()`, `agent(..., {handle:true})` + `wait()` and workpool handles fail | §2 |
 | A5 (tool/argument compatibility half) | Skills call `task`/`task_output`/team tools with old names and arguments | §3 (decision table §3.5, skill edits §3.6) |
 | A6 = D7 (agents) | Built-in subagent types `explore`, `librarian`, `plan-consultant`, `plan-reviewer` gone | §4 |
-| A6 (categories) | Built-in categories `quick`, `unspecified-low`, `unspecified-high`, `deep-low`, `deep-high`, `ultrabrain`, `architect`, `visual-engineering`, `artistry`, `writing` gone; no default when the user configured none | §5 |
+| A6 (categories) | Built-in categories `quick`, `unspecified-low`, `unspecified-high`, `deep`, `ultrabrain`, `architect`, `visual-engineering`, `artistry`, `writing` gone; no default when the user configured none | §5 |
 | — | Parts deliberately not restored as they were | §6 |
 
 Owner crates: `maho-task` (most of the work), `maho-codemode` (bridges), `maho-team` (member
@@ -563,18 +563,19 @@ registered." Pass: the task row in `/tasks` shows `agent=explore` and a model fr
 
 ## 5. A6 — built-in categories with default fallback
 
-### 5.1 The ten built-in categories
+### 5.1 The nine built-in categories
 
 Names are interface facts. Descriptions and prompt appends are written fresh; only the facts
-below are mandated. "Lane" and "reasoning" are this spec's own default composition.
+below are mandated. "Lane" and "reasoning" are this spec's own default composition. The retired
+names `deep-low` and `deep-high` are aliases of `deep`: the task tool, the category lookups and
+config load (`config.md` §4.6) resolve them to it.
 
 | Name | Meant for (description facts) | Lane | Reasoning | Prompt-append facts |
 | --- | --- | --- | --- | --- |
 | `quick` | chores a fast model can finish in a few steps because the change is already clear (a rename, a version bump, a git operation) | `fast` | `low` | make the requested change and nothing around it; list the files touched |
 | `unspecified-low` | general work with no better-matching category, where a mid-tier model is enough | `standard` | `medium` | none required |
 | `unspecified-high` | general work with no better-matching category that spans several files or needs a careful check (reviews, QA passes) | `heavy` | `high` | check the result before reporting |
-| `deep-low` | longer self-directed work: the child investigates, implements and checks a change on its own | `deep` | `medium` | finish without coming back with questions; report what was chosen and what supports it |
-| `deep-high` | self-directed work like `deep-low` where the problem is open-ended and a stronger model is worth the cost | `deep-heavy` | `high` | as `deep-low`, and name the options that were considered and dropped |
+| `deep` | longer self-directed work: the child investigates, implements and checks a change on its own | `deep` | `medium` | finish without coming back with questions; report what was chosen and what supports it |
 | `ultrabrain` | problems that need the strongest reasoning model: algorithms, subtle bugs, trade-off analysis, second opinions | `deep-heavy` | `xhigh` | reason the problem through before touching files; a short, argued answer beats wide edits |
 | `architect` | system and API design, module boundaries, migration plans | `heavy` | `xhigh` | produce the design and its trade-offs; edit code only when asked |
 | `visual-engineering` | user-interface work whose result is judged by how it looks and moves | `standard` | `medium` | look at the rendered result (screenshot or browser) before reporting |
@@ -667,11 +668,11 @@ and `resumable` frontmatter fields are agent-file fields, not `omo.jsonc` keys.
 3. Given `categories.quick.models: ["u/m"]` → model `u/m`; given additionally `prompt_append:
    "P"` → the child prompt ends with `P` and not the built-in append.
 4. Given `categories.writing.disable: true` → `category:"writing"` fails "Unknown category"
-   and the message lists the other nine built-ins.
-5. `category_names(Some(&json!({})))` returns the ten built-in names; with `categories.mine` it
-   returns eleven.
-6. `category:"nope"` with no config → error naming `nope` and listing the ten built-ins.
-7. A workflow with one node `{category:"quick"}`, a workpool with `agent.category:"deep-low"`
+   and the message lists the other eight built-ins.
+5. `category_names(Some(&json!({})))` returns the nine built-in names; with `categories.mine` it
+   returns ten.
+6. `category:"nope"` with no config → error naming `nope` and listing the nine built-ins.
+7. A workflow with one node `{category:"quick"}`, a workpool with `agent.category:"deep"`
    and a team member `{category:"unspecified-high"}` each start a task whose record
    `model_source` begins with `category:` (fake runner).
 8. Lane data: the `standard`/`heavy`/`deep`/`deep-heavy` lanes equal the rungs of the matching

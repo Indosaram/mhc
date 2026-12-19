@@ -407,8 +407,9 @@ Keys are snake_case as written. `superseded` counts `steeringStatus == "supersed
   it;
 - for the final candidate: the quality-gate procedure:
   - manual QA by `main-session`;
-  - one gate reviewer via `task` with category `deep-high`, falling back through `deep-low`,
-    `unspecified-high` and `unspecified-low` if a model is unavailable;
+  - one gate reviewer via `task` with agent `gate-reviewer` and category `deep` (it runs `deep`
+    at high reasoning), falling back through `unspecified-high` and `unspecified-low` if a model
+    is unavailable;
   - `gateReview.by` = `category:<name>`;
   - build the gate with `checkpoint --print-template`;
   - then `update_goal` complete, a fresh `get_goal`, and the full `checkpoint` command;
@@ -466,7 +467,7 @@ Every embedded command uses the `mhc ulw-loop` form and includes `--session-id <
   - surface rows `cli` and `data`;
   - one adversarial case with verdict `not_applicable`;
   - `gateReview.reportPath` `<attemptDir>/gate-review.md`;
-  - `gateReview.by` = `main-session` on the `lazycodex` surface, `category:deep-high` on
+  - `gateReview.by` = `main-session` on the `lazycodex` surface, `category:deep` on
     `omo-senpi`;
   - `iteration.fullRerun: true`, status `passed`;
   - zero coverage counts.
@@ -591,8 +592,11 @@ Field paths use dotted and indexed form, e.g. `manualQa.surfaceEvidence[0].verdi
   | Section | `lazycodex` | `omo-senpi` |
   | --- | --- | --- |
   | `manualQa.by` | `lazycodex-qa-executor`, `main-session` | `main-session`, `omo-native-qa-executor` |
-  | `gateReview.by` | `lazycodeqa-gate-reviewer`, `category:deep-high`, `category:deep-low`, `category:deep`, `category:unspecified-high`, `category:unspecified-low`, `main-session` | `category:deep-high`, `category:deep-low`, `category:deep`, `category:unspecified-high`, `category:unspecified-low` |
+  | `gateReview.by` | `lazycodeqa-gate-reviewer`, `category:deep`, `category:unspecified-high`, `category:unspecified-low`, `main-session` | `category:deep`, `category:unspecified-high`, `category:unspecified-low` |
   | `codeReview.by` | `lazycodex-code-reviewer`, `main-session` | (section forbidden) |
+
+  `gateReview.by` also accepts the retired aliases `category:deep-high` and `category:deep-low`
+  on both surfaces, so gate evidence written before they merged into `deep` stays valid.
 
 - **`manualQa`:**
   - `status == "passed"`; `not_applicable` is named specifically in the defect.
@@ -1683,8 +1687,8 @@ tool call loads the ulw-loop skill.
    `adversarial`) and also tolerates the legacy values `novice_external`,
    `intermediate_team` and `expert_adversarial` for old plans. Confirm.
 5. **Gate-reviewer detection for claim receipts.**
-   - mhc's skills spawn gate reviewers by `category: "deep-high"`, not by an agent named
-     `*-gate-reviewer`, and HEAD has no such built-in agent (A6).
+   - mhc's skills spawn gate reviewers with agent `gate-reviewer` and category `deep`, not by
+     an agent named `*-gate-reviewer` (A6).
    - With the name rule alone, the gate block never reaches a reviewer.
    - Should a task prompt that declares a gate-review assignment also qualify? That would be a
      text heuristic.

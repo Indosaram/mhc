@@ -120,3 +120,10 @@
   requests, `owner-receipts.jsonl` and `suppressions.jsonl`), wired from `src/extension.rs` and
   `src/engine_session.rs`; the facts lane, the reflection merge and note recall honour the
   suppressions. Only the specs and this MIT tree were used; tests are new given/when/then cases.
+
+## Reflection child launch flags (omo follow-ups)
+
+- c2b4348d7 (reflection/dream child starts with `--no-skills`, `--no-prompt-templates`,
+  `--no-context-files` and, unless its model may come from a user extension, `--no-extensions`;
+  `src/reflection_lane.rs`) read omo `packages/omo-senpi/src/components/memory/worker/spawn-payload.ts`
+  at tag v5.1.155, as the earlier b80f26c00 port of the memory-scoped child tools did.

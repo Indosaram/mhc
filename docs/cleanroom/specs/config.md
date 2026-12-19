@@ -220,9 +220,11 @@ Reasoning levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, plu
 
 After a layer validates, and before it is merged:
 
-- **Category rename**: a category named `deep` (as a key of any `categories` map at any depth,
-  or as the string value of any `category` field at any depth) is renamed to `deep-low`. If the
-  same `categories` map already has `deep-low`, the `deep` entry is dropped instead.
+- **Category rename**: the retired category names `deep-low` and `deep-high` are aliases of
+  `deep`. Either one (as a key of any `categories` map at any depth, or as the string value of
+  any `category` field at any depth) is renamed to `deep`. When one `categories` map holds more
+  than one of them, `deep` itself wins, then the first legacy entry in document order; every
+  later entry is dropped.
 - **Harness rename**: a `[senpi]` block (top level or inside a profile) is renamed to `[native]`;
   if `[native]` already exists alongside it, `[senpi]` is dropped.
 - Each rename set yields one **deprecated-keys** diagnostic for the file naming each path and
@@ -593,7 +595,9 @@ files and are therefore **interface facts that must be reproduced exactly**:
      the first in that order and add a diagnostic "conflict: <path> dropped … kept …";
    - an entry that cannot be normalised into a valid model reference aborts the batch with an
      error naming the issues.
-2. `2026-09-category-deep-split` — predicate: the file contains a legacy category name (§4.6).
+2. `2026-12-category-deep-merge` — predicate: the file contains a legacy category name (§4.6).
+   A new id rather than the retired `2026-09-category-deep-split`, so a file that already carries
+   the split marker is still rewritten.
    Transform: the §4.6 category rename, with one diagnostic per rename.
 3. `2026-09-harness-native-rename` — predicate: the file contains a `[senpi]` block (top level or
    in a profile). Transform: the §4.6 harness rename.
@@ -806,8 +810,8 @@ Format and validation
 20. Given `"gpt-x:max"` (no provider), then the string is kept unchanged.
 
 Legacy names
-21. Given `categories.deep`, then the view has `categories.deep-low` and a deprecated-keys
-    diagnostic; given both `deep` and `deep-low`, then `deep-low` is kept unchanged and `deep`
+21. Given `categories.deep-low`, then the view has `categories.deep` and a deprecated-keys
+    diagnostic; given both `deep` and `deep-high`, then `deep` is kept unchanged and `deep-high`
     reported as ignored.
 22. Given `[senpi]: {"categories": {...}}` only, then it applies for harness `native`; given both
     `[senpi]` and `[native]` setting the same key, then `[native]` wins.
@@ -859,8 +863,8 @@ Migrations
     `.bak.<timestamp>` copy holds the original.
 40. Given the same file already containing that marker, then the plan is skipped and the file is
     byte-identical.
-41. Given a file without `deep` / `[senpi]` / legacy providers, then plans 2–4 are skipped and
-    add no marker.
+41. Given a file without `deep-low`/`deep-high` / `[senpi]` / legacy providers, then plans 2–4
+    are skipped and add no marker.
 42. Given `"model": "openai-codex/gpt-x"` and a key `"claude-sdk-oauth"` in a map, then they
     become `chatgpt-subscription/gpt-x` and `anthropic-subscription`; `"openai/gpt-x"` is
     untouched.
@@ -896,7 +900,7 @@ Hot reload
     with that message; when the key is removed, then ok.
 52. Given a pre-existing invalid project file, when the user file changes validly, then ok (not
     attributable).
-53. Given a change that only renames `deep` → `deep-low`, then ok (deprecations never reject).
+53. Given a change that only renames `deep-low` → `deep`, then ok (deprecations never reject).
 54. Given `<home>/.omo` does not exist, then `<home>` is watched with `.omo` filters; given home
     itself is missing, then a single "reload required" warning is logged.
 55. Given the agent dir is `<home>/.omo/agent`, then no target watches inside `auth.json`,

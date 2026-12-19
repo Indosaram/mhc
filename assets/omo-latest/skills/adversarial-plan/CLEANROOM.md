@@ -22,7 +22,7 @@ Static check of SKILL.md text: 18/18 PASS (each §9 item is encoded as an explic
 |---|---|---|
 | 1 | child session stops before `team_create` | encoded; live not run |
 | 2 | team tools absent → explanatory stop | encoded; live not run |
-| 3 | one `team_create` + ≤1 retry without evidence on `deep-low` failure | encoded; live not run |
+| 3 | one `team_create` + ≤1 retry without evidence on `deep` failure | encoded; live not run |
 | 4 | 3 gated rounds; round 3 = only own attacks | encoded; live not run |
 | 5 | bundle: no conceded, 4 groups + provenance | encoded (template); live not run |
 | 6 | one foreground `task`, plan skill in `load_skills`, full bundle + obligations | encoded; live not run |

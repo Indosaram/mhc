@@ -500,7 +500,7 @@ Errors (only if §7.2 is implemented)
 - **Q3** Wire the profile chain into `retry.fallbackChains` for mid-session fallback, or keep it
   start-time only (current behaviour)?
 - **Q4** Built-in category names used by the delegated choice and the doctor check
-  (`quick`, `deep-low`, `deep-high`, `writing`, `visual-engineering`, `unspecified-low/high`,
+  (`quick`, `deep`, `writing`, `visual-engineering`, `unspecified-low/high`,
   `artistry`, `architect`, `ultrabrain`, …) are Phase 2 data. Some names may be OmO coinages;
   users' configs reference them as keys, so the MIT task port must decide which built-ins to ship
   under which names (user-defined categories keep working regardless).
