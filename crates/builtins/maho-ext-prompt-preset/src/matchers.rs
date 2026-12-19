@@ -51,6 +51,15 @@ signal!(
     r"(?:^|[/@:._-])gpt[._-]?6(?:[._-]2|2)[._-](?:astra|sol)(?:$|[/@:._-])"
 );
 
+// GPT-6.3 Astra (senpi#8563) has its own preset, resolved ahead of the 6.2 and family signals: gpt-6.3-astra,
+// gpt-6.3-astra-fast, openai/gpt-6.3-astra, the dotless openai-gpt-63-astra, and the display name
+// "GPT-6.3 Astra". Other 6.3 tiers keep the family preset until they earn their own decision.
+signal!(
+    has_gpt63_signal,
+    is_gpt63_model,
+    r"(?:^|[/@:._-])gpt[._-]?6(?:[._-]3|3)[._-]astra(?:$|[/@:._-])"
+);
+
 /// The Astra tier of any GPT-6 point release (senpi#6975): gpt-6-astra, gpt-6-astra-fast, gpt-6.2-astra,
 /// gpt-6.2-astra-ultrafast, Venice's dotless openai-gpt-62-astra, and an effort decorator after a colon. Sol and
 /// Luna stay out, and so do unknown Astra siblings (previews, dated snapshots).

@@ -112,6 +112,7 @@ fn all_explicit_presets_dispatch_to_nonempty_prompts() {
         Gpt56,
         Gpt6Astra,
         Gpt62,
+        Gpt63,
     ] {
         let resolved = resolve_preset(
             ModelMetadata {
@@ -203,4 +204,42 @@ fn unknown_auto_model_has_no_preset() {
         )
         .is_none()
     );
+}
+#[test]
+fn gpt63_astra_renders_its_rule_table_core_and_drops_tool_bound_sections() {
+    let model = |id| ModelMetadata {
+        id,
+        provider: "openai",
+        name: None,
+        prompt_preset: None,
+    };
+    let opening = format!(
+        "This is {}, a coding agent session in the user's workspace.",
+        maho_core::config::app_name()
+    );
+    let without_todo = resolve_preset(model("gpt-6.3-astra"), PromptPresetName::Auto, options())
+        .expect("gpt-6.3 preset");
+    assert_eq!(without_todo.name, PromptPresetName::Gpt63);
+    assert!(without_todo.prompt.starts_with(&opening));
+    assert!(without_todo.prompt.contains("## Understand first"));
+    assert!(!without_todo.prompt.contains("## Code"));
+    // Every Goal and plan rule needs `create_goal` or `todo`, so the section is left out entirely.
+    assert!(!without_todo.prompt.contains("## Goal and plan"));
+
+    let mut with_todo = options();
+    with_todo.selected_tools.push("todo".into());
+    let with_todo = resolve_preset(
+        model("gpt-6.3-astra-fast"),
+        PromptPresetName::Auto,
+        with_todo,
+    )
+    .expect("gpt-6.3 preset");
+    assert_eq!(with_todo.name, PromptPresetName::Gpt63);
+    assert!(with_todo.prompt.contains(
+        "## Goal and plan\n\nPlan work that will take more than a few tool calls in the todo tool"
+    ));
+
+    let gpt62 = resolve_preset(model("gpt-6.2-sol"), PromptPresetName::Auto, options())
+        .expect("gpt-6.2 preset");
+    assert!(!gpt62.prompt.starts_with(&opening));
 }
