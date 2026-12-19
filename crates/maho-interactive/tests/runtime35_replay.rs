@@ -80,6 +80,32 @@ fn aborted_replay_finishes_tools_as_error_instead_of_leaving_them_pending() {
     assert!(lines.contains("Provider request failed"));
 }
 
+/// senpi#4172: a tool call the compaction pause left unrun replays as not run, not as a failed
+/// tool; any other abort keeps its error.
+#[test]
+fn a_tool_call_the_compaction_pause_left_unrun_replays_as_not_run() {
+    let mut paused = message(StopReason::Aborted);
+    paused.abort_source = Some(maho_ai::types::AbortSource::Compaction);
+    paused.error_message = Some("Paused to compact the conversation".into());
+    let mut host = Host::default();
+    replay_assistant_tools(&paused, &mut host);
+    assert!(host.pending.is_empty());
+    assert_eq!(host.tools.len(), 2);
+    for tool in &host.tools {
+        assert!(
+            !tool.borrow().exploration_view().4,
+            "not styled as an error"
+        );
+        let lines = tool.borrow_mut().render(120).join("\n");
+        assert!(lines.contains("Not run: paused to compact the conversation."));
+        assert!(!lines.contains("Provider request failed"));
+    }
+
+    let mut host = Host::default();
+    replay_assistant_tools(&message(StopReason::Aborted), &mut host);
+    assert!(host.tools[0].borrow().exploration_view().4);
+}
+
 #[test]
 fn message_without_tools_is_replayed_once_without_segmentation() {
     let mut host = Host::default();

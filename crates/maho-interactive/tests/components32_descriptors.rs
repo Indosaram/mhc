@@ -39,6 +39,7 @@ fn kind_name(kind: DescriptorKind) -> &'static str {
         DescriptorKind::ProviderNativeSummary => "provider-native-summary",
         DescriptorKind::ProviderNativeBody => "provider-native-body",
         DescriptorKind::ErrorText => "error-text",
+        DescriptorKind::StatusText => "status-text",
         DescriptorKind::HandoffLine => "handoff-line",
         DescriptorKind::HandoffBody => "handoff-body",
     }
@@ -90,4 +91,65 @@ fn assistant_render_descriptors_match_pinned_senpi_for_every_branch() {
         let expected = case["descriptors"].as_array().expect("descriptors").clone();
         assert_eq!(actual, expected, "descriptors for {name}");
     }
+}
+
+fn aborted_kinds(abort_source: Option<&str>) -> Vec<(DescriptorKind, String)> {
+    let mut message = serde_json::json!({
+        "role": "assistant",
+        "content": [],
+        "stopReason": "aborted",
+        "errorMessage": "Paused to compact the conversation",
+    });
+    if let Some(source) = abort_source {
+        message["abortSource"] = serde_json::json!(source);
+    }
+    let none = BTreeMap::new();
+    create_assistant_render_descriptors(
+        &message,
+        &AssistantRenderDescriptorOptions {
+            expanded: false,
+            provider_error_owned: false,
+            hidden_thinking_label: "",
+            hide_thinking_block: false,
+            thinking_visibility_overrides: &none,
+            handoff_open_overrides: &none,
+            has_tool_calls: false,
+        },
+        &theme(),
+    )
+    .into_iter()
+    .map(|descriptor| (descriptor.kind, descriptor.text))
+    .collect()
+}
+
+/// senpi#4172: a compaction pause renders as a muted status line, not an error.
+#[test]
+fn a_compaction_pause_renders_as_a_muted_status_not_an_error() {
+    let theme = theme();
+    let paused = aborted_kinds(Some("compaction"));
+    assert_eq!(
+        paused,
+        [
+            (DescriptorKind::Spacer, String::new()),
+            (
+                DescriptorKind::StatusText,
+                theme.fg(
+                    maho_interactive::theme::ThemeColor::Muted,
+                    "Paused to compact the conversation"
+                )
+            ),
+        ]
+    );
+    // Any other abort keeps its error line.
+    let stopped = aborted_kinds(None);
+    assert!(
+        stopped
+            .iter()
+            .any(|(kind, _)| *kind == DescriptorKind::ErrorText)
+    );
+    assert!(
+        !stopped
+            .iter()
+            .any(|(kind, _)| *kind == DescriptorKind::StatusText)
+    );
 }

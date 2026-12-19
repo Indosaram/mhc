@@ -18,6 +18,7 @@ pub enum DescriptorKind {
     ProviderNativeSummary,
     ProviderNativeBody,
     ErrorText,
+    StatusText,
     HandoffLine,
     HandoffBody,
 }
@@ -301,6 +302,25 @@ pub fn create_assistant_render_descriptors(
         index += 1;
     }
     let error_message = message["errorMessage"].as_str();
+    // Compaction stopped the turn on purpose and the work continues: a status, not an error (senpi#4172).
+    if message["stopReason"] == "aborted"
+        && message["abortSource"] == "compaction"
+        && !options.has_tool_calls
+        && !options.provider_error_owned
+    {
+        descriptors.push(spacer());
+        descriptors.push(descriptor(
+            DescriptorKind::StatusText,
+            theme.fg(
+                ThemeColor::Muted,
+                error_message
+                    .filter(|message| !message.is_empty())
+                    .unwrap_or(maho_agent::COMPACTION_ABORT_MESSAGE),
+            ),
+            None,
+        ));
+        return descriptors;
+    }
     let error = match message["stopReason"].as_str() {
         Some("length") => Some("Error: Model stopped because it reached the maximum output token limit. The response may be incomplete.".into()),
         Some("aborted") if !options.has_tool_calls && !options.provider_error_owned => Some(error_message.filter(|message| !message.is_empty() && *message != "Request was aborted").map_or_else(|| "Operation aborted".into(), strip_turn_retry_suppression_prefix)),

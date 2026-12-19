@@ -372,6 +372,37 @@ fn abort_labels_preserve_provenance_and_legacy_retry_counts() {
         "Provider request failed: fetch failed"
     );
 }
+/// senpi#4172: a compaction pause keeps its own text, live and on replay; a user stop and any
+/// other system abort keep their labels.
+#[test]
+fn a_compaction_pause_keeps_its_text_while_stops_keep_their_labels() {
+    use maho_interactive::aborted_error_label::*;
+    let paused = serde_json::json!({
+        "stopReason": "aborted",
+        "abortSource": "compaction",
+        "errorMessage": "Paused to compact the conversation",
+    });
+    for source in [
+        None,
+        Some(AgentAbortSource::System),
+        Some(AgentAbortSource::User),
+    ] {
+        assert_eq!(
+            aborted_message_for_rendering(&paused, 0, source)["errorMessage"],
+            "Paused to compact the conversation"
+        );
+    }
+    let stopped =
+        serde_json::json!({"stopReason": "aborted", "errorMessage": "Request was aborted"});
+    assert_eq!(
+        aborted_message_for_rendering(&stopped, 0, Some(AgentAbortSource::User))["errorMessage"],
+        "Operation aborted"
+    );
+    assert_eq!(
+        aborted_message_for_rendering(&stopped, 0, Some(AgentAbortSource::System))["errorMessage"],
+        "System operation aborted"
+    );
+}
 #[test]
 fn compaction_preview_and_idle_respect_width() {
     use maho_interactive::components::status_indicator::*;

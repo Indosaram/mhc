@@ -1011,7 +1011,11 @@ pub struct ConfigurationUpdateMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AbortSource {
+    /// The provider retry watchdog aborted the request.
     Provider,
+    /// The session's compaction stopped the turn to rebuild its context and continues the work
+    /// afterwards (senpi#4172).
+    Compaction,
 }
 
 #[path = "utils/tool_name_match.rs"]

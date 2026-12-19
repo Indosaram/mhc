@@ -1704,7 +1704,7 @@ impl Agent {
             abandoned_controller.abort(Some(reason.clone()));
         }
         abandoned_listeners.release_all();
-        self.handle_run_failure(AgentLoopError::Other(reason.message), true, false)
+        self.handle_run_failure_with(AgentStreamError::from_abort_reason(reason), true, None)
             .await;
         self.finish_run_if_active(&terminal_controller.signal());
         true
@@ -1731,23 +1731,36 @@ impl Agent {
     }
 
     async fn handle_run_failure(&self, error: AgentLoopError, aborted: bool, local: bool) {
+        let failure_source = (!aborted
+            && (local || crate::local_failure::is_local_failure(&error)))
+        .then_some(maho_ai::types::AssistantFailureSource::Local);
+        self.handle_run_failure_with(
+            AgentStreamError::Other {
+                message: error.to_string(),
+            },
+            aborted,
+            failure_source,
+        )
+        .await;
+    }
+
+    /// The terminal failure message keeps the abort source its error owns (senpi
+    /// `ownedAbortSource(error)`): a provider retry watchdog or a compaction (senpi#4172).
+    async fn handle_run_failure_with(
+        &self,
+        error: AgentStreamError,
+        aborted: bool,
+        failure_source: Option<maho_ai::types::AssistantFailureSource>,
+    ) {
         let model = self.model();
         let stop_reason = if aborted {
             maho_ai::types::StopReason::Aborted
         } else {
             maho_ai::types::StopReason::Error
         };
-        let mut failure_message = create_terminal_failure_assistant_message(
-            &model,
-            stop_reason,
-            &AgentStreamError::Other {
-                message: error.to_string(),
-            },
-            None,
-        );
-        if !aborted && (local || crate::local_failure::is_local_failure(&error)) {
-            failure_message.failure_source = Some(maho_ai::types::AssistantFailureSource::Local);
-        }
+        let mut failure_message =
+            create_terminal_failure_assistant_message(&model, stop_reason, &error, None);
+        failure_message.failure_source = failure_source;
         let failure = AgentMessage::Llm(Message::Assistant(Arc::new(failure_message)));
         self.process_events(AgentEvent::MessageStart {
             message: failure.clone(),

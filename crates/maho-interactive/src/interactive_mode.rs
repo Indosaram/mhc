@@ -12295,7 +12295,10 @@ impl InteractiveMode {
         message: &maho_ai::types::AssistantMessage,
     ) -> maho_ai::types::AssistantMessage {
         let mut rendered = message.clone();
-        if message.stop_reason != maho_ai::types::StopReason::Aborted {
+        // A compaction pause is not a failure: its own text stands (senpi#4172).
+        if message.stop_reason != maho_ai::types::StopReason::Aborted
+            || crate::aborted_error_label::is_compaction_pause(message)
+        {
             return rendered;
         }
         let retry_attempt = self.remote_state_snapshot().map_or_else(
@@ -15127,14 +15130,19 @@ impl InteractiveMode {
                             maho_ai::types::StopReason::Aborted | maho_ai::types::StopReason::Error
                         )
                     {
+                        // A compaction pause leaves its tool calls unrun, not failed (senpi#4172).
+                        let paused = crate::aborted_error_label::is_compaction_pause(assistant);
+                        let text = if paused {
+                            crate::aborted_error_label::UNRUN_AFTER_COMPACTION_PAUSE
+                        } else {
+                            assistant.error_message.as_deref().unwrap_or("Error")
+                        };
                         for component in self.pending_tools.values() {
                             component.borrow_mut().update_result(
                                 ToolExecutionResult {
-                                    content: vec![maho_tools::definition::ToolContent::text(
-                                        assistant.error_message.as_deref().unwrap_or("Error"),
-                                    )],
+                                    content: vec![maho_tools::definition::ToolContent::text(text)],
                                     details: None,
-                                    is_error: true,
+                                    is_error: !paused,
                                 },
                                 false,
                             );

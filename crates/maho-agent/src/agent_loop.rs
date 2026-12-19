@@ -26,10 +26,9 @@ use maho_ai::utils::validation::validate_tool_arguments;
 use tokio::sync::oneshot;
 
 use crate::assistant_terminal_state::{
-    AgentStreamError, PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME, TerminalAssistantMessageEvent,
-    create_terminal_failure_assistant_message, is_stream_idle_timeout_error,
-    normalize_terminal_assistant_message, now_ms, settle_stop_reason, should_finalize_idle_as_stop,
-    should_terminate_assistant_turn,
+    AgentStreamError, TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
+    is_stream_idle_timeout_error, normalize_terminal_assistant_message, now_ms, settle_stop_reason,
+    should_finalize_idle_as_stop, should_terminate_assistant_turn,
 };
 use crate::empty_assistant_recovery::with_empty_assistant_recovery;
 use crate::execution::prepared::executor_pipeline::PreparationSource;
@@ -1732,18 +1731,11 @@ fn stream_error(error: StreamError) -> AgentStreamError {
 }
 
 /// `AbortError`: the reason the signal carries, else the DOM default. A
-/// `ProviderRetryWatchdogAbortError` reason keeps its class so the terminal message gets
-/// `abortSource: "provider"`.
+/// `ProviderRetryWatchdogAbortError` or `CompactionAbortError` reason keeps its class so the
+/// terminal message gets its `abortSource`.
 fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
     match signal.and_then(AbortSignal::reason) {
-        Some(reason) if reason.name == PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME => {
-            AgentStreamError::ProviderRetryWatchdogAbort {
-                provider_cause: reason.message,
-            }
-        }
-        Some(reason) => AgentStreamError::Other {
-            message: reason.message,
-        },
+        Some(reason) => AgentStreamError::from_abort_reason(reason),
         None => AgentStreamError::Other {
             message: "Request was aborted".to_owned(),
         },

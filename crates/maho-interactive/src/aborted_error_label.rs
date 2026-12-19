@@ -63,10 +63,15 @@ pub fn aborted_message_for_rendering(
     source: Option<AgentAbortSource>,
 ) -> serde_json::Value {
     let mut rendered = message.clone();
+    // A compaction pause is not a failure: its own text stands, live and on replay (senpi#4172).
     if message
         .get("stopReason")
         .and_then(serde_json::Value::as_str)
         == Some("aborted")
+        && message
+            .get("abortSource")
+            .and_then(serde_json::Value::as_str)
+            != Some("compaction")
     {
         rendered["errorMessage"] = serde_json::Value::String(aborted_error_label(
             message
@@ -78,3 +83,12 @@ pub fn aborted_message_for_rendering(
     }
     rendered
 }
+
+/// Compaction stopped the turn on purpose: its unrun tool calls are not failures (senpi#4172).
+pub fn is_compaction_pause(message: &maho_ai::types::AssistantMessage) -> bool {
+    message.stop_reason == maho_ai::types::StopReason::Aborted
+        && message.abort_source == Some(maho_ai::types::AbortSource::Compaction)
+}
+
+/// Result text for a tool call a compaction pause left unrun (senpi#4172).
+pub const UNRUN_AFTER_COMPACTION_PAUSE: &str = "Not run: paused to compact the conversation.";

@@ -53,6 +53,9 @@ pub enum AgentStreamError {
     /// \`ProviderRetryWatchdogAbortError\`.
     #[error("{provider_cause}")]
     ProviderRetryWatchdogAbort { provider_cause: String },
+    /// \`CompactionAbortError\`: the session's compaction stopped the running turn (senpi#4172).
+    #[error("Paused to compact the conversation")]
+    CompactionAbort,
     #[error("{message}")]
     ProviderFailure {
         message: String,
@@ -80,10 +83,52 @@ impl AgentStreamError {
             AgentStreamError::ProviderRetryWatchdogAbort { provider_cause } => {
                 provider_cause.clone()
             }
+            AgentStreamError::CompactionAbort => COMPACTION_ABORT_MESSAGE.to_owned(),
             AgentStreamError::Other { message }
             | AgentStreamError::ProviderFailure { message, .. }
             | AgentStreamError::OAuthRefreshUnavailable { message } => message.clone(),
         }
+    }
+}
+
+impl AgentStreamError {
+    /// `AbortError`: the class an abort-signal reason carries. A provider retry watchdog or a
+    /// compaction reason keeps its class so the terminal message gets its `abortSource`
+    /// (senpi `ownedAbortSource`); any other reason is normalized to its message.
+    pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
+        match reason.name.as_str() {
+            PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME => {
+                AgentStreamError::ProviderRetryWatchdogAbort {
+                    provider_cause: reason.message,
+                }
+            }
+            COMPACTION_ABORT_ERROR_NAME => AgentStreamError::CompactionAbort,
+            _ => AgentStreamError::Other {
+                message: reason.message,
+            },
+        }
+    }
+}
+
+/// The neutral text of a turn the session's compaction stopped to rebuild the context. It claims
+/// no resume, which only an admitted continuation shows (senpi#4172).
+pub const COMPACTION_ABORT_MESSAGE: &str = "Paused to compact the conversation";
+
+/// The `name` a `CompactionAbortError` carries as an abort-signal reason.
+pub const COMPACTION_ABORT_ERROR_NAME: &str = "CompactionAbortError";
+
+/// \`CompactionAbortError\`: the reason a session passes when its compaction stops the running
+/// turn. The terminal message carries `abortSource: "compaction"` and the neutral text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CompactionAbortError;
+
+impl CompactionAbortError {
+    /// The reason passed to `agent.abort(new CompactionAbortError())`.
+    pub fn into_abort_reason(self) -> maho_ai::utils::abort::AbortReason {
+        maho_ai::utils::abort::AbortReason::new(
+            COMPACTION_ABORT_ERROR_NAME,
+            COMPACTION_ABORT_MESSAGE,
+        )
     }
 }
 
@@ -110,6 +155,18 @@ impl ProviderRetryWatchdogAbortError {
             PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME,
             self.provider_cause,
         )
+    }
+}
+
+/// senpi `ownedAbortSource`: the `abortSource` an abort reason owns, the provider retry watchdog
+/// or the session's compaction.
+pub fn owned_abort_source(error: &AgentStreamError) -> Option<maho_ai::types::AbortSource> {
+    match error {
+        AgentStreamError::ProviderRetryWatchdogAbort { .. } => {
+            Some(maho_ai::types::AbortSource::Provider)
+        }
+        AgentStreamError::CompactionAbort => Some(maho_ai::types::AbortSource::Compaction),
+        _ => None,
     }
 }
 
@@ -256,14 +313,9 @@ pub fn create_terminal_failure_assistant_message(
     } else {
         "Error"
     };
-    // TS sets abortSource only for a ProviderRetryWatchdogAbortError; the field stays absent
-    // otherwise, even when the partial message carried one.
-    let abort_source = match error {
-        AgentStreamError::ProviderRetryWatchdogAbort { .. } => {
-            Some(maho_ai::types::AbortSource::Provider)
-        }
-        _ => None,
-    };
+    // senpi `ownedAbortSource`: only a provider retry watchdog or a compaction reason owns the
+    // abort; the field stays absent otherwise, even when the partial message carried one.
+    let abort_source = owned_abort_source(error);
     let mut message = AssistantMessage {
         credential_served_recently: None,
         content: partial_message
@@ -363,6 +415,41 @@ mod diagnostic_tests {
             code: Some("insufficient_quota".into()),
             evidence: ProviderDiagnosticEvidence::StructuredCode,
         }
+    }
+
+    /// senpi#4172: a compaction reason owns the abort and keeps its neutral text; the provider
+    /// watchdog keeps its own source and any other reason owns none.
+    #[test]
+    fn a_compaction_abort_reason_owns_the_terminal_abort() {
+        let model = crate::agent::default_model();
+        let paused = create_terminal_failure_assistant_message(
+            &model,
+            StopReason::Aborted,
+            &AgentStreamError::from_abort_reason(CompactionAbortError.into_abort_reason()),
+            None,
+        );
+        assert_eq!(
+            paused.abort_source,
+            Some(maho_ai::types::AbortSource::Compaction)
+        );
+        assert_eq!(
+            paused.error_message.as_deref(),
+            Some("Paused to compact the conversation")
+        );
+        assert_eq!(
+            serde_json::to_value(&paused).expect("serialize")["abortSource"],
+            "compaction"
+        );
+        let watchdog = AgentStreamError::from_abort_reason(
+            ProviderRetryWatchdogAbortError::new("stalled").into_abort_reason(),
+        );
+        assert_eq!(
+            owned_abort_source(&watchdog),
+            Some(maho_ai::types::AbortSource::Provider)
+        );
+        let user =
+            AgentStreamError::from_abort_reason(maho_ai::utils::abort::AbortReason::dom_default());
+        assert_eq!(owned_abort_source(&user), None);
     }
 
     #[test]

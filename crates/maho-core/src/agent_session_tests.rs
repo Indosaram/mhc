@@ -12435,6 +12435,118 @@ async fn session_abort_cancels_started_summary_without_late_apply() {
     assert!(!compacting);
 }
 
+/// senpi#4172: a compaction that stops the running turn leaves a pause, not an error. The aborted
+/// assistant message names compaction as its owner, keeps the neutral text, and persists that
+/// provenance for replay.
+#[tokio::test]
+async fn a_compaction_that_stops_the_running_turn_leaves_a_pause_not_an_error() {
+    use maho_ai::providers::faux::{FauxResponseStep, RegisterFauxProviderOptions, faux_provider};
+    let provider = faux_provider(RegisterFauxProviderOptions {
+        tokens_per_second: Some(0.0),
+        ..Default::default()
+    })
+    .expect("valid faux provider");
+    let (started, streaming) = tokio::sync::oneshot::channel();
+    let started = Arc::new(Mutex::new(Some(started)));
+    provider.set_responses(vec![
+        FauxResponseStep::Factory(Arc::new(move |_, options, _, _| {
+            let signal = options
+                .expect("turn options")
+                .stream
+                .request
+                .signal
+                .clone()
+                .expect("request signal");
+            let started = started.clone();
+            Box::pin(async move {
+                lock(&started)
+                    .take()
+                    .expect("single turn request")
+                    .send(())
+                    .expect("turn observer");
+                signal.cancelled().await;
+                maho_ai::providers::faux::faux_assistant_message("late answer", Default::default())
+            })
+        })),
+        maho_ai::providers::faux::faux_assistant_message("summary", Default::default()).into(),
+    ]);
+    let session = test_session_with_stream_function(false);
+    route_agent_stream_to_model_runtime(&session);
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    runtime
+        .register_provider(
+            "faux",
+            crate::provider_composer::ProviderConfigInput {
+                config: crate::model_config_schema::ModelsJsonProvider {
+                    api_key: Some("faux-test".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("auth");
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([(
+            "compaction".to_owned(),
+            serde_json::json!({"enabled":false,"keepRecentTokens":1}),
+        )]))
+    });
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"earlier","timestamp":0}))
+    });
+    session.rebuild_session_context().expect("context");
+    let ended = Arc::new(Mutex::new(Vec::<maho_ai::types::AssistantMessage>::new()));
+    let observed = ended.clone();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::Agent(maho_agent::types::AgentEvent::MessageEnd { message }) =
+            event
+            && let Some(assistant) = message.as_assistant()
+            && assistant.stop_reason == maho_ai::types::StopReason::Aborted
+        {
+            lock(&observed).push(assistant.clone());
+        }
+    }));
+
+    let (_prompt, _compaction) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            session.prompt("start a long answer", Default::default()),
+            async {
+                streaming.await.expect("turn is streaming");
+                session.compact(None).await
+            }
+        )
+    })
+    .await
+    .expect("bounded compaction of a running turn");
+
+    let ended = lock(&ended).clone();
+    assert_eq!(ended.len(), 1, "one aborted turn: {ended:?}");
+    assert_eq!(
+        ended[0].abort_source,
+        Some(maho_ai::types::AbortSource::Compaction)
+    );
+    assert_eq!(
+        ended[0].error_message.as_deref(),
+        Some("Paused to compact the conversation")
+    );
+    let persisted: Vec<Value> = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .filter(|entry| {
+            entry["type"] == "message"
+                && entry["message"]["role"] == "assistant"
+                && entry["message"]["stopReason"] == "aborted"
+        })
+        .collect();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0]["message"]["abortSource"], "compaction");
+    session.dispose().await;
+}
+
 #[tokio::test]
 async fn disposal_cancels_title_and_prevents_late_background_launch() {
     use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
