@@ -4,6 +4,43 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// The `failure_kind` of a task whose designated models all refused it (omo #11355).
+pub const MODEL_CHAIN_EXHAUSTED: &str = "model_chain_exhausted";
+
+/// Why a designated model refused a run (omo `ModelRefusalReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    UsageLimit,
+    NotSignedIn,
+    ModelNotFound,
+    /// The model's context window misses the start minimum (omo #11343).
+    ModelContextTooSmall,
+}
+
+impl RefusalReason {
+    /// The label shown for the reason.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usage limit",
+            Self::NotSignedIn => "not signed in",
+            Self::ModelNotFound => "model not found",
+            Self::ModelContextTooSmall => "context window too small",
+        }
+    }
+}
+
+/// One designated model that refused a run of the task.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelRefusal {
+    /// `provider/id`.
+    pub model: String,
+    pub reason: RefusalReason,
+    /// The first line of the provider's answer (at most 200 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -113,6 +150,17 @@ pub struct TaskRecord {
     /// Providers a first run was moved away from after a credential failure (task.md Delta D4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped_providers: Vec<String>,
+    /// Models a first run was moved away from after a refusal scoped to that one model (omo
+    /// #11355): the route does not serve it, its context window is too small, or its usage ran out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_models: Vec<String>,
+    /// Each designated model that refused a first run of this task, in order (omo
+    /// model-refusals.ts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_refusals: Vec<ModelRefusal>,
+    /// [`MODEL_CHAIN_EXHAUSTED`] when every designated model refused the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
     /// When the current run's child process was started (ms; the pid ownership check of
     /// task.md Delta D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -576,6 +624,9 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         root_session: None,
         pending_messages: Vec::new(),
         dropped_providers: Vec::new(),
+        dropped_models: Vec::new(),
+        model_refusals: Vec::new(),
+        failure_kind: None,
         pid_started_at_ms: None,
         owner_kind: None,
         cost_usd: None,

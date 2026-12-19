@@ -65,6 +65,25 @@ pub struct FallbackPlan {
     pub available: Vec<String>,
     /// Reasoning level configured for the choice.
     pub reasoning: Option<String>,
+    /// Reasoning a designated model carries itself, `(model, level)`: a category `models` or
+    /// `fallback_models` entry's own `reasoning`, or a lane rung's level. A fallback onto that
+    /// model runs at its own level (omo #12182).
+    pub rung_reasoning: Vec<(String, String)>,
+}
+
+impl FallbackPlan {
+    /// The reasoning `model` carries itself.
+    fn reasoning_of(&self, model: &str) -> Option<&str> {
+        reasoning_in(&self.rung_reasoning, model)
+    }
+}
+
+/// The reasoning `model` carries itself in a `(model, level)` list.
+fn reasoning_in<'a>(rungs: &'a [(String, String)], model: &str) -> Option<&'a str> {
+    rungs
+        .iter()
+        .find(|(candidate, _)| candidate == model)
+        .map(|(_, level)| level.as_str())
 }
 
 /// The provider part of `provider/id` (`None` for a bare id).
@@ -72,16 +91,23 @@ fn provider_part(model: &str) -> Option<&str> {
     crate::credentials::split_model(model).map(|(provider, _)| provider)
 }
 
-/// Resolves `plan` again without the candidates on a `dropped` provider (same rules as
-/// [`choose_model`]); `(model, thinking)` or `None` when no candidate remains.
+/// Resolves `plan` again without the candidates on a `dropped_providers` provider and the
+/// `dropped_models` themselves (same rules as [`choose_model`]). The parent session's model is a
+/// candidate only `with_parent` (a credential failure, task.md Delta D4); a refusal scoped to one
+/// model walks the designated chain alone (omo #11355). `(model, thinking)` or `None` when no
+/// candidate remains; the thinking is the chosen model's own reasoning when it carries one.
 pub fn resolve_without(
     plan: &FallbackPlan,
-    dropped: &[String],
+    dropped_providers: &[String],
+    dropped_models: &[String],
+    with_parent: bool,
 ) -> Option<(String, Option<String>)> {
-    let keep =
-        |model: &String| provider_part(model).is_none_or(|p| !dropped.iter().any(|d| d == p));
+    let keep = |model: &String| {
+        provider_part(model).is_none_or(|p| !dropped_providers.iter().any(|d| d == p))
+            && !dropped_models.contains(model)
+    };
     let mut models: Vec<String> = plan.models.iter().filter(|m| keep(m)).cloned().collect();
-    let parent = plan.parent_model.clone().filter(|m| keep(m));
+    let parent = plan.parent_model.clone().filter(|m| with_parent && keep(m));
     if models.is_empty() && parent.is_none() {
         return None;
     }
@@ -91,6 +117,11 @@ pub fn resolve_without(
     {
         models.push(parent.clone());
     }
+    // Availability unknown: the next designated model runs unverified, as at the first choice.
+    let unverified = models
+        .first()
+        .cloned()
+        .filter(|_| plan.available.is_empty());
     let mut models = models.into_iter();
     let input = DelegateInput {
         user_model: models.next(),
@@ -102,14 +133,17 @@ pub fn resolve_without(
     };
     match resolve_delegate_model(&input) {
         DelegateChoice::Resolved(resolved) if keep(&resolved.model) => {
-            let thinking =
-                thinking_of(resolved.variant.as_deref()).or(thinking_of(plan.reasoning.as_deref()));
+            let thinking = thinking_of(plan.reasoning_of(&resolved.model))
+                .or(thinking_of(resolved.variant.as_deref()))
+                .or(thinking_of(plan.reasoning.as_deref()));
             Some((resolved.model, thinking))
         }
         DelegateChoice::Resolved(_) => None,
-        DelegateChoice::Deferred | DelegateChoice::None => {
-            parent.map(|model| (model, thinking_of(plan.reasoning.as_deref())))
-        }
+        DelegateChoice::Deferred | DelegateChoice::None => parent.or(unverified).map(|model| {
+            let thinking =
+                thinking_of(plan.reasoning_of(&model)).or(thinking_of(plan.reasoning.as_deref()));
+            (model, thinking)
+        }),
     }
 }
 
@@ -359,6 +393,25 @@ fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String
     )
 }
 
+/// `(model, reasoning)` of every entry of a category definition that carries its own `reasoning`
+/// (the `models` entries, else the `fallback_models` entries).
+fn entry_reasonings(fields: &Value) -> Vec<(String, String)> {
+    let entries = fields
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|entries| !entries.is_empty())
+        .or_else(|| fields.get("fallback_models").and_then(Value::as_array));
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let model = entry.get("model")?.as_str()?.trim();
+            let level = entry.get("reasoning")?.as_str()?;
+            (!model.is_empty()).then(|| (model.to_owned(), level.to_owned()))
+        })
+        .collect()
+}
+
 /// Agent model references usable here: `@role` selectors (an oh-my-pi convention) are skipped.
 fn usable(models: &[String]) -> Vec<String> {
     models
@@ -578,6 +631,11 @@ pub fn inherit_fast_tier(choice: &mut ModelChoice, catalog: &[CatalogModel]) -> 
                 if !plan.available.contains(&sibling) {
                     plan.available.push(sibling.clone());
                 }
+                for (rung, _) in &mut plan.rung_reasoning {
+                    if rung == model {
+                        rung.clone_from(&sibling);
+                    }
+                }
                 *model = sibling;
             }
         }
@@ -658,6 +716,7 @@ fn choose_within(
         ..DelegateInput::default()
     };
     let mut reasoning = None;
+    let mut rung_reasoning: Vec<(String, String)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     // The requested category and the candidates it tried, for the unavailability report.
     let mut tried: Option<(String, Vec<String>)> = None;
@@ -685,6 +744,7 @@ fn choose_within(
         }
         if let Some(fields) = user {
             let (user_model, fallbacks, entry_reasoning) = category_input(fields);
+            rung_reasoning = entry_reasonings(fields);
             let mut models: Vec<String> = user_model.into_iter().chain(fallbacks).collect();
             excluded = drop_excluded(&exclude, &mut models);
             models.retain(|model| is_provider_allowed(model, allowed));
@@ -778,6 +838,14 @@ fn choose_within(
             rung.variant = None;
         }
     }
+    for rung in &input.chain {
+        if let Some(level) = &rung.variant {
+            for provider in &rung.providers {
+                let candidate = format!("{provider}/{}", transform_for(provider, &rung.model));
+                rung_reasoning.push((candidate, level.clone()));
+            }
+        }
+    }
     let rerouted =
         choice.source != "explicit" && (input.user_model.is_some() || !input.chain.is_empty());
     if rerouted {
@@ -804,6 +872,7 @@ fn choose_within(
             parent_model: parent.map(str::to_owned),
             available: context.available.to_vec(),
             reasoning: reasoning.clone(),
+            rung_reasoning: rung_reasoning.clone(),
         });
     }
     let resolved = resolve_delegate_model(&input);
@@ -823,9 +892,10 @@ fn choose_within(
             } else if fell_back {
                 choice.source = format!("{} (fallback)", choice.source);
             }
+            choice.thinking = thinking_of(reasoning_in(&rung_reasoning, &resolved.model))
+                .or(thinking_of(resolved.variant.as_deref()))
+                .or(thinking_of(reasoning.as_deref()));
             choice.model = Some(resolved.model);
-            choice.thinking =
-                thinking_of(resolved.variant.as_deref()).or(thinking_of(reasoning.as_deref()));
         }
         DelegateChoice::Deferred | DelegateChoice::None => {
             choice.model = parent.map(str::to_owned);
@@ -1205,39 +1275,97 @@ mod tests {
             parent_model: None,
             available: vec!["a/one".into(), "b/two".into(), "c/three".into()],
             reasoning: None,
+            rung_reasoning: Vec::new(),
         };
         assert_eq!(
-            resolve_without(&plan, &["a".into()])
+            resolve_without(&plan, &["a".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("b/two")
         );
         assert_eq!(
-            resolve_without(&plan, &["a".into(), "b".into()])
+            resolve_without(&plan, &["a".into(), "b".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("c/three")
         );
         assert_eq!(
-            resolve_without(&plan, &["a".into(), "b".into(), "c".into()]),
+            resolve_without(&plan, &["a".into(), "b".into(), "c".into()], &[], true),
             None
         );
         let same = FallbackPlan {
             models: vec!["a/one".into(), "a/two".into()],
             ..plan.clone()
         };
-        assert_eq!(resolve_without(&same, &["a".into()]), None);
+        assert_eq!(resolve_without(&same, &["a".into()], &[], true), None);
         let with_parent = FallbackPlan {
             parent_model: Some("p/main".into()),
             available: vec!["p/main".into()],
             ..same
         };
         assert_eq!(
-            resolve_without(&with_parent, &["a".into()])
+            resolve_without(&with_parent, &["a".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("p/main")
         );
+        // A refusal scoped to one model never moves to the parent session's model.
+        assert_eq!(
+            resolve_without(&with_parent, &["a".into()], &[], false),
+            None
+        );
+    }
+
+    /// omo #11355 / #12182: a model-scoped refusal drops that one model, so a same-provider
+    /// sibling takes over, and the next rung runs at its own configured reasoning.
+    #[test]
+    fn fallback_moves_to_the_next_rung_with_its_own_reasoning() {
+        let view = category_view(json!([
+            {"model": "a/one", "reasoning": "high"},
+            {"model": "a/two", "reasoning": "low"},
+            "b/three"
+        ]));
+        let available: Vec<String> = ["a/one", "a/two", "b/three"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, None),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("a/one"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["a/one".into()], false),
+            Some(("a/two".into(), Some("low".into())))
+        );
+        // A rung without its own level keeps the category's.
+        assert_eq!(
+            resolve_without(&plan, &[], &["a/one".into(), "a/two".into()], false),
+            Some(("b/three".into(), Some("high".into())))
+        );
+        assert_eq!(
+            resolve_without(
+                &plan,
+                &[],
+                &["a/one".into(), "a/two".into(), "b/three".into()],
+                false
+            ),
+            None
+        );
+        // The first choice already runs a rung at its own level when an earlier one is missing.
+        let only_two = vec!["a/two".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &only_two, None),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("a/two"));
+        assert_eq!(choice.thinking.as_deref(), Some("low"));
     }
 
     #[test]
@@ -1524,10 +1652,12 @@ mod tests {
             parent_model: None,
             available: vec!["p/m".into(), "q/n".into(), "r/o".into()],
             reasoning: None,
+            rung_reasoning: vec![("q/n".into(), "high".into())],
         });
         assert!(inherit_fast_tier(&mut choice, &fast));
         let plan = choice.fallback.expect("plan");
         assert_eq!(plan.models, ["p/m-fast", "q/n-fast", "r/o"]);
+        assert_eq!(plan.reasoning_of("q/n-fast"), Some("high"));
         assert!(plan.available.contains(&"q/n-fast".to_owned()));
     }
 }

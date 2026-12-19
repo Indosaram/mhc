@@ -3,12 +3,16 @@
 //! its own session. Design ported from the oh-my-pi task model (executor + async job delivery +
 //! `parallel.ts` semaphore + `restore.ts` follow-up turns), adapted to process children.
 use crate::agents::AgentDefinition;
-use crate::credentials::{CredentialFailure, annotate, classify, split_model};
+use crate::credentials::{
+    CredentialFailure, annotate, classify, describe_exhausted_chain, refusal_detail, refusal_of,
+    split_model, tail_chars,
+};
 use crate::ids::{IdAllocator, name_from_task, unknown_task};
 use crate::isolation::{IsolationOverrides, TaskObserver, WorkspaceIsolation};
 use crate::models::{FallbackPlan, ModelChoice, resolve_without};
 use crate::record::{
-    OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
+    MODEL_CHAIN_EXHAUSTED, ModelRefusal, OwnerKind, PendingMessage, RefusalReason, StateDir,
+    TaskRecord, TaskStatus, is_task_child, now_ms, reconcile,
 };
 use crate::runner::{CancelToken, RunOutcome, RunSpec, TaskRunner};
 use crate::settings::TaskSettings;
@@ -829,6 +833,9 @@ impl TaskManager {
             root_session: request.root_session.clone(),
             pending_messages: Vec::new(),
             dropped_providers: Vec::new(),
+            dropped_models: Vec::new(),
+            model_refusals: Vec::new(),
+            failure_kind: None,
             pid_started_at_ms: None,
             owner_kind: request.owner_kind,
             cost_usd: None,
@@ -938,12 +945,17 @@ impl TaskManager {
         read_transcript(&self.options.state.sessions_dir(), &record.session_id)
     }
 
-    /// task.md Delta D4: after a failed **first** run whose text says the provider cannot
-    /// authenticate, moves the task to a model of another provider (fresh session, same first
-    /// prompt). Returns the re-queued record and the note to keep about the failed attempt.
+    /// task.md Delta D4 and omo #11355, #10832, #11343, #12182: after a failed **first** run whose
+    /// text says its model was refused, moves the task to the next designated model (fresh
+    /// session, same first prompt) at that model's own reasoning. A credential failure or an
+    /// account-wide usage limit drops the whole provider (the parent session's model stays the last
+    /// candidate of a credential failure); a model the route does not serve, a context window below
+    /// the start minimum or a limit scoped to the model drops that model only and walks the
+    /// designated chain alone. Returns the re-queued record and the note to keep about the failed
+    /// attempt; when no designated model is left, `settled` fails as `model_chain_exhausted`.
     fn reroute(
         &self,
-        settled: &TaskRecord,
+        settled: &mut TaskRecord,
         plan: Option<&FallbackPlan>,
     ) -> Option<(TaskRecord, String)> {
         let plan = plan?;
@@ -960,51 +972,76 @@ impl TaskManager {
         {
             return None;
         }
-        let (provider, id) = split_model(settled.model.as_deref()?)?;
-        let text = format!(
-            "{}\n{}",
-            settled.error.as_deref().unwrap_or_default(),
-            self.options.state.read_log_tail(&settled.id, 4_000)
-        );
-        let class = classify(&text, Some(id));
-        if !class.is_credential() {
-            return None;
-        }
+        let failed = settled.model.clone()?;
+        let (provider, id) = split_model(&failed)?;
+        let log_tail = self.options.state.read_log_tail(&settled.id, 4_000);
+        let error = settled.error.as_deref().unwrap_or_default();
+        let text = format!("{error}\n{log_tail}");
+        let refusal = refusal_of(&text, Some(id))?;
+        let entry = ModelRefusal {
+            model: failed.clone(),
+            reason: refusal.reason,
+            detail: refusal_detail(error).or_else(|| {
+                log_tail
+                    .lines()
+                    .rev()
+                    .find(|line| !line.trim().is_empty())
+                    .and_then(refusal_detail)
+            }),
+        };
         let mut dropped = settled.dropped_providers.clone();
-        if !dropped.iter().any(|p| p == provider) {
-            dropped.push(provider.to_owned());
+        let mut dropped_models = settled.dropped_models.clone();
+        if refusal.provider_wide {
+            if !dropped.iter().any(|p| p == provider) {
+                dropped.push(provider.to_owned());
+            }
+        } else if !dropped_models.contains(&failed) {
+            dropped_models.push(failed.clone());
         }
-        let (model, thinking) = resolve_without(plan, &dropped)?;
+        let with_parent = refusal.reason == RefusalReason::NotSignedIn;
+        let Some((model, thinking)) = resolve_without(plan, &dropped, &dropped_models, with_parent)
+        else {
+            self.exhaust(settled, entry, &log_tail);
+            return None;
+        };
         // Steers written to the refused attempt were never acted on; their pending entries ride
         // the retry's prompt, so the inbox files go and they are not reclaimed again later.
         for steer in lock(&self.steers).remove(&settled.id).unwrap_or_default() {
             let _ = std::fs::remove_file(&steer.path);
         }
-        let reason = match class {
-            CredentialFailure::Missing => "signed out",
-            _ => "credentials rejected",
+        let reason = match (refusal.reason, classify(&text, Some(id))) {
+            (RefusalReason::NotSignedIn, CredentialFailure::Missing) => "signed out",
+            (RefusalReason::NotSignedIn, _) => "credentials rejected",
+            (other, _) => other.label(),
         };
-        let note = format!(
-            "First attempt on {} failed ({reason}); retried on {model}: {}",
-            settled.model.as_deref().unwrap_or_default(),
-            settled
-                .error
-                .as_deref()
-                .unwrap_or("credential failure")
-                .trim()
-        );
+        let failure = settled
+            .error
+            .as_deref()
+            .map(str::trim)
+            .filter(|error| !error.is_empty())
+            .or(entry.detail.as_deref())
+            .unwrap_or(reason);
+        let note = format!("Attempt on {failed} failed ({reason}); retried on {model}: {failure}");
         let base = settled
             .model_source
             .split(" (fallback")
             .next()
             .unwrap_or_default()
             .to_owned();
+        let dropped_what = if refusal.provider_wide {
+            provider
+        } else {
+            failed.as_str()
+        };
+        let source = format!("{base} (fallback: {dropped_what} {reason})");
         let (record, ()) = self
             .update(&settled.id, |record| {
                 record.model = Some(model.clone());
                 record.thinking.clone_from(&thinking);
-                record.model_source = format!("{base} (fallback: {provider} {reason})");
+                record.model_source = source;
                 record.dropped_providers.clone_from(&dropped);
+                record.dropped_models.clone_from(&dropped_models);
+                record.model_refusals.push(entry);
                 // The failed session holds the refused turn: the retry starts a fresh one.
                 record.session_id = uuid::Uuid::new_v4().to_string();
                 record.status = TaskStatus::Queued;
@@ -1018,6 +1055,32 @@ impl TaskManager {
             })
             .ok()?;
         Some((record, note))
+    }
+
+    /// Fails `settled` as [`MODEL_CHAIN_EXHAUSTED`]: its error lists every designated model that
+    /// refused it and why (omo model-refusals.ts `terminalFailureFields`).
+    fn exhaust(&self, settled: &mut TaskRecord, last: ModelRefusal, log_tail: &str) {
+        let mut refusals = settled.model_refusals.clone();
+        refusals.push(last);
+        let description = describe_exhausted_chain(settled, &refusals);
+        let updated = self.update(&settled.id, |record| {
+            let original = record
+                .error
+                .as_deref()
+                .map(str::trim_end)
+                .filter(|error| !error.is_empty())
+                .map_or_else(|| tail_chars(log_tail.trim(), 1_000), str::to_owned);
+            record.error = Some(if original.is_empty() {
+                description
+            } else {
+                format!("{original}\n{description}")
+            });
+            record.failure_kind = Some(MODEL_CHAIN_EXHAUSTED.to_owned());
+            record.model_refusals = refusals;
+        });
+        if let Ok((record, ())) = updated {
+            *settled = record;
+        }
     }
 
     fn launch(self: &Arc<Self>, record: TaskRecord, prompt: String, plan: Option<FallbackPlan>) {
@@ -1041,7 +1104,7 @@ impl TaskManager {
                 let (mut settled, ran) = manager
                     .execute(next.0, next.1, cancel.clone(), std::mem::take(&mut notes))
                     .await;
-                if let Some((record, note)) = manager.reroute(&settled, plan.as_ref()) {
+                if let Some((record, note)) = manager.reroute(&mut settled, plan.as_ref()) {
                     // Not a new task and not a new delivery: the same first prompt again,
                     // including the messages queued before the first run.
                     notes.push(note);
