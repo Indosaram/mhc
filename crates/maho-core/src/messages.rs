@@ -1430,6 +1430,38 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn typed_transport_conversion_keeps_the_compaction_summary_reply_language() {
+        let options = elide_options(TRANSPORT_IMAGE_BUDGET_BYTES, None);
+        // The live path: the session's summary JSON read into the typed agent message.
+        let summary = crate::agent_session::session_message_from_value(json!({
+            "role": "compactionSummary", "summary": "digest", "tokensBefore": 10,
+            "timestamp": 1, "userLanguage": "Korean"
+        }))
+        .expect("typed summary");
+        let transcript = vec![
+            summary,
+            agent_message(assistant_value(
+                "stop",
+                json!([{ "type": "text", "text": "ok" }]),
+                2,
+            )),
+        ];
+        let expected = format!(
+            "{COMPACTION_SUMMARY_PREFIX}digest{COMPACTION_SUMMARY_SUFFIX}\n\nReply language: Korean (the language of the user's messages)."
+        );
+        let typed = convert_agent_messages_for_transport(transcript.clone(), &options);
+        assert_eq!(
+            typed,
+            convert_agent_messages_via_json(transcript.clone(), &options)
+        );
+        assert!(has_text_starting_with(&typed, &expected));
+        assert!(has_text_starting_with(
+            &convert_agent_messages_to_llm(&transcript).expect("typed conversion"),
+            &expected
+        ));
+    }
+
     /// The conversion the compaction context hook ran: each agent message to JSON, `convert_to_llm`,
     /// each result deserialized.
     fn convert_to_llm_via_json(

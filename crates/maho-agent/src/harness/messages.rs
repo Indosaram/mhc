@@ -71,6 +71,12 @@ pub struct CompactionSummaryMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
     pub timestamp: i64,
+    /// The reply language the user's messages before the compaction established (omo#11527).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_language: Option<String>,
+    /// Whether the user explicitly asked for `user_language`, rather than writing in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_language_requested: Option<bool>,
 }
 
 fn bash_execution_role() -> String {
@@ -136,6 +142,8 @@ pub fn create_compaction_summary_message(
         tokens_before,
         details: None,
         timestamp: timestamp.into().to_millis(),
+        user_language: None,
+        user_language_requested: None,
     }
 }
 
@@ -388,6 +396,30 @@ mod timestamp_tests {
                 [1_123; 3]
             );
         }
+    }
+
+    #[test]
+    fn a_compaction_summary_keeps_its_reply_language_across_serde() {
+        // Given a summary JSON with a recorded reply language and one written before the field existed.
+        let recorded: CompactionSummaryMessage = serde_json::from_value(serde_json::json!({
+            "role": "compactionSummary", "summary": "s", "tokensBefore": 1, "timestamp": 2,
+            "userLanguage": "Korean", "userLanguageRequested": true
+        }))
+        .expect("recorded summary");
+        let legacy: CompactionSummaryMessage = serde_json::from_value(serde_json::json!({
+            "role": "compactionSummary", "summary": "s", "tokensBefore": 1, "timestamp": 2
+        }))
+        .expect("legacy summary");
+        // Then the typed message carries the language and writes it back; the legacy one omits it.
+        assert_eq!(recorded.user_language.as_deref(), Some("Korean"));
+        assert_eq!(recorded.user_language_requested, Some(true));
+        let written = serde_json::to_value(&recorded).expect("serialize");
+        assert_eq!(written["userLanguage"], "Korean");
+        assert_eq!(written["userLanguageRequested"], true);
+        assert_eq!(legacy.user_language, None);
+        let legacy_written = serde_json::to_value(&legacy).expect("serialize");
+        assert!(legacy_written.get("userLanguage").is_none());
+        assert!(legacy_written.get("userLanguageRequested").is_none());
     }
 
     #[test]

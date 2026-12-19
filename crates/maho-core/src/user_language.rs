@@ -17,14 +17,15 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::messages::{COMPACTION_SUMMARY_PREFIX, COMPACTION_SUMMARY_SUFFIX};
 use crate::reply_language_reading::{
     ReplyLanguageReading, SCRIPT_LANGUAGE_NAMES, read_reply_language,
 };
 use crate::reply_language_request::{read_reply_language_request, requestable_language_names};
 use crate::tool_result_user_words::{details_user_words, follower_message, tool_result_user_words};
-use maho_agent::harness::messages::CustomMessageContent;
+use maho_agent::harness::messages::{CompactionSummaryMessage, CustomMessageContent};
 use maho_agent::types::{AgentMessage, CustomAgentMessage};
-use maho_ai::types::{ContentBlock, Message, TextContent, UserContent, UserMessage};
+use maho_ai::types::{ContentBlock, Message, UserContent, UserMessage};
 
 /// Harness text (tool output, notices, summaries) since the user's last message that earns a note.
 pub const REPLY_LANGUAGE_NOTE_MIN_CHARS: usize = 4000;
@@ -194,18 +195,20 @@ fn advance(state: ReplyLanguageState, text: &str) -> ReplyLanguageState {
 }
 
 fn summary_state(summary: &Value) -> ReplyLanguageState {
-    let Some(language) = summary
-        .get("userLanguage")
-        .and_then(Value::as_str)
-        .and_then(known_language)
-    else {
+    recorded_state(
+        summary.get("userLanguage").and_then(Value::as_str),
+        summary
+            .get("userLanguageRequested")
+            .and_then(Value::as_bool),
+    )
+}
+
+/// The state a compaction summary's recorded reply language sets, from its JSON or typed fields.
+fn recorded_state(language: Option<&str>, requested: Option<bool>) -> ReplyLanguageState {
+    let Some(language) = language.and_then(known_language) else {
         return ReplyLanguageState::default();
     };
-    if summary
-        .get("userLanguageRequested")
-        .and_then(Value::as_bool)
-        == Some(true)
-    {
+    if requested == Some(true) {
         ReplyLanguageState {
             requested: Some(language),
             written: None,
@@ -359,9 +362,11 @@ fn typed_view(message: &AgentMessage) -> NoteView {
         AgentMessage::Custom(CustomAgentMessage::BranchSummary(branch)) => NoteView::Other {
             harness: utf16_len(&branch.summary),
         },
-        // The typed summary carries no reply language, as its JSON form read back would not.
-        AgentMessage::Custom(CustomAgentMessage::CompactionSummary(_)) => {
-            NoteView::CompactionSummary(ReplyLanguageState::default())
+        AgentMessage::Custom(CustomAgentMessage::CompactionSummary(summary)) => {
+            NoteView::CompactionSummary(recorded_state(
+                summary.user_language.as_deref(),
+                summary.user_language_requested,
+            ))
         }
     }
 }
@@ -444,26 +449,52 @@ pub fn insert_reply_language_notes(messages: Vec<Value>) -> Vec<Value> {
     result
 }
 
-/// `insert_reply_language_notes` over typed agent messages, for the typed transport conversion;
-/// `None` when no note applies, so the caller keeps its messages untouched.
+/// The summary text `convert_to_llm` sends for a compaction summary that recorded a reply
+/// language: the wrapped summary, then the note naming the language (omo#11527).
+fn noted_summary(summary: &CompactionSummaryMessage) -> Option<AgentMessage> {
+    let language = summary.user_language.as_deref().and_then(known_language)?;
+    let note = reply_language_note(&ReplyLanguage {
+        language,
+        requested: summary.user_language_requested == Some(true),
+    });
+    Some(AgentMessage::Llm(Message::User(UserMessage {
+        content: UserContent::Blocks(vec![ContentBlock::text(format!(
+            "{COMPACTION_SUMMARY_PREFIX}{}{COMPACTION_SUMMARY_SUFFIX}\n\n{note}",
+            summary.summary
+        ))]),
+        timestamp: summary.timestamp,
+    })))
+}
+
+/// `insert_reply_language_notes` over typed agent messages, for the typed transport conversion:
+/// the same notes after tool output, and a compaction summary with a recorded reply language is
+/// replaced by the user turn `convert_to_llm` makes of it, note included. `None` when neither
+/// applies, so the caller keeps its messages untouched.
 pub fn insert_reply_language_notes_typed(messages: &[AgentMessage]) -> Option<Vec<AgentMessage>> {
     let views: Vec<NoteView> = messages.iter().map(typed_view).collect();
     let positions = note_positions(&views);
-    if positions.is_empty() {
+    let summaries: Vec<Option<AgentMessage>> = messages
+        .iter()
+        .map(|message| match message {
+            AgentMessage::Custom(CustomAgentMessage::CompactionSummary(summary)) => {
+                noted_summary(summary)
+            }
+            _ => None,
+        })
+        .collect();
+    if positions.is_empty() && summaries.iter().all(Option::is_none) {
         return None;
     }
     let mut notes = positions.into_iter().peekable();
     let mut result = Vec::with_capacity(messages.len() + notes.len());
-    for (index, message) in messages.iter().enumerate() {
-        result.push(message.clone());
+    for (index, (message, summary)) in messages.iter().zip(summaries).enumerate() {
+        result.push(summary.unwrap_or_else(|| message.clone()));
         if let Some((_, language)) = notes.next_if(|(position, _)| *position == index) {
             // A typed tool result carries no request-local provenance, so its note is a plain user turn.
             result.push(AgentMessage::Llm(Message::User(UserMessage {
-                content: UserContent::Blocks(vec![ContentBlock::Text(TextContent {
-                    text: reply_language_note(&language),
-                    audience: None,
-                    text_signature: None,
-                })]),
+                content: UserContent::Blocks(vec![ContentBlock::text(reply_language_note(
+                    &language,
+                ))]),
                 timestamp: match message {
                     AgentMessage::Llm(Message::ToolResult(tool_result)) => tool_result.timestamp,
                     _ => 0,
