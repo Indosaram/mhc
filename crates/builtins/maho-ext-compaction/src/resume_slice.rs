@@ -1,11 +1,6 @@
 use crate::model_usability_budget::ModelUsabilityBudgetProjection;
 use maho_core::{
-    compaction::{
-        compaction::find_cut_point,
-        resume_slice::{
-            charge_context_tokens, plan_at_earliest_fitting_user_turn, resume_slice_user_turns,
-        },
-    },
+    compaction::resume_slice::{charge_context_tokens, plan_resume_slice_with},
     session_manager::build_session_context,
 };
 use serde_json::{Value, json};
@@ -63,10 +58,6 @@ fn build_slice_summary(entries: &[Value]) -> String {
 /// `token_scale` is senpi's `ResumeSliceInput.tokenScale` (senpi#3447): provider-reported tokens
 /// per estimated token. The projection's live context is in reported tokens, so every per-message
 /// measure is charged at this scale before it is compared with the window; 1 charges the estimate.
-///
-/// Twin: `AgentSession::reduce_for_switch_target` in maho-core, which cannot depend on this crate,
-/// runs this same search inline and is what production calls. The cut targets (`to_estimate`,
-/// `min_target`, the halving walk) and the charged fit must change in both places.
 pub fn plan_resume_slice(
     entries: &[Value],
     projection: &ModelUsabilityBudgetProjection,
@@ -78,11 +69,6 @@ pub fn plan_resume_slice(
         + projection.compaction_reserve_tokens
         + projection.speculation_lead_tokens
         + projection.safety_margin_tokens;
-    let keep_budget = projection.context_window - overhead;
-    if keep_budget < 1024.0 {
-        return None;
-    }
-    let to_estimate = |tokens: f64| (tokens / token_scale).floor();
     let previous = latest_compaction(entries);
     let boundary = previous.map_or(0, |(i, e)| {
         entries
@@ -91,47 +77,41 @@ pub fn plan_resume_slice(
             .unwrap_or(i + 1)
     });
     let summary = build_slice_summary(entries);
-    let plan_at = |first_kept_index: usize| -> Option<ResumeSlicePlan> {
-        let id = entries
+    let plan_at = |branch: &mut Vec<Value>, first_kept_index: usize| -> Option<ResumeSlicePlan> {
+        let id = branch
             .get(first_kept_index)
             .and_then(|e| e.get("id"))
             .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())?;
-        let mut preview = entries.to_vec();
-        let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+            .filter(|id| !id.is_empty())?
+            .to_owned();
+        let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":branch.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
         // The appended slice pins the session's first user message (oh-my-openagent#9570), so its preview counts it.
         // DIVERGENCE(senpi resume-slice.ts): upstream's preview omits the pin; see `pinned_brief_field`.
-        if let Some(brief) = maho_core::session_brief::pinned_brief_field(entries, id) {
+        if let Some(brief) = maho_core::session_brief::pinned_brief_field(branch, &id) {
             entry["firstUserMessage"] = brief;
         }
-        preview.push(entry);
+        // PERF-DIVERGENCE(senpi resume-slice.ts): upstream copies the entry list into a new array for each cut; the port pushes the preview onto the one list and pops it after. The estimate is identical.
+        branch.push(entry);
         let after = charge_context_tokens(
-            &build_session_context(&preview, Some(PREVIEW_ENTRY_ID)).messages,
+            &build_session_context(branch, Some(PREVIEW_ENTRY_ID)).messages,
             token_scale,
         ) as f64;
+        branch.pop();
         (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
-            first_kept_entry_id: id.into(),
+            first_kept_entry_id: id,
             summary: summary.clone(),
             tokens_before: projection.live_context_tokens,
             tokens_after: after,
             dropped_entries: first_kept_index.saturating_sub(boundary),
         })
     };
-    let mut measured = None;
-    let min_target = to_estimate(1024.0).max(1.0);
-    let mut target = to_estimate(keep_budget);
-    while target >= min_target {
-        let cut = find_cut_point(entries, boundary, entries.len(), target as i64);
-        if measured != Some(cut.first_kept_entry_index) {
-            measured = Some(cut.first_kept_entry_index);
-            if let Some(plan) = plan_at(cut.first_kept_entry_index) {
-                return Some(plan);
-            }
-        }
-        target = (target / 2.0).floor();
-    }
-    let user_turns = resume_slice_user_turns(entries, boundary);
-    plan_at_earliest_fitting_user_turn(&user_turns, plan_at)
+    plan_resume_slice_with(
+        &mut entries.to_vec(),
+        boundary,
+        projection.context_window - overhead,
+        token_scale,
+        plan_at,
+    )
 }
 
 #[cfg(test)]

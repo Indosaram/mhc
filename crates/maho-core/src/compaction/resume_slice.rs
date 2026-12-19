@@ -1,10 +1,15 @@
-//! The user-turn fallback of senpi's resume slice planner (`planAtEarliestFittingUserTurn` in the
-//! builtin compaction extension's `resume-slice.ts`, senpi#3447 and #1873). senpi's agent-session.ts
-//! imports that planner. maho-core cannot depend on `maho-ext-compaction`, so the planner there and
-//! `AgentSession::reduce_for_switch_target` share this half, and the token charging both use.
+//! The cut search of senpi's resume slice planner (`planResumeSlice` and
+//! `planAtEarliestFittingUserTurn` in the builtin compaction extension's `resume-slice.ts`,
+//! senpi#3447 and #1873). senpi's agent-session.ts imports that planner. maho-core cannot depend on
+//! `maho-ext-compaction`, so the planner there and `AgentSession::reduce_for_switch_target` share
+//! this search, each previewing a slice its own way, and the token charging both use.
 use serde_json::Value;
 
-use crate::compaction::compaction::estimate_tokens;
+use crate::compaction::compaction::{estimate_tokens, find_cut_point};
+
+/// The least a resume slice keeps, in charged tokens: a window with less than this left after its
+/// fixed overhead gets no slice (senpi `MIN_KEEP_TOKENS`).
+const MIN_KEEP_TOKENS: f64 = 1_024.0;
 
 /// senpi `chargeContextTokens`: live context tokens at `token_scale` reported tokens per estimated
 /// token (senpi#3447). A compaction or branch summary is written fresh and its estimate is about
@@ -39,6 +44,46 @@ pub fn context_token_parts(messages: &[Value]) -> ContextTokenParts {
         }
     }
     parts
+}
+
+/// senpi `planResumeSlice`'s search with its preview step injected: the smallest reduction of
+/// `entries` (from `boundary` on) whose slice fits. `plan_at` makes the plan for the slice that
+/// starts at an entry index, `None` when that slice does not fit; it may push a preview entry onto
+/// the list it is handed, but must pop it again.
+///
+/// `keep_budget` is what the window leaves the kept context, in tokens charged at `token_scale`
+/// reported tokens per estimated token. The cut targets are per-message estimates, so it is
+/// converted; the first target is the whole budget and each next one half of the last, down to the
+/// least a slice keeps. `find_cut_point` keeps the entry that crosses its budget, so halving never
+/// drops one oldest turn larger than the whole budget (senpi#3447): the earliest user turn whose
+/// slice fits is the fallback.
+pub fn plan_resume_slice_with<T>(
+    entries: &mut Vec<Value>,
+    boundary: usize,
+    keep_budget: f64,
+    token_scale: f64,
+    mut plan_at: impl FnMut(&mut Vec<Value>, usize) -> Option<T>,
+) -> Option<T> {
+    if keep_budget < MIN_KEEP_TOKENS {
+        return None;
+    }
+    let to_estimate = |tokens: f64| (tokens / token_scale).floor();
+    let min_target = to_estimate(MIN_KEEP_TOKENS).max(1.0);
+    let mut target = to_estimate(keep_budget);
+    let mut last_cut = None;
+    while target >= min_target {
+        let cut = find_cut_point(entries.as_slice(), boundary, entries.len(), target as i64)
+            .first_kept_entry_index;
+        if last_cut != Some(cut) {
+            last_cut = Some(cut);
+            if let Some(plan) = plan_at(entries, cut) {
+                return Some(plan);
+            }
+        }
+        target = (target / 2.0).floor();
+    }
+    let user_turns = resume_slice_user_turns(entries.as_slice(), boundary);
+    plan_at_earliest_fitting_user_turn(&user_turns, |cut| plan_at(entries, cut))
 }
 
 /// The user turns after `boundary` a resume slice may start at once `find_cut_point` has found no
