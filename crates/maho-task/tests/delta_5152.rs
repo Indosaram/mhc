@@ -643,6 +643,52 @@ async fn a_launch_is_held_to_the_list_its_session_reads_now() {
     assert!(fx.started.try_recv().is_err(), "only that launch ran");
 }
 
+/// omo #16712: under `task.allowedProviders` a child starts scoped to its session's available
+/// models of the listed providers; a list matching none of them refuses the launch and the resume
+/// (an empty scope means every model), and without a list the child keeps its own scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_is_scoped_to_the_listed_models_of_its_session() {
+    let mut fx = Fixture::new();
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    // Without a list the child is not scoped.
+    let free = fx
+        .manager
+        .start(request(&fx.root, "Free", "do it", choice.clone()))
+        .expect("unlisted manager launch");
+    assert_eq!(fx.next_start().await.scoped_models, None);
+    assert_eq!(fx.settle(&free.id).await.status, TaskStatus::Completed);
+    // With a list, the child holds the session's available models of the listed provider only.
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["a".to_owned()])));
+    fx.manager.set_available_models_source(
+        "P",
+        Arc::new(|| vec!["a/one".to_owned(), "b/two".to_owned(), "a/two".to_owned()]),
+    );
+    let scoped = fx
+        .manager
+        .start(request(&fx.root, "Scoped", "do it", choice.clone()))
+        .expect("listed launch");
+    assert_eq!(
+        fx.next_start().await.scoped_models,
+        Some(vec!["a/one".to_owned(), "a/two".to_owned()])
+    );
+    assert_eq!(fx.settle(&scoped.id).await.status, TaskStatus::Completed);
+    // A list that matches none of the session's models refuses the launch and the resume.
+    fx.manager
+        .set_available_models_source("P", Arc::new(|| vec!["b/two".to_owned()]));
+    let error = fx
+        .manager
+        .start(request(&fx.root, "Empty", "do it", choice))
+        .expect_err("empty scope launch");
+    assert!(error.contains("matches no available model"), "{error}");
+    let error = fx
+        .manager
+        .resume(&scoped.id, Some("more"), true)
+        .expect_err("empty scope resume");
+    assert!(error.contains("matches no available model"), "{error}");
+    assert!(fx.started.try_recv().is_err(), "no run started");
+}
+
 // ------------------------------------------------- designated chain walk (omo #11355, #12182)
 
 fn rung_choice(

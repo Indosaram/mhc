@@ -144,7 +144,7 @@ impl TaskScope {
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
-            available: OnceLock::new(),
+            available: Arc::default(),
             sender: None,
             steer,
             spend: Arc::default(),
@@ -422,7 +422,8 @@ struct Shared {
     project_trusted: std::sync::atomic::AtomicBool,
     /// Depth and root session of this process.
     lineage: Lineage,
-    available: OnceLock<Vec<String>>,
+    /// The available models, read once and shared with the managers this session starts tasks on.
+    available: Arc<OnceLock<Vec<String>>>,
     sender: Option<Arc<ExtensionApi>>,
     /// Steering channel into running children (task-control.md §1.1).
     steer: Option<Arc<dyn SteerChannel>>,
@@ -615,6 +616,14 @@ impl Shared {
         manager.set_allowed_providers_source(
             session_id,
             Arc::new(move || held_to_live_list(kept.as_deref(), &live)),
+        );
+        let (available, lister) = (
+            Arc::clone(&self.available),
+            Arc::clone(&self.config.available_models),
+        );
+        manager.set_available_models_source(
+            session_id,
+            Arc::new(move || available.get_or_init(|| (*lister)()).clone()),
         );
         if let Some(sender) = &self.sender {
             let events = Arc::clone(sender);
@@ -1693,7 +1702,7 @@ impl TaskExtension {
             without_project,
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             lineage,
-            available: OnceLock::new(),
+            available: Arc::default(),
             steer,
             spend: Arc::default(),
             runtime: Some(api.runtime.clone()),
@@ -2706,7 +2715,7 @@ mod tests {
             project_trusted: std::sync::atomic::AtomicBool::new(false),
             view,
             lineage: Lineage::default(),
-            available: OnceLock::new(),
+            available: Arc::default(),
             sender: Some(sender),
             steer: None,
             spend: Arc::default(),
