@@ -6,6 +6,18 @@ pub const GOAL_CONTINUATION_TIMER_STATE_EVENT: &str = "goal_continuation_timer_s
 pub const GOAL_MONITOR_STALL_EVENT: &str = "goal_monitor_continuation_stall";
 /// A limit outlasted `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks: the goal waits for input.
 pub const GOAL_LIMIT_WAIT_PARKED_EVENT: &str = "goal_limit_wait_parked";
+/// The one notice a provider-limit park shows: when the goal resumes, in local time and as the exact instant.
+pub fn provider_pause_notice(retry_at: i64) -> String {
+    let at = jiff::Timestamp::from_millisecond(retry_at).unwrap_or(jiff::Timestamp::MAX);
+    let local = jiff::fmt::strtime::format(
+        "%b %-d, %Y, %-I:%M %p %Z",
+        &at.to_zoned(jiff::tz::TimeZone::system()),
+    )
+    .unwrap_or_else(|_| format!("{at:.0}"));
+    format!(
+        "Goal paused until {local} ({at:.3}): the provider cannot serve before then. It resumes once at that time."
+    )
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeldTimer {
     pub kind: GoalWaitKind,
@@ -54,6 +66,8 @@ pub struct MonitorAwareGoalContinuation {
     limit_wakes: u32,
     /// The goal a limit that outlasted its re-checks just parked, until `take_limit_wait_parked` announces it.
     limit_wait_parked: Option<String>,
+    /// When an armed provider-limit park resumes (epoch ms), until `take_provider_pause_notice` shows it.
+    provider_pause_at: Option<i64>,
 }
 #[derive(Clone)]
 pub struct PendingGoalRecovery {
@@ -237,20 +251,22 @@ impl MonitorAwareGoalContinuation {
         self.provider_retry_attempts = self.provider_retry_attempts.saturating_add(1);
         let attempt = self.provider_retry_attempts;
         self.limit_wait = crate::provider_retry::is_limit_refusal(&pending.event.messages);
-        let delay_ms = crate::provider_retry::provider_retry_delay_ms(
-            attempt,
-            crate::provider_retry::provider_retry_at(&pending.event.messages, now as i64),
-            now as i64,
-        ) as f64;
+        let retry_at =
+            crate::provider_retry::provider_retry_at(&pending.event.messages, now as i64);
+        let delay_ms =
+            crate::provider_retry::provider_retry_delay_ms(attempt, retry_at, now as i64) as f64;
         if self.limit_wait {
             self.cancel_timer();
-            self.arm_limit_wait(delay_ms, now);
+            if self.arm_limit_wait(delay_ms, now) {
+                self.provider_pause_at = retry_at;
+            }
             return None;
         }
         if delay_ms > 0.0 {
             self.cancel_timer();
             self.provider_retry_delay_ms = Some(delay_ms);
             self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
+            self.provider_pause_at = retry_at;
             return None;
         }
         Some((
@@ -264,18 +280,20 @@ impl MonitorAwareGoalContinuation {
         self.scheduled_cache = None;
     }
     /// `#armLimitWait`: arms the next re-check of a limit wait, never sooner than the provider backoff. A limit
-    /// that outlasts `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks parks the goal, still active, until input.
-    fn arm_limit_wait(&mut self, delay_ms: f64, now: f64) {
+    /// that outlasts `GOAL_LIMIT_WAIT_WAKE_LIMIT` re-checks parks the goal, still active, until input. Returns whether
+    /// a re-check was armed.
+    fn arm_limit_wait(&mut self, delay_ms: f64, now: f64) -> bool {
         self.limit_wait = true;
         self.limit_wakes = self.limit_wakes.saturating_add(1);
         if self.limit_wakes > crate::provider_retry::GOAL_LIMIT_WAIT_WAKE_LIMIT {
             self.limit_wait_parked = self.goal.as_ref().map(|goal| goal.id.clone());
-            return;
+            return false;
         }
         let delay_ms = delay_ms
             .max(crate::provider_retry::limit_wait_floor_ms(self.provider_retry_attempts) as f64);
         self.provider_retry_delay_ms = Some(delay_ms);
         self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
+        true
     }
     /// `#parkUntilLadderReset` (senpi#3709): every fallback rung failed, so a continuation now would hit the same
     /// limits. Park on the soonest reset the run named; with no known reset, re-check on the provider backoff
@@ -294,6 +312,36 @@ impl MonitorAwareGoalContinuation {
             crate::provider_retry::exhausted_ladder_resume_delay_ms(resume_at, now as i64)
         });
         self.arm_limit_wait(delay_ms as f64, now);
+    }
+    /// `resumeProviderRetryAfterRestart` (senpi#7449): a restart reopened a goal whose newest run ended on a provider
+    /// error, so re-arm that run's retry wait instead of asking the provider again during start. The wake goes through
+    /// the normal `providerRecovery` admission, and a limit refusal still spends no continuation budget (senpi#4085).
+    pub fn resume_provider_retry_after_restart(
+        &mut self,
+        goal: &crate::types::Goal,
+        failure: &crate::session_start_continuation::TrailingProviderFailure,
+        session_id: &str,
+        now: f64,
+    ) {
+        self.cancel_timer();
+        self.goal = Some(goal.clone());
+        self.provider_retry_attempts = failure.attempts;
+        self.limit_wait =
+            crate::provider_retry::is_limit_refusal(&[maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(failure.failure.clone()),
+            )]);
+        let delay_ms = crate::provider_retry::restart_provider_retry_delay_ms(
+            &failure.failure,
+            failure.attempts,
+            session_id,
+            now as i64,
+        ) as f64;
+        self.provider_retry_delay_ms = Some(delay_ms);
+        self.arm_timer(GoalWaitKind::ProviderRetry, delay_ms, delay_ms, false, now);
+    }
+    /// When the provider retry just armed resumes, once: the caller shows `provider_pause_notice` for it.
+    pub fn take_provider_pause_notice(&mut self) -> Option<i64> {
+        self.provider_pause_at.take()
     }
     /// The goal a limit that never cleared just parked until input, once: the caller announces it
     /// (`goal_limit_wait_parked`).
@@ -547,6 +595,7 @@ impl MonitorAwareGoalContinuation {
         self.limit_wait = false;
         self.limit_wakes = 0;
         self.limit_wait_parked = None;
+        self.provider_pause_at = None;
         self.cache_warm_iteration = 0.0;
         self.consecutive_length_recoveries.clear();
         self.recent_normalized_output_hashes.clear();

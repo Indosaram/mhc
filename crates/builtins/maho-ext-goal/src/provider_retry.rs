@@ -89,6 +89,42 @@ pub fn exhausted_ladder_resume_delay_ms(resume_at: i64, now: i64) -> i64 {
     )
 }
 
+/// A stable per-session offset in [0, PROVIDER_RETRY_BASE_MS): FNV-1a over the session id's UTF-16 code units, so
+/// sessions that failed together do not wake together after a restart.
+fn restart_retry_spread_ms(session_id: &str) -> i64 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in session_id.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    i64::from(hash) % PROVIDER_RETRY_BASE_MS
+}
+
+/// The wait a restart re-arms for a run that ended on a provider error (senpi#7449): the backoff the failed run had
+/// earned, measured from the failed answer, so the remainder is honoured rather than restarted. A backoff that already
+/// ran out waits the wake margin, so the wake never runs during start, and every wait gains a per-session offset.
+pub fn restart_provider_retry_delay_ms(
+    failure: &std::sync::Arc<maho_ai::types::AssistantMessage>,
+    attempts: u32,
+    session_id: &str,
+    now: i64,
+) -> i64 {
+    let failed_at = failure.timestamp;
+    let messages = [AgentMessage::Llm(maho_ai::types::Message::Assistant(
+        failure.clone(),
+    ))];
+    let backoff =
+        provider_retry_delay_ms(attempts, provider_retry_at(&messages, failed_at), failed_at);
+    let since_failure = if is_limit_refusal(&messages) {
+        backoff.max(limit_wait_floor_ms(attempts))
+    } else {
+        backoff
+    };
+    WAKE_MARGIN_MS
+        .max(failed_at.saturating_add(since_failure).saturating_sub(now))
+        .saturating_add(restart_retry_spread_ms(session_id))
+}
+
 /// How long to wait before the `attempt`-th consecutive provider-recovery continuation.
 pub fn provider_retry_delay_ms(attempt: u32, retry_at: Option<i64>, now: i64) -> i64 {
     if let Some(retry_at) = retry_at {
@@ -172,6 +208,54 @@ mod tests {
         vec![AgentMessage::Llm(maho_ai::types::Message::Assistant(
             std::sync::Arc::new(assistant),
         ))]
+    }
+
+    // senpi#7449: the restart honours the remainder of the backoff the failed run had earned, never less than the
+    // limit floor for a limit refusal, waits the margin once it ran out, and adds a stable per-session offset.
+    #[test]
+    fn a_restart_waits_out_the_remaining_backoff_plus_a_stable_per_session_offset() {
+        // The value upstream's `restartRetrySpreadMs("s")` returns.
+        let spread = restart_retry_spread_ms("s");
+        assert_eq!(spread, 14_362);
+        assert_eq!(restart_retry_spread_ms("t"), 6_267);
+        let failure = |category, resets_at| {
+            let mut messages = refused(category, Some(429));
+            let AgentMessage::Llm(maho_ai::types::Message::Assistant(assistant)) = &mut messages[0]
+            else {
+                unreachable!()
+            };
+            let assistant = std::sync::Arc::make_mut(assistant);
+            assistant.timestamp = 1_000;
+            if let Some(diagnostic) = assistant.provider_diagnostic.as_mut() {
+                diagnostic.resets_at = resets_at;
+            }
+            std::sync::Arc::new(assistant.clone())
+        };
+        // A named reset an hour after the failure: the remainder of that hour plus the margin, from the failure.
+        let reset = failure(
+            ProviderDiagnosticCategory::RateLimit,
+            Some(1_000 + 3_600_000),
+        );
+        assert_eq!(
+            restart_provider_retry_delay_ms(&reset, 1, "s", 2_000),
+            3_600_000 + spread
+        );
+        // A limit refusal with no reset waits at least the limit floor; an outage's first retry was immediate.
+        let limit = failure(ProviderDiagnosticCategory::RateLimit, None);
+        assert_eq!(
+            restart_provider_retry_delay_ms(&limit, 1, "s", 2_000),
+            PROVIDER_RETRY_BASE_MS - 1_000 + spread
+        );
+        let outage = failure(ProviderDiagnosticCategory::ProviderUnavailable, None);
+        assert_eq!(
+            restart_provider_retry_delay_ms(&outage, 1, "s", 2_000),
+            WAKE_MARGIN_MS + spread
+        );
+        // A backoff that ran out while the host was down waits only the margin.
+        assert_eq!(
+            restart_provider_retry_delay_ms(&limit, 1, "s", 10_000_000),
+            WAKE_MARGIN_MS + spread
+        );
     }
 
     // senpi#4085 `isLimitRefusal`: a usage or rate limit, including a bare 429, is not an outage.

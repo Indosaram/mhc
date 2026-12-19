@@ -97,6 +97,17 @@ impl GoalDelivery {
         goal: &Goal,
         path: GoalContinuationPath,
     ) -> Result<(), ExtensionFailure> {
+        self.queue_waiting_out_limit(ctx, goal, path, false).await
+    }
+    /// `queueGoalContinuationForCurrentSession(..., limitWait)`: `session_limit_wait` marks a session-start wake of a
+    /// session opened in the middle of a limit wait, which re-checks that limit (senpi#4085).
+    async fn queue_waiting_out_limit(
+        &self,
+        ctx: &ExtensionContext,
+        goal: &Goal,
+        path: GoalContinuationPath,
+        session_limit_wait: bool,
+    ) -> Result<(), ExtensionFailure> {
         let _admission = self.admission.lock().await;
         let current = crate::store::read_goal(&(self.reference)(ctx)).map_err(failure)?;
         let Some(goal) = current
@@ -160,7 +171,8 @@ impl GoalDelivery {
                     assistant.as_ref(),
                 ),
             // The armed provider retry that fired waits out a usage or rate limit (senpi#4085).
-            limit_wait: path == GoalContinuationPath::ProviderRecovery && limit_wait,
+            limit_wait: (path == GoalContinuationPath::ProviderRecovery && limit_wait)
+                || (path == GoalContinuationPath::SessionStart && session_limit_wait),
         };
         let (recorded, verdict) = crate::lifecycle_helpers::admit_and_report_goal_continuation(
             &self.api,
@@ -199,8 +211,8 @@ impl GoalDelivery {
     /// `#armLimitWait`'s park: a limit that outlasted its re-checks leaves the goal active but waiting for input.
     ///
     /// ADAPTATION(goal/monitor-continuation.ts): upstream's notice also names a sign-in and an account block reset as
-    /// ways back, which wake the wait through the provider account events; mhc has no such wake, so input is the only
-    /// way back and the notice says so.
+    /// ways back, which wake the wait through the provider account events (`accounts_changed` with a remedy); mhc's
+    /// `ExtensionEvent` carries no account event, so input is the only way back and the notice says so.
     fn announce_limit_wait_parked(&self, ctx: &ExtensionContext, goal_id: &str) {
         self.api.events.emit(
             crate::monitor_continuation::GOAL_LIMIT_WAIT_PARKED_EVENT,
@@ -576,19 +588,55 @@ impl GoalDelivery {
                                 &goal.id,
                             );
                             self.backstop(ctx, goal, parked.as_ref()).await?;
-                        } else if let Some(count) = Some(
-                            crate::index::count_trailing_goal_continuation_entries(
-                                &ctx.session_manager.get_branch(),
-                            ),
-                        )
-                        .filter(|count| {
-                            usize::try_from(GOAL_CONTINUATION_CAP).is_ok_and(|cap| *count >= cap)
-                        }) {
-                            self.runtime.arm_suppressed_load_resume().await;
-                            ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({count} historical continuations). Send a message to resume."),maho_ext_api::NotificationType::Info);
                         } else {
-                            self.queue(ctx, goal, GoalContinuationPath::SessionStart)
-                                .await?;
+                            let branch = ctx.session_manager.get_branch();
+                            let trailing =
+                                crate::session_start_continuation::read_trailing_goal_continuations(
+                                    &branch,
+                                );
+                            if usize::try_from(GOAL_CONTINUATION_CAP)
+                                .is_ok_and(|cap| trailing.counted >= cap)
+                            {
+                                self.runtime.arm_suppressed_load_resume().await;
+                                ctx.ui.notify(&format!("Goal auto-continuation suppressed for this resumed session ({} historical continuations). Send a message to resume.", trailing.counted),maho_ext_api::NotificationType::Info);
+                            } else {
+                                // A run that ended on a provider error was waiting out its retry backoff, not cut by
+                                // the restart: resume that wait, so the restart neither asks the provider again at
+                                // once nor wakes every such session together (senpi#7449). Held engine turns ask
+                                // nothing anyway; they keep the held wake the queue path records (senpi#3853).
+                                let provider_failure = if matches!(
+                                    start.reason,
+                                    maho_ext_api::SessionReason::Startup
+                                        | maho_ext_api::SessionReason::Resume
+                                ) && !ctx.engine_turns_held()?
+                                {
+                                    crate::session_start_continuation::read_trailing_provider_failure(
+                                        &branch,
+                                    )
+                                } else {
+                                    None
+                                };
+                                if let Some(provider_failure) = provider_failure {
+                                    self.runtime
+                                        .monitor
+                                        .lock()
+                                        .map_err(failure)?
+                                        .resume_provider_retry_after_restart(
+                                            goal,
+                                            &provider_failure,
+                                            ctx.session_manager.session_id(),
+                                            (self.now)(),
+                                        );
+                                } else {
+                                    self.queue_waiting_out_limit(
+                                        ctx,
+                                        goal,
+                                        GoalContinuationPath::SessionStart,
+                                        trailing.waiting_out_limit,
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                     }
                 }
@@ -791,13 +839,25 @@ impl GoalDelivery {
                 // A provider failure backs off into an armed `providerRetry` timer instead of
                 // sealing the turn; `reconcile` below arms it and its delivery queues the recovery.
                 // A run whose fallback ladder ran out parks on its reset the same way (senpi#3709).
-                let (recovery, parked) = {
+                let (recovery, parked, pause_at) = {
                     let mut monitor = self.runtime.monitor.lock().map_err(failure)?;
                     let recovery = monitor.after_agent_settled((self.now)(), *fallback_exhausted);
-                    (recovery, monitor.take_limit_wait_parked())
+                    (
+                        recovery,
+                        monitor.take_limit_wait_parked(),
+                        monitor.take_provider_pause_notice(),
+                    )
                 };
                 if let Some(goal_id) = parked {
                     self.announce_limit_wait_parked(ctx, &goal_id);
+                }
+                if let Some(retry_at) = pause_at
+                    && ctx.has_ui
+                {
+                    ctx.ui.notify(
+                        &crate::monitor_continuation::provider_pause_notice(retry_at),
+                        maho_ext_api::NotificationType::Info,
+                    );
                 }
                 if let Some((path, recovery)) = recovery {
                     self.queue(ctx, &recovery.goal, path).await?;
@@ -1820,6 +1880,186 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(capture.0.lock().unwrap().len(), 1);
+        let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
+        assert_eq!(recorded.status, crate::types::GoalStatus::Active);
+        assert_eq!(recorded.no_progress_continuations, Some(spent));
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    /// An answer the provider refused for a rate limit, at `timestamp`, naming `resets_at` when given.
+    fn limit_refusal(timestamp: i64, resets_at: Option<i64>) -> maho_ai::types::AssistantMessage {
+        let mut assistant =
+            maho_ai::providers::faux::faux_assistant_message("", Default::default());
+        assistant.stop_reason = maho_ai::types::StopReason::Error;
+        assistant.timestamp = timestamp;
+        assistant.provider_diagnostic = Some(maho_ai::types::ProviderDiagnostic {
+            category: maho_ai::types::ProviderDiagnosticCategory::RateLimit,
+            http_status: Some(429),
+            code: None,
+            evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredStatus,
+            resets_at,
+        });
+        assistant
+    }
+    fn kind_entry(kind: &str, data: serde_json::Value) -> maho_ext_api::SessionEntry {
+        maho_ext_api::SessionEntry {
+            id: String::new(),
+            parent_id: None,
+            timestamp: String::new(),
+            kind: kind.into(),
+            data,
+        }
+    }
+    fn refused_continuation(
+        timestamp: i64,
+        resets_at: Option<i64>,
+    ) -> [maho_ext_api::SessionEntry; 2] {
+        [
+            kind_entry(
+                "custom_message",
+                serde_json::json!({"customType":"goal-continuation"}),
+            ),
+            kind_entry(
+                "message",
+                serde_json::json!({"message": serde_json::to_value(limit_refusal(timestamp, resets_at)).unwrap()}),
+            ),
+        ]
+    }
+    fn session_start(reason: maho_ext_api::SessionReason) -> ExtensionEvent {
+        ExtensionEvent::SessionStart(maho_ext_api::SessionStartEvent {
+            sizes_only: false,
+            reason,
+            initial_model_provenance: None,
+            previous_session_file: None,
+            attended: None,
+        })
+    }
+    // senpi#4085: arming a limit wait on a named reset tells the person when the goal resumes, once.
+    #[tokio::test]
+    async fn agent_settled_names_the_reset_when_it_arms_a_limit_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, _reference, goal) = settle_fixture(&dir).await;
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        let ui = Arc::new(crate::test_context::Ui::default());
+        context.ui = ui.clone();
+        context.has_ui = true;
+        let resets_at = 2000 + 600_000;
+        let ended = maho_core::agent_abort_provenance::AgentEndEvent {
+            messages: vec![maho_agent::types::AgentMessage::Llm(
+                maho_ai::types::Message::Assistant(Arc::new(limit_refusal(2000, Some(resets_at)))),
+            )],
+            aborted: false,
+            abort_source: None,
+            will_retry: false,
+        };
+        runtime
+            .monitor
+            .lock()
+            .unwrap()
+            .after_provider_failure(&context, Some(&goal), &ended);
+        owner
+            .event(
+                &ExtensionEvent::AgentSettled {
+                    fallback_exhausted: None,
+                },
+                &context,
+                Some(&goal),
+            )
+            .await
+            .unwrap();
+        assert!(capture.0.lock().unwrap().is_empty());
+        let timer = runtime.monitor.lock().unwrap().armed_timer.unwrap();
+        assert_eq!(
+            timer.kind,
+            crate::wait_progress::GoalWaitKind::ProviderRetry
+        );
+        assert_eq!(timer.due_at_ms, (resets_at + 1_000) as f64);
+        let notices = ui.notices.lock().unwrap().clone();
+        assert_eq!(
+            notices,
+            vec![(
+                crate::monitor_continuation::provider_pause_notice(resets_at),
+                maho_ext_api::NotificationType::Info
+            )]
+        );
+        assert!(notices[0].0.contains("(1970-01-01T00:10:02.000Z)"));
+        assert_eq!(
+            runtime.monitor.lock().unwrap().take_provider_pause_notice(),
+            None
+        );
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    // senpi#7449: a restart that reopens a goal whose newest run the provider refused re-arms that run's retry wait,
+    // measured from the refused answer, instead of asking the provider again during start; the wake is a limit wait.
+    #[tokio::test]
+    async fn session_start_resumes_the_provider_retry_wait_a_restart_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, _reference, goal) = settle_fixture(&dir).await;
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        let mut branch = vec![kind_entry(
+            "message",
+            serde_json::json!({"message":{"role":"user","content":"go","timestamp":1}}),
+        )];
+        branch.extend(refused_continuation(1_000, Some(1_000 + 3_600_000)));
+        crate::test_context::set_branch(&mut context, &session, branch);
+        let start = session_start(maho_ext_api::SessionReason::Startup);
+        runtime.event(&start, &context).await.unwrap();
+        owner.event(&start, &context, Some(&goal)).await.unwrap();
+        assert!(capture.0.lock().unwrap().is_empty());
+        {
+            let monitor = runtime.monitor.lock().unwrap();
+            let timer = monitor.armed_timer.unwrap();
+            assert_eq!(
+                timer.kind,
+                crate::wait_progress::GoalWaitKind::ProviderRetry
+            );
+            // The rest of the named reset from the refused answer, plus the per-session offset of session "s".
+            assert_eq!(timer.due_at_ms, (2000 + 3_600_000 + 14_362) as f64);
+            assert!(monitor.limit_wait);
+        }
+        owner
+            .event(&shutdown_event(), &context, Some(&goal))
+            .await
+            .unwrap();
+        session.dispose().await;
+    }
+    // senpi#4085: limit-refused continuations ran no turn, so a session reopened in the middle of a limit wait is not
+    // a flood; its first wake re-checks the limit and spends no budget even when the stall budget is spent.
+    #[tokio::test]
+    async fn a_session_reopened_in_a_limit_wait_resumes_past_the_flood_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runtime, owner, capture, _api, reference, mut goal) = settle_fixture(&dir).await;
+        let spent = crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT;
+        goal.no_progress_continuations = Some(spent);
+        crate::store::write_goal(&reference, Some(&goal))
+            .await
+            .unwrap();
+        let mut context = crate::test_context::context();
+        let session = crate::test_context::bind_session(&mut context);
+        context.has_ui = false;
+        let mut branch = vec![kind_entry(
+            "message",
+            serde_json::json!({"message":{"role":"user","content":"go","timestamp":1}}),
+        )];
+        for _ in 0..crate::continuation::GOAL_CONTINUATION_CAP + 2 {
+            branch.extend(refused_continuation(1_000, None));
+        }
+        crate::test_context::set_branch(&mut context, &session, branch);
+        // A reload keeps the queue path: only a startup or a resume re-arms the provider retry.
+        let start = session_start(maho_ext_api::SessionReason::Reload);
+        runtime.event(&start, &context).await.unwrap();
+        owner.event(&start, &context, Some(&goal)).await.unwrap();
         assert_eq!(capture.0.lock().unwrap().len(), 1);
         let recorded = crate::store::read_goal(&reference).unwrap().unwrap();
         assert_eq!(recorded.status, crate::types::GoalStatus::Active);
