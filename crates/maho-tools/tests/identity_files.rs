@@ -145,6 +145,13 @@ async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
         std::fs::write(root.join(name), "device in a normal file\n").expect("write plain");
     }
     // rg fails a whole search on a file it cannot read, so an identity nobody may read shows whether rg opens it.
+    // chmod 000 does not stop uid 0: run as root, the identity stays readable and this would pass without showing
+    // that, so it fails instead.
+    assert!(
+        !nix::unistd::geteuid().is_root(),
+        "run this test as an unprivileged user: chmod 000 does not stop root from reading the identity, so as root it \
+         cannot show that the rg engine never opens it"
+    );
     std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o0))
         .expect("lock the identity");
     let cwd = root.to_string_lossy().into_owned();
