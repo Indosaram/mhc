@@ -16,6 +16,7 @@ use maho_agent::harness::utils::{
     read_folders::{prepare::prepare_read_folder, selected_read_folder},
     segmented_read_view::create_default_read_summary,
 };
+use maho_machine_ops::open_answered;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,9 +44,11 @@ impl ReadOperations for LocalReadOperations {
         Box::pin(async move {
             use tokio::io::AsyncReadExt;
             reject_dataless(path).await?;
-            let mut file = tokio::fs::File::open(path)
+            let mut options = tokio::fs::OpenOptions::new();
+            options.read(true);
+            let mut file = open_answered(path, &options, None)
                 .await
-                .map_err(|e| crate::definition::node_fs_error(e, "open", path))?;
+                .map_err(crate::fs_error_code::tool_error_from_machine)?;
             let mut bytes = vec![0; 4100];
             let count = file.read(&mut bytes).await?;
             bytes.truncate(count);
@@ -332,9 +335,9 @@ pub fn create_read_tool_definition(cwd: PathBuf, options: ReadToolOptions) -> To
             ))
         } else {
             Some(Arc::new(|path, cwd| {
-                Box::pin(async move {
-                    Ok(crate::path_utils::resolve_read_path_async(&path, &cwd).await)
-                })
+                Box::pin(
+                    async move { crate::path_utils::resolve_read_path_async(&path, &cwd).await },
+                )
             }))
         },
         machine,

@@ -3188,6 +3188,7 @@ dependencies = [
  "maho-interactive",
  "maho-isolation",
  "maho-lsp",
+ "maho-machine-ops",
  "maho-mcp-builtins",
  "maho-memory",
  "maho-model-select",

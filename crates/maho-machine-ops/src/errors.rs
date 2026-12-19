@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 
 /// Typed error code for machine operation failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +47,10 @@ pub struct MachineOpError {
     pub code: OpErrorCode,
     pub message: String,
     pub fs_code: Option<String>,
+    /// The path whose lookup the filesystem left unanswered past its deadline (senpi#6736). `Some` marks a
+    /// `FilesystemNotAnsweringError`; callers that must not read it as an absence branch on
+    /// [`MachineOpError::is_filesystem_not_answering`].
+    pub unanswered_path: Option<PathBuf>,
 }
 
 impl MachineOpError {
@@ -54,7 +59,13 @@ impl MachineOpError {
             code,
             message: message.into(),
             fs_code: None,
+            unanswered_path: None,
         }
+    }
+
+    /// Whether the filesystem held a lookup past its answer deadline instead of answering it.
+    pub fn is_filesystem_not_answering(&self) -> bool {
+        self.unanswered_path.is_some()
     }
 
     pub fn with_fs_code(
@@ -66,6 +77,7 @@ impl MachineOpError {
             code,
             message: message.into(),
             fs_code: Some(fs_code.into()),
+            unanswered_path: None,
         }
     }
 
@@ -88,6 +100,7 @@ impl MachineOpError {
             code: op_code,
             message,
             fs_code: fs_code.map(str::to_owned),
+            unanswered_path: None,
         }
     }
 }

@@ -255,26 +255,33 @@ pub(crate) fn machine_read_path_with(
     Arc::new(move |file_path, cwd| {
         let m = machine.clone();
         Box::pin(async move {
-            let resolved =
-                resolve_read_path_variants(&file_path, &cwd, &resolve, |candidate: PathBuf| {
-                    let m = m.clone();
-                    async move {
-                        let ctx = m.context(None, None);
-                        m.ops()
-                            .files()
-                            .stat(
-                                StatRequest {
-                                    path: candidate.to_string_lossy().into_owned(),
-                                    access: None,
-                                },
-                                &ctx,
-                            )
-                            .await
-                            .is_ok()
+            resolve_read_path_variants(&file_path, &cwd, &resolve, |candidate: PathBuf| {
+                let m = m.clone();
+                async move {
+                    let ctx = m.context(None, None);
+                    let probe = m
+                        .ops()
+                        .files()
+                        .stat(
+                            StatRequest {
+                                path: candidate.to_string_lossy().into_owned(),
+                                access: None,
+                            },
+                            &ctx,
+                        )
+                        .await;
+                    match probe {
+                        Ok(_) => Ok(true),
+                        // A filesystem that does not answer is not an absence: probing more spellings would only
+                        // wait again (senpi#6736).
+                        Err(error) if error.is_filesystem_not_answering() => {
+                            Err(tool_error_from_machine(error))
+                        }
+                        Err(_) => Ok(false),
                     }
-                })
-                .await;
-            Ok(resolved)
+                }
+            })
+            .await
         })
     })
 }

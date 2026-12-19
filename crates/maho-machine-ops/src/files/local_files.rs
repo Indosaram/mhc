@@ -1,15 +1,18 @@
 //! Port of `packages/machine-ops/src/files/local-files.ts`.
 
 use crate::errors::{MachineOpError, OpErrorCode};
+use crate::files::filesystem_answer::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, filesystem_answer_ms, open_answered_ms,
+};
 use crate::files::glob::{FdResolver, local_glob, walk_glob};
 use crate::files::grep::local_grep;
 use crate::files::mutation_queue::acquire_file_mutation_lock;
 use crate::policy::filesystem::FilesystemOperation;
 use crate::policy::gate::{check_path, gated, normalize_resolve, resolve_op_path};
 use crate::types::{
-    EditRequest, EditResult, EntryType, FileOps, GlobRequest, GlobResult, GrepRequest, GrepResult,
-    ListEntry, ListRequest, ListResult, OpContext, OpFuture, OpName, PathLockMode, ReadRequest,
-    ReadResult, StatAccess, StatRequest, StatResult, WriteRequest, WriteResult,
+    AbortSignal, EditRequest, EditResult, EntryType, FileOps, GlobRequest, GlobResult, GrepRequest,
+    GrepResult, ListEntry, ListRequest, ListResult, OpContext, OpFuture, OpName, PathLockMode,
+    ReadRequest, ReadResult, StatAccess, StatRequest, StatResult, WriteRequest, WriteResult,
 };
 use serde_json::json;
 use std::future::Future;
@@ -20,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 pub struct LocalFileOps {
     resolve_fd: Option<FdResolver>,
     force_walk: bool,
+    answer_deadline_ms: u64,
 }
 
 impl LocalFileOps {
@@ -27,6 +31,7 @@ impl LocalFileOps {
         Self {
             resolve_fd,
             force_walk: false,
+            answer_deadline_ms: FILESYSTEM_ANSWER_DEADLINE_MS,
         }
     }
 
@@ -35,7 +40,15 @@ impl LocalFileOps {
         Self {
             resolve_fd: None,
             force_walk: true,
+            answer_deadline_ms: FILESYSTEM_ANSWER_DEADLINE_MS,
         }
+    }
+
+    /// Fail a lookup the filesystem leaves unanswered after `deadline_ms` instead of after
+    /// [`FILESYSTEM_ANSWER_DEADLINE_MS`], so a test can hold a lookup without waiting out the default.
+    pub fn with_answer_deadline_ms(mut self, deadline_ms: u64) -> Self {
+        self.answer_deadline_ms = deadline_ms;
+        self
     }
 }
 
@@ -104,28 +117,66 @@ where
     outcome
 }
 
-async fn read_within_limit(path: &Path, limit: Option<usize>) -> Result<Vec<u8>, MachineOpError> {
+fn read_options() -> tokio::fs::OpenOptions {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    options
+}
+
+async fn read_within_limit(
+    path: &Path,
+    limit: Option<usize>,
+    signal: &AbortSignal,
+    deadline_ms: u64,
+) -> Result<Vec<u8>, MachineOpError> {
+    let mut file = open_answered_ms(path, &read_options(), Some(signal), deadline_ms).await?;
+    // An unbounded limit (the tool path) reads the whole file, with no extra stat.
     if let Some(limit) = limit {
-        let info = tokio::fs::metadata(path)
+        let info = file
+            .metadata()
             .await
-            .map_err(|err| MachineOpError::from_io(&err, Some("stat"), Some(path)))?;
+            .map_err(|err| MachineOpError::from_io(&err, Some("fstat"), Some(path)))?;
         if info.len() > limit as u64 {
             return Err(read_limit_error(path, info.len(), limit));
         }
     }
-    tokio::fs::read(path)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
         .await
-        .map_err(|err| MachineOpError::from_io(&err, Some("open"), Some(path)))
+        .map_err(|err| MachineOpError::from_io(&err, Some("read"), Some(path)))?;
+    Ok(bytes)
+}
+
+/// Replace the file's contents with `bytes`, like `std::fs::write`. The open does not truncate: a write whose open
+/// the filesystem answers only after the call gave up must not empty the file then, so truncation waits for the handle.
+async fn write_whole(
+    path: &Path,
+    bytes: &[u8],
+    signal: &AbortSignal,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    let mut file = open_answered_ms(path, &options, Some(signal), deadline_ms).await?;
+    file.set_len(0)
+        .await
+        .map_err(|err| MachineOpError::from_io(&err, Some("ftruncate"), Some(path)))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|err| MachineOpError::from_io(&err, Some("write"), Some(path)))?;
+    file.flush()
+        .await
+        .map_err(|err| MachineOpError::from_io(&err, Some("flush"), Some(path)))
 }
 
 async fn read_range(
     path: &Path,
     req: &ReadRequest,
     limit: Option<usize>,
+    signal: &AbortSignal,
+    deadline_ms: u64,
 ) -> Result<ReadResult, MachineOpError> {
-    let mut handle = tokio::fs::File::open(path)
-        .await
-        .map_err(|err| MachineOpError::from_io(&err, Some("open"), Some(path)))?;
+    let mut handle = open_answered_ms(path, &read_options(), Some(signal), deadline_ms).await?;
     let info = handle
         .metadata()
         .await
@@ -169,7 +220,12 @@ async fn read_range(
     })
 }
 
-async fn write_range(path: &Path, req: &WriteRequest) -> Result<(), MachineOpError> {
+async fn write_range(
+    path: &Path,
+    req: &WriteRequest,
+    signal: &AbortSignal,
+    deadline_ms: u64,
+) -> Result<(), MachineOpError> {
     let offset = req.offset.unwrap_or(0);
     if let Some(total) = req.total
         && total < offset.saturating_add(req.bytes.len() as u64)
@@ -179,14 +235,9 @@ async fn write_range(path: &Path, req: &WriteRequest) -> Result<(), MachineOpErr
             "total must cover offset + bytes",
         ));
     }
-    let mut handle = tokio::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .await
-        .map_err(|err| MachineOpError::from_io(&err, Some("open"), Some(path)))?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    let mut handle = open_answered_ms(path, &options, Some(signal), deadline_ms).await?;
     if offset > 0 {
         handle
             .seek(std::io::SeekFrom::Start(offset))
@@ -210,7 +261,7 @@ async fn write_range(path: &Path, req: &WriteRequest) -> Result<(), MachineOpErr
     Ok(())
 }
 
-fn check_access(path: &Path, access_mode: StatAccess) -> Result<(), MachineOpError> {
+fn check_access_blocking(path: &Path, access_mode: StatAccess) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use nix::unistd::{AccessFlags, access};
@@ -219,27 +270,40 @@ fn check_access(path: &Path, access_mode: StatAccess) -> Result<(), MachineOpErr
             StatAccess::Write => AccessFlags::W_OK,
             StatAccess::ReadWrite => AccessFlags::R_OK | AccessFlags::W_OK,
         };
-        access(path, flags).map_err(|errno| {
-            let io_err = std::io::Error::from_raw_os_error(errno as i32);
-            MachineOpError::from_io(&io_err, Some("access"), Some(path))
-        })?;
-        Ok(())
+        access(path, flags).map_err(|errno| std::io::Error::from_raw_os_error(errno as i32))
     }
     #[cfg(not(unix))]
     {
-        let meta = std::fs::metadata(path)
-            .map_err(|err| MachineOpError::from_io(&err, Some("access"), Some(path)))?;
+        let meta = std::fs::metadata(path)?;
         if matches!(access_mode, StatAccess::Write | StatAccess::ReadWrite)
             && meta.permissions().readonly()
         {
-            return Err(MachineOpError::with_fs_code(
-                OpErrorCode::PermissionDenied,
-                format!("EACCES: permission denied, access '{}'", path.display()),
-                "EACCES",
-            ));
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         }
         Ok(())
     }
+}
+
+/// `access(2)` on the blocking pool: a stalled mount holds a pool thread instead of an async worker, and the call
+/// stays releasable at its answer deadline.
+async fn check_access(path: PathBuf, access_mode: StatAccess) -> std::io::Result<()> {
+    tokio::task::spawn_blocking(move || check_access_blocking(&path, access_mode))
+        .await
+        .unwrap_or_else(|join_error| Err(std::io::Error::other(join_error)))
+}
+
+/// Every entry of `path` with its type, read as the one lookup the filesystem has to answer.
+async fn read_dir_entries(path: &Path) -> std::io::Result<Vec<ListEntry>> {
+    let mut dir = tokio::fs::read_dir(path).await?;
+    let mut entries = Vec::new();
+    while let Some(dirent) = dir.next_entry().await? {
+        let file_type = dirent.file_type().await?;
+        entries.push(ListEntry {
+            name: dirent.file_name().to_string_lossy().into_owned(),
+            entry_type: entry_type(&file_type),
+        });
+    }
+    Ok(entries)
 }
 
 fn file_mode(meta: &std::fs::Metadata) -> u32 {
@@ -348,6 +412,7 @@ impl FileOps for LocalFileOps {
         Box::pin(async move {
             let path = resolve_op_path(&req.path, ctx)?;
             let limit = ctx.limits.read_max_bytes;
+            let deadline_ms = self.answer_deadline_ms;
             if let (Some(req_limit), Some(max_limit)) = (req.limit_bytes, limit)
                 && req_limit > max_limit
             {
@@ -364,9 +429,9 @@ impl FileOps for LocalFileOps {
             });
             gated(OpName::FilesRead, &args, ctx, || async {
                 if req.offset.is_some() || req.limit_bytes.is_some() {
-                    return read_range(&path, &req, limit).await;
+                    return read_range(&path, &req, limit, &ctx.signal, deadline_ms).await;
                 }
-                let bytes = read_within_limit(&path, limit).await?;
+                let bytes = read_within_limit(&path, limit, &ctx.signal, deadline_ms).await?;
                 let size = bytes.len() as u64;
                 Ok(ReadResult {
                     path,
@@ -385,23 +450,25 @@ impl FileOps for LocalFileOps {
             check_path(&path, FilesystemOperation::Write, OpName::FilesWrite, ctx).await?;
             let args = json!({ "path": req.path });
             let path_for_write = path.clone();
+            let deadline_ms = self.answer_deadline_ms;
             with_path_lock(&path, ctx, || {
                 gated(OpName::FilesWrite, &args, ctx, || async move {
                     if req.create_parent_dirs
                         && let Some(parent) = path_for_write.parent()
                     {
-                        tokio::fs::create_dir_all(parent).await.map_err(|err| {
-                            MachineOpError::from_io(&err, Some("mkdir"), Some(parent))
-                        })?;
+                        filesystem_answer_ms(
+                            tokio::fs::create_dir_all(parent),
+                            "mkdir",
+                            parent,
+                            Some(&ctx.signal),
+                            deadline_ms,
+                        )
+                        .await?;
                     }
                     if req.offset.is_none() {
-                        tokio::fs::write(&path_for_write, &req.bytes)
-                            .await
-                            .map_err(|err| {
-                                MachineOpError::from_io(&err, Some("open"), Some(&path_for_write))
-                            })?;
+                        write_whole(&path_for_write, &req.bytes, &ctx.signal, deadline_ms).await?;
                     } else {
-                        write_range(&path_for_write, &req).await?;
+                        write_range(&path_for_write, &req, &ctx.signal, deadline_ms).await?;
                     }
                     Ok(WriteResult {
                         path: path_for_write,
@@ -425,9 +492,16 @@ impl FileOps for LocalFileOps {
             check_path(&path, FilesystemOperation::Write, OpName::FilesEdit, ctx).await?;
             let args = json!({ "path": req.path });
             let path_for_edit = path.clone();
+            let deadline_ms = self.answer_deadline_ms;
             with_path_lock(&path, ctx, || {
                 gated(OpName::FilesEdit, &args, ctx, || async move {
-                    let raw = read_within_limit(&path_for_edit, ctx.limits.read_max_bytes).await?;
+                    let raw = read_within_limit(
+                        &path_for_edit,
+                        ctx.limits.read_max_bytes,
+                        &ctx.signal,
+                        deadline_ms,
+                    )
+                    .await?;
                     let content = String::from_utf8_lossy(&raw);
                     let pieces: Vec<&str> = content.split(&req.exact).collect();
                     if pieces.len() == 1 {
@@ -439,11 +513,7 @@ impl FileOps for LocalFileOps {
                     let replacements = pieces.len() - 1;
                     let next = pieces.join(&req.replacement);
                     let bytes = next.as_bytes();
-                    tokio::fs::write(&path_for_edit, bytes)
-                        .await
-                        .map_err(|err| {
-                            MachineOpError::from_io(&err, Some("open"), Some(&path_for_edit))
-                        })?;
+                    write_whole(&path_for_edit, bytes, &ctx.signal, deadline_ms).await?;
                     Ok(EditResult {
                         path: path_for_edit.clone(),
                         content: next.clone(),
@@ -523,13 +593,26 @@ impl FileOps for LocalFileOps {
             let path = resolve_op_path(&req.path, ctx)?;
             check_path(&path, FilesystemOperation::Read, OpName::FilesStat, ctx).await?;
             let args = json!({ "path": req.path });
+            let deadline_ms = self.answer_deadline_ms;
             gated(OpName::FilesStat, &args, ctx, || async {
                 if let Some(access_mode) = req.access {
-                    check_access(&path, access_mode)?;
+                    filesystem_answer_ms(
+                        check_access(path.clone(), access_mode),
+                        "access",
+                        &path,
+                        Some(&ctx.signal),
+                        deadline_ms,
+                    )
+                    .await?;
                 }
-                let meta = tokio::fs::metadata(&path)
-                    .await
-                    .map_err(|err| MachineOpError::from_io(&err, Some("stat"), Some(&path)))?;
+                let meta = filesystem_answer_ms(
+                    tokio::fs::metadata(&path),
+                    "stat",
+                    &path,
+                    Some(&ctx.signal),
+                    deadline_ms,
+                )
+                .await?;
                 Ok(StatResult {
                     path,
                     entry_type: entry_type(&meta.file_type()),
@@ -553,24 +636,16 @@ impl FileOps for LocalFileOps {
             )
             .await?;
             let args = json!({ "path": req.path });
+            let deadline_ms = self.answer_deadline_ms;
             gated(OpName::FilesList, &args, ctx, || async {
-                let mut rd = tokio::fs::read_dir(&path)
-                    .await
-                    .map_err(|err| MachineOpError::from_io(&err, Some("scandir"), Some(&path)))?;
-                let mut entries = Vec::new();
-                while let Some(dirent) = rd
-                    .next_entry()
-                    .await
-                    .map_err(|err| MachineOpError::from_io(&err, Some("scandir"), Some(&path)))?
-                {
-                    let ft = dirent.file_type().await.map_err(|err| {
-                        MachineOpError::from_io(&err, Some("lstat"), Some(&dirent.path()))
-                    })?;
-                    entries.push(ListEntry {
-                        name: dirent.file_name().to_string_lossy().into_owned(),
-                        entry_type: entry_type(&ft),
-                    });
-                }
+                let entries = filesystem_answer_ms(
+                    read_dir_entries(&path),
+                    "scandir",
+                    &path,
+                    Some(&ctx.signal),
+                    deadline_ms,
+                )
+                .await?;
                 Ok(ListResult { path, entries })
             })
             .await

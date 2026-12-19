@@ -7,6 +7,8 @@ mod bash_via_device;
 mod contracts;
 #[path = "edit_parity.rs"]
 mod edit_parity;
+#[path = "filesystem_stall.rs"]
+mod filesystem_stall;
 #[path = "grep_parity.rs"]
 mod grep_parity;
 #[path = "policy.rs"]
