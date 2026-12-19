@@ -12730,13 +12730,33 @@ impl AgentSession {
     }
 
     fn reduce_for_switch_target(&self, model: &Model, live: u64) -> Result<u64, String> {
+        // Not a downswitch: the caller charged no fit (senpi#3447).
+        if live == 0 {
+            return Ok(live);
+        }
         let mut entries = self.with_session_manager(|manager| manager.current_branch());
-        let measured = self
+        let messages = self
             .with_session_manager(|manager| manager.current_context())
-            .messages
-            .iter()
-            .map(crate::compaction::compaction::estimate_tokens)
-            .sum();
+            .messages;
+        // senpi `_switchTokenScale` (#3447): the repair decision, the slice and the guard charge
+        // one measure. `live` is provider-reported once the provider has reported, so the
+        // per-message estimate is charged at reported tokens per estimated token, never below 1;
+        // a reported figure implausibly above a large estimate is ignored, as the compaction
+        // threshold does. Summaries are charged at their own estimate. Deciding on the raw
+        // estimate let a transcript the estimate undercounts skip the reduction and then fail
+        // the guard.
+        let parts = crate::compaction::resume_slice::context_token_parts(&messages);
+        let token_scale = if parts.other_tokens == 0 {
+            1.0
+        } else {
+            let charged = crate::compaction::resolve_threshold_context_tokens(
+                live as f64,
+                (parts.summary_tokens + parts.other_tokens) as f64,
+            );
+            ((charged - parts.summary_tokens as f64) / parts.other_tokens as f64).max(1.0)
+        };
+        let measured =
+            crate::compaction::resume_slice::charge_context_tokens(&messages, token_scale);
         let (budget, repairable) = self.model_budget(model, measured, false)?;
         if budget.shortfall_tokens == 0 || !repairable {
             return Ok(live);
@@ -12784,24 +12804,28 @@ impl AgentSession {
                 preview["firstUserMessage"] = brief;
             }
             branch.push(preview);
-            let after: u64 = crate::session_manager::build_session_context(
-                branch,
-                Some("__senpi_resume_slice_preview__"),
-            )
-            .messages
-            .iter()
-            .map(crate::compaction::compaction::estimate_tokens)
-            .sum();
+            let after = crate::compaction::resume_slice::charge_context_tokens(
+                &crate::session_manager::build_session_context(
+                    branch,
+                    Some("__senpi_resume_slice_preview__"),
+                )
+                .messages,
+                token_scale,
+            );
             branch.pop();
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
-        let mut target = model.context_window.saturating_sub(overhead);
-        if target < 1_024 {
+        let keep_budget = model.context_window.saturating_sub(overhead);
+        if keep_budget < 1_024 {
             return Ok(live);
         }
+        // The cut targets are per-message estimates, so the budget in charged tokens is converted.
+        let to_estimate = |tokens: u64| (tokens as f64 / token_scale).floor() as u64;
+        let min_target = to_estimate(1_024).max(1);
+        let mut target = to_estimate(keep_budget);
         let mut last_cut = None;
         let mut slice = None;
-        while target >= 1_024 {
+        while target >= min_target {
             let cut = crate::compaction::compaction::find_cut_point(
                 &entries,
                 start,

@@ -131,7 +131,8 @@ fn resume_slice_fits_without_mutating_transcript() {
     let brief = json!({"type":"message","id":"brief","parentId":null,"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"session brief","timestamp":0}});
     let entries:Vec<_>=std::iter::once(brief).chain((0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {"brief".to_owned()} else {format!("e{}",i-1)},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}}))).collect();
     let before = entries.clone();
-    let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
+    let slice =
+        maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p, 1.0).expect("slice");
     let overhead = p.required_tokens - p.live_context_tokens;
     assert!(slice.tokens_after + overhead <= p.context_window);
     assert!(slice.dropped_entries > 0);
@@ -155,7 +156,7 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     let mut reopened = SessionManager::open(&file, Some(path), None, None).expect("open");
     let transcript = reopened.entries();
     let projection = project("faux", "small", 48000, 8000, 25000.);
-    let plan = plan_resume_slice(&reopened.branch(None), &projection).unwrap();
+    let plan = plan_resume_slice(&reopened.branch(None), &projection, 1.0).unwrap();
     reopened.append_compaction(
         &plan.summary,
         &plan.first_kept_entry_id,

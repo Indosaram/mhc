@@ -1,8 +1,10 @@
 use crate::model_usability_budget::ModelUsabilityBudgetProjection;
 use maho_core::{
     compaction::{
-        compaction::{estimate_tokens, find_cut_point},
-        resume_slice::{plan_at_earliest_fitting_user_turn, resume_slice_user_turns},
+        compaction::find_cut_point,
+        resume_slice::{
+            charge_context_tokens, plan_at_earliest_fitting_user_turn, resume_slice_user_turns,
+        },
     },
     session_manager::build_session_context,
 };
@@ -58,9 +60,13 @@ fn build_slice_summary(entries: &[Value]) -> String {
     };
     format!("{CHECKPOINT_MARKER}\n\nEarlier checkpoint:\n{bounded}")
 }
+/// `token_scale` is senpi's `ResumeSliceInput.tokenScale` (senpi#3447): provider-reported tokens
+/// per estimated token. The projection's live context is in reported tokens, so every per-message
+/// measure is charged at this scale before it is compared with the window; 1 charges the estimate.
 pub fn plan_resume_slice(
     entries: &[Value],
     projection: &ModelUsabilityBudgetProjection,
+    token_scale: f64,
 ) -> Option<ResumeSlicePlan> {
     let overhead = projection.system_prompt_tokens
         + projection.active_tool_schema_tokens
@@ -68,10 +74,11 @@ pub fn plan_resume_slice(
         + projection.compaction_reserve_tokens
         + projection.speculation_lead_tokens
         + projection.safety_margin_tokens;
-    let mut target = projection.context_window - overhead;
-    if target < 1024.0 {
+    let keep_budget = projection.context_window - overhead;
+    if keep_budget < 1024.0 {
         return None;
     }
+    let to_estimate = |tokens: f64| (tokens / token_scale).floor();
     let previous = latest_compaction(entries);
     let boundary = previous.map_or(0, |(i, e)| {
         entries
@@ -94,11 +101,10 @@ pub fn plan_resume_slice(
             entry["firstUserMessage"] = brief;
         }
         preview.push(entry);
-        let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
-            .messages
-            .iter()
-            .map(estimate_tokens)
-            .sum::<u64>() as f64;
+        let after = charge_context_tokens(
+            &build_session_context(&preview, Some(PREVIEW_ENTRY_ID)).messages,
+            token_scale,
+        ) as f64;
         (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
             first_kept_entry_id: id.into(),
             summary: summary.clone(),
@@ -108,7 +114,9 @@ pub fn plan_resume_slice(
         })
     };
     let mut measured = None;
-    while target >= 1024.0 {
+    let min_target = to_estimate(1024.0).max(1.0);
+    let mut target = to_estimate(keep_budget);
+    while target >= min_target {
         let cut = find_cut_point(entries, boundary, entries.len(), target as i64);
         if measured != Some(cut.first_kept_entry_index) {
             measured = Some(cut.first_kept_entry_index);
@@ -125,6 +133,7 @@ pub fn plan_resume_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_core::compaction::compaction::estimate_tokens;
     use maho_core::session_manager::SessionManager;
 
     fn projection_for(
@@ -211,7 +220,7 @@ mod tests {
         );
         let entries = manager.entries();
         let projection = projection_for(3_000.0, 5_700.0);
-        let plan = plan_resume_slice(&entries, &projection).expect("a slice fits");
+        let plan = plan_resume_slice(&entries, &projection, 1.0).expect("a slice fits");
         assert_ne!(plan.first_kept_entry_id, first["id"].as_str().expect("id"));
         // The appended slice pins the first user message; the plan's estimate is that context's.
         let entry = manager.append_compaction(
@@ -260,7 +269,7 @@ mod tests {
             user(&tokens(50)),
             reply("done", "stop"),
         ]);
-        let plan = plan_resume_slice(&entries, &projection_for(3_000.0, 3_503.0))
+        let plan = plan_resume_slice(&entries, &projection_for(3_000.0, 3_503.0), 1.0)
             .expect("a later user turn fits beside the brief");
         // The earliest fitting turn, not the last: the second small turn fits as well.
         assert_eq!(
@@ -286,9 +295,37 @@ mod tests {
             reply("done", "stop"),
         ]);
         assert_eq!(
-            plan_resume_slice(&entries, &projection_for(3_000.0, 5_802.0)),
+            plan_resume_slice(&entries, &projection_for(3_000.0, 5_802.0), 1.0),
             None
         );
+    }
+
+    #[test]
+    fn the_token_scale_charges_the_estimate_and_moves_the_cut() {
+        // About 1,500 estimated tokens fit a 3,000-token window whole, so an unscaled plan keeps
+        // every entry. At 2 reported tokens per estimated token the same transcript charges about
+        // 3,000 and must be cut (senpi#3447).
+        let entries = recorded(&[
+            user(&tokens(500)),
+            reply("ok", "stop"),
+            user(&tokens(500)),
+            reply("ok", "stop"),
+            user(&tokens(500)),
+            reply("done", "stop"),
+        ]);
+        let projection = projection_for(3_000.0, 3_100.0);
+
+        let unscaled = plan_resume_slice(&entries, &projection, 1.0).expect("an unscaled plan");
+        assert_eq!(
+            unscaled.first_kept_entry_id,
+            entries[0]["id"].as_str().expect("id")
+        );
+        assert_eq!(unscaled.dropped_entries, 0);
+
+        let scaled = plan_resume_slice(&entries, &projection, 2.0).expect("a scaled plan");
+        assert_ne!(scaled.first_kept_entry_id, unscaled.first_kept_entry_id);
+        assert!(scaled.dropped_entries > 0);
+        assert!(scaled.tokens_after <= 3_000.0);
     }
 
     #[test]
@@ -304,7 +341,7 @@ mod tests {
                 reply("", failed),
             ]);
             assert_eq!(
-                plan_resume_slice(&entries, &projection_for(3_000.0, 3_451.0)),
+                plan_resume_slice(&entries, &projection_for(3_000.0, 3_451.0), 1.0),
                 None,
                 "a {failed} reply is no completed reply"
             );

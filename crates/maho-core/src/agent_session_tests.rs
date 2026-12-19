@@ -18142,6 +18142,68 @@ async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request()
 }
 
 #[tokio::test]
+async fn fallback_reduction_charges_the_reported_ratio_to_the_switch_target() {
+    // senpi#3447: the transcript's per-message estimate fits the rung, but the provider reported
+    // twice that. The repair decision, the slice and the guard charge the reported ratio, so the
+    // rung is reduced instead of skipped and then refused by the guard.
+    let session = test_session_with_stream_function(false);
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    let mut rung = test_model();
+    rung.id = "fallback-small".to_owned();
+    let (budget, repairable) = session.model_budget(&rung, 0, false).expect("rung budget");
+    assert!(repairable, "a reduction can repair the rung");
+    let keep_budget = rung.context_window - budget.required_tokens;
+    let recorded = session.with_session_manager_mut(|manager| {
+        [
+            json!({"role":"user","content":estimated_tokens_text(keep_budget / 10),"timestamp":0}),
+            reply_message("stop", 1),
+            json!({"role":"user","content":estimated_tokens_text(keep_budget / 2),"timestamp":2}),
+            reply_message("stop", 3),
+            json!({"role":"user","content":estimated_tokens_text(keep_budget / 20),"timestamp":4}),
+            reply_message("stop", 5),
+        ]
+        .into_iter()
+        .map(|message| manager.append_message(message))
+        .collect::<Vec<_>>()
+    });
+    let measured = session_context_tokens(&session);
+    let has_slice = |session: &AgentSession| {
+        session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
+    };
+
+    // A reported figure no larger than the estimate charges the estimate: nothing is reduced.
+    assert_eq!(
+        session
+            .reduce_for_switch_target(&rung, measured)
+            .expect("an unscaled reduction"),
+        measured
+    );
+    assert!(!has_slice(&session));
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, measured * 2)
+        .expect("a scaled reduction");
+
+    assert!(has_slice(&session), "the charged transcript was reduced");
+    session
+        .assert_model_usable(&rung, reduced)
+        .expect("the charged reduced context fits the rung");
+    // The kept turns are charged at the reported ratio, not at their estimate.
+    assert!(reduced > session_context_tokens(&session));
+    let slice = session
+        .with_session_manager(|manager| manager.entries())
+        .into_iter()
+        .find(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
+        .expect("slice");
+    assert_eq!(slice["firstKeptEntryId"], recorded[4]["id"]);
+}
+
+#[tokio::test]
 async fn fallback_switch_reduces_context_without_losing_recorded_transcript() {
     let session = keyed_test_session();
     let mut primary = test_model();
