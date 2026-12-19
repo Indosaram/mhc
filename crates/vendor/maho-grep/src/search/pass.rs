@@ -1,4 +1,4 @@
-use super::read::{FileResult, search_one};
+use super::read::{search_one, FileResult};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
 use crate::matcher;
