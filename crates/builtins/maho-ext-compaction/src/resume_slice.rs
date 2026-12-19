@@ -77,49 +77,141 @@ pub fn plan_resume_slice(
             .unwrap_or(i + 1)
     });
     let summary = build_slice_summary(entries);
+    let plan_at = |first_kept_index: usize| -> Option<ResumeSlicePlan> {
+        let id = entries
+            .get(first_kept_index)
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())?;
+        let mut preview = entries.to_vec();
+        let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+        // The appended slice pins the session's first user message (oh-my-openagent#9570), so its preview counts it.
+        // DIVERGENCE(senpi resume-slice.ts): upstream's preview omits the pin; see `pinned_brief_field`.
+        if let Some(brief) = maho_core::session_brief::pinned_brief_field(entries, id) {
+            entry["firstUserMessage"] = brief;
+        }
+        preview.push(entry);
+        let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
+            .messages
+            .iter()
+            .map(estimate_tokens)
+            .sum::<u64>() as f64;
+        (after + overhead <= projection.context_window).then(|| ResumeSlicePlan {
+            first_kept_entry_id: id.into(),
+            summary: summary.clone(),
+            tokens_before: projection.live_context_tokens,
+            tokens_after: after,
+            dropped_entries: first_kept_index.saturating_sub(boundary),
+        })
+    };
     let mut measured = None;
     while target >= 1024.0 {
         let cut = find_cut_point(entries, boundary, entries.len(), target as i64);
         if measured != Some(cut.first_kept_entry_index) {
             measured = Some(cut.first_kept_entry_index);
-            if let Some(id) = entries
-                .get(cut.first_kept_entry_index)
-                .and_then(|e| e.get("id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-            {
-                let mut preview = entries.to_vec();
-                let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
-                // The appended slice pins the session's first user message (oh-my-openagent#9570), so its preview counts it.
-                // DIVERGENCE(senpi resume-slice.ts): upstream's preview omits the pin; see `pinned_brief_field`.
-                if let Some(brief) = maho_core::session_brief::pinned_brief_field(entries, id) {
-                    entry["firstUserMessage"] = brief;
-                }
-                preview.push(entry);
-                let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
-                    .messages
-                    .iter()
-                    .map(estimate_tokens)
-                    .sum::<u64>() as f64;
-                if after + overhead <= projection.context_window {
-                    return Some(ResumeSlicePlan {
-                        first_kept_entry_id: id.into(),
-                        summary,
-                        tokens_before: projection.live_context_tokens,
-                        tokens_after: after,
-                        dropped_entries: cut.first_kept_entry_index.saturating_sub(boundary),
-                    });
-                }
+            if let Some(plan) = plan_at(cut.first_kept_entry_index) {
+                return Some(plan);
             }
         }
         target = (target / 2.0).floor();
     }
-    None
+    plan_at_earliest_fitting_user_turn(entries, boundary, plan_at)
+}
+/// senpi `planAtEarliestFittingUserTurn`: `find_cut_point` keeps the entry that crosses its budget,
+/// so a single oldest turn larger than the whole budget is never dropped by the halving above. A cut
+/// at a user turn is always boundary-safe, and the kept context only shrinks as the cut moves later
+/// (`plan_at` charges it the pinned brief), so the earliest fitting user turn is found by binary
+/// search (senpi#3447). A cut must keep a completed assistant reply: reducing the conversation to
+/// only the request that just failed is no repair (#1873).
+fn plan_at_earliest_fitting_user_turn(
+    entries: &[Value],
+    boundary: usize,
+    plan_at: impl Fn(usize) -> Option<ResumeSlicePlan>,
+) -> Option<ResumeSlicePlan> {
+    let last_completed_reply = entries.iter().rposition(|entry| {
+        message_role(entry) == Some("assistant")
+            && !matches!(
+                entry["message"]["stopReason"].as_str(),
+                Some("error" | "aborted")
+            )
+    })?;
+    let user_turns: Vec<usize> = (boundary + 1..last_completed_reply)
+        .filter(|&index| message_role(&entries[index]) == Some("user"))
+        .collect();
+    let (mut low, mut high) = (0, user_turns.len());
+    let mut best = None;
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match plan_at(user_turns[middle]) {
+            Some(plan) => {
+                best = Some(plan);
+                high = middle;
+            }
+            None => low = middle + 1,
+        }
+    }
+    best
+}
+/// The role of a `message` entry's message; any other entry has none.
+fn message_role(entry: &Value) -> Option<&str> {
+    if entry["type"] != "message" {
+        return None;
+    }
+    entry["message"]["role"].as_str()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maho_core::session_manager::SessionManager;
+
+    fn projection_for(
+        context_window: f64,
+        live_context_tokens: f64,
+    ) -> ModelUsabilityBudgetProjection {
+        ModelUsabilityBudgetProjection {
+            model: "m".into(),
+            context_window,
+            live_context_tokens,
+            system_prompt_tokens: 0.0,
+            active_tool_schema_tokens: 0.0,
+            output_reserve_tokens: 0.0,
+            compaction_reserve_tokens: 0.0,
+            speculation_lead_tokens: 0.0,
+            safety_margin_tokens: 0.0,
+            safety_margin_profile: "test",
+            required_tokens: live_context_tokens,
+            shortfall_tokens: live_context_tokens - context_window,
+            usable: false,
+            admission: crate::model_usability_budget::ModelUsabilityAdmission::Resume,
+            verdict: crate::model_usability_budget::ModelUsabilityVerdict::FitsAfterCompaction,
+            post_compaction_required_tokens: 0.0,
+            compaction_required_tokens: 0.0,
+        }
+    }
+
+    /// Text the estimator counts as `count` tokens; the spaces keep it from reading as a base64 run.
+    fn tokens(count: usize) -> String {
+        "w ".repeat(count * 2)
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"role": "user", "content": text, "timestamp": 1})
+    }
+
+    fn reply(text: &str, stop_reason: &str) -> Value {
+        json!({"role": "assistant", "content": [{"type": "text", "text": text}],
+            "provider": "p", "model": "m", "stopReason": stop_reason, "timestamp": 2})
+    }
+
+    /// The entries an in-memory session records for `messages`, in order.
+    fn recorded(messages: &[Value]) -> Vec<Value> {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        for message in messages {
+            manager.append_message(message.clone());
+        }
+        manager.entries()
+    }
 
     #[test]
     fn carried_summary_trims_ecmascript_whitespace_only() {
@@ -139,7 +231,6 @@ mod tests {
 
     #[test]
     fn the_plan_measures_the_pinned_first_user_message_the_append_projects() {
-        use maho_core::session_manager::SessionManager;
         let mut manager = SessionManager::in_memory("/tmp", None, None);
         // Spaced text: an unbroken run of 512+ base64 characters counts four times over (weightedChars).
         // The brief (1000 tokens) and the dropped reply (3000) leave a 3000-token window only by
@@ -157,25 +248,7 @@ mod tests {
             "provider": "p", "model": "m", "timestamp": 4}),
         );
         let entries = manager.entries();
-        let projection = ModelUsabilityBudgetProjection {
-            model: "m".into(),
-            context_window: 3_000.0,
-            live_context_tokens: 5_700.0,
-            system_prompt_tokens: 0.0,
-            active_tool_schema_tokens: 0.0,
-            output_reserve_tokens: 0.0,
-            compaction_reserve_tokens: 0.0,
-            speculation_lead_tokens: 0.0,
-            safety_margin_tokens: 0.0,
-            safety_margin_profile: "test",
-            required_tokens: 5_700.0,
-            shortfall_tokens: 2_700.0,
-            usable: false,
-            admission: crate::model_usability_budget::ModelUsabilityAdmission::Resume,
-            verdict: crate::model_usability_budget::ModelUsabilityVerdict::FitsAfterCompaction,
-            post_compaction_required_tokens: 0.0,
-            compaction_required_tokens: 0.0,
-        };
+        let projection = projection_for(3_000.0, 5_700.0);
         let plan = plan_resume_slice(&entries, &projection).expect("a slice fits");
         assert_ne!(plan.first_kept_entry_id, first["id"].as_str().expect("id"));
         // The appended slice pins the first user message; the plan's estimate is that context's.
@@ -209,5 +282,70 @@ mod tests {
             .1;
         assert_eq!(bounded.encode_utf16().count(), 8000);
         assert!(bounded.ends_with("\u{fffd}\n[Earlier checkpoint truncated]"));
+    }
+
+    #[test]
+    fn an_oversized_oldest_turn_is_dropped_at_the_earliest_user_turn_that_fits() {
+        // The pinned brief (1000 tokens) and the oldest turn (2400) overflow a 3000-token window
+        // together, and `find_cut_point` keeps the turn that crosses its budget, so halving never
+        // drops that turn: only a cut at a later user turn fits.
+        let entries = recorded(&[
+            user(&tokens(1_000)),
+            user(&tokens(2_400)),
+            reply("ok", "stop"),
+            user(&tokens(50)),
+            reply("ok", "stop"),
+            user(&tokens(50)),
+            reply("done", "stop"),
+        ]);
+        let plan = plan_resume_slice(&entries, &projection_for(3_000.0, 3_503.0))
+            .expect("a later user turn fits beside the brief");
+        // The earliest fitting turn, not the last: the second small turn fits as well.
+        assert_eq!(
+            plan.first_kept_entry_id,
+            entries[3]["id"].as_str().expect("id")
+        );
+        assert_eq!(plan.dropped_entries, 3);
+        assert!(
+            plan.tokens_after > 1_000.0,
+            "the estimate charges the pinned brief"
+        );
+        assert!(plan.tokens_after <= 3_000.0);
+    }
+
+    #[test]
+    fn no_plan_when_no_user_turn_fits_beside_the_pinned_brief() {
+        // Each later turn fits the window alone (2400 tokens) but not beside the 1000-token brief.
+        let entries = recorded(&[
+            user(&tokens(1_000)),
+            user(&tokens(2_400)),
+            reply("ok", "stop"),
+            user(&tokens(2_400)),
+            reply("done", "stop"),
+        ]);
+        assert_eq!(
+            plan_resume_slice(&entries, &projection_for(3_000.0, 5_802.0)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_earliest_turn_fallback_keeps_a_completed_reply() {
+        // The last user turn is the request that just failed. A cut there fits but keeps nothing
+        // else, which repairs nothing, so the slice is refused (#1873).
+        for failed in ["error", "aborted"] {
+            let entries = recorded(&[
+                user(&tokens(1_000)),
+                user(&tokens(2_400)),
+                reply("ok", "stop"),
+                user(&tokens(50)),
+                reply("", failed),
+            ]);
+            assert_eq!(
+                plan_resume_slice(&entries, &projection_for(3_000.0, 3_451.0)),
+                None,
+                "a {failed} reply is no completed reply"
+            );
+        }
     }
 }
