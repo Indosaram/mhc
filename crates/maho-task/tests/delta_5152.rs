@@ -11,9 +11,10 @@ use maho_task::runner::BoxFuture;
 use maho_task::settings::{PARENT_SESSION_ENV, ROOT_SESSION_ENV};
 use maho_task::steering::ACT_ON_RECEIVED;
 use maho_task::{
-    CancelToken, GatewaySteer, ModelChoice, ModelContext, ModelRequest, RunOutcome, RunSpec,
-    SpawnRequest, StateDir, SteerChannel, TaskManager, TaskManagerOptions, TaskRecord, TaskRunner,
-    TaskSettings, TaskStatus, bundled_agents, choose_model,
+    CancelToken, ChildModelScopeEmptyError, ChildModelScopeUnknownError, GatewaySteer, ModelChoice,
+    ModelContext, ModelRequest, RunOutcome, RunSpec, SpawnRequest, StateDir, SteerChannel,
+    TaskManager, TaskManagerOptions, TaskRecord, TaskRunner, TaskSettings, TaskStatus,
+    bundled_agents, choose_model,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -687,6 +688,99 @@ async fn a_child_is_scoped_to_the_listed_models_of_its_session() {
         .expect_err("empty scope resume");
     assert!(error.contains("matches no available model"), "{error}");
     assert!(fx.started.try_recv().is_err(), "no run started");
+}
+
+/// omo #16712: the scope is read when a run starts, so a list a reload narrowed fails a run that
+/// was queued before it, and its child never starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_run_a_reload_left_without_a_scope_fails_before_its_child_starts() {
+    let mut fx = Fixture::with_concurrency(1);
+    // The only slot is held, so the next task waits for it.
+    let blocker = fx
+        .manager
+        .start(request(
+            &fx.root,
+            "Blocker",
+            "hold the slot",
+            ModelChoice::default(),
+        ))
+        .expect("start");
+    assert_eq!(fx.next_start().await.prompt, "hold the slot");
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    let queued = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("launched before the reload");
+    assert_eq!(
+        fx.manager.get(&queued.id).expect("record").status,
+        TaskStatus::Queued
+    );
+    // A reload then lists a provider none of the session's models belongs to.
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["c".to_owned()])));
+    fx.manager
+        .set_available_models_source("P", Arc::new(|| vec!["a/one".to_owned()]));
+    fx.runner.release.add_permits(1);
+    fx.settle(&blocker.id).await;
+    let settled = fx.settle(&queued.id).await;
+    assert_eq!(settled.status, TaskStatus::Failed);
+    let empty = ChildModelScopeEmptyError {
+        allowed_providers: vec!["c".to_owned()],
+    };
+    assert!(
+        settled
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains(&empty.to_string())),
+        "{settled:?}"
+    );
+    assert!(
+        fx.started.try_recv().is_err(),
+        "the queued child never started"
+    );
+}
+
+/// omo #16712: a session with no source of available models cannot be given a child scope, and the
+/// refusal says so instead of blaming the list for matching nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_no_models_source_is_refused_for_that_and_not_for_its_list() {
+    let mut fx = Fixture::new();
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    let allowed = vec!["a".to_owned()];
+    fx.manager
+        .set_allowed_providers_source("P", Arc::new(|| Some(vec!["a".to_owned()])));
+    // No source reports the session's models: they are unknown, not unmatched.
+    let error = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice.clone()))
+        .expect_err("no source");
+    let unknown = ChildModelScopeUnknownError {
+        allowed_providers: allowed.clone(),
+    };
+    assert_eq!(error, unknown.to_string());
+    // A source that reports no model of the list is the list's doing.
+    fx.manager
+        .set_available_models_source("P", Arc::new(|| vec!["b/two".to_owned()]));
+    let error = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice.clone()))
+        .expect_err("empty scope");
+    let empty = ChildModelScopeEmptyError {
+        allowed_providers: allowed,
+    };
+    assert_eq!(error, empty.to_string());
+    // And one that reports a listed model lets the launch through, scoped to it.
+    fx.manager
+        .set_available_models_source("P", Arc::new(|| vec!["a/one".to_owned()]));
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("scoped launch");
+    assert_eq!(
+        fx.next_start().await.scoped_models,
+        Some(vec!["a/one".to_owned()])
+    );
+    assert_eq!(fx.settle(&record.id).await.status, TaskStatus::Completed);
 }
 
 // ------------------------------------------------- designated chain walk (omo #11355, #12182)

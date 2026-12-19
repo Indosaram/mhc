@@ -50,7 +50,8 @@ Options:
   --session-dir <dir>            Directory for session storage and lookup
   --no-session                   Don't save session (ephemeral)
   --name, -n <name>              Set session display name
-  --models <patterns>            Comma-separated model patterns for Ctrl+P cycling
+  --models <patterns>            Comma-separated model patterns that scope the session to those models
+                                 (startup choice, model selectors, Ctrl+P cycling)
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
   --no-tools, -nt                Disable all tools by default (built-in and extension)
   --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
@@ -132,7 +133,7 @@ Examples:
   # Use model with thinking level shorthand
   mhc --model sonnet:high "Solve this complex problem"
 
-  # Limit model cycling to specific models
+  # Scope the session to specific models
   mhc --models claude-sonnet,claude-haiku,gpt-4o
 
   # Limit to a specific provider with glob pattern

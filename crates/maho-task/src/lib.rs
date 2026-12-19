@@ -39,7 +39,9 @@ pub mod usage_hint;
 pub mod warnings;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
-pub use child_model_scope::{ChildModelScopeEmptyError, child_model_scope};
+pub use child_model_scope::{
+    ChildModelScopeEmptyError, ChildModelScopeUnknownError, child_model_scope,
+};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use eval_handles::TaskEvalHandles;
