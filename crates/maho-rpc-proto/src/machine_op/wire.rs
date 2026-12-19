@@ -65,6 +65,11 @@ pub type Args = Map<String, Value>;
 pub struct OpError {
     pub code: String,
     pub message: String,
+    /// The path whose lookup the device's filesystem left unanswered past its answer deadline (senpi#6736).
+    /// `Some` marks the failure as a stall rather than a plain `io_error`. mhc-only: upstream's `OpError` is
+    /// `{ code, message }`, so the key is omitted when absent and a peer that never sends it still decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +108,7 @@ impl OpOutcome {
             error: Some(OpError {
                 code: code.into(),
                 message: message.into(),
+                unanswered_path: None,
             }),
         }
     }
@@ -114,6 +120,7 @@ impl OpOutcome {
             error: Some(OpError {
                 code: code.into(),
                 message: message.into(),
+                unanswered_path: None,
             }),
         }
     }
@@ -125,6 +132,7 @@ impl OpOutcome {
             error: Some(OpError {
                 code: code.into(),
                 message: message.into(),
+                unanswered_path: None,
             }),
         }
     }
@@ -136,6 +144,7 @@ impl OpOutcome {
             error: Some(OpError {
                 code: code.into(),
                 message: message.into(),
+                unanswered_path: None,
             }),
         }
     }
@@ -407,6 +416,40 @@ mod tests {
             parse_machine_op(bad_overlay.as_object().expect("obj")),
             Err("env_overlay must be a map of strings".to_owned())
         );
+    }
+
+    #[test]
+    fn an_unanswered_lookup_keeps_its_path_and_message_across_the_wire() {
+        let message = "/mnt/stalled/a.txt: the filesystem did not answer within 5 s, so the call was abandoned";
+        let mut outcome = OpOutcome::failed("io_error", message);
+        if let Some(error) = outcome.error.as_mut() {
+            error.unanswered_path = Some("/mnt/stalled/a.txt".to_owned());
+        }
+        let encoded = serde_json::to_value(&outcome).expect("encode");
+        assert_eq!(
+            encoded["error"]["unanswered_path"],
+            json!("/mnt/stalled/a.txt")
+        );
+        let decoded: OpOutcome = serde_json::from_value(encoded).expect("decode");
+        assert_eq!(decoded, outcome);
+        let error = decoded.error.expect("error");
+        assert_eq!(error.unanswered_path.as_deref(), Some("/mnt/stalled/a.txt"));
+        assert_eq!(error.message, message);
+    }
+
+    #[test]
+    fn an_old_peers_error_without_unanswered_path_still_decodes() {
+        let old = json!({
+            "state": "failed",
+            "error": { "code": "io_error", "message": "EIO: i/o error" },
+        });
+        let decoded: OpOutcome = serde_json::from_value(old).expect("decode");
+        let error = decoded.error.expect("error");
+        assert_eq!(error.code, "io_error");
+        assert_eq!(error.unanswered_path, None);
+
+        let encoded = serde_json::to_value(OpOutcome::failed("io_error", "EIO")).expect("encode");
+        assert!(encoded["error"].get("unanswered_path").is_none());
     }
 
     #[test]
