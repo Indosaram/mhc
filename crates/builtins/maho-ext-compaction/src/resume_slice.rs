@@ -63,6 +63,10 @@ fn build_slice_summary(entries: &[Value]) -> String {
 /// `token_scale` is senpi's `ResumeSliceInput.tokenScale` (senpi#3447): provider-reported tokens
 /// per estimated token. The projection's live context is in reported tokens, so every per-message
 /// measure is charged at this scale before it is compared with the window; 1 charges the estimate.
+///
+/// Twin: `AgentSession::reduce_for_switch_target` in maho-core, which cannot depend on this crate,
+/// runs this same search inline and is what production calls. The cut targets (`to_estimate`,
+/// `min_target`, the halving walk) and the charged fit must change in both places.
 pub fn plan_resume_slice(
     entries: &[Value],
     projection: &ModelUsabilityBudgetProjection,

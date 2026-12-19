@@ -18041,6 +18041,29 @@ fn session_context_tokens(session: &AgentSession) -> u64 {
     )
 }
 
+fn has_slice(session: &AgentSession) -> bool {
+    session
+        .with_session_manager(|manager| manager.entries())
+        .iter()
+        .any(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
+}
+
+/// A session on a far larger model, a fallback rung with a `window`-token window, and the tokens
+/// the rung leaves a transcript once its fixed overhead is paid.
+fn switch_target_rung(window: u64) -> (AgentSession, Model, u64) {
+    let session = test_session_with_stream_function(false);
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    let mut rung = test_model();
+    rung.id = "fallback-small".to_owned();
+    rung.context_window = window;
+    let (budget, repairable) = session.model_budget(&rung, 0, false).expect("rung budget");
+    assert!(repairable, "a reduction can repair the rung");
+    let keep_budget = window - budget.required_tokens;
+    (session, rung, keep_budget)
+}
+
 /// A session recording a 400-token brief, an oldest turn that alone fills the rung's window, then
 /// `turns`: `find_cut_point` keeps the entry that crosses its budget, so only a cut at a later
 /// user turn can fit (senpi#3447). Returns the rung and the recorded entries.
@@ -18169,12 +18192,6 @@ async fn fallback_reduction_charges_the_reported_ratio_to_the_switch_target() {
         .collect::<Vec<_>>()
     });
     let measured = session_context_tokens(&session);
-    let has_slice = |session: &AgentSession| {
-        session
-            .with_session_manager(|manager| manager.entries())
-            .iter()
-            .any(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
-    };
 
     // A reported figure no larger than the estimate charges the estimate: nothing is reduced.
     assert_eq!(
@@ -18201,6 +18218,140 @@ async fn fallback_reduction_charges_the_reported_ratio_to_the_switch_target() {
         .find(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
         .expect("slice");
     assert_eq!(slice["firstKeptEntryId"], recorded[4]["id"]);
+}
+
+#[tokio::test]
+async fn fallback_reduction_repairs_a_rung_that_carries_no_fit_charge_on_the_estimate() {
+    // senpi#3447: a rung that is not a downswitch carries no fit charge (`live` is 0), but its
+    // transcript is still repaired on the plain estimate, and the guard is still handed that 0.
+    let (session, rung, keep_budget) = switch_target_rung(128_000);
+    session.with_session_manager_mut(|manager| {
+        for message in [
+            json!({"role":"user","content":estimated_tokens_text(keep_budget / 50),"timestamp":0}),
+            reply_message("stop", 1),
+            json!({"role":"user","content":estimated_tokens_text(keep_budget * 3 / 5),"timestamp":2}),
+            reply_message("stop", 3),
+            json!({"role":"user","content":estimated_tokens_text(keep_budget * 3 / 5),"timestamp":4}),
+            reply_message("stop", 5),
+            json!({"role":"user","content":estimated_tokens_text(keep_budget / 20),"timestamp":6}),
+            reply_message("stop", 7),
+        ] {
+            manager.append_message(message);
+        }
+    });
+    assert!(
+        session_context_tokens(&session) > keep_budget,
+        "the estimate alone overflows the rung"
+    );
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, 0)
+        .expect("a reduction on the estimate");
+
+    assert_eq!(reduced, 0, "the guard is handed the 0 the rung was charged");
+    assert!(
+        has_slice(&session),
+        "the transcript was reduced on the plain estimate"
+    );
+    assert!(
+        session_context_tokens(&session) <= keep_budget,
+        "the reduced context fits the rung"
+    );
+    session
+        .assert_model_usable(&rung, reduced)
+        .expect("the rung admits the reduced transcript");
+}
+
+#[tokio::test]
+async fn fallback_reduction_ignores_an_implausible_reported_spike() {
+    // senpi#3447: a reported figure above 8x a large estimate (a Cursor cacheRead spike) is
+    // ignored, as the compaction threshold does. The decision charges the estimate, so the guard
+    // is handed the estimate and a rung the transcript fits is not refused on the spike.
+    let (session, rung, keep_budget) = switch_target_rung(300_000);
+    session.with_session_manager_mut(|manager| {
+        for message in [
+            json!({"role":"user","content":estimated_tokens_text(30_000),"timestamp":0}),
+            reply_message("stop", 1),
+            json!({"role":"user","content":estimated_tokens_text(30_000),"timestamp":2}),
+            reply_message("stop", 3),
+        ] {
+            manager.append_message(message);
+        }
+    });
+    let estimate = session_context_tokens(&session);
+    assert!(
+        (50_000..=keep_budget).contains(&estimate),
+        "a large estimate the rung holds"
+    );
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, estimate * 9)
+        .expect("the spike is ignored");
+
+    assert_eq!(reduced, estimate);
+    session
+        .assert_model_usable(&rung, reduced)
+        .expect("the rung the transcript fits admits it");
+    assert!(!has_slice(&session));
+}
+
+#[tokio::test]
+async fn fallback_reduction_never_charges_a_reported_figure_below_the_estimate() {
+    // senpi#3447: the compaction threshold never reads below the estimate, so neither does the
+    // switch. This transcript cannot be reduced (the only later turn is the failed request), so
+    // the guard is handed the figure the decision charged: handed the lower report, it would admit
+    // a rung the decision found too small.
+    let (session, rung, _) = oversized_oldest_turn_session(vec![
+        reply_message("stop", 2),
+        json!({"role":"user","content":estimated_tokens_text(40),"timestamp":3}),
+        reply_message("error", 4),
+    ]);
+    let estimate = session_context_tokens(&session);
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, estimate / 2)
+        .expect("a refused reduction is not an error");
+
+    assert_eq!(reduced, estimate);
+    assert!(!has_slice(&session));
+    assert!(
+        session.assert_model_usable(&rung, reduced).is_err(),
+        "the estimate does not fit the rung"
+    );
+}
+
+#[tokio::test]
+async fn fallback_reduction_charges_a_summary_only_transcript_at_its_own_estimate() {
+    // senpi#3447: a summary is charged at its own estimate, so a transcript of nothing else takes
+    // no ratio however much the provider reported: the guard is handed the summary's estimate.
+    let (session, rung, keep_budget) = switch_target_rung(128_000);
+    let summary_tokens = keep_budget * 2 / 5;
+    session.with_session_manager_mut(|manager| {
+        manager.append_compaction(
+            &estimated_tokens_text(summary_tokens),
+            "an-earlier-first-kept-entry",
+            0,
+            None,
+            None,
+            Some(false),
+        )
+    });
+    assert_eq!(session_context_tokens(&session), summary_tokens);
+    let reported = summary_tokens * 3;
+    assert!(
+        reported > keep_budget,
+        "the report alone would overflow the rung"
+    );
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, reported)
+        .expect("a summary-only transcript needs no reduction");
+
+    assert_eq!(reduced, summary_tokens);
+    session
+        .assert_model_usable(&rung, reduced)
+        .expect("the summary fits the rung");
+    assert!(!has_slice(&session));
 }
 
 #[tokio::test]

@@ -12729,22 +12729,23 @@ impl AgentSession {
             .await
     }
 
+    /// senpi `_reduceForSwitchTarget` (#1873, #3447): fit a fallback rung by slicing the transcript
+    /// without a provider request. Returns the figure to hand `assert_model_usable`: the measure
+    /// the repair decision charged (the reduced context's when a slice was applied), or 0 for a
+    /// rung that carries no fit charge.
     fn reduce_for_switch_target(&self, model: &Model, live: u64) -> Result<u64, String> {
-        // Not a downswitch: the caller charged no fit (senpi#3447).
-        if live == 0 {
-            return Ok(live);
-        }
         let mut entries = self.with_session_manager(|manager| manager.current_branch());
         let messages = self
             .with_session_manager(|manager| manager.current_context())
             .messages;
-        // senpi `_switchTokenScale` (#3447): the repair decision, the slice and the guard charge
-        // one measure. `live` is provider-reported once the provider has reported, so the
-        // per-message estimate is charged at reported tokens per estimated token, never below 1;
-        // a reported figure implausibly above a large estimate is ignored, as the compaction
+        // senpi `_switchTokenScale` (#3447): on a downswitch the repair decision, the slice and the
+        // guard charge one measure. `live` is provider-reported once the provider has reported, so
+        // the per-message estimate is charged at reported tokens per estimated token, never below
+        // 1; a reported figure implausibly above a large estimate is ignored, as the compaction
         // threshold does. Summaries are charged at their own estimate. Deciding on the raw
         // estimate let a transcript the estimate undercounts skip the reduction and then fail
-        // the guard.
+        // the guard. A rung that is not a downswitch carries no fit charge (`live` is 0): the same
+        // formula charges its plain estimate, which still decides the repair.
         let parts = crate::compaction::resume_slice::context_token_parts(&messages);
         let token_scale = if parts.other_tokens == 0 {
             1.0
@@ -12757,9 +12758,13 @@ impl AgentSession {
         };
         let measured =
             crate::compaction::resume_slice::charge_context_tokens(&messages, token_scale);
+        // Every exit hands the guard the measure the decision charged, so the guard cannot admit
+        // what the decision refused or refuse what it admitted. A rung that carries no fit charge
+        // is still handed its 0 (senpi `charged`).
+        let for_guard = |figure: u64| if live == 0 { 0 } else { figure };
         let (budget, repairable) = self.model_budget(model, measured, false)?;
         if budget.shortfall_tokens == 0 || !repairable {
-            return Ok(live);
+            return Ok(for_guard(measured));
         }
         let overhead = budget.required_tokens.saturating_sub(measured);
         let previous = entries
@@ -12815,9 +12820,11 @@ impl AgentSession {
             branch.pop();
             (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
         };
+        // Twin of `maho_ext_compaction::resume_slice::plan_resume_slice` (maho-core cannot depend
+        // on that crate): the cut targets and the charged fit below change together with it.
         let keep_budget = model.context_window.saturating_sub(overhead);
         if keep_budget < 1_024 {
-            return Ok(live);
+            return Ok(for_guard(measured));
         }
         // The cut targets are per-message estimates, so the budget in charged tokens is converted.
         let to_estimate = |tokens: u64| (tokens as f64 / token_scale).floor() as u64;
@@ -12854,7 +12861,7 @@ impl AgentSession {
             )
         });
         let Some((cut, id, after)) = slice else {
-            return Ok(live);
+            return Ok(for_guard(measured));
         };
         let id = id.as_str();
         // The restored context this slice replaces names the reply language (omo#11527).
@@ -12879,7 +12886,7 @@ impl AgentSession {
         self.state().message_revision += 1;
         self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
             dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-        Ok(after)
+        Ok(for_guard(after))
     }
 
     /// senpi `_recordRejectedModelChange` (#1526): persist the refusal, then emit it.
