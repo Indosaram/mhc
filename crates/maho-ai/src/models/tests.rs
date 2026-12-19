@@ -256,7 +256,7 @@ fn thinking_levels_match_senpi() {
     );
     assert_eq!(clamp_thinking_level(&astra, L::Minimal), L::Low);
     assert_eq!(clamp_thinking_level(&astra, L::Off), L::Low);
-    let gpt4 = builtin("openai", "gpt-4");
+    let gpt4 = builtin("openai", "gpt-4.1");
     assert_eq!(get_supported_thinking_levels(&gpt4), vec![L::Off]);
     assert_eq!(clamp_thinking_level(&gpt4, L::High), L::Off);
     assert!(supports_xhigh(&opus) && supports_max(&opus));

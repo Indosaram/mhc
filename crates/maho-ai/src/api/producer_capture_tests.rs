@@ -175,8 +175,8 @@ pub(super) async fn process_frames(
     let response = reqwest::get(&server.origin)
         .await
         .expect("fixture response");
-    let model = crate::models_generated::get_builtin_model("openai", "gpt-5")
-        .expect("gpt-5")
+    let model = crate::models_generated::get_builtin_model("openai", "gpt-5.2")
+        .expect("gpt-5.2")
         .clone();
     tokio::time::timeout(
         DEADLINE,

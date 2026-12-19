@@ -135,7 +135,9 @@ async fn infers_the_gpt_6_astra_ladder_for_map_less_custom_models() {
 
 #[tokio::test]
 async fn uses_deep_seek_s_two_tier_ladder_on_alibaba_token_plan() {
-    let deepseek = catalog_model("alibaba-token-plan", "deepseek-v3.2");
+    // deepseek-v3.2 left the catalog; use DeepSeek V4 Pro without its catalog ladder.
+    let mut deepseek = catalog_model("alibaba-token-plan", "deepseek-v4-pro");
+    deepseek.thinking_level_map = None;
 
     let payload = capture_payload(&deepseek, Some(ThinkingLevel::Minimal)).await;
 
@@ -148,7 +150,9 @@ async fn uses_deep_seek_s_two_tier_ladder_on_alibaba_token_plan() {
 
 #[tokio::test]
 async fn uses_deep_seek_s_max_tier_on_alibaba_token_plan() {
-    let deepseek = catalog_model("alibaba-token-plan", "deepseek-v3.2");
+    // deepseek-v3.2 left the catalog; use DeepSeek V4 Pro without its catalog ladder.
+    let mut deepseek = catalog_model("alibaba-token-plan", "deepseek-v4-pro");
+    deepseek.thinking_level_map = None;
 
     let payload = capture_payload(&deepseek, Some(ThinkingLevel::Xhigh)).await;
 
@@ -172,7 +176,7 @@ async fn uses_openrouter_deep_seek_s_high_only_ladder() {
 
 #[tokio::test]
 async fn uses_openrouter_mi_mo_s_minimal_to_low_mapping() {
-    let mimo = catalog_model("openrouter", "xiaomi/mimo-v2.5");
+    let mimo = catalog_model("openrouter", "xiaomi/mimo-v2.6-flash");
 
     let payload = capture_payload(&mimo, Some(ThinkingLevel::Minimal)).await;
 

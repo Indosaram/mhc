@@ -90,7 +90,7 @@ pub(crate) mod tests {
 
     pub(crate) fn model(provider: &str, id: &str) -> Model {
         let mut model =
-            maho_ai::models_generated::get_builtin_model("anthropic", "claude-sonnet-4-5")
+            maho_ai::models_generated::get_builtin_model("anthropic", "claude-opus-4-5")
                 .expect("builtin anthropic model")
                 .clone();
         model.provider = provider.to_owned();

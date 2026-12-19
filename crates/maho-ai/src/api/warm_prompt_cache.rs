@@ -314,10 +314,9 @@ mod tests {
             .resolve("api.anthropic.com", address)
             .build()
             .expect("client");
-        let mut model =
-            crate::models_generated::get_builtin_model("anthropic", "claude-sonnet-4-5")
-                .expect("model")
-                .clone();
+        let mut model = crate::models_generated::get_builtin_model("anthropic", "claude-opus-4-5")
+            .expect("model")
+            .clone();
         model.base_url = "http://api.anthropic.com".into();
         let mut options = StreamOptions::default();
         options.request.api_key = Some("test-key".into());

@@ -363,7 +363,7 @@ mod tests {
 
     fn test_model() -> Model {
         let mut model =
-            maho_ai::models_generated::get_builtin_model("anthropic", "claude-sonnet-4-5")
+            maho_ai::models_generated::get_builtin_model("anthropic", "claude-opus-4-5")
                 .expect("builtin anthropic model")
                 .clone();
         model.cache_retention = Some(CacheRetention::Long);

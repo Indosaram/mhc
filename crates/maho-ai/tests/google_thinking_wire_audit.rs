@@ -148,7 +148,10 @@ async fn google_generative_ai_clamps_unsupported_xhigh_down_to_the_high_budget_f
 #[tokio::test]
 async fn google_vertex_explicit_runtime_off_disables_thinking_via_thinking_budget_0_for_gemini_2_5()
 {
-    let model = builtin_model("google-vertex", "gemini-2.5-flash");
+    // Vertex no longer lists Gemini 2.5; reuse a Vertex row under the 2.5 Flash id (senpi google-thinking-disable.test.ts).
+    let mut model = builtin_model("google-vertex", "gemini-3-flash-preview");
+    model.id = "gemini-2.5-flash".into();
+    model.name = "Gemini 2.5 Flash".into();
     let payload = capture_vertex_payload(&model, None).await;
     assert_eq!(thinking_config(&payload), json!({ "thinkingBudget": 0 }));
 }

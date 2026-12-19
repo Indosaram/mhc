@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn inherits_max_from_exact_builtin_id_when_discovery_has_no_map() {
-        let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash").clone();
+        let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash-0731").clone();
         model.provider = "custom-provider".into();
         model.api = "custom-api".into();
         model.thinking_level_map = None;
@@ -59,12 +59,12 @@ mod tests {
     #[test]
     fn does_not_inherit_max_for_nonexact_ids_or_disabled_reasoning() {
         for (id, reasoning) in [
-            ("custom/deepseek-v4-flash", true),
-            ("deepseek-v4-flash-custom", true),
-            ("DEEPSEEK-V4-FLASH", true),
-            ("deepseek-v4-flash", false),
+            ("custom/deepseek-v4-flash-0731", true),
+            ("deepseek-v4-flash-0731-custom", true),
+            ("DEEPSEEK-V4-FLASH-0731", true),
+            ("deepseek-v4-flash-0731", false),
         ] {
-            let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash").clone();
+            let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash-0731").clone();
             model.id = id.into();
             model.reasoning = reasoning;
             model.thinking_level_map = None;
@@ -79,7 +79,7 @@ mod tests {
             ThinkingLevelMap::new(),
             [(ModelThinkingLevel::Max, None)].into_iter().collect(),
         ] {
-            let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash").clone();
+            let mut model = model_in("alibaba-token-plan", "deepseek-v4-flash-0731").clone();
             model.thinking_level_map = Some(map);
             let supported = crate::models::supports_max(&model);
             assert!(!supported);
