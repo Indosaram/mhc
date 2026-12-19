@@ -510,21 +510,26 @@ pub fn session_entry_to_context_messages(entry: &Value) -> Vec<Value> {
                     .unwrap_or_default(),
             )]
         }
-        "compaction" => vec![create_compaction_summary_message(
-            entry
-                .get("summary")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry
-                .get("tokensBefore")
-                .and_then(Value::as_i64)
-                .unwrap_or(0),
-            entry
-                .get("timestamp")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-            entry.get("details").cloned(),
-        )],
+        // A compaction projects its pinned first user message (oh-my-openagent#9570), then its summary.
+        "compaction" => crate::session_brief::SessionBrief::of_compaction(entry)
+            .map(|brief| brief.message)
+            .into_iter()
+            .chain(std::iter::once(create_compaction_summary_message(
+                entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry
+                    .get("tokensBefore")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+                entry
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                entry.get("details").cloned(),
+            )))
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -546,7 +551,7 @@ pub fn build_context_entries(entries: &[Value], leaf_id: Option<&str>) -> Vec<Va
 }
 
 // PERF-DIVERGENCE(senpi session-manager.ts): upstream selects compaction-aware entries from shared object references; this borrows from the path instead of cloning each selected entry. Same entries, same order.
-fn context_entry_refs(path: Vec<&Value>) -> Vec<&Value> {
+pub(crate) fn context_entry_refs(path: Vec<&Value>) -> Vec<&Value> {
     let mut compaction: Option<&Value> = None;
     for entry in path.iter().copied() {
         if entry_type(entry) == "compaction" {
@@ -3060,6 +3065,7 @@ impl SessionManager {
         usage: Option<Value>,
         from_hook: Option<bool>,
     ) -> Value {
+        let first_user_message = self.brief_before_kept_window(first_kept_entry_id);
         let mut entry = self.base_entry("compaction");
         entry.insert("summary".to_owned(), Value::from(summary));
         entry.insert(
@@ -3076,10 +3082,36 @@ impl SessionManager {
         if let Some(from_hook) = from_hook {
             entry.insert("fromHook".to_owned(), Value::from(from_hook));
         }
+        if let Some(first_user_message) = first_user_message {
+            entry.insert("firstUserMessage".to_owned(), first_user_message.to_value());
+        }
         let entry = Value::Object(entry);
         self.append_entry(entry.clone());
         self.trim_mirror_after_compaction(&entry);
         entry
+    }
+
+    /// senpi `_briefBeforeKeptWindow`: the brief a compaction keeping `first_kept_entry_id` onward
+    /// must pin (oh-my-openagent#9570): the one an earlier compaction pinned, or the first user
+    /// message when the new kept window starts after it. The projection decides eligibility; the
+    /// pin is materialized from the resident store, so it is stored with its full text.
+    fn brief_before_kept_window(
+        &self,
+        first_kept_entry_id: &str,
+    ) -> Option<crate::session_brief::SessionBrief> {
+        let path = self.resident_path_refs(Some(self.leaf_id.as_deref().unwrap_or_default()));
+        let located = crate::session_brief::brief_before_kept_window(&path, first_kept_entry_id)?;
+        let holder = self
+            .materialize_refs(std::iter::once(located.holder))
+            .pop()?;
+        if located.holder_is_message() {
+            Some(crate::session_brief::SessionBrief {
+                entry_id: located.brief.entry_id,
+                message: holder.get("message")?.clone(),
+            })
+        } else {
+            crate::session_brief::SessionBrief::of_compaction(&holder)
+        }
     }
 
     fn trim_mirror_after_compaction(&mut self, compaction: &Value) {
@@ -6574,6 +6606,67 @@ mod tests {
     }
 
     #[test]
+    fn compaction_keeps_the_first_user_message_verbatim_across_chained_compactions() {
+        let brief = "원래 요청: 이 버그를 고쳐줘";
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        let root =
+            manager.append_message(json!({ "role": "user", "content": brief, "timestamp": 1 }));
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "second", "timestamp": 2 }));
+        let first = manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(first["firstUserMessage"]["entryId"], root["id"]);
+        assert_eq!(first["firstUserMessage"]["message"]["content"], brief);
+        manager.append_message(
+            json!({ "role": "assistant", "content": [], "provider": "p", "model": "m" }),
+        );
+        let later =
+            manager.append_message(json!({ "role": "user", "content": "third", "timestamp": 3 }));
+        let second = manager.append_compaction(
+            "digest 2",
+            later["id"].as_str().expect("later"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(second["firstUserMessage"], first["firstUserMessage"]);
+        let context = manager.current_context();
+        let user_texts: Vec<&Value> = context
+            .messages
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .map(|message| &message["content"])
+            .collect();
+        assert_eq!(user_texts, vec![&json!(brief), &json!("third")]);
+        assert_eq!(context.messages[1]["role"], "compactionSummary");
+        assert_eq!(context.messages[1]["summary"], "digest 2");
+        assert_eq!(context.entry_ids[0], second["id"].as_str().expect("id"));
+
+        let mut unpinned = SessionManager::in_memory("/tmp", None, None);
+        let only =
+            unpinned.append_message(json!({ "role": "user", "content": brief, "timestamp": 1 }));
+        let entry = unpinned.append_compaction(
+            "digest",
+            only["id"].as_str().expect("id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        assert!(entry.get("firstUserMessage").is_none());
+    }
+
+    #[test]
     fn build_session_context_stamps_each_message_with_its_entry_id() {
         let entries = vec![
             json!({ "type": "message", "id": "a", "parentId": null, "timestamp": "t1", "message": { "role": "user", "content": "one" } }),
@@ -7735,7 +7828,9 @@ mod tests {
             "old"
         );
         let context = manager.build_context(after["id"].as_str());
-        assert_eq!(context.messages.len(), 3);
+        // The compaction pins the first user message ahead of its summary (oh-my-openagent#9570).
+        assert_eq!(context.messages.len(), 4);
+        assert_eq!(context.messages[0]["content"], "old");
         assert_eq!(context.thinking_level, "high");
         manager
             .set_leaf(Some(&first_id))

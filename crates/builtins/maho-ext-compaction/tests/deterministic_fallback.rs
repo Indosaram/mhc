@@ -78,6 +78,50 @@ fn checkpoint_retains_prepared_safe_suffix_through_real_session_reconstruction()
 }
 
 #[test]
+fn the_checkpoint_charges_the_pinned_first_user_message_it_does_not_retain() {
+    use maho_core::compaction::{
+        compaction::{estimate_tokens, prepare_compaction},
+        settings::default_compaction_settings,
+    };
+    use serde_json::json;
+    let estimated = |brief: &str| {
+        let entries = [
+            json!({"type":"message","id":"old","parentId":null,"timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":brief,"timestamp":0}}),
+            json!({"type":"message","id":"keep","parentId":"old","timestamp":"1970-01-01T00:00:00.000Z","message":{"role":"user","content":"continue task","timestamp":0}}),
+        ];
+        let mut settings = default_compaction_settings();
+        settings.keep_recent_tokens = 10;
+        let mut preparation = prepare_compaction(&entries, &settings, true, false).unwrap();
+        preparation.first_kept_entry_id = "keep".into();
+        let mut diagnostics = DeterministicFallbackDiagnostic::default();
+        let result = create_required_compaction_fallback(
+            &preparation,
+            1,
+            RequiredCompactionFallbackFailure::SummarizationTimeout,
+            RecoveryMetadata::default(),
+            &entries,
+            &mut diagnostics,
+        );
+        assert!(result.is_none());
+        let prepared = &diagnostics.candidate_rejections[0];
+        assert_eq!(prepared["firstKeptEntryId"], "keep");
+        assert_eq!(
+            prepared["rejectionReason"],
+            "retained-token-budget-exceeded"
+        );
+        prepared["estimatedTokens"].as_u64().unwrap()
+    };
+    // Only the first user message differs, and the "keep" suffix does not retain it, so the
+    // checkpoint's estimate grows by exactly the brief the appended compaction pins.
+    let long = "old ".repeat(2000);
+    assert_eq!(
+        estimated(&long) - estimated("old"),
+        estimate_tokens(&json!({"role":"user","content":long}))
+            - estimate_tokens(&json!({"role":"user","content":"old"}))
+    );
+}
+
+#[test]
 fn missing_boundary_rejects_without_touching_transcript() {
     use maho_core::compaction::{
         compaction::prepare_compaction, settings::default_compaction_settings,

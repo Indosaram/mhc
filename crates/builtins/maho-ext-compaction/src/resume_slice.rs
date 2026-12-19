@@ -89,7 +89,12 @@ pub fn plan_resume_slice(
                 .filter(|id| !id.is_empty())
             {
                 let mut preview = entries.to_vec();
-                preview.push(json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false}));
+                let mut entry = json!({"type":"compaction","id":PREVIEW_ENTRY_ID,"parentId":entries.last().and_then(|e|e.get("id")),"timestamp":"1970-01-01T00:00:00.000Z","summary":summary,"firstKeptEntryId":id,"tokensBefore":projection.live_context_tokens,"fromHook":false});
+                // The appended slice pins the session's first user message (oh-my-openagent#9570), so its preview counts it.
+                if let Some(brief) = maho_core::session_brief::pinned_brief_field(entries, id) {
+                    entry["firstUserMessage"] = brief;
+                }
+                preview.push(entry);
                 let after = build_session_context(&preview, Some(PREVIEW_ENTRY_ID))
                     .messages
                     .iter()
