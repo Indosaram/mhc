@@ -415,7 +415,10 @@ async fn registered_hook_tracks_dynamic_injection_across_session_transitions() {
     }
 }
 
-async fn apply_patch_hook_result(input: serde_json::Value) -> EventResult {
+async fn apply_patch_hook_result(
+    input: serde_json::Value,
+    details: Option<serde_json::Value>,
+) -> EventResult {
     let root = tempfile::tempdir().expect("project");
     std::fs::write(root.path().join("Cargo.toml"), "").expect("marker");
     std::fs::create_dir_all(root.path().join(".omo/rules")).expect("rules");
@@ -451,7 +454,7 @@ async fn apply_patch_hook_result(input: serde_json::Value) -> EventResult {
         tool_call_id: "call".into(),
         input,
         content: Vec::new(),
-        details: None,
+        details,
         is_error: false,
         usage: None,
     });
@@ -481,7 +484,7 @@ fn injected_text(result: EventResult) -> String {
 async fn apply_patch_update_injects_matching_path_rule() {
     let result = apply_patch_hook_result(serde_json::json!({
         "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-fn main() {}\n+fn main() { }\n*** End Patch"
-    }))
+    }), None)
     .await;
     let text = injected_text(result);
     assert!(text.contains("fixture rust rule"), "{text}");
@@ -492,7 +495,7 @@ async fn apply_patch_update_injects_matching_path_rule() {
 async fn apply_patch_multi_file_patch_injects_rules_for_every_target() {
     let result = apply_patch_hook_result(serde_json::json!({
         "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-a\n+b\n*** Add File: docs/guide.md\n+# guide\n*** End Patch"
-    }))
+    }), None)
     .await;
     let text = injected_text(result);
     assert!(text.contains("fixture rust rule"), "{text}");
@@ -500,8 +503,34 @@ async fn apply_patch_multi_file_patch_injects_rules_for_every_target() {
 }
 
 #[tokio::test]
+async fn partial_apply_patch_injects_rules_only_for_applied_files() {
+    let result = apply_patch_hook_result(
+        serde_json::json!({
+            "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-a\n+b\n*** Update File: docs/guide.md\n@@\n-x\n+y\n*** End Patch"
+        }),
+        Some(serde_json::json!({
+            "result": {
+                "appliedFiles": ["sample.rs"],
+                "failures": [{
+                    "operationIndex": 1,
+                    "filePath": "docs/guide.md",
+                    "operation": "update",
+                    "message": "context not found"
+                }],
+                "hasPartialSuccess": true
+            }
+        })),
+    )
+    .await;
+    let text = injected_text(result);
+    assert!(text.contains("fixture rust rule"), "{text}");
+    assert!(!text.contains("fixture docs rule"), "{text}");
+}
+
+#[tokio::test]
 async fn malformed_apply_patch_injects_nothing() {
-    let result = apply_patch_hook_result(serde_json::json!({"input": "no headers here"})).await;
+    let result =
+        apply_patch_hook_result(serde_json::json!({"input": "no headers here"}), None).await;
     assert!(matches!(result, EventResult::None));
 }
 

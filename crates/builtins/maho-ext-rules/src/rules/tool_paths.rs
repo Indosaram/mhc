@@ -10,7 +10,10 @@ pub fn extract_tool_paths(event: &ToolResultEvent, cwd: &Path) -> Vec<PathBuf> {
     }
     if super::constants::PATCH_TOOLS.contains(&event.tool_name.as_str()) {
         let mut paths = Vec::new();
-        for path in super::apply_patch_paths::get_apply_patch_target_paths(&event.input) {
+        for path in super::apply_patch_paths::get_apply_patch_target_paths(
+            event.details.as_ref(),
+            &event.input,
+        ) {
             let resolved = resolve(&path, cwd);
             if !paths.contains(&resolved) {
                 paths.push(resolved);

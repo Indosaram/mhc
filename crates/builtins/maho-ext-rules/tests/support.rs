@@ -174,3 +174,26 @@ fn malformed_apply_patch_input_has_no_paths() {
         );
     }
 }
+#[test]
+fn apply_patch_result_files_win_over_headers_and_skip_deletes() {
+    let mut event = apply_patch_event(serde_json::json!({
+        "input": "*** Begin Patch\n*** Add File: header-only.rs\n+x\n*** End Patch"
+    }));
+    event.details = Some(serde_json::json!({"result": {
+        "appliedFiles": ["kept.rs", "gone.rs", "moved/dest.rs"],
+        "details": {"appliedOperations": [
+            {"operationIndex": 0, "preview": {"filePath": "kept.rs", "operation": "update"}},
+            {"operationIndex": 1, "preview": {"filePath": "gone.rs", "operation": "delete"}},
+            {"operationIndex": 2, "preview": {"filePath": "src.rs", "movePath": "moved/dest.rs", "operation": "update"}}
+        ]}
+    }}));
+    assert_eq!(
+        extract_tool_paths(&event, std::path::Path::new("/workspace")),
+        vec![
+            std::path::PathBuf::from("/workspace/kept.rs"),
+            std::path::PathBuf::from("/workspace/moved/dest.rs"),
+        ]
+    );
+    event.details = Some(serde_json::json!({"result": {"appliedFiles": []}}));
+    assert!(extract_tool_paths(&event, std::path::Path::new("/workspace")).is_empty());
+}
