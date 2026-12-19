@@ -509,3 +509,27 @@ async fn an_unknown_permission_preset_is_reported_and_refuses_every_call() {
     let reason = block_reason(result).expect("the read is refused");
     assert!(reason.contains("readonly"), "{reason}");
 }
+
+#[tokio::test]
+async fn a_settings_file_that_does_not_parse_refuses_every_call() {
+    let project = tempfile::tempdir().expect("project");
+    // Given a settings file whose deny rule sits in JSON that does not parse (senpi#6556).
+    let settings_dir = project.path().join(".omo");
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
+    std::fs::write(
+        settings_dir.join("settings.json"),
+        r#"{"permission": {"bash": "deny"},,}"#,
+    )
+    .expect("settings file");
+    let (api, ui, ctx) = start_with_flags(project.path(), &[]).await;
+    // Then session_start reported the failure as an error naming the file.
+    let notices = ui.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (text, kind) = &notices[0];
+    assert_eq!(*kind, NotificationType::Error);
+    assert!(text.contains("settings.json"), "{text}");
+    // And no call runs: before the fix the file read as empty and the default full-access allowed this read.
+    let result = tool_call(&api, &ctx, "read", json!({"path": "notes.txt"})).await;
+    let reason = block_reason(result).expect("the read is refused");
+    assert!(reason.contains("settings.json"), "{reason}");
+}

@@ -2,13 +2,41 @@ use crate::{
     types::{Action, PermissionConfig, PermissionPresetName, PermissionValue, Rule, Ruleset},
     wildcard,
 };
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, ops::Range, path::PathBuf};
 
 pub const EDIT_TOOLS: [&str; 4] = ["edit", "write", "apply_patch", "multiedit"];
 pub const DEFAULT_PERMISSION_PRESET: PermissionPresetName = PermissionPresetName::FullAccess;
 pub const ACCEPT_EDITS_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_accept_edits";
 pub const AUTO_PERMISSION_PRESET_CAPABILITY: &str = "permission_preset_auto";
 
+/// The presets each preset contains: every call the listed preset runs without a prompt, the key preset runs without one
+/// too (senpi#8324). This is a partial order, not a ranking: `auto` approves allowlisted read-only shell commands that
+/// `accept-edits` asks for, and asks for credential-path reads that `read-only` allows. mhc's `guarded` (full-access
+/// with external directories and credential files asking) contains `workspace` and everything `workspace` contains.
+fn presets_within(bound: PermissionPresetName) -> &'static [PermissionPresetName] {
+    use PermissionPresetName::{AcceptEdits, Ask, Auto, FullAccess, Guarded, ReadOnly, Workspace};
+    match bound {
+        FullAccess => &[
+            FullAccess,
+            Guarded,
+            Workspace,
+            AcceptEdits,
+            Auto,
+            ReadOnly,
+            Ask,
+        ],
+        Guarded => &[Guarded, Workspace, AcceptEdits, Auto, ReadOnly, Ask],
+        Workspace => &[Workspace, AcceptEdits, Auto, ReadOnly, Ask],
+        AcceptEdits => &[AcceptEdits, ReadOnly, Ask],
+        Auto => &[Auto, Ask],
+        ReadOnly => &[ReadOnly, Ask],
+        Ask => &[Ask],
+    }
+}
+/// True when `preset` runs nothing without a prompt that `bound` would prompt for.
+pub fn preset_within(preset: PermissionPresetName, bound: PermissionPresetName) -> bool {
+    presets_within(bound).contains(&preset)
+}
 pub fn expand(path: &str, home: &str) -> String {
     if path == "~" {
         return home.into();
@@ -132,6 +160,41 @@ pub fn rules_for_preset_in(preset: PermissionPresetName, context: &PresetContext
         }
     }
 }
+/// deny > ask > allow.
+pub fn restrictiveness(action: Action) -> u8 {
+    match action {
+        Action::Allow => 0,
+        Action::Ask => 1,
+        Action::Deny => 2,
+    }
+}
+/// senpi `lastMatchNarrowed` (senpi#8333): last match wins over `ruleset`, except that the rules in `narrow_only` (an
+/// untrusted project's own rules) take effect only where they are stricter than what the rules before them decide (or
+/// where none of them matched); the rules after them (the CLI's) still override them. `decide` returns the rule of the
+/// given rules that decides, `None` when none matches. senpi marks the rules themselves; here they are one index range.
+pub fn last_match_narrowed(
+    ruleset: &[Rule],
+    narrow_only: &Range<usize>,
+    decide: &dyn Fn(&[Rule]) -> Option<Rule>,
+) -> Option<Rule> {
+    if narrow_only.is_empty() {
+        return decide(ruleset);
+    }
+    let later = decide(&ruleset[narrow_only.end..]);
+    if later.is_some() {
+        return later;
+    }
+    let earlier = decide(&ruleset[..narrow_only.start]);
+    let Some(project) = decide(&ruleset[narrow_only.clone()]) else {
+        return earlier;
+    };
+    match earlier {
+        Some(earlier) if restrictiveness(project.action) <= restrictiveness(earlier.action) => {
+            Some(earlier)
+        }
+        _ => Some(project),
+    }
+}
 pub fn merge(rulesets: &[&[Rule]]) -> Ruleset {
     rulesets
         .iter()
@@ -139,6 +202,15 @@ pub fn merge(rulesets: &[&[Rule]]) -> Ruleset {
         .collect()
 }
 pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
+    disabled_narrowed(tools, ruleset, &(0..0))
+}
+/// [`disabled`] over a ruleset whose `narrow_only` rules may only narrow (senpi#8333): an untrusted project's `ask`
+/// does not re-enable a tool the person's own `deny` disabled.
+pub fn disabled_narrowed(
+    tools: &[String],
+    ruleset: &[Rule],
+    narrow_only: &Range<usize>,
+) -> BTreeSet<String> {
     tools
         .iter()
         .filter(|tool| {
@@ -147,11 +219,14 @@ pub fn disabled(tools: &[String], ruleset: &[Rule]) -> BTreeSet<String> {
             } else {
                 tool.as_str()
             };
-            ruleset
-                .iter()
-                .rev()
-                .find(|rule| wildcard::matches(permission, &rule.permission))
-                .is_some_and(|rule| rule.pattern == "*" && rule.action == Action::Deny)
+            last_match_narrowed(ruleset, narrow_only, &|rules| {
+                rules
+                    .iter()
+                    .rev()
+                    .find(|rule| wildcard::matches(permission, &rule.permission))
+                    .cloned()
+            })
+            .is_some_and(|rule| rule.pattern == "*" && rule.action == Action::Deny)
         })
         .cloned()
         .collect()
