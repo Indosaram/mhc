@@ -98,6 +98,66 @@ async fn allowed_tools_refusal_retries_once_and_caches_only_accepted_restriction
     );
 }
 
+// senpi#1836: reasoning issued to another caller is dropped and the request sent again.
+#[tokio::test]
+async fn unissued_reasoning_is_dropped_resent_and_skipped_for_the_rest_of_the_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let address = listener.local_addr().expect("address");
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let requests = captured.clone();
+    let router = axum::Router::new().fallback(axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+        let requests = requests.clone();
+        async move {
+            requests.lock().expect("requests").push(payload.clone());
+            let replays_reasoning = payload["input"]
+                .as_array()
+                .is_some_and(|input| input.iter().any(|item| item["type"] == "reasoning"));
+            if replays_reasoning {
+                axum::http::Response::builder().status(400).body(axum::body::Body::from("{\"error\":{\"message\":\"The reasoning encrypted_content was not issued to this caller.\",\"type\":\"invalid_request_error\"}}")).expect("refusal")
+            } else {
+                axum::http::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resent\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}}\n\n")).expect("accepted")
+            }
+        }
+    }));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("server");
+    });
+    let mut target = model("openai-responses", "openai", "unissued-reasoning-test");
+    target.base_url = format!("http://{address}/v1");
+    let session = "unissued-reasoning-stream-session";
+    let mut options = StreamOptions::default();
+    options.request.api_key = Some("test-key".into());
+    options.request.max_retries = Some(0);
+    options.session_id = Some(session.into());
+    options.request.on_payload = Some(Arc::new(|payload, _, _| {
+        let mut payload = payload.clone();
+        payload["input"] = json!([
+            {"type":"reasoning","id":"rs_foreign","encrypted_content":"sealed","summary":[]},
+            {"role":"user","content":"go on"}
+        ]);
+        Some(payload)
+    }));
+    for _ in 0..2 {
+        let result = with_timeout(
+            3,
+            openai_responses::stream(&target, &Context::default(), Some(options.clone())).result(),
+        )
+        .await
+        .expect("result");
+        assert_eq!(result.stop_reason, StopReason::Stop);
+    }
+    server.abort();
+    maho_ai::session_resources::cleanup_session_resources(Some(session)).expect("cleanup");
+    let requests = captured.lock().expect("requests");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["input"][0]["id"], "rs_foreign");
+    for request in &requests[1..] {
+        let input = request["input"].as_array().expect("input");
+        assert!(input.iter().all(|item| item["type"] != "reasoning"));
+        assert_eq!(input.len(), 1);
+    }
+}
+
 fn allowed(providers: &[&str]) -> BTreeSet<String> {
     providers
         .iter()

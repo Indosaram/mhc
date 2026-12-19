@@ -2085,6 +2085,7 @@ fn build_params(
         params.insert("fallbacks".into(), mapped);
     }
 
+    crate::api::anthropic_cache_breakpoints::cap_cache_breakpoints(&mut params);
     Ok(params)
 }
 
@@ -3832,8 +3833,23 @@ async fn run_stream(
                 details: retry_failure_details(&failure),
             },
         );
+        let error_headers = error.headers();
+        let header_lookup = |name: &str| {
+            error_headers
+                .and_then(|headers| headers.get(name))
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
         state.output.provider_diagnostic =
-            crate::utils::event_stream::StreamError::diagnostic_from_status(error.status());
+            crate::utils::provider_diagnostic_sources::anthropic_provider_diagnostic_from_error(
+                error.status(),
+                match &error {
+                    AnthropicStreamError::Http { parsed_body, .. } => parsed_body.as_deref(),
+                    _ => None,
+                },
+                error_headers.map(|_| &header_lookup as &dyn Fn(&str) -> Option<String>),
+                now_ms(),
+            );
         let error_message =
             crate::utils::github_copilot_tool_limit::format_github_copilot_tool_limit_error(
                 &state.output,

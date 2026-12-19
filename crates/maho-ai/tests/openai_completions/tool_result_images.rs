@@ -17,6 +17,8 @@ fn tool_result_images_compat() -> ResolvedOpenAICompletionsCompat {
         supports_forced_tool_choice: None,
         supports_store: true,
         supports_developer_role: true,
+        omit_empty_tools: false,
+        supports_sampling_params: true,
         supports_reasoning_effort: true,
         supports_usage_in_streaming: true,
         supports_finish_reason: true,

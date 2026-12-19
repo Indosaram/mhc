@@ -32,6 +32,7 @@ use crate::api::openai_responses_shared::{
 use crate::api::openai_responses_siwc::{
     shape_request as shape_siwc_request, unsupported_parameter,
 };
+use crate::api::openai_responses_unissued_reasoning::UnissuedReasoningReplay;
 use crate::api::simple_options::{
     OPENAI_RESPONSES_RESERVED_BODY_KEYS, apply_extra_body, build_base_options, clamp_max_for_openai,
 };
@@ -2114,6 +2115,15 @@ async fn drive(
             )
         });
     github_copilot_tool_limit::record_github_copilot_tool_limit(output, omitted);
+    let reasoning_replay = Arc::new(Mutex::new(UnissuedReasoningReplay::new(
+        &model.base_url,
+        &model.id,
+        options.session_id.as_deref(),
+    )));
+    params = reasoning_replay
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .strip(params);
     if siwc {
         shape_siwc_request(&mut params);
     }
@@ -2240,6 +2250,7 @@ async fn drive(
         let retried = request_retried.clone();
         let target = forced_target.clone();
         let provenance = request_provenance.clone();
+        let reasoning_replay = reasoning_replay.clone();
         async move {
             loop {
                 *provenance
@@ -2330,6 +2341,17 @@ async fn drive(
                     retried.store(true, Ordering::SeqCst);
                     continue;
                 }
+                        // senpi#1836: reasoning issued to another caller is dropped from the request and the request sent again.
+                        {
+                            let mut replay = reasoning_replay
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            if replay.learn_from(failure.status, &failure.message, &sent_params) {
+                                *params.lock().unwrap_or_else(|poison| poison.into_inner()) =
+                                    replay.strip(sent_params);
+                                continue;
+                            }
+                        }
                         if before_content {
                             return Err(responses_stream_error(failure.message, &provenance));
                         }

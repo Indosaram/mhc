@@ -1802,6 +1802,15 @@ pub struct OpenAICompletionsCompat {
     pub supports_store: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_developer_role: Option<bool>,
+    /// Omit `tools` entirely instead of sending `tools: []` for a tool-free request whose history
+    /// holds tool calls; several OpenAI-compatible endpoints reject the empty array with a 400.
+    /// Default: omit except for api.openai.com and Anthropic-backed models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omit_empty_tools: Option<bool>,
+    /// Whether the model accepts `temperature`, `top_p` and `top_k`. Default: false for the
+    /// Claude models that reject them with a 400 (senpi#2928), true otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_sampling_params: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_reasoning_effort: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

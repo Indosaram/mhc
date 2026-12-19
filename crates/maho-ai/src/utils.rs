@@ -12,6 +12,7 @@ pub(crate) mod capture_test_records;
 #[cfg(test)]
 pub(crate) mod capture_test_server;
 pub mod chatgpt_subscription_auth;
+pub mod claude_sampling;
 pub mod config_reference;
 pub mod config_reference_error;
 pub mod cursor_context_limit;

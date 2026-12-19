@@ -140,6 +140,8 @@ pub struct ResolvedOpenAICompletionsCompat {
     pub supports_forced_tool_choice: Option<bool>,
     pub supports_store: bool,
     pub supports_developer_role: bool,
+    pub omit_empty_tools: bool,
+    pub supports_sampling_params: bool,
     pub supports_reasoning_effort: bool,
     pub supports_usage_in_streaming: bool,
     pub supports_finish_reason: bool,
@@ -216,6 +218,13 @@ fn detect_openai_completions_compat(model: &Model) -> ResolvedOpenAICompletionsC
         || is_zai;
     let developer_role_model =
         is_open_router && (model.id.starts_with("anthropic/") || model.id.starts_with("openai/"));
+    // The empty-tools injection exists for Anthropic-backed models behind an OpenAI-compatible
+    // proxy, which require `tools` when the history holds tool calls; every other endpoint
+    // omits the field because several of them reject `[]` (oh-my-openagent#16137).
+    let is_anthropic_model = provider == "anthropic"
+        || model.id.starts_with("anthropic/")
+        || model.id.to_lowercase().contains("claude");
+    let is_openai = base_url.contains("api.openai.com");
     let cache_model_id = model.id.strip_prefix('~').unwrap_or(&model.id);
     let open_router_cache_control = ["anthropic/", "qwen/", "google/"]
         .iter()
@@ -240,6 +249,10 @@ fn detect_openai_completions_compat(model: &Model) -> ResolvedOpenAICompletionsC
         supports_forced_tool_choice: None,
         supports_store: !is_non_standard,
         supports_developer_role: developer_role_model || (!is_non_standard && !is_open_router),
+        omit_empty_tools: !(is_openai || is_anthropic_model),
+        supports_sampling_params: !crate::utils::claude_sampling::rejects_sampling_params(
+            &model.id,
+        ),
         supports_reasoning_effort: !is_grok
             && !is_zai
             && !is_moonshot
@@ -310,6 +323,10 @@ pub fn get_openai_completions_compat(model: &Model) -> ResolvedOpenAICompletions
         supports_developer_role: compat
             .supports_developer_role
             .unwrap_or(detected.supports_developer_role),
+        omit_empty_tools: compat.omit_empty_tools.unwrap_or(detected.omit_empty_tools),
+        supports_sampling_params: compat
+            .supports_sampling_params
+            .unwrap_or(detected.supports_sampling_params),
         supports_reasoning_effort: compat
             .supports_reasoning_effort
             .unwrap_or(detected.supports_reasoning_effort),

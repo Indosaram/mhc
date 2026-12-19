@@ -20601,3 +20601,56 @@ fn a_token_whose_blob_and_session_file_are_gone_hydrates_as_lost_text() {
     );
     assert!(!session.runtime_messages_tokenized.load(Ordering::SeqCst));
 }
+
+// senpi#8792 / agent-session.ts:4847: a quota failure marks the run limited and records its reset.
+#[tokio::test]
+async fn a_quota_diagnostic_failure_records_the_run_limit_reset() {
+    let session = test_session();
+    let reset_at = maho_ai::utils::diagnostics::now_ms() + 3_600_000;
+    let failure = maho_ai::types::AssistantMessage {
+        credential_served_recently: None,
+        content: vec![],
+        api: "anthropic-messages".into(),
+        provider: "anthropic".into(),
+        model: "claude-sonnet-4-6".into(),
+        response_model: None,
+        response_id: None,
+        thinking_level: None,
+        provider_thinking_level: None,
+        diagnostics: None,
+        usage: Default::default(),
+        stop_reason: maho_ai::types::StopReason::Error,
+        stop_details: None,
+        deferred: None,
+        error_message: Some("429 Rate limited".into()),
+        error_cause: None,
+        provider_diagnostic: Some(maho_ai::types::ProviderDiagnostic {
+            category: maho_ai::types::ProviderDiagnosticCategory::Quota,
+            http_status: Some(429),
+            code: Some("usage_limit_reached".into()),
+            evidence: maho_ai::types::ProviderDiagnosticEvidence::StructuredCode,
+            resets_at: Some(reset_at),
+        }),
+        abort_source: None,
+        failure_source: None,
+        raw_stop_reason: None,
+        end_turn: None,
+        prompt_cache_diagnostics: None,
+        prompt_cache_breakpoint: None,
+        timing: None,
+        timestamp: 1,
+    };
+    session
+        .process_agent_event(
+            maho_agent::types::AgentEvent::MessageEnd {
+                message: AgentMessage::Llm(maho_ai::types::Message::Assistant(
+                    std::sync::Arc::new(failure),
+                )),
+            },
+            maho_ai::utils::abort::AbortController::new().signal(),
+        )
+        .await;
+    let run_limit = session.state().run_limit.clone();
+    assert!(run_limit.failure);
+    assert_eq!(run_limit.resets, [reset_at]);
+}
