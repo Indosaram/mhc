@@ -3,7 +3,7 @@ mod common;
 use common::Tree;
 use maho_config::migrate::lock::LockRecord;
 use maho_config::migrate::plans::{
-    CATEGORY_DEEP_SPLIT, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
+    CATEGORY_DEEP_MERGE, CODEX_CONFIG_JSONC, HARNESS_NATIVE_RENAME, REASONING_UNIFICATION,
     SUBSCRIPTION_PROVIDER_RENAME, run_startup_migration_with,
 };
 use maho_config::migrate::transforms::provider_rename;
@@ -93,7 +93,7 @@ fn predicates_skip_plans_without_legacy_content() {
     assert_eq!(result.error, None);
     assert_eq!(read(&path)["_migrations"], json!([REASONING_UNIFICATION]));
     for id in [
-        CATEGORY_DEEP_SPLIT,
+        CATEGORY_DEEP_MERGE,
         HARNESS_NATIVE_RENAME,
         SUBSCRIPTION_PROVIDER_RENAME,
     ] {
@@ -112,16 +112,17 @@ fn legacy_names_are_rewritten_on_disk() {
     let t = Tree::new();
     let path = t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "openai-codex/gpt-x"}}, "[senpi]": {"model_profile": "claude-sdk-oauth/m"},
+        r#"{"categories": {"deep-high": {"model": "openai-codex/gpt-x"}}, "[senpi]": {"model_profile": "claude-sdk-oauth/m"},
             "agents": {"a": {"model": "openai/gpt-x"}}}"#,
     );
     let result = run(&t, &t.home, process());
     assert_eq!(result.error, None, "{result:?}");
     let value = read(&path);
     assert_eq!(
-        value["categories"]["deep-low"]["model"],
+        value["categories"]["deep"]["model"],
         json!("chatgpt-subscription/gpt-x")
     );
+    assert!(value["categories"].get("deep-high").is_none(), "{value}");
     assert_eq!(
         value["[native]"]["model_profile"],
         json!("anthropic-subscription/m")
@@ -131,11 +132,31 @@ fn legacy_names_are_rewritten_on_disk() {
         value["_migrations"],
         json!([
             REASONING_UNIFICATION,
-            CATEGORY_DEEP_SPLIT,
+            CATEGORY_DEEP_MERGE,
             HARNESS_NATIVE_RENAME,
             SUBSCRIPTION_PROVIDER_RENAME
         ])
     );
+}
+
+/// omo #16627: a config that already ran the 2026-09 split (its marker is stored) still has its
+/// split names folded back into `deep`; the first one in document order wins.
+#[test]
+fn split_categories_merge_into_deep_after_the_split_ran() {
+    let t = Tree::new();
+    let path = t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"_migrations": ["2026-09-category-deep-split"],
+            "categories": {"deep-high": {"model": "a/high"}, "deep-low": {"model": "a/low"}},
+            "agents": {"x": {"category": "deep-low"}}}"#,
+    );
+    let result = run(&t, &t.home, process());
+    assert_eq!(result.error, None, "{result:?}");
+    let value = read(&path);
+    assert_eq!(value["categories"], json!({"deep": {"model": "a/high"}}));
+    assert_eq!(value["agents"]["x"]["category"], json!("deep"));
+    let markers = value["_migrations"].as_array().expect("markers");
+    assert!(markers.contains(&json!(CATEGORY_DEEP_MERGE)), "{value}");
 }
 
 #[test]

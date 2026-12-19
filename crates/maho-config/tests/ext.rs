@@ -166,10 +166,10 @@ fn deprecations_never_reject() {
     let t = Tree::new();
     let user = t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep-low": {"model": "a/b"}}}"#,
+        r#"{"categories": {"deep": {"model": "a/b"}}}"#,
     );
     let mut v = validator(&t);
-    std::fs::write(&user, r#"{"categories": {"deep": {"model": "a/b"}}}"#).expect("write");
+    std::fs::write(&user, r#"{"categories": {"deep-low": {"model": "a/b"}}}"#).expect("write");
     assert_eq!(
         v.validate(std::slice::from_ref(&user)),
         ConfigWatchValidation::Ok

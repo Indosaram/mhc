@@ -2,6 +2,7 @@
 //! the agent's own models or lane, resolved with `maho_model_select::resolve_delegate_model`
 //! (spec model-selection §5.4; built-in categories and lanes: delegation-defaults.md §4-§5).
 use crate::agents::AgentDefinition;
+use maho_config::legacy_names::canonical_category_name;
 use maho_model_select::transforms::transform_for;
 use maho_model_select::{
     ChainRung, DelegateChoice, DelegateInput, delegation_lane, normalize_reasoning,
@@ -121,7 +122,7 @@ pub struct BuiltinCategory {
     pub prompt_append: Option<&'static str>,
 }
 
-const DEEP_LOW_APPEND: &str = "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each.";
+const DEEP_APPEND: &str = "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each.";
 
 /// The built-in categories (names are interface facts).
 pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
@@ -149,20 +150,11 @@ pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
         prompt_append: Some("Verify your result before you report it."),
     },
     BuiltinCategory {
-        name: "deep-low",
+        name: "deep",
         description: "Longer self-directed work: the subagent investigates, implements and checks a change on its own",
         lane: "deep",
         reasoning: "medium",
-        prompt_append: Some(DEEP_LOW_APPEND),
-    },
-    BuiltinCategory {
-        name: "deep-high",
-        description: "Self-directed work like deep-low on an open-ended problem where a stronger model is worth the cost",
-        lane: "deep-heavy",
-        reasoning: "high",
-        prompt_append: Some(
-            "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each, and name the options you considered and why you dropped them.",
-        ),
+        prompt_append: Some(DEEP_APPEND),
     },
     BuiltinCategory {
         name: "ultrabrain",
@@ -207,16 +199,18 @@ pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
     },
 ];
 
-/// The built-in category `name`.
+/// The built-in category `name` (a retired name such as `deep-high` resolves to its replacement).
 pub fn builtin_category(name: &str) -> Option<&'static BuiltinCategory> {
+    let name = canonical_category_name(name);
     BUILTIN_CATEGORIES
         .iter()
         .find(|category| category.name == name)
 }
 
-/// The user's `categories.<name>` entry (also when it disables the category).
+/// The user's `categories.<name>` entry (also when it disables the category). The loaded view
+/// holds canonical names only, so a retired `name` is looked up under its replacement.
 fn user_category<'a>(view: Option<&'a Value>, name: &str) -> Option<&'a Value> {
-    view?.get("categories")?.get(name)
+    view?.get("categories")?.get(canonical_category_name(name))
 }
 
 fn disabled(fields: &Value) -> bool {
@@ -622,7 +616,8 @@ pub fn choose_model(
         input.user_model = Some(model.to_owned());
         choice.source = "explicit".into();
     } else if let Some(category) = request.category.filter(|c| !c.trim().is_empty()) {
-        let category = category.trim();
+        // A retired name (`deep-low`, `deep-high`) runs as its replacement (omo #16627).
+        let category = canonical_category_name(category.trim());
         let user = user_category(context.view, category);
         let builtin = builtin_category(category);
         if user.is_some_and(disabled) || (user.is_none() && builtin.is_none()) {
@@ -975,6 +970,30 @@ mod tests {
         assert_eq!(choice.thinking.as_deref(), Some("high"));
     }
 
+    /// omo #16627: the retired split names run as `deep`, with a user `deep` entry layered on.
+    #[test]
+    fn retired_deep_names_run_as_deep() {
+        let view = json!({"categories": {"deep": {"models": ["u/m"]}}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        for name in ["deep-low", "deep-high", "deep"] {
+            let choice = choose_model(&task_agent(), &category(name), &context).expect(name);
+            assert_eq!(choice.source, "category:deep", "{name}");
+            assert_eq!(choice.model.as_deref(), Some("u/m"), "{name}");
+            assert_eq!(choice.thinking.as_deref(), Some("medium"), "{name}");
+        }
+        assert_eq!(builtin_category("deep-high").map(|c| c.name), Some("deep"));
+        assert_eq!(
+            category_models(Some(&view), "deep-low")
+                .first()
+                .map(String::as_str),
+            Some("u/m")
+        );
+    }
+
     /// delegation-defaults.md §5.7 tests 4-6.
     #[test]
     fn category_listing_and_unknown_names() {
@@ -985,8 +1004,7 @@ mod tests {
                 "quick",
                 "unspecified-low",
                 "unspecified-high",
-                "deep-low",
-                "deep-high",
+                "deep",
                 "ultrabrain",
                 "architect",
                 "visual-engineering",
@@ -997,7 +1015,7 @@ mod tests {
         assert_eq!(category_names(Some(&json!({}))), builtins);
         assert_eq!(category_names(None), builtins);
         let mine = json!({"categories": {"mine": {"model": "a/b"}}});
-        assert_eq!(category_names(Some(&mine)).len(), 11);
+        assert_eq!(category_names(Some(&mine)).len(), 10);
         assert!(category_description(Some(&json!({})), "writing").is_some());
 
         let view = json!({"categories": {"writing": {"disable": true}}});

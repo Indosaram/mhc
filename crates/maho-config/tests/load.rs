@@ -335,20 +335,20 @@ fn legacy_category_is_renamed() {
     let t = Tree::new();
     t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "a/b"}}}"#,
+        r#"{"categories": {"deep-high": {"model": "a/b"}}}"#,
     );
     let r = t.load("home");
     assert_eq!(kinds(&r), vec![DiagnosticKind::DeprecatedKeys]);
-    assert_eq!(r.view["categories"]["deep-low"]["model"], json!("a/b"));
-    assert!(r.view["categories"].get("deep").is_none());
+    assert_eq!(r.view["categories"]["deep"]["model"], json!("a/b"));
+    assert!(r.view["categories"].get("deep-high").is_none());
 
     let t = Tree::new();
     t.write(
         "home/.omo/omo.jsonc",
-        r#"{"categories": {"deep": {"model": "a/b"}, "deep-low": {"model": "c/d"}}}"#,
+        r#"{"categories": {"deep-low": {"model": "a/b"}, "deep": {"model": "c/d"}}}"#,
     );
     let r = t.load("home");
-    assert_eq!(r.view["categories"]["deep-low"]["model"], json!("c/d"));
+    assert_eq!(r.view["categories"]["deep"]["model"], json!("c/d"));
     assert!(r.diagnostics[0].message.contains("ignored"));
 }
 

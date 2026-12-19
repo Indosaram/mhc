@@ -1,7 +1,7 @@
 //! The plan set run at startup (spec §12.2) and the startup wrapper (§12.3).
 
 use super::transforms::{
-    category_split, codex_import, harness_rename, needs_provider_rename, provider_rename,
+    category_merge, codex_import, harness_rename, needs_provider_rename, provider_rename,
     reasoning_unification,
 };
 use super::{
@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 /// Migration ids stored in users' `_migrations` arrays (interface facts).
 pub const REASONING_UNIFICATION: &str = "2026-08-reasoning-unification";
-pub const CATEGORY_DEEP_SPLIT: &str = "2026-09-category-deep-split";
+/// A new id, not the 2026-09 split one: a config that ran the split carries that marker, which would
+/// otherwise skip this rewrite of the split names back to `deep` (omo #16620).
+pub const CATEGORY_DEEP_MERGE: &str = "2026-12-category-deep-merge";
 pub const HARNESS_NATIVE_RENAME: &str = "2026-09-harness-native-rename";
 pub const SUBSCRIPTION_PROVIDER_RENAME: &str = "2026-09-subscription-provider-rename";
 pub const CODEX_CONFIG_JSONC: &str = "2026-07-codex-config-jsonc";
@@ -163,11 +165,11 @@ pub fn startup_migration_plans(discovery: &Discovery, stamp: &str) -> Vec<Plan> 
     }
     for target in &targets {
         plans.push(replace_plan(
-            CATEGORY_DEEP_SPLIT,
+            CATEGORY_DEEP_MERGE,
             target,
             Some(Arc::new(has_legacy_category)),
             Arc::new(|input| {
-                let (document, diagnostics) = category_split(input.target);
+                let (document, diagnostics) = category_merge(input.target);
                 Ok(TransformOutput {
                     document,
                     diagnostics,
