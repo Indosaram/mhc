@@ -180,11 +180,20 @@ async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpErr
 }
 
 /// A file opened for its identity alone: no access rights are requested, so a file another process holds open cannot
-/// refuse the open.
+/// refuse the open. The open is bounded by the filesystem answer deadline, like the metadata lookups around it, so a
+/// stalled share cannot hold the caller; `None` is a file that is gone.
 #[cfg(windows)]
-fn object_handle(path: &Path) -> std::io::Result<same_file::Handle> {
-    use std::os::windows::fs::OpenOptionsExt;
-    same_file::Handle::from_file(std::fs::OpenOptions::new().access_mode(0).open(path)?)
+async fn object_handle(path: &Path) -> Result<Option<same_file::Handle>, MachineOpError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.access_mode(0);
+    let file = match filesystem_answer(options.open(path), "stat", path, None).await {
+        Ok(file) => file,
+        Err(error) if error.code == OpErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    same_file::Handle::from_file(file.into_std().await)
+        .map(Some)
+        .map_err(|error| MachineOpError::from_io(&error, Some("stat"), Some(path)))
 }
 
 /// Whether `name` is the very file `canonical` names, `info` being its metadata: the same device and inode where the
@@ -210,11 +219,13 @@ async fn is_same_object(
         if !info.is_file() || !identity.is_file() || info.len() != identity.len() {
             return Ok(false);
         }
-        match object_handle(canonical).and_then(|target| Ok(target == object_handle(name)?)) {
-            Ok(same) => Ok(same),
-            Err(error) if is_missing_path_error(&error) => Ok(false),
-            Err(error) => Err(MachineOpError::from_io(&error, Some("stat"), Some(name))),
-        }
+        let Some(target) = object_handle(canonical).await? else {
+            return Ok(false);
+        };
+        let Some(other) = object_handle(name).await? else {
+            return Ok(false);
+        };
+        Ok(target == other)
     }
     #[cfg(not(any(unix, windows)))]
     {
