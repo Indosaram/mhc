@@ -363,9 +363,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_matching_post_delivers_the_key() {
-        let server = CallbackServer::start_in_range(52310, 1)
-            .await
-            .expect("start");
+        let server = CallbackServer::start_in_range(0, 1).await.expect("start");
         let port = server.port;
         let state = server.state.clone();
         let payload = body(port).replace(&port.to_string(), &state);
@@ -378,9 +376,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wrong_state_is_rejected_and_keeps_waiting() {
-        let server = CallbackServer::start_in_range(52320, 1)
-            .await
-            .expect("start");
+        let server = CallbackServer::start_in_range(0, 1).await.expect("start");
         let port = server.port;
         let waiter =
             tokio::spawn(async move { server.wait(std::time::Duration::from_secs(1)).await });
@@ -391,9 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_denied_login_fails_with_the_description() {
-        let server = CallbackServer::start_in_range(52330, 1)
-            .await
-            .expect("start");
+        let server = CallbackServer::start_in_range(0, 1).await.expect("start");
         let payload = serde_json::json!({"state":server.state,"error":"access_denied","error_description":"nope"}).to_string();
         let port = server.port;
         let waiter =
