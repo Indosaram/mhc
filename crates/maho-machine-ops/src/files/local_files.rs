@@ -16,7 +16,7 @@ use crate::types::{
 };
 use serde_json::json;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -341,10 +341,30 @@ fn is_pattern_absolute(pattern: &str) -> bool {
     Path::new(pattern).is_absolute() || pattern.starts_with('/') || pattern.starts_with('\\')
 }
 
+/// Byte length of the prefix and root that anchor an absolute pattern (`/`, `C:\`, `\\?\C:\`, `\\server\share\`).
+/// They name a location, so none of their characters is glob syntax: the `?` of `\\?\` is no wildcard.
+fn pattern_anchor_len(pattern: &str) -> usize {
+    let mut len = 0;
+    for component in Path::new(pattern).components() {
+        match component {
+            Component::Prefix(prefix) => len += prefix.as_os_str().len(),
+            Component::RootDir => return len + 1,
+            _ => break,
+        }
+    }
+    len
+}
+
 /// Split a glob pattern into the directory its fixed leading segments name (resolved against `cwd`) and the rest.
 /// Returns `None` when `".."` follows a wildcard.
 fn split_glob_base(pattern: &str, cwd: &Path) -> Option<(PathBuf, String)> {
-    let normalized = pattern.replace('\\', "/");
+    let pattern_abs = is_pattern_absolute(pattern);
+    let (anchor, relative) = pattern.split_at(if pattern_abs {
+        pattern_anchor_len(pattern)
+    } else {
+        0
+    });
+    let normalized = relative.replace('\\', "/");
     let segments: Vec<&str> = normalized.split('/').collect();
     let first_glob = segments.iter().position(|seg| has_glob_syntax(seg));
     let cut = first_glob.unwrap_or_else(|| segments.len().saturating_sub(1));
@@ -354,27 +374,8 @@ fn split_glob_base(pattern: &str, cwd: &Path) -> Option<(PathBuf, String)> {
         return None;
     }
 
-    let mut fixed_rel = PathBuf::new();
-    let pattern_abs = is_pattern_absolute(pattern);
-    if pattern_abs {
-        #[cfg(unix)]
-        fixed_rel.push(std::path::MAIN_SEPARATOR_STR);
-        #[cfg(windows)]
-        {
-            if let Some(prefix) = Path::new(pattern).components().next()
-                && matches!(
-                    prefix,
-                    std::path::Component::Prefix(_) | std::path::Component::RootDir
-                )
-            {
-                fixed_rel.push(prefix.as_os_str());
-            }
-        }
-    }
+    let mut fixed_rel = PathBuf::from(anchor);
     for seg in fixed {
-        if seg.is_empty() && pattern_abs && fixed_rel.as_os_str().is_empty() {
-            continue;
-        }
         if !seg.is_empty() {
             fixed_rel.push(seg);
         }
