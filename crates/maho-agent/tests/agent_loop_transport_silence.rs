@@ -54,7 +54,11 @@ fn start_turn(target: Model, transport_silence_timeout_ms: u64) -> Turn {
                 activity();
             }
         });
-        if let Some(sender) = requested_tx.lock().unwrap().take() {
+        if let Some(sender) = requested_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             let _ = sender.send((Instant::now(), keep_alive));
         }
         served.clone()
@@ -72,7 +76,7 @@ fn start_turn(target: Model, transport_silence_timeout_ms: u64) -> Turn {
     let sink = Arc::clone(&statuses);
     agent.on_transport_silence(Arc::new(move |status: TransportSilenceStatus| {
         sink.lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((Instant::now(), status.silent_since));
     }));
     let runner = agent.clone();
@@ -108,7 +112,10 @@ fn last_assistant(agent: &Agent) -> AssistantMessage {
 }
 
 fn statuses(turn: &Turn) -> Vec<(Instant, Option<i64>)> {
-    turn.statuses.lock().unwrap().clone()
+    turn.statuses
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 #[tokio::test(start_paused = true)]

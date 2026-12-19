@@ -128,7 +128,7 @@ fn never_sweeps_the_home_directory_or_a_directory_that_contains_it() {
     let ancient = repo.folder("20200101-ancient", 2000, &[("log.txt", 2000)]);
 
     // When the sweep runs with each home form.
-    let as_home = sweep_expired_evidence(&repo.root, 30, now(), &[repo.root.clone()]);
+    let as_home = sweep_expired_evidence(&repo.root, 30, now(), std::slice::from_ref(&repo.root));
     let above_home =
         sweep_expired_evidence(&repo.root, 30, now(), &[repo.root.join("users").join("me")]);
 
@@ -143,7 +143,7 @@ fn still_sweeps_a_project_that_lives_under_the_home_directory() {
     let repo = Repo::new();
     let old = repo.folder("20261001-old-change", 40, &[("log.txt", 40)]);
 
-    let result = sweep_expired_evidence(&repo.root, 30, now(), &[repo.sandbox.clone()]);
+    let result = sweep_expired_evidence(&repo.root, 30, now(), std::slice::from_ref(&repo.sandbox));
 
     assert!(!old.exists());
     assert_eq!(result.removed, [".omo/evidence/20261001-old-change"]);
@@ -223,7 +223,8 @@ fn recognizes_the_home_directory_through_a_symlinked_path_form() {
     let linked_home = repo.sandbox.join("linked-home");
     symlink(&repo.root, &linked_home).expect("link");
 
-    let via_link = sweep_expired_evidence(&linked_home, 30, now(), &[repo.root.clone()]);
+    let via_link =
+        sweep_expired_evidence(&linked_home, 30, now(), std::slice::from_ref(&repo.root));
     let to_link = sweep_expired_evidence(&repo.root, 30, now(), &[linked_home]);
 
     assert!(ancient.exists());

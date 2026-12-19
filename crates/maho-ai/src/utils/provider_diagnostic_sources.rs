@@ -6,10 +6,13 @@ use serde_json::Value;
 
 use crate::types::{ProviderDiagnostic, ProviderDiagnosticCategory};
 use crate::utils::provider_diagnostic_vocabulary::{
-    ProviderFailureFacts, classify_provider_failure,
+    classify_provider_failure, ProviderFailureFacts,
 };
 
-fn header_number(headers: &dyn Fn(&str) -> Option<String>, name: &str) -> f64 {
+/// Reads one response header by name.
+pub type HeaderLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn header_number(headers: HeaderLookup<'_>, name: &str) -> f64 {
     // JS `Number(null)` is 0 and `Number("")` is 0; an unparsable value is NaN.
     match headers(name) {
         None => 0.0,
@@ -24,7 +27,7 @@ fn header_number(headers: &dyn Fn(&str) -> Option<String>, name: &str) -> f64 {
 pub fn anthropic_provider_diagnostic_from_error(
     status: Option<u16>,
     body: Option<&Value>,
-    headers: Option<&dyn Fn(&str) -> Option<String>>,
+    headers: Option<HeaderLookup<'_>>,
     now_ms: i64,
 ) -> Option<ProviderDiagnostic> {
     let code = match body
