@@ -16,6 +16,7 @@ pub const LOOP_CORE_MODULES: &[&str] = &[
     "stream-keepalive.ts",
     "tool-arguments.ts",
     "tool-name-alias.ts",
+    "transport-silence.ts",
     "types.ts",
     "durable/store.ts",
     "execution/tool-host.ts",

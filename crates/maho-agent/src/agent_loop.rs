@@ -52,6 +52,10 @@ use crate::stream_keepalive::{
 };
 use crate::tool_arguments::prepare_agent_tool_call_arguments;
 use crate::tool_name_alias::with_tool_name_correction;
+use crate::transport_silence::{
+    StreamTransportSilentError, TransportSilenceWatch, sends_transport_keep_alives,
+    watch_transport_silence,
+};
 use crate::types::{
     AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentStreamOptions, AgentTool,
     AgentToolCall, AgentToolResult, AgentToolUpdateCallback, CursorExecHandlersConfig,
@@ -1069,6 +1073,7 @@ async fn stream_assistant_response(
     let liveness =
         create_transport_liveness(normalize_timeout_ms(config.stream_keep_alive_timeout_ms));
     let mut detach_caller_abort: Option<maho_ai::utils::abort::ListenerId> = None;
+    let mut silence: Option<TransportSilenceWatch> = None;
     if let Some(signal) = signal.as_ref() {
         if signal.aborted() {
             request_abort_controller.abort(signal.reason());
@@ -1104,6 +1109,23 @@ async fn stream_assistant_response(
         }
         .or_else(|| config.options.stream.request.api_key.clone());
 
+        let request_silence = {
+            let controller = request_abort_controller.clone();
+            watch_transport_silence(
+                if sends_transport_keep_alives(&config.model) {
+                    normalize_timeout_ms(config.transport_silence_timeout_ms)
+                } else {
+                    None
+                },
+                Arc::new(move |error: StreamTransportSilentError| {
+                    controller.abort(Some(error.into_abort_reason()));
+                }),
+                config.on_transport_silence.clone(),
+            )
+        };
+        let silence_activity = request_silence.activity_handle();
+        silence = Some(request_silence);
+
         let mut request_options: AgentStreamOptions = AgentStreamOptions {
             simple: config.options.clone(),
             exec_handlers: None,
@@ -1115,7 +1137,9 @@ async fn stream_assistant_response(
         {
             let prev_activity = config.options.stream.on_transport_activity.clone();
             let liveness_activity = liveness.clone();
+            let transport_silence = silence_activity.clone();
             request_options.simple.stream.on_transport_activity = Some(Arc::new(move || {
+                transport_silence.activity();
                 liveness_activity.note_activity();
                 if let Some(prev) = &prev_activity {
                     prev();
@@ -1201,6 +1225,7 @@ async fn stream_assistant_response(
                     Err(error) => return Err(error),
                 };
                 let Some(record) = next else { break };
+                silence_activity.activity();
                 let captured = match record {
                     AssistantRecord::Progress(progress) => {
                         if let Some(sink) = &sink {
@@ -1572,6 +1597,9 @@ async fn stream_assistant_response(
         }
     };
 
+    if let Some(silence) = silence.take() {
+        silence.dispose();
+    }
     request_abort_controller.abort(None);
     if let Some(signal) = signal.as_ref()
         && let Some(listener) = detach_caller_abort

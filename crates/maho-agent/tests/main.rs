@@ -5,6 +5,8 @@
 pub mod agent;
 #[path = "agent_loop.rs"]
 pub mod agent_loop;
+#[path = "agent_loop_transport_silence.rs"]
+pub mod agent_loop_transport_silence;
 #[path = "agent_message_serde.rs"]
 pub mod agent_message_serde;
 #[path = "conformance_s06.rs"]
@@ -113,6 +115,8 @@ pub mod idle_after_completed_tools;
 pub mod jsonl_v3_migration;
 #[path = "jsonl_v3_stream.rs"]
 pub mod jsonl_v3_stream;
+#[path = "listener_liveness.rs"]
+pub mod listener_liveness;
 #[path = "loop_s06.rs"]
 pub mod loop_s06;
 #[path = "promote_stop_pending_tools.rs"]
