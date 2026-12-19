@@ -178,6 +178,11 @@ impl EditOperations for MachineEditOperations {
                 .await
                 .map(|_| ())
                 .map_err(|op_err| {
+                    // A filesystem that did not answer says so in its message, which its io_error code alone
+                    // would hide (senpi#6736).
+                    if op_err.is_filesystem_not_answering() {
+                        return ToolError::Message(op_err.message);
+                    }
                     ToolError::Message(format!("Error code: {}", fs_error_code(&op_err)))
                 })
         })

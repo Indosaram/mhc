@@ -112,7 +112,7 @@ impl LsOperations for MachineLsOperations {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool> {
         Box::pin(async move {
             let ctx = self.machine.context(Some(&self.signal), None);
-            Ok(self
+            let probe = self
                 .machine
                 .ops()
                 .files()
@@ -123,8 +123,15 @@ impl LsOperations for MachineLsOperations {
                     },
                     &ctx,
                 )
-                .await
-                .is_ok())
+                .await;
+            match probe {
+                Ok(_) => Ok(true),
+                // A filesystem that does not answer is not an absence (senpi#6736).
+                Err(error) if error.is_filesystem_not_answering() => {
+                    Err(tool_error_from_machine(error))
+                }
+                Err(_) => Ok(false),
+            }
         })
     }
 

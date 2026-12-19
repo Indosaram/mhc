@@ -4,10 +4,14 @@ use maho_machine_ops::{
     MachineOpError, MachineOps, MessageRequest, MessageResult, OpContext, OpErrorCode, OpFuture,
     ProcessHandle, ProcessInfo, ProcessInfoRequest, ProcessOps, ReadRequest, ReadResult,
     SpawnRequest, StatAccess, StatRequest, StatResult, WriteRequest, WriteResult,
+    filesystem_answer_ms,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// The answer deadline a stalled lookup waits under: short, because the lookup it holds never completes.
+const STALLED_LOOKUP_DEADLINE_MS: u64 = 20;
 
 #[derive(Clone)]
 pub struct ScriptedChunk {
@@ -38,6 +42,7 @@ pub struct FakeMachine {
     pub calls: Mutex<Vec<String>>,
     write_override: Option<WriteOverride>,
     read_root: Option<(PathBuf, PathBuf)>,
+    stalled_lookups: bool,
 }
 
 impl FakeMachine {
@@ -49,7 +54,26 @@ impl FakeMachine {
             calls: Mutex::new(Vec::new()),
             write_override: None,
             read_root: None,
+            stalled_lookups: false,
         }
+    }
+
+    /// Every `files.stat` and `files.read` waits on a lookup that never completes, bounded by the same answer
+    /// deadline the local machine uses, cut short so the test does not wait out the default (senpi#6736).
+    pub fn with_stalled_lookups(mut self) -> Self {
+        self.stalled_lookups = true;
+        self
+    }
+
+    async fn stalled<T>(&self, path: &str, ctx: &OpContext) -> Result<T, MachineOpError> {
+        filesystem_answer_ms(
+            std::future::pending::<std::io::Result<T>>(),
+            "stat",
+            Path::new(path),
+            Some(&ctx.signal),
+            STALLED_LOOKUP_DEADLINE_MS,
+        )
+        .await
     }
 
     pub fn with_write_override<F>(mut self, f: F) -> Self
@@ -138,9 +162,12 @@ impl FileOps for FakeMachine {
         })
     }
 
-    fn read<'a>(&'a self, req: ReadRequest, _ctx: &'a OpContext) -> OpFuture<'a, ReadResult> {
+    fn read<'a>(&'a self, req: ReadRequest, ctx: &'a OpContext) -> OpFuture<'a, ReadResult> {
         Box::pin(async move {
             self.record("files.read");
+            if self.stalled_lookups {
+                return self.stalled(&req.path, ctx).await;
+            }
             let path = self.read_path(&req.path);
             let whole = tokio::fs::read(&path)
                 .await
@@ -224,9 +251,12 @@ impl FileOps for FakeMachine {
         })
     }
 
-    fn stat<'a>(&'a self, req: StatRequest, _ctx: &'a OpContext) -> OpFuture<'a, StatResult> {
+    fn stat<'a>(&'a self, req: StatRequest, ctx: &'a OpContext) -> OpFuture<'a, StatResult> {
         Box::pin(async move {
             self.record("files.stat");
+            if self.stalled_lookups {
+                return self.stalled(&req.path, ctx).await;
+            }
             let path = self.read_path(&req.path);
             let meta = tokio::fs::metadata(&path)
                 .await

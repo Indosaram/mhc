@@ -69,8 +69,11 @@ pub struct WriteToolInput {
     pub content: String,
 }
 
-pub type WriteBaselineReader =
-    Arc<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = WriteBaseline> + Send>> + Send + Sync>;
+pub type WriteBaselineReader = Arc<
+    dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = Result<WriteBaseline, ToolError>> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub type DirnameFn = Arc<dyn Fn(&Path) -> PathBuf + Send + Sync>;
 
@@ -166,11 +169,18 @@ fn machine_write_baseline(machine: ToolMachine) -> WriteBaselineReader {
                 )
                 .await
             {
-                Ok(res) => WriteBaseline::Present {
+                Ok(res) => Ok(WriteBaseline::Present {
                     content: String::from_utf8_lossy(&res.bytes).into_owned(),
-                },
-                Err(op_err) if machine_error_fs_code(&op_err) == "ENOENT" => WriteBaseline::Missing,
-                Err(_) => WriteBaseline::Unavailable,
+                }),
+                // A filesystem that does not answer fails the write now instead of again on the write itself
+                // (senpi#6736).
+                Err(op_err) if op_err.is_filesystem_not_answering() => {
+                    Err(tool_error_from_machine(op_err))
+                }
+                Err(op_err) if machine_error_fs_code(&op_err) == "ENOENT" => {
+                    Ok(WriteBaseline::Missing)
+                }
+                Err(_) => Ok(WriteBaseline::Unavailable),
             }
         })
     })
@@ -265,7 +275,7 @@ pub fn create_core_write_tool_definition(
                         };
                         call.signal.check()?;
                         let baseline = if may_read && let Some(reader) = &read_baseline {
-                            reader(fut_path.clone()).await
+                            reader(fut_path.clone()).await?
                         } else {
                             WriteBaseline::Unavailable
                         };

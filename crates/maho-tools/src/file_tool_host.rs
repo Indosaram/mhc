@@ -183,21 +183,23 @@ pub fn unquoted_path(file_path: &str) -> Option<String> {
 }
 
 /// Resolve a read path, trying macOS AM/PM, NFD, curly quote, and quoted variants via `exists`.
+/// A failed probe ends the search: a filesystem that does not answer is not an absence, and trying more spellings
+/// would only wait again (senpi#6736).
 pub async fn resolve_read_path_variants<F, Fut>(
     file_path: &str,
     cwd: &Path,
     resolve: &(dyn Fn(&str, &Path) -> PathBuf + Send + Sync),
     exists: F,
-) -> PathBuf
+) -> Result<PathBuf, ToolError>
 where
     F: Fn(PathBuf) -> Fut + Send + Sync,
-    Fut: Future<Output = bool> + Send,
+    Fut: Future<Output = Result<bool, ToolError>> + Send,
 {
     let mut current = file_path.to_owned();
     let resolved = loop {
         let candidate = resolve(&current, cwd);
-        if exists(candidate.clone()).await {
-            return candidate;
+        if exists(candidate.clone()).await? {
+            return Ok(candidate);
         }
         match unquoted_path(&current) {
             Some(unquoted) => current = unquoted,
@@ -209,34 +211,80 @@ where
     let am_pm = try_macos_screenshot_path(&text);
     if am_pm != text {
         let cand = PathBuf::from(&am_pm);
-        if exists(cand.clone()).await {
-            return cand;
+        if exists(cand.clone()).await? {
+            return Ok(cand);
         }
     }
 
     let nfd = try_nfd_variant(&text);
     if nfd != text {
         let cand = PathBuf::from(&nfd);
-        if exists(cand.clone()).await {
-            return cand;
+        if exists(cand.clone()).await? {
+            return Ok(cand);
         }
     }
 
     let curly = try_curly_quote_variant(&text);
     if curly != text {
         let cand = PathBuf::from(&curly);
-        if exists(cand.clone()).await {
-            return cand;
+        if exists(cand.clone()).await? {
+            return Ok(cand);
         }
     }
 
     let nfd_curly = try_curly_quote_variant(&nfd);
     if nfd_curly != text {
         let cand = PathBuf::from(&nfd_curly);
-        if exists(cand.clone()).await {
-            return cand;
+        if exists(cand.clone()).await? {
+            return Ok(cand);
         }
     }
 
-    resolved
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn join_cwd(path: &str, cwd: &Path) -> PathBuf {
+        cwd.join(path)
+    }
+
+    #[tokio::test]
+    async fn a_probe_the_filesystem_never_answered_ends_the_variant_search() {
+        // Given: every probe fails the way a lookup the OS holds does
+        let probes = AtomicUsize::new(0);
+        // When: the first spelling is probed
+        let outcome =
+            resolve_read_path_variants("held's.txt", Path::new("/work"), &join_cwd, |_candidate| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Err::<bool, _>(ToolError::Message(
+                        "/work/held's.txt: the filesystem did not answer".into(),
+                    ))
+                }
+            })
+            .await;
+        // Then: the failure is the call's result and no other spelling is probed
+        assert!(
+            matches!(&outcome, Err(ToolError::Message(message)) if message.contains("did not answer")),
+            "{outcome:?}"
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_answered_probe_still_finds_the_spelling_that_exists() {
+        let curly = Path::new("/work").join("held\u{2019}s.txt");
+        let found =
+            resolve_read_path_variants("held's.txt", Path::new("/work"), &join_cwd, |candidate| {
+                let present = candidate == curly;
+                async move { Ok::<bool, ToolError>(present) }
+            })
+            .await
+            .expect("the curly-quote spelling exists");
+        assert_eq!(found, curly);
+    }
 }

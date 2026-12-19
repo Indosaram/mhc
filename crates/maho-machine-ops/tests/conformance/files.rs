@@ -1,4 +1,8 @@
 use super::harness::{Fixture, INSIDE_TEXT, READ_LIMIT, SECRET_TEXT, write_oversized_file};
+#[cfg(unix)]
+use maho_machine_ops::FileOps;
+#[cfg(unix)]
+use maho_machine_ops::files::local_files::LocalFileOps;
 use maho_machine_ops::{
     EditRequest, EntryType, GlobRequest, GrepRequest, ListRequest, MachineOpError, OpContext,
     OpErrorCode, PolicyDecision, PolicyHooks, ReadRequest, StatRequest, WriteRequest,
@@ -773,4 +777,192 @@ async fn mutation_queue_serializes_same_path_and_overlaps_different_paths() {
     b.await.expect("join b").expect("b ok");
     release_a.notify_one();
     a.await.expect("join a").expect("a ok");
+}
+
+#[tokio::test]
+async fn files_write_and_edit_replace_the_whole_file_with_shorter_content() {
+    let f = Fixture::create(true).await;
+    for content in ["0123456789", "abc"] {
+        f.ops
+            .files()
+            .write(
+                WriteRequest {
+                    path: "shrink.txt".to_owned(),
+                    bytes: content.as_bytes().to_vec(),
+                    create_parent_dirs: false,
+                    offset: None,
+                    total: None,
+                },
+                &f.ctx(),
+            )
+            .await
+            .expect("write shrink.txt");
+        assert_eq!(
+            tokio::fs::read_to_string(f.root.join("shrink.txt"))
+                .await
+                .expect("read shrink.txt"),
+            content
+        );
+    }
+
+    f.ops
+        .files()
+        .edit(
+            EditRequest {
+                path: "inside.txt".to_owned(),
+                exact: "hello world".to_owned(),
+                replacement: "hi".to_owned(),
+            },
+            &f.ctx(),
+        )
+        .await
+        .expect("shrinking edit");
+    assert_eq!(
+        tokio::fs::read_to_string(f.root.join("inside.txt"))
+            .await
+            .expect("read inside.txt"),
+        INSIDE_TEXT.replace("hello world", "hi")
+    );
+}
+
+/// The answer deadline the held-open tests run under: short, because the lookup they hold never answers.
+#[cfg(unix)]
+const HELD_ANSWER_DEADLINE_MS: u64 = 50;
+
+#[cfg(unix)]
+fn make_fifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo exited with {status}");
+}
+
+#[cfg(unix)]
+async fn settles<T>(call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(10), call)
+        .await
+        .expect("the call settled within its bound")
+}
+
+/// Open the other end of `fifo` so the open the filesystem still holds returns: blocking opens of a FIFO's two ends
+/// meet, whichever arrives first.
+#[cfg(unix)]
+async fn meet_held_open(fifo: &std::path::Path, writer: bool) {
+    let fifo = fifo.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        if writer {
+            options.write(true);
+        } else {
+            options.read(true);
+        }
+        options.open(fifo).map(drop)
+    });
+    settles(opened)
+        .await
+        .expect("the opener joined")
+        .expect("the held open was answered");
+}
+
+#[cfg(unix)]
+fn assert_not_answering(error: &MachineOpError, fifo: &std::path::Path) {
+    assert!(error.is_filesystem_not_answering(), "{error}");
+    assert_eq!(op_error_code(error), OpErrorCode::IoError);
+    assert_eq!(error.unanswered_path.as_deref(), Some(fifo));
+    assert!(error.message.contains("did not answer"), "{error}");
+    assert!(
+        error.message.contains(&fifo.display().to_string()),
+        "{error}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_read_whose_open_the_filesystem_holds_fails_naming_the_path() {
+    let f = Fixture::create(false).await;
+    let fifo = f.root.join("held.fifo");
+    make_fifo(&fifo);
+    let ops = LocalFileOps::new_walking().with_answer_deadline_ms(HELD_ANSWER_DEADLINE_MS);
+
+    let outcome = settles(ops.read(
+        ReadRequest {
+            path: "held.fifo".to_owned(),
+            offset: None,
+            limit_bytes: None,
+        },
+        &f.ctx(),
+    ))
+    .await;
+    meet_held_open(&fifo, true).await;
+
+    assert_not_answering(&outcome.expect_err("a held open fails the read"), &fifo);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_ranged_read_whose_open_the_filesystem_holds_fails_naming_the_path() {
+    let f = Fixture::create(false).await;
+    let fifo = f.root.join("held.fifo");
+    make_fifo(&fifo);
+    let ops = LocalFileOps::new_walking().with_answer_deadline_ms(HELD_ANSWER_DEADLINE_MS);
+
+    let outcome = settles(ops.read(
+        ReadRequest {
+            path: "held.fifo".to_owned(),
+            offset: Some(0),
+            limit_bytes: Some(16),
+        },
+        &f.ctx(),
+    ))
+    .await;
+    meet_held_open(&fifo, true).await;
+
+    assert_not_answering(&outcome.expect_err("a held open fails the read"), &fifo);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_write_whose_open_the_filesystem_holds_fails_naming_the_path() {
+    let f = Fixture::create(false).await;
+    let fifo = f.root.join("held.fifo");
+    make_fifo(&fifo);
+    let ops = LocalFileOps::new_walking().with_answer_deadline_ms(HELD_ANSWER_DEADLINE_MS);
+
+    let outcome = settles(ops.write(
+        WriteRequest {
+            path: "held.fifo".to_owned(),
+            bytes: b"x".to_vec(),
+            create_parent_dirs: false,
+            offset: None,
+            total: None,
+        },
+        &f.ctx(),
+    ))
+    .await;
+    meet_held_open(&fifo, false).await;
+
+    assert_not_answering(&outcome.expect_err("a held open fails the write"), &fifo);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_edit_whose_open_the_filesystem_holds_fails_naming_the_path() {
+    let f = Fixture::create(false).await;
+    let fifo = f.root.join("held.fifo");
+    make_fifo(&fifo);
+    let ops = LocalFileOps::new_walking().with_answer_deadline_ms(HELD_ANSWER_DEADLINE_MS);
+
+    let outcome = settles(ops.edit(
+        EditRequest {
+            path: "held.fifo".to_owned(),
+            exact: "a".to_owned(),
+            replacement: "b".to_owned(),
+        },
+        &f.ctx(),
+    ))
+    .await;
+    meet_held_open(&fifo, true).await;
+
+    assert_not_answering(&outcome.expect_err("a held open fails the edit"), &fifo);
 }

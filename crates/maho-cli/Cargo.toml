@@ -15,6 +15,7 @@ maho-core = { path = "../maho-core" }
 maho-process-env = { path = "../maho-process-env" }
 maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
+maho-machine-ops = { path = "../maho-machine-ops" }
 maho-interactive = { path = "../maho-interactive" }
 maho-rpc = { path = "../maho-rpc" }
 maho-tool-child = { path = "../maho-tool-child" }

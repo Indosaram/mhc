@@ -1,3 +1,6 @@
+use crate::definition::ToolError;
+use crate::fs_error_code::tool_error_from_machine;
+use maho_machine_ops::filesystem_answer;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -185,15 +188,21 @@ pub fn resolve_to_cwd(path: &str, cwd: &Path) -> PathBuf {
     }
     result
 }
-pub async fn path_exists(path: &Path) -> bool {
-    tokio::fs::metadata(path).await.is_ok()
+/// Whether `path` exists. A filesystem that does not answer is not an absence, so its error propagates and the
+/// caller stops probing instead of waiting again (senpi#6736).
+pub async fn path_exists(path: &Path) -> Result<bool, ToolError> {
+    match filesystem_answer(tokio::fs::metadata(path), "stat", path, None).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.is_filesystem_not_answering() => Err(tool_error_from_machine(error)),
+        Err(_) => Ok(false),
+    }
 }
-pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> PathBuf {
+pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> Result<PathBuf, ToolError> {
     let mut path = path.to_owned();
     let resolved = loop {
         let resolved = resolve_to_cwd(&path, cwd);
-        if path_exists(&resolved).await {
-            return resolved;
+        if path_exists(&resolved).await? {
+            return Ok(resolved);
         }
         match unquoted_path(&path) {
             Some(unquoted) => path = unquoted,
@@ -213,11 +222,11 @@ pub async fn resolve_read_path_async(path: &str, cwd: &Path) -> PathBuf {
         nfd.replace('\'', "\u{2019}"),
     ] {
         let candidate = PathBuf::from(candidate);
-        if candidate != resolved && path_exists(&candidate).await {
-            return candidate;
+        if candidate != resolved && path_exists(&candidate).await? {
+            return Ok(candidate);
         }
     }
-    resolved
+    Ok(resolved)
 }
 fn unquoted_path(path: &str) -> Option<String> {
     let path = path.trim();
@@ -295,7 +304,9 @@ mod tests {
         std::fs::write(&literal, "literal")?;
         std::fs::write(directory.path().join("name"), "unquoted")?;
         // When
-        let resolved = resolve_read_path_async("'name'", directory.path()).await;
+        let resolved = resolve_read_path_async("'name'", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, literal);
         Ok(())
@@ -310,7 +321,9 @@ mod tests {
         std::fs::write(&literal, "literal")?;
         std::fs::write(directory.path().join("name"), "unquoted")?;
         // When
-        let resolved = resolve_read_path_async("\"name\"", directory.path()).await;
+        let resolved = resolve_read_path_async("\"name\"", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, literal);
         Ok(())
@@ -329,7 +342,9 @@ mod tests {
             "\"'file name'\"",
         ] {
             // When
-            let resolved = resolve_read_path_async(input, directory.path()).await;
+            let resolved = resolve_read_path_async(input, directory.path())
+                .await
+                .expect("a path that answers resolves");
             // Then
             assert_eq!(resolved, expected, "input: {input}");
         }
@@ -347,7 +362,9 @@ mod tests {
             "quoted variant",
         )?;
         // When
-        let resolved = resolve_read_path_async("'Capture d'ecran.png'", directory.path()).await;
+        let resolved = resolve_read_path_async("'Capture d'ecran.png'", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, expected);
         Ok(())
@@ -358,7 +375,9 @@ mod tests {
         // Given
         let directory = tempfile::tempdir()?;
         // When
-        let resolved = resolve_read_path_async("\"'missing'\"", directory.path()).await;
+        let resolved = resolve_read_path_async("\"'missing'\"", directory.path())
+            .await
+            .expect("a path that answers resolves");
         // Then
         assert_eq!(resolved, directory.path().join("missing"));
         Ok(())

@@ -12,7 +12,9 @@ pub async fn process_file_arguments(
     let mut text = String::new();
     let mut images = Vec::new();
     for file in file_args {
-        let path = maho_tools::path_utils::resolve_read_path_async(file, cwd).await;
+        let path = maho_tools::path_utils::resolve_read_path_async(file, cwd)
+            .await
+            .map_err(|error| error.to_string())?;
         let metadata = tokio::fs::metadata(&path)
             .await
             .map_err(|_| format!("Error: File not found: {}", path.display()))?;
@@ -20,6 +22,7 @@ pub async fn process_file_arguments(
             continue;
         }
         let mime = crate::utils::mime::detect_supported_image_mime_type_from_file(&path)
+            .await
             .map_err(|error| error.to_string())?;
         let bytes = tokio::fs::read(&path)
             .await

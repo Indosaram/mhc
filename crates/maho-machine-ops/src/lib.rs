@@ -17,6 +17,10 @@ pub use files::bounded_realpath::{
     RESOLUTION_DEADLINE_MS, fold_path_for_case_insensitive_filesystem, is_missing_path_error,
     symlink_loop_error, with_resolution_deadline, with_resolution_deadline_ms,
 };
+pub use files::filesystem_answer::{
+    FILESYSTEM_ANSWER_DEADLINE_MS, FilesystemNotAnsweringError, filesystem_answer,
+    filesystem_answer_ms, open_answered, open_answered_ms,
+};
 pub use files::glob::{FdResolver, glob_to_regex};
 pub use files::mutation_queue::{
     CancelSignal, FileLockedByStuckModuleError, FileMutationLock, FileMutationLockError,

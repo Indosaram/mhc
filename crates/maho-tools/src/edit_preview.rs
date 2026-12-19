@@ -4,6 +4,9 @@ use crate::definition::ToolError;
 use crate::edit_diff::{
     Edit, EditDiffResult, apply_edits_to_normalized_content, generate_diff_string, normalize_to_lf,
 };
+use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
+use maho_machine_ops::open_answered;
+use tokio::io::AsyncReadExt;
 
 /// Compute the diff for one or more edit operations without applying them.
 /// Used for preview rendering in the TUI before the tool executes.
@@ -13,18 +16,24 @@ pub async fn compute_edits_diff(
     cwd: &std::path::Path,
 ) -> Result<EditDiffResult, ToolError> {
     let absolute = crate::path_utils::resolve_to_cwd(path, cwd);
-    if let Err(error) = tokio::fs::File::open(&absolute).await {
-        let code = match error.kind() {
-            std::io::ErrorKind::NotFound => "ENOENT",
-            std::io::ErrorKind::PermissionDenied => "EACCES",
-            std::io::ErrorKind::NotADirectory => "ENOTDIR",
-            _ => "UNKNOWN",
-        };
-        return Err(ToolError::Message(format!(
-            "Could not edit file: {path}. Error code: {code}."
-        )));
-    }
-    let bytes = tokio::fs::read(&absolute).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    let mut file = match open_answered(&absolute, &options, None).await {
+        Ok(file) => file,
+        // A filesystem that did not answer says so in its message, which its io_error code alone would hide
+        // (senpi#6736).
+        Err(error) if error.is_filesystem_not_answering() => {
+            return Err(tool_error_from_machine(error));
+        }
+        Err(error) => {
+            return Err(ToolError::Message(format!(
+                "Could not edit file: {path}. Error code: {}.",
+                machine_error_fs_code(&error)
+            )));
+        }
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).await?;
     let text = String::from_utf8_lossy(&bytes);
     let normalized = normalize_to_lf(text.strip_prefix('\u{feff}').unwrap_or(&text));
     let result = apply_edits_to_normalized_content(&normalized, edits, path)?;
