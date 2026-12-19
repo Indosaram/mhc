@@ -3,19 +3,13 @@
 //! No fixed sleeps or polling loops: child processes are waited on synchronously.
 
 use maho_core::kill_guard::{
-    KILL_GUARD_COMMAND, KILL_GUARD_SHIM_MARKER, KILL_GUARD_TAG, KillGuardCheckOptions,
-    KillGuardContext, KillGuardRuntime, KillGuardShell, KillGuardVantage, ProcessRow, ProcessView,
-    SelectResult, install_kill_guard_shims, kill_guard_environment, kill_guard_prompt_command,
-    render_kill_guard_shims, run_kill_guard_check,
+    KILL_GUARD_COMMAND, KILL_GUARD_TAG, KillGuardCheckOptions, KillGuardContext, KillGuardShell,
+    KillGuardVantage, ProcessRow, ProcessView, SelectResult, run_kill_guard_check,
 };
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
 const AGENT: i64 = 500;
-const PROTECTED: i64 = 4747;
-const SYSTEM_PATH: &str = "/usr/bin:/bin";
 
 fn synthetic_context(selected: Option<Vec<i64>>) -> KillGuardContext {
     let rows = vec![
@@ -246,8 +240,16 @@ fn check_command_decides_expanded_argv_and_fails_closed_on_malformed() {
 #[cfg(unix)]
 mod unix_shims {
     use super::*;
+    use maho_core::kill_guard::{
+        KILL_GUARD_SHIM_MARKER, KillGuardRuntime, install_kill_guard_shims, kill_guard_environment,
+        kill_guard_prompt_command, render_kill_guard_shims,
+    };
     use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
 
+    const PROTECTED: i64 = 4747;
+    const SYSTEM_PATH: &str = "/usr/bin:/bin";
     const RECORD: &str = r#"printf '%s' "${0##*/}" >> "$LOG"; for a do printf ' [%s]' "$a" >> "$LOG"; done; printf '\n' >> "$LOG""#;
     const SHELL_KILL_RECORDER: &str = concat!(
         r#"__kg_record() { printf '%s' "$1" >> "$LOG"; shift; for a do printf ' [%s]' "$a" >> "$LOG"; done; printf '\n' >> "$LOG"; }"#,

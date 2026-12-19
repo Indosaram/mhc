@@ -13,9 +13,12 @@ pub const READ_LIMIT: usize = 10 * 1024 * 1024;
 
 pub struct Fixture {
     _temp: TempDir,
+    // Read only by the process tests, which do not run on Windows.
+    #[cfg(not(windows))]
     pub base: PathBuf,
     pub root: PathBuf,
     pub outside: PathBuf,
+    #[cfg(not(windows))]
     pub state_dir: PathBuf,
     pub ops: Arc<dyn MachineOps>,
     /// Whether `root/escape` links to `outside`. Windows creates a symlink only with Developer Mode or an elevated
@@ -79,9 +82,11 @@ impl Fixture {
 
         Self {
             _temp: temp,
+            #[cfg(not(windows))]
             base,
             root,
             outside,
+            #[cfg(not(windows))]
             state_dir,
             ops,
             escape_linked,
@@ -142,6 +147,7 @@ pub async fn write_oversized_file(path: &Path) {
         .expect("write oversized file");
 }
 
+#[cfg(not(windows))]
 pub fn process_gone(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -158,6 +164,7 @@ pub fn process_gone(pid: u32) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 pub async fn pid_gone_within(pid: u32, ms: u64) -> bool {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
     loop {

@@ -2,25 +2,37 @@
 //! Covers holder reference stack, Windows no-op, user vs project settings, `!cmd` user bash vs agent
 //! bash tool environment, and `maho-tools` overlay registration.
 
+#[cfg(unix)]
 use maho_core::kill_guard::{
-    ActivateKillGuardRuntimeOptions, KillGuardHolder, KillGuardSetting,
-    activate_kill_guard_runtime, active_kill_guard_environment, kill_guard_protected_pids,
-    read_kill_guard_setting, release_kill_guard_runtime,
+    ActivateKillGuardRuntimeOptions, KillGuardHolder, activate_kill_guard_runtime,
+    active_kill_guard_environment, kill_guard_protected_pids, release_kill_guard_runtime,
 };
+use maho_core::kill_guard::{KillGuardSetting, read_kill_guard_setting};
+#[cfg(unix)]
 use maho_core::sdk::{CreateAgentSessionOptions, create_agent_session};
+#[cfg(unix)]
 use maho_core::session_manager::SessionManager;
+#[cfg(unix)]
 use maho_core::utils::shell::{get_shell_env, get_user_shell_env};
+#[cfg(unix)]
 use maho_tools::bash::{
     BashExecOptions, BashExit, BashOperations, BashToolOptions, create_bash_tool_definition,
 };
+#[cfg(unix)]
 use maho_tools::definition::{AbortSignal, ToolCall, ToolFuture};
+#[cfg(unix)]
 use serde_json::json;
+#[cfg(unix)]
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
 struct HolderGuard(KillGuardHolder);
 
+#[cfg(unix)]
 impl HolderGuard {
     fn new(agent_dir: &Path) -> Self {
         let holder = KillGuardHolder::new();
@@ -35,26 +47,31 @@ impl HolderGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for HolderGuard {
     fn drop(&mut self) {
         release_kill_guard_runtime(self.0);
     }
 }
 
+#[cfg(unix)]
 fn shim_root(agent_dir: &Path) -> String {
     agent_dir.join("kill-guard").to_string_lossy().into_owned()
 }
 
+#[cfg(unix)]
 fn first_path_entry(env: &BTreeMap<String, String>) -> &str {
     env.get("PATH")
         .and_then(|value| value.split(if cfg!(windows) { ';' } else { ':' }).next())
         .unwrap_or("")
 }
 
+#[cfg(unix)]
 struct RecordingOps {
     seen_envs: Mutex<Vec<Option<BTreeMap<String, String>>>>,
 }
 
+#[cfg(unix)]
 impl RecordingOps {
     fn new() -> Self {
         Self {
@@ -63,6 +80,7 @@ impl RecordingOps {
     }
 }
 
+#[cfg(unix)]
 impl BashOperations for RecordingOps {
     fn exec<'a>(
         &'a self,
