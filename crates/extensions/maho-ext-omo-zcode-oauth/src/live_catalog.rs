@@ -123,14 +123,19 @@ mod tests {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let url = format!("http://{}/models", listener.local_addr().unwrap());
         let peer = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("GET /models "));
+            // The port is ephemeral, so a stray connection meant for an earlier listener on the
+            // same port can arrive first under load; only the fetch's own request is served.
+            let (mut stream, mut reader, mut line) = loop {
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.starts_with("GET /models ") {
+                    break (stream, reader, line);
+                }
+            };
             let mut headers = String::new();
             loop {
                 line.clear();
