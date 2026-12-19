@@ -119,3 +119,81 @@ fn read_paths_are_resolved_and_deduplicated() {
         vec![std::path::PathBuf::from("/workspace/file")]
     );
 }
+fn apply_patch_event(input: serde_json::Value) -> ToolResultEvent {
+    ToolResultEvent {
+        tool_name: "apply_patch".into(),
+        tool_call_id: "c".into(),
+        input,
+        content: vec![],
+        details: None,
+        is_error: false,
+        usage: None,
+    }
+}
+#[test]
+fn apply_patch_collects_added_updated_and_moved_targets_but_not_deleted() {
+    let patch = "*** Begin Patch\n*** Add File: src/new.rs\n+fn a() {}\n*** Update File: src/old.rs\n*** Move to: src/renamed.rs\n@@\n-a\n+b\n*** Delete File: src/gone.rs\n*** Update File: /abs/kept.rs\r\n@@\n-x\n+y\n*** Add File: src/new.rs\n+dup\n*** End Patch";
+    assert_eq!(
+        extract_tool_paths(
+            &apply_patch_event(serde_json::json!({ "input": patch })),
+            std::path::Path::new("/workspace")
+        ),
+        vec![
+            std::path::PathBuf::from("/workspace/src/new.rs"),
+            std::path::PathBuf::from("/workspace/src/renamed.rs"),
+            std::path::PathBuf::from("/abs/kept.rs"),
+        ]
+    );
+}
+#[test]
+fn apply_patch_move_after_another_header_does_not_rename_it() {
+    let patch = "*** Begin Patch\n*** Update File: a.rs\n*** Delete File: b.rs\n*** Move to: c.rs\n*** End Patch";
+    assert_eq!(
+        extract_tool_paths(
+            &apply_patch_event(serde_json::json!({ "input": patch })),
+            std::path::Path::new("/workspace")
+        ),
+        vec![std::path::PathBuf::from("/workspace/a.rs")]
+    );
+}
+#[test]
+fn malformed_apply_patch_input_has_no_paths() {
+    for input in [
+        serde_json::json!({ "input": "not a patch at all\n*** Add File:   \n*** Move to: x.rs" }),
+        serde_json::json!({ "input": 42 }),
+        serde_json::json!("*** Add File: raw.rs"),
+        serde_json::Value::Null,
+    ] {
+        assert!(
+            extract_tool_paths(
+                &apply_patch_event(input.clone()),
+                std::path::Path::new("/workspace")
+            )
+            .is_empty(),
+            "{input}"
+        );
+    }
+}
+#[test]
+fn apply_patch_result_files_win_over_headers_and_skip_deletes() {
+    let mut event = apply_patch_event(serde_json::json!({
+        "input": "*** Begin Patch\n*** Add File: header-only.rs\n+x\n*** End Patch"
+    }));
+    event.details = Some(serde_json::json!({"result": {
+        "appliedFiles": ["kept.rs", "gone.rs", "moved/dest.rs"],
+        "details": {"appliedOperations": [
+            {"operationIndex": 0, "preview": {"filePath": "kept.rs", "operation": "update"}},
+            {"operationIndex": 1, "preview": {"filePath": "gone.rs", "operation": "delete"}},
+            {"operationIndex": 2, "preview": {"filePath": "src.rs", "movePath": "moved/dest.rs", "operation": "update"}}
+        ]}
+    }}));
+    assert_eq!(
+        extract_tool_paths(&event, std::path::Path::new("/workspace")),
+        vec![
+            std::path::PathBuf::from("/workspace/kept.rs"),
+            std::path::PathBuf::from("/workspace/moved/dest.rs"),
+        ]
+    );
+    event.details = Some(serde_json::json!({"result": {"appliedFiles": []}}));
+    assert!(extract_tool_paths(&event, std::path::Path::new("/workspace")).is_empty());
+}

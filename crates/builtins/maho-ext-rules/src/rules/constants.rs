@@ -55,6 +55,8 @@ pub const USER_HOME_RULE_SUBDIRS: &[&str] = &[
 pub const USER_HOME_SINGLE_FILES: &[&str] = &[".config/opencode/AGENTS.md", ".claude/CLAUDE.md"];
 pub const RULE_FILE_EXTENSIONS: &[&str] = &[".md", ".mdc"];
 pub const TRACKED_BUILTIN_TOOLS: &[&str] = &["read", "edit", "write"];
+/// omo #13313: apply_patch targets come from the patch headers (see apply_patch_paths).
+pub const PATCH_TOOLS: &[&str] = &["apply_patch"];
 pub const SCANNER_EXCLUDED_DIRS: &[&str] = &[
     "node_modules",
     ".git",

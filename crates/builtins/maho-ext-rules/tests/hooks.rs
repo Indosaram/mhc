@@ -415,6 +415,125 @@ async fn registered_hook_tracks_dynamic_injection_across_session_transitions() {
     }
 }
 
+async fn apply_patch_hook_result(
+    input: serde_json::Value,
+    details: Option<serde_json::Value>,
+) -> EventResult {
+    let root = tempfile::tempdir().expect("project");
+    std::fs::write(root.path().join("Cargo.toml"), "").expect("marker");
+    std::fs::create_dir_all(root.path().join(".omo/rules")).expect("rules");
+    std::fs::write(
+        root.path().join(".omo/rules/rust.md"),
+        "---\nglobs: '**/*.rs'\n---\nfixture rust rule",
+    )
+    .expect("rust rule");
+    std::fs::write(
+        root.path().join(".omo/rules/docs.md"),
+        "---\nglobs: '**/*.md'\n---\nfixture docs rule",
+    )
+    .expect("docs rule");
+    std::fs::create_dir_all(root.path().join("docs")).expect("docs");
+    std::fs::write(root.path().join("sample.rs"), "fn main() {}").expect("target");
+    std::fs::write(root.path().join("docs/guide.md"), "# guide").expect("target");
+    let ctx = with_cwd(context(), root.path());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("rules", "/tmp".into(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        ExtensionRuntime::default(),
+    );
+    api.runtime.bind(Arc::new(RecordingActions::default()));
+    let home = tempfile::tempdir().expect("home");
+    maho_ext_rules::Rules::register_with_config(
+        &mut api,
+        maho_ext_rules::config::config_from_environment(|_| None),
+        home.path().into(),
+    );
+    let mut event = ExtensionEvent::ToolResult(ToolResultEvent {
+        tool_name: "apply_patch".into(),
+        tool_call_id: "call".into(),
+        input,
+        content: Vec::new(),
+        details,
+        is_error: false,
+        usage: None,
+    });
+    api.registered.handlers[&EventKind::ToolResult][0](&mut event, &ctx)
+        .await
+        .expect("dispatch")
+}
+
+fn injected_text(result: EventResult) -> String {
+    let EventResult::ToolResult(ToolResultEventResult {
+        content: Some(content),
+        ..
+    }) = result
+    else {
+        panic!("expected dynamic rule injection")
+    };
+    content
+        .into_iter()
+        .filter_map(|content| match content {
+            ToolContent::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn apply_patch_update_injects_matching_path_rule() {
+    let result = apply_patch_hook_result(serde_json::json!({
+        "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-fn main() {}\n+fn main() { }\n*** End Patch"
+    }), None)
+    .await;
+    let text = injected_text(result);
+    assert!(text.contains("fixture rust rule"), "{text}");
+    assert!(!text.contains("fixture docs rule"), "{text}");
+}
+
+#[tokio::test]
+async fn apply_patch_multi_file_patch_injects_rules_for_every_target() {
+    let result = apply_patch_hook_result(serde_json::json!({
+        "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-a\n+b\n*** Add File: docs/guide.md\n+# guide\n*** End Patch"
+    }), None)
+    .await;
+    let text = injected_text(result);
+    assert!(text.contains("fixture rust rule"), "{text}");
+    assert!(text.contains("fixture docs rule"), "{text}");
+}
+
+#[tokio::test]
+async fn partial_apply_patch_injects_rules_only_for_applied_files() {
+    let result = apply_patch_hook_result(
+        serde_json::json!({
+            "input": "*** Begin Patch\n*** Update File: sample.rs\n@@\n-a\n+b\n*** Update File: docs/guide.md\n@@\n-x\n+y\n*** End Patch"
+        }),
+        Some(serde_json::json!({
+            "result": {
+                "appliedFiles": ["sample.rs"],
+                "failures": [{
+                    "operationIndex": 1,
+                    "filePath": "docs/guide.md",
+                    "operation": "update",
+                    "message": "context not found"
+                }],
+                "hasPartialSuccess": true
+            }
+        })),
+    )
+    .await;
+    let text = injected_text(result);
+    assert!(text.contains("fixture rust rule"), "{text}");
+    assert!(!text.contains("fixture docs rule"), "{text}");
+}
+
+#[tokio::test]
+async fn malformed_apply_patch_injects_nothing() {
+    let result =
+        apply_patch_hook_result(serde_json::json!({"input": "no headers here"}), None).await;
+    assert!(matches!(result, EventResult::None));
+}
+
 fn write_file(root: &Path, relative: &str, content: &str) -> std::path::PathBuf {
     let path = root.join(relative);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
