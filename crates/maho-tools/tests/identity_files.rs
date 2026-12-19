@@ -145,7 +145,7 @@ async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
         std::fs::write(root.join(name), "device in a normal file\n").expect("write plain");
     }
     // rg fails a whole search on a file it cannot read, so an identity nobody may read shows whether rg opens it.
-    std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0))
+    std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o0))
         .expect("lock the identity");
     let cwd = root.to_string_lossy().into_owned();
     let request = GrepEngineRequest {

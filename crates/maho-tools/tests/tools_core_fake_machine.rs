@@ -3,8 +3,7 @@ use maho_machine_ops::{
     GrepRequest, GrepResult, HandleInfo, HostFacts, InfoOps, Limits, ListRequest, ListResult,
     MachineOpError, MachineOps, MessageRequest, MessageResult, OpContext, OpErrorCode, OpFuture,
     ProcessHandle, ProcessInfo, ProcessInfoRequest, ProcessOps, ReadRequest, ReadResult,
-    SpawnRequest, StatAccess, StatRequest, StatResult, WriteRequest, WriteResult,
-    filesystem_answer_ms,
+    SpawnRequest, StatRequest, StatResult, WriteRequest, WriteResult, filesystem_answer_ms,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -264,6 +263,7 @@ impl FileOps for FakeMachine {
             if let Some(access_mode) = req.access {
                 #[cfg(unix)]
                 {
+                    use maho_machine_ops::StatAccess;
                     use nix::unistd::{AccessFlags, access};
                     let flags = match access_mode {
                         StatAccess::Read => AccessFlags::R_OK,
