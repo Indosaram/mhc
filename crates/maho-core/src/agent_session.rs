@@ -12689,8 +12689,41 @@ impl AgentSession {
             };
             summary.push_str(&format!("\n\nEarlier checkpoint:\n{carried}"));
         }
+        // `(cut, first kept entry id, tokens left)` when the slice that keeps `branch[cut..]` fits
+        // the target's window.
+        let fit = |branch: &mut Vec<Value>, cut: usize| -> Option<(usize, String, u64)> {
+            let id = branch
+                .get(cut)
+                .and_then(|entry| entry["id"].as_str())
+                .map(str::to_owned)?;
+            // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
+            let parent_id = branch.last().map(|entry| entry["id"].clone());
+            let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
+                "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
+                "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
+            // The appended slice pins the session's first user message (oh-my-openagent#9570).
+            // DIVERGENCE(senpi agent-session.ts): upstream's preview omits the pin; see `pinned_brief_field`.
+            if let Some(brief) = crate::session_brief::pinned_brief_field(branch, &id) {
+                preview["firstUserMessage"] = brief;
+            }
+            branch.push(preview);
+            let after: u64 = crate::session_manager::build_session_context(
+                branch,
+                Some("__senpi_resume_slice_preview__"),
+            )
+            .messages
+            .iter()
+            .map(crate::compaction::compaction::estimate_tokens)
+            .sum();
+            branch.pop();
+            (after.saturating_add(overhead) <= model.context_window).then_some((cut, id, after))
+        };
         let mut target = model.context_window.saturating_sub(overhead);
+        if target < 1_024 {
+            return Ok(live);
+        }
         let mut last_cut = None;
+        let mut slice = None;
         while target >= 1_024 {
             let cut = crate::compaction::compaction::find_cut_point(
                 &entries,
@@ -12701,64 +12734,51 @@ impl AgentSession {
             .first_kept_entry_index;
             if last_cut != Some(cut) {
                 last_cut = Some(cut);
-                if let Some(id) = entries
-                    .get(cut)
-                    .and_then(|entry| entry["id"].as_str())
-                    .map(str::to_owned)
-                {
-                    let id = id.as_str();
-                    // PERF-DIVERGENCE(senpi agent-session.ts): upstream builds a synthetic preview entry per cut; the port deep-cloned the whole entry list for each cut, so we push the preview onto the local list and pop it after. The estimate is identical.
-                    let parent_id = entries.last().map(|entry| entry["id"].clone());
-                    let mut preview = serde_json::json!({"type":"compaction","id":"__senpi_resume_slice_preview__",
-                        "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
-                        "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
-                    // The appended slice pins the session's first user message (oh-my-openagent#9570).
-                    // DIVERGENCE(senpi agent-session.ts): upstream's preview omits the pin; see `pinned_brief_field`.
-                    if let Some(brief) = crate::session_brief::pinned_brief_field(&entries, id) {
-                        preview["firstUserMessage"] = brief;
-                    }
-                    entries.push(preview);
-                    let after: u64 = crate::session_manager::build_session_context(
-                        &entries,
-                        Some("__senpi_resume_slice_preview__"),
-                    )
-                    .messages
-                    .iter()
-                    .map(crate::compaction::compaction::estimate_tokens)
-                    .sum();
-                    entries.pop();
-                    if after.saturating_add(overhead) <= model.context_window {
-                        // The restored context this slice replaces names the reply language (omo#11527).
-                        let reply_language =
-                            crate::compaction_reply_language::compaction_reply_language_fields(
-                                &crate::session_manager::build_session_context(
-                                    &entries,
-                                    entries.last().and_then(|entry| entry["id"].as_str()),
-                                )
-                                .messages,
-                            );
-                        self.with_session_manager_mut(|manager| manager.append_compaction_with_reply_language(&summary, id, measured as i64,
-                            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, reply_language));
-                        let context =
-                            self.with_session_manager(|manager| manager.current_context());
-                        self.agent.set_messages(
-                            context
-                                .messages
-                                .into_iter()
-                                .map(session_message_from_value)
-                                .collect::<Result<_, _>>()
-                                .map_err(|error| error.to_string())?,
-                        );
-                        self.state().message_revision += 1;
-                        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
-                            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
-                        return Ok(after);
-                    }
+                slice = fit(&mut entries, cut);
+                if slice.is_some() {
+                    break;
                 }
             }
             target /= 2;
         }
-        Ok(live)
+        // `find_cut_point` keeps the entry that crosses its budget, so halving the budget never
+        // drops one oldest turn larger than the window (senpi#3447): the earliest user turn whose
+        // slice fits is the fallback.
+        let slice = slice.or_else(|| {
+            let user_turns =
+                crate::compaction::resume_slice::resume_slice_user_turns(&entries, start);
+            crate::compaction::resume_slice::plan_at_earliest_fitting_user_turn(
+                &user_turns,
+                |cut| fit(&mut entries, cut),
+            )
+        });
+        let Some((cut, id, after)) = slice else {
+            return Ok(live);
+        };
+        let id = id.as_str();
+        // The restored context this slice replaces names the reply language (omo#11527).
+        let reply_language = crate::compaction_reply_language::compaction_reply_language_fields(
+            &crate::session_manager::build_session_context(
+                &entries,
+                entries.last().and_then(|entry| entry["id"].as_str()),
+            )
+            .messages,
+        );
+        self.with_session_manager_mut(|manager| manager.append_compaction_with_reply_language(&summary, id, measured as i64,
+            Some(serde_json::json!({"schema":"senpi.compaction.resume-slice.v1","origin":"resume-admission"})), None, None, reply_language));
+        let context = self.with_session_manager(|manager| manager.current_context());
+        self.agent.set_messages(
+            context
+                .messages
+                .into_iter()
+                .map(session_message_from_value)
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?,
+        );
+        self.state().message_revision += 1;
+        self.emit(AgentSessionEvent::ResumeContextReduced { tokens_before: measured, tokens_after: after,
+            dropped_entries: cut.saturating_sub(start), notice: format!("Restored context of {measured} tokens exceeded this model's window, so older context was reduced to {after} tokens before the first prompt. The full transcript is preserved in the session file.") });
+        Ok(after)
     }
 
     /// senpi `_recordRejectedModelChange` (#1526): persist the refusal, then emit it.

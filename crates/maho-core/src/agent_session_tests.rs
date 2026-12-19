@@ -18038,6 +18038,126 @@ async fn fallback_reduction_retains_selected_branch_not_abandoned_tail() {
     );
 }
 
+/// Text `estimate_tokens` counts as `tokens` tokens; the spaces keep it from reading as a base64 run.
+fn estimated_tokens_text(tokens: u64) -> String {
+    "w ".repeat((tokens * 2) as usize)
+}
+
+fn reply_message(stop_reason: &str, timestamp: i64) -> serde_json::Value {
+    json!({"role":"assistant","content":[{"type":"text","text":"ok"}],
+        "api":"faux","provider":"faux","model":"faux-1","stopReason":stop_reason,"timestamp":timestamp,
+        "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}})
+}
+
+fn session_context_tokens(session: &AgentSession) -> u64 {
+    estimate_messages_tokens(
+        &session
+            .with_session_manager(|manager| manager.current_context())
+            .messages,
+    )
+}
+
+/// A session recording a 400-token brief, an oldest turn that alone fills the rung's window, then
+/// `turns`: `find_cut_point` keeps the entry that crosses its budget, so only a cut at a later
+/// user turn can fit (senpi#3447). Returns the rung and the recorded entries.
+fn oversized_oldest_turn_session(
+    turns: Vec<serde_json::Value>,
+) -> (AgentSession, Model, Vec<serde_json::Value>) {
+    let session = test_session_with_stream_function(false);
+    let mut primary = test_model();
+    primary.context_window = 1_000_000;
+    session.agent.set_model(primary);
+    let mut rung = test_model();
+    rung.id = "fallback-small".to_owned();
+    let (budget, repairable) = session.model_budget(&rung, 0, false).expect("rung budget");
+    assert!(repairable, "a reduction can repair the rung");
+    let slice_budget = rung.context_window - budget.required_tokens;
+    let recorded = session.with_session_manager_mut(|manager| {
+        let mut recorded = vec![
+            manager.append_message(
+                json!({"role":"user","content":estimated_tokens_text(400),"timestamp":0}),
+            ),
+            manager.append_message(
+                json!({"role":"user","content":estimated_tokens_text(slice_budget),"timestamp":1}),
+            ),
+        ];
+        recorded.extend(turns.into_iter().map(|turn| manager.append_message(turn)));
+        recorded
+    });
+    (session, rung, recorded)
+}
+
+#[tokio::test]
+async fn fallback_reduction_cuts_at_the_earliest_user_turn_when_the_oldest_turn_fills_the_window() {
+    let (session, rung, recorded) = oversized_oldest_turn_session(vec![
+        reply_message("stop", 2),
+        json!({"role":"user","content":estimated_tokens_text(40),"timestamp":3}),
+        reply_message("stop", 4),
+        json!({"role":"user","content":estimated_tokens_text(40),"timestamp":5}),
+        reply_message("stop", 6),
+    ]);
+    let measured = session_context_tokens(&session);
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, measured)
+        .expect("fallback reduction");
+
+    session
+        .assert_model_usable(&rung, reduced)
+        .expect("the reduced context fits the rung");
+    assert_eq!(session_context_tokens(&session), reduced);
+    let entries = session.with_session_manager(|manager| manager.entries());
+    let slice = entries
+        .iter()
+        .find(|entry| entry["details"]["schema"] == "senpi.compaction.resume-slice.v1")
+        .expect("a resume slice was recorded");
+    // The first user turn after the oldest one, not the later user turn and not the oldest turn.
+    assert_eq!(slice["firstKeptEntryId"], recorded[3]["id"]);
+    assert_eq!(slice["firstUserMessage"]["entryId"], recorded[0]["id"]);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["type"] == "message")
+            .count(),
+        recorded.len()
+    );
+    let retained_user_turns: Vec<String> = session
+        .messages()
+        .iter()
+        .map(user_message_text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    assert_eq!(
+        retained_user_turns,
+        [400, 40, 40].map(estimated_tokens_text)
+    );
+}
+
+#[tokio::test]
+async fn fallback_reduction_refuses_a_slice_that_keeps_only_the_failed_request() {
+    // The last user turn is the request that just failed (#1873): it fits on its own, but a slice
+    // that keeps no completed reply repairs nothing.
+    let (session, rung, _) = oversized_oldest_turn_session(vec![
+        reply_message("stop", 2),
+        json!({"role":"user","content":estimated_tokens_text(40),"timestamp":3}),
+        reply_message("error", 4),
+    ]);
+    let measured = session_context_tokens(&session);
+
+    let reduced = session
+        .reduce_for_switch_target(&rung, measured)
+        .expect("a refused reduction is not an error");
+
+    assert_eq!(reduced, measured);
+    assert!(
+        !session
+            .with_session_manager(|manager| manager.entries())
+            .iter()
+            .any(|entry| entry["type"] == "compaction")
+    );
+}
+
 #[tokio::test]
 async fn fallback_switch_reduces_context_without_losing_recorded_transcript() {
     let session = keyed_test_session();

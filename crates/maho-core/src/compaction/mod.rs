@@ -6,6 +6,7 @@ pub mod compaction;
 pub mod estimate_cache_key;
 pub mod ideal_settings;
 pub mod lifecycle;
+pub mod resume_slice;
 pub mod settings;
 pub mod stream_watchdog;
 pub mod stuck_overflow;

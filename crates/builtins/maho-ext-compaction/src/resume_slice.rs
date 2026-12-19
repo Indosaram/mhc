@@ -1,6 +1,9 @@
 use crate::model_usability_budget::ModelUsabilityBudgetProjection;
 use maho_core::{
-    compaction::compaction::{estimate_tokens, find_cut_point},
+    compaction::{
+        compaction::{estimate_tokens, find_cut_point},
+        resume_slice::{plan_at_earliest_fitting_user_turn, resume_slice_user_turns},
+    },
     session_manager::build_session_context,
 };
 use serde_json::{Value, json};
@@ -115,49 +118,8 @@ pub fn plan_resume_slice(
         }
         target = (target / 2.0).floor();
     }
-    plan_at_earliest_fitting_user_turn(entries, boundary, plan_at)
-}
-/// senpi `planAtEarliestFittingUserTurn`: `find_cut_point` keeps the entry that crosses its budget,
-/// so a single oldest turn larger than the whole budget is never dropped by the halving above. A cut
-/// at a user turn is always boundary-safe, and the kept context only shrinks as the cut moves later
-/// (`plan_at` charges it the pinned brief), so the earliest fitting user turn is found by binary
-/// search (senpi#3447). A cut must keep a completed assistant reply: reducing the conversation to
-/// only the request that just failed is no repair (#1873).
-fn plan_at_earliest_fitting_user_turn(
-    entries: &[Value],
-    boundary: usize,
-    plan_at: impl Fn(usize) -> Option<ResumeSlicePlan>,
-) -> Option<ResumeSlicePlan> {
-    let last_completed_reply = entries.iter().rposition(|entry| {
-        message_role(entry) == Some("assistant")
-            && !matches!(
-                entry["message"]["stopReason"].as_str(),
-                Some("error" | "aborted")
-            )
-    })?;
-    let user_turns: Vec<usize> = (boundary + 1..last_completed_reply)
-        .filter(|&index| message_role(&entries[index]) == Some("user"))
-        .collect();
-    let (mut low, mut high) = (0, user_turns.len());
-    let mut best = None;
-    while low < high {
-        let middle = low + (high - low) / 2;
-        match plan_at(user_turns[middle]) {
-            Some(plan) => {
-                best = Some(plan);
-                high = middle;
-            }
-            None => low = middle + 1,
-        }
-    }
-    best
-}
-/// The role of a `message` entry's message; any other entry has none.
-fn message_role(entry: &Value) -> Option<&str> {
-    if entry["type"] != "message" {
-        return None;
-    }
-    entry["message"]["role"].as_str()
+    let user_turns = resume_slice_user_turns(entries, boundary);
+    plan_at_earliest_fitting_user_turn(&user_turns, plan_at)
 }
 
 #[cfg(test)]
