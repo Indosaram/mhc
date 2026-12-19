@@ -141,7 +141,7 @@ impl Workspace {
                 "adversarialCases": []
             },
             "gateReview": {
-                "by": "category:deep-high",
+                "by": "category:deep",
                 "recommendation": "APPROVE",
                 "reportPath": format!("{attempt_dir}/gate-review.md"),
                 "evidence": "the reviewer approved the change",

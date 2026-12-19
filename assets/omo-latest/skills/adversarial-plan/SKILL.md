@@ -31,7 +31,7 @@ Five members, one line of attack each. Category names are mhc config keys; a pro
 |---|---|---|---|
 | `minimalist` | simplicity critic | scope that is not needed, abstractions built for imagined futures, polish nobody asked for; wants things cut or shrunk | `unspecified-low` |
 | `breakage` | failure-mode critic | edge cases, effects across modules, state changes, error paths, tests that would break, how far a mistake spreads | `unspecified-high` |
-| `evidence` | evidence auditor | any claim without proof: wants `file:line` for code, a doc URL for libraries, otherwise writes "no evidence found" | `deep-low` |
+| `evidence` | evidence auditor | any claim without proof: wants `file:line` for code, a doc URL for libraries, otherwise writes "no evidence found" | `deep` |
 | `structure` | architecture critic | coupling, leaky interfaces, mixed responsibilities, debt — and equally, needless patterns; wants the simplest design that meets real requirements | `ultrabrain` |
 | `alternatives` | reframing critic | anchoring on the first idea; must put forward concrete other approaches or reframe toward what the user actually needs; the obvious answer only stands if it beats them | `artistry` |
 
@@ -68,7 +68,7 @@ team_create({
   "members": [
     { "name": "minimalist",   "category": "unspecified-low",  "task": "<from template>" },
     { "name": "breakage",     "category": "unspecified-high", "task": "<from template>" },
-    { "name": "evidence",     "category": "deep-low",         "task": "<from template>" },
+    { "name": "evidence",     "category": "deep",             "task": "<from template>" },
     { "name": "structure",    "category": "ultrabrain",       "task": "<from template>" },
     { "name": "alternatives", "category": "artistry",         "task": "<from template>" }
   ]
@@ -77,7 +77,7 @@ team_create({
 
 - Do not add a lead member; you are the lead automatically.
 - Keep the team **name** `team_create` returns (`adversarial-plan`). Every later `task_send` targets `adversarial-plan/<member>` (or `adversarial-plan/*` for all), and `team_stop` takes it as `team`.
-- **Retry rule:** if the call fails because `deep-low` does not resolve, retry **once** with the same spec minus `evidence`, and tell the user the panel is down to four. Any other failure: report it and stop.
+- **Retry rule:** if the call fails because `deep` does not resolve, retry **once** with the same spec minus `evidence`, and tell the user the panel is down to four. Any other failure: report it and stop.
 
 ## 4. How waiting works
 

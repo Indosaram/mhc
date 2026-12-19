@@ -225,7 +225,8 @@ fn skip_digits(text: &str) -> Option<&str> {
 }
 
 /// Whether the failure is the engine's start-minimum refusal (omo #11343): "context window N
-/// tokens is S tokens short of the R-token minimum".
+/// tokens is S tokens short of the R-token minimum" (senpi) or "... of the R-token requirement"
+/// (mhc's engine, maho-core `agent_session.rs`).
 pub fn is_context_too_small(text: &str) -> bool {
     let text = text.to_lowercase();
     text.match_indices("context window ")
@@ -233,8 +234,10 @@ pub fn is_context_too_small(text: &str) -> bool {
             let shape = |rest: &str| -> Option<()> {
                 let rest = skip_digits(rest)?.strip_prefix(" tokens is ")?;
                 let rest = skip_digits(rest)?.strip_prefix(" tokens short of the ")?;
-                skip_digits(rest)?
-                    .starts_with("-token minimum")
+                let rest = skip_digits(rest)?;
+                ["-token minimum", "-token requirement"]
+                    .iter()
+                    .any(|end| rest.starts_with(end))
                     .then_some(())
             };
             shape(&text[start + needle.len()..]).is_some()
@@ -388,6 +391,23 @@ pub struct Refusal {
     /// Every model of the failed provider would fail the same way (a credential failure, an
     /// account-wide limit), so the walk drops the whole provider.
     pub provider_wide: bool,
+    /// The scope of a spent usage limit.
+    pub limit: Option<UsageLimitScope>,
+}
+
+impl Refusal {
+    /// Whether the walk drops every model of `provider`, the provider of the refused model.
+    /// `earlier` are the task's refusals before this one. An ambiguous limit walks in list order,
+    /// so the next rung on the same provider is tried once; when that probe hits a limit too, the
+    /// provider counts as spent (omo credential-failure.ts `runtimeFallbackCandidates`, #11383).
+    pub fn drops_provider(&self, provider: &str, earlier: &[ModelRefusal]) -> bool {
+        self.provider_wide
+            || (self.limit == Some(UsageLimitScope::Ambiguous)
+                && earlier.last().is_some_and(|previous| {
+                    previous.reason == RefusalReason::UsageLimit
+                        && split_model(&previous.model).is_some_and(|(p, _)| p == provider)
+                }))
+    }
 }
 
 /// The refusal `text` (record error plus log tail) reports for a run on `model_id`; `None` for
@@ -395,19 +415,24 @@ pub struct Refusal {
 /// every other class, a 401 in the same answer included (omo #11355); a credential failure
 /// outranks a usage limit (omo credential-failure.ts `runtimeFallbackCandidates`).
 pub fn refusal_of(text: &str, model_id: Option<&str>) -> Option<Refusal> {
-    let (reason, provider_wide) = if is_model_not_found(text) {
-        (RefusalReason::ModelNotFound, false)
+    let (reason, provider_wide, limit) = if is_model_not_found(text) {
+        (RefusalReason::ModelNotFound, false, None)
     } else if is_context_too_small(text) {
-        (RefusalReason::ModelContextTooSmall, false)
+        (RefusalReason::ModelContextTooSmall, false, None)
     } else if classify(text, model_id).is_credential() {
-        (RefusalReason::NotSignedIn, true)
+        (RefusalReason::NotSignedIn, true, None)
     } else {
         let scope = usage_limit_scope(text)?;
-        (RefusalReason::UsageLimit, scope == UsageLimitScope::Account)
+        (
+            RefusalReason::UsageLimit,
+            scope == UsageLimitScope::Account,
+            Some(scope),
+        )
     };
     Some(Refusal {
         reason,
         provider_wide,
+        limit,
     })
 }
 
@@ -421,8 +446,14 @@ pub fn refusal_detail(text: &str) -> Option<String> {
 }
 
 /// The lines added to the error of a task whose designated models all refused it (omo
-/// model-refusals.ts `describeExhaustedChain`).
-pub fn describe_exhausted_chain(record: &TaskRecord, refusals: &[ModelRefusal]) -> String {
+/// model-refusals.ts `describeExhaustedChain`). `parent_model` is the delegating session's
+/// model: after a credential failure it is the last candidate (task.md Delta D4), so when it was
+/// tried too the lines say so instead of upstream's "never runs on any other model".
+pub fn describe_exhausted_chain(
+    record: &TaskRecord,
+    refusals: &[ModelRefusal],
+    parent_model: Option<&str>,
+) -> String {
     let subject = match record.model_source.strip_prefix("category:") {
         Some(rest) => format!(
             "category \"{}\"",
@@ -430,9 +461,16 @@ pub fn describe_exhausted_chain(record: &TaskRecord, refusals: &[ModelRefusal]) 
         ),
         None => format!("agent \"{}\"", record.agent),
     };
-    let mut lines = vec![format!(
-        "Every designated model for {subject} was refused, and a child never runs on any other model:"
-    )];
+    let parent_tried =
+        parent_model.filter(|parent| refusals.iter().any(|refusal| refusal.model == *parent));
+    let mut lines = vec![match parent_tried {
+        Some(parent) => format!(
+            "Every designated model for {subject} was refused, and so was this session's model {parent}:"
+        ),
+        None => format!(
+            "Every designated model for {subject} was refused, and a child never runs on any other model:"
+        ),
+    }];
     for refusal in refusals {
         let detail = refusal
             .detail
@@ -697,5 +735,71 @@ mod tests {
         assert!(account.provider_wide);
         assert_eq!(refusal_of("500 internal error", None), None);
         assert!(!is_context_too_small("context window 8000 tokens is fine"));
+    }
+
+    /// mhc's engine words the start minimum as a requirement (maho-core `agent_session.rs`).
+    #[test]
+    fn the_engines_context_requirement_is_too_small() {
+        let text = format!(
+            "Model \"{}/{}\" cannot {}: context window {} tokens is {} tokens short of the {}-token requirement.",
+            "a", "m", "start", 8000, 2000, 10000
+        );
+        assert!(is_context_too_small(&text));
+        assert_eq!(
+            refusal_of(&text, Some("m")).map(|refusal| refusal.reason),
+            Some(RefusalReason::ModelContextTooSmall)
+        );
+        assert!(!is_context_too_small(
+            "context window 8000 tokens is 2000 tokens short of the 10000-token budget."
+        ));
+    }
+
+    /// omo #11383: an ambiguous limit drops only its model until the same-provider probe hits a
+    /// limit too; then the provider counts as spent.
+    #[test]
+    fn an_ambiguous_limit_spends_the_provider_after_one_probe() {
+        let ambiguous = refusal_of("You have hit your weekly limit.", None).expect("refusal");
+        assert_eq!(ambiguous.limit, Some(UsageLimitScope::Ambiguous));
+        assert!(!ambiguous.drops_provider("a", &[]));
+        let earlier = |model: &str, reason| ModelRefusal {
+            model: model.into(),
+            reason,
+            detail: None,
+        };
+        assert!(ambiguous.drops_provider("a", &[earlier("a/one", RefusalReason::UsageLimit)]));
+        assert!(!ambiguous.drops_provider("a", &[earlier("b/one", RefusalReason::UsageLimit)]));
+        assert!(!ambiguous.drops_provider("a", &[earlier("a/one", RefusalReason::ModelNotFound)]));
+        let scoped =
+            refusal_of("Weekly usage limit reached for Opus models", None).expect("refusal");
+        assert!(!scoped.drops_provider("a", &[earlier("a/one", RefusalReason::UsageLimit)]));
+    }
+
+    #[test]
+    fn the_exhausted_chain_names_a_tried_parent_model() {
+        let record = TaskRecord {
+            model_source: "category:c (fallback: a credentials rejected)".into(),
+            ..crate::record::sample("T1")
+        };
+        let refusals = [
+            ModelRefusal {
+                model: "a/one".into(),
+                reason: RefusalReason::NotSignedIn,
+                detail: None,
+            },
+            ModelRefusal {
+                model: "p/main".into(),
+                reason: RefusalReason::ModelNotFound,
+                detail: None,
+            },
+        ];
+        let text = describe_exhausted_chain(&record, &refusals, Some("p/main"));
+        assert!(text.contains("category \"c\""), "{text}");
+        assert!(
+            text.contains("so was this session's model p/main"),
+            "{text}"
+        );
+        assert!(!text.contains("never runs"), "{text}");
+        let text = describe_exhausted_chain(&record, &refusals[..1], Some("p/main"));
+        assert!(text.contains("never runs on any other model"), "{text}");
     }
 }

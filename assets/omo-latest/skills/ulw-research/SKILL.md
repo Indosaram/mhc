@@ -6,7 +6,7 @@ argument-hint: "<research question>"
 
 ## Tools on mhc
 
-Research workers are `task` children: `subagent_type: "explore"` for codebase axes, `subagent_type: "librarian"` for docs and remote repositories, and `category` workers (`deep-low`, `unspecified-high`, `quick`, ...) for web, expansion, and verification lanes, with the skills each needs in `load_skills`. Fan a wave out in one `task` call with a `tasks` array (up to 16) or several `run_in_background: true` calls; completions arrive as notifications. A child sees only its `prompt`, so every spawn message below is self-contained. `task_send` relays a lead or steering to a running child, `task_output` gives one midpoint peek, and `task_cancel` stops a lane. Cooperating teams use `team_create` / `team_members` / `team_stop` with members messaged through `task_send` (`<team>/<member>`). For long passes, require `WORKING: <axis> - <phase>` and `BLOCKED: <reason>` only when progress stops; a child that returns without its deliverable gets one `task_send` follow-up before the lane is recorded inconclusive.
+Research workers are `task` children: `subagent_type: "explore"` for codebase axes, `subagent_type: "librarian"` for docs and remote repositories, and `category` workers (`deep`, `unspecified-high`, `quick`, ...) for web, expansion, and verification lanes, with the skills each needs in `load_skills`. Fan a wave out in one `task` call with a `tasks` array (up to 16) or several `run_in_background: true` calls; completions arrive as notifications. A child sees only its `prompt`, so every spawn message below is self-contained. `task_send` relays a lead or steering to a running child, `task_output` gives one midpoint peek, and `task_cancel` stops a lane. Cooperating teams use `team_create` / `team_members` / `team_stop` with members messaged through `task_send` (`<team>/<member>`). For long passes, require `WORKING: <axis> - <phase>` and `BLOCKED: <reason>` only when progress stops; a child that returns without its deliverable gets one `task_send` follow-up before the lane is recorded inconclusive.
 
 # ULW-RESEARCH — Maximum-Saturation Research
 
@@ -136,7 +136,7 @@ Full role protocols and the example spawn: [references/research-collection.md](r
 Collect returns as they land:
 1. Journal return into `wave-<N>-<kind>-<axis>.md` with verbatim EXPAND markers.
 2. Deduplicate new markers against `expansion-log.md`.
-3. Spawn expansion workers for unchecked leads immediately (`task(category="deep-low", ...)`; add `load_skills=["browser"]` only when `Collection: browser`).
+3. Spawn expansion workers for unchecked leads immediately (`task(category="deep", ...)`; add `load_skills=["browser"]` only when `Collection: browser`).
 4. Record wave in `expansion-log.md`.
 5. Relay user steering to all workers immediately.
 

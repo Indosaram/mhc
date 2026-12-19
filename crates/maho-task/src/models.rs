@@ -117,11 +117,6 @@ pub fn resolve_without(
     {
         models.push(parent.clone());
     }
-    // Availability unknown: the next designated model runs unverified, as at the first choice.
-    let unverified = models
-        .first()
-        .cloned()
-        .filter(|_| plan.available.is_empty());
     let mut models = models.into_iter();
     let input = DelegateInput {
         user_model: models.next(),
@@ -139,7 +134,7 @@ pub fn resolve_without(
             Some((resolved.model, thinking))
         }
         DelegateChoice::Resolved(_) => None,
-        DelegateChoice::Deferred | DelegateChoice::None => parent.or(unverified).map(|model| {
+        DelegateChoice::Deferred | DelegateChoice::None => parent.map(|model| {
             let thinking =
                 thinking_of(plan.reasoning_of(&model)).or(thinking_of(plan.reasoning.as_deref()));
             (model, thinking)
@@ -333,7 +328,7 @@ pub fn category_models(view: Option<&Value>, name: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut models: Vec<String> = user.map_or_else(Vec::new, |fields| {
-        let (primary, fallbacks, _) = category_input(fields);
+        let (primary, fallbacks) = category_input(fields);
         primary.into_iter().chain(fallbacks).collect()
     });
     if let Some(builtin) = builtin_category(name) {
@@ -370,18 +365,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// Mapping of one category definition (§5.4): `models` first entry + rest, else `model` +
-/// `fallback_models`; reasoning from the selected entry, then `reasoning`, then legacy
-/// `reasoningEffort`/`variant`.
-fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String>) {
+/// `fallback_models`. Reasoning comes from the selected entry ([`entry_reasonings`]), then the
+/// category's `reasoning`, then legacy `reasoningEffort`/`variant`.
+fn category_input(fields: &Value) -> (Option<String>, Vec<String>) {
     let entries = fields.get("models").and_then(Value::as_array);
     if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
         let models = string_list(Some(&Value::Array(entries.clone())));
-        let first_reasoning = entries[0]
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let mut models = models.into_iter();
-        return (models.next(), models.collect(), first_reasoning);
+        return (models.next(), models.collect());
     }
     (
         fields
@@ -389,7 +380,6 @@ fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String
             .and_then(Value::as_str)
             .map(str::to_owned),
         string_list(fields.get("fallback_models")),
-        None,
     )
 }
 
@@ -501,6 +491,20 @@ fn drop_unlisted_rungs(allowed: Option<&[String]>, chain: &mut Vec<ChainRung>) {
             .retain(|provider| listed_provider(provider, &model, allowed));
     }
     chain.retain(|rung| !rung.providers.is_empty());
+}
+
+/// `(provider/model, level)` of every lane rung candidate that carries its own level.
+fn rung_levels(chain: &[ChainRung]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for rung in chain {
+        if let Some(level) = &rung.variant {
+            for provider in &rung.providers {
+                let candidate = format!("{provider}/{}", transform_for(provider, &rung.model));
+                out.push((candidate, level.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// A category (configured or built-in) whose own models all lack usable credentials, so the task
@@ -743,7 +747,7 @@ fn choose_within(
             return Err(unknown_category(context.view, category));
         }
         if let Some(fields) = user {
-            let (user_model, fallbacks, entry_reasoning) = category_input(fields);
+            let (user_model, fallbacks) = category_input(fields);
             rung_reasoning = entry_reasonings(fields);
             let mut models: Vec<String> = user_model.into_iter().chain(fallbacks).collect();
             excluded = drop_excluded(&exclude, &mut models);
@@ -751,13 +755,10 @@ fn choose_within(
             let mut models = models.into_iter();
             input.user_model = models.next();
             input.user_fallbacks = models.collect();
-            reasoning = entry_reasoning
-                .or_else(|| {
-                    fields
-                        .get("reasoning")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+            reasoning = fields
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .or_else(|| {
                     ["reasoningEffort", "variant"]
                         .iter()
@@ -829,21 +830,23 @@ fn choose_within(
             ));
         }
     }
-    if reasoning.is_none() {
-        reasoning.clone_from(&agent.thinking_level);
+    // The agent's own level outranks the category's default and every rung's own level: the
+    // gate reviewer runs `deep` at high (omo e08804d330 gate-reviewer `variant`).
+    let agent_level = agent.thinking_level.clone();
+    let mut plan_reasoning = rung_reasoning.clone();
+    if agent_level.is_some() {
+        reasoning.clone_from(&agent_level);
+        rung_reasoning.clear();
+        plan_reasoning.clear();
+    } else {
+        // A lane rung's own level gives way to the category's at the first choice and carries
+        // over to a fallback onto that rung (omo 606fbe143b).
+        plan_reasoning.extend(rung_levels(&input.chain));
     }
     // A lane's own reasoning gives way to the category's or agent's.
     if reasoning.is_some() {
         for rung in &mut input.chain {
             rung.variant = None;
-        }
-    }
-    for rung in &input.chain {
-        if let Some(level) = &rung.variant {
-            for provider in &rung.providers {
-                let candidate = format!("{provider}/{}", transform_for(provider, &rung.model));
-                rung_reasoning.push((candidate, level.clone()));
-            }
         }
     }
     let rerouted =
@@ -872,7 +875,7 @@ fn choose_within(
             parent_model: parent.map(str::to_owned),
             available: context.available.to_vec(),
             reasoning: reasoning.clone(),
-            rung_reasoning: rung_reasoning.clone(),
+            rung_reasoning: plan_reasoning,
         });
     }
     let resolved = resolve_delegate_model(&input);
@@ -985,7 +988,10 @@ mod tests {
         )
         .expect("choice");
         assert_eq!(choice.model.as_deref(), Some("b/two"));
-        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            choice.thinking, None,
+            "b/two carries no level, and the first entry's is not the category's"
+        );
         assert_eq!(choice.prompt_append.as_deref(), Some("Be quick."));
         assert_eq!(choice.disabled_tools, ["bash"]);
         assert_eq!(choice.source, "category:fast (fallback)");
@@ -1320,11 +1326,14 @@ mod tests {
     /// sibling takes over, and the next rung runs at its own configured reasoning.
     #[test]
     fn fallback_moves_to_the_next_rung_with_its_own_reasoning() {
-        let view = category_view(json!([
-            {"model": "a/one", "reasoning": "high"},
-            {"model": "a/two", "reasoning": "low"},
-            "b/three"
-        ]));
+        let view = json!({"categories": {"c": {
+            "models": [
+                {"model": "a/one", "reasoning": "high"},
+                {"model": "a/two", "reasoning": "low"},
+                "b/three"
+            ],
+            "reasoning": "medium"
+        }}});
         let available: Vec<String> = ["a/one", "a/two", "b/three"]
             .into_iter()
             .map(str::to_owned)
@@ -1342,10 +1351,10 @@ mod tests {
             resolve_without(&plan, &[], &["a/one".into()], false),
             Some(("a/two".into(), Some("low".into())))
         );
-        // A rung without its own level keeps the category's.
+        // A rung without its own level keeps the category's default, not the first rung's.
         assert_eq!(
             resolve_without(&plan, &[], &["a/one".into(), "a/two".into()], false),
-            Some(("b/three".into(), Some("high".into())))
+            Some(("b/three".into(), Some("medium".into())))
         );
         assert_eq!(
             resolve_without(
@@ -1659,5 +1668,87 @@ mod tests {
         assert_eq!(plan.models, ["p/m-fast", "q/n-fast", "r/o"]);
         assert_eq!(plan.reasoning_of("q/n-fast"), Some("high"));
         assert!(plan.available.contains(&"q/n-fast".to_owned()));
+    }
+
+    /// omo 606fbe143b: a lane rung's own level is kept for a fallback onto it, and
+    /// `task.allowedProviders` removes unlisted providers from a lane, emptied rungs included.
+    #[test]
+    fn lane_rungs_keep_their_level_and_lose_unlisted_providers() {
+        let rung = |providers: &[&str], model: &str, variant: Option<&str>| ChainRung {
+            providers: providers.iter().map(|p| (*p).to_owned()).collect(),
+            model: model.to_owned(),
+            variant: variant.map(str::to_owned),
+        };
+        let chain = vec![
+            rung(&["a", "b"], "m", Some("high")),
+            rung(&["c"], "n", None),
+        ];
+        assert_eq!(
+            rung_levels(&chain),
+            [
+                (format!("a/{}", transform_for("a", "m")), "high".to_owned()),
+                (format!("b/{}", transform_for("b", "m")), "high".to_owned())
+            ]
+        );
+        let mut unlisted = chain.clone();
+        drop_unlisted_rungs(None, &mut unlisted);
+        assert_eq!(unlisted, chain, "no list keeps every rung");
+        drop_unlisted_rungs(Some(&["b".to_owned()]), &mut unlisted);
+        assert_eq!(unlisted, [rung(&["b"], "m", Some("high"))]);
+    }
+
+    /// omo e08804d330: the gate reviewer runs `deep` at its own high level, on the first choice
+    /// and on every fallback rung, over the category's and the rungs' own levels.
+    #[test]
+    fn the_gate_reviewer_runs_deep_at_its_own_level() {
+        let view = json!({"categories": {"deep": {
+            "models": [{"model": "u/m", "reasoning": "low"}, "v/n"]
+        }}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        let reviewer = agent("gate-reviewer");
+        assert!(!reviewer.read_only);
+        let choice = choose_model(&reviewer, &category("deep"), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("u/m"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("high".into())))
+        );
+        let worker = choose_model(&task_agent(), &category("deep"), &context).expect("choice");
+        assert_eq!(worker.thinking.as_deref(), Some("low"));
+        let plan = worker.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("medium".into())))
+        );
+    }
+
+    /// With `task.allowedProviders` set and the parent session's model unlisted, a cold cache runs
+    /// the first listed lane candidate rather than no model.
+    #[test]
+    fn an_unlisted_parent_leaves_the_first_listed_lane_candidate() {
+        let lane = builtin_category("quick").expect("quick").lane;
+        let first = chain_candidates(&lane_chain(lane))
+            .into_iter()
+            .next()
+            .expect("candidate");
+        let (provider, _) = crate::credentials::split_model(&first).expect("provider/model");
+        let view = json!({"task": {"allowedProviders": [provider]}});
+        let choice = choose_model(
+            &task_agent(),
+            &category("quick"),
+            &ModelContext {
+                view: Some(&view),
+                available: &[],
+                parent_model: Some("zz/unlisted"),
+            },
+        )
+        .expect("a listed candidate runs");
+        assert_eq!(choice.model.as_deref(), Some(first.as_str()));
     }
 }

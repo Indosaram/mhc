@@ -991,7 +991,8 @@ impl TaskManager {
         };
         let mut dropped = settled.dropped_providers.clone();
         let mut dropped_models = settled.dropped_models.clone();
-        if refusal.provider_wide {
+        let provider_wide = refusal.drops_provider(provider, &settled.model_refusals);
+        if provider_wide {
             if !dropped.iter().any(|p| p == provider) {
                 dropped.push(provider.to_owned());
             }
@@ -1001,7 +1002,7 @@ impl TaskManager {
         let with_parent = refusal.reason == RefusalReason::NotSignedIn;
         let Some((model, thinking)) = resolve_without(plan, &dropped, &dropped_models, with_parent)
         else {
-            self.exhaust(settled, entry, &log_tail);
+            self.exhaust(settled, entry, &log_tail, plan.parent_model.as_deref());
             return None;
         };
         // Steers written to the refused attempt were never acted on; their pending entries ride
@@ -1028,7 +1029,7 @@ impl TaskManager {
             .next()
             .unwrap_or_default()
             .to_owned();
-        let dropped_what = if refusal.provider_wide {
+        let dropped_what = if provider_wide {
             provider
         } else {
             failed.as_str()
@@ -1057,12 +1058,19 @@ impl TaskManager {
         Some((record, note))
     }
 
-    /// Fails `settled` as [`MODEL_CHAIN_EXHAUSTED`]: its error lists every designated model that
-    /// refused it and why (omo model-refusals.ts `terminalFailureFields`).
-    fn exhaust(&self, settled: &mut TaskRecord, last: ModelRefusal, log_tail: &str) {
+    /// Fails `settled` as [`MODEL_CHAIN_EXHAUSTED`]: its error, which the parent reads in the
+    /// task result, lists every designated model that refused it and why (omo model-refusals.ts
+    /// `terminalFailureFields`).
+    fn exhaust(
+        &self,
+        settled: &mut TaskRecord,
+        last: ModelRefusal,
+        log_tail: &str,
+        parent_model: Option<&str>,
+    ) {
         let mut refusals = settled.model_refusals.clone();
         refusals.push(last);
-        let description = describe_exhausted_chain(settled, &refusals);
+        let description = describe_exhausted_chain(settled, &refusals, parent_model);
         let updated = self.update(&settled.id, |record| {
             let original = record
                 .error

@@ -10,7 +10,7 @@ const checks = [
 	["frontmatter description", /\ndescription: .+\n/],
 	["1 child-session stop before team_create", /top-level session[\s\S]*child[\s\S]*Do not call `team_create`/],
 	["2 tools-absent stop message", /`team_create`, `task_send` and `team_stop`[\s\S]*If any is missing, stop/],
-	["3 exactly one team_create + single deep-low retry", /Exactly one call[\s\S]*retry \*\*once\*\*[\s\S]*minus `evidence`/],
+	["3 exactly one team_create + single deep retry", /Exactly one call[\s\S]*retry \*\*once\*\*[\s\S]*minus `evidence`/],
 	["4 gated rounds", /a round starts only when every expected reply/i],
 	["4 round-3 only own attacks", /\*\*only the attacks aimed at its own findings\*\*/],
 	["5 bundle four groups", /### Constraints[\s\S]*### Agreed decisions[\s\S]*### Risks and mitigations[\s\S]*### Open questions/],

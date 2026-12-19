@@ -68,6 +68,10 @@ const BUNDLED: &[(&str, &str)] = &[
         "embedded:plan-reviewer.md",
         include_str!("agents/plan-reviewer.md"),
     ),
+    (
+        "embedded:gate-reviewer.md",
+        include_str!("agents/gate-reviewer.md"),
+    ),
 ];
 
 /// The agent whose spawn must name exactly one existing plan file (see [`plan_target`]).
@@ -305,7 +309,7 @@ pub fn parse_agent(
 }
 
 /// The bundled agents (`task`, `scout`, `explore`, `librarian`, `plan-consultant`,
-/// `plan-reviewer`).
+/// `plan-reviewer`, `gate-reviewer`).
 pub fn bundled_agents() -> Vec<AgentDefinition> {
     BUNDLED
         .iter()
@@ -507,7 +511,8 @@ mod tests {
                 "explore",
                 "librarian",
                 "plan-consultant",
-                "plan-reviewer"
+                "plan-reviewer",
+                "gate-reviewer"
             ]
         );
         let scout = &agents[1];

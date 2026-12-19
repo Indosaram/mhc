@@ -687,7 +687,7 @@ async fn model_not_found_moves_to_the_next_rung_with_its_reasoning() {
 async fn model_scoped_refusals_keep_the_providers_other_rungs() {
     for (log, reason) in [
         (
-            "Model \"a/one\" cannot start: context window 8000 tokens is 2000 tokens short of the 10000-token minimum.",
+            "Model \"a/one\" cannot start: context window 8000 tokens is 2000 tokens short of the 10000-token requirement.",
             RefusalReason::ModelContextTooSmall,
         ),
         (
@@ -764,6 +764,37 @@ async fn an_exhausted_chain_fails_typed_without_the_parent() {
         "no re-authentication hint: {error}"
     );
     assert!(fx.started.try_recv().is_err(), "no run on the parent model");
+    let delivered = lock(&fx.delivered).join("\n");
+    assert!(
+        delivered.contains("- b/two: model not found"),
+        "the parent reads the exhausted chain: {delivered}"
+    );
+}
+
+/// omo #11383: an ambiguous limit tries the next rung on the same provider once; when that probe
+/// hits a limit too, the provider counts as spent and the walk leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ambiguous_limit_spends_the_provider_after_one_probe() {
+    let mut fx = Fixture::new();
+    let limit = failing_with("You have hit your weekly limit. Try again later.");
+    fx.runner.fail("a/one", limit.clone());
+    fx.runner.fail("a/two", limit);
+    let choice = rung_choice(
+        json!(["a/one", "a/two", "a/three", "b/four"]),
+        &["a/one", "a/two", "a/three", "b/four"],
+        None,
+    );
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("start");
+    for expected in ["a/one", "a/two", "b/four"] {
+        assert_eq!(fx.next_start().await.model.as_deref(), Some(expected));
+    }
+    let settled = fx.settle(&record.id).await;
+    assert_eq!(settled.status, TaskStatus::Completed);
+    assert_eq!(settled.dropped_models, ["a/one"]);
+    assert_eq!(settled.dropped_providers, ["a"]);
 }
 
 // ---------------------------------------------------------------- D7
