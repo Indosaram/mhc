@@ -22,6 +22,7 @@ pub mod openai_remote;
 pub mod openai_remote_convert;
 pub mod openai_remote_dependencies;
 pub mod openai_remote_model;
+pub mod openai_remote_replay;
 pub mod openai_remote_responses_v2;
 pub mod openai_remote_schema;
 pub mod openai_remote_timeout;
