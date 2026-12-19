@@ -432,49 +432,93 @@ pub async fn local_glob(
 mod tests {
     use super::*;
     use crate::files::identity_access::with_device_identity_directory;
+    use std::os::unix::fs::PermissionsExt;
 
-    /// senpi#7528: `run_fd_glob` has fd prune the identity directories, so `limit` counts only what is returned, and
-    /// drops an entry that reaches one only through a link.
+    /// An `fd` that records the arguments it was started with, one per line, in the `args` file beside it and prints
+    /// the lines of the `matches` file beside it.
+    const STUB_FD: &str = r#"#!/bin/sh
+dir=${0%/*}
+printf '%s\n' "$@" > "$dir/args"
+cat "$dir/matches"
+"#;
+
+    fn values_of<'a>(args: &[&'a str], flag: &str) -> Vec<&'a str> {
+        args.windows(2)
+            .filter(|pair| pair[0] == flag)
+            .map(|pair| pair[1])
+            .collect()
+    }
+
+    /// senpi#7528: `run_fd_glob` has fd prune the identity directories, so its `--max-results` counts only what is
+    /// returned, and drops an entry that reaches one only through a link or that fd lists anyway. A stub `fd` with a
+    /// fixed answer shows both without an installed `fd` and without depending on the order of its output.
     #[tokio::test]
     async fn fd_glob_leaves_identity_directories_out_of_its_results() {
-        let Some(fd) = find_fd_on_path().await else {
-            return;
-        };
         let temp = tempfile::tempdir().expect("tempdir");
         let root = tokio::fs::canonicalize(temp.path())
             .await
             .expect("canonicalize");
-        let service = root.join("svc");
-        tokio::fs::create_dir(&service).await.expect("mkdir svc");
-        tokio::fs::write(service.join("device-identity.json"), "{}\n")
+        let search = root.join("search");
+        let service = search.join("svc");
+        let bin = root.join("bin");
+        tokio::fs::create_dir_all(&service)
             .await
-            .expect("write identity");
-        for index in 0..8 {
-            tokio::fs::write(service.join(format!("notes{index}.txt")), "x")
-                .await
-                .expect("write notes");
+            .expect("mkdir svc");
+        tokio::fs::create_dir(&bin).await.expect("mkdir bin");
+        for path in [
+            service.join("device-identity.json"),
+            service.join("notes0.txt"),
+            service.join("notes1.txt"),
+            search.join("plain.txt"),
+            search.join("tail.txt"),
+        ] {
+            tokio::fs::write(path, "x").await.expect("write fixture");
         }
-        tokio::fs::write(root.join("plain.txt"), "x")
-            .await
-            .expect("write plain");
-        tokio::fs::symlink(service.join("notes0.txt"), root.join("link.txt"))
+        tokio::fs::symlink(service.join("notes0.txt"), search.join("link.txt"))
             .await
             .expect("symlink");
 
-        // Unpruned, fd would spend the limit of 3 on the entries of svc/ and the filter would then drop them all.
+        // fd answers with a plain file, a link into svc/, an entry of svc/ itself (as if it ignored its exclude) and
+        // another plain file.
+        let listed = [
+            search.join("plain.txt"),
+            search.join("link.txt"),
+            service.join("notes1.txt"),
+            search.join("tail.txt"),
+        ]
+        .map(|path| format!("{}\n", path.display()))
+        .concat();
+        tokio::fs::write(bin.join("matches"), listed)
+            .await
+            .expect("write matches");
+        let fd = bin.join("fd");
+        tokio::fs::write(&fd, STUB_FD).await.expect("write stub fd");
+        tokio::fs::set_permissions(&fd, std::fs::Permissions::from_mode(0o755))
+            .await
+            .expect("make the stub executable");
+
         let found = with_device_identity_directory(
             Some(service),
-            run_fd_glob(&fd, "*.txt", &root, 3, &AbortSignal::default()),
+            run_fd_glob(&fd, "*.txt", &search, 4, &AbortSignal::default()),
         )
         .await
         .expect("fd glob");
 
+        let recorded = tokio::fs::read_to_string(bin.join("args"))
+            .await
+            .expect("the stub recorded its arguments");
+        let args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(values_of(&args, "--exclude"), ["/svc"], "{args:?}");
+        assert_eq!(values_of(&args, "--max-results"), ["4"], "{args:?}");
         let paths: Vec<_> = found
             .entries
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
-        assert_eq!(paths, vec![root.join("plain.txt")]);
+        assert_eq!(
+            paths,
+            vec![search.join("plain.txt"), search.join("tail.txt")]
+        );
         assert!(!found.truncated);
     }
 }
