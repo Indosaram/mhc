@@ -1185,7 +1185,7 @@ async fn sends_max_tokens_for_built_in_and_custom_deep_seek_api_models() {
 
 #[tokio::test]
 async fn sends_max_tokens_for_z_ai_completions_models() {
-    for id in ["glm-5-turbo", "glm-5.2", "glm-5.3"] {
+    for id in ["glm-5.3", "glm-5.3-flash", "glm-5.4"] {
         let model = catalog_model("zai", id);
         assert_eq!(
             model

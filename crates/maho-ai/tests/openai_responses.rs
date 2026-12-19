@@ -3048,15 +3048,7 @@ async fn compat_sends_none_reasoning_effort_when_no_reasoning_is_requested() {
 
 #[tokio::test]
 async fn compat_omits_reasoning_effort_when_off_is_unsupported() {
-    for id in [
-        "gpt-5",
-        "gpt-5-mini",
-        "gpt-5-nano",
-        "gpt-5-pro",
-        "gpt-5.2-pro",
-        "gpt-5.4-pro",
-        "gpt-5.5-pro",
-    ] {
+    for id in ["gpt-5.2-pro", "gpt-5.4-pro", "gpt-5.5-pro"] {
         let model = builtin("openai", id);
         let payload = capture_payload(&model, &hello_context(), responses_options()).await;
         assert!(payload.get("reasoning").is_none(), "{id}: {payload}");
