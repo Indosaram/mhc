@@ -1,5 +1,6 @@
 use super::index::GrepToolDetails;
 use crate::{definition::ToolContent, model_only_text::model_only_text};
+use serde_json::Value;
 pub fn display_path(path: &str) -> String {
     if path.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}') {
         serde_json::Value::String(path.into()).to_string()
@@ -12,15 +13,19 @@ fn js_round(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 /// The first line of an incomplete search (status "partial"): why it stopped short, how much of the ordered walk it
-/// covered, and how to continue. None for a complete search.
-pub fn incomplete_headline(result: &GrepToolDetails) -> Option<String> {
-    if result.status != "partial" {
+/// covered, and how to continue. None for a complete search. Reads the details JSON so the interactive renderer shares
+/// it, and tolerates details recorded before these fields existed.
+pub fn incomplete_headline(details: &Value) -> Option<String> {
+    if details["status"] != "partial" {
         return None;
     }
-    let scan = &result.scan;
+    let scan = &details["scan"];
     let mut why = Vec::new();
     if scan["timedOut"] == true {
-        why.push(format!("timed out after {} ms", result.timeout_ms));
+        why.push(match details["timeoutMs"].as_u64() {
+            Some(ms) => format!("timed out after {ms} ms"),
+            None => "timed out".into(),
+        });
     }
     let covered = match scan["filesTotal"].as_u64() {
         Some(total) => format!(
@@ -32,8 +37,8 @@ pub fn incomplete_headline(result: &GrepToolDetails) -> Option<String> {
             scan["filesSearched"]
         ),
     };
-    let unread = unread_files(result);
-    let next = match &result.resume {
+    let unread = unread_files(details);
+    let next = match details["resume"].as_str() {
         Some(resume) => format!("continue with resume: {}", json_string(resume)),
         None if unread > 0 => {
             format!("grep the {unread} file(s) listed without lines directly to read them")
@@ -50,16 +55,13 @@ pub fn incomplete_headline(result: &GrepToolDetails) -> Option<String> {
 }
 
 /// Matching files whose lines the timed-out second phase never read; listed by path with no count.
-fn unread_files(result: &GrepToolDetails) -> usize {
-    if result.match_count.is_none() {
-        0
-    } else {
-        result
-            .file_matches
-            .iter()
-            .filter(|file| file.count.is_none())
-            .count()
+fn unread_files(details: &Value) -> usize {
+    if details["matchCount"].is_null() {
+        return 0;
     }
+    details["fileMatches"].as_array().map_or(0, |files| {
+        files.iter().filter(|file| file["count"].is_null()).count()
+    })
 }
 
 /// `JSON.stringify` of a string.
@@ -68,7 +70,9 @@ fn json_string(value: &str) -> String {
 }
 
 pub fn format_grep_content(result: &GrepToolDetails) -> Vec<ToolContent> {
-    let headline = incomplete_headline(result);
+    let headline = serde_json::to_value(result)
+        .ok()
+        .and_then(|details| incomplete_headline(&details));
     let mut blocks: Vec<String> = headline.iter().cloned().collect();
     if !result.matches.is_empty() {
         for file in &result.file_matches {
