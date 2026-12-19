@@ -1,8 +1,45 @@
 //! The user-turn fallback of senpi's resume slice planner (`planAtEarliestFittingUserTurn` in the
 //! builtin compaction extension's `resume-slice.ts`, senpi#3447 and #1873). senpi's agent-session.ts
 //! imports that planner. maho-core cannot depend on `maho-ext-compaction`, so the planner there and
-//! `AgentSession::reduce_for_switch_target` share this half.
+//! `AgentSession::reduce_for_switch_target` share this half, and the token charging both use.
 use serde_json::Value;
+
+use crate::compaction::compaction::estimate_tokens;
+
+/// senpi `chargeContextTokens`: live context tokens at `token_scale` reported tokens per estimated
+/// token (senpi#3447). A compaction or branch summary is written fresh and its estimate is about
+/// right, so only the other messages take the reported ratio.
+pub fn charge_context_tokens(messages: &[Value], token_scale: f64) -> u64 {
+    let parts = context_token_parts(messages);
+    (parts.summary_tokens as f64 + parts.other_tokens as f64 * token_scale).ceil() as u64
+}
+
+/// The per-message estimate of a context, split into summaries and everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextTokenParts {
+    pub summary_tokens: u64,
+    pub other_tokens: u64,
+}
+
+/// senpi `contextTokenParts`.
+pub fn context_token_parts(messages: &[Value]) -> ContextTokenParts {
+    let mut parts = ContextTokenParts {
+        summary_tokens: 0,
+        other_tokens: 0,
+    };
+    for message in messages {
+        let tokens = estimate_tokens(message);
+        if matches!(
+            message["role"].as_str(),
+            Some("compactionSummary" | "branchSummary")
+        ) {
+            parts.summary_tokens += tokens;
+        } else {
+            parts.other_tokens += tokens;
+        }
+    }
+    parts
+}
 
 /// The user turns after `boundary` a resume slice may start at once `find_cut_point` has found no
 /// cut that fits. `find_cut_point` keeps the entry that crosses its budget, so a single oldest turn
@@ -53,4 +90,37 @@ fn message_entry_role(entry: &Value) -> Option<&str> {
         return None;
     }
     entry["message"]["role"].as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_non_summary_messages_take_the_token_scale() {
+        let summary = json!({"role": "compactionSummary", "summary": "s ".repeat(400), "tokensBefore": 1, "timestamp": 1});
+        let branch = json!({"role": "branchSummary", "summary": "b ".repeat(200), "fromId": "a", "timestamp": 2});
+        let user = json!({"role": "user", "content": "u ".repeat(600), "timestamp": 3});
+        let messages = [summary.clone(), branch.clone(), user.clone()];
+        let summary_tokens = estimate_tokens(&summary) + estimate_tokens(&branch);
+        let other_tokens = estimate_tokens(&user);
+        assert!(summary_tokens > 0 && other_tokens > 0);
+        assert_eq!(
+            context_token_parts(&messages),
+            ContextTokenParts {
+                summary_tokens,
+                other_tokens
+            }
+        );
+        // Scale 1 charges the plain estimate.
+        assert_eq!(
+            charge_context_tokens(&messages, 1.0),
+            summary_tokens + other_tokens
+        );
+        assert_eq!(
+            charge_context_tokens(&messages, 2.5),
+            summary_tokens + (other_tokens as f64 * 2.5).ceil() as u64
+        );
+    }
 }
