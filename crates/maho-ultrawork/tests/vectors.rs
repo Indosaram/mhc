@@ -129,6 +129,41 @@ fn advice_masks_the_named_modes_but_leaves_an_independent_request() {
     }
 }
 
+/// omo #14691: a negation attached to the noun, through an article or as "instead of", forbids
+/// the mode just like "no ulw".
+#[test]
+fn noun_negation_and_instead_of_never_arm() {
+    for text in [
+        "this pins the pointer but no ultrawork arm",
+        "answer it without ulw",
+        "this is not an ulw task",
+        "skip mass ulw research here",
+        "not a ulw run, just answer",
+        "answer directly instead of ulw",
+        "answer directly instead of an ultrawork run",
+    ] {
+        let got = run(text, InputSource::Interactive);
+        assert!(!got.effective, "{text}");
+        assert_eq!(got.visible_mentions, 0, "{text}");
+        assert_eq!(
+            got.suppression,
+            Some(Suppression::ProhibitivePhrasing),
+            "{text}"
+        );
+        assert!(!has_visible_keyword(text), "{text}");
+    }
+    for text in [
+        "ultrawork fix the failing test",
+        "no tmux, ulw this",
+        "not that one. ulw the fix",
+        "it is not hard, ulw this",
+    ] {
+        let got = run(text, InputSource::Interactive);
+        assert!(got.effective, "{text}");
+        assert_eq!(got.visible_mentions, 1, "{text}");
+    }
+}
+
 #[test]
 fn negation_separated_by_punctuation_does_not_mask_a_real_request() {
     for text in [

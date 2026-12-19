@@ -4,6 +4,7 @@ mod checkpoint;
 mod common;
 mod concurrency;
 mod directive;
+mod evidence;
 mod gate;
 mod plan;
 mod scope;

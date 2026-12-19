@@ -142,6 +142,26 @@ fractional) are rejected with a warning and nothing is pruned. Running sessions 
 sidecar lock, so an idle session open only in OmO older than `sessionRetentionDays` could be pruned if
 retention is enabled.
 
+## Evidence retention
+
+QA artifacts (screenshots, logs, transcripts) go under the project's `.omo/evidence/`. At session
+start, every folder there whose newest file is older than `evidence.retention_days` (default 30) is
+deleted; each `ulw/<session>` folder ages on its own. Set it to `0` to keep everything:
+
+```jsonc
+{
+  "evidence": {
+    "retention_days": 14
+  }
+}
+```
+
+The sweep never follows symlinks (a linked `.omo` or `.omo/evidence` stops it) and never runs in the
+home directory or a directory that contains it. When a config file or value fails to load, the sweep
+is skipped rather than falling back to the default. Disabling the `ulw-loop` extension disables the
+sweep too. The first ulw-loop state write also creates `.omo/evidence/.gitignore` (`*`) when none
+exists, so untracked evidence stays out of `git status`.
+
 ## Settings reference
 
 The following settings can be configured in `~/.omo/agent/settings.json` (or `.omo/settings.json` in trusted project roots):

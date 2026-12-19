@@ -7,10 +7,12 @@
 //! - [`PlanContinuationExtension`] (factory `ulw-execute-continuation`, §4): continues an open
 //!   ulw-execute plan from `.omo/boulder.json`.
 //!
-//! Both only read the on-disk state; the `mhc ulw-loop` CLI and the skills own every write.
+//! Both only read the on-disk state; the `mhc ulw-loop` CLI and the skills own every write. The one
+//! exception is [`evidence`]: at session start the `ulw-loop` hook deletes expired QA evidence.
 
 pub mod boulder;
 pub mod checklist;
+pub mod evidence;
 pub mod footer;
 pub mod plan_continuation;
 pub mod plan_state;
