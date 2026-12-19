@@ -165,6 +165,8 @@ pub type DeadlineSettingsSource = Arc<dyn Fn() -> TurnDeadlineSettings + Send + 
 #[derive(Default)]
 struct TrackerState {
     deadline: Option<TurnDeadline>,
+    /// The stopped run did not settle after both graces and was force-settled (senpi#8804).
+    unsettled: bool,
     started_at_ms: u64,
     inactivity_generation: u64,
     max_runtime_generation: u64,
@@ -222,6 +224,11 @@ impl AgentDeadlineTracker {
         self.state.lock().ok().and_then(|state| state.deadline)
     }
 
+    /// senpi `unsettled`: the stopped run did not settle after both graces and was force-settled.
+    pub fn unsettled(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.unsettled)
+    }
+
     fn schedule(&self, state: &mut TrackerState, kind: TurnDeadlineKind, ms: u64) {
         let generation = match kind {
             TurnDeadlineKind::Inactivity => {
@@ -254,6 +261,7 @@ impl AgentDeadlineTracker {
         };
         state.clear_timers();
         state.deadline = None;
+        state.unsettled = false;
         state.started_at_ms = (self.now)().max(1);
         if settings.inactivity_ms > 0 {
             self.schedule(
@@ -308,6 +316,7 @@ impl AgentDeadlineTracker {
         }
         if self.session.is_idle() {
             state.deadline = None;
+            state.unsettled = false;
         }
     }
 
@@ -406,6 +415,9 @@ impl AgentDeadlineTracker {
                 (self.now)().saturating_sub(abort_started_at)
             ),
         );
+        if let Ok(mut state) = self.state.lock() {
+            state.unsettled = true;
+        }
         self.session.abandon_turn_for_deadline().await;
         Ok(())
     }
@@ -584,6 +596,9 @@ mod tests {
             .expect("the held turn is force-settled");
         assert!(stopped_at.elapsed() >= Duration::from_millis(2 * TURN_DEADLINE_GRACE_MS));
         assert_eq!(session.abandons.load(Ordering::SeqCst), 1);
+        assert!(tracker.unsettled());
+        tracker.arm();
+        assert!(!tracker.unsettled());
         assert_eq!(
             session
                 .warnings

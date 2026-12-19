@@ -48,7 +48,12 @@ async fn settles_a_timed_out_listener_as_a_local_failure_and_accepts_another_pro
         })
     }));
     let started = Instant::now();
-    agent.prompt(AgentPromptInput::text("first")).await;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        agent.prompt(AgentPromptInput::text("first")),
+    )
+    .await
+    .expect("the listener budget ends the held agent_end");
     assert_eq!(Instant::now() - started, Duration::from_millis(100));
     assert!(!agent.state().is_streaming);
     let failure = last_assistant(&agent);

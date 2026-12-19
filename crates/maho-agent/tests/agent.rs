@@ -403,6 +403,17 @@ async fn abandon_run_terminalizes_a_held_run_and_keeps_queued_input() {
             }
         })
     }));
+    let assistant_starts: Arc<std::sync::Mutex<Vec<StopReason>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let later_sink = Arc::clone(&assistant_starts);
+    agent.subscribe(Arc::new(move |event, _signal| {
+        if let AgentEvent::MessageStart { message, .. } = &event
+            && let Some(assistant) = message.as_assistant()
+        {
+            later_sink.lock().unwrap().push(assistant.stop_reason);
+        }
+        Box::pin(async {})
+    }));
     let runner = agent.clone();
     let abandoned =
         tokio::spawn(async move { runner.prompt(AgentPromptInput::text("hello")).await });
@@ -443,4 +454,9 @@ async fn abandon_run_terminalizes_a_held_run_and_keeps_queued_input() {
     assert_eq!(agent.queued_messages(PendingQueue::Steering), vec![steer]);
     assert_eq!(agent.queued_messages(PendingQueue::FollowUp), vec![later]);
     assert!(!agent.state().is_streaming);
+    assert_eq!(
+        *assistant_starts.lock().unwrap(),
+        [StopReason::Aborted],
+        "the abandoned loop's held message_start must not reach the next subscriber once released"
+    );
 }

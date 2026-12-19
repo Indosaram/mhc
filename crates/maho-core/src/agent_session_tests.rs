@@ -8445,6 +8445,131 @@ async fn an_extension_handler_slower_than_the_agent_listener_budget_does_not_fai
     session.dispose().await;
 }
 
+// senpi `releaseHeldExtensionHandlers` (senpi#3650, #4054): the deadline's release also stops waiting on a raw agent
+// subscriber that holds the run, so the turn settles without waiting out the agent's listener budget.
+#[tokio::test(start_paused = true)]
+async fn the_deadline_release_also_releases_a_held_raw_agent_subscriber() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let _held = session.agent.subscribe(Arc::new(move |event, _signal| {
+        let sender = matches!(event, maho_agent::types::AgentEvent::AgentStart)
+            .then(|| lock(&entered_tx).take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                std::future::pending::<()>().await;
+            }
+        })
+    }));
+
+    let release = async {
+        entered.await.expect("the raw subscriber holds agent_start");
+        crate::turn_deadline::DeadlineSessionOwner::release_held_extension_handlers(&session)
+    };
+    // Without the agent release the held subscriber keeps the run until the 60 s listener budget.
+    let (prompted, released) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(session.prompt("start", Default::default()), release)
+    })
+    .await
+    .expect("the release lets the held run settle");
+    prompted.expect("prompt admitted");
+
+    assert_eq!(released, 1);
+    assert!(!session.is_streaming());
+    let last = session
+        .agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("the run ended with an assistant message");
+    assert_eq!(
+        last.stop_reason,
+        maho_ai::types::StopReason::Stop,
+        "{:?}",
+        last.error_message
+    );
+    session.dispose().await;
+}
+
+// senpi#4608: a provider request that receives no bytes shows `provider_wait` after 15 s, cleared when it ends.
+#[tokio::test(start_paused = true)]
+async fn a_silent_provider_request_is_a_provider_wait_session_event() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    let silent = maho_ai::utils::event_stream::AssistantMessageEventStream::assistant();
+    session
+        .agent
+        .set_stream_function(Arc::new(move |_model, _context, _options| silent.clone()));
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let (wait_tx, mut waits) = tokio::sync::mpsc::unbounded_channel();
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ProviderWait { silent_since } = event {
+            let _ = wait_tx.send(*silent_since);
+        }
+    }));
+
+    let shown = async {
+        let shown = waits.recv().await.expect("the wait is shown");
+        session.abort().await;
+        shown
+    };
+    // Without the provider_wait subscription no wait arrives and this times out.
+    let (_prompted, shown) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(session.prompt("start", Default::default()), shown)
+    })
+    .await
+    .expect("the silent request shows its wait");
+
+    assert!(shown.is_some());
+    assert_eq!(
+        waits.try_recv().ok(),
+        Some(None),
+        "the ended request clears the wait"
+    );
+    session.dispose().await;
+}
+
 // senpi#3227 / #3650: the session's own turn deadline, armed at prompt admission, stops a run held by an
 // extension handler no abort reaches: it records the durable stop, captures it for the run's lifecycle,
 // and releases the turn's held handler waits after the grace so the run settles.

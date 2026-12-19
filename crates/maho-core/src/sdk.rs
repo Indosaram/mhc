@@ -1643,6 +1643,7 @@ mod tests {
             (Some(60_000), Some(60_000))
         );
         assert_eq!(agent.max_retry_delay_ms(), Some(60_000));
+        assert_eq!(agent.transport_silence_timeout_ms(), Some(60_000));
         assert_eq!(agent.transport(), Some(maho_ai::types::Transport::Auto));
         assert_eq!(agent.steering_mode(), maho_agent::types::QueueMode::All);
         assert_eq!(agent.follow_up_mode(), maho_agent::types::QueueMode::All);

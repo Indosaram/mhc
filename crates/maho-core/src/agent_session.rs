@@ -1502,6 +1502,7 @@ pub struct AgentSessionInner {
     retry_random: Arc<dyn Fn() -> f64 + Send + Sync>,
     fallback_validation_warnings: Vec<String>,
     agent_subscription: Mutex<Option<maho_agent::agent::AgentSubscription>>,
+    transport_silence_subscription: Mutex<Option<maho_agent::agent::TransportSilenceSubscription>>,
     prompt_admission: tokio::sync::Mutex<()>,
     nested_tool_queue: tokio::sync::Mutex<()>,
     reload_admission: tokio::sync::Mutex<()>,
@@ -5567,6 +5568,7 @@ impl AgentSession {
                 retry_random: config.retry_random.unwrap_or_else(|| Arc::new(rand_unit)),
                 fallback_validation_warnings,
                 agent_subscription: Mutex::new(None),
+                transport_silence_subscription: Mutex::new(None),
                 prompt_admission: tokio::sync::Mutex::new(()),
                 nested_tool_queue: tokio::sync::Mutex::new(()),
                 reload_admission: tokio::sync::Mutex::new(()),
@@ -5717,6 +5719,18 @@ impl AgentSession {
                 })
             }));
         *lock(&session.agent_subscription) = Some(subscription);
+        // senpi#4608 `provider_wait`: the active request's wait for provider bytes, as a session event.
+        let weak = Arc::downgrade(&session.inner);
+        let transport_silence = session.agent.on_transport_silence(Arc::new(
+            move |status: maho_agent::transport_silence::TransportSilenceStatus| {
+                if let Some(inner) = weak.upgrade() {
+                    AgentSession { inner }.emit(AgentSessionEvent::ProviderWait {
+                        silent_since: status.silent_since,
+                    });
+                }
+            },
+        ));
+        *lock(&session.transport_silence_subscription) = Some(transport_silence);
 
         let weak = Arc::downgrade(&session.inner);
         session
@@ -9444,11 +9458,13 @@ impl AgentSession {
     /// many waits were released.
     pub async fn release_held_extension_handlers(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner
-            .lock()
-            .await
-            .as_ref()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+        self.agent.release_held_listeners()
+            + self
+                .extension_runner
+                .lock()
+                .await
+                .as_ref()
+                .map_or(0, |runner| runner.release_held_handlers(scope))
     }
 
     /// senpi `releaseHeldExtensionHandlers` for a caller that cannot await: the bound runner snapshot
@@ -22294,6 +22310,9 @@ impl AgentSession {
         lock(&self.extension_rpc_event_forward).take();
         lock(&self.settings_source_subscription).take();
         lock(&self.agent_subscription).take();
+        if let Some(subscription) = lock(&self.transport_silence_subscription).take() {
+            self.agent.off_transport_silence(&subscription);
+        }
         self.state().extension_event_sender.take();
         self.state().extension_events = None;
         self.state().mcp_wire_status = None;
