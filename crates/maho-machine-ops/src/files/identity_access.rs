@@ -166,6 +166,11 @@ async fn protected_names(
     Ok(out)
 }
 
+/// Every protected identity file and its existing rotation siblings, for a search engine that walks on its own.
+pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
+    protected_names(Path::new(""), true).await
+}
+
 async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpError> {
     match filesystem_answer(tokio::fs::metadata(path), "stat", path, None).await {
         Ok(info) => Ok(Some(info)),

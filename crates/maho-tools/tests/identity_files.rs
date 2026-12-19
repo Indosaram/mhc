@@ -106,3 +106,26 @@ async fn grep_refuses_an_identity_root_and_its_directory() {
         format!("IDENTITY_FILE_REFUSED {}", service.display())
     );
 }
+
+#[tokio::test]
+async fn grep_over_a_parent_skips_the_identity_directory_and_its_aliases() {
+    // Given: the identity (inside svc/) and its hard link alias.txt both hold the word, as does a normal file
+    let (_directory, root, service, _identity) = identity_root();
+    std::fs::write(root.join("plain.txt"), "device in a normal file\n").expect("write plain");
+    let grep = create_grep_tool_definition(root, GrepToolOptions::default());
+
+    // When
+    let outcome = with_device_identity_directory(
+        Some(service),
+        run(&grep, json!({"pattern": "device", "path": "."})),
+    )
+    .await;
+
+    // Then: the normal file matches and nothing comes from the identity or its alias
+    let text = serde_json::to_string(&outcome.expect("grep over the parent succeeds").content)
+        .expect("json");
+    assert!(text.contains("plain.txt"), "{text}");
+    assert!(!text.contains("device-identity"), "{text}");
+    assert!(!text.contains("svc"), "{text}");
+    assert!(!text.contains("alias.txt"), "{text}");
+}

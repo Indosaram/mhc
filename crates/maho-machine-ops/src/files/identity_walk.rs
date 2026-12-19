@@ -108,7 +108,8 @@ fn escape_glob(text: &str) -> String {
     out
 }
 
-pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> {
+/// The protected identity directories as written, canonical, and (on Linux) through every bind mount.
+pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
     let originals = identity_directories();
     let mut canonical = Vec::with_capacity(originals.len());
     for dir in &originals {
@@ -127,6 +128,11 @@ pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> 
             push_unique(&mut dirs, alias);
         }
     }
+    Ok(dirs)
+}
+
+pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> {
+    let dirs = protected_directories().await?;
     let start = canonicalize_filesystem_path(root).await?;
     if let Some(denied) = dirs.iter().find(|dir| inside(dir, &start)) {
         return Err(MachineOpError::new(

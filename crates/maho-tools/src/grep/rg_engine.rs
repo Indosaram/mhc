@@ -77,6 +77,7 @@ pub async fn search_with_options(
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
+        let guard = super::roots::IdentityGuard::load().await?;
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
         let walked = ordered.insert(
@@ -91,6 +92,8 @@ pub async fn search_with_options(
             )
             .await?,
         );
+        // rg receives only enumerated files, so dropping identities here keeps it from opening them (senpi#7528).
+        walked.retain(|candidate| !guard.hides(&candidate.canonical));
         let candidates: Vec<_> = match &request.resume_after {
             None => walked.clone(),
             Some(cursor) => walked
