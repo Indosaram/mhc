@@ -676,3 +676,53 @@ impl FileOps for LocalFileOps {
         })
     }
 }
+
+#[cfg(all(test, windows))]
+mod windows_glob_base_tests {
+    use super::split_glob_base;
+    use std::path::{Path, PathBuf};
+
+    fn split(pattern: &str) -> (PathBuf, String) {
+        split_glob_base(pattern, Path::new(r"C:\cwd")).expect("pattern splits")
+    }
+
+    /// The `?` of a verbatim prefix is no wildcard: the base keeps the whole prefix and root, not the bare volume.
+    #[test]
+    fn verbatim_prefix_keeps_its_root() {
+        assert_eq!(
+            split(r"\\?\C:\dir\*"),
+            (PathBuf::from(r"\\?\C:\dir"), "*".to_owned())
+        );
+        assert_eq!(
+            split(r"\\?\C:\*"),
+            (PathBuf::from(r"\\?\C:\"), "*".to_owned())
+        );
+    }
+
+    /// A drive pattern stays rooted instead of turning drive-relative (`C:dir`).
+    #[test]
+    fn drive_pattern_stays_rooted() {
+        assert_eq!(
+            split(r"C:\dir\*.rs"),
+            (PathBuf::from(r"C:\dir"), "*.rs".to_owned())
+        );
+    }
+
+    /// A UNC pattern names server and share once.
+    #[test]
+    fn unc_pattern_names_the_share_once() {
+        assert_eq!(
+            split(r"\\server\share\dir\**\x"),
+            (PathBuf::from(r"\\server\share\dir"), "**/x".to_owned())
+        );
+    }
+
+    /// A pattern ending in a separator lists the directory like `*`.
+    #[test]
+    fn separator_terminated_pattern_lists_the_directory() {
+        assert_eq!(
+            split(r"C:\dir\"),
+            (PathBuf::from(r"C:\dir"), "*".to_owned())
+        );
+    }
+}
