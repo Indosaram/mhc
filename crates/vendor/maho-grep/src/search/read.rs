@@ -101,6 +101,9 @@ pub(super) fn search_one(
     match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
+        // SAFETY-DIVERGENCE(crates/senpi-grep/src/search/read.rs): upstream returns `PermissionDenied`, the
+        // refusal of an identity file, which fails the whole search; here the file is skipped with a warning
+        // (docs/divergences.md, IDENTITY-ALIAS-SKIP).
         Err(error) => Ok(FileResult {
             warning: Some(GrepWarning {
                 path: Some(candidate.display.clone()),

@@ -125,7 +125,7 @@ pub async fn enumerate_candidates(
     budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
-    hides: impl Fn(&Path, &std::fs::Metadata) -> bool,
+    hides: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
     let platform = platform();
     let budget = budget.unwrap_or_else(|| argv_budget(platform));
@@ -160,7 +160,7 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
-            if hides(&canonical, &metadata) {
+            if hides(&canonical, &metadata).map_err(io_error)? {
                 continue;
             }
             let inner = relative_path(&absolute, &root.path);
