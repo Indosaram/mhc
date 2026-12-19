@@ -5125,6 +5125,7 @@ dependencies = [
  "nix 0.28.0",
  "percent-encoding",
  "regex",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

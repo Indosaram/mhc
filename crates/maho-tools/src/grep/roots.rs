@@ -113,9 +113,47 @@ pub(crate) struct IdentityGuard {
     pub dirs: Vec<PathBuf>,
     pub files: Vec<PathBuf>,
     /// Device and inode of every identity file that exists, read once: a candidate is compared with these instead of
-    /// stat-ing each identity per candidate. Where std reports no such pair the guard compares names only.
+    /// stat-ing each identity per candidate.
     #[cfg(unix)]
     objects: HashSet<(u64, u64)>,
+    /// Every identity file that exists, opened once and held open for the search. std reports no volume serial number
+    /// or file index on stable Windows, so a candidate is compared with these as a `same_file` handle.
+    #[cfg(windows)]
+    objects: Vec<IdentityObject>,
+}
+
+/// An identity file held open for its identity alone, with its size: a hard link is the same size, which spares the
+/// open of every candidate of another size.
+#[cfg(windows)]
+struct IdentityObject {
+    len: u64,
+    handle: same_file::Handle,
+}
+
+#[cfg(windows)]
+impl IdentityObject {
+    /// `None` for a file that is not there, as most identity names are not. No access rights are requested, so a file
+    /// another process holds open cannot refuse the open.
+    async fn open(path: &Path) -> Option<Self> {
+        let file = tokio::fs::OpenOptions::new()
+            .access_mode(0)
+            .open(path)
+            .await
+            .ok()?
+            .into_std()
+            .await;
+        let len = file.metadata().ok()?.len();
+        let handle = same_file::Handle::from_file(file).ok()?;
+        Some(Self { len, handle })
+    }
+}
+
+/// The handle a path opens to, with no access rights requested, so a file another process holds open cannot refuse the
+/// open.
+#[cfg(windows)]
+fn open_handle(path: &Path) -> std::io::Result<same_file::Handle> {
+    use std::os::windows::fs::OpenOptionsExt;
+    same_file::Handle::from_file(std::fs::OpenOptions::new().access_mode(0).open(path)?)
 }
 
 impl IdentityGuard {
@@ -140,10 +178,20 @@ impl IdentityGuard {
             }
             objects
         };
+        #[cfg(windows)]
+        let objects = {
+            let mut objects = Vec::new();
+            for file in &files {
+                if let Some(object) = IdentityObject::open(file).await {
+                    objects.push(object);
+                }
+            }
+            objects
+        };
         Ok(Self {
             dirs,
             files,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             objects,
         })
     }
@@ -164,22 +212,34 @@ impl IdentityGuard {
     }
 
     /// Whether a canonical candidate, whose metadata is `info`, lies in an identity directory or is an identity file, by
-    /// name or, on Unix, by device and inode (a hard link need not resemble the identity). It does no I/O.
-    pub fn hides(&self, canonical: &Path, info: &std::fs::Metadata) -> bool {
+    /// name or by the object it names (a hard link need not resemble the identity): its device and inode on Unix, the
+    /// handle it opens to on Windows. Unix does no I/O; Windows opens only a candidate of an identity's size.
+    pub fn hides(&self, canonical: &Path, info: &std::fs::Metadata) -> std::io::Result<bool> {
         if self.dirs.iter().any(|dir| canonical.starts_with(dir))
             || self.files.iter().any(|f| f == canonical)
         {
-            return true;
+            return Ok(true);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            self.objects.contains(&(info.dev(), info.ino()))
+            Ok(self.objects.contains(&(info.dev(), info.ino())))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            if !info.is_file() || !self.objects.iter().any(|object| object.len == info.len()) {
+                return Ok(false);
+            }
+            match open_handle(canonical) {
+                Ok(candidate) => Ok(self.objects.iter().any(|object| object.handle == candidate)),
+                Err(error) if maho_machine_ops::is_missing_path_error(&error) => Ok(false),
+                Err(error) => Err(error),
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = info;
-            false
+            Ok(false)
         }
     }
 }
