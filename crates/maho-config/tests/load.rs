@@ -445,6 +445,57 @@ fn a_project_file_cannot_take_a_pattern_off_the_users_exclude_models() {
     );
 }
 
+// ---- task.allowedProviders (omo #16403) ------------------------------------------------------
+
+#[test]
+fn allowed_providers_is_the_intersection_of_every_layer() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"task": {"allowedProviders": ["a", "b"]}}"#,
+    );
+    // A project file narrows the user's list and cannot add a provider to it.
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"task": {"allowedProviders": ["b", "c"]}}"#,
+    );
+    let r = t.load("home/p");
+    assert_eq!(r.view["task"]["allowedProviders"], json!(["b"]));
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    // Unset in every layer: no allowlist.
+    let t = Tree::new();
+    t.write("home/.omo/omo.jsonc", r#"{"task": {"max_depth": 2}}"#);
+    let r = t.load("home");
+    assert!(
+        r.view["task"].get("allowedProviders").is_none(),
+        "{:?}",
+        r.view
+    );
+}
+
+#[test]
+fn a_malformed_allowed_providers_allows_no_provider() {
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"task": {"allowedProviders": "a"}}"#,
+    );
+    let r = t.load("home");
+    assert_eq!(r.view["task"]["allowedProviders"], json!([]));
+    assert_eq!(kinds(&r), vec![DiagnosticKind::InvalidValue]);
+    // An empty list allows none, also against a wider list in another layer.
+    let t = Tree::new();
+    t.write(
+        "home/.omo/omo.jsonc",
+        r#"{"task": {"allowedProviders": ["a"]}}"#,
+    );
+    t.write(
+        "home/p/.omo/omo.jsonc",
+        r#"{"[native]": {"task": {"allowedProviders": []}}}"#,
+    );
+    assert_eq!(t.load("home/p").view["task"]["allowedProviders"], json!([]));
+}
+
 #[test]
 fn the_view_has_no_exclude_models_when_no_layer_sets_it() {
     let t = Tree::new();

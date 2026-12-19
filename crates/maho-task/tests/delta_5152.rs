@@ -561,6 +561,44 @@ async fn d4_each_provider_is_dropped_once() {
     assert_eq!(lock(&fx.delivered).len(), 1);
 }
 
+/// omo #16403: a launch outside `task.allowedProviders` is refused, and so is the resume of a
+/// record that ran on an unlisted provider before the list narrowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_providers_refuse_an_unlisted_launch_and_resume() {
+    let mut fx = Fixture::new();
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice.clone()))
+        .expect("start");
+    fx.next_start().await;
+    assert_eq!(fx.settle(&record.id).await.status, TaskStatus::Completed);
+    let narrowed = TaskManager::new(TaskManagerOptions {
+        state: StateDir::new(fx.root.join("state")),
+        settings: TaskSettings {
+            allowed_providers: Some(vec!["b".into()]),
+            ..TaskSettings::default()
+        },
+        runner: Arc::clone(&fx.runner) as Arc<dyn TaskRunner>,
+        isolation: None,
+        observers: Vec::new(),
+        hooks: HookChain::default(),
+        depth: 0,
+    });
+    let error = narrowed
+        .start(request(&fx.root, "Again", "do it", choice))
+        .expect_err("unlisted launch");
+    assert!(
+        error.contains("\"a\"") && error.contains("\"b\""),
+        "{error}"
+    );
+    let error = narrowed
+        .resume(&record.id, Some("more"), true)
+        .expect_err("unlisted resume");
+    assert!(error.contains("task.allowedProviders"), "{error}");
+    assert!(fx.started.try_recv().is_err(), "no run started");
+}
+
 // ---------------------------------------------------------------- D7
 
 /// Steers `text` into the held run of `record` and returns the delivery id.

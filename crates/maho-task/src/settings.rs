@@ -113,6 +113,9 @@ pub struct TaskSettings {
     /// Warn once per session when a category falls back because none of its models is usable
     /// (`task.warnings.unavailable_categories`).
     pub warn_unavailable_categories: bool,
+    /// Providers a child may run on (`task.allowedProviders`, omo #16403); `None` = every provider,
+    /// an empty list = none.
+    pub allowed_providers: Option<Vec<String>>,
 }
 
 impl Default for TaskSettings {
@@ -133,6 +136,7 @@ impl Default for TaskSettings {
             resume_children: true,
             ttl: Duration::from_millis(86_400_000),
             warn_unavailable_categories: true,
+            allowed_providers: None,
         }
     }
 }
@@ -229,6 +233,7 @@ impl TaskSettings {
         {
             settings.warn_unavailable_categories = warn;
         }
+        settings.allowed_providers = maho_config::allowed_providers::allowed_providers(view);
         settings
     }
 

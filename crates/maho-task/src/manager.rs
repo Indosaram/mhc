@@ -18,6 +18,7 @@ use crate::steering::{
 use crate::summary::format_result;
 use crate::transport::SettledBatcher;
 use crate::usage::{REFRESH_INTERVAL, UsageTracker};
+use maho_config::allowed_providers::{allowed_providers_refusal, is_provider_allowed};
 use maho_ext_api::ChildPermissions;
 use maho_lsp::hooks::{HookChain, Mutation};
 use std::collections::{BTreeSet, HashMap};
@@ -426,6 +427,20 @@ impl TaskManager {
         &self.options.settings
     }
 
+    /// `task.allowedProviders` at launch (omo #16403): a child whose `model` is unlisted, names no
+    /// provider or is unset cannot be proven to stay on the list, so it is refused.
+    fn refuse_unlisted_model(&self, model: Option<&str>) -> Result<(), String> {
+        let Some(allowed) = &self.options.settings.allowed_providers else {
+            return Ok(());
+        };
+        let model = model.unwrap_or_default();
+        if is_provider_allowed(model, Some(allowed.as_slice())) {
+            Ok(())
+        } else {
+            Err(allowed_providers_refusal(model, allowed))
+        }
+    }
+
     /// Sets the delivery callback for background results.
     pub fn set_on_settled(&self, callback: Option<SettledCallback>) {
         *lock(&self.on_settled) = callback;
@@ -739,6 +754,7 @@ impl TaskManager {
     /// # Errors
     /// Isolation requested without a backend, or the state directory cannot be written.
     pub fn start(self: &Arc<Self>, request: SpawnRequest) -> Result<TaskRecord, String> {
+        self.refuse_unlisted_model(request.choice.model.as_deref())?;
         if request.isolated && self.options.isolation.is_none() {
             return Err(
                 "isolated tasks need a workspace isolation backend, which this build does not provide"
@@ -871,6 +887,8 @@ impl TaskManager {
                 record.agent
             ));
         }
+        // A record kept from before the allowlist narrowed is held to it like a new task.
+        self.refuse_unlisted_model(record.model.as_deref())?;
         let prompt = prompt
             .map(str::trim)
             .filter(|p| !p.is_empty())

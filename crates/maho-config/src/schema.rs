@@ -342,6 +342,7 @@ fn task() -> Rule {
         f("provider_concurrency", map(int_min(0.0))),
         f("model_concurrency", map(int_min(0.0))),
         d("max_depth", int_min(0.0), json!(1)),
+        f("allowedProviders", array(s1())),
         d(
             "residency_max_children",
             Rule::ByType(vec![int_min(0.0), Rule::Const(json!("unlimited"))]),
