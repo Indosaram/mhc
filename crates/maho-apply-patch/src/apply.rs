@@ -384,6 +384,35 @@ async fn apply_hunks(
 mod tests {
     use super::*;
     use crate::types::{AppliedPatchOperation, ApplyPatchOperation, ApplyPatchPreviewFile};
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn identity_file_and_its_hard_link_are_refused_before_any_change() {
+        const IDENTITY: &str = "{\"kind\":\"device\",\"v\":1}\n";
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let service = root.join("svc");
+        std::fs::create_dir(&service).unwrap();
+        let identity = service.join("device-identity.json");
+        std::fs::write(&identity, IDENTITY).unwrap();
+        std::fs::hard_link(&identity, root.join("alias.txt")).unwrap();
+        for patch in [
+            "*** Begin Patch\n*** Delete File: alias.txt\n*** End Patch",
+            "*** Begin Patch\n*** Update File: alias.txt\n@@\n-{\"kind\":\"device\",\"v\":1}\n+x\n*** End Patch",
+        ] {
+            let error = maho_machine_ops::with_device_identity_directory(
+                Some(service.clone()),
+                apply_patch(&root, patch),
+            )
+            .await
+            .expect_err("a protected identity is refused");
+            assert!(
+                error.to_string().contains("IDENTITY_FILE_REFUSED"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&identity).unwrap(), IDENTITY);
+            assert!(root.join("alias.txt").exists());
+        }
+    }
     #[tokio::test]
     async fn add_file_uses_atomic_write_for_nested_and_absolute_paths() {
         let workspace = tempfile::tempdir().unwrap();

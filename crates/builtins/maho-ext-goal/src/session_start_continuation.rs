@@ -134,9 +134,10 @@ pub fn read_trailing_provider_failure(entries: &[SessionEntry]) -> Option<Traili
 }
 
 fn was_refused_for_limit(turn: &[Option<Arc<AssistantMessage>>]) -> bool {
-    !turn.is_empty()
+    // The branch is scanned backwards, so turn[0] is the newest answer: the error that ended the fallback ladder.
+    turn.first()
+        .is_some_and(|newest| newest.as_ref().is_some_and(is_limit_refused))
         && turn.iter().all(|message| ended_on_error(message.as_ref()))
-        && turn.iter().flatten().any(is_limit_refused)
 }
 
 #[cfg(test)]
@@ -253,6 +254,16 @@ mod tests {
         let mixed = vec![continuation(), clean(), refused()];
         assert_eq!(
             read_trailing_goal_continuations(&mixed),
+            TrailingGoalContinuations {
+                counted: 1,
+                waiting_out_limit: false,
+            }
+        );
+        // Only the answer that ended the fallback ladder decides: a limit refusal before an outage on the same
+        // turn is not a limit wait (senpi 83b8fc2bb9).
+        let ladder = vec![continuation(), refused(), outage()];
+        assert_eq!(
+            read_trailing_goal_continuations(&ladder),
             TrailingGoalContinuations {
                 counted: 1,
                 waiting_out_limit: false,

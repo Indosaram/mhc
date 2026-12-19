@@ -255,3 +255,12 @@ pub async fn enumerate_candidates(
     }
     Ok(ordered)
 }
+
+/// Drops hidden candidates and renumbers the rest, so `ordinal` stays the one-based index into the kept order that
+/// the walk position, `files_searched` and the resume cursor are read from.
+pub fn drop_hidden(ordered: &mut Vec<Candidate>, hides: impl Fn(&Path) -> bool) {
+    ordered.retain(|candidate| !hides(&candidate.canonical));
+    for (index, candidate) in ordered.iter_mut().enumerate() {
+        candidate.ordinal = u32::try_from(index + 1).unwrap_or(u32::MAX);
+    }
+}

@@ -370,6 +370,32 @@ mod tests {
     }
 
     #[test]
+    fn hidden_candidates_do_not_shift_the_resume_cursor() {
+        let mut walked = tree_candidates(5, |index| format!("f{index}"));
+        let hidden = walked[1].canonical.clone();
+        crate::grep::rg::enumerate::drop_hidden(&mut walked, |canonical| canonical == hidden);
+        let names: Vec<_> = walked
+            .iter()
+            .map(|c| {
+                c.absolute
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(names, ["f0", "f2", "f3", "f4"]);
+        for candidate in &walked {
+            // The engine resumes after walked[files_searched - 1], with files_searched = candidate.ordinal.
+            assert_eq!(
+                walked[candidate.ordinal as usize - 1].display,
+                candidate.display
+            );
+        }
+        assert_eq!(walked.last().unwrap().ordinal as usize, walked.len());
+    }
+
+    #[test]
     fn keeps_the_windows_budget_under_the_command_line_limit() {
         assert!(argv_budget("win32") <= 32_767);
         assert!(argv_budget("darwin") < 1024 * 1024);

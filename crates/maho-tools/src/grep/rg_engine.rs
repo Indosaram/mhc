@@ -93,7 +93,7 @@ pub async fn search_with_options(
             .await?,
         );
         // rg receives only enumerated files, so dropping identities here keeps it from opening them (senpi#7528).
-        walked.retain(|candidate| !guard.hides(&candidate.canonical));
+        super::rg::enumerate::drop_hidden(walked, |canonical| guard.hides(canonical));
         let candidates: Vec<_> = match &request.resume_after {
             None => walked.clone(),
             Some(cursor) => walked

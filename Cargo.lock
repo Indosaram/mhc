@@ -3032,6 +3032,7 @@ version = "0.0.0"
 dependencies = [
  "icu_collator",
  "maho-ai",
+ "maho-machine-ops",
  "maho-tools",
  "serde",
  "serde_json",
