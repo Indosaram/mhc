@@ -12731,9 +12731,13 @@ impl AgentSession {
 
     /// senpi `_reduceForSwitchTarget` (#1873, #3447): fit a fallback rung by slicing the transcript
     /// without a provider request. Returns the figure to hand `assert_model_usable`: the measure
-    /// the repair decision charged (the reduced context's when a slice was applied), or 0 for a
-    /// rung that carries no fit charge.
+    /// the repair decision charged (the reduced context's when a slice was applied), `live` as it
+    /// came when compaction is off (senpi's first line: nothing is repaired, so nothing is
+    /// charged), or 0 for a rung that carries no fit charge.
     fn reduce_for_switch_target(&self, model: &Model, live: u64) -> Result<u64, String> {
+        if !self.auto_compaction_enabled() {
+            return Ok(live);
+        }
         let mut entries = self.with_session_manager(|manager| manager.current_branch());
         let messages = self
             .with_session_manager(|manager| manager.current_context())
