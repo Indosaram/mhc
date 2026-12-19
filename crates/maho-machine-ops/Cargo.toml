@@ -24,6 +24,8 @@ nix = { version = "=0.28.0", features = ["signal", "process"] }
 # std reports no volume serial number or file index on stable, so Windows compares identity files through handles.
 [target.'cfg(windows)'.dependencies]
 same-file = "=1.0.6"
+# Windows has no `ps`: info.process reads a process's times, working set and image path through safe Win32 wrappers.
+winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -25,6 +25,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(not(windows))]
 async fn ps_field(pid: u32, field: &str) -> Result<String, MachineOpError> {
     let output = tokio::process::Command::new("ps")
         .args(["-o", &format!("{field}="), "-p", &pid.to_string()])
@@ -43,6 +44,7 @@ async fn ps_field(pid: u32, field: &str) -> Result<String, MachineOpError> {
 }
 
 /// `[[dd-]hh:]mm:ss` (`ps etime`/`time`) to milliseconds.
+#[cfg(not(windows))]
 fn ps_duration_ms(value: &str) -> u64 {
     let (days, rest) = match value.split_once('-') {
         Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
@@ -61,6 +63,7 @@ fn ps_duration_ms(value: &str) -> u64 {
     ((days * 24 + hours) * 60 + minutes) * 3_600_000 / 60 + seconds * 1000
 }
 
+#[cfg(not(windows))]
 async fn query_process_info(
     pid: u32,
     last_op_at_ms: Option<u64>,
@@ -85,6 +88,52 @@ async fn query_process_info(
         started_at_ms,
         cpu_time_ms,
         rss_bytes,
+        command,
+        last_op_at_ms,
+    })
+}
+
+/// Windows has no `ps`: the kernel answers the same questions for a process opened by id. `command` is the image
+/// path, the part of the command line the kernel reports for another process without reading its memory.
+#[cfg(windows)]
+async fn query_process_info(
+    pid: u32,
+    last_op_at_ms: Option<u64>,
+) -> Result<ProcessInfo, MachineOpError> {
+    use winsafe::{HPROCESS, co};
+
+    // FILETIME counts 100 ns ticks since 1601-01-01; the Unix epoch is this many milliseconds later.
+    const UNIX_EPOCH_AS_FILETIME_MS: u64 = 11_644_473_600_000;
+    const TICKS_PER_MS: u64 = 10_000;
+    const STILL_ACTIVE: u32 = 259;
+
+    let no_process = || MachineOpError::new(OpErrorCode::NotFound, format!("no process {pid}"));
+    let fail = |error: co::ERROR| match error {
+        // OpenProcess answers a pid that names no process with an invalid parameter.
+        co::ERROR::INVALID_PARAMETER => no_process(),
+        co::ERROR::ACCESS_DENIED => MachineOpError::new(
+            OpErrorCode::PermissionDenied,
+            format!("process {pid}: {error}"),
+        ),
+        _ => MachineOpError::new(OpErrorCode::IoError, format!("process {pid}: {error}")),
+    };
+    let process =
+        HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).map_err(fail)?;
+    // A process that has exited stays openable while anything holds a handle to it; `ps` knows no such process.
+    if process.GetExitCodeProcess().map_err(fail)? != STILL_ACTIVE {
+        return Err(no_process());
+    }
+    let (created, _exited, kernel, user) = process.GetProcessTimes().map_err(fail)?;
+    let memory = process.GetProcessMemoryInfo().map_err(fail)?;
+    let command = process
+        .QueryFullProcessImageName(co::PROCESS_NAME::WIN32)
+        .map_err(fail)?;
+    Ok(ProcessInfo {
+        pid,
+        started_at_ms: (u64::from(created) / TICKS_PER_MS)
+            .saturating_sub(UNIX_EPOCH_AS_FILETIME_MS),
+        cpu_time_ms: (u64::from(kernel) + u64::from(user)) / TICKS_PER_MS,
+        rss_bytes: memory.WorkingSetSize as u64,
         command,
         last_op_at_ms,
     })
