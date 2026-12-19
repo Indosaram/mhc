@@ -80,13 +80,15 @@ pub async fn admit_and_record_goal_continuation(
                     "Cannot queue a goal continuation without a progress signature",
                 )
             })?;
+            // A wake that re-checks a provider limit is recorded without spending any budget (senpi#4085).
+            let limit_wait = input.waits_out_limit();
             let recorded = crate::store::record_continuation_delivered(
                 reference,
                 signature,
                 Some(&goal.id),
-                input.path != GoalContinuationPath::MonitorDelayed,
+                input.path != GoalContinuationPath::MonitorDelayed && !limit_wait,
                 // A provider recovery spends no cap (see `evaluate_goal_continuation`).
-                input.path != GoalContinuationPath::ProviderRecovery,
+                input.path != GoalContinuationPath::ProviderRecovery && !limit_wait,
             )
             .await
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -409,6 +411,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     #[tokio::test]
@@ -545,6 +548,41 @@ mod tests {
         assert_eq!(recorded.consecutive_continuations, Some(0));
         assert_eq!(recorded.unattended_continuations, Some(1));
         assert_eq!(recorded.no_progress_continuations, Some(1));
+    }
+    // senpi#4085: a wake that re-checks a provider limit spends no budget, and is admitted even when the stall budget
+    // is spent, so a goal that waited out a limit is not stopped for the stall it was parked through.
+    #[tokio::test]
+    async fn a_limit_wait_admission_spends_no_budget_even_when_the_stall_budget_is_spent() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = crate::types::GoalStoreRef {
+            base_dir: dir.path().into(),
+            thread_id: "s".into(),
+        };
+        let mut goal = crate::store::create_goal(&reference, "work", None, 0)
+            .await
+            .unwrap();
+        goal.no_progress_continuations =
+            Some(crate::continuation::GOAL_NO_PROGRESS_CONTINUATION_LIMIT);
+        let mut input = admission(&goal);
+        input.path = crate::continuation::GoalContinuationPath::ProviderRecovery;
+        input.limit_wait = true;
+        let GoalContinuationAdmission {
+            goal: recorded,
+            verdict,
+            stop_recorded,
+        } = admit_and_record_goal_continuation(&reference, &input, 1)
+            .await
+            .unwrap();
+        assert!(matches!(
+            verdict,
+            crate::continuation::GoalContinuationVerdict::Continue { .. }
+        ));
+        assert!(!stop_recorded);
+        let recorded = recorded.unwrap();
+        assert_eq!(recorded.status, GoalStatus::Active);
+        assert_eq!(recorded.consecutive_continuations, Some(0));
+        assert_eq!(recorded.unattended_continuations, Some(0));
+        assert_eq!(recorded.no_progress_continuations, Some(0));
     }
     #[tokio::test]
     async fn guard_denial_persists_block_but_single_flight_does_not() {
@@ -771,6 +809,7 @@ mod tests {
             toolless_continuation_streak: 0,
             continuation_pending: false,
             last_turn_stuck_on_context_overflow: false,
+            limit_wait: false,
         }
     }
     #[tokio::test]

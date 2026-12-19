@@ -306,6 +306,8 @@ mod tests {
             aborted: false,
             will_retry,
             abort_source: None,
+            deadline: None,
+            deadline_unsettled: false,
         }
     }
 

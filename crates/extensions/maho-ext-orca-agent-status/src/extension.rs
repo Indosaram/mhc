@@ -487,7 +487,7 @@ impl Extension for OrcaAgentStatus {
                                 }));
                                 return Ok(EventResult::None);
                             }
-                            ExtensionEvent::AgentSettled => {
+                            ExtensionEvent::AgentSettled { .. } => {
                                 if let Some(task) = pending_end
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)

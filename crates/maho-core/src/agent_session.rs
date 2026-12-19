@@ -4681,6 +4681,9 @@ impl crate::retry_fallback::controller::RetryFallbackDeps for SessionFallbackDep
             crate::retry_fallback::controller::FallbackLogLevel::Info => {
                 self.1.info(event, Some(&data))
             }
+            crate::retry_fallback::controller::FallbackLogLevel::Warn => {
+                self.1.warn(event, Some(&data))
+            }
         }
     }
     fn switch_model<'a>(
@@ -4866,12 +4869,8 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         let at = chrono::Utc::now().timestamp_millis();
         // The lifecycle stop is captured before the write, so a refused write keeps it for this run (senpi#3864).
         self.lifecycle_deadline_stopped(deadline.kind, at);
-        let data = json!({
-            "kind": deadline.kind,
-            "limitMs": deadline.limit_ms,
-            "elapsedMs": deadline.elapsed_ms,
-            "at": at,
-        });
+        let mut data = deadline.to_value();
+        data["at"] = at.into();
         let (entry, write_error) = self.with_session_manager_mut(|manager| {
             let entry =
                 manager.append_custom(crate::turn_deadline::TURN_DEADLINE_ENTRY_TYPE, Some(data));
@@ -6332,11 +6331,26 @@ impl AgentSession {
                 &boundary.messages,
                 selected_model.as_ref(),
             );
+            // senpi `agent_end`: a run its deadline stopped names that deadline, and one the deadline had to
+            // force-settle says so (senpi#8804).
+            // The deadline's own abort is the system's.
+            let tracker = self.deadline_tracker.get();
+            let deadline = tracker
+                .and_then(crate::turn_deadline::AgentDeadlineTracker::current)
+                .map(|deadline| deadline.to_value());
+            let (aborted, abort_source) = if deadline.is_some() {
+                (true, Some(maho_ext_api::AbortSource::System))
+            } else {
+                (aborted, abort_source)
+            };
             self.emit(AgentSessionEvent::AgentEnd {
                 messages: boundary.messages.clone(),
                 aborted,
                 will_retry: boundary.will_retry,
                 abort_source,
+                deadline,
+                deadline_unsettled: tracker
+                    .is_some_and(crate::turn_deadline::AgentDeadlineTracker::unsettled),
             });
         } else if let AgentEvent::MessageEnd { message } = &event {
             // A committed lifecycle delivery can predate its terminal record.
@@ -11361,6 +11375,7 @@ impl AgentSession {
             .await;
             self.end_unhandled_retry();
             outcome?;
+            self.report_unavailable_fallback().await;
             if self.agent.signal().is_none() {
                 let outcome = if self.state().user_aborted {
                     "aborted"
@@ -11449,6 +11464,64 @@ impl AgentSession {
             success: false,
             attempt,
             final_error: Some(final_error),
+        });
+    }
+
+    /// senpi `agent_end`: a provider error the retry loop did not take over (`retryOutcome === "not-handled"`), on a
+    /// model no fallback chain governs and with no spent ladder reported, ends the turn without a way forward. A usage
+    /// limit or billing failure is then reported as `retry_fallback_unavailable` (senpi#8758); any other failure stays
+    /// quiet, since it degrades to same-model retries.
+    async fn report_unavailable_fallback(&self) {
+        let Some(failed) = self.last_runtime_assistant() else {
+            return;
+        };
+        if failed.stop_reason != StopReason::Error
+            || Self::is_local_failure(&failed)
+            || self.state().run_limit.fallback_exhausted
+        {
+            return;
+        }
+        let mut controller = self.retry_fallback.lock().await;
+        if controller
+            .as_mut()
+            .is_some_and(|controller| controller.has_configured_chain())
+        {
+            return;
+        }
+        self.emit_fallback_unavailable(controller, &failed);
+    }
+
+    /// senpi `_emitFallbackUnavailable` (senpi#8758): a usage limit or spent account ended the turn and no fallback chain
+    /// governs the model, so every later turn fails the same way. It is a session event and a warn line in
+    /// `fallback.log` (senpi's `noteUnavailable`), not only the debug `no_chain`; the run then settles as exhausted
+    /// (`RunLimit::observe_event`).
+    fn emit_fallback_unavailable(
+        &self,
+        mut controller: tokio::sync::MutexGuard<
+            '_,
+            Option<crate::retry_fallback::controller::RetryFallbackController<SessionFallbackDeps>>,
+        >,
+        message: &maho_ai::types::AssistantMessage,
+    ) {
+        let error = message.error_message.as_deref().unwrap_or_default();
+        if crate::retry_fallback::usage_limit::usage_limit_scope_text(Some(error)).is_none()
+            && !crate::retry_fallback::billing::is_billing_error_message(Some(error))
+        {
+            return;
+        }
+        let model = self.model();
+        let selector = format!("{}/{}", model.provider, model.id);
+        let reset_at =
+            crate::retry_fallback::limit_reset::limit_reset_at(message, self.fallback_now() as i64);
+        if let Some(controller) = controller.as_mut() {
+            controller.note_unavailable(&selector);
+        }
+        // Listeners run without the controller held.
+        drop(controller);
+        self.emit(AgentSessionEvent::RetryFallbackUnavailable {
+            model: selector,
+            error: error.to_owned(),
+            reset_at,
         });
     }
 
@@ -11982,6 +12055,10 @@ impl AgentSession {
                 && !quota_exhausted
                 && !maho_ai::utils::retry::is_provider_timeout_error(&message)
                 && RATE_LIMIT_PATTERN.is_match(&error);
+            // senpi `is429Class`: a rate-limit-shaped failure marks the run limited (senpi#3709).
+            if rate_limited {
+                self.state().run_limit.failure = true;
+            }
             let tier_routed = rate_limited
                 && profile.fallback.rate_limited
                     == maho_ai::utils::retry_profile::types::FallbackRateLimited::Tiered;
@@ -19918,8 +19995,13 @@ impl AgentSession {
         self.settling_with_background_work
             .store(self.state().wake_sources.has_active(), Ordering::SeqCst);
         let settling = SettlingBackgroundWorkGuard(&self.settling_with_background_work);
-        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled)
-            .await;
+        // senpi `_takeRunFallbackExhaustion()`: consumed once per settle, whether or not a handler reads it.
+        let now = self.fallback_now() as i64;
+        let fallback_exhausted = self.state().run_limit.take_fallback_exhaustion(now);
+        self.dispatch_extension_event(maho_ext_api::ExtensionEvent::AgentSettled {
+            fallback_exhausted,
+        })
+        .await;
         self.emit(AgentSessionEvent::AgentSettled);
         // senpi emits agent_settled first, then delivers a late User join as session_abort. The take
         // and the boundary close happen atomically so a join arriving after this point is not
@@ -21939,6 +22021,14 @@ impl AgentSession {
             AgentSessionEvent::CompactionStart { .. } | AgentSessionEvent::CompactionEnd { .. }
         ) {
             self.refresh_lifecycle();
+        }
+        // senpi `_emit`: a spent fallback walk marks the run, so its settle reports `fallbackExhausted`.
+        if matches!(
+            event,
+            AgentSessionEvent::RetryFallbackExhausted { .. }
+                | AgentSessionEvent::RetryFallbackUnavailable { .. }
+        ) {
+            self.state().run_limit.observe_event(&event);
         }
         self.log_session_event(&event);
         // PERF-DIVERGENCE(senpi agent-session.ts): upstream iterates its listener array; the port cloned the whole listener Vec per event, so we snapshot one copy-on-write Arc instead. Snapshot-at-emit semantics are unchanged.

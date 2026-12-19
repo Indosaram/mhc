@@ -736,7 +736,7 @@ impl Extension for CacheKeepalive {
                                                 Some(maho_ai::utils::diagnostics::now_ms());
                                         }
                                     }
-                                    ExtensionEvent::AgentSettled => {
+                                    ExtensionEvent::AgentSettled { .. } => {
                                         state.ctx = Some(ctx.clone());
                                         rearm = state.arm_on_settle;
                                         state.arm_on_settle = false;

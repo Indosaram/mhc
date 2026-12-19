@@ -757,7 +757,7 @@ fn goal_unused_by_event(event: &ExtensionEvent) -> bool {
     match event {
         ExtensionEvent::SessionStart(_)
         | ExtensionEvent::MessageEnd { .. }
-        | ExtensionEvent::AgentSettled => true,
+        | ExtensionEvent::AgentSettled { .. } => true,
         ExtensionEvent::MessageStart {
             message:
                 maho_agent::types::AgentMessage::Custom(maho_agent::types::CustomAgentMessage::Custom(
@@ -970,7 +970,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut monitor = runtime.monitor.lock().unwrap();
-            let pending = monitor.after_agent_settled(2000.0);
+            let pending = monitor.after_agent_settled(2000.0, None);
             assert_eq!(pending.is_some(), staged);
             if let Some((path, pending)) = pending {
                 assert_eq!(
@@ -979,7 +979,7 @@ mod tests {
                 );
                 assert_eq!(pending.goal.id, goal.id);
             }
-            assert!(monitor.after_agent_settled(2000.0).is_none());
+            assert!(monitor.after_agent_settled(2000.0, None).is_none());
             assert!(monitor.recent_normalized_output_hashes.is_empty());
         }
     }
@@ -1074,7 +1074,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut monitor = runtime.monitor.lock().unwrap();
-            let pending = monitor.after_agent_settled(2000.0);
+            let pending = monitor.after_agent_settled(2000.0, None);
             assert_eq!(pending.is_some(), !will_retry);
             if let Some((path, pending)) = pending {
                 assert_eq!(
@@ -1083,7 +1083,7 @@ mod tests {
                 );
                 assert_eq!(pending.goal.id, goal.id);
             }
-            assert!(monitor.after_agent_settled(2000.0).is_none());
+            assert!(monitor.after_agent_settled(2000.0, None).is_none());
             assert!(monitor.recent_normalized_output_hashes.is_empty());
             assert_eq!(monitor.toolless_continuation_streak, 0);
         }
@@ -1123,7 +1123,7 @@ mod tests {
         }
         {
             let mut monitor = runtime.monitor.lock().unwrap();
-            let (path, _) = monitor.after_agent_settled(2000.0).unwrap();
+            let (path, _) = monitor.after_agent_settled(2000.0, None).unwrap();
             assert_eq!(
                 path,
                 crate::continuation::GoalContinuationPath::ProviderRecovery
@@ -1136,7 +1136,7 @@ mod tests {
                 .unwrap();
         }
         let mut monitor = runtime.monitor.lock().unwrap();
-        assert!(monitor.after_agent_settled(2000.0).is_none());
+        assert!(monitor.after_agent_settled(2000.0, None).is_none());
         let timer = monitor.armed_timer.unwrap();
         assert_eq!(
             timer.kind,

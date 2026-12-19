@@ -449,7 +449,7 @@ impl Extension for PlanContinuationExtension {
                 live.clone(),
             );
             Box::pin(async move {
-                if !matches!(event, ExtensionEvent::AgentSettled) || disabled() {
+                if !matches!(event, ExtensionEvent::AgentSettled { .. }) || disabled() {
                     return Ok(EventResult::None);
                 }
                 let session = session_of(ctx);

@@ -193,7 +193,7 @@ fn handle(
             state.set_wake(&api.events, false);
             state.set_hold(&api.events, false);
         }
-        ExtensionEvent::AgentSettled => {
+        ExtensionEvent::AgentSettled { .. } => {
             if let Some(tool_name) = state.pending_recovery_tool_name.take() {
                 send(
                     api,

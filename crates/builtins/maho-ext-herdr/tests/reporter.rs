@@ -1133,7 +1133,9 @@ async fn logs_failed_delivery_and_retries_unchanged_state_on_the_next_signal() {
     dispatch(
         &api,
         EventKind::AgentSettled,
-        &mut ExtensionEvent::AgentSettled,
+        &mut ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        },
         &ctx,
     )
     .await;

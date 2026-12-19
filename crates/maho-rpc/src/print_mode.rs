@@ -409,6 +409,10 @@ pub fn fallback_diagnostic(event: &maho_ext_api::AgentSessionEvent) -> Option<St
                 "Model fallback exhausted: {chain_key} ({summary})\n"
             ))
         }
+        // senpi print-mode.ts (senpi#8758): a usage limit on a model no fallback chain governs.
+        AgentSessionEvent::RetryFallbackUnavailable { model, .. } => Some(format!(
+            "Model fallback unavailable: {model} hit a usage limit and no fallback chain governs it\n"
+        )),
         AgentSessionEvent::RetryFallbackReverted { from, to, cause } => {
             let cause = if cause.as_deref() == Some("fallback-unusable") {
                 format!(" ({from} cannot serve right now)")
@@ -696,6 +700,20 @@ mod tests {
             fallback_diagnostic(&reverted).as_deref(),
             Some("Model fallback reverted: openai/gpt-4o -> anthropic/claude-opus-4-6\n")
         );
+        // senpi#8758: a usage limit no chain covers is named, with or without a known reset.
+        let unavailable = |reset_at| AgentSessionEvent::RetryFallbackUnavailable {
+            model: "openai/gpt-6.3-astra".into(),
+            error: "429 usage limit reached".into(),
+            reset_at,
+        };
+        for reset_at in [None, Some(1_797_892_076_000)] {
+            assert_eq!(
+                fallback_diagnostic(&unavailable(reset_at)).as_deref(),
+                Some(
+                    "Model fallback unavailable: openai/gpt-6.3-astra hit a usage limit and no fallback chain governs it\n"
+                )
+            );
+        }
     }
     // senpi print-mode.ts `usageLimitCause(from, limit) ?? reason` and the `fallback-unusable` revert suffix.
     #[test]

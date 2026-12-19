@@ -354,7 +354,7 @@ impl NativeLoopController {
                 .await?;
                 return Ok(());
             }
-            ExtensionEvent::AgentSettled => {
+            ExtensionEvent::AgentSettled { .. } => {
                 self.settle(session, crate::scheduler::TickOutcome::Completed)
                     .await?;
                 let deferred = std::mem::take(&mut session.runtime.deferred_dispatches);

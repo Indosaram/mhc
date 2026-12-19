@@ -613,7 +613,9 @@ async fn completed_turn_replaces_the_pending_restore() {
         .expect("agent end");
     host.keep_alive.store(true, Ordering::SeqCst);
     runner
-        .emit(ExtensionEvent::AgentSettled)
+        .emit(ExtensionEvent::AgentSettled {
+            fallback_exhausted: None,
+        })
         .await
         .expect("agent settled");
     assert!(runner.errors.is_empty(), "{:?}", runner.errors);

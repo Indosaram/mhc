@@ -3520,6 +3520,13 @@ fn realign_context_entry_ids(
         })
         .collect()
 }
+/// senpi `AgentSettledEvent.fallbackExhausted` (senpi#3709): a run settled after its fallback ladder ran out on a
+/// limit. `resume_at` (epoch ms) is the soonest future reset the run named, or the latest past reset when every
+/// collected reset had passed; `None` when no reset was collected. Outage-only exhaustion is not reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FallbackExhausted {
+    pub resume_at: Option<i64>,
+}
 #[derive(Clone, Debug)]
 pub enum ExtensionEvent {
     ProjectTrust {
@@ -3611,7 +3618,11 @@ pub enum ExtensionEvent {
         will_retry: Option<bool>,
         abort_source: Option<AbortSource>,
     },
-    AgentSettled,
+    /// `fallbackExhausted` is present when every fallback rung of the run failed and at least one failure
+    /// was limit-shaped (senpi#3709).
+    AgentSettled {
+        fallback_exhausted: Option<FallbackExhausted>,
+    },
     UiPromptStart {
         kind: UiPromptKind,
         title: Option<String>,
@@ -3741,7 +3752,7 @@ impl ExtensionEvent {
             Self::BeforeAgentStart(_) => EventKind::BeforeAgentStart,
             Self::AgentStart => EventKind::AgentStart,
             Self::AgentEnd { .. } => EventKind::AgentEnd,
-            Self::AgentSettled => EventKind::AgentSettled,
+            Self::AgentSettled { .. } => EventKind::AgentSettled,
             Self::UiPromptStart { .. } => EventKind::UiPromptStart,
             Self::UiPromptEnd { .. } => EventKind::UiPromptEnd,
             Self::TurnStart { .. } => EventKind::TurnStart,
@@ -7649,6 +7660,11 @@ pub enum AgentSessionEvent {
         aborted: bool,
         will_retry: bool,
         abort_source: Option<AbortSource>,
+        /// senpi `deadline`: the turn deadline (`{ kind, limitMs, elapsedMs }`) that stopped this run.
+        deadline: Option<JsonValue>,
+        /// senpi `deadlineUnsettled` (senpi#8804): the deadline-stopped run did not end after its abort and both
+        /// graces, so it was force-settled.
+        deadline_unsettled: bool,
     },
     MessageUpdate {
         message: AgentMessage,
@@ -7794,6 +7810,14 @@ pub enum AgentSessionEvent {
     RetryFallbackExhausted {
         chain_key: String,
         last_error: String,
+    },
+    /// senpi `retry_fallback_unavailable` (senpi#8758): a usage limit or spent account ended the turn and no fallback
+    /// chain governs the model, so every later turn fails the same way until the limit resets or the model changes.
+    /// `reset_at` is the epoch ms the provider named for the reset.
+    RetryFallbackUnavailable {
+        model: String,
+        error: String,
+        reset_at: Option<i64>,
     },
     ServerFallbackAborted {
         from: String,
