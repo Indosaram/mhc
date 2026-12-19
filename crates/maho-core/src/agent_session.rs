@@ -10388,6 +10388,7 @@ impl AgentSession {
             "timestamp":"1970-01-01T00:00:00.000Z","summary":result.summary,
             "firstKeptEntryId":result.first_kept_entry_id,"tokensBefore":result.tokens_before,"details":result.details});
         // The appended entry pins the session's first user message (oh-my-openagent#9570), so the overflow check counts it.
+        // DIVERGENCE(senpi agent-session.ts): upstream's simulated entry omits the pin; see `pinned_brief_field`.
         if let Some(brief) =
             crate::session_brief::pinned_brief_field(&branch, &result.first_kept_entry_id)
         {
@@ -12658,6 +12659,7 @@ impl AgentSession {
                         "parentId":parent_id,"timestamp":"1970-01-01T00:00:00.000Z",
                         "summary":summary,"firstKeptEntryId":id,"tokensBefore":measured,"fromHook":false});
                     // The appended slice pins the session's first user message (oh-my-openagent#9570).
+                    // DIVERGENCE(senpi agent-session.ts): upstream's preview omits the pin; see `pinned_brief_field`.
                     if let Some(brief) = crate::session_brief::pinned_brief_field(&entries, id) {
                         preview["firstUserMessage"] = brief;
                     }

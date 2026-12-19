@@ -551,14 +551,17 @@ pub fn convert_agent_messages_for_transport(
     if messages.iter().any(has_non_canonical_custom_role) {
         return convert_agent_messages_via_json(messages, options);
     }
-    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts.
-    let messages =
-        crate::user_language::insert_reply_language_notes_typed(&messages).unwrap_or(messages);
     // Same projection and failed-turn filter as the JSON `convert_to_llm` (the bash text, the
-    // summary wrappers and the custom content are built from the same fields).
-    let mut converted = match normalize_as_json_round_trips(
-        maho_agent::harness::messages::convert_to_llm(messages),
-    ) {
+    // summary wrappers and the custom content are built from the same fields), with the same
+    // reply-language notes (omo#11527); the messages are moved, not copied, either way.
+    let projected = match crate::user_language::reply_language_edits(&messages) {
+        Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
+            messages.into_iter().map(std::borrow::Cow::Owned),
+            edits,
+        ),
+        None => maho_agent::harness::messages::convert_to_llm(messages),
+    };
+    let mut converted = match normalize_as_json_round_trips(projected) {
         Ok(converted) => converted,
         // A non-finite cost serializes as null and fails to deserialize, which sent the whole
         // JSON conversion to this projection without the image policy.
@@ -581,9 +584,13 @@ pub fn convert_agent_messages_to_llm(messages: &[AgentMessage]) -> Option<Vec<Me
     if messages.iter().any(has_non_canonical_custom_role) {
         return None;
     }
-    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts.
-    let converted = match crate::user_language::insert_reply_language_notes_typed(messages) {
-        Some(noted) => maho_agent::harness::messages::convert_to_llm(noted),
+    // omo#11527: the same reply-language notes the JSON `convert_to_llm` inserts, each message
+    // still cloned once.
+    let converted = match crate::user_language::reply_language_edits(messages) {
+        Some(edits) => crate::user_language::convert_to_llm_with_reply_language(
+            messages.iter().map(std::borrow::Cow::Borrowed),
+            edits,
+        ),
         None => maho_agent::harness::messages::convert_to_llm_ref(messages),
     };
     normalize_as_json_round_trips(converted).ok()

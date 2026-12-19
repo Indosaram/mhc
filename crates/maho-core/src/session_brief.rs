@@ -17,19 +17,28 @@ pub struct SessionBrief {
 impl SessionBrief {
     /// The brief a compaction entry stores; session files are unvalidated, so a malformed field reads as none.
     pub fn of_compaction(entry: &Value) -> Option<Self> {
-        let stored = entry.get("firstUserMessage")?;
-        let message = stored
-            .get("message")
-            .filter(|message| message.is_object())?;
+        if !compaction_pins_brief(entry) {
+            return None;
+        }
+        let stored = &entry["firstUserMessage"];
         Some(Self {
-            entry_id: stored.get("entryId")?.as_str()?.to_owned(),
-            message: message.clone(),
+            entry_id: stored["entryId"].as_str()?.to_owned(),
+            message: stored["message"].clone(),
         })
     }
 
     pub fn to_value(&self) -> Value {
         json!({ "entryId": self.entry_id, "message": self.message })
     }
+}
+
+/// Whether a compaction entry pins a first user message `SessionBrief::of_compaction` reads, without
+/// cloning it: the transcript replay counts the messages an entry projects from this.
+pub fn compaction_pins_brief(entry: &Value) -> bool {
+    entry.get("firstUserMessage").is_some_and(|stored| {
+        stored.get("message").is_some_and(Value::is_object)
+            && stored.get("entryId").is_some_and(Value::is_string)
+    })
 }
 
 #[derive(Debug, Clone)]
