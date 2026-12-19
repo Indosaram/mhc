@@ -365,6 +365,7 @@ struct ActiveRun {
 struct RunListeners {
     held: AtomicUsize,
     release: tokio::sync::Notify,
+    abandon: tokio::sync::Notify,
     retired: Mutex<HashSet<u64>>,
     failure: Mutex<Option<String>>,
 }
@@ -374,6 +375,12 @@ impl RunListeners {
         let held = self.held.load(Ordering::SeqCst);
         self.release.notify_waiters();
         held
+    }
+
+    /// The run was abandoned: release every held wait, the unbounded ones included.
+    fn release_all(&self) {
+        self.release.notify_waiters();
+        self.abandon.notify_waiters();
     }
 }
 
@@ -404,6 +411,7 @@ impl Drop for RunGuard<'_> {
 struct Listeners {
     next_id: u64,
     entries: Vec<(u64, AgentListener)>,
+    unbounded: HashSet<u64>,
 }
 
 struct TransportSilenceListeners {
@@ -587,6 +595,7 @@ impl Agent {
                 listeners: Mutex::new(Listeners {
                     next_id: 0,
                     entries: Vec::new(),
+                    unbounded: HashSet::new(),
                 }),
                 listener_timeout_ms,
                 transport_silence_listeners: Mutex::new(TransportSilenceListeners {
@@ -622,10 +631,24 @@ impl Agent {
         AgentSubscription { id }
     }
 
-    pub fn unsubscribe(&self, subscription: &AgentSubscription) {
+    /// Subscribe the host's own session listener: awaited in order like any subscriber, but never timed out and
+    /// never released by `release_held_listeners`, only by `abandon_run`.
+    ///
+    /// ADAPTATION: senpi's AgentSession listener is synchronous (it queues its own processing), so the listener
+    /// budget never applies to it; the Rust session listener awaits that processing, extension handlers included,
+    /// and the extension runner's own handler budgets and release bound it instead.
+    pub fn subscribe_unbounded(&self, listener: AgentListener) -> AgentSubscription {
+        let subscription = self.subscribe(listener);
         lock(&self.inner.listeners)
-            .entries
-            .retain(|(id, _)| *id != subscription.id);
+            .unbounded
+            .insert(subscription.id);
+        subscription
+    }
+
+    pub fn unsubscribe(&self, subscription: &AgentSubscription) {
+        let mut listeners = lock(&self.inner.listeners);
+        listeners.entries.retain(|(id, _)| *id != subscription.id);
+        listeners.unbounded.remove(&subscription.id);
     }
 
     /// The provider-wait status of the active request (senpi#4608).
@@ -1680,7 +1703,7 @@ impl Agent {
         if !abandoned_controller.signal().aborted() {
             abandoned_controller.abort(Some(reason.clone()));
         }
-        abandoned_listeners.release_held();
+        abandoned_listeners.release_all();
         self.handle_run_failure(AgentLoopError::Other(reason.message), true, false)
             .await;
         self.finish_run_if_active(&terminal_controller.signal());
@@ -1875,14 +1898,17 @@ impl Agent {
         ) {
             internal.await;
         }
-        let listeners: Vec<(u64, AgentListener)> = lock(&self.inner.listeners)
-            .entries
-            .iter()
-            .map(|(id, listener)| (*id, listener.clone()))
-            .collect();
+        let listeners: Vec<(u64, AgentListener, bool)> = {
+            let listeners = lock(&self.inner.listeners);
+            listeners
+                .entries
+                .iter()
+                .map(|(id, listener)| (*id, listener.clone(), !listeners.unbounded.contains(id)))
+                .collect()
+        };
         let last = listeners.len().saturating_sub(1);
         let mut owned = Some(event);
-        for (index, (id, listener)) in listeners.iter().enumerate() {
+        for (index, (id, listener, bounded)) in listeners.iter().enumerate() {
             let next = if index == last {
                 owned.take()
             } else {
@@ -1890,7 +1916,7 @@ impl Agent {
             };
             if let Some(next) = next
                 && !self
-                    .await_listener(*id, listener, next, &controller, &run_listeners)
+                    .await_listener(*id, listener, *bounded, next, &controller, &run_listeners)
                     .await
             {
                 return;
@@ -1905,11 +1931,13 @@ impl Agent {
     /// ADAPTATION: senpi also releases every held wait when the run's signal aborts. Rust listeners always return a
     /// future, so that would retire every async subscriber (the session's included) on each abort and drop the
     /// aborted run's terminal events for it; here a held wait is released only by `release_held_listeners` or
-    /// `abandon_run`, and the budget bounds it otherwise.
+    /// `abandon_run`, and the budget bounds it otherwise. An unbounded subscriber (`subscribe_unbounded`) has no
+    /// budget and is released only by `abandon_run`.
     async fn await_listener(
         &self,
         id: u64,
         listener: &AgentListener,
+        bounded: bool,
         event: AgentEvent,
         controller: &AbortController,
         run: &RunListeners,
@@ -1920,6 +1948,16 @@ impl Agent {
         let event_type = agent_event_type(&event);
         let timeout_ms = self.inner.listener_timeout_ms;
         let mut pending = listener(event, controller.signal());
+        if !bounded {
+            let abandoned = run.abandon.notified();
+            tokio::pin!(abandoned);
+            tokio::select! {
+                biased;
+                () = &mut pending => {}
+                () = &mut abandoned => maho_ai::wasm_rt::spawn_detached(pending),
+            }
+            return true;
+        }
         run.held.fetch_add(1, Ordering::SeqCst);
         let released = run.release.notified();
         tokio::pin!(released);

@@ -8364,6 +8364,87 @@ async fn esc_releases_a_held_turn_start_handler_after_the_abort_grace() {
     session.dispose().await;
 }
 
+// senpi#4054: the agent's listener budget does not bound the session's own subscriber. senpi's session listener
+// only queues its processing, so an extension handler slower than listenerTimeoutMs never fails the run.
+#[tokio::test(start_paused = true)]
+async fn an_extension_handler_slower_than_the_agent_listener_budget_does_not_fail_the_run() {
+    use maho_ai::providers::faux::{RegisterFauxProviderOptions, faux_provider, faux_streams};
+    let agent_dir = tempfile::tempdir().expect("agent dir");
+    let session = test_session_in_agent_dir(agent_dir.path());
+    let provider =
+        faux_provider(RegisterFauxProviderOptions::default()).expect("valid faux provider");
+    provider.set_responses(vec![
+        maho_ai::providers::faux::faux_assistant_message("done", Default::default()).into(),
+    ]);
+    let streams = faux_streams(provider.core.clone());
+    let mut runtime = session.model_runtime().clone();
+    runtime.register_native_provider(provider.provider.clone());
+    session
+        .agent
+        .set_model(provider.get_model(Some("faux-1")).expect("model"));
+    session
+        .agent
+        .set_stream_function(Arc::new(move |model, context, options| {
+            streams.stream_simple(model, context, options.map(|options| options.simple))
+        }));
+    handler_budget_settings(&session, 0, 0);
+    session.with_settings_manager_mut(|manager| {
+        manager.apply_overrides(&Map::from_iter([
+            ("turn_inactivity_ms".to_owned(), json!(0)),
+            ("turn_max_runtime_ms".to_owned(), json!(0)),
+        ]))
+    });
+    let errors = collect_extension_errors(&session);
+    let slow = std::time::Duration::from_millis(session.agent.listener_timeout_ms() * 3 / 2);
+    let mut extension = maho_ext_api::LoadedExtension::new(
+        "<inline:slow>",
+        session.cwd().into(),
+        Default::default(),
+    );
+    extension.handlers.insert(
+        maho_ext_api::EventKind::TurnStart,
+        vec![Arc::new(move |_, _| {
+            Box::pin(async move {
+                tokio::time::sleep(slow).await;
+                Ok(maho_ext_api::EventResult::None)
+            })
+        })],
+    );
+    session
+        .set_extension_runner(maho_ext_host::ExtensionRunner::new(
+            vec![extension],
+            Default::default(),
+            Default::default(),
+            test_extension_context(&session),
+        ))
+        .await;
+
+    let started = tokio::time::Instant::now();
+    session
+        .prompt("start", Default::default())
+        .await
+        .expect("prompt admitted");
+
+    assert!(started.elapsed() >= slow);
+    assert!(!session.is_streaming());
+    let last = session
+        .agent
+        .state()
+        .messages()
+        .last()
+        .and_then(AgentMessage::as_assistant)
+        .cloned()
+        .expect("the run ended with an assistant message");
+    assert_eq!(
+        last.stop_reason,
+        maho_ai::types::StopReason::Stop,
+        "{:?}",
+        last.error_message
+    );
+    assert!(lock(&errors).is_empty());
+    session.dispose().await;
+}
+
 // senpi#3227 / #3650: the session's own turn deadline, armed at prompt admission, stops a run held by an
 // extension handler no abort reaches: it records the durable stop, captures it for the run's lifecycle,
 // and releases the turn's held handler waits after the grace so the run settles.

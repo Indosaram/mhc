@@ -123,3 +123,29 @@ async fn preserves_subscription_order_for_a_slow_listener_inside_its_budget() {
     assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
     assert_eq!(last_assistant(&agent).stop_reason, StopReason::Stop);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_unbounded_subscriber_outlives_the_budget_without_failing_the_run_or_being_released() {
+    let agent = make_agent();
+    let (entered_tx, entered) = tokio::sync::oneshot::channel::<()>();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    agent.subscribe_unbounded(Arc::new(move |event, _signal| {
+        let sender = matches!(event, AgentEvent::AgentEnd { .. })
+            .then(|| entered_tx.lock().unwrap().take())
+            .flatten();
+        Box::pin(async move {
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    }));
+    let started = Instant::now();
+    let runner = agent.clone();
+    let prompt = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("first")).await });
+    entered.await.expect("the subscriber holds agent_end");
+    assert_eq!(agent.release_held_listeners(), 0);
+    prompt.await.expect("the run settles");
+    assert_eq!(Instant::now() - started, Duration::from_millis(250));
+    assert_eq!(last_assistant(&agent).stop_reason, StopReason::Stop);
+}

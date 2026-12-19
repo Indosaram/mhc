@@ -4792,6 +4792,13 @@ impl crate::turn_deadline::DeadlineSessionOwner for WeakDeadlineOwner {
         }
     }
 
+    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+        match self.session() {
+            Some(session) => session.abandon_turn_for_deadline(),
+            None => Box::pin(async {}),
+        }
+    }
+
     fn release_held_extension_handlers(&self) -> usize {
         self.session()
             .map_or(0, |session| session.release_held_extension_handlers_now())
@@ -4885,6 +4892,19 @@ impl crate::turn_deadline::DeadlineSessionOwner for AgentSession {
         Box::pin(async move {
             session.abort_for_deadline().await;
             Ok(())
+        })
+    }
+
+    /// senpi `abandonTurnForDeadline`: force-settle a stopped run no abort could end (senpi#8804).
+    fn abandon_turn_for_deadline(&self) -> crate::turn_deadline::DeadlineAbandon {
+        let agent = self.agent.clone();
+        Box::pin(async move {
+            agent
+                .abandon_run(maho_ai::utils::abort::AbortReason::new(
+                    "Error",
+                    crate::turn_deadline::DEADLINE_ABANDONED_RUN_MESSAGE,
+                ))
+                .await;
         })
     }
 
@@ -5683,15 +5703,19 @@ impl AgentSession {
         lock(&session.state).current_service_tier = tier;
 
         let weak = Arc::downgrade(&session.inner);
-        let subscription = session.agent.subscribe(Arc::new(move |event, signal| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                if let Some(inner) = weak.upgrade() {
-                    let session = AgentSession { inner };
-                    session.process_agent_event(event, signal).await;
-                }
-            })
-        }));
+        // senpi's session listener only queues its processing, so the agent's listener budget never ends a run on
+        // a slow extension handler; this listener awaits that processing, so it is subscribed without the budget.
+        let subscription = session
+            .agent
+            .subscribe_unbounded(Arc::new(move |event, signal| {
+                let weak = weak.clone();
+                Box::pin(async move {
+                    if let Some(inner) = weak.upgrade() {
+                        let session = AgentSession { inner };
+                        session.process_agent_event(event, signal).await;
+                    }
+                })
+            }));
         *lock(&session.agent_subscription) = Some(subscription);
 
         let weak = Arc::downgrade(&session.inner);
@@ -9431,8 +9455,11 @@ impl AgentSession {
     /// shares its held-wait registry with the installed runner.
     fn release_held_extension_handlers_now(&self) -> usize {
         let scope = self.handler_turn_scope.load(Ordering::SeqCst);
-        self.extension_runner_snapshot()
-            .map_or(0, |runner| runner.release_held_handlers(scope))
+        // senpi `releaseHeldExtensionHandlers`: raw agent subscribers first, then the extension handlers.
+        self.agent.release_held_listeners()
+            + self
+                .extension_runner_snapshot()
+                .map_or(0, |runner| runner.release_held_handlers(scope))
     }
 
     /// senpi `_waitForIdleAfterAbort`: an abort (Esc, or the turn deadline) the run does not honour within

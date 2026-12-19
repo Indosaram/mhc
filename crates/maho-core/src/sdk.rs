@@ -624,6 +624,7 @@ pub async fn create_agent_session(
         timeout_ms: settings.get_agent_stream_idle_timeout_ms()?,
         stream_start_timeout_ms: settings.get_agent_stream_start_timeout_ms()?,
         stream_keep_alive_timeout_ms: settings.get_agent_stream_keep_alive_timeout_ms(),
+        transport_silence_timeout_ms: settings.get_agent_transport_silence_timeout_ms(),
         max_retry_delay_ms: Some(provider_retry_settings.max_retry_delay_ms),
         on_execution_pipeline: crate::execution::pipeline_witness_sink::resolve_witness_sink(
             None, None,
