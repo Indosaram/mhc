@@ -1,6 +1,6 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
-use crate::walk::Candidate;
+use crate::walk::{Candidate, Identities};
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
@@ -63,10 +63,20 @@ fn search_file(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
     cancel.check(Checkpoint::BeforeRead)?;
     let mut file = open_candidate(&candidate.path)?;
-    if !file.metadata()?.is_file() {
+    let metadata = file.metadata()?;
+    // The descriptor is what gets read, so it is what is checked: a candidate swapped for a hard link to an identity
+    // after the walk is refused here, whatever its name (senpi#7528). The caller skips it with a warning.
+    if let Some(identity) = identities.of_open_file(&file, &metadata)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("IDENTITY_FILE_REFUSED {}", identity.display()),
+        ));
+    }
+    if !metadata.is_file() {
         return Err(io::Error::other("candidate is no longer a regular file"));
     }
     // A late NUL must discard earlier matches in every output mode.
@@ -86,8 +96,9 @@ pub(super) fn search_one(
     options: &GrepOptions,
     regex: &RegexMatcher,
     cancel: &CancelToken,
+    identities: &Identities,
 ) -> io::Result<FileResult> {
-    match search_file(candidate, options, regex, cancel) {
+    match search_file(candidate, options, regex, cancel, identities) {
         Ok(result) => Ok(result),
         Err(error) if cancel.is_aborted() || cancel.timed_out() => Err(error),
         Err(error) => Ok(FileResult {
@@ -98,5 +109,53 @@ pub(super) fn search_one(
             }),
             ..FileResult::default()
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::matcher;
+
+    fn candidate(path: &Path) -> Candidate {
+        Candidate {
+            path: path.to_path_buf(),
+            display: "candidate".into(),
+        }
+    }
+
+    #[test]
+    fn a_candidate_that_is_an_identity_when_opened_is_skipped_unread() {
+        // Given: the walk saw alias.txt as an ordinary file; opened now, it is a hard link to the identity
+        let dir = tempfile::tempdir().unwrap();
+        let identity = dir.path().join("device-identity.json");
+        std::fs::write(&identity, "needle in the identity\n").unwrap();
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&identity, &alias).unwrap();
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, "needle in a normal file\n").unwrap();
+        let identities = Identities::new(&[identity.to_str().unwrap().to_owned()]);
+        let options = GrepOptions {
+            pattern: "needle".into(),
+            ..GrepOptions::default()
+        };
+        let regex = matcher::compile(&options).unwrap();
+        let cancel = CancelToken::new(None);
+
+        // When
+        let refused = search_one(&candidate(&alias), &options, &regex, &cancel, &identities).unwrap();
+        let control = search_one(&candidate(&plain), &options, &regex, &cancel, &identities).unwrap();
+
+        // Then: nothing of the identity is read and the skip is reported; a normal file is still searched
+        assert_eq!(refused.matching, 0);
+        assert!(refused.rows.is_empty());
+        let warning = refused.warning.expect("a refused file is reported");
+        assert!(
+            warning.message.starts_with("IDENTITY_FILE_REFUSED"),
+            "{}",
+            warning.message
+        );
+        assert_eq!(control.matching, 1);
+        assert!(control.warning.is_none());
     }
 }

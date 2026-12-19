@@ -18,6 +18,10 @@ globset = "=0.4.20"
 rayon = "=1.12.0"
 memchr = "=2.8.3"
 
+# Windows compares the identity files with an open descriptor through file handles, as senpi-grep does.
+[target.'cfg(windows)'.dependencies]
+same-file = "=1.0.6"
+
 [dev-dependencies]
 # maho-only QA test (tests/qa_temp_dir.rs); version pinned by the workspace.
 tempfile.workspace = true

@@ -1,5 +1,6 @@
 use super::{
-    argv::{argv_budget, argv_cost, pack_argv, platform, room_after},
+    args::argument_cost,
+    argv::{argv_budget, pack_argv, platform, room_after},
     paths::{path_order, relative_path},
     process::{check, run},
 };
@@ -112,6 +113,9 @@ fn split_nul(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Lists, filters and numbers the files a search covers. A file `hides` accepts is dropped as soon as it is resolved,
+/// before the binary scan, the numbering and the search see it: rg is never handed it, and `ordinal` stays the
+/// one-based index into the kept order that the walk position, `files_searched` and the resume cursor are read from.
 #[allow(clippy::too_many_arguments)]
 pub async fn enumerate_candidates(
     roots: &[Arc<Root>],
@@ -121,6 +125,7 @@ pub async fn enumerate_candidates(
     budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
+    hides: impl Fn(&Path, &std::fs::Metadata) -> bool,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
     let platform = platform();
     let budget = budget.unwrap_or_else(|| argv_budget(platform));
@@ -155,6 +160,9 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
+            if hides(&canonical, &metadata) {
+                continue;
+            }
             let inner = relative_path(&absolute, &root.path);
             let alias = if inner.is_empty() {
                 root.alias.clone()
@@ -188,7 +196,6 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    // Explicit files share one scan per batch; a directory root keeps its own anchored walk.
     let mut nul_scan: Vec<String> = [
         "-a",
         "-l",
@@ -204,40 +211,23 @@ pub async fn enumerate_candidates(
     nul_scan.extend(walk.iter().cloned());
     nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
     let room = room_after(&nul_scan, budget, platform);
-    let files: Vec<&Arc<Root>> = roots.iter().filter(|root| root.file).collect();
-    let mut scans: Vec<(PathBuf, Vec<String>)> = pack_argv(
-        files,
-        |root| argv_cost(&root.path.to_string_lossy(), platform),
+    // The scan names only the candidates kept above, so rg never opens a file the guard dropped; it re-walks no root.
+    // rg reads each named file in full: a NUL past its first search buffer still marks the file binary.
+    for batch in pack_argv(
+        candidates.values(),
+        |candidate| argument_cost(candidate, platform),
         room,
-    )
-    .into_iter()
-    .map(|batch| {
-        (
-            batch[0].cwd.clone(),
+    ) {
+        let scan_cwd = &batch[0].root.cwd;
+        let mut args = nul_scan.clone();
+        args.extend(
             batch
                 .iter()
-                .map(|root| root.path.to_string_lossy().into_owned())
-                .collect(),
-        )
-    })
-    .collect();
-    scans.extend(roots.iter().filter(|root| !root.file).map(|root| {
-        (
-            root.cwd.clone(),
-            vec![root.path.to_string_lossy().into_owned()],
-        )
-    }));
-    // Scan the entire normal-size file, including NULs after rg's first search buffer.
-    for (scan_cwd, paths) in scans {
-        let mut args = nul_scan.clone();
-        args.extend(paths);
-        let output = run(&args, &scan_cwd, None, deadline, signal).await?;
+                .map(|candidate| candidate.absolute.to_string_lossy().into_owned()),
+        );
+        let output = run(&args, scan_cwd, None, deadline, signal).await?;
         for path in split_nul(&output) {
-            binary_paths.insert(
-                realpath(resolve(&scan_cwd, &path))
-                    .await
-                    .map_err(io_error)?,
-            );
+            binary_paths.insert(realpath(resolve(scan_cwd, &path)).await.map_err(io_error)?);
         }
     }
     result.skipped_binary = u32::try_from(
@@ -254,13 +244,4 @@ pub async fn enumerate_candidates(
         candidate.binary = binary_paths.contains(&candidate.canonical);
     }
     Ok(ordered)
-}
-
-/// Drops hidden candidates and renumbers the rest, so `ordinal` stays the one-based index into the kept order that
-/// the walk position, `files_searched` and the resume cursor are read from.
-pub fn drop_hidden(ordered: &mut Vec<Candidate>, hides: impl Fn(&Path) -> bool) {
-    ordered.retain(|candidate| !hides(&candidate.canonical));
-    for (index, candidate) in ordered.iter_mut().enumerate() {
-        candidate.ordinal = u32::try_from(index + 1).unwrap_or(u32::MAX);
-    }
 }

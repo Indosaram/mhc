@@ -21,6 +21,10 @@ vt100 = "=0.16.2"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
+# std reports no volume serial number or file index on stable, so Windows compares identity files through handles.
+[target.'cfg(windows)'.dependencies]
+same-file = "=1.0.6"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

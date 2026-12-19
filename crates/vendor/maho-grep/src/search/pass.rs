@@ -2,7 +2,7 @@ use super::read::{search_one, FileResult};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
 use crate::matcher;
-use crate::walk::{self, Candidate};
+use crate::walk::{self, Candidate, Identities};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
 use rayon::prelude::*;
 use std::time::Instant;
@@ -95,10 +95,11 @@ pub fn search_guarded(
         return Err(GrepError::Aborted);
     }
     let regex = matcher::compile(options)?;
+    let identities = Identities::new(identities);
     let mut candidates = walk::collect(options, cancel, excluded_directories)?;
     candidates
         .files
-        .retain(|candidate| !walk::is_identity(&candidate.path, identities));
+        .retain(|candidate| !identities.is_identity(&candidate.path));
     let mut result = GrepResult::empty(options);
     result.missing_paths = candidates.missing;
     result.warnings = candidates.warnings;
@@ -120,7 +121,7 @@ pub fn search_guarded(
     'chunks: for chunk in remaining.chunks(chunk_size) {
         let files: Vec<_> = chunk
             .par_iter()
-            .map(|candidate| search_one(candidate, options, &regex, cancel))
+            .map(|candidate| search_one(candidate, options, &regex, cancel, &identities))
             .collect();
         let mut committed = 0u32;
         for (candidate, file) in chunk.iter().zip(files) {

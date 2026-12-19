@@ -427,3 +427,54 @@ pub async fn local_glob(
     }
     walk_glob(pattern, search_path, effective_limit, signal).await
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::files::identity_access::with_device_identity_directory;
+
+    /// senpi#7528: `run_fd_glob` has fd prune the identity directories, so `limit` counts only what is returned, and
+    /// drops an entry that reaches one only through a link.
+    #[tokio::test]
+    async fn fd_glob_leaves_identity_directories_out_of_its_results() {
+        let Some(fd) = find_fd_on_path().await else {
+            return;
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = tokio::fs::canonicalize(temp.path())
+            .await
+            .expect("canonicalize");
+        let service = root.join("svc");
+        tokio::fs::create_dir(&service).await.expect("mkdir svc");
+        tokio::fs::write(service.join("device-identity.json"), "{}\n")
+            .await
+            .expect("write identity");
+        for index in 0..8 {
+            tokio::fs::write(service.join(format!("notes{index}.txt")), "x")
+                .await
+                .expect("write notes");
+        }
+        tokio::fs::write(root.join("plain.txt"), "x")
+            .await
+            .expect("write plain");
+        tokio::fs::symlink(service.join("notes0.txt"), root.join("link.txt"))
+            .await
+            .expect("symlink");
+
+        // Unpruned, fd would spend the limit of 3 on the entries of svc/ and the filter would then drop them all.
+        let found = with_device_identity_directory(
+            Some(service),
+            run_fd_glob(&fd, "*.txt", &root, 3, &AbortSignal::default()),
+        )
+        .await
+        .expect("fd glob");
+
+        let paths: Vec<_> = found
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert_eq!(paths, vec![root.join("plain.txt")]);
+        assert!(!found.truncated);
+    }
+}
