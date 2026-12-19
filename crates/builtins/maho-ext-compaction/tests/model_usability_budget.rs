@@ -126,7 +126,10 @@ fn pending_switch_targets_its_own_keep_recent_geometry() {
 #[test]
 fn resume_slice_fits_without_mutating_transcript() {
     let p = project("faux", "small", 48000, 8000, 25000.);
-    let entries:Vec<_>=(0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {None} else {Some(format!("e{}",i-1))},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}})).collect();
+    // The filler is history to reduce, not the session's brief: the slice pins the first user
+    // message verbatim (oh-my-openagent#9570), so a small brief leads (senpi 86f11483d0).
+    let brief = json!({"type":"message","id":"brief","parentId":null,"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"session brief","timestamp":0}});
+    let entries:Vec<_>=std::iter::once(brief).chain((0..20).map(|i|json!({"type":"message","id":format!("e{i}"),"parentId":if i==0 {"brief".to_owned()} else {format!("e{}",i-1)},"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"x".repeat(6000),"timestamp":i}}))).collect();
     let before = entries.clone();
     let slice = maho_ext_compaction::resume_slice::plan_resume_slice(&entries, &p).expect("slice");
     let overhead = p.required_tokens - p.live_context_tokens;
@@ -141,6 +144,8 @@ fn persisted_resume_slice_reopens_with_budgeted_context_and_complete_transcript(
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().to_str().unwrap();
     let mut session = SessionManager::create(path, Some(path), None);
+    // A small brief leads, so the filler is reduced rather than pinned (oh-my-openagent#9570).
+    session.append_message(json!({"role":"user","content":"session brief","timestamp":0}));
     for index in 0..20 {
         session.append_message(json!({"role":"user","content":"x".repeat(6000),"timestamp":index}));
     }

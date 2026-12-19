@@ -103,7 +103,7 @@ fn gpt_61_sol_catalog_preserves_route_budgets_efforts_and_aliases() {
 fn daybreak_catalog_preserves_provider_specific_metadata() {
     for provider in ["openai", "azure-openai-responses"] {
         for (id, context_window, input, output) in [
-            ("gpt-daybreak-blue-latest", 1_050_000, 4.0, 20.0),
+            ("gpt-daybreak-blue-latest", 1_050_000, 5.0, 30.0),
             ("gpt-daybreak-red-latest", 400_000, 12.5, 75.0),
         ] {
             let model = builtin(provider, id);

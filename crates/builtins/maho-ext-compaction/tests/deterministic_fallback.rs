@@ -93,6 +93,8 @@ fn the_checkpoint_charges_the_pinned_first_user_message_it_does_not_retain() {
         settings.keep_recent_tokens = 10;
         let mut preparation = prepare_compaction(&entries, &settings, true, false).unwrap();
         preparation.first_kept_entry_id = "keep".into();
+        // The checkpoint's summary message serializes tokensBefore, so hold it fixed: only the brief may differ.
+        preparation.tokens_before = 1;
         let mut diagnostics = DeterministicFallbackDiagnostic::default();
         let result = create_required_compaction_fallback(
             &preparation,

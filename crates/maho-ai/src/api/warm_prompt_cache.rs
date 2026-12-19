@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0];
         assert_eq!(body["max_tokens"], json!(0));
-        assert_eq!(body["model"], json!("claude-sonnet-4-5"));
+        assert_eq!(body["model"], json!(model.id));
         assert!(body.get("stream").is_none());
         assert!(body.get("thinking").is_none());
         assert!(body.get("tool_choice").is_none());

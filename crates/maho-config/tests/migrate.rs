@@ -148,13 +148,13 @@ fn split_categories_merge_into_deep_after_the_split_ran() {
         "home/.omo/omo.jsonc",
         r#"{"_migrations": ["2026-09-category-deep-split"],
             "categories": {"deep-high": {"model": "a/high"}, "deep-low": {"model": "a/low"}},
-            "agents": {"x": {"category": "deep-low"}}}"#,
+            "teams": {"r": {"members": [{"name": "one", "kind": "category", "category": "deep-low", "prompt": "go"}]}}}"#,
     );
     let result = run(&t, &t.home, process());
     assert_eq!(result.error, None, "{result:?}");
     let value = read(&path);
     assert_eq!(value["categories"], json!({"deep": {"model": "a/high"}}));
-    assert_eq!(value["agents"]["x"]["category"], json!("deep"));
+    assert_eq!(value["teams"]["r"]["members"][0]["category"], json!("deep"));
     let markers = value["_migrations"].as_array().expect("markers");
     assert!(markers.contains(&json!(CATEGORY_DEEP_MERGE)), "{value}");
 }

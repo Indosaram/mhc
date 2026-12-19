@@ -141,13 +141,17 @@ mod tests {
     fn the_plan_measures_the_pinned_first_user_message_the_append_projects() {
         use maho_core::session_manager::SessionManager;
         let mut manager = SessionManager::in_memory("/tmp", None, None);
+        // Spaced text: an unbroken run of 512+ base64 characters counts four times over (weightedChars).
+        // The brief (1000 tokens) and the dropped reply (3000) leave a 3000-token window only by
+        // cutting at the second user turn (1600), so the slice must pin the brief it drops.
         let first = manager
-            .append_message(json!({"role": "user", "content": "x".repeat(12_000), "timestamp": 1}));
+            .append_message(json!({"role": "user", "content": "x ".repeat(2_000), "timestamp": 1}));
         manager.append_message(
-            json!({"role": "assistant", "content": [{"type": "text", "text": "y".repeat(8_000)}],
+            json!({"role": "assistant", "content": [{"type": "text", "text": "y".repeat(12_000)}],
             "provider": "p", "model": "m", "timestamp": 2}),
         );
-        manager.append_message(json!({"role": "user", "content": "next", "timestamp": 3}));
+        manager
+            .append_message(json!({"role": "user", "content": "z ".repeat(3_200), "timestamp": 3}));
         manager.append_message(
             json!({"role": "assistant", "content": [{"type": "text", "text": "done"}],
             "provider": "p", "model": "m", "timestamp": 4}),
@@ -155,8 +159,8 @@ mod tests {
         let entries = manager.entries();
         let projection = ModelUsabilityBudgetProjection {
             model: "m".into(),
-            context_window: 4_000.0,
-            live_context_tokens: 5_100.0,
+            context_window: 3_000.0,
+            live_context_tokens: 5_700.0,
             system_prompt_tokens: 0.0,
             active_tool_schema_tokens: 0.0,
             output_reserve_tokens: 0.0,
@@ -164,8 +168,8 @@ mod tests {
             speculation_lead_tokens: 0.0,
             safety_margin_tokens: 0.0,
             safety_margin_profile: "test",
-            required_tokens: 5_100.0,
-            shortfall_tokens: 1_100.0,
+            required_tokens: 5_700.0,
+            shortfall_tokens: 2_700.0,
             usable: false,
             admission: crate::model_usability_budget::ModelUsabilityAdmission::Resume,
             verdict: crate::model_usability_budget::ModelUsabilityVerdict::FitsAfterCompaction,
@@ -191,7 +195,8 @@ mod tests {
             .map(estimate_tokens)
             .sum::<u64>() as f64;
         assert_eq!(plan.tokens_after, appended);
-        assert!(plan.tokens_after >= 3_000.0);
+        // Brief (1000) + kept turn (1600 + 1) + summary: the estimate charges the pin.
+        assert!(plan.tokens_after >= 2_601.0);
     }
 
     #[test]

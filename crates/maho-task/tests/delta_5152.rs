@@ -764,10 +764,15 @@ async fn an_exhausted_chain_fails_typed_without_the_parent() {
         "no re-authentication hint: {error}"
     );
     assert!(fx.started.try_recv().is_err(), "no run on the parent model");
-    let delivered = lock(&fx.delivered).join("\n");
+    assert_eq!(
+        lock(&fx.delivered).as_slice(),
+        std::slice::from_ref(&record.id),
+        "one background delivery"
+    );
+    let envelope = fx.manager.result_text(&record.id).expect("envelope");
     assert!(
-        delivered.contains("- b/two: model not found"),
-        "the parent reads the exhausted chain: {delivered}"
+        envelope.contains("- b/two: model not found"),
+        "the parent reads the exhausted chain: {envelope}"
     );
 }
 

@@ -1178,7 +1178,7 @@ mod tests {
             .1
             .split(", ")
             .collect();
-        assert_eq!(listed.len(), 9);
+        assert_eq!(listed.len(), builtins.len() - 1);
         assert!(!listed.contains(&"writing"));
         assert_eq!(category_description(Some(&view), "writing"), None);
 

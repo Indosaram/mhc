@@ -18300,7 +18300,9 @@ fn chained_compactions_of_a_persisted_session_record_the_reply_language() {
     session.agent.set_model(test_model());
     let assistant = |timestamp: i64| {
         serde_json::json!({"role":"assistant","content":[{"type":"text","text":"ok"}],
-            "provider":"faux","model":"faux-1","timestamp":timestamp})
+            "api":"faux","provider":"faux","model":"faux-1","stopReason":"stop","timestamp":timestamp,
+            "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,
+                "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}})
     };
     session.with_session_manager_mut(|manager| {
         manager.append_message(

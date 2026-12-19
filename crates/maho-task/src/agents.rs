@@ -774,6 +774,7 @@ mod tests {
                 "librarian",
                 "plan-consultant",
                 "plan-reviewer",
+                "gate-reviewer",
                 "writer"
             ]
         );

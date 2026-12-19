@@ -18,11 +18,17 @@ use crate::utils::capture_test_server::{
 const STRING_ARGUMENTS: [&str; 2] = [r#"{ "text": "#, r#""a\tb" }"#];
 
 fn catalog_model() -> Model {
-    // devstral-medium-latest left the catalog; the recorded requests keep its id on the same-shape Codestral row.
+    // devstral-medium-latest left the catalog. The recorded bytes carry the model id and the usage
+    // cost, so both stay pinned to the recording while the rest of the row comes from the
+    // same-shape Codestral row (senpi cb62f860fd mistral-producer-capture.test.ts).
     let mut model = crate::models_generated::get_builtin_model("mistral", "codestral-latest")
         .expect("codestral-latest")
         .clone();
     model.id = "devstral-medium-latest".into();
+    model.cost.input = 0.4;
+    model.cost.output = 2.0;
+    model.cost.cache_read = 0.04;
+    model.cost.cache_write = 0.0;
     model
 }
 

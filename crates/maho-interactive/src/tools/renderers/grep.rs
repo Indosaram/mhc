@@ -376,10 +376,14 @@ mod tests {
             &theme(),
             "/tmp/project",
         );
-        let first = rendered.lines().next().unwrap_or_default();
-        assert!(first.contains(
-            "INCOMPLETE (timed out after 30000 ms): searched 398 of 1533 candidate files; continue with resume: \"logs/0398.jsonl\"."
-        ));
+        // Like upstream, the rendered block starts with a blank spacer line.
+        let first = rendered.trim().lines().next().unwrap_or_default();
+        assert!(
+            first.contains(
+                "INCOMPLETE (timed out after 30000 ms): searched 398 of 1533 candidate files; continue with resume: \"logs/0398.jsonl\"."
+            ),
+            "first line: {first:?}"
+        );
         assert!(rendered.contains("0 matches in the files searched so far."));
         assert!(!rendered.contains("No matches"));
     }

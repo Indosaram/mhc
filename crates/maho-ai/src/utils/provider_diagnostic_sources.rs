@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::types::{ProviderDiagnostic, ProviderDiagnosticCategory};
 use crate::utils::provider_diagnostic_vocabulary::{
-    classify_provider_failure, ProviderFailureFacts,
+    ProviderFailureFacts, classify_provider_failure,
 };
 
 /// Reads one response header by name.

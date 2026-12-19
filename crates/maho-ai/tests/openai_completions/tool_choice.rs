@@ -17,6 +17,23 @@ fn base_model(overrides: &[(&str, Value)]) -> maho_ai::types::Model {
     serde_json::from_value(value).expect("model")
 }
 
+// The catalog retired GLM-5.2, but its id and ladder (off as none, high, max) are still served: the
+// current GLM-5.3 zai row carries the same compat. The id matters because GLM-5.3 ids always enable
+// thinking (senpi cb62f860fd `zaiGlm52Model`).
+fn zai_glm_5_2_model() -> maho_ai::types::Model {
+    let mut model = catalog_model("zai", "glm-5.3");
+    model.id = "glm-5.2".to_owned();
+    model.name = "GLM-5.2".to_owned();
+    model.thinking_level_map = Some(
+        serde_json::from_value(json!({
+            "off": "none", "minimal": null, "low": null, "medium": null,
+            "high": "high", "xhigh": null, "max": "max"
+        }))
+        .expect("GLM-5.2 thinking ladder"),
+    );
+    model
+}
+
 fn payload_capture(
     _model: &maho_ai::types::Model,
 ) -> (Arc<Mutex<Option<Value>>>, maho_ai::types::OnPayload) {
@@ -242,7 +259,7 @@ async fn does_not_send_disabled_thinking_for_glm_5_3_when_reasoning_is_off_throu
 
 #[tokio::test]
 async fn maps_z_ai_glm_5_2_thinking_levels_to_reasoning_effort() {
-    let model = catalog_model("zai", "glm-5.3");
+    let model = zai_glm_5_2_model();
     let cases = [
         (ThinkingLevel::Low, "high"),
         (ThinkingLevel::Medium, "high"),
@@ -265,7 +282,7 @@ async fn maps_z_ai_glm_5_2_thinking_levels_to_reasoning_effort() {
 
 #[tokio::test]
 async fn preserves_z_ai_thinking_when_replaying_reasoning_content() {
-    let model = catalog_model("zai", "glm-5.3");
+    let model = zai_glm_5_2_model();
     let mut replayed = assistant(
         vec![
             thinking_block("prior reasoning", Some("reasoning_content")),
@@ -276,7 +293,7 @@ async fn preserves_z_ai_thinking_when_replaying_reasoning_content() {
     if let maho_ai::types::Message::Assistant(assistant) = &mut replayed {
         let assistant = std::sync::Arc::make_mut(assistant);
         assistant.provider = "zai".to_owned();
-        assistant.model = "glm-5.2".to_owned();
+        assistant.model = model.id.clone();
     }
     let messages = context(
         vec![
@@ -331,7 +348,7 @@ async fn preserves_z_ai_thinking_when_replaying_reasoning_content() {
 
 #[tokio::test]
 async fn omits_z_ai_glm_5_2_reasoning_effort_when_thinking_is_off() {
-    let model = catalog_model("zai", "glm-5.3");
+    let model = zai_glm_5_2_model();
     let payload = capture_simple(&model, None, None, None).await;
 
     assert_eq!(
@@ -752,7 +769,7 @@ async fn replays_open_code_go_reasoning_thinking_blocks_as_reasoning_content() {
     if let maho_ai::types::Message::Assistant(assistant) = &mut replayed {
         let assistant = std::sync::Arc::make_mut(assistant);
         assistant.provider = "opencode-go".to_owned();
-        assistant.model = "kimi-k2.7-code".to_owned();
+        assistant.model = model.id.clone();
     }
     let resolved = maho_ai::api::openai_completions::get_compat(&model);
     let messages = convert_messages(
