@@ -205,6 +205,59 @@ async fn native_grep_recovers_unmatched_pattern() {
     assert_eq!(result.details.unwrap()["matchCount"], 1);
 }
 #[tokio::test]
+async fn native_grep_resume_continues_the_ordered_walk_after_the_cursor() {
+    // senpi#7252/#8031: resume skips the covered prefix; counts still describe the whole walk.
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..100 {
+        let body = if i == 72 { "needle\n" } else { "hay\n" };
+        std::fs::write(dir.path().join(format!("{i:04}.txt")), body).unwrap();
+    }
+    let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
+    let rest = execute(&tool, json!({"pattern":"needle","resume":"0049.txt"}))
+        .await
+        .unwrap();
+    let details = rest.details.unwrap();
+    assert_eq!(details["status"], "ok");
+    assert_eq!(details["complete"], true);
+    assert_eq!(details["resume"], Value::Null);
+    assert_eq!(details["resumedAfter"], "0049.txt");
+    assert_eq!(details["matches"][0]["path"], "0072.txt");
+    assert_eq!(details["scan"]["filesSearched"], 100);
+    assert_eq!(details["scan"]["filesTotal"], 100);
+    let past = execute(&tool, json!({"pattern":"needle","resume":"0080.txt"}))
+        .await
+        .unwrap();
+    let ToolContent::Text { text: body, .. } = &past.content[0] else {
+        panic!("text content");
+    };
+    assert_eq!(body, "No matches found after \"0080.txt\"\n");
+    assert_eq!(past.details.unwrap()["status"], "noMatch");
+    assert!(
+        execute(&tool, json!({"pattern":"needle","resume":""}))
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn native_grep_finds_a_match_past_the_first_4_mib() {
+    // senpi#8025/#8039: a large append-only file is searched in full, not prefix-only.
+    let dir = tempfile::tempdir().unwrap();
+    let mut large = "x\n".repeat(3 * 1024 * 1024).into_bytes();
+    large.extend_from_slice(b"needle tail\n");
+    std::fs::write(dir.path().join("big.log"), &large).unwrap();
+    let tool = create_grep_tool_definition(dir.path().into(), GrepToolOptions::default());
+    for path in [".", "big.log"] {
+        let result = execute(&tool, json!({"pattern":"needle","path":path}))
+            .await
+            .unwrap();
+        let details = result.details.unwrap();
+        assert_eq!(details["status"], "ok", "{path}");
+        assert_eq!(details["complete"], true, "{path}");
+        assert_eq!(details["matchCount"], 1, "{path}");
+        assert_eq!(details["matches"][0]["line"], 3 * 1024 * 1024 + 1, "{path}");
+    }
+}
+#[tokio::test]
 async fn bash_runs_real_pty_and_reports_failure() {
     let dir = tempfile::tempdir().unwrap();
     let tool = create_bash_tool_definition(dir.path().into(), BashToolOptions::default());

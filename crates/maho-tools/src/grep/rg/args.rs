@@ -67,67 +67,28 @@ pub fn matcher_flags(request: &GrepEngineRequest) -> Vec<String> {
     args
 }
 
-/// The per-file argument a segment launch spends on this candidate: the path itself, or an anchored include glob.
-pub fn candidate_argument(candidate: &super::enumerate::Candidate) -> String {
-    if candidate.root.file {
-        return candidate.root.path.to_string_lossy().into_owned();
-    }
-    let relative = super::paths::relative_path(&candidate.absolute, &candidate.root.cwd);
-    let mut escaped = String::with_capacity(relative.len() + 1);
-    escaped.push('/');
-    for character in relative.chars() {
-        if matches!(character, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
-            escaped.push('\\');
-        }
-        escaped.push(character);
-    }
-    escaped
-}
-
 pub fn argument_cost(candidate: &super::enumerate::Candidate, platform: &str) -> usize {
-    let argument = super::argv::argv_cost(&candidate_argument(candidate), platform);
-    if candidate.root.file {
-        argument
-    } else {
-        argument + super::argv::argv_cost("-g", platform)
-    }
+    super::argv::argv_cost(&candidate.absolute.to_string_lossy(), platform)
 }
 
+/// One launch over enumerated candidates named as explicit paths. rg searches a named file
+/// as-is (no walk, ignore, glob, type or size filter), so enumeration stays the only filter
+/// and no launch re-walks a root (senpi#8024).
 pub fn segment_flags(
     segment: &[&super::enumerate::Candidate],
     pattern: &str,
     walk: &[String],
     matcher: &[String],
 ) -> Vec<String> {
-    let first = segment[0];
     let mut args = matcher.to_vec();
-    args.extend([
-        "--sort".into(),
-        "path".into(),
-        "--max-filesize".into(),
-        super::prefix_pass::MAX_FILE_BYTES.to_string(),
-    ]);
+    // A memory map would make a large file's resident size grow to the whole file; the read buffer keeps it bounded.
+    args.extend(["--sort".into(), "path".into(), "--no-mmap".into()]);
     args.extend(walk.iter().cloned());
-    // rg searches named files unfiltered, so explicit file roots need no include whitelist.
-    if first.root.file {
-        args.extend(["--".into(), pattern.into()]);
-        args.extend(
-            segment
-                .iter()
-                .map(|candidate| candidate_argument(candidate)),
-        );
-        return args;
-    }
-    // Original positive globs would otherwise OR with the include list. Reset file
-    // admission, allow traversal, then whitelist precisely the enumerated segment.
-    args.extend(["-g".into(), "!**/*".into(), "-g".into(), "**/".into()]);
-    for candidate in segment {
-        args.extend(["-g".into(), candidate_argument(candidate)]);
-    }
-    args.extend([
-        "--".into(),
-        pattern.into(),
-        first.root.path.to_string_lossy().into_owned(),
-    ]);
+    args.extend(["--".into(), pattern.into()]);
+    args.extend(
+        segment
+            .iter()
+            .map(|candidate| candidate.absolute.to_string_lossy().into_owned()),
+    );
     args
 }

@@ -1,4 +1,7 @@
-use crate::{definition::AbortSignal, grep::engine::*};
+use crate::{
+    definition::AbortSignal,
+    grep::{engine::*, rg::paths::path_order},
+};
 use std::time::{Duration, Instant};
 
 /// senpi `RgEngineOptions`; the process and clock seams are the native `run`/`Instant`.
@@ -37,10 +40,10 @@ pub async fn search_with_options(
             exact: true,
         },
         files_searched: 0,
+        files_total: None,
+        resume_after: None,
         limit_reached: false,
         per_file_limit_reached: false,
-        skipped_oversized: 0,
-        prefix_searched: 0,
         skipped_binary: 0,
         missing_paths: Vec::new(),
         warnings: Vec::new(),
@@ -68,22 +71,44 @@ pub async fn search_with_options(
             "Pattern is too long to pass to ripgrep: {overflow}. Shorten it."
         )));
     }
+    let mut ordered: Option<Vec<super::rg::enumerate::Candidate>> = None;
+    let mut skipped = 0u32;
     let work = async {
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
-        let candidates = super::rg::enumerate::enumerate_candidates(
-            &roots,
-            std::path::Path::new(&request.cwd),
-            &walk,
-            &mut result,
-            options.batch_budget,
-            deadline,
-            signal,
+        let walked = ordered.insert(
+            super::rg::enumerate::enumerate_candidates(
+                &roots,
+                std::path::Path::new(&request.cwd),
+                &walk,
+                &mut result,
+                options.batch_budget,
+                deadline,
+                signal,
+            )
+            .await?,
+        );
+        let candidates: Vec<_> = match &request.resume_after {
+            None => walked.clone(),
+            Some(cursor) => walked
+                .iter()
+                .filter(|candidate| path_order(&candidate.display, cursor).is_gt())
+                .cloned()
+                .collect(),
+        };
+        // Ordinals stay global, so the walk position and counts cover the prefix an earlier call already searched.
+        skipped = u32::try_from(walked.len() - candidates.len()).unwrap_or(u32::MAX);
+        result.files_searched = skipped;
+        result.skipped_binary = u32::try_from(
+            candidates
+                .iter()
+                .filter(|candidate| candidate.binary)
+                .count(),
         )
-        .await?;
+        .unwrap_or(u32::MAX);
         super::rg::segments::search_segments(
             &candidates,
             &request,
@@ -110,6 +135,20 @@ pub async fn search_with_options(
         }
         Err(error) => return Err(error),
         Ok(()) => {}
+    }
+    result.files_total = ordered
+        .as_ref()
+        .map(|walked| u32::try_from(walked.len()).unwrap_or(u32::MAX));
+    if result
+        .files_total
+        .is_none_or(|total| result.files_searched < total)
+    {
+        result.resume_after = match &ordered {
+            Some(walked) if result.files_searched > skipped => {
+                Some(walked[result.files_searched as usize - 1].display.clone())
+            }
+            _ => request.resume_after.clone(),
+        };
     }
     result.counts.exact =
         !result.limit_reached && !result.per_file_limit_reached && !result.timed_out;
