@@ -2,6 +2,8 @@
 //! failed run says the child's provider cannot authenticate at all, and the remedy line added to
 //! the record's error.
 
+use crate::record::{ModelRefusal, RefusalReason, TaskRecord};
+
 /// Class of a failed run's text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialFailure {
@@ -180,7 +182,13 @@ pub fn remedy_line(class: CredentialFailure, provider: &str) -> Option<String> {
 pub fn annotate(error: Option<&str>, log_tail: &str, model: Option<&str>) -> Option<String> {
     let (provider, id) = split_model(model?)?;
     let error = error.unwrap_or_default();
-    let class = classify(&format!("{error}\n{log_tail}"), Some(id));
+    let text = format!("{error}\n{log_tail}");
+    // A model the route does not serve is not a credential problem, a 401 in the same answer
+    // included (omo #11355): no re-authentication hint.
+    if is_model_not_found(&text) {
+        return None;
+    }
+    let class = classify(&text, Some(id));
     let line = remedy_line(class, provider)?;
     if error.contains(&line) {
         return None;
@@ -198,9 +206,285 @@ pub fn annotate(error: Option<&str>, log_tail: &str, model: Option<&str>) -> Opt
 }
 
 /// The last `max` characters of `text`.
-fn tail_chars(text: &str, max: usize) -> String {
+pub(crate) fn tail_chars(text: &str, max: usize) -> String {
     let count = text.chars().count();
     text.chars().skip(count.saturating_sub(max)).collect()
+}
+
+/// Whether the failure says the route does not serve the configured model (omo #11355, #10832:
+/// `model_not_found`, "The model `<id>` does not exist", `unknown provider for model`,
+/// Anthropic's `not_found_error` naming the model, Google's `models/<id> is not found`).
+pub fn is_model_not_found(text: &str) -> bool {
+    maho_ai::utils::provider_error::is_model_config_error(Some(text))
+}
+
+/// The digits at the start of `text` and what follows them (`None` without a digit).
+fn skip_digits(text: &str) -> Option<&str> {
+    let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    (rest.len() < text.len()).then_some(rest)
+}
+
+/// Whether the failure is the engine's start-minimum refusal (omo #11343): "context window N
+/// tokens is S tokens short of the R-token minimum" (senpi) or "... of the R-token requirement"
+/// (mhc's engine, maho-core `agent_session.rs`).
+pub fn is_context_too_small(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.match_indices("context window ")
+        .any(|(start, needle)| {
+            let shape = |rest: &str| -> Option<()> {
+                let rest = skip_digits(rest)?.strip_prefix(" tokens is ")?;
+                let rest = skip_digits(rest)?.strip_prefix(" tokens short of the ")?;
+                let rest = skip_digits(rest)?;
+                ["-token minimum", "-token requirement"]
+                    .iter()
+                    .any(|end| rest.starts_with(end))
+                    .then_some(())
+            };
+            shape(&text[start + needle.len()..]).is_some()
+        })
+}
+
+/// How far a spent usage limit reaches (omo #11383).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageLimitScope {
+    /// The text names a model, a model family or premium models.
+    Model,
+    /// The text proves the whole account is spent (money, the account or organization, a session
+    /// window every model shares).
+    Account,
+    /// Any other limit.
+    Ambiguous,
+}
+
+/// Texts of a spent usage, quota or billing limit (lower case, whitespace collapsed).
+const USAGE_LIMIT: &[&str] = &[
+    "quota",
+    "usage limit",
+    "usage_limit",
+    "limit exhausted",
+    "insufficient credit",
+    "insufficient_credit",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit balance",
+    "credit_balance",
+    "credit required",
+    "credit_required",
+    "credits required",
+    "credits_required",
+    "billing",
+    "blocking_limit",
+];
+
+/// Windows a limit is counted over (`<window> limit`).
+const LIMIT_WINDOWS: &[&str] = &["session", "weekly", "monthly", "daily", "hourly"];
+
+/// Model families whose name scopes a limit to them.
+const MODEL_FAMILIES: &[&str] = &["premium", "opus", "sonnet", "haiku", "fable", "mythos"];
+
+/// Texts that tie a limit to the account rather than to one model.
+const ACCOUNT_LIMIT: &[&str] = &[
+    "insufficient quota",
+    "insufficient_quota",
+    "insufficient credit",
+    "insufficient_credit",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit balance",
+    "credit_balance",
+    "credit required",
+    "credit_required",
+    "credits required",
+    "credits_required",
+    "billing",
+];
+
+/// The engine writes this for every limit whose body names no model, so it proves no scope.
+const ENGINE_ACCOUNT_REWRITE: &str = "account usage limit has been reached";
+
+/// Whether `text` (lower case) contains `word` with no letter or digit on either side.
+fn has_exact_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let boundary = |byte: u8| !byte.is_ascii_alphanumeric() && byte != b'_';
+    text.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        (start == 0 || boundary(bytes[start - 1])) && (end == bytes.len() || boundary(bytes[end]))
+    })
+}
+
+/// `<window> limit`, `<n>-hour limit` / `<n> hour limit` and "hit your ... limit" (within one
+/// sentence) in `text` (lower case, whitespace collapsed).
+fn names_limit_window(text: &str) -> bool {
+    let windowed = LIMIT_WINDOWS
+        .iter()
+        .any(|window| has_exact_word(text, &format!("{window} limit")));
+    let hourly = text.match_indices("hour limit").any(|(start, _)| {
+        let before = &text.as_bytes()[..start];
+        matches!(before.last(), Some(b'-' | b' '))
+            && before.len() >= 2
+            && before[before.len() - 2].is_ascii_digit()
+    });
+    let hit = text.match_indices("hit your ").any(|(start, needle)| {
+        let rest = &text[start + needle.len()..];
+        let sentence = rest.find('.').map_or(rest, |end| &rest[..end]);
+        has_exact_word(sentence, "limit")
+    });
+    windowed || hourly || hit
+}
+
+/// Whether `text` (lower case) names a model: the word model/models not right after a `/` (a
+/// `/model` command hint names none), premium models or a model family.
+fn limit_names_model(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let model = text.match_indices("model").any(|(start, needle)| {
+        let mut end = start + needle.len();
+        if bytes.get(end) == Some(&b's') {
+            end += 1;
+        }
+        let before = start.checked_sub(1).map(|at| bytes[at]);
+        let starts =
+            before.is_none_or(|byte| !byte.is_ascii_alphanumeric() && byte != b'_' && byte != b'/');
+        let ends = bytes
+            .get(end)
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_');
+        starts && ends
+    });
+    model
+        || MODEL_FAMILIES
+            .iter()
+            .any(|family| has_exact_word(text, family))
+}
+
+/// The scope of the spent usage limit `text` reports; `None` when it reports none (omo
+/// credential-failure.ts `usageLimitScope`).
+pub fn usage_limit_scope(text: &str) -> Option<UsageLimitScope> {
+    let text = text
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let limited =
+        USAGE_LIMIT.iter().any(|needle| text.contains(needle)) || names_limit_window(&text);
+    if !limited {
+        return None;
+    }
+    if limit_names_model(&text) {
+        return Some(UsageLimitScope::Model);
+    }
+    let text = text.replace(ENGINE_ACCOUNT_REWRITE, "");
+    let account = ACCOUNT_LIMIT.iter().any(|needle| text.contains(needle))
+        || has_exact_word(&text, "session limit")
+        || has_exact_word(&text, "account")
+        || has_exact_word(&text, "organization")
+        || has_exact_word(&text, "organisation");
+    Some(if account {
+        UsageLimitScope::Account
+    } else {
+        UsageLimitScope::Ambiguous
+    })
+}
+
+/// What a failed run's text says about its model, for the designated-chain walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: RefusalReason,
+    /// Every model of the failed provider would fail the same way (a credential failure, an
+    /// account-wide limit), so the walk drops the whole provider.
+    pub provider_wide: bool,
+    /// The scope of a spent usage limit.
+    pub limit: Option<UsageLimitScope>,
+}
+
+impl Refusal {
+    /// Whether the walk drops every model of `provider`, the provider of the refused model.
+    /// `earlier` are the task's refusals before this one. An ambiguous limit walks in list order,
+    /// so the next rung on the same provider is tried once; when that probe hits a limit too, the
+    /// provider counts as spent (omo credential-failure.ts `runtimeFallbackCandidates`, #11383).
+    pub fn drops_provider(&self, provider: &str, earlier: &[ModelRefusal]) -> bool {
+        self.provider_wide
+            || (self.limit == Some(UsageLimitScope::Ambiguous)
+                && earlier.last().is_some_and(|previous| {
+                    previous.reason == RefusalReason::UsageLimit
+                        && split_model(&previous.model).is_some_and(|(p, _)| p == provider)
+                }))
+    }
+}
+
+/// The refusal `text` (record error plus log tail) reports for a run on `model_id`; `None` for
+/// a failure another designated model would not fix. A model the route does not serve outranks
+/// every other class, a 401 in the same answer included (omo #11355); a credential failure
+/// outranks a usage limit (omo credential-failure.ts `runtimeFallbackCandidates`).
+pub fn refusal_of(text: &str, model_id: Option<&str>) -> Option<Refusal> {
+    let (reason, provider_wide, limit) = if is_model_not_found(text) {
+        (RefusalReason::ModelNotFound, false, None)
+    } else if is_context_too_small(text) {
+        (RefusalReason::ModelContextTooSmall, false, None)
+    } else if classify(text, model_id).is_credential() {
+        (RefusalReason::NotSignedIn, true, None)
+    } else {
+        let scope = usage_limit_scope(text)?;
+        (
+            RefusalReason::UsageLimit,
+            scope == UsageLimitScope::Account,
+            Some(scope),
+        )
+    };
+    Some(Refusal {
+        reason,
+        provider_wide,
+        limit,
+    })
+}
+
+/// Longest refusal detail kept on a record.
+const DETAIL_MAX: usize = 200;
+
+/// The first non-empty line of `text`, at most [`DETAIL_MAX`] characters.
+pub fn refusal_detail(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(line.chars().take(DETAIL_MAX).collect())
+}
+
+/// The lines added to the error of a task whose designated models all refused it (omo
+/// model-refusals.ts `describeExhaustedChain`). `parent_model` is the delegating session's
+/// model: after a credential failure it is the last candidate (task.md Delta D4), so when it was
+/// tried too the lines say so instead of upstream's "never runs on any other model".
+pub fn describe_exhausted_chain(
+    record: &TaskRecord,
+    refusals: &[ModelRefusal],
+    parent_model: Option<&str>,
+) -> String {
+    let subject = match record.model_source.strip_prefix("category:") {
+        Some(rest) => format!(
+            "category \"{}\"",
+            rest.split_whitespace().next().unwrap_or(rest)
+        ),
+        None => format!("agent \"{}\"", record.agent),
+    };
+    let parent_tried =
+        parent_model.filter(|parent| refusals.iter().any(|refusal| refusal.model == *parent));
+    let mut lines = vec![match parent_tried {
+        Some(parent) => format!(
+            "Every designated model for {subject} was refused, and so was this session's model {parent}:"
+        ),
+        None => format!(
+            "Every designated model for {subject} was refused, and a child never runs on any other model:"
+        ),
+    }];
+    for refusal in refusals {
+        let detail = refusal
+            .detail
+            .as_deref()
+            .filter(|_| refusal.reason != RefusalReason::UsageLimit)
+            .map(|detail| format!(" ({detail})"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {}: {}{detail}",
+            refusal.model,
+            refusal.reason.label()
+        ));
+    }
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -398,5 +682,124 @@ mod tests {
         assert_eq!(annotate(Some("exit 1"), "", Some("a/b")), None);
         // Added once.
         assert_eq!(annotate(Some(&error), "", Some("acme/m2")), None);
+        // A model the route does not serve gets no re-authentication hint, a 401 included.
+        assert_eq!(
+            annotate(Some("401 model_not_found"), "", Some("acme/m2")),
+            None
+        );
+    }
+
+    #[test]
+    fn usage_limit_scopes() {
+        use UsageLimitScope::{Account, Ambiguous, Model};
+        assert_eq!(
+            usage_limit_scope("Weekly usage limit reached for Opus models"),
+            Some(Model)
+        );
+        assert_eq!(
+            usage_limit_scope("You exceeded your current quota: insufficient_quota"),
+            Some(Account)
+        );
+        assert_eq!(
+            usage_limit_scope("You have hit your weekly limit. Resets at 9."),
+            Some(Ambiguous)
+        );
+        assert_eq!(usage_limit_scope("5-hour limit reached"), Some(Ambiguous));
+        // The engine's account rewrite and a `/model` hint prove nothing about scope.
+        assert_eq!(
+            usage_limit_scope("The zeta account usage limit has been reached. Switch with /model"),
+            Some(Ambiguous)
+        );
+        assert_eq!(usage_limit_scope("500 internal error"), None);
+        assert_eq!(usage_limit_scope("rate limit, retry later"), None);
+    }
+
+    #[test]
+    fn refusal_classes_and_their_order() {
+        let not_found =
+            refusal_of("401 unauthorized: model_not_found", Some("m")).expect("refusal");
+        assert_eq!(not_found.reason, RefusalReason::ModelNotFound);
+        assert!(!not_found.provider_wide);
+        let small = refusal_of(
+            "Model \"a/m\" cannot start: context window 8000 tokens is 2000 tokens short of the 10000-token minimum (x).",
+            Some("m"),
+        )
+        .expect("refusal");
+        assert_eq!(small.reason, RefusalReason::ModelContextTooSmall);
+        assert!(!small.provider_wide);
+        let signed_out = refusal_of("No API key found for zeta.", None).expect("refusal");
+        assert_eq!(signed_out.reason, RefusalReason::NotSignedIn);
+        assert!(signed_out.provider_wide);
+        let account = refusal_of("insufficient_quota for this account", None).expect("refusal");
+        assert_eq!(account.reason, RefusalReason::UsageLimit);
+        assert!(account.provider_wide);
+        assert_eq!(refusal_of("500 internal error", None), None);
+        assert!(!is_context_too_small("context window 8000 tokens is fine"));
+    }
+
+    /// mhc's engine words the start minimum as a requirement (maho-core `agent_session.rs`).
+    #[test]
+    fn the_engines_context_requirement_is_too_small() {
+        let text = format!(
+            "Model \"{}/{}\" cannot {}: context window {} tokens is {} tokens short of the {}-token requirement.",
+            "a", "m", "start", 8000, 2000, 10000
+        );
+        assert!(is_context_too_small(&text));
+        assert_eq!(
+            refusal_of(&text, Some("m")).map(|refusal| refusal.reason),
+            Some(RefusalReason::ModelContextTooSmall)
+        );
+        assert!(!is_context_too_small(
+            "context window 8000 tokens is 2000 tokens short of the 10000-token budget."
+        ));
+    }
+
+    /// omo #11383: an ambiguous limit drops only its model until the same-provider probe hits a
+    /// limit too; then the provider counts as spent.
+    #[test]
+    fn an_ambiguous_limit_spends_the_provider_after_one_probe() {
+        let ambiguous = refusal_of("You have hit your weekly limit.", None).expect("refusal");
+        assert_eq!(ambiguous.limit, Some(UsageLimitScope::Ambiguous));
+        assert!(!ambiguous.drops_provider("a", &[]));
+        let earlier = |model: &str, reason| ModelRefusal {
+            model: model.into(),
+            reason,
+            detail: None,
+        };
+        assert!(ambiguous.drops_provider("a", &[earlier("a/one", RefusalReason::UsageLimit)]));
+        assert!(!ambiguous.drops_provider("a", &[earlier("b/one", RefusalReason::UsageLimit)]));
+        assert!(!ambiguous.drops_provider("a", &[earlier("a/one", RefusalReason::ModelNotFound)]));
+        let scoped =
+            refusal_of("Weekly usage limit reached for Opus models", None).expect("refusal");
+        assert!(!scoped.drops_provider("a", &[earlier("a/one", RefusalReason::UsageLimit)]));
+    }
+
+    #[test]
+    fn the_exhausted_chain_names_a_tried_parent_model() {
+        let record = TaskRecord {
+            model_source: "category:c (fallback: a credentials rejected)".into(),
+            ..crate::record::sample("T1")
+        };
+        let refusals = [
+            ModelRefusal {
+                model: "a/one".into(),
+                reason: RefusalReason::NotSignedIn,
+                detail: None,
+            },
+            ModelRefusal {
+                model: "p/main".into(),
+                reason: RefusalReason::ModelNotFound,
+                detail: None,
+            },
+        ];
+        let text = describe_exhausted_chain(&record, &refusals, Some("p/main"));
+        assert!(text.contains("category \"c\""), "{text}");
+        assert!(
+            text.contains("so was this session's model p/main"),
+            "{text}"
+        );
+        assert!(!text.contains("never runs"), "{text}");
+        let text = describe_exhausted_chain(&record, &refusals[..1], Some("p/main"));
+        assert!(text.contains("never runs on any other model"), "{text}");
     }
 }

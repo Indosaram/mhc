@@ -2,9 +2,17 @@
 
 use serde_json::{Map, Value};
 
-/// The retired category name and its replacement.
-pub const LEGACY_CATEGORY: &str = "deep";
-pub const CATEGORY_REPLACEMENT: &str = "deep-low";
+/// Retired built-in category names and the canonical name that replaced them: the 2026-09 split
+/// of `deep` into `deep-low` and `deep-high` was folded back into one `deep` (omo #16620).
+pub const LEGACY_CATEGORY_ALIASES: &[(&str, &str)] = &[("deep-low", "deep"), ("deep-high", "deep")];
+
+/// The canonical name of category `name` (a retired name maps to its replacement).
+pub fn canonical_category_name(name: &str) -> &str {
+    LEGACY_CATEGORY_ALIASES
+        .iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map_or(name, |(_, canonical)| canonical)
+}
 /// The legacy harness block spelling and its replacement.
 pub const LEGACY_HARNESS: &str = "[senpi]";
 pub const NATIVE_HARNESS: &str = "[native]";
@@ -26,8 +34,10 @@ fn join(prefix: &str, key: &str) -> String {
     }
 }
 
-/// Renames the legacy category everywhere in `value` (as a `categories` key at any depth and as
-/// the string value of any `category` field).
+/// Renames the legacy categories everywhere in `value` (as a `categories` key at any depth and as
+/// the string value of any `category` field). Two legacy names can share one canonical key: the
+/// canonical key itself wins, then the first legacy entry in document order; every later one is
+/// dropped.
 pub fn rename_legacy_categories(value: &mut Value) -> Vec<Rename> {
     let mut out = Vec::new();
     walk_categories(value, "", &mut out);
@@ -38,18 +48,20 @@ fn walk_categories(value: &mut Value, path: &str, out: &mut Vec<Rename>) {
     match value {
         Value::Object(map) => {
             if let Some(Value::Object(categories)) = map.get_mut("categories") {
-                rename_key(
-                    categories,
-                    LEGACY_CATEGORY,
-                    CATEGORY_REPLACEMENT,
-                    &join(path, "categories"),
-                    out,
-                );
+                let legacy: Vec<String> = categories
+                    .keys()
+                    .filter(|name| canonical_category_name(name) != name.as_str())
+                    .cloned()
+                    .collect();
+                for name in legacy {
+                    let canonical = canonical_category_name(&name);
+                    rename_key(categories, &name, canonical, &join(path, "categories"), out);
+                }
             }
             if let Some(Value::String(name)) = map.get_mut("category")
-                && name == LEGACY_CATEGORY
+                && canonical_category_name(name) != name.as_str()
             {
-                *name = CATEGORY_REPLACEMENT.into();
+                *name = canonical_category_name(name).to_owned();
                 out.push(Rename {
                     path: join(path, "category"),
                     renamed: true,

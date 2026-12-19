@@ -139,7 +139,7 @@ pub fn instruction(plan: &Plan, story: &Story, sid: &str) -> Instruction {
                 .to_owned(),
         );
         lines.push(
-            "2. Start exactly one gate reviewer through the task tool with category deep-high; if that model is unavailable fall back to deep-low, then unspecified-high, then unspecified-low."
+            "2. Start exactly one gate reviewer through the task tool with agent gate-reviewer and category deep (it runs deep at high reasoning); if that model is unavailable retry with category unspecified-high, then unspecified-low."
                 .to_owned(),
         );
         lines.push(
@@ -397,8 +397,7 @@ mod tests {
         // Then the gate procedure, the reviewer categories and the failure path are present.
         for needle in [
             "quality gate",
-            "deep-high",
-            "deep-low",
+            "agent gate-reviewer and category deep",
             "unspecified-high",
             "unspecified-low",
             "category:<name>",

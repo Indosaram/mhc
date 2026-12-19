@@ -53,17 +53,21 @@ impl Surface {
         match self {
             Self::Lazycodex => &[
                 "lazycodeqa-gate-reviewer",
+                "category:deep",
+                // Legacy split names (omo #16620): gate evidence written before the merge still
+                // names them.
                 "category:deep-high",
                 "category:deep-low",
-                "category:deep",
                 "category:unspecified-high",
                 "category:unspecified-low",
                 "main-session",
             ],
             Self::OmoSenpi => &[
+                "category:deep",
+                // Legacy split names (omo #16620): gate evidence written before the merge still
+                // names them.
                 "category:deep-high",
                 "category:deep-low",
-                "category:deep",
                 "category:unspecified-high",
                 "category:unspecified-low",
             ],
@@ -598,7 +602,7 @@ pub fn merge_errors(gate: UlwError, other: UlwError) -> UlwError {
 pub fn template(surface: Surface, attempt_dir: &str) -> Value {
     let gate_by = match surface {
         Surface::Lazycodex => "main-session",
-        Surface::OmoSenpi => "category:deep-high",
+        Surface::OmoSenpi => "category:deep",
     };
     json!({
         "manualQa": {
@@ -774,7 +778,7 @@ mod tests {
             error.message
         );
         assert_eq!(lazycodex["gateReview"]["by"], "main-session");
-        assert_eq!(senpi["gateReview"]["by"], "category:deep-high");
+        assert_eq!(senpi["gateReview"]["by"], "category:deep");
         assert_eq!(
             lazycodex["manualQa"]["artifactRefs"][1]["path"],
             ".omo/evidence/ulw/s/G1/a1/data-diff.txt"

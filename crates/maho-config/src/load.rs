@@ -1,5 +1,6 @@
 //! Loading: read every layer, merge, resolve the view (spec §4–§7).
 
+use crate::allowed_providers::{ALLOWED_PROVIDERS_KEY, collect_allowed_providers};
 use crate::catalog::resolve_catalog_references;
 use crate::diagnostics::{Diagnostic, DiagnosticKind, DiagnosticTarget, display_path};
 use crate::env::{Env, account_home, home_dir_with, process_env, resolve_profile_name};
@@ -395,6 +396,21 @@ pub fn load(options: &LoadOptions) -> LoadResult {
             "exclude_models".into(),
             Value::Array(excluded.into_iter().map(Value::String).collect()),
         );
+    }
+    // `task.allowedProviders` is the intersection across layers (omo #16403): a project file can
+    // narrow the user's list, never widen it.
+    if let Some(allowed) = collect_allowed_providers(&layers, &options.harness, profile.as_deref())
+        && let Value::Object(map) = &mut view
+    {
+        let task = map
+            .entry("task")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Value::Object(task) = task {
+            task.insert(
+                ALLOWED_PROVIDERS_KEY.into(),
+                Value::Array(allowed.into_iter().map(Value::String).collect()),
+            );
+        }
     }
 
     let mut resolved = base_defaults();

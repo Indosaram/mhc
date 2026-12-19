@@ -344,7 +344,7 @@ fn the_template_follows_the_surface_and_fails_validation_until_it_is_filled() {
     );
     assert_eq!(
         senpi["qualityGateTemplate"]["gateReview"]["by"],
-        "category:deep-high"
+        "category:deep"
     );
     let objective = ws.ok(&["status"])["plan"]["codexObjective"].clone();
     assert_eq!(

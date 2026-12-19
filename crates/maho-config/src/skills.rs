@@ -4,7 +4,7 @@
 use crate::load::{Harness, Layer};
 use serde_json::Value;
 
-fn harness_blocks(harness: &Harness) -> Vec<String> {
+pub(crate) fn harness_blocks(harness: &Harness) -> Vec<String> {
     match harness {
         Harness::Native => vec!["[native]".into(), "[senpi]".into()],
         Harness::Other(name) => vec![format!("[{name}]")],

@@ -4,6 +4,7 @@
 //! Loading never fails: every problem becomes a [`Diagnostic`]. Consumers read the resolved
 //! [`LoadResult::view`].
 
+pub mod allowed_providers;
 pub mod catalog;
 pub mod cst;
 pub mod diagnostics;

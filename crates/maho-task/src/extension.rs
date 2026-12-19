@@ -4145,7 +4145,7 @@ mod delegation_tests {
     #[tokio::test]
     async fn scope_requests_use_builtin_categories() {
         let harness = Harness::new(json!({}));
-        for category in ["quick", "deep-low", "unspecified-high"] {
+        for category in ["quick", "deep", "unspecified-high"] {
             let request = harness
                 .scope
                 .request(&json!({"category": category, "prompt": "go"}), None)

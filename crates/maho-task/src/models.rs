@@ -2,6 +2,10 @@
 //! the agent's own models or lane, resolved with `maho_model_select::resolve_delegate_model`
 //! (spec model-selection §5.4; built-in categories and lanes: delegation-defaults.md §4-§5).
 use crate::agents::AgentDefinition;
+use maho_config::allowed_providers::{
+    allowed_providers, allowed_providers_refusal, is_provider_allowed,
+};
+use maho_config::legacy_names::canonical_category_name;
 use maho_model_select::transforms::transform_for;
 use maho_model_select::{
     ChainRung, DelegateChoice, DelegateInput, delegation_lane, normalize_reasoning,
@@ -61,6 +65,25 @@ pub struct FallbackPlan {
     pub available: Vec<String>,
     /// Reasoning level configured for the choice.
     pub reasoning: Option<String>,
+    /// Reasoning a designated model carries itself, `(model, level)`: a category `models` or
+    /// `fallback_models` entry's own `reasoning`, or a lane rung's level. A fallback onto that
+    /// model runs at its own level (omo #12182).
+    pub rung_reasoning: Vec<(String, String)>,
+}
+
+impl FallbackPlan {
+    /// The reasoning `model` carries itself.
+    fn reasoning_of(&self, model: &str) -> Option<&str> {
+        reasoning_in(&self.rung_reasoning, model)
+    }
+}
+
+/// The reasoning `model` carries itself in a `(model, level)` list.
+fn reasoning_in<'a>(rungs: &'a [(String, String)], model: &str) -> Option<&'a str> {
+    rungs
+        .iter()
+        .find(|(candidate, _)| candidate == model)
+        .map(|(_, level)| level.as_str())
 }
 
 /// The provider part of `provider/id` (`None` for a bare id).
@@ -68,16 +91,23 @@ fn provider_part(model: &str) -> Option<&str> {
     crate::credentials::split_model(model).map(|(provider, _)| provider)
 }
 
-/// Resolves `plan` again without the candidates on a `dropped` provider (same rules as
-/// [`choose_model`]); `(model, thinking)` or `None` when no candidate remains.
+/// Resolves `plan` again without the candidates on a `dropped_providers` provider and the
+/// `dropped_models` themselves (same rules as [`choose_model`]). The parent session's model is a
+/// candidate only `with_parent` (a credential failure, task.md Delta D4); a refusal scoped to one
+/// model walks the designated chain alone (omo #11355). `(model, thinking)` or `None` when no
+/// candidate remains; the thinking is the chosen model's own reasoning when it carries one.
 pub fn resolve_without(
     plan: &FallbackPlan,
-    dropped: &[String],
+    dropped_providers: &[String],
+    dropped_models: &[String],
+    with_parent: bool,
 ) -> Option<(String, Option<String>)> {
-    let keep =
-        |model: &String| provider_part(model).is_none_or(|p| !dropped.iter().any(|d| d == p));
+    let keep = |model: &String| {
+        provider_part(model).is_none_or(|p| !dropped_providers.iter().any(|d| d == p))
+            && !dropped_models.contains(model)
+    };
     let mut models: Vec<String> = plan.models.iter().filter(|m| keep(m)).cloned().collect();
-    let parent = plan.parent_model.clone().filter(|m| keep(m));
+    let parent = plan.parent_model.clone().filter(|m| with_parent && keep(m));
     if models.is_empty() && parent.is_none() {
         return None;
     }
@@ -98,14 +128,17 @@ pub fn resolve_without(
     };
     match resolve_delegate_model(&input) {
         DelegateChoice::Resolved(resolved) if keep(&resolved.model) => {
-            let thinking =
-                thinking_of(resolved.variant.as_deref()).or(thinking_of(plan.reasoning.as_deref()));
+            let thinking = thinking_of(plan.reasoning_of(&resolved.model))
+                .or(thinking_of(resolved.variant.as_deref()))
+                .or(thinking_of(plan.reasoning.as_deref()));
             Some((resolved.model, thinking))
         }
         DelegateChoice::Resolved(_) => None,
-        DelegateChoice::Deferred | DelegateChoice::None => {
-            parent.map(|model| (model, thinking_of(plan.reasoning.as_deref())))
-        }
+        DelegateChoice::Deferred | DelegateChoice::None => parent.map(|model| {
+            let thinking =
+                thinking_of(plan.reasoning_of(&model)).or(thinking_of(plan.reasoning.as_deref()));
+            (model, thinking)
+        }),
     }
 }
 
@@ -121,7 +154,7 @@ pub struct BuiltinCategory {
     pub prompt_append: Option<&'static str>,
 }
 
-const DEEP_LOW_APPEND: &str = "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each.";
+const DEEP_APPEND: &str = "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each.";
 
 /// The built-in categories (names are interface facts).
 pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
@@ -149,20 +182,11 @@ pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
         prompt_append: Some("Verify your result before you report it."),
     },
     BuiltinCategory {
-        name: "deep-low",
+        name: "deep",
         description: "Longer self-directed work: the subagent investigates, implements and checks a change on its own",
         lane: "deep",
         reasoning: "medium",
-        prompt_append: Some(DEEP_LOW_APPEND),
-    },
-    BuiltinCategory {
-        name: "deep-high",
-        description: "Self-directed work like deep-low on an open-ended problem where a stronger model is worth the cost",
-        lane: "deep-heavy",
-        reasoning: "high",
-        prompt_append: Some(
-            "Carry the work through to the end on your own; do not come back with questions. In your report, state the choices you made and the evidence behind each, and name the options you considered and why you dropped them.",
-        ),
+        prompt_append: Some(DEEP_APPEND),
     },
     BuiltinCategory {
         name: "ultrabrain",
@@ -207,16 +231,18 @@ pub const BUILTIN_CATEGORIES: &[BuiltinCategory] = &[
     },
 ];
 
-/// The built-in category `name`.
+/// The built-in category `name` (a retired name such as `deep-high` resolves to its replacement).
 pub fn builtin_category(name: &str) -> Option<&'static BuiltinCategory> {
+    let name = canonical_category_name(name);
     BUILTIN_CATEGORIES
         .iter()
         .find(|category| category.name == name)
 }
 
-/// The user's `categories.<name>` entry (also when it disables the category).
+/// The user's `categories.<name>` entry (also when it disables the category). The loaded view
+/// holds canonical names only, so a retired `name` is looked up under its replacement.
 fn user_category<'a>(view: Option<&'a Value>, name: &str) -> Option<&'a Value> {
-    view?.get("categories")?.get(name)
+    view?.get("categories")?.get(canonical_category_name(name))
 }
 
 fn disabled(fields: &Value) -> bool {
@@ -302,7 +328,7 @@ pub fn category_models(view: Option<&Value>, name: &str) -> Vec<String> {
         return Vec::new();
     }
     let mut models: Vec<String> = user.map_or_else(Vec::new, |fields| {
-        let (primary, fallbacks, _) = category_input(fields);
+        let (primary, fallbacks) = category_input(fields);
         primary.into_iter().chain(fallbacks).collect()
     });
     if let Some(builtin) = builtin_category(name) {
@@ -339,18 +365,14 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// Mapping of one category definition (§5.4): `models` first entry + rest, else `model` +
-/// `fallback_models`; reasoning from the selected entry, then `reasoning`, then legacy
-/// `reasoningEffort`/`variant`.
-fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String>) {
+/// `fallback_models`. Reasoning comes from the selected entry ([`entry_reasonings`]), then the
+/// category's `reasoning`, then legacy `reasoningEffort`/`variant`.
+fn category_input(fields: &Value) -> (Option<String>, Vec<String>) {
     let entries = fields.get("models").and_then(Value::as_array);
     if let Some(entries) = entries.filter(|entries| !entries.is_empty()) {
         let models = string_list(Some(&Value::Array(entries.clone())));
-        let first_reasoning = entries[0]
-            .get("reasoning")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         let mut models = models.into_iter();
-        return (models.next(), models.collect(), first_reasoning);
+        return (models.next(), models.collect());
     }
     (
         fields
@@ -358,8 +380,26 @@ fn category_input(fields: &Value) -> (Option<String>, Vec<String>, Option<String
             .and_then(Value::as_str)
             .map(str::to_owned),
         string_list(fields.get("fallback_models")),
-        None,
     )
+}
+
+/// `(model, reasoning)` of every entry of a category definition that carries its own `reasoning`
+/// (the `models` entries, else the `fallback_models` entries).
+fn entry_reasonings(fields: &Value) -> Vec<(String, String)> {
+    let entries = fields
+        .get("models")
+        .and_then(Value::as_array)
+        .filter(|entries| !entries.is_empty())
+        .or_else(|| fields.get("fallback_models").and_then(Value::as_array));
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let model = entry.get("model")?.as_str()?.trim();
+            let level = entry.get("reasoning")?.as_str()?;
+            (!model.is_empty()).then(|| (model.to_owned(), level.to_owned()))
+        })
+        .collect()
 }
 
 /// Agent model references usable here: `@role` selectors (an oh-my-pi convention) are skipped.
@@ -437,6 +477,34 @@ fn drop_excluded_rungs(patterns: &[String], chain: &mut Vec<ChainRung>) -> Vec<S
     }
     chain.retain(|rung| !rung.providers.is_empty());
     removed
+}
+
+/// Removes the providers `task.allowedProviders` does not list from the rungs of a lane (a rung
+/// without a remaining provider goes too).
+fn drop_unlisted_rungs(allowed: Option<&[String]>, chain: &mut Vec<ChainRung>) {
+    if allowed.is_none() {
+        return;
+    }
+    for rung in chain.iter_mut() {
+        let model = rung.model.clone();
+        rung.providers
+            .retain(|provider| listed_provider(provider, &model, allowed));
+    }
+    chain.retain(|rung| !rung.providers.is_empty());
+}
+
+/// `(provider/model, level)` of every lane rung candidate that carries its own level.
+fn rung_levels(chain: &[ChainRung]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for rung in chain {
+        if let Some(level) = &rung.variant {
+            for provider in &rung.providers {
+                let candidate = format!("{provider}/{}", transform_for(provider, &rung.model));
+                out.push((candidate, level.clone()));
+            }
+        }
+    }
+    out
 }
 
 /// A category (configured or built-in) whose own models all lack usable credentials, so the task
@@ -567,6 +635,11 @@ pub fn inherit_fast_tier(choice: &mut ModelChoice, catalog: &[CatalogModel]) -> 
                 if !plan.available.contains(&sibling) {
                     plan.available.push(sibling.clone());
                 }
+                for (rung, _) in &mut plan.rung_reasoning {
+                    if rung == model {
+                        rung.clone_from(&sibling);
+                    }
+                }
                 *model = sibling;
             }
         }
@@ -587,20 +660,58 @@ pub fn inherit_fast_tier(choice: &mut ModelChoice, catalog: &[CatalogModel]) -> 
 ///
 /// Models matching `exclude_models` (task-integration.md §16) are never chosen: an excluded
 /// explicit model is an error, excluded category/agent candidates and an excluded parent model are
-/// skipped, and a choice with every candidate excluded is an error.
+/// skipped, and a choice with every candidate excluded is an error. Under `task.allowedProviders`
+/// (omo #16403) the chosen model and every fallback candidate are on a listed provider; an
+/// unlisted explicit model, a chain with no listed model and an empty list are refused.
 ///
 /// # Errors
 /// An unknown or disabled category (the message lists the available ones), an excluded explicit
-/// model, or every candidate excluded.
+/// model, every candidate excluded, or no model allowed by `task.allowedProviders`.
 pub fn choose_model(
     agent: &AgentDefinition,
     request: &ModelRequest<'_>,
     context: &ModelContext<'_>,
 ) -> Result<ModelChoice, String> {
+    let Some(allowed) = allowed_providers(context.view) else {
+        return choose_within(agent, request, context, None);
+    };
+    let listed = Some(allowed.as_slice());
+    let choice = choose_within(agent, request, context, listed)?;
+    let model = choice.model.clone();
+    match model.as_deref() {
+        Some(model) if is_provider_allowed(model, listed) => Ok(choice),
+        Some(model) => Err(allowed_providers_refusal(model, &allowed)),
+        None => {
+            // Nothing listed is left: name the route the child would otherwise have taken.
+            let route = choose_within(agent, request, context, None)
+                .ok()
+                .and_then(|choice| choice.model)
+                .filter(|model| !is_provider_allowed(model, listed))
+                .unwrap_or_default();
+            Err(allowed_providers_refusal(&route, &allowed))
+        }
+    }
+}
+
+/// Whether `provider` serves `model` under the allowlist (`None` = no allowlist).
+fn listed_provider(provider: &str, model: &str, allowed: Option<&[String]>) -> bool {
+    is_provider_allowed(&format!("{provider}/{model}"), allowed)
+}
+
+/// [`choose_model`] with the candidates held to `allowed` (`task.allowedProviders`): an unlisted
+/// provider is skipped like one without a login, and an unlisted explicit model is refused.
+fn choose_within(
+    agent: &AgentDefinition,
+    request: &ModelRequest<'_>,
+    context: &ModelContext<'_>,
+    allowed: Option<&[String]>,
+) -> Result<ModelChoice, String> {
     let exclude = exclude_patterns(context.view);
     let requested_parent = context.parent_model.filter(|p| !p.trim().is_empty());
     let parent_excluded = requested_parent.and_then(|p| excluded_by(&exclude, p));
-    let parent = requested_parent.filter(|_| parent_excluded.is_none());
+    let parent = requested_parent
+        .filter(|_| parent_excluded.is_none())
+        .filter(|p| is_provider_allowed(p, allowed));
     let mut choice = ModelChoice::default();
     let mut input = DelegateInput {
         available: context.available.to_vec(),
@@ -609,6 +720,7 @@ pub fn choose_model(
         ..DelegateInput::default()
     };
     let mut reasoning = None;
+    let mut rung_reasoning: Vec<(String, String)> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
     // The requested category and the candidates it tried, for the unavailability report.
     let mut tried: Option<(String, Vec<String>)> = None;
@@ -619,29 +731,34 @@ pub fn choose_model(
                 "Model \"{model}\" is excluded by the exclude_models pattern \"{pattern}\"; pick another model"
             ));
         }
+        if let Some(list) = allowed
+            && !is_provider_allowed(model, allowed)
+        {
+            return Err(allowed_providers_refusal(model, list));
+        }
         input.user_model = Some(model.to_owned());
         choice.source = "explicit".into();
     } else if let Some(category) = request.category.filter(|c| !c.trim().is_empty()) {
-        let category = category.trim();
+        // A retired name (`deep-low`, `deep-high`) runs as its replacement (omo #16627).
+        let category = canonical_category_name(category.trim());
         let user = user_category(context.view, category);
         let builtin = builtin_category(category);
         if user.is_some_and(disabled) || (user.is_none() && builtin.is_none()) {
             return Err(unknown_category(context.view, category));
         }
         if let Some(fields) = user {
-            let (user_model, fallbacks, entry_reasoning) = category_input(fields);
+            let (user_model, fallbacks) = category_input(fields);
+            rung_reasoning = entry_reasonings(fields);
             let mut models: Vec<String> = user_model.into_iter().chain(fallbacks).collect();
             excluded = drop_excluded(&exclude, &mut models);
+            models.retain(|model| is_provider_allowed(model, allowed));
             let mut models = models.into_iter();
             input.user_model = models.next();
             input.user_fallbacks = models.collect();
-            reasoning = entry_reasoning
-                .or_else(|| {
-                    fields
-                        .get("reasoning")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
+            reasoning = fields
+                .get("reasoning")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
                 .or_else(|| {
                     ["reasoningEffort", "variant"]
                         .iter()
@@ -664,6 +781,7 @@ pub fn choose_model(
         if let Some(builtin) = builtin {
             input.chain = lane_chain(builtin.lane);
             excluded.extend(drop_excluded_rungs(&exclude, &mut input.chain));
+            drop_unlisted_rungs(allowed, &mut input.chain);
             if reasoning.is_none() {
                 reasoning = Some(builtin.reasoning.to_owned());
             }
@@ -672,12 +790,15 @@ pub fn choose_model(
             }
         }
         let mut attempted = category_models(context.view, category);
-        attempted.retain(|model| excluded_by(&exclude, model).is_none());
+        attempted.retain(|model| {
+            excluded_by(&exclude, model).is_none() && is_provider_allowed(model, allowed)
+        });
         tried = Some((category.to_owned(), attempted));
         choice.source = format!("category:{category}");
     } else {
         let mut models = usable(&agent.models);
         excluded = drop_excluded(&exclude, &mut models);
+        models.retain(|model| is_provider_allowed(model, allowed));
         let mut models = models.into_iter();
         input.user_model = models.next();
         input.user_fallbacks = models.collect();
@@ -686,6 +807,7 @@ pub fn choose_model(
         {
             input.chain = lane_chain(lane);
             excluded.extend(drop_excluded_rungs(&exclude, &mut input.chain));
+            drop_unlisted_rungs(allowed, &mut input.chain);
         }
         choice.source = if input.user_model.is_some() || !input.chain.is_empty() {
             "agent".into()
@@ -708,8 +830,18 @@ pub fn choose_model(
             ));
         }
     }
-    if reasoning.is_none() {
-        reasoning.clone_from(&agent.thinking_level);
+    // The agent's own level outranks the category's default and every rung's own level: the
+    // gate reviewer runs `deep` at high (omo e08804d330 gate-reviewer `variant`).
+    let agent_level = agent.thinking_level.clone();
+    let mut plan_reasoning = rung_reasoning.clone();
+    if agent_level.is_some() {
+        reasoning.clone_from(&agent_level);
+        rung_reasoning.clear();
+        plan_reasoning.clear();
+    } else {
+        // A lane rung's own level gives way to the category's at the first choice and carries
+        // over to a fallback onto that rung (omo 606fbe143b).
+        plan_reasoning.extend(rung_levels(&input.chain));
     }
     // A lane's own reasoning gives way to the category's or agent's.
     if reasoning.is_some() {
@@ -743,6 +875,7 @@ pub fn choose_model(
             parent_model: parent.map(str::to_owned),
             available: context.available.to_vec(),
             reasoning: reasoning.clone(),
+            rung_reasoning: plan_reasoning,
         });
     }
     let resolved = resolve_delegate_model(&input);
@@ -762,14 +895,16 @@ pub fn choose_model(
             } else if fell_back {
                 choice.source = format!("{} (fallback)", choice.source);
             }
+            choice.thinking = thinking_of(reasoning_in(&rung_reasoning, &resolved.model))
+                .or(thinking_of(resolved.variant.as_deref()))
+                .or(thinking_of(reasoning.as_deref()));
             choice.model = Some(resolved.model);
-            choice.thinking =
-                thinking_of(resolved.variant.as_deref()).or(thinking_of(reasoning.as_deref()));
         }
         DelegateChoice::Deferred | DelegateChoice::None => {
             choice.model = parent.map(str::to_owned);
-            if choice.model.is_none() && parent_excluded.is_some() {
-                // Never fall back to an excluded parent: the first remaining candidate runs.
+            if choice.model.is_none() && (parent_excluded.is_some() || allowed.is_some()) {
+                // Never fall back to an excluded or unlisted parent: the first remaining
+                // candidate runs.
                 choice.model = input
                     .user_model
                     .clone()
@@ -853,7 +988,10 @@ mod tests {
         )
         .expect("choice");
         assert_eq!(choice.model.as_deref(), Some("b/two"));
-        assert_eq!(choice.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            choice.thinking, None,
+            "b/two carries no level, and the first entry's is not the category's"
+        );
         assert_eq!(choice.prompt_append.as_deref(), Some("Be quick."));
         assert_eq!(choice.disabled_tools, ["bash"]);
         assert_eq!(choice.source, "category:fast (fallback)");
@@ -975,6 +1113,30 @@ mod tests {
         assert_eq!(choice.thinking.as_deref(), Some("high"));
     }
 
+    /// omo #16627: the retired split names run as `deep`, with a user `deep` entry layered on.
+    #[test]
+    fn retired_deep_names_run_as_deep() {
+        let view = json!({"categories": {"deep": {"models": ["u/m"]}}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        for name in ["deep-low", "deep-high", "deep"] {
+            let choice = choose_model(&task_agent(), &category(name), &context).expect(name);
+            assert_eq!(choice.source, "category:deep", "{name}");
+            assert_eq!(choice.model.as_deref(), Some("u/m"), "{name}");
+            assert_eq!(choice.thinking.as_deref(), Some("medium"), "{name}");
+        }
+        assert_eq!(builtin_category("deep-high").map(|c| c.name), Some("deep"));
+        assert_eq!(
+            category_models(Some(&view), "deep-low")
+                .first()
+                .map(String::as_str),
+            Some("u/m")
+        );
+    }
+
     /// delegation-defaults.md §5.7 tests 4-6.
     #[test]
     fn category_listing_and_unknown_names() {
@@ -985,8 +1147,7 @@ mod tests {
                 "quick",
                 "unspecified-low",
                 "unspecified-high",
-                "deep-low",
-                "deep-high",
+                "deep",
                 "ultrabrain",
                 "architect",
                 "visual-engineering",
@@ -997,7 +1158,7 @@ mod tests {
         assert_eq!(category_names(Some(&json!({}))), builtins);
         assert_eq!(category_names(None), builtins);
         let mine = json!({"categories": {"mine": {"model": "a/b"}}});
-        assert_eq!(category_names(Some(&mine)).len(), 11);
+        assert_eq!(category_names(Some(&mine)).len(), 10);
         assert!(category_description(Some(&json!({})), "writing").is_some());
 
         let view = json!({"categories": {"writing": {"disable": true}}});
@@ -1120,39 +1281,100 @@ mod tests {
             parent_model: None,
             available: vec!["a/one".into(), "b/two".into(), "c/three".into()],
             reasoning: None,
+            rung_reasoning: Vec::new(),
         };
         assert_eq!(
-            resolve_without(&plan, &["a".into()])
+            resolve_without(&plan, &["a".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("b/two")
         );
         assert_eq!(
-            resolve_without(&plan, &["a".into(), "b".into()])
+            resolve_without(&plan, &["a".into(), "b".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("c/three")
         );
         assert_eq!(
-            resolve_without(&plan, &["a".into(), "b".into(), "c".into()]),
+            resolve_without(&plan, &["a".into(), "b".into(), "c".into()], &[], true),
             None
         );
         let same = FallbackPlan {
             models: vec!["a/one".into(), "a/two".into()],
             ..plan.clone()
         };
-        assert_eq!(resolve_without(&same, &["a".into()]), None);
+        assert_eq!(resolve_without(&same, &["a".into()], &[], true), None);
         let with_parent = FallbackPlan {
             parent_model: Some("p/main".into()),
             available: vec!["p/main".into()],
             ..same
         };
         assert_eq!(
-            resolve_without(&with_parent, &["a".into()])
+            resolve_without(&with_parent, &["a".into()], &[], true)
                 .map(|c| c.0)
                 .as_deref(),
             Some("p/main")
         );
+        // A refusal scoped to one model never moves to the parent session's model.
+        assert_eq!(
+            resolve_without(&with_parent, &["a".into()], &[], false),
+            None
+        );
+    }
+
+    /// omo #11355 / #12182: a model-scoped refusal drops that one model, so a same-provider
+    /// sibling takes over, and the next rung runs at its own configured reasoning.
+    #[test]
+    fn fallback_moves_to_the_next_rung_with_its_own_reasoning() {
+        let view = json!({"categories": {"c": {
+            "models": [
+                {"model": "a/one", "reasoning": "high"},
+                {"model": "a/two", "reasoning": "low"},
+                "b/three"
+            ],
+            "reasoning": "medium"
+        }}});
+        let available: Vec<String> = ["a/one", "a/two", "b/three"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, None),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("a/one"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["a/one".into()], false),
+            Some(("a/two".into(), Some("low".into())))
+        );
+        // A rung without its own level keeps the category's default, not the first rung's.
+        assert_eq!(
+            resolve_without(&plan, &[], &["a/one".into(), "a/two".into()], false),
+            Some(("b/three".into(), Some("medium".into())))
+        );
+        assert_eq!(
+            resolve_without(
+                &plan,
+                &[],
+                &["a/one".into(), "a/two".into(), "b/three".into()],
+                false
+            ),
+            None
+        );
+        // The first choice already runs a rung at its own level when an earlier one is missing.
+        let only_two = vec!["a/two".to_owned()];
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &only_two, None),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("a/two"));
+        assert_eq!(choice.thinking.as_deref(), Some("low"));
     }
 
     #[test]
@@ -1234,6 +1456,73 @@ mod tests {
         )
         .expect_err("excluded");
         assert!(error.contains("x/b"), "{error}");
+    }
+
+    /// omo #16403: an unlisted provider is skipped and kept out of the fallback plan.
+    #[test]
+    fn allowed_providers_filter_the_model_and_every_fallback() {
+        let mut view = category_view(json!(["x/a", "y/b", "z/c"]));
+        view["task"] = json!({"allowedProviders": ["y", "z"]});
+        let available: Vec<String> = ["x/a", "y/b", "z/c", "p/main"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let choice = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("y/b"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(plan.models, ["y/b", "z/c"]);
+        assert_eq!(
+            plan.parent_model, None,
+            "the unlisted parent is no candidate"
+        );
+    }
+
+    /// omo #16403: an unlisted explicit model, a chain with nothing listed and an empty list are
+    /// refused with the provider, the model and the setting named.
+    #[test]
+    fn allowed_providers_refuse_what_they_do_not_list() {
+        let view = json!({"task": {"allowedProviders": ["y"]}});
+        let error = choose_model(
+            &task_agent(),
+            &ModelRequest {
+                explicit_model: Some("x/b"),
+                ..ModelRequest::default()
+            },
+            &ModelContext {
+                view: Some(&view),
+                ..ModelContext::default()
+            },
+        )
+        .expect_err("unlisted explicit model");
+        assert_eq!(
+            error,
+            allowed_providers_refusal("x/b", &["y".to_owned()]),
+            "{error}"
+        );
+        let mut view = category_view(json!(["x/a"]));
+        view["task"] = json!({"allowedProviders": ["y"]});
+        let available = vec!["x/a".to_owned(), "p/main".to_owned()];
+        let error = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect_err("nothing listed");
+        assert!(error.contains("task.allowedProviders"), "{error}");
+        assert!(error.contains("\"x/a\""), "{error}");
+        view["task"] = json!({"allowedProviders": []});
+        let error = choose_model(
+            &task_agent(),
+            &category_request(),
+            &by_category(&view, &available, Some("p/main")),
+        )
+        .expect_err("an empty list allows none");
+        assert!(error.contains("no provider"), "{error}");
     }
 
     /// task-integration.md §16: every candidate excluded, parent included, is an error rather
@@ -1372,10 +1661,94 @@ mod tests {
             parent_model: None,
             available: vec!["p/m".into(), "q/n".into(), "r/o".into()],
             reasoning: None,
+            rung_reasoning: vec![("q/n".into(), "high".into())],
         });
         assert!(inherit_fast_tier(&mut choice, &fast));
         let plan = choice.fallback.expect("plan");
         assert_eq!(plan.models, ["p/m-fast", "q/n-fast", "r/o"]);
+        assert_eq!(plan.reasoning_of("q/n-fast"), Some("high"));
         assert!(plan.available.contains(&"q/n-fast".to_owned()));
+    }
+
+    /// omo 606fbe143b: a lane rung's own level is kept for a fallback onto it, and
+    /// `task.allowedProviders` removes unlisted providers from a lane, emptied rungs included.
+    #[test]
+    fn lane_rungs_keep_their_level_and_lose_unlisted_providers() {
+        let rung = |providers: &[&str], model: &str, variant: Option<&str>| ChainRung {
+            providers: providers.iter().map(|p| (*p).to_owned()).collect(),
+            model: model.to_owned(),
+            variant: variant.map(str::to_owned),
+        };
+        let chain = vec![
+            rung(&["a", "b"], "m", Some("high")),
+            rung(&["c"], "n", None),
+        ];
+        assert_eq!(
+            rung_levels(&chain),
+            [
+                (format!("a/{}", transform_for("a", "m")), "high".to_owned()),
+                (format!("b/{}", transform_for("b", "m")), "high".to_owned())
+            ]
+        );
+        let mut unlisted = chain.clone();
+        drop_unlisted_rungs(None, &mut unlisted);
+        assert_eq!(unlisted, chain, "no list keeps every rung");
+        drop_unlisted_rungs(Some(&["b".to_owned()]), &mut unlisted);
+        assert_eq!(unlisted, [rung(&["b"], "m", Some("high"))]);
+    }
+
+    /// omo e08804d330: the gate reviewer runs `deep` at its own high level, on the first choice
+    /// and on every fallback rung, over the category's and the rungs' own levels.
+    #[test]
+    fn the_gate_reviewer_runs_deep_at_its_own_level() {
+        let view = json!({"categories": {"deep": {
+            "models": [{"model": "u/m", "reasoning": "low"}, "v/n"]
+        }}});
+        let context = ModelContext {
+            view: Some(&view),
+            available: &[],
+            parent_model: Some("p/main"),
+        };
+        let reviewer = agent("gate-reviewer");
+        assert!(!reviewer.read_only);
+        let choice = choose_model(&reviewer, &category("deep"), &context).expect("choice");
+        assert_eq!(choice.model.as_deref(), Some("u/m"));
+        assert_eq!(choice.thinking.as_deref(), Some("high"));
+        let plan = choice.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("high".into())))
+        );
+        let worker = choose_model(&task_agent(), &category("deep"), &context).expect("choice");
+        assert_eq!(worker.thinking.as_deref(), Some("low"));
+        let plan = worker.fallback.expect("plan");
+        assert_eq!(
+            resolve_without(&plan, &[], &["u/m".into()], false),
+            Some(("v/n".into(), Some("medium".into())))
+        );
+    }
+
+    /// With `task.allowedProviders` set and the parent session's model unlisted, a cold cache runs
+    /// the first listed lane candidate rather than no model.
+    #[test]
+    fn an_unlisted_parent_leaves_the_first_listed_lane_candidate() {
+        let lane = builtin_category("quick").expect("quick").lane;
+        let first = chain_candidates(&lane_chain(lane))
+            .into_iter()
+            .next()
+            .expect("candidate");
+        let (provider, _) = crate::credentials::split_model(&first).expect("provider/model");
+        let view = json!({"task": {"allowedProviders": [provider]}});
+        let choice = choose_model(
+            &task_agent(),
+            &category("quick"),
+            &ModelContext {
+                view: Some(&view),
+                available: &[],
+                parent_model: Some("zz/unlisted"),
+            },
+        )
+        .expect("a listed candidate runs");
+        assert_eq!(choice.model.as_deref(), Some(first.as_str()));
     }
 }

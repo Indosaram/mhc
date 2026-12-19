@@ -60,7 +60,7 @@ The workflow's orchestration steps map to these mhc tools:
 
 | Intent | mhc tool |
 | --- | --- |
-| Spawn a worker | `task` with `category` (`quick`, `unspecified-low`, `unspecified-high`, `deep-low`, `deep-high`, `ultrabrain`, `visual-engineering`, `writing`) or `subagent_type` (`explore`, `librarian`, `plan-consultant`, `plan-reviewer`); skills it needs go in `load_skills` |
+| Spawn a worker | `task` with `category` (`quick`, `unspecified-low`, `unspecified-high`, `deep`, `ultrabrain`, `visual-engineering`, `writing`) or `subagent_type` (`explore`, `librarian`, `plan-consultant`, `plan-reviewer`); skills it needs go in `load_skills` |
 | Fan out a wave | one `task` call with a `tasks` array (up to 16), or several calls with `run_in_background: true` |
 | Peek at a running worker | `task_output` (`mode: "status"` or `"tail"`) — once, not in a loop |
 | Steer, re-task, or revive a worker | `task_send` |

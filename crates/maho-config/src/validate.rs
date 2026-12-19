@@ -314,6 +314,20 @@ pub fn validate_layer(
         };
     }
     normalize_document(&mut value);
+    // omo #16403: a malformed `task.allowedProviders` allows no provider until it is fixed; pruning
+    // it like any other invalid value would lift the allowlist instead.
+    let closed = crate::allowed_providers::fail_closed_allowed_providers(&mut value);
+    if !closed.is_empty() {
+        diagnostics.push(Diagnostic::new(
+            DiagnosticKind::InvalidValue,
+            target.clone(),
+            format!(
+                "{shown}: invalid value at {}: not a list of provider ids, so no provider is allowed until it is fixed",
+                closed.join(", ")
+            ),
+            closed,
+        ));
+    }
     let issues = schema::validate(&mut value, Mode::Layer);
     let unknown: Vec<Vec<Seg>> = issues
         .iter()

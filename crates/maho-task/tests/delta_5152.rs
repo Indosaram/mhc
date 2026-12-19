@@ -6,6 +6,7 @@
 use maho_gateway::{Endpoint, Store};
 use maho_lsp::hooks::HookChain;
 use maho_task::control::{self, Caller};
+use maho_task::record::RefusalReason;
 use maho_task::runner::BoxFuture;
 use maho_task::settings::{PARENT_SESSION_ENV, ROOT_SESSION_ENV};
 use maho_task::steering::ACT_ON_RECEIVED;
@@ -29,7 +30,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// How the fake child behaves on a provider.
+/// How the fake child behaves on a provider, or on one `provider/model` (which wins).
 #[derive(Clone, Default)]
 struct Behaviour {
     /// stderr text written before exiting 1 (no output).
@@ -85,7 +86,13 @@ impl TaskRunner for FakeRunner {
                 .and_then(|m| m.split_once('/'))
                 .map(|(p, _)| p.to_owned())
                 .unwrap_or_default();
-            let behaviour = lock(&self.failing).get(&provider).cloned();
+            let behaviour = {
+                let failing = lock(&self.failing);
+                failing
+                    .get(spec.model.as_deref().unwrap_or_default())
+                    .or_else(|| failing.get(&provider))
+                    .cloned()
+            };
             if let Some(behaviour) = behaviour {
                 std::fs::write(&spec.output_path, behaviour.output.unwrap_or_default())
                     .expect("out");
@@ -559,6 +566,235 @@ async fn d4_each_provider_is_dropped_once() {
     );
     assert_eq!(settled.dropped_providers, ["a", "b"]);
     assert_eq!(lock(&fx.delivered).len(), 1);
+}
+
+/// omo #16403: a launch outside `task.allowedProviders` is refused, and so is the resume of a
+/// record that ran on an unlisted provider before the list narrowed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_providers_refuse_an_unlisted_launch_and_resume() {
+    let mut fx = Fixture::new();
+    let choice = category_choice(&["a/one"], &["a/one"], None);
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice.clone()))
+        .expect("start");
+    fx.next_start().await;
+    assert_eq!(fx.settle(&record.id).await.status, TaskStatus::Completed);
+    let narrowed = TaskManager::new(TaskManagerOptions {
+        state: StateDir::new(fx.root.join("state")),
+        settings: TaskSettings {
+            allowed_providers: Some(vec!["b".into()]),
+            ..TaskSettings::default()
+        },
+        runner: Arc::clone(&fx.runner) as Arc<dyn TaskRunner>,
+        isolation: None,
+        observers: Vec::new(),
+        hooks: HookChain::default(),
+        depth: 0,
+    });
+    let error = narrowed
+        .start(request(&fx.root, "Again", "do it", choice))
+        .expect_err("unlisted launch");
+    assert!(
+        error.contains("\"a\"") && error.contains("\"b\""),
+        "{error}"
+    );
+    let error = narrowed
+        .resume(&record.id, Some("more"), true)
+        .expect_err("unlisted resume");
+    assert!(error.contains("task.allowedProviders"), "{error}");
+    assert!(fx.started.try_recv().is_err(), "no run started");
+}
+
+// ------------------------------------------------- designated chain walk (omo #11355, #12182)
+
+fn rung_choice(
+    entries: serde_json::Value,
+    available: &[&str],
+    parent: Option<&str>,
+) -> ModelChoice {
+    let view = json!({"categories": {"c": {"models": entries}}});
+    let available: Vec<String> = available.iter().map(|m| (*m).to_owned()).collect();
+    choose_model(
+        &bundled_agents().remove(0),
+        &ModelRequest {
+            category: Some("c"),
+            ..ModelRequest::default()
+        },
+        &ModelContext {
+            view: Some(&view),
+            available: &available,
+            parent_model: parent,
+        },
+    )
+    .expect("choice")
+}
+
+fn failing_with(log: &str) -> Behaviour {
+    Behaviour {
+        log: format!("{log}\n"),
+        output: None,
+    }
+}
+
+/// A model the route does not serve moves the task to the next rung, a same-provider sibling
+/// included, and that rung runs at its own reasoning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_not_found_moves_to_the_next_rung_with_its_reasoning() {
+    let mut fx = Fixture::new();
+    fx.runner.fail(
+        "a/one",
+        failing_with(r#"400 {"error":{"message":"unknown provider for model one"}}"#),
+    );
+    let choice = rung_choice(
+        json!([
+            {"model": "a/one", "reasoning": "high"},
+            {"model": "a/two", "reasoning": "low"}
+        ]),
+        &["a/one", "a/two"],
+        Some("p/main"),
+    );
+    assert_eq!(choice.thinking.as_deref(), Some("high"));
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("start");
+    let failed = fx.next_start().await;
+    let retried = fx.next_start().await;
+    assert_eq!(failed.model.as_deref(), Some("a/one"));
+    assert_eq!(retried.model.as_deref(), Some("a/two"));
+    assert_eq!(retried.thinking.as_deref(), Some("low"));
+    assert_eq!(retried.prompt, failed.prompt, "same first prompt");
+    assert_ne!(retried.session_id, failed.session_id, "fresh session");
+    let settled = fx.settle(&record.id).await;
+    assert_eq!(settled.status, TaskStatus::Completed);
+    assert_eq!(settled.runs, 1);
+    assert_eq!(settled.dropped_models, ["a/one"]);
+    assert!(settled.dropped_providers.is_empty());
+    assert_eq!(settled.model_refusals.len(), 1);
+    assert_eq!(settled.model_refusals[0].model, "a/one");
+    assert_eq!(
+        settled.model_refusals[0].reason,
+        RefusalReason::ModelNotFound
+    );
+    assert_eq!(settled.failure_kind, None);
+    assert_eq!(lock(&fx.delivered).len(), 1, "one background delivery");
+}
+
+/// A context window below the start minimum (omo #11343) and a usage limit scoped to the model
+/// drop only that model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_scoped_refusals_keep_the_providers_other_rungs() {
+    for (log, reason) in [
+        (
+            "Model \"a/one\" cannot start: context window 8000 tokens is 2000 tokens short of the 10000-token requirement.",
+            RefusalReason::ModelContextTooSmall,
+        ),
+        (
+            "Weekly usage limit reached for Opus models.",
+            RefusalReason::UsageLimit,
+        ),
+    ] {
+        let mut fx = Fixture::new();
+        fx.runner.fail("a/one", failing_with(log));
+        let choice = rung_choice(json!(["a/one", "a/two"]), &["a/one", "a/two"], None);
+        let record = fx
+            .manager
+            .start(request(&fx.root, "Job", "do it", choice))
+            .expect("start");
+        fx.next_start().await;
+        assert_eq!(
+            fx.next_start().await.model.as_deref(),
+            Some("a/two"),
+            "{log}"
+        );
+        let settled = fx.settle(&record.id).await;
+        assert_eq!(settled.status, TaskStatus::Completed, "{log}");
+        assert_eq!(settled.model_refusals[0].reason, reason, "{log}");
+    }
+}
+
+/// Every designated model refused: the task fails as `model_chain_exhausted`, lists each model
+/// with its reason, and never runs on the parent session's model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exhausted_chain_fails_typed_without_the_parent() {
+    let mut fx = Fixture::new();
+    fx.runner
+        .fail("a/one", failing_with("Error: model_not_found: one"));
+    fx.runner.fail(
+        "b/two",
+        failing_with("The model `two` does not exist or you do not have access to it."),
+    );
+    let choice = rung_choice(
+        json!(["a/one", "b/two"]),
+        &["a/one", "b/two", "p/main"],
+        Some("p/main"),
+    );
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("start");
+    fx.next_start().await;
+    fx.next_start().await;
+    let settled = fx.settle(&record.id).await;
+    assert_eq!(settled.status, TaskStatus::Failed);
+    assert_eq!(
+        settled.failure_kind.as_deref(),
+        Some(maho_task::record::MODEL_CHAIN_EXHAUSTED)
+    );
+    let models: Vec<Option<String>> = fx.runner.specs().into_iter().map(|s| s.model).collect();
+    assert_eq!(models, [Some("a/one".into()), Some("b/two".into())]);
+    let refused: Vec<(&str, RefusalReason)> = settled
+        .model_refusals
+        .iter()
+        .map(|refusal| (refusal.model.as_str(), refusal.reason))
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            ("a/one", RefusalReason::ModelNotFound),
+            ("b/two", RefusalReason::ModelNotFound)
+        ]
+    );
+    let error = settled.error.expect("error");
+    assert!(error.contains("- a/one: model not found"), "{error}");
+    assert!(error.contains("- b/two: model not found"), "{error}");
+    assert!(
+        !error.contains("/login"),
+        "no re-authentication hint: {error}"
+    );
+    assert!(fx.started.try_recv().is_err(), "no run on the parent model");
+    let delivered = lock(&fx.delivered).join("\n");
+    assert!(
+        delivered.contains("- b/two: model not found"),
+        "the parent reads the exhausted chain: {delivered}"
+    );
+}
+
+/// omo #11383: an ambiguous limit tries the next rung on the same provider once; when that probe
+/// hits a limit too, the provider counts as spent and the walk leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ambiguous_limit_spends_the_provider_after_one_probe() {
+    let mut fx = Fixture::new();
+    let limit = failing_with("You have hit your weekly limit. Try again later.");
+    fx.runner.fail("a/one", limit.clone());
+    fx.runner.fail("a/two", limit);
+    let choice = rung_choice(
+        json!(["a/one", "a/two", "a/three", "b/four"]),
+        &["a/one", "a/two", "a/three", "b/four"],
+        None,
+    );
+    let record = fx
+        .manager
+        .start(request(&fx.root, "Job", "do it", choice))
+        .expect("start");
+    for expected in ["a/one", "a/two", "b/four"] {
+        assert_eq!(fx.next_start().await.model.as_deref(), Some(expected));
+    }
+    let settled = fx.settle(&record.id).await;
+    assert_eq!(settled.status, TaskStatus::Completed);
+    assert_eq!(settled.dropped_models, ["a/one"]);
+    assert_eq!(settled.dropped_providers, ["a"]);
 }
 
 // ---------------------------------------------------------------- D7
