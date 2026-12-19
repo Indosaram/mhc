@@ -33,6 +33,7 @@ pub mod reload_reengagement;
 pub mod renderers;
 pub mod rpc_wait_surface;
 pub mod runtime;
+pub mod session_start_continuation;
 pub mod stale_context;
 pub mod stop_pause;
 pub mod store;

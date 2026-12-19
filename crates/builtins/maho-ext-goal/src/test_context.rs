@@ -1,6 +1,6 @@
 use maho_ext_api::*;
 use std::{path::Path, sync::Arc};
-struct Session(Option<Arc<dyn ExtensionContextActions>>);
+struct Session(Option<Arc<dyn ExtensionContextActions>>, Vec<SessionEntry>);
 impl ToolSessionManager for Session {
     fn session_id(&self) -> &str {
         "s"
@@ -14,10 +14,10 @@ impl SessionManager for Session {
         self.0.as_deref()
     }
     fn get_entries(&self) -> Vec<SessionEntry> {
-        Vec::new()
+        self.1.clone()
     }
     fn get_branch(&self) -> Vec<SessionEntry> {
-        Vec::new()
+        self.1.clone()
     }
     fn get_leaf_id(&self) -> Option<String> {
         None
@@ -49,6 +49,7 @@ pub struct Ui {
     pub statuses: std::sync::Mutex<Vec<(String, Option<String>)>>,
     pub selection: std::sync::Mutex<Option<String>>,
     pub choices: std::sync::Mutex<Vec<Vec<String>>>,
+    pub notices: std::sync::Mutex<Vec<(String, NotificationType)>>,
 }
 impl ExtensionUi for Ui {
     fn select<'a>(
@@ -78,7 +79,9 @@ impl ExtensionUi for Ui {
     ) -> UiFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
-    fn notify(&self, _: &str, _: NotificationType) {}
+    fn notify(&self, message: &str, kind: NotificationType) {
+        self.notices.lock().unwrap().push((message.into(), kind));
+    }
     fn set_status(&self, key: &str, text: Option<&str>) {
         self.statuses
             .lock()
@@ -108,7 +111,7 @@ pub fn context() -> ExtensionContext {
         has_ui: true,
         cwd: "/tmp".into(),
         agent_dir: "/tmp/agent".into(),
-        session_manager: Arc::new(Session(None)),
+        session_manager: Arc::new(Session(None, Vec::new())),
         model_registry: Arc::new(Registry),
         model: None,
         thinking_level: None,
@@ -181,6 +184,17 @@ pub fn bind_session(context: &mut ExtensionContext) -> maho_core::agent_session:
         auto_title_sessions: Some(false),
     })
     .unwrap();
-    context.session_manager = Arc::new(Session(Some(session.extension_context_actions())));
+    context.session_manager = Arc::new(Session(
+        Some(session.extension_context_actions()),
+        Vec::new(),
+    ));
     session
+}
+/// Gives a context bound by `bind_session` the branch its session manager reads, keeping the session's actions.
+pub fn set_branch(
+    context: &mut ExtensionContext,
+    session: &maho_core::agent_session::AgentSession,
+    branch: Vec<SessionEntry>,
+) {
+    context.session_manager = Arc::new(Session(Some(session.extension_context_actions()), branch));
 }
