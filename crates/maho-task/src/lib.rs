@@ -14,6 +14,7 @@
 //! `task_cancel` contract and `/task-kill` (`docs/cleanroom/specs/task-control.md`).
 pub mod activity;
 pub mod agents;
+pub mod child_model_scope;
 pub mod control;
 pub mod credentials;
 pub mod eval_handles;
@@ -38,6 +39,7 @@ pub mod usage_hint;
 pub mod warnings;
 
 pub use agents::{AgentDefinition, AgentSource, Discovery, bundled_agents, discover};
+pub use child_model_scope::{ChildModelScopeEmptyError, child_model_scope};
 pub use control::{Caller, GatewaySteer, Outcome, SteerChannel};
 pub use credentials::CredentialFailure;
 pub use eval_handles::TaskEvalHandles;
@@ -47,8 +49,9 @@ pub use extension::{
 };
 pub use isolation::{IsolatedWorkspace, IsolationOverrides, TaskObserver, WorkspaceIsolation};
 pub use manager::{
-    AllowedProvidersSource, ChangeListener, PermissionSource, RecordListener, SpawnRequest,
-    TaskManager, TaskManagerOptions, TaskOptions, unique_listener_key,
+    AllowedProvidersSource, AvailableModelsSource, ChangeListener, PermissionSource,
+    RecordListener, SpawnRequest, TaskManager, TaskManagerOptions, TaskOptions,
+    unique_listener_key,
 };
 pub use models::{FallbackPlan, ModelChoice, ModelContext, ModelRequest, choose_model};
 pub use record::{OwnerKind, PendingMessage, StateDir, TaskRecord, TaskStatus};

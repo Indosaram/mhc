@@ -48,6 +48,9 @@ pub struct RunSpec {
     pub system_prompt_file: Option<PathBuf>,
     pub model: Option<String>,
     pub thinking: Option<String>,
+    /// The `provider/id` models the child is scoped to under `task.allowedProviders` (never
+    /// empty; see [`crate::child_model_scope::child_model_scope`]), passed as `--models`.
+    pub scoped_models: Option<Vec<String>>,
     /// Tool allowlist (`None` = the child's defaults).
     pub tools: Option<Vec<String>>,
     pub exclude_tools: Vec<String>,
@@ -155,6 +158,10 @@ impl ProcessRunner {
             args.push("--thinking".into());
             args.push(thinking.into());
         }
+        if let Some(scope) = &spec.scoped_models {
+            args.push("--models".into());
+            args.push(scope.join(",").into());
+        }
         if let Some(file) = &spec.system_prompt_file {
             args.push("--append-system-prompt".into());
             args.push(file.clone().into_os_string());
@@ -256,6 +263,7 @@ mod tests {
             system_prompt_file: Some(dir.join("p.md")),
             model: Some("a/b".into()),
             thinking: Some("low".into()),
+            scoped_models: None,
             tools: Some(vec!["read".into(), "grep".into()]),
             exclude_tools: vec!["bash".into()],
             depth: 1,
@@ -330,6 +338,25 @@ mod tests {
 
     /// F4: a child gets the parent's preset and rules, so it cannot run with more access than
     /// the session that started it.
+    /// omo #16712: a child under `task.allowedProviders` starts scoped to the listed models.
+    #[test]
+    fn passes_the_child_model_scope_as_models() {
+        let dir = std::path::Path::new("/s");
+        let mut run = spec(dir);
+        let args = |run: &RunSpec| -> Vec<String> {
+            ProcessRunner::args(run)
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        assert!(!args(&run).contains(&"--models".to_owned()), "unscoped");
+        run.scoped_models = Some(vec!["a/b".into(), "a/c".into()]);
+        let args = args(&run);
+        let at = args.iter().position(|a| a == "--models").expect("--models");
+        assert_eq!(args[at + 1], "a/b,a/c");
+        assert!(at < args.iter().position(|a| a == "--").expect("--"));
+    }
+
     #[test]
     fn carries_the_parent_permission_mode() {
         let dir = std::path::Path::new("/s");
