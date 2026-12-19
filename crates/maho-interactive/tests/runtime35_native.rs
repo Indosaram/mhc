@@ -2038,9 +2038,24 @@ async fn bare_model_selector_cancels_and_releases_native_composer() {
     mode.submit("/model", Default::default())
         .await
         .expect("selector");
-    mode.render(80);
-    mode.handle_input_at("\x1b", 0);
-    mode.handle_input_at("draft", 1);
+    mode.take_frame_rebuild(0.0);
+    let before = mode.render(80);
+    assert!(!mode.take_frame_rebuild(1.0));
+    mode.handle_input_at("\x1b[B", 1);
+    let cached = mode.render_dialog_dock_if_cached(80);
+    assert!(
+        cached.is_some(),
+        "arrow navigation inside static /model should reuse the cached document"
+    );
+    let (doc_len, dock) = cached.expect("cached dock");
+    assert!(doc_len <= before.len());
+    assert!(!dock.is_empty());
+    mode.handle_input_at("\x1b", 2);
+    assert!(
+        mode.render_dialog_dock_if_cached(80).is_none(),
+        "closing the selector must invalidate cached document reuse"
+    );
+    mode.handle_input_at("draft", 3);
     assert_eq!(mode.editor.editor.get_text(), "draft");
 }
 

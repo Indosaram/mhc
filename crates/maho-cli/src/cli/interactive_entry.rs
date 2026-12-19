@@ -678,13 +678,41 @@ pub async fn run(
             let mode_requested = mode.take_frame_rebuild(clock.elapsed().as_secs_f64() * 1000.0);
             let mut content_changed = false;
             if had_input || resized || host_requested || mode_requested || backstop {
+                if resized || host_requested || mode_requested || backstop {
+                    mode.clear_cached_document_reuse();
+                }
                 last_rebuild_ms = now;
-                if fullscreen {
-                    let (document, dock) = mode.render_split(usize::from(terminal.columns()));
+                let width = usize::from(terminal.columns());
+                let cached_dock = if had_input && !resized && !host_requested && !mode_requested && !backstop {
+                    mode.render_dialog_dock_if_cached(width)
+                } else {
+                    None
+                };
+                if let Some((doc_len, dock)) = cached_dock {
+                    if fullscreen && document_lines.borrow().len() == doc_len {
+                        if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                    } else if !fullscreen && rendered.borrow().0.len() >= doc_len {
+                        let mut rendered = rendered.borrow_mut();
+                        if rendered.0[doc_len..] != dock[..] {
+                            rendered.0.truncate(doc_len);
+                            rendered.0.extend(dock);
+                            content_changed = true;
+                        }
+                    } else if fullscreen {
+                        let (document, dock) = mode.render_split(width);
+                        if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
+                        if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
+                    } else {
+                        let lines = mode.render(width);
+                        let mut rendered = rendered.borrow_mut();
+                        if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
+                    }
+                } else if fullscreen {
+                    let (document, dock) = mode.render_split(width);
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
-                    let lines = mode.render(usize::from(terminal.columns()));
+                    let lines = mode.render(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
                 }

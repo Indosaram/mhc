@@ -15,14 +15,13 @@ use maho_tui::keys::matches_key;
 use maho_tui::tui::{Component, Focusable};
 
 use super::favorite_model_ids::{
-    FavoriteModelIds, clear_favorite_models, favorite_models, get_model_full_id,
-    get_sorted_favorite_model_ids, is_favorite_model, move_favorite_model, toggle_favorite_model,
+    FavoriteModelIds, clear_favorite_models, favorite_models, get_sorted_favorite_model_ids,
+    is_favorite_model, move_favorite_model, toggle_favorite_model,
 };
 use super::keybinding_hints::key_text;
 use super::model_selector::{ModelEntry, models_are_equal};
 use super::theme_selector::dynamic_border;
-use crate::model_search::ModelSearchItem;
-use crate::model_search_rank::rank_model_search_items;
+use crate::model_search_rank::{PreparedModelSearchItem, rank_prepared_model_search_indices};
 use crate::theme::theme::{Theme, ThemeColor};
 
 #[derive(Debug, Clone)]
@@ -56,6 +55,7 @@ pub struct FavoriteModelsSelectorComponent {
     favorite_ids: FavoriteModelIds,
     /// Row order frozen at construction; membership toggles never move rows, only reorder keys do.
     display_ids: Vec<String>,
+    display_search_fields: Vec<PreparedModelSearchItem>,
     filtered_items: Vec<ModelItem>,
     selected_index: usize,
     search_input: Input,
@@ -82,6 +82,14 @@ impl FavoriteModelsSelectorComponent {
         }
         let favorite_ids = config.favorite_model_ids;
         let display_ids = get_sorted_favorite_model_ids(&favorite_ids, &all_ids);
+        let display_search_fields = display_ids
+            .iter()
+            .filter_map(|id| {
+                models_by_id.get(id).map(|model| {
+                    PreparedModelSearchItem::from_parts(&model.provider, &model.id, &model.name)
+                })
+            })
+            .collect();
         let mut component = Self {
             theme: theme.clone(),
             keybindings,
@@ -89,6 +97,7 @@ impl FavoriteModelsSelectorComponent {
             all_ids,
             favorite_ids,
             display_ids,
+            display_search_fields,
             filtered_items: Vec::new(),
             selected_index: 0,
             search_input: Input::new(InputOptions::default()),
@@ -201,27 +210,16 @@ impl FavoriteModelsSelectorComponent {
                 .map(|item| item.full_id.clone())
         });
         let items = self.build_items();
-        let search_items: Vec<ModelSearchItem> = items
-            .iter()
-            .map(|item| ModelSearchItem {
-                id: item.model.id.clone(),
-                provider: item.model.provider.clone(),
-                name: Some(item.model.name.clone()),
+        self.filtered_items = if query.is_empty() {
+            items
+        } else {
+            rank_prepared_model_search_indices(&self.display_search_fields, &query, false, |_| {
+                false
             })
-            .collect();
-        let ranked = rank_model_search_items(&search_items, &query, Clone::clone, false, |_| false);
-        self.filtered_items = ranked
             .into_iter()
-            .map(|item| ModelItem {
-                full_id: get_model_full_id(item),
-                model: ModelEntry {
-                    provider: item.provider.clone(),
-                    id: item.id.clone(),
-                    name: item.name.clone().unwrap_or_default(),
-                },
-                favorite: is_favorite_model(&self.favorite_ids, &get_model_full_id(item)),
-            })
-            .collect();
+            .map(|index| items[index].clone())
+            .collect()
+        };
         self.selected_index = selected_id
             .and_then(|id| {
                 self.filtered_items
@@ -241,6 +239,15 @@ impl FavoriteModelsSelectorComponent {
         let second_index = self.display_ids.iter().position(|id| id == second_id);
         if let (Some(first_index), Some(second_index)) = (first_index, second_index) {
             self.display_ids.swap(first_index, second_index);
+            self.display_search_fields = self
+                .display_ids
+                .iter()
+                .filter_map(|id| {
+                    self.models_by_id.get(id).map(|model| {
+                        PreparedModelSearchItem::from_parts(&model.provider, &model.id, &model.name)
+                    })
+                })
+                .collect();
         }
     }
 

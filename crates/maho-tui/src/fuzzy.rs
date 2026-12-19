@@ -243,6 +243,46 @@ pub fn fuzzy_filter<T: Clone>(items: &[T], query: &str, get_text: impl Fn(&T) ->
     results.into_iter().map(|(i, _)| items[i].clone()).collect()
 }
 
+pub fn fuzzy_filter_lower<'a, T: Clone>(
+    items: &'a [T],
+    query: &str,
+    get_text_lower: impl Fn(&T) -> &'a str,
+) -> Vec<T> {
+    let trimmed = query.trim_matches(is_js_whitespace);
+    if trimmed.is_empty() {
+        return items.to_vec();
+    }
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| c == '/' || is_js_whitespace(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return items.to_vec();
+    }
+
+    let mut results: Vec<(usize, f64)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let text_lower = get_text_lower(item);
+        let mut total = 0.0;
+        let mut all_match = true;
+        for token in &tokens {
+            let m = fuzzy_match_lower(token, text_lower);
+            if m.matches {
+                total += m.score;
+            } else {
+                all_match = false;
+                break;
+            }
+        }
+        if all_match {
+            results.push((index, total));
+        }
+    }
+    results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    results.into_iter().map(|(i, _)| items[i].clone()).collect()
+}
+
 #[cfg(test)]
 #[path = "fuzzy_tests.rs"]
 mod tests;

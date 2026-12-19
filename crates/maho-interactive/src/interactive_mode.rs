@@ -1120,6 +1120,8 @@ pub struct InteractiveMode {
     /// A state change the next host frame must show (senpi `requestRender`); taken by
     /// [`InteractiveMode::take_frame_rebuild`].
     frame_dirty: bool,
+    cached_document_meta: Option<(usize, usize)>,
+    reuse_cached_document: bool,
     background_footer_animating: bool,
     /// Whether an editor autocomplete request was outstanding at the last poll.
     autocomplete_pending: bool,
@@ -1552,11 +1554,20 @@ impl InteractiveMode {
         if maho_tui::ui_intervals::run_due_ui_intervals(std::time::Instant::now()) {
             self.frame_dirty = true;
         }
-        std::mem::take(&mut self.frame_dirty) || self.frame_animating()
+        let dirty = std::mem::take(&mut self.frame_dirty);
+        if dirty {
+            self.reuse_cached_document = false;
+        }
+        dirty || self.frame_animating()
     }
     /// Ask the next host frame to rebuild the mode's lines.
     pub fn mark_frame_dirty(&mut self) {
         self.frame_dirty = true;
+        self.reuse_cached_document = false;
+    }
+    /// Disable one-shot reuse of the cached transcript document for the next render.
+    pub fn clear_cached_document_reuse(&mut self) {
+        self.reuse_cached_document = false;
     }
     fn frame_animating(&self) -> bool {
         !self.agent_idle
@@ -3409,6 +3420,8 @@ impl InteractiveMode {
             pending_dialog_external_edit: Default::default(),
             footer_poll_ms: None,
             frame_dirty: true,
+            cached_document_meta: None,
+            reuse_cached_document: false,
             background_footer_animating: false,
             autocomplete_pending: false,
             footer_event_generation: 0,
@@ -16254,7 +16267,40 @@ impl InteractiveMode {
     pub fn render_split(&mut self, width: usize) -> (Vec<String>, Vec<String>) {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
+        self.reuse_cached_document = false;
         let rendered = (self.render_document(width), self.render_dock(width));
+        self.finish_render_frame();
+        rendered
+    }
+    pub fn render_dialog_dock_if_cached(&mut self, width: usize) -> Option<(usize, Vec<String>)> {
+        let reuse = std::mem::take(&mut self.reuse_cached_document);
+        let (cached_width, doc_len) = self.cached_document_meta?;
+        if !reuse
+            || cached_width != width
+            || self.ui_dialog.is_none()
+            || !self.agent_idle
+            || !self.chat.is_fully_hydrated()
+            || self.frame_dirty
+        {
+            return None;
+        }
+        self.drain_events();
+        self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
+        if self.ui_dialog.is_none()
+            || !self.agent_idle
+            || !self.chat.is_fully_hydrated()
+            || self.frame_dirty
+        {
+            return None;
+        }
+        let dock = self.render_dock(width);
+        if let Some((top, _)) = &mut self.side_column_widget_bounds {
+            *top += doc_len;
+        }
+        self.finish_render_frame();
+        Some((doc_len, dock))
+    }
+    fn finish_render_frame(&mut self) {
         // senpi `renderNow(); markMcpFormPresented(opts)`: the private form's selector is on screen.
         if let Some(presented) = self.pending_mcp_form_presented.take()
             && self.ui_reply.borrow().is_some()
@@ -16265,12 +16311,16 @@ impl InteractiveMode {
             self.pending_question_click_submit = Some(true);
             self.editor_host.request_render();
         }
-        rendered
     }
     pub(crate) fn render_document(&mut self, width: usize) -> Vec<String> {
         let mut lines = self.header_container.render(width);
         lines.extend(self.loaded_resources_container.render(width));
         lines.extend(self.chat.render(width));
+        if self.ui_dialog.is_some() && self.agent_idle && self.chat.is_fully_hydrated() {
+            self.cached_document_meta = Some((width, lines.len()));
+        } else {
+            self.cached_document_meta = None;
+        }
         lines
     }
     pub(crate) fn render_dock(&mut self, width: usize) -> Vec<String> {
@@ -16534,6 +16584,14 @@ impl InteractiveMode {
             if self.ui_reply.borrow().is_none() && self.custom_ui_reply.is_none() {
                 self.ui_dialog = None;
                 self.local_dialog_reply = None;
+                self.reuse_cached_document = false;
+                self.cached_document_meta = None;
+            } else if self.agent_idle
+                && self.chat.is_fully_hydrated()
+                && self.pending_dialog_external_edit.borrow().is_none()
+                && !self.frame_dirty
+            {
+                self.reuse_cached_document = true;
             }
             self.drain_auth_ui_events();
             return;
