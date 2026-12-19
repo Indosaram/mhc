@@ -1,4 +1,5 @@
 use crate::{
+    config::last_match_narrowed,
     evaluate::{evaluate_external_spelling, evaluate_patterns},
     events::{PermissionEventEmitter, PermissionRepliedEvent},
     external_spellings::{Decision, decide_external_paths},
@@ -10,6 +11,7 @@ use std::{
     cell::{Cell, RefCell},
     fs,
     future::Future,
+    ops::Range,
     path::Path,
 };
 use tokio::sync::oneshot;
@@ -40,6 +42,8 @@ pub struct PermissionService {
     pending: Vec<PendingEntry>,
     approved: RefCell<Ruleset>,
     static_ruleset: Ruleset,
+    /// The untrusted project's own rules in `static_ruleset`, which may only narrow (senpi#8333).
+    narrow_only: Range<usize>,
     agent_dir: Option<std::path::PathBuf>,
     project_dir: Option<std::path::PathBuf>,
     protected_store_path: Option<std::path::PathBuf>,
@@ -68,9 +72,16 @@ impl PermissionService {
             project_dir: None,
             approved: RefCell::new(approved),
             static_ruleset,
+            narrow_only: 0..0,
             emitter,
             id_counter: 0,
         }
+    }
+    /// Marks the static rules in `narrow_only` as an untrusted project's: they apply only where they are stricter than
+    /// the rules before them (senpi#8333 `narrowOnly`).
+    pub fn with_narrow_only(mut self, narrow_only: Range<usize>) -> Self {
+        self.narrow_only = narrow_only;
+        self
     }
     /// The one decision for a pattern, used when it is asked and again whenever an "Always" reply
     /// re-checks the requests still pending (TS `dispatchDecision`). External paths are decided
@@ -126,12 +137,18 @@ impl PermissionService {
                 }],
             };
         }
-        let configured = match ancestry {
+        let evaluate_target = |rules: &[Rule]| match ancestry {
             Some(canonical_case) => {
-                evaluate_external_spelling(targets, &self.static_ruleset, Some(canonical_case))
+                evaluate_external_spelling(targets, rules, Some(canonical_case))
             }
-            None => evaluate_patterns(permission, targets, &[&self.static_ruleset]),
+            None => evaluate_patterns(permission, targets, &[rules]),
         };
+        // An untrusted project's rules only narrow the layers before them (senpi#8333).
+        let configured = last_match_narrowed(&self.static_ruleset, &self.narrow_only, &|rules| {
+            let rule = evaluate_target(rules);
+            rules.contains(&rule).then_some(rule)
+        })
+        .unwrap_or_else(|| evaluate_target(Default::default()));
         // A configured deny on this spelling is final: an approval for the resolved target must not
         // override it (senpi#4351, HIGH 2).
         if configured.action == Action::Deny {

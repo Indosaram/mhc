@@ -25,6 +25,7 @@ pub mod prompt;
 pub mod read_permission;
 pub mod service;
 pub mod settings;
+pub mod settings_load_guard;
 pub mod storage;
 pub mod types;
 pub mod wildcard;
@@ -274,7 +275,9 @@ impl Extension for PermissionSystem {
             let authorizer=Arc::clone(&start_authorizer);let retirement=Arc::clone(&start_retirement);
             Box::pin(async move{
                 let home=home_dir()?;
-                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,ctx.is_project_trusted());
+                // senpi#8324: the rules' settings manager reads the project file whatever was decided, so an untrusted project can still narrow; only the session's own decision lets it widen.
+                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
+                let project_trusted=ctx.is_project_trusted();
                 let flag=match runtime.get_flag(maho_ext_api::PERMISSION_RULES_FLAG){Some(FlagValue::String(value))=>cli::parse_permission_flag_entries(&value),_=>cli::PermissionFlag::default()};
                 // SAFETY-DIVERGENCE(permission-system/index.ts): upstream applies the well-formed `--permission` entries and drops the rest unseen; mhc reports each dropped entry with its reason, as a warning notice or a diagnostic line.
                 let dropped:Vec<String>=flag.dropped.iter().map(ToString::to_string).collect();
@@ -282,7 +285,8 @@ impl Extension for PermissionSystem {
                 let preset=match runtime.get_flag(maho_ext_api::PERMISSION_PRESET_FLAG){
                     Some(FlagValue::String(value))=>cli::parse_permission_preset_flag(&value).map(Some).ok_or_else(||format!("Invalid --permission-preset \"{value}\". Expected one of: guarded, full-access, workspace, accept-edits, auto, read-only, ask.")),_=>Ok(None),
                 };
-                let resolved=match preset.and_then(|preset|settings::resolve_permission_config(&manager,&flag.rules,&home,preset).map_err(|error|error.to_string())){
+                // senpi#6556: a settings file that does not load fails closed instead of dropping its rules.
+                let resolved=match preset.and_then(|preset|settings_load_guard::assert_permission_settings_loaded(&manager).map(|()|preset)).and_then(|preset|settings::resolve_permission_config(&manager,&flag.rules,&home,preset,project_trusted).map_err(|error|error.to_string())){
                     Ok(resolved)=>resolved,
                     Err(reason)=>{
                         // SAFETY-DIVERGENCE(permission-system/index.ts): upstream rethrows the failure for the runner's error listener, which the mhc TUI does not bind; mhc reports it as an error notice or a diagnostic line and returns, still refusing every call.
@@ -291,14 +295,16 @@ impl Extension for PermissionSystem {
                         return Ok(EventResult::None);
                     }
                 };
-                let preset_bound=resolved.preset==types::PermissionPresetName::Auto;let rules=resolved.rules;
+                let settings::ResolvedPermissionConfig{rules,preset,narrow_only,notice}=resolved;
+                cli::report_problems(ctx.has_ui,&|line|ctx.ui.notify(line,NotificationType::Warning),&maho_ext_api::diagnostic,&notice.into_iter().collect::<Vec<_>>());
+                let preset_bound=preset==types::PermissionPresetName::Auto;
                 let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
-                let disabled=config::disabled(&active,&rules);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
+                let disabled=config::disabled_narrowed(&active,&rules,&narrow_only);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
                 let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
-                *lock_state(&state)=PolicySlot{policy:Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd),registry,preset_bound,initial_approved}),setup_error:None};
+                *lock_state(&state)=PolicySlot{policy:Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd).with_narrow_only(narrow_only),registry,preset_bound,initial_approved}),setup_error:None};
                 let previous=retirement.lock().expect("dispatch retirement lock").replace(dispatch::register_dispatch_authorizer(&ctx.session_manager,authorizer));
                 if let Some(previous)=previous{previous.retire();}
                 Ok(EventResult::None)
