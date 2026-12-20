@@ -255,7 +255,7 @@ pub async fn run(
         .clone()
         .or_else(|| session.with_settings_manager(|settings| settings.get_string("tuiMode")))
         .as_deref()
-        == Some("fullscreen");
+        != Some("regular");
     let document_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let dock_lines = Rc::new(RefCell::new(Vec::<String>::new()));
     let rendered = Rc::new(RefCell::new(RenderedMode(Vec::new())));
@@ -399,6 +399,7 @@ pub async fn run(
                         content_changed = true;
                     }
                 } else {
+                    screen.base_mut().clear_staged_raw_tail();
                     let lines = mode.render(usize::from(terminal.columns()));
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0 != lines {
@@ -695,7 +696,8 @@ pub async fn run(
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0[doc_len..] != dock[..] {
                             rendered.0.truncate(doc_len);
-                            rendered.0.extend(dock);
+                            rendered.0.extend(dock.iter().cloned());
+                            screen.base_mut().stage_raw_tail_update(doc_len, dock);
                             content_changed = true;
                         }
                     } else if fullscreen {
@@ -703,6 +705,7 @@ pub async fn run(
                         if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                         if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                     } else {
+                        screen.base_mut().clear_staged_raw_tail();
                         let lines = mode.render(width);
                         let mut rendered = rendered.borrow_mut();
                         if rendered.0 != lines { rendered.0 = lines; content_changed = true; }
@@ -712,6 +715,7 @@ pub async fn run(
                     if *document_lines.borrow() != document { *document_lines.borrow_mut() = document; content_changed = true; }
                     if *dock_lines.borrow() != dock { *dock_lines.borrow_mut() = dock; content_changed = true; }
                 } else {
+                    screen.base_mut().clear_staged_raw_tail();
                     let lines = mode.render(width);
                     let mut rendered = rendered.borrow_mut();
                     if rendered.0 != lines { rendered.0 = lines; content_changed = true; }

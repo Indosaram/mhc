@@ -51,9 +51,7 @@ impl InteractiveTui {
             }
             Self::Fullscreen(tui) => tui.do_render(terminal),
         }
-        let bytes = crate::components::tool_execution_cache::line_array_bytes(
-            &self.base().state.borrow().previous_lines,
-        );
+        let bytes = self.base().previous_lines_utf16_bytes();
         *FRAME_LINE_BYTES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);

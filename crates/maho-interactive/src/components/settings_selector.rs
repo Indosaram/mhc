@@ -368,7 +368,7 @@ impl Default for SettingsConfig {
             default_project_trust: DefaultProjectTrust::Ask,
             clear_on_shrink: true,
             show_terminal_progress: false,
-            tui_mode: TuiMode::Regular,
+            tui_mode: TuiMode::Fullscreen,
             fullscreen_exit_output: FullscreenExitOutput::Transcript,
             fullscreen_scrollbar: "auto".to_owned(),
             fullscreen_copy_on_select: true,
