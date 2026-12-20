@@ -150,13 +150,15 @@ fn disclaim_children_for_tcc(command: &mut Command) {
             let _ = posix_spawnattr_destroy(&mut *attr);
             return;
         }
-        let ptr = Box::into_raw(attr);
+        // `pre_exec` needs a `Send + Sync` closure, which a raw pointer is not; the address crosses
+        // as an integer and is turned back into the box only in the child.
+        let addr = Box::into_raw(attr) as usize;
         // SAFETY: pre_exec runs in the child after fork, before exec; it only destroys the attr
         // the parent allocated above and always returns Ok so the spawn proceeds. The box is
         // reclaimed and destroyed exactly once, in the child, after the spawn consumed it.
         #[allow(unsafe_code)]
         command.pre_exec(move || {
-            let mut attr = Box::from_raw(ptr);
+            let mut attr = Box::from_raw(addr as *mut PosixSpawnAttr);
             let _ = posix_spawnattr_destroy(&mut *attr);
             Ok(())
         });
