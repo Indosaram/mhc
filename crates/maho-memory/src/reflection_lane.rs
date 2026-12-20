@@ -42,9 +42,15 @@ pub const MAX_PAYLOAD_CHARS: usize = 60_000;
 const BRANCH_PREFIX: &str = "memory-run/";
 const SCHEDULER_WAIT: Duration = Duration::from_secs(5);
 /// The only tools a reflection or dream child gets (omo #16172): it inspects the conversations and
-/// the memory tree (read/grep/find/ls) and edits or creates files (edit/write). There is no shell, so
-/// it can run no git, CLI or script; the lane commits its edits.
-pub const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write";
+/// the memory tree (read/grep/find/ls) and edits or creates files (edit/write, or apply_patch, which
+/// the GPT apply-patch extension puts in their place for an OpenAI GPT model; without it on the list
+/// such a child is left with no tool that writes). There is no shell, so it can run no git, CLI or
+/// script; the lane commits its edits.
+pub const REFLECTION_CHILD_TOOLS: &str = "read,grep,find,ls,edit,write,apply_patch";
+/// The thinking level of a reflection or dream child unless `memory.reflection.thinking` names one:
+/// it summarises conversations into notes, and the session's own level (often `max`) multiplied the
+/// cost of every run.
+const DEFAULT_CHILD_THINKING: &str = "low";
 /// The discovery a reflection or dream child switches off: it works from the files it is given, so
 /// the person's skills, prompt templates and context files (`AGENTS.md`) have no place in it
 /// (oh-my-openagent `spawn-payload.ts`). User extensions go too, unless its model needs one
@@ -982,7 +988,7 @@ pub fn remove_orphan_runs(store: &MemoryStore) -> Result<Vec<String>, String> {
 /// The memory homes a reflection child edits: the directories [`crate::engine::is_content_path`]
 /// accepts, so a change anywhere else fails the run anyway. Neither the worktree root nor its
 /// `.git` link is among them.
-const MEMORY_HOMES: [&str; 6] = [
+pub(crate) const MEMORY_HOMES: [&str; 6] = [
     "system",
     "notes",
     "people",
@@ -1016,12 +1022,15 @@ fn canonical_rule_pattern(path: &Path) -> Result<String, String> {
     rule_pattern(text)
 }
 
-/// The `--permission` rules that let a reflection child do its job under any session mode. They
-/// go after the session's own rules, so they decide wherever they match (the last matching rule
-/// wins); everything else, bash and eval included, keeps the session's decision.
+/// The `--permission` rules that let a reflection child do its job under any session mode and keep
+/// its edits inside its worktree. They go after the session's own rules, so they decide wherever
+/// they match (the last matching rule wins); bash, eval and the rest keep the session's decision.
 ///
-/// The child may read and edit (`edit` covers edit, write, apply_patch and multiedit) the memory
-/// homes of its worktree, and read the conversations file, which lies outside the worktree. `read`
+/// Every edit is denied first, whatever the session allows: a child without an OS sandbox once
+/// patched the parent memory repository by its absolute path, and the leak blocked reflection for
+/// a week. The child may then read and edit (`edit` covers edit, write, apply_patch and multiedit)
+/// the memory homes of its worktree, and read the conversations file, which lies outside the
+/// worktree. `read`
 /// and `edit` are matched against the path as the model wrote it, not the resolved path, so each
 /// home is allowed relative (`notes/*`, `./notes/*`) and under the worktree's canonical absolute
 /// path. A wildcard matches `/` and `..` too, so the spellings with `..` under a home, which could
@@ -1050,7 +1059,7 @@ fn worktree_permission_rules(worktree: &Path, conversations: &Path) -> Result<St
             homes.push(format!(".{separator}{home}{separator}"));
         }
     }
-    let mut rules = Vec::new();
+    let mut rules = vec!["edit=deny".to_owned()];
     for file in &files {
         rules.push(format!("read:{file}=allow"));
         rules.push(format!("external_directory:{file}=allow"));
@@ -1077,6 +1086,21 @@ fn remove_emptied_files(store: &MemoryStore, worktree: &Path) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// The dirty paths that held a run back, the first few by name.
+fn dirty_detail(paths: &[String]) -> String {
+    const NAMED: usize = 3;
+    let named = paths
+        .iter()
+        .take(NAMED)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match paths.len().saturating_sub(NAMED) {
+        0 => format!("uncommitted memory edits: {named}"),
+        more => format!("uncommitted memory edits: {named} and {more} more"),
+    }
 }
 
 fn changed_paths(store: &MemoryStore, worktree: &Path) -> Result<BTreeSet<String>, String> {
@@ -1199,6 +1223,30 @@ fn execute(
     sandbox: &dyn crate::sandbox::SandboxHost,
 ) -> Executed {
     let failed = |files_changed| Executed::new(ReflectionOutcome::Failed, files_changed);
+    // The merge refuses a dirty repository after the model has run, so a leak that nothing commits
+    // would discard every run; settle it before the child costs a model call.
+    match crate::dirty_recovery::settle_parent(store, std::time::SystemTime::now()) {
+        Ok(crate::dirty_recovery::ParentState::Clean) => {}
+        Ok(crate::dirty_recovery::ParentState::Recovered { paths }) => {
+            crate::engine::warn(&format!(
+                "memory reflection {}: committed leaked memory edits: {}",
+                run.run_id,
+                paths.join(", ")
+            ));
+        }
+        Ok(crate::dirty_recovery::ParentState::Dirty { paths }) => {
+            return Executed {
+                detail: Some(dirty_detail(&paths)),
+                ..Executed::new(ReflectionOutcome::ParentDirty, 0)
+            };
+        }
+        Err(error) => {
+            return Executed {
+                detail: Some(error),
+                ..failed(0)
+            };
+        }
+    }
     let trigger = trigger_name(run.request.trigger);
     let branch = format!("{BRANCH_PREFIX}{}", run.run_id);
     let worktree = store.paths.worktrees.join(&run.run_id);
@@ -1233,6 +1281,10 @@ fn execute(
         "text".to_owned(),
         "--tools".to_owned(),
         REFLECTION_CHILD_TOOLS.to_owned(),
+        "--thinking".to_owned(),
+        config
+            .text("/reflection/thinking")
+            .unwrap_or_else(|| DEFAULT_CHILD_THINKING.to_owned()),
     ];
     if !needs_extensions(model) {
         args.push("--no-extensions".to_owned());
@@ -2060,10 +2112,63 @@ mod tests {
         );
     }
 
+    /// A dirty memory repository is settled before the child launches: an edit someone may still be
+    /// making holds the run back without a model call, and a stale leaked edit is committed and the
+    /// run goes ahead.
+    #[test]
+    fn a_dirty_repository_is_settled_before_the_child_launches() {
+        for (stale, launched, outcome) in [
+            (false, 0, ReflectionOutcome::ParentDirty),
+            (true, 1, ReflectionOutcome::NoChanges),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = store(dir.path());
+            let config = sandbox_config("off");
+            let leak = store.paths.repo.join("notes/leak.md");
+            std::fs::create_dir_all(leak.parent().expect("parent")).expect("dir");
+            std::fs::write(&leak, "---\ndescription: a leaked note\n---\nLeaked.\n").expect("leak");
+            if stale {
+                let old = std::time::SystemTime::now()
+                    - crate::dirty_recovery::RECOVERY_AGE
+                    - Duration::from_secs(60);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&leak)
+                    .and_then(|file| file.set_modified(old))
+                    .expect("age the leak");
+            }
+            request_reflection(
+                &store,
+                &config,
+                "s1",
+                &entries(),
+                None,
+                &RunSelection::default(),
+            )
+            .expect("reserve");
+            let child = Recording::new(Vec::new());
+            let reports = run_with(&store, &config, &child, false);
+            assert_eq!(child.launches().len(), launched, "stale {stale}");
+            assert_eq!(
+                reports
+                    .iter()
+                    .map(|report| report.outcome)
+                    .collect::<Vec<_>>(),
+                [outcome],
+                "stale {stale}"
+            );
+            let clean = store
+                .status_in(&store.paths.repo, &[])
+                .expect("status")
+                .is_empty();
+            assert_eq!(clean, stale, "stale {stale}");
+        }
+    }
+
     /// The reflection child of a read-only session gets the session's preset, then a single
     /// `--permission` value: the session's rules, then the worktree rules, which therefore decide
-    /// where they match. The last allow among them is an edit allow for the worktree, and only the
-    /// denies of `..` spellings follow it.
+    /// where they match. They open with a deny of every edit, the last allow among them is an edit
+    /// allow for the worktree, and only the denies of `..` spellings follow it.
     #[test]
     fn the_worktree_rules_follow_the_session_rules_in_one_permission_value() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2094,6 +2199,7 @@ mod tests {
             ]
         );
         let entries: Vec<&str> = value.split(',').collect();
+        assert_eq!(entries[1], "edit=deny", "{value}");
         let root = canonical_rule_pattern(&worktree).expect("root");
         let allow = format!("edit:{root}{MAIN_SEPARATOR}notes{MAIN_SEPARATOR}*=allow");
         assert!(entries[1..].contains(&allow.as_str()), "{value}");
@@ -2111,9 +2217,9 @@ mod tests {
     }
 
     /// Against the real permission evaluation, under a read-only session and under plan rules: the
-    /// worktree rules let the child edit and read the memory homes of its worktree and read its
-    /// conversations file, every other edit, bash and eval keeps the session's decision, and a
-    /// spelling with `..` under a home is denied.
+    /// worktree rules let the child edit (apply_patch included) and read the memory homes of its
+    /// worktree and read its conversations file, deny every other edit, leave bash and eval to the
+    /// session's decision, and deny a spelling with `..` under a home.
     #[cfg(unix)]
     #[test]
     fn the_worktree_rules_open_the_worktree_and_nothing_else() {
@@ -2210,8 +2316,21 @@ mod tests {
             for path in &outside {
                 let call = serde_json::json!({"path": path, "content": "x"});
                 assert_eq!(decide(&parent, "write", &call), refused, "{path}");
-                assert_eq!(decide(&child, "write", &call), refused, "{path}");
+                assert_eq!(decide(&child, "write", &call), Action::Deny, "{path}");
             }
+            let patch = |path: &str| serde_json::json!({"input": format!("*** Begin Patch\n*** Add File: {path}\n+x\n*** End Patch\n")});
+            assert_eq!(
+                decide(&child, "apply_patch", &patch("notes/testing.md")),
+                Action::Allow
+            );
+            assert_eq!(
+                decide(
+                    &child,
+                    "apply_patch",
+                    &patch(&elsewhere.display().to_string())
+                ),
+                Action::Deny
+            );
             for path in &escapes {
                 let call = serde_json::json!({"path": path, "content": "x"});
                 assert_eq!(decide(&child, "write", &call), Action::Deny, "{path}");
@@ -2884,7 +3003,7 @@ mod tests {
             .position(|arg| arg == "--tools")
             .and_then(|at| args.get(at + 1))
             .expect("a --tools allowlist");
-        assert_eq!(tools, "read,grep,find,ls,edit,write");
+        assert_eq!(tools, "read,grep,find,ls,edit,write,apply_patch");
         assert!(
             !args.iter().any(|arg| arg == "--fork" || arg == "--session"),
             "{args:?}"
@@ -2927,10 +3046,17 @@ mod tests {
             assert_eq!(launches.len(), 1, "{model:?}");
             let run_dir = launches[0].log.parent().expect("run directory");
             let in_run = |name: &str| run_dir.join(name).to_string_lossy().into_owned();
-            let mut expected: Vec<String> =
-                ["-p", "--mode", "text", "--tools", REFLECTION_CHILD_TOOLS]
-                    .map(str::to_owned)
-                    .to_vec();
+            let mut expected: Vec<String> = [
+                "-p",
+                "--mode",
+                "text",
+                "--tools",
+                REFLECTION_CHILD_TOOLS,
+                "--thinking",
+                DEFAULT_CHILD_THINKING,
+            ]
+            .map(str::to_owned)
+            .to_vec();
             if no_extensions {
                 expected.push("--no-extensions".to_owned());
             }

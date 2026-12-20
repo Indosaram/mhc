@@ -29,6 +29,7 @@ pub mod completion_repair;
 pub mod consent;
 pub mod cursor;
 pub mod description_preflight;
+pub mod dirty_recovery;
 pub mod engine;
 pub mod engine_prompt;
 pub mod engine_recall;
