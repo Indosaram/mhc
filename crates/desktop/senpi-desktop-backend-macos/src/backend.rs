@@ -252,6 +252,10 @@ impl Backend for MacosBackend {
     fn take_user_presses(&mut self) -> UserPresses {
         self.user_input.take()
     }
+
+    fn resume_canary(&mut self) {
+        MacosBackend::resume_canary(self);
+    }
 }
 
 fn permission_label(granted: bool) -> String {

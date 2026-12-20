@@ -103,6 +103,11 @@ impl Engine {
         }
     }
 
+    /// Re-arms a failed receipt canary on the session backend after resume.
+    pub fn resume_canary(&self) {
+        self.session.resume_canary();
+    }
+
     /// The installed fake clock, when `SENPI_DESKTOP_FAKE_CLOCK=1` set one.
     pub fn fake_clock(&self) -> Option<&FakeClock> {
         self.fake_clock.as_deref()

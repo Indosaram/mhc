@@ -24,7 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -61,6 +61,8 @@ const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the deskt
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Matches the engine's `HEARTBEAT_INTERVAL_MS` so `host-relay` stays inside the 2 s freshness window.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 /// JSON-RPC code of the engine's `Suspended` error (`-32000 - ordinal 15`).
 const SUSPENDED_CODE: i64 = -32_015;
 
@@ -377,6 +379,7 @@ type Reply = Result<Value, EngineError>;
 
 #[derive(Default)]
 struct Inbox {
+    next_id: u64,
     pending: HashMap<u64, mpsc::Sender<Reply>>,
     /// Latest `StopPathStatus` (from a reply or `stopPath.changed`).
     stop: Option<Value>,
@@ -389,11 +392,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A JSON-RPC client over one engine's stdio.
 pub struct EngineClient {
-    input: Option<Box<dyn Write + Send>>,
+    input: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     inbox: Arc<Mutex<Inbox>>,
-    next_id: u64,
     child: Option<Child>,
     reader: Option<JoinHandle<()>>,
+    heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
+    heartbeat: Option<JoinHandle<()>>,
     /// Disconnects when the reader thread has seen the end of the engine's output.
     output_ended: mpsc::Receiver<()>,
     resume_token: String,
@@ -414,31 +418,61 @@ impl EngineClient {
             })
             .ok();
         Self {
-            input: Some(io.input),
+            input: Arc::new(Mutex::new(Some(io.input))),
             inbox,
-            next_id: 0,
             child: io.child,
             reader,
+            heartbeat_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            heartbeat: None,
             output_ended,
             resume_token: String::new(),
             capabilities: Value::Null,
         }
     }
 
+    /// Starts the periodic `stopPath.heartbeat` loop (waits one interval before the first beat so
+    /// `stopPath.start`'s fresh beat stands first).
+    fn start_heartbeat(&mut self) {
+        self.start_heartbeat_every(HEARTBEAT_INTERVAL);
+    }
+
+    fn start_heartbeat_every(&mut self, interval: Duration) {
+        if self.heartbeat.is_some() {
+            return;
+        }
+        let input = Arc::clone(&self.input);
+        let inbox = Arc::clone(&self.inbox);
+        let stop = Arc::clone(&self.heartbeat_stop);
+        self.heartbeat = std::thread::Builder::new()
+            .name("computer-engine-heartbeat".into())
+            .spawn(move || heartbeat_loop(&input, &inbox, &stop, interval))
+            .ok();
+    }
+
+    fn stop_heartbeat(&mut self) {
+        let (stopped, wake) = &*self.heartbeat_stop;
+        *lock(stopped) = true;
+        wake.notify_all();
+        if let Some(heartbeat) = self.heartbeat.take() {
+            let _ = heartbeat.join();
+        }
+    }
+
     /// Sends one request and waits for its reply.
     pub fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Reply {
-        self.next_id += 1;
-        let id = self.next_id;
-        let (sender, receiver) = mpsc::channel();
-        {
+        let (id, receiver) = {
             let mut inbox = lock(&self.inbox);
             if inbox.closed {
                 return Err(EngineError::gone());
             }
+            inbox.next_id += 1;
+            let id = inbox.next_id;
+            let (sender, receiver) = mpsc::channel();
             inbox.pending.insert(id, sender);
-        }
+            (id, receiver)
+        };
         let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.write_line(&request) {
+        if let Err(error) = write_line_to(&self.input, &request) {
             lock(&self.inbox).pending.remove(&id);
             return Err(EngineError::message(format!(
                 "cannot write to the desktop engine: {error}"
@@ -449,7 +483,7 @@ impl EngineClient {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 lock(&self.inbox).pending.remove(&id);
                 let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
-                let _ = self.write_line(&cancel);
+                let _ = write_line_to(&self.input, &cancel);
                 Err(EngineError::message(format!(
                     "{method} timed out after {:.0}s",
                     timeout.as_secs_f64()
@@ -457,16 +491,6 @@ impl EngineClient {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::gone()),
         }
-    }
-
-    fn write_line(&mut self, message: &Value) -> std::io::Result<()> {
-        let input = self.input.as_mut().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "engine input closed")
-        })?;
-        let mut line = message.to_string();
-        line.push('\n');
-        input.write_all(line.as_bytes())?;
-        input.flush()
     }
 
     fn set_stop(&self, status: Value) {
@@ -485,6 +509,7 @@ impl EngineClient {
 
     /// Closes the session, ends the engine and reports how it exited.
     pub fn shutdown(mut self) -> Option<String> {
+        self.stop_heartbeat();
         if !self.exited() {
             let _ = self.call("session.close", json!({}), CLOSE_TIMEOUT);
         }
@@ -492,8 +517,9 @@ impl EngineClient {
     }
 
     fn finish(&mut self) -> Option<String> {
+        self.stop_heartbeat();
         // End of input makes a stdio engine exit.
-        self.input = None;
+        lock(&self.input).take();
         let exit = self.child.take().map(|child| {
             let ended = self.reader.is_some() && output_ends(&self.output_ended);
             reap(child, ended)
@@ -508,6 +534,54 @@ impl EngineClient {
 impl Drop for EngineClient {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+fn write_line_to(
+    input: &Mutex<Option<Box<dyn Write + Send>>>,
+    message: &Value,
+) -> std::io::Result<()> {
+    let mut guard = lock(input);
+    let writer = guard.as_mut().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "engine input closed")
+    })?;
+    let mut line = message.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes())?;
+    writer.flush()
+}
+
+fn heartbeat_loop(
+    input: &Mutex<Option<Box<dyn Write + Send>>>,
+    inbox: &Mutex<Inbox>,
+    stop: &(Mutex<bool>, Condvar),
+    interval: Duration,
+) {
+    let (stopped, wake) = stop;
+    let mut guard = lock(stopped);
+    loop {
+        let (next, _) = wake
+            .wait_timeout_while(guard, interval, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        guard = next;
+        if *guard {
+            return;
+        }
+        drop(guard);
+        let id = {
+            let mut inbox = lock(inbox);
+            if inbox.closed {
+                return;
+            }
+            inbox.next_id += 1;
+            inbox.next_id
+        };
+        let beat =
+            json!({"jsonrpc": "2.0", "id": id, "method": "stopPath.heartbeat", "params": {}});
+        if write_line_to(input, &beat).is_err() {
+            return;
+        }
+        guard = lock(stopped);
     }
 }
 
@@ -730,16 +804,39 @@ impl NativeDesktop {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_owned();
+        let stop_status = self.engine.as_ref().and_then(EngineClient::stop_status);
+        let stop_kind = stop_status
+            .as_ref()
+            .and_then(|status| status.get("stopPath"))
+            .and_then(Value::as_str);
+        let stop_detail = stop_status.as_ref().and_then(optional_reason);
+        let stop_degraded = matches!(stop_kind, Some(kind) if kind != "global")
+            || (stop_detail.is_some() && !stop_status.as_ref().is_some_and(is_suspended));
         let mut text = format!(
             "Computer use is on (engine backend: {backend}). Press {} at any moment to stop computer input; only you can lift the stop, with /computer resume.",
             self.chord()
         );
+        if stop_degraded {
+            let kind = stop_kind.unwrap_or("none");
+            match stop_detail {
+                Some(reason) => text.push_str(&format!(
+                    "\nWarning: stop path is {kind} ({reason}); the global stop chord is not active."
+                )),
+                None => text.push_str(&format!(
+                    "\nWarning: stop path is {kind}; the global stop chord is not active."
+                )),
+            }
+        }
         if let Some(reason) = &self.user_stop {
             text.push_str(&format!(
                 "\nInput is still stopped ({reason}); run /computer resume to allow it."
             ));
         }
-        CommandReply::Info(text)
+        if stop_degraded {
+            CommandReply::Warning(text)
+        } else {
+            CommandReply::Info(text)
+        }
     }
 
     fn turn_off(&mut self) -> CommandReply {
@@ -875,8 +972,14 @@ impl NativeDesktop {
             .and_then(|status| status.get("stopPath"))
             .and_then(Value::as_str)
             .unwrap_or("none");
+        let reason_suffix = status
+            .as_ref()
+            .and_then(optional_reason)
+            .filter(|_| !status.as_ref().is_some_and(is_suspended))
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default();
         lines.push(format!(
-            "Stop path: {kind}{}; stop chord {}",
+            "Stop path: {kind}{reason_suffix}{}; stop chord {}",
             if self.engine.is_none() {
                 " (engine not running)"
             } else {
@@ -1274,11 +1377,15 @@ fn is_suspended(status: &Value) -> bool {
     status.get("suspended").and_then(Value::as_bool) == Some(true)
 }
 
-fn stop_reason(status: &Value) -> String {
+fn optional_reason(status: &Value) -> Option<&str> {
     status
         .get("reason")
         .and_then(Value::as_str)
         .filter(|reason| !reason.is_empty())
+}
+
+fn stop_reason(status: &Value) -> String {
+    optional_reason(status)
         .unwrap_or("stopped by the user")
         .to_owned()
 }
@@ -1307,6 +1414,7 @@ fn open_session(
         REQUEST_TIMEOUT,
     )?;
     engine.set_stop(status);
+    engine.start_heartbeat();
     Ok(())
 }
 

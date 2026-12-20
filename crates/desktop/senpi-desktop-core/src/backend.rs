@@ -195,6 +195,10 @@ pub trait Backend: Send {
     fn take_user_presses(&mut self) -> UserPresses {
         UserPresses::default()
     }
+
+    /// Re-arms a failed receipt canary on `/computer resume`. Backends
+    /// without a canary keep this no-op.
+    fn resume_canary(&mut self) {}
 }
 
 /// The native window that owns an accessibility element.

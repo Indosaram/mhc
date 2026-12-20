@@ -103,6 +103,9 @@ impl Engine {
             Method::StopPathResume => {
                 let token = parse::<StopPathResumeParams>(params)?.token;
                 let resumed = self.stop_paths().resume(&token).map_err(Failure::Engine);
+                if resumed.is_ok() {
+                    self.resume_canary();
+                }
                 Ok(self.stop_path_changed(resumed.and_then(to_result)))
             }
             Method::ClipboardRead => {
