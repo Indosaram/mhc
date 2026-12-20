@@ -28,10 +28,6 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "user"] }
 
-# std reports no volume serial number or file index on stable, so Windows compares identity files through handles.
-[target.'cfg(windows)'.dependencies]
-same-file = "=1.0.6"
-
 [lints]
 workspace = true
 

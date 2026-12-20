@@ -5,7 +5,6 @@ use ignore::types::TypesBuilder;
 use ignore::{WalkBuilder, WalkState};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -108,115 +107,6 @@ pub(crate) fn order_candidates(files: &mut Vec<Candidate>) {
     // alias, regardless of root order or visitor completion order.
     let mut seen = HashSet::new();
     files.retain(|file| seen.insert(file.path.clone()));
-}
-
-// What a path or an open descriptor names, whatever the name: device and inode on Unix, the handle's volume serial
-// number and file index (through `same_file`) on Windows, nothing where neither is available.
-#[cfg(unix)]
-type Object = (u64, u64);
-#[cfg(windows)]
-type Object = same_file::Handle;
-#[cfg(not(any(unix, windows)))]
-type Object = std::convert::Infallible;
-
-#[cfg(unix)]
-fn object_at(path: &Path) -> Option<Object> {
-    use std::os::unix::fs::MetadataExt;
-    let info = fs::metadata(path).ok()?;
-    Some((info.dev(), info.ino()))
-}
-
-#[cfg(windows)]
-fn object_at(path: &Path) -> Option<Object> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // No access rights are requested, so a file another process holds open cannot refuse the open.
-    let file = fs::OpenOptions::new().access_mode(0).open(path).ok()?;
-    same_file::Handle::from_file(file).ok()
-}
-
-#[cfg(not(any(unix, windows)))]
-fn object_at(_: &Path) -> Option<Object> {
-    None
-}
-
-/// The object an open descriptor names; `info` is its `fstat`.
-fn object_of(file: &fs::File, info: &fs::Metadata) -> io::Result<Option<Object>> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = file;
-        Ok(Some((info.dev(), info.ino())))
-    }
-    #[cfg(windows)]
-    {
-        let _ = info;
-        same_file::Handle::from_file(file.try_clone()?).map(Some)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (file, info);
-        Ok(None)
-    }
-}
-
-struct Identity {
-    path: PathBuf,
-    object: Option<Object>,
-}
-
-/// The protected identity files of one search, resolved once: each by name and by the object it names, so a candidate
-/// is compared with them without a stat per identity (senpi#7528).
-pub(crate) struct Identities(Vec<Identity>);
-
-impl Identities {
-    pub(crate) fn new(paths: &[String]) -> Self {
-        Self(
-            paths
-                .iter()
-                .map(|path| Identity {
-                    path: PathBuf::from(path),
-                    object: object_at(Path::new(path)),
-                })
-                .collect(),
-        )
-    }
-
-    /// Whether `path` (canonical) is an identity file, by name or, on Unix, by device and inode. Windows compares
-    /// the object only at open: telling aliases apart there costs an open per candidate.
-    pub(crate) fn is_identity(&self, path: &Path) -> bool {
-        if self.0.iter().any(|identity| identity.path.as_path() == path) {
-            return true;
-        }
-        #[cfg(unix)]
-        {
-            // With no identity on disk there is nothing to compare with, so no stat per candidate either.
-            self.has_objects() && object_at(path).is_some_and(|object| self.named_by(&object).is_some())
-        }
-        #[cfg(not(unix))]
-        false
-    }
-
-    /// The identity file an open descriptor is, if any; `info` is its `fstat`. A candidate can become one after the
-    /// walk (a hard link swapped in), so the descriptor that will be read is the one checked. With no identity on disk
-    /// there is nothing to compare with, so the descriptor is not probed: an unguarded search pays nothing per file.
-    pub(crate) fn of_open_file(&self, file: &fs::File, info: &fs::Metadata) -> io::Result<Option<&Path>> {
-        if !self.has_objects() {
-            return Ok(None);
-        }
-        Ok(object_of(file, info)?.and_then(|object| self.named_by(&object)))
-    }
-
-    /// Whether any identity file exists to be told from a candidate by the object it names.
-    fn has_objects(&self) -> bool {
-        self.0.iter().any(|identity| identity.object.is_some())
-    }
-
-    fn named_by(&self, object: &Object) -> Option<&Path> {
-        self.0
-            .iter()
-            .find(|identity| identity.object.as_ref() == Some(object))
-            .map(|identity| identity.path.as_path())
-    }
 }
 
 pub(crate) fn collect(

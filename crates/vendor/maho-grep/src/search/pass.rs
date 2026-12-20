@@ -1,8 +1,9 @@
 use super::read::{search_one, FileResult};
 use super::sink::in_context;
 use crate::cancel::CancelToken;
+use crate::identity::Identities;
 use crate::matcher;
-use crate::walk::{self, Candidate, Identities};
+use crate::walk::{self, Candidate};
 use crate::{GrepError, GrepFileCount, GrepMode, GrepOptions, GrepResult, GrepWarning};
 use rayon::prelude::*;
 use std::time::Instant;

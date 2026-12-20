@@ -9,6 +9,8 @@ autotests = false
 [dependencies]
 base64 = { workspace = true }
 getrandom = "=0.3.4"
+# The one probe for "is this the same file" (device and inode, `same_file` handles on Windows), shared with the search engines.
+maho-grep = { path = "../vendor/maho-grep" }
 maho-pty = { path = "../vendor/maho-pty" }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -21,9 +23,7 @@ vt100 = "=0.16.2"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process"] }
 
-# std reports no volume serial number or file index on stable, so Windows compares identity files through handles.
 [target.'cfg(windows)'.dependencies]
-same-file = "=1.0.6"
 # Windows has no `ps`: info.process reads a process's times, working set and image path through safe Win32 wrappers.
 winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
 

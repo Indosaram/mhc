@@ -179,58 +179,24 @@ async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpErr
     }
 }
 
-/// A file opened for its identity alone: no access rights are requested, so a file another process holds open cannot
-/// refuse the open. The open is bounded by the filesystem answer deadline, like the metadata lookups around it, so a
-/// stalled share cannot hold the caller; `None` is a file that is gone.
-#[cfg(windows)]
-async fn object_handle(path: &Path) -> Result<Option<same_file::Handle>, MachineOpError> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.access_mode(0);
-    let file = match filesystem_answer(options.open(path), "stat", path, None).await {
-        Ok(file) => file,
-        Err(error) if error.code == OpErrorCode::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    same_file::Handle::from_file(file.into_std().await)
-        .map(Some)
-        .map_err(|error| MachineOpError::from_io(&error, Some("stat"), Some(path)))
-}
-
-/// Whether `name` is the very file `canonical` names, `info` being its metadata: the same device and inode where the
-/// platform reports them.
+/// Whether `name` is the very file `canonical` names, `info` being its metadata. The lookup runs on the blocking pool
+/// and is bounded by the filesystem answer deadline, like the metadata lookups around it, so a stalled share cannot hold
+/// the caller; a `name` that is gone is not the file.
 async fn is_same_object(
     canonical: &Path,
     info: &std::fs::Metadata,
     name: &Path,
 ) -> Result<bool, MachineOpError> {
-    let Some(identity) = metadata(name).await? else {
-        return Ok(false);
+    let (canonical, info, probe) = (canonical.to_path_buf(), info.clone(), name.to_path_buf());
+    let lookup = async move {
+        tokio::task::spawn_blocking(move || maho_grep::same_object(&canonical, &info, &probe))
+            .await
+            .unwrap_or_else(|join_error| Err(std::io::Error::other(join_error)))
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let _ = canonical;
-        Ok((identity.dev(), identity.ino()) == (info.dev(), info.ino()))
-    }
-    #[cfg(windows)]
-    {
-        // std reports no volume serial number or file index on stable, so the two files are compared as handles
-        // (`same_file`) opened by path. Hard links are the same size, which spares the opens for every other file.
-        if !info.is_file() || !identity.is_file() || info.len() != identity.len() {
-            return Ok(false);
-        }
-        let Some(target) = object_handle(canonical).await? else {
-            return Ok(false);
-        };
-        let Some(other) = object_handle(name).await? else {
-            return Ok(false);
-        };
-        Ok(target == other)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (canonical, info, identity);
-        Ok(false)
+    match filesystem_answer(lookup, "stat", name, None).await {
+        Ok(same) => Ok(same),
+        Err(error) if error.code == OpErrorCode::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

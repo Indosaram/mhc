@@ -1,10 +1,12 @@
 mod cancel;
+mod identity;
 mod matcher;
 mod options;
 mod search;
 mod walk;
 
 pub use cancel::CancelToken;
+pub use identity::{same_object, Identities};
 pub use options::{
     GrepCounts, GrepError, GrepFileCount, GrepMatch, GrepMode, GrepOptions, GrepResult, GrepWarning,
 };

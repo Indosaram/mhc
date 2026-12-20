@@ -1,6 +1,7 @@
 use super::sink::search_reader;
 use crate::cancel::{CancelToken, Checkpoint};
-use crate::walk::{Candidate, Identities};
+use crate::identity::Identities;
+use crate::walk::Candidate;
 use crate::{GrepMatch, GrepOptions, GrepWarning};
 use grep_regex::RegexMatcher;
 use std::fs::File;
