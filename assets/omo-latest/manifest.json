@@ -78,8 +78,8 @@
     "adversarial-plan": [
       {
         "path": "CLEANROOM.md",
-        "bytes": 2505,
-        "sha256": "3104af0546388dbae03f92a3b04104b0b8880c8b2003ca02ac3d409a9314d261",
+        "bytes": 2501,
+        "sha256": "81de30bd54e9fdf59fc616b6544141f59cfb0539d8df8b45c123a3bbf68042f5",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/adversarial-plan/CLEANROOM.md"
       },
       {
@@ -90,14 +90,14 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 11947,
-        "sha256": "f53842754df2805c07b7809ecb8852e59e885b5f527ef36187714720b7b14e61",
+        "bytes": 11939,
+        "sha256": "311f970f3303b99cba3a91623ee471cce51d04b9472ba0076d4f16297da8d621",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/adversarial-plan/SKILL.md"
       },
       {
         "path": "tests/static-check.mjs",
-        "bytes": 2492,
-        "sha256": "67d7f7c8e6e9b56cabb338677ad558dc60c9c0468343fe5cb147a47fafeb58cb",
+        "bytes": 2488,
+        "sha256": "6fd26413b063db0ea9c5a6f63c8b0491644146ca73abb8cb5288cd244b97f485",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/adversarial-plan/tests/static-check.mjs"
       }
     ],
@@ -576,8 +576,8 @@
       },
       {
         "path": "references/methodology/02-investigate.md",
-        "bytes": 9594,
-        "sha256": "ee8a3c7c13ccf1ad84e190eb4e468eea2d1cbde6f03081c4bf41eccb193cae71",
+        "bytes": 9574,
+        "sha256": "fe325490d7ed671ad9627013732dc2389dca811d80ffa43a131f8fa787a854df",
         "source": "lazycodex@75b01747:plugins/omo/skills/debugging/references/methodology/02-investigate.md (MIT)"
       },
       {
@@ -2902,22 +2902,22 @@
     "refactor": [
       {
         "path": "CLEANROOM.md",
-        "bytes": 1939,
-        "sha256": "fbb02e002b18c46cb8e51dc091702de5a267f16955527cafbbe9ac89e3b37db2",
+        "bytes": 1992,
+        "sha256": "7cef8545aeefc7eba42c617486bdb9caf29fd1fc0e655f0f653808ceaa4af7b2",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/refactor/CLEANROOM.md"
       },
       {
         "path": "SKILL.md",
-        "bytes": 25568,
-        "sha256": "c6310162e0e64af080901e7b5fa2e6f512d202a2137d8be5f9c29ca99d515083",
+        "bytes": 25543,
+        "sha256": "45f20078ddf0870123c740a3b71b97bf3104089097848da1e48cbe3ef514cbe8",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/refactor/SKILL.md"
       }
     ],
     "remove-ai-slops": [
       {
         "path": "SKILL.md",
-        "bytes": 21487,
-        "sha256": "2b767f132fbfcc40ee4c8305c5eed4a44b63b1c76076a0fb5c49ea3d760401aa",
+        "bytes": 21467,
+        "sha256": "3e734501d6ca984e4615996d0dd43f93c0bb456f793cc7a4f450701ab5de9e46",
         "source": "lazycodex@75b01747:plugins/omo/skills/remove-ai-slops/SKILL.md (MIT)"
       }
     ],
@@ -3222,8 +3222,8 @@
     "ultrawork": [
       {
         "path": "SKILL.md",
-        "bytes": 15160,
-        "sha256": "2bb3c8fb12b1cbe5b13af132ba04e3112ad5e677608f015ea9431f803270f03e",
+        "bytes": 15599,
+        "sha256": "2daf1716ea3b7be51ce74af66bbbb21f68bc924da0650521e7975fd962fbccaa",
         "source": "mhc MIT contract/core.md (todo 15); skill metadata based on lazycodex@75b01747, adapted for O06"
       },
       {
@@ -3240,8 +3240,8 @@
       },
       {
         "path": "references/gpt.md",
-        "bytes": 2243,
-        "sha256": "0fefc08727f3378a1e23dd918a691fb840dcdcb6b58b51c4704952219292395e",
+        "bytes": 2425,
+        "sha256": "dc5cb3568824a9151143ac6fa82ec357d01474b36fcd0b48ae7d3e2947eeef50",
         "source": "mhc-authored (MIT): independent whole directive based on the local ultrawork contract (O06)"
       },
       {
@@ -3266,16 +3266,16 @@
     "ulw-execute": [
       {
         "path": "SKILL.md",
-        "bytes": 27135,
-        "sha256": "4f3c40a7fdb25b06182f05b646ef7fd18774b627c60d7de51d6680c44390ae33",
+        "bytes": 26950,
+        "sha256": "5d66dc71cbd9fc57a4341c9b9b134e5396126a25d2f4f5cb365f1cbf192cbd1a",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-execute/SKILL.md (MIT)"
       }
     ],
     "ulw-loop": [
       {
         "path": "SKILL.md",
-        "bytes": 8864,
-        "sha256": "873b3f0cba75ec8aad9d6c2c3df6481ebb6e7122abd6f8b8835f583c3ff1000d",
+        "bytes": 8847,
+        "sha256": "4030e2d22b2678c4351e7f556c3c8a5b91e6a10c88dc94e963bcb7be637176f2",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-loop/SKILL.md (MIT)"
       },
       {
@@ -3286,8 +3286,8 @@
       },
       {
         "path": "references/full-workflow.md",
-        "bytes": 34736,
-        "sha256": "d0a10c463b3d844f793e3309b837a9eb76fd869113a235bb0c05655a1feb3246",
+        "bytes": 34689,
+        "sha256": "c1286bb37abcfd1a5e0eedbd5ca608349be101132827d597900207726ae3fc5d",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-loop/references/full-workflow.md (MIT)"
       }
     ],
@@ -3300,8 +3300,8 @@
       },
       {
         "path": "references/full-workflow.md",
-        "bytes": 31167,
-        "sha256": "7907018594798409b0d0463e68788c13eeb623a30f1a1d204c8758827f4aac01",
+        "bytes": 30960,
+        "sha256": "20041f6b7d91d85f184a41a251fccd9c80c96c91ecc8e3aed2324fcacf20c2da",
         "source": "lazycodex@75b01747:plugins/omo/skills/ulw-plan/references/full-workflow.md (MIT)"
       },
       {
@@ -3344,14 +3344,14 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25617,
-        "sha256": "2e4fe54b7ac10360dedad1d45bb0676b31f500639657a3b91a5a820c42c2a066",
+        "bytes": 25609,
+        "sha256": "647d1fe24877aae4392c7ee2f6d9ef9b9e8603bfb2745855ade0f7fd735b890f",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/SKILL.md (MIT), mhc-adapted"
       },
       {
         "path": "references/deliverable-phase.md",
-        "bytes": 71284,
-        "sha256": "0564f0b9f9bb4d0f20e8add20b1b1590155d328038eb2b7783603ad75b865ba5",
+        "bytes": 71280,
+        "sha256": "e2eb81a3aabc1f521c3713b375432b92a2da017a3e3992bd31b5516fec63ddec",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/deliverable-phase.md (MIT)"
       },
       {
@@ -3410,14 +3410,14 @@
       },
       {
         "path": "references/research-collection.md",
-        "bytes": 15233,
-        "sha256": "521ea7792d26ceb3e4e63ec1d8904aed2a8fd8dc65b990e609cb85882896bca0",
+        "bytes": 15229,
+        "sha256": "5870c24cdee350b95bd77fb8a4c11f34421c7feb3af72e264173e9b322e1f516",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/research-collection.md (MIT), mhc-adapted"
       },
       {
         "path": "references/research-delivery.md",
-        "bytes": 15660,
-        "sha256": "90205b52853262e9e1aa810f05b859a5185f3295132644cc7969e7a154a5dbba",
+        "bytes": 15656,
+        "sha256": "26a35fa92e5910136c5a90d46923de782349d9da8419e778c5990ea5c7897e4d",
         "source": "lazycodex@e809c369:plugins/omo/skills/ulw-research/references/research-delivery.md (MIT), mhc-adapted"
       },
       {
