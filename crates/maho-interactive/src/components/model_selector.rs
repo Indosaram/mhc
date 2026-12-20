@@ -20,14 +20,12 @@ use maho_tui::keybindings::KeybindingsManager;
 use maho_tui::tui::{Component, Focusable};
 use std::sync::Arc;
 
-use super::favorite_model_ids::{
-    FavoriteModelIds, get_model_full_id, is_favorite_model, toggle_favorite_model,
-};
+use super::favorite_model_ids::{FavoriteModelIds, is_favorite_model, toggle_favorite_model};
 use super::keybinding_hints::key_hint;
 use super::theme_selector::dynamic_border;
 use crate::model_catalog_refresh::refresh_model_catalogs;
 use crate::model_search::ModelSearchItem;
-use crate::model_search_rank::rank_model_search_items;
+use crate::model_search_rank::{PreparedModelSearchItem, rank_prepared_model_search_indices};
 use crate::theme::theme::{Theme, ThemeColor};
 
 /// senpi's `Model` identity used for equality and display: `modelsAreEqual` compares id+provider.
@@ -138,6 +136,8 @@ pub struct ModelSelectorComponent {
     runtime_key: u64,
     /// Search rows for `active_models`, rebuilt only when that vec changes.
     search_items: Vec<ModelSearchItem>,
+    search_fields: Vec<PreparedModelSearchItem>,
+    active_is_favorite: Vec<bool>,
     focused: bool,
     closed: bool,
     on_select: Box<dyn FnMut(&ModelEntry)>,
@@ -193,6 +193,8 @@ impl ModelSelectorComponent {
             terminal_rows,
             runtime_key,
             search_items: Vec::new(),
+            search_fields: Vec::new(),
+            active_is_favorite: Vec::new(),
             focused: false,
             closed: false,
             on_select,
@@ -433,6 +435,16 @@ impl ModelSelectorComponent {
             .iter()
             .map(ModelItem::as_search_item)
             .collect();
+        self.search_fields = self
+            .search_items
+            .iter()
+            .map(PreparedModelSearchItem::from_model)
+            .collect();
+        self.active_is_favorite = self
+            .active_models
+            .iter()
+            .map(|item| is_favorite_model(&self.favorite_ids_at_open, &item.full_id))
+            .collect();
     }
 
     fn filter_models(&mut self, query: &str) {
@@ -440,21 +452,15 @@ impl ModelSelectorComponent {
             self.active_models.clone()
         } else {
             let favorites_first = self.scope == ModelScope::All;
-            let favorite_ids = &self.favorite_ids_at_open;
-            rank_model_search_items(
-                &self.search_items,
+            let active_is_favorite = &self.active_is_favorite;
+            rank_prepared_model_search_indices(
+                &self.search_fields,
                 query,
-                Clone::clone,
                 favorites_first,
-                |item| is_favorite_model(favorite_ids, &get_model_full_id(item)),
+                |index| active_is_favorite.get(index).copied().unwrap_or(false),
             )
             .into_iter()
-            .map(|item| ModelItem {
-                full_id: get_model_full_id(item),
-                provider: item.provider.clone(),
-                id: item.id.clone(),
-                name: item.name.clone().unwrap_or_default(),
-            })
+            .map(|index| self.active_models[index].clone())
             .collect()
         };
         self.filtered_models = ranked;

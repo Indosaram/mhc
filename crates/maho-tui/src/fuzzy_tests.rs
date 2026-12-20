@@ -84,6 +84,23 @@ fn fuzzymatchlower_scores_pre_lowered_inputs_exactly_like_fuzzymatch() {
 }
 
 #[test]
+fn fuzzy_filter_lower_matches_fuzzy_filter() {
+    let items = ["Alpha-One", "Beta/Two", "Gamma Three", "alpha/two"];
+    let lowered: Vec<String> = items.iter().map(|s| s.to_lowercase()).collect();
+    for query in ["", "  ", "al", "Alpha Two", "beta/t", "ONE", "zzz"] {
+        let expected = fuzzy_filter(&items, query, identity);
+        let actual = fuzzy_filter_lower(&items, query, |item| {
+            let idx = items
+                .iter()
+                .position(|candidate| candidate == item)
+                .unwrap();
+            lowered[idx].as_str()
+        });
+        assert_eq!(actual, expected, "query {query:?}");
+    }
+}
+
+#[test]
 fn empty_query_returns_all_items_unchanged() {
     let items = ["apple", "banana", "cherry"];
     assert_eq!(fuzzy_filter(&items, "", identity), items);

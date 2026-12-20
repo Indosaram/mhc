@@ -16,11 +16,12 @@ use maho_tui::{
         input::{Input, InputOptions},
         text::Text,
     },
-    fuzzy::fuzzy_filter,
+    fuzzy::fuzzy_filter_lower,
     keybindings::KeybindingsManager,
     keys::matches_key,
     tui::{Component, Focusable},
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type EnabledIds = Option<Vec<String>>;
@@ -41,6 +42,8 @@ pub struct ScopedModelsSelectorComponent {
     keybindings: Arc<KeybindingsManager>,
     models: Vec<Model>,
     all_ids: Vec<String>,
+    models_by_id: HashMap<String, usize>,
+    search_texts_lower: HashMap<String, String>,
     enabled_ids: EnabledIds,
     filtered: Vec<String>,
     selected_index: usize,
@@ -50,6 +53,27 @@ pub struct ScopedModelsSelectorComponent {
     refresh_status: Option<(String, ThemeColor)>,
 }
 
+fn build_model_indexes(
+    models: &[Model],
+) -> (Vec<String>, HashMap<String, usize>, HashMap<String, String>) {
+    let mut all_ids = Vec::with_capacity(models.len());
+    let mut models_by_id = HashMap::with_capacity(models.len());
+    let mut search_texts_lower = HashMap::with_capacity(models.len());
+    for (index, model) in models.iter().enumerate() {
+        let full_id = format!("{}/{}", model.provider, model.id);
+        let search_text = get_model_search_text(&ModelSearchItem {
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+            name: Some(model.name.clone()),
+        })
+        .to_lowercase();
+        models_by_id.insert(full_id.clone(), index);
+        search_texts_lower.insert(full_id.clone(), search_text);
+        all_ids.push(full_id);
+    }
+    (all_ids, models_by_id, search_texts_lower)
+}
+
 impl ScopedModelsSelectorComponent {
     pub fn new(
         theme: &Theme,
@@ -57,17 +81,15 @@ impl ScopedModelsSelectorComponent {
         config: ModelsConfig,
         callbacks: ModelsCallbacks,
     ) -> Self {
-        let all_ids: Vec<_> = config
-            .all_models
-            .iter()
-            .map(|model| format!("{}/{}", model.provider, model.id))
-            .collect();
+        let (all_ids, models_by_id, search_texts_lower) = build_model_indexes(&config.all_models);
         let filtered = get_sorted_favorite_model_ids(&config.enabled_model_ids, &all_ids);
         Self {
             theme: theme.clone(),
             keybindings,
             models: config.all_models,
             all_ids,
+            models_by_id,
+            search_texts_lower,
             enabled_ids: config.enabled_model_ids,
             filtered,
             selected_index: 0,
@@ -78,9 +100,9 @@ impl ScopedModelsSelectorComponent {
         }
     }
     fn model(&self, id: &str) -> Option<&Model> {
-        self.models
-            .iter()
-            .find(|model| format!("{}/{}", model.provider, model.id) == id)
+        self.models_by_id
+            .get(id)
+            .and_then(|&index| self.models.get(index))
     }
     fn refresh(&mut self) {
         let items = get_sorted_favorite_model_ids(&self.enabled_ids, &self.all_ids);
@@ -88,17 +110,17 @@ impl ScopedModelsSelectorComponent {
         self.filtered = if query.is_empty() {
             items
         } else {
-            fuzzy_filter(&items, query, |id| {
-                self.model(id).map_or_else(
-                    || id.clone(),
-                    |model| {
-                        get_model_search_text(&ModelSearchItem {
-                            id: model.id.clone(),
-                            provider: model.provider.clone(),
-                            name: Some(model.name.clone()),
-                        })
-                    },
-                )
+            let search_texts_lower = &self.search_texts_lower;
+            let fallback_lower: HashMap<String, String> = items
+                .iter()
+                .filter(|id| !search_texts_lower.contains_key(id.as_str()))
+                .map(|id| (id.clone(), id.to_lowercase()))
+                .collect();
+            fuzzy_filter_lower(&items, query, |id| {
+                search_texts_lower
+                    .get(id.as_str())
+                    .or_else(|| fallback_lower.get(id.as_str()))
+                    .map_or("", String::as_str)
             })
         };
         self.selected_index = self
@@ -111,10 +133,10 @@ impl ScopedModelsSelectorComponent {
             self.enabled_ids = enabled;
         }
         self.models = models.to_vec();
-        self.all_ids = models
-            .iter()
-            .map(|model| format!("{}/{}", model.provider, model.id))
-            .collect();
+        let (all_ids, models_by_id, search_texts_lower) = build_model_indexes(&self.models);
+        self.all_ids = all_ids;
+        self.models_by_id = models_by_id;
+        self.search_texts_lower = search_texts_lower;
         self.refresh();
         if let Some(index) =
             selected.and_then(|id| self.filtered.iter().position(|candidate| candidate == &id))

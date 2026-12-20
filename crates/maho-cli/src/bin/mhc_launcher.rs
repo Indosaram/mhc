@@ -1,5 +1,18 @@
 //! Stable `mhc` launcher. It lives at the install root, reads `current.json` and hands over to the
 //! payload at `versions/<current>/mhc`. Normal updates never replace it.
+//!
+//! macOS TCC identity: the launcher never execs the payload. An exec would re-enter the kernel
+//! with the payload's code identity, and every agent the user runs as `mhc` would be re-attributed
+//! to the versioned payload under `versions/<v>/mhc`. The payload is re-signed every release, so
+//! its designated requirement cannot stay satisfied across reinstalls and each update silently
+//! kills the Screen Recording/Accessibility grant the user gave `mhc`. Instead the launcher stays
+//! the running process and spawns the payload as a child: the whole subtree keeps the stable
+//! launcher's identity, so one TCC grant survives every payload update.
+//!
+//! The ferryx-remote-helper chain is the same failure from the other side: launchd makes a
+//! bundle-less helper the responsible process, tccd resolves its bundle to null, and the
+//! permission dialog can never match the row the user granted. The disclaim spawn below keeps
+//! the payload off that path by making it responsible to the launcher's stable identity.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,14 +80,153 @@ fn payload(root: &Path) -> Result<PathBuf, String> {
 #[cfg(unix)]
 fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
+
+    disclaim_children_for_tcc(&mut command);
     if let Some(argv0) = std::env::args_os().next() {
         command.arg0(argv0);
     }
-    Err(format!(
-        "cannot execute {}: {}",
-        target.display(),
-        command.exec()
-    ))
+    command
+        .status()
+        .map_err(|error| format!("cannot run {}: {error}", target.display()))
+        .map(|status| status.code().unwrap_or(1))
+}
+
+/// Keeps the payload (and every agent it spawns) under the launcher's TCC responsibility.
+///
+/// The default responsibility chain walks up to the nearest bundle; a bare launcher has none,
+/// so tccd would attribute the payload's requests to the launcher *path* and resolve its bundle
+/// to null. Disclaiming at this spawn makes the child responsible for itself, and because the
+/// child image here is still the launcher's own, responsibility then settles on the launcher's
+/// stable code identity instead of the re-signed-per-release payload. LLDB and Chromium use the
+/// same spawnattr for the same reason. A best-effort call: kernels without the private symbol
+/// keep the legacy attribution rather than fail the launch.
+///
+/// The spawn attributes must live until the exec completes, so they are heap-allocated, leaked
+/// into the child's pre-exec hook, and destroyed there. The leak is bounded: one box per spawn,
+/// freed after fork in the child, or dropped here when setting the flag fails.
+#[cfg(all(unix, target_os = "macos"))]
+fn disclaim_children_for_tcc(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    type PosixSpawnAttr = libc::posix_spawnattr_t;
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn posix_spawnattr_init(attr: *mut PosixSpawnAttr) -> libc::c_int;
+        fn posix_spawnattr_destroy(attr: *mut PosixSpawnAttr) -> libc::c_int;
+        fn responsibility_spawnattrs_setdisclaim(
+            attr: *mut PosixSpawnAttr,
+            disclaim: libc::c_int,
+        ) -> libc::c_int;
+    }
+
+    // SAFETY: `attr` is a live box whose pointer outlives the spawn; every FFI call is one
+    // POSIX/private scalar call with no retained resources. When `setdisclaim` fails the box is
+    // destroyed here, so nothing leaks.
+    #[allow(unsafe_code)]
+    unsafe {
+        let attr = Box::into_raw(Box::new(std::mem::MaybeUninit::<PosixSpawnAttr>::uninit()));
+        if posix_spawnattr_init(attr.cast()) != 0 {
+            drop(Box::from_raw(attr));
+            return;
+        }
+        let mut attr = Box::from_raw(attr.cast::<PosixSpawnAttr>());
+        if responsibility_spawnattrs_setdisclaim(&mut *attr, 1) != 0 {
+            let _ = posix_spawnattr_destroy(&mut *attr);
+            return;
+        }
+        let ptr = Box::into_raw(attr);
+        // SAFETY: pre_exec runs in the child after fork, before exec; it only destroys the attr
+        // the parent allocated above and always returns Ok so the spawn proceeds. The box is
+        // reclaimed and destroyed exactly once, in the child, after the spawn consumed it.
+        #[allow(unsafe_code)]
+        command.pre_exec(move || {
+            let mut attr = Box::from_raw(ptr);
+            let _ = posix_spawnattr_destroy(&mut *attr);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn disclaim_children_for_tcc(_: &mut Command) {}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_launch_reports_spawn_failures_instead_of_claiming_exec_failed() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("missing-payload");
+        let command = Command::new(&target);
+        let error = launch(command, &target).unwrap_err();
+        assert!(
+            error.starts_with("cannot run "),
+            "spawn failure should surface as a run error: {error}"
+        );
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn spawn_launch_runs_the_payload_as_a_child_and_returns_its_exit_code() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("payload.sh");
+        std::fs::write(&target, "#!/bin/sh\nexit 41\n").unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        #[allow(unused_imports)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target, perms).unwrap();
+        let code = launch(Command::new(&target), &target).unwrap();
+        assert_eq!(code, 41);
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
+    #[test]
+    fn disclaimed_child_stays_responsible_to_itself_like_the_stable_launcher() {
+        // A disclaimed spawn answers responsibility_get_pid_responsible_for_pid with itself,
+        // matching what the stable launcher's own image reports; without the disclaim the answer
+        // would be the (bundle-less) parent chain. The probe prints `self=<pid>
+        // responsible=<pid>`; the launcher's identity is stable exactly when they match.
+        let probe = build_probe();
+        let mut command = Command::new(&probe);
+        disclaim_children_for_tcc(&mut command);
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let self_pid = stdout
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("self="))
+            .unwrap();
+        let responsible = stdout
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("responsible="))
+            .unwrap();
+        assert_eq!(self_pid, responsible, "{stdout}");
+
+        fn build_probe() -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("mhc-launcher-test-src-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let c = dir.join("probe.c");
+            std::fs::write(
+                &c,
+                "#include <stdio.h>\n#include <unistd.h>\nextern int responsibility_get_pid_responsible_for_pid(int);\nint main(void){ printf(\"self=%d responsible=%d\\n\", getpid(), responsibility_get_pid_responsible_for_pid(getpid())); return 0; }\n",
+            )
+            .unwrap();
+            let probe = dir.join("probe");
+            let status = Command::new("cc")
+                .arg(&c)
+                .arg("-o")
+                .arg(&probe)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            probe
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -119,7 +271,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_each_new_launch_from_current_pointer() -> Result<(), Box<dyn std::error::Error>> {
+    fn payload_rejects_a_missing_target() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("current.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"schemaVersion": 1, "current": "9.9.9", "previous": null}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let error = payload(root.path()).unwrap_err();
+        assert!(error.contains("9.9.9"), "{error}");
+    }
+
+    #[test]
+    fn payload_resolves_each_new_launch_from_current_pointer()
+    -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         for version in ["1.0.0", "1.1.0"] {
             let directory = root.path().join("versions").join(version);
