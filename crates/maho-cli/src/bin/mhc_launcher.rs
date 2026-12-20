@@ -77,7 +77,22 @@ fn payload(root: &Path) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-#[cfg(unix)]
+/// Other Unix systems have no TCC, so the launcher hands its process over to the payload: a
+/// running session's image stays the payload it started with across later updates.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
+    use std::os::unix::process::CommandExt;
+    if let Some(argv0) = std::env::args_os().next() {
+        command.arg0(argv0);
+    }
+    Err(format!(
+        "cannot execute {}: {}",
+        target.display(),
+        command.exec()
+    ))
+}
+
+#[cfg(all(unix, target_os = "macos"))]
 fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
 
@@ -148,14 +163,24 @@ fn disclaim_children_for_tcc(command: &mut Command) {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn disclaim_children_for_tcc(_: &mut Command) {}
-
 #[cfg(test)]
 mod launch_tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn exec_launch_reports_exec_failures() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("missing-payload");
+        let command = Command::new(&target);
+        let error = launch(command, &target).unwrap_err();
+        assert!(
+            error.starts_with("cannot execute "),
+            "exec failure should surface as an execute error: {error}"
+        );
+    }
+
+    #[cfg(all(unix, target_os = "macos"))]
     #[test]
     fn spawn_launch_reports_spawn_failures_instead_of_claiming_exec_failed() {
         let root = tempfile::tempdir().unwrap();
