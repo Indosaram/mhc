@@ -156,6 +156,7 @@ tokio = { workspace = true, features = ["time", "macros", "rt", "process", "io-u
 winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
 libproc = "=0.14.11"
 
 [dev-dependencies]
@@ -177,8 +178,14 @@ path = "src/bin/mhc_launcher.rs"
 name = "mhc-update-probe"
 path = "src/bin/mhc_update_probe.rs"
 
-[lints]
-workspace = true
+# unsafe_code = "deny" instead of the workspace "forbid": on macOS mhc_launcher.rs restarts itself with
+# posix_spawn and the private responsibility_spawnattrs_setdisclaim attribute, which std's Command
+# cannot attach, each call behind a local allow with a SAFETY comment.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
 
 [[test]]
 name = "integration"
