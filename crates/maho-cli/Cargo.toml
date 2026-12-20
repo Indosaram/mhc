@@ -8,7 +8,6 @@ autotests = false
 
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
-libc = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
@@ -178,14 +177,8 @@ path = "src/bin/mhc_launcher.rs"
 name = "mhc-update-probe"
 path = "src/bin/mhc_update_probe.rs"
 
-# unsafe_code = "deny" instead of the workspace "forbid": mhc_launcher.rs calls the private
-# responsibility_spawnattrs_setdisclaim spawnattr so the payload stays under the launcher's TCC
-# identity, each call behind a local allow with SAFETY comments.
-[lints.rust]
-unsafe_code = "deny"
-
-[lints.clippy]
-unwrap_used = "deny"
+[lints]
+workspace = true
 
 [[test]]
 name = "integration"

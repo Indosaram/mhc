@@ -1,18 +1,13 @@
 //! Stable `mhc` launcher. It lives at the install root, reads `current.json` and hands over to the
 //! payload at `versions/<current>/mhc`. Normal updates never replace it.
 //!
-//! macOS TCC identity: the launcher never execs the payload. An exec would re-enter the kernel
-//! with the payload's code identity, and every agent the user runs as `mhc` would be re-attributed
-//! to the versioned payload under `versions/<v>/mhc`. The payload is re-signed every release, so
-//! its designated requirement cannot stay satisfied across reinstalls and each update silently
-//! kills the Screen Recording/Accessibility grant the user gave `mhc`. Instead the launcher stays
-//! the running process and spawns the payload as a child: the whole subtree keeps the stable
-//! launcher's identity, so one TCC grant survives every payload update.
-//!
-//! The ferryx-remote-helper chain is the same failure from the other side: launchd makes a
-//! bundle-less helper the responsible process, tccd resolves its bundle to null, and the
-//! permission dialog can never match the row the user granted. The disclaim spawn below keeps
-//! the payload off that path by making it responsible to the launcher's stable identity.
+//! macOS: the launcher does not exec the payload. It stays the running process as the payload's
+//! parent, waits for it and returns its exit code. The payload is a plain child: it is not
+//! disclaimed (`responsibility_spawnattrs_setdisclaim`), so the launcher does not change who macOS
+//! holds responsible for it, and TCC attributes the payload as it would any other process the
+//! launcher started, normally to the terminal app `mhc` was run from. A launcher that disclaims
+//! itself once, so that it becomes the responsible process for the payload it spawns, is a
+//! possible follow-up; it needs a test against real TCC before it is built.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -92,11 +87,12 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     ))
 }
 
+/// macOS keeps the launcher running as the payload's parent (see the module docs) and returns the
+/// payload's exit code; a payload killed by a signal has none and is reported as 1.
 #[cfg(all(unix, target_os = "macos"))]
 fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     use std::os::unix::process::CommandExt;
 
-    disclaim_children_for_tcc(&mut command);
     if let Some(argv0) = std::env::args_os().next() {
         command.arg0(argv0);
     }
@@ -104,65 +100,6 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
         .status()
         .map_err(|error| format!("cannot run {}: {error}", target.display()))
         .map(|status| status.code().unwrap_or(1))
-}
-
-/// Keeps the payload (and every agent it spawns) under the launcher's TCC responsibility.
-///
-/// The default responsibility chain walks up to the nearest bundle; a bare launcher has none,
-/// so tccd would attribute the payload's requests to the launcher *path* and resolve its bundle
-/// to null. Disclaiming at this spawn makes the child responsible for itself, and because the
-/// child image here is still the launcher's own, responsibility then settles on the launcher's
-/// stable code identity instead of the re-signed-per-release payload. LLDB and Chromium use the
-/// same spawnattr for the same reason. A best-effort call: kernels without the private symbol
-/// keep the legacy attribution rather than fail the launch.
-///
-/// The spawn attributes must live until the exec completes, so they are heap-allocated, leaked
-/// into the child's pre-exec hook, and destroyed there. The leak is bounded: one box per spawn,
-/// freed after fork in the child, or dropped here when setting the flag fails.
-#[cfg(all(unix, target_os = "macos"))]
-fn disclaim_children_for_tcc(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    type PosixSpawnAttr = libc::posix_spawnattr_t;
-
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn posix_spawnattr_init(attr: *mut PosixSpawnAttr) -> libc::c_int;
-        fn posix_spawnattr_destroy(attr: *mut PosixSpawnAttr) -> libc::c_int;
-        fn responsibility_spawnattrs_setdisclaim(
-            attr: *mut PosixSpawnAttr,
-            disclaim: libc::c_int,
-        ) -> libc::c_int;
-    }
-
-    // SAFETY: `attr` is a live box whose pointer outlives the spawn; every FFI call is one
-    // POSIX/private scalar call with no retained resources. When `setdisclaim` fails the box is
-    // destroyed here, so nothing leaks.
-    #[allow(unsafe_code)]
-    unsafe {
-        let attr = Box::into_raw(Box::new(std::mem::MaybeUninit::<PosixSpawnAttr>::uninit()));
-        if posix_spawnattr_init(attr.cast()) != 0 {
-            drop(Box::from_raw(attr));
-            return;
-        }
-        let mut attr = Box::from_raw(attr.cast::<PosixSpawnAttr>());
-        if responsibility_spawnattrs_setdisclaim(&mut *attr, 1) != 0 {
-            let _ = posix_spawnattr_destroy(&mut *attr);
-            return;
-        }
-        // `pre_exec` needs a `Send + Sync` closure, which a raw pointer is not; the address crosses
-        // as an integer and is turned back into the box only in the child.
-        let addr = Box::into_raw(attr) as usize;
-        // SAFETY: pre_exec runs in the child after fork, before exec; it only destroys the attr
-        // the parent allocated above and always returns Ok so the spawn proceeds. The box is
-        // reclaimed and destroyed exactly once, in the child, after the spawn consumed it.
-        #[allow(unsafe_code)]
-        command.pre_exec(move || {
-            let mut attr = Box::from_raw(addr as *mut PosixSpawnAttr);
-            let _ = posix_spawnattr_destroy(&mut *attr);
-            Ok(())
-        });
-    }
 }
 
 #[cfg(test)]
@@ -208,51 +145,6 @@ mod launch_tests {
         std::fs::set_permissions(&target, perms).unwrap();
         let code = launch(Command::new(&target), &target).unwrap();
         assert_eq!(code, 41);
-    }
-
-    #[cfg(all(unix, target_os = "macos"))]
-    #[test]
-    fn disclaimed_child_stays_responsible_to_itself_like_the_stable_launcher() {
-        // A disclaimed spawn answers responsibility_get_pid_responsible_for_pid with itself,
-        // matching what the stable launcher's own image reports; without the disclaim the answer
-        // would be the (bundle-less) parent chain. The probe prints `self=<pid>
-        // responsible=<pid>`; the launcher's identity is stable exactly when they match.
-        let probe = build_probe();
-        let mut command = Command::new(&probe);
-        disclaim_children_for_tcc(&mut command);
-        let output = command.output().unwrap();
-        assert!(output.status.success());
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        let self_pid = stdout
-            .split_whitespace()
-            .find_map(|part| part.strip_prefix("self="))
-            .unwrap();
-        let responsible = stdout
-            .split_whitespace()
-            .find_map(|part| part.strip_prefix("responsible="))
-            .unwrap();
-        assert_eq!(self_pid, responsible, "{stdout}");
-
-        fn build_probe() -> std::path::PathBuf {
-            let dir =
-                std::env::temp_dir().join(format!("mhc-launcher-test-src-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let c = dir.join("probe.c");
-            std::fs::write(
-                &c,
-                "#include <stdio.h>\n#include <unistd.h>\nextern int responsibility_get_pid_responsible_for_pid(int);\nint main(void){ printf(\"self=%d responsible=%d\\n\", getpid(), responsibility_get_pid_responsible_for_pid(getpid())); return 0; }\n",
-            )
-            .unwrap();
-            let probe = dir.join("probe");
-            let status = Command::new("cc")
-                .arg(&c)
-                .arg("-o")
-                .arg(&probe)
-                .status()
-                .unwrap();
-            assert!(status.success());
-            probe
-        }
     }
 }
 
