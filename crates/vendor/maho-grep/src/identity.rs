@@ -2,6 +2,7 @@
 //! nor read, and the hard links to them. Every check of whether one file is another goes through this module, so how
 //! the platform tells files apart is written once.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,42 @@ fn can_link(info: &fs::Metadata, len: u64) -> bool {
     info.is_file() && info.len() == len
 }
 
+/// A descriptor that is a protected identity file, whatever its name: the payload of the `PermissionDenied` error
+/// [`Identities::open`] returns. It names the identity, and its message starts with `IDENTITY_FILE_REFUSED`.
+#[derive(Debug)]
+pub struct IdentityRefused(PathBuf);
+
+impl fmt::Display for IdentityRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IDENTITY_FILE_REFUSED {}", self.0.display())
+    }
+}
+
+impl std::error::Error for IdentityRefused {}
+
+/// Opens a candidate without ever blocking on a FIFO: a path that was a regular file when enumerated can be replaced by
+/// a named pipe afterwards, and a plain `File::open` would then wait for a writer forever, past cancellation and the
+/// read timeout. [`Identities::open`] verifies the descriptor is a regular file.
+fn open_candidate(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        // `O_NONBLOCK` is a stable part of the Linux/macOS ABI; using the raw value
+        // keeps this crate free of a new dependency.
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(target_os = "linux"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::File::open(path)
+    }
+}
+
 struct Identity {
     path: PathBuf,
     object: Option<Object>,
@@ -145,6 +182,25 @@ impl Identities {
             return Ok(None);
         }
         Ok(self.named_by(&object_of_open_file(file, info)?))
+    }
+
+    /// Opens `path` to be read through a descriptor that is checked: the descriptor is what gets read, so it is what is
+    /// compared with the identities, and a candidate swapped for a hard link or a symlink to one after the walk is
+    /// refused here, whatever its name (senpi#7528). The error is `PermissionDenied` carrying [`IdentityRefused`]; a
+    /// descriptor that is no longer a regular file is refused too.
+    pub fn open(&self, path: &Path) -> io::Result<fs::File> {
+        let file = open_candidate(path)?;
+        let info = file.metadata()?;
+        if let Some(identity) = self.of_open_file(&file, &info)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                IdentityRefused(identity.to_path_buf()),
+            ));
+        }
+        if !info.is_file() {
+            return Err(io::Error::other("candidate is no longer a regular file"));
+        }
+        Ok(file)
     }
 
     /// Whether `path` (canonical), whose metadata is `info`, is an identity file, by name or by the object it names (a

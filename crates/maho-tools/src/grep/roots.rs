@@ -161,4 +161,10 @@ impl IdentityGuard {
             outcome => outcome,
         }
     }
+
+    /// Opens `path` for reading through a descriptor that is checked once and then the only thing read: a candidate
+    /// swapped for a link to an identity after it was listed is refused here (see `maho_grep::Identities::open`).
+    pub fn open(&self, path: &Path) -> std::io::Result<std::fs::File> {
+        self.identities.open(path)
+    }
 }

@@ -60,6 +60,46 @@ async fn ripgrep_batch_keeps_context_with_each_file() {
 }
 
 #[tokio::test]
+async fn ripgrep_merges_a_segment_that_takes_several_descriptor_launches() {
+    // More files than one rg launch carries descriptors for, all in one ordered segment.
+    let directory = tempfile::tempdir().unwrap();
+    for index in 0..450 {
+        std::fs::write(
+            directory.path().join(format!("f{index:03}.txt")),
+            format!("needle {index}\n"),
+        )
+        .unwrap();
+    }
+    let result = rg_engine::search(
+        GrepEngineRequest {
+            pattern: "needle".into(),
+            cwd: directory.path().to_string_lossy().into_owned(),
+            paths: vec![directory.path().to_string_lossy().into_owned()],
+            mode: Some(GrepMode::Files),
+            ..Default::default()
+        },
+        &AbortSignal::default(),
+    )
+    .await
+    .unwrap();
+    let names: Vec<_> = result
+        .file_counts
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    assert_eq!(
+        names,
+        (0..450)
+            .map(|index| format!("f{index:03}.txt"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        (result.files_searched, result.files_total),
+        (450, Some(450))
+    );
+}
+
+#[tokio::test]
 async fn ripgrep_reports_invalid_pattern_for_empty_corpus() {
     let directory = tempfile::tempdir().unwrap();
     let result = rg_engine::search(

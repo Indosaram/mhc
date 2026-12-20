@@ -77,7 +77,7 @@ pub async fn search_with_options(
         super::rg::process::check(deadline, signal)?;
         let roots = super::rg::enumerate::resolve_roots(&request, &mut result).await?;
         super::rg::process::check(deadline, signal)?;
-        let guard = super::roots::IdentityGuard::load().await?;
+        let guard = std::sync::Arc::new(super::roots::IdentityGuard::load().await?);
         let walk = super::rg::args::walker_flags(&request);
         let matcher = super::rg::args::matcher_flags(&request);
         let walked = ordered.insert(
@@ -86,16 +86,16 @@ pub async fn search_with_options(
                 std::path::Path::new(&request.cwd),
                 &walk,
                 &mut result,
-                options.batch_budget,
                 deadline,
                 signal,
-                |canonical, info| guard.hides(canonical, info),
+                &guard,
             )
             .await?,
         );
         // Identities are dropped while the candidates are collected (senpi#7528): before the ordinals, the binary scan
-        // and the search name any file, so rg is only ever handed files that survive. The `--files` listing still
-        // walks identity directories, reading directory entries and ignore files but no file contents.
+        // and the search name any file. rg reads no file by name: the binary scan and the search each open a candidate
+        // through `guard` first, so a link to an identity swapped in after the listing is refused there. The `--files`
+        // listing still walks identity directories, reading directory entries and ignore files but no file contents.
         let candidates: Vec<_> = match &request.resume_after {
             None => walked.clone(),
             Some(cursor) => walked
@@ -123,6 +123,7 @@ pub async fn search_with_options(
             options.batch_budget,
             deadline,
             signal,
+            &guard,
         )
         .await
     }

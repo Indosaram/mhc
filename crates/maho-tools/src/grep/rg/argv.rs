@@ -78,28 +78,6 @@ pub fn room_after(fixed: &[String], budget: usize, platform: &str) -> usize {
     )
 }
 
-pub fn pack_argv<T>(
-    items: impl IntoIterator<Item = T>,
-    cost_of: impl Fn(&T) -> usize,
-    room: usize,
-) -> Vec<Vec<T>> {
-    let mut batches: Vec<Vec<T>> = Vec::new();
-    let mut used = 0usize;
-    for item in items {
-        let cost = cost_of(&item);
-        if let Some(batch) = batches.last_mut()
-            && used.saturating_add(cost) <= room
-        {
-            batch.push(item);
-            used += cost;
-        } else {
-            batches.push(vec![item]);
-            used = cost;
-        }
-    }
-    batches
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,12 +96,5 @@ mod tests {
         let overflow = command_line_overflow(&args, "linux");
         assert!(overflow.is_some());
         assert!(command_line_overflow(&args, "darwin").is_none());
-    }
-
-    #[test]
-    fn packing_keeps_order_and_oversized_items() {
-        let items = [2, 3, 6, 1];
-        let batches = pack_argv(items, |cost| *cost, 5);
-        assert_eq!(batches, vec![vec![2, 3], vec![6], vec![1]]);
     }
 }

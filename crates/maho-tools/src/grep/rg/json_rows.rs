@@ -2,7 +2,7 @@ use super::enumerate::Candidate;
 use crate::grep::engine::*;
 use base64::Engine;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path};
+use std::collections::BTreeMap;
 
 pub struct FileRows<'a> {
     pub candidate: &'a Candidate,
@@ -10,6 +10,7 @@ pub struct FileRows<'a> {
 }
 
 /// Rows grouped by candidate display path, plus the display paths rg reported as binary.
+#[derive(Default)]
 pub struct SegmentRows<'a> {
     pub files: BTreeMap<String, FileRows<'a>>,
     pub segment_binary: std::collections::BTreeSet<String>,
@@ -44,21 +45,14 @@ fn decode(value: &Value) -> Result<String, GrepEngineError> {
     Err(malformed("Error: Invalid ripgrep JSON text/bytes field"))
 }
 
-/// senpi `collectSegmentRows` over one completed rg launch's JSON output.
+/// senpi `collectSegmentRows` over one completed rg launch's JSON output, added to `collected`. `candidate_at` names the
+/// candidate an event's path stands for: a launch over pinned files names none by its own path (`pinned_files`).
 pub fn collect_segment_rows<'a>(
+    collected: &mut SegmentRows<'a>,
     output: &[u8],
-    segment: &[&'a Candidate],
     request: &GrepEngineRequest,
-) -> Result<SegmentRows<'a>, GrepEngineError> {
-    let first = segment[0];
-    let by_path: BTreeMap<&Path, &'a Candidate> = segment
-        .iter()
-        .map(|candidate| (candidate.absolute.as_path(), *candidate))
-        .collect();
-    let mut collected = SegmentRows {
-        files: BTreeMap::new(),
-        segment_binary: Default::default(),
-    };
+    candidate_at: impl Fn(&str) -> Option<&'a Candidate>,
+) -> Result<(), GrepEngineError> {
     for line in String::from_utf8_lossy(output).lines() {
         let event = parse_rg_event(line)?;
         let kind = event["type"].as_str().unwrap_or_default();
@@ -66,8 +60,7 @@ pub fn collect_segment_rows<'a>(
             continue;
         }
         let data = &event["data"];
-        let path = super::enumerate::resolve(&first.root.cwd, &decode(&data["path"])?);
-        let candidate = *by_path.get(path.as_path()).ok_or_else(|| {
+        let candidate = candidate_at(&decode(&data["path"])?).ok_or_else(|| {
             malformed("Error: ripgrep searched a file outside the ordered segment")
         })?;
         match kind {
@@ -146,5 +139,5 @@ pub fn collect_segment_rows<'a>(
             }
         }
     }
-    Ok(collected)
+    Ok(())
 }

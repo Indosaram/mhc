@@ -2,12 +2,16 @@ use super::{
     args::{argument_cost, segment_flags},
     argv::{argv_budget, platform, room_after},
     enumerate::Candidate,
-    json_rows::{FileRows, collect_segment_rows},
+    json_rows::{FileRows, SegmentRows},
     paths::path_order,
+    pinned_files::match_pinned_files,
     process::{check, run},
 };
-use crate::{definition::AbortSignal, grep::engine::*};
-use std::{collections::BTreeMap, path::Path, time::Instant};
+use crate::{
+    definition::AbortSignal,
+    grep::{engine::*, roots::IdentityGuard},
+};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
 
 const CAPPED_BATCH_SIZE: u32 = 200;
 const MAX_CAPPED_BATCH_SIZE: u32 = 1600;
@@ -152,7 +156,7 @@ fn admit_files(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn search_segments(
+pub(crate) async fn search_segments(
     candidates: &[Candidate],
     request: &GrepEngineRequest,
     walk: &[String],
@@ -161,6 +165,7 @@ pub async fn search_segments(
     budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
+    guard: &Arc<IdentityGuard>,
 ) -> Result<(), GrepEngineError> {
     let mode = request.mode.unwrap_or(GrepMode::Content);
     let segments = plan_segments(
@@ -189,7 +194,8 @@ pub async fn search_segments(
     };
     for (segment_index, segment) in segments.iter().enumerate() {
         check(deadline, signal)?;
-        // One launch names every searchable file of the segment; rg reads each in full, streaming.
+        // Every searchable file of the segment is handed to rg as a descriptor the identity guard authorized, which it
+        // reads in full, streaming.
         let searchable: Vec<&Candidate> = segment
             .iter()
             .copied()
@@ -197,17 +203,20 @@ pub async fn search_segments(
             .collect();
         let mut batch = BTreeMap::new();
         if let Some(&first) = searchable.first() {
-            matcher_ran = true;
-            let output = run(
-                &segment_flags(&searchable, &request.pattern, walk, matcher),
+            let mut collected = SegmentRows::default();
+            matcher_ran |= match_pinned_files(
+                &searchable,
+                guard,
+                &segment_flags(&[], &request.pattern, walk, matcher),
                 &first.root.cwd,
-                None,
+                request,
+                &mut collected,
+                result,
                 deadline,
                 signal,
             )
             .await?;
             check(deadline, signal)?;
-            let collected = collect_segment_rows(&output, &searchable, request)?;
             result.skipped_binary +=
                 u32::try_from(collected.segment_binary.len()).unwrap_or(u32::MAX);
             batch = collected.files;
@@ -245,6 +254,7 @@ pub async fn search_segments(
             &pattern_args(),
             Path::new(&request.cwd),
             Some(Vec::new()),
+            &[],
             deadline,
             signal,
         )

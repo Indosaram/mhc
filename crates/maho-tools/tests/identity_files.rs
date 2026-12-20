@@ -5,12 +5,51 @@ use maho_tools::definition::{AbortSignal, ToolCall, ToolDefinition, ToolError, T
 use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
 use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, rg_engine};
+use maho_tools::managed_tools::{ManagedTool, find_on_path, set_managed_tool_resolver};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const IDENTITY_TEXT: &str = "{\"kind\":\"device\",\"v\":1}\n";
+
+/// An `rg` that runs `swap` (shell) when a search launch (`--json`) starts in `root` and then execs the real ripgrep:
+/// a path replaced after the engine listed it and before rg reads it, as the engine sees it. It serves only this
+/// process's lookups of `rg` made while the returned directory lives.
+fn install_swapping_rg(root: &Path, swap: &str) -> tempfile::TempDir {
+    let real = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|directory| directory.join("rg"))
+        .find(|candidate| candidate.is_file())
+        .expect("run this test with ripgrep on PATH");
+    let directory = tempfile::tempdir().expect("tempdir");
+    let script = directory.path().join("rg");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ \"$(pwd -P)\" = '{root}' ]; then\n  for argument in \"$@\"; do\n    if [ \"$argument\" = --json ]; then\n      {swap}\n      break\n    fi\n  done\nfi\nexec '{real}' \"$@\"\n",
+            root = root.display(),
+            real = real.display(),
+        ),
+    )
+    .expect("write the rg wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("make the rg wrapper executable");
+    let program = script.to_string_lossy().into_owned();
+    assert!(
+        set_managed_tool_resolver(Arc::new(move |tool, _status| {
+            let program = program.clone();
+            Box::pin(async move {
+                match tool {
+                    ManagedTool::Rg if Path::new(&program).exists() => Some(program),
+                    _ => find_on_path(tool, std::env::var_os("PATH").as_deref()),
+                }
+            })
+        })),
+        "this test installs the only tool resolver of its process"
+    );
+    directory
+}
 
 async fn run(definition: &ToolDefinition, params: Value) -> Result<ToolResult, ToolError> {
     (definition.execute)(ToolCall {
@@ -144,9 +183,9 @@ async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
     for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
         std::fs::write(root.join(name), "device in a normal file\n").expect("write plain");
     }
-    // rg fails a whole search on a file it cannot read, so an identity nobody may read shows whether rg opens it.
-    // chmod 000 does not stop uid 0: run as root, the identity stays readable and this would pass without showing
-    // that, so it fails instead.
+    // The search fails as a whole on a file it cannot read, so an identity nobody may read shows whether the engine or
+    // rg opens it. chmod 000 does not stop uid 0: run as root, the identity stays readable and this would pass without
+    // showing that, so it fails instead.
     assert!(
         !nix::unistd::geteuid().is_root(),
         "run this test as an unprivileged user: chmod 000 does not stop root from reading the identity, so as root it \
@@ -195,4 +234,67 @@ async fn the_rg_engine_neither_opens_nor_numbers_an_identity_or_its_alias() {
         (page.files_searched, page.files_total, page.resume_after),
         (2, Some(4), Some("b.txt".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn the_rg_engine_never_reads_a_candidate_swapped_for_an_identity_link_after_it_was_listed() {
+    // Given: two ordinary candidates and a control file; once the engine has listed them, the first is swapped for a
+    // hard link to the identity and the second for a symlink to it, as rg starts its search
+    let (_directory, root, service, identity) = identity_root();
+    for (name, text) in [
+        ("linked.txt", "device in an ordinary file\n"),
+        ("plain.txt", "device in a normal file\n"),
+        ("symlinked.txt", "device in another ordinary file\n"),
+    ] {
+        std::fs::write(root.join(name), text).expect("write candidate");
+    }
+    let (linked, symlinked) = (root.join("linked.txt"), root.join("symlinked.txt"));
+    let _rg = install_swapping_rg(
+        &root,
+        &format!(
+            "rm -f '{linked}' '{symlinked}'; ln '{identity}' '{linked}'; ln -s '{identity}' '{symlinked}'",
+            linked = linked.display(),
+            symlinked = symlinked.display(),
+            identity = identity.display(),
+        ),
+    );
+    let cwd = root.to_string_lossy().into_owned();
+    let request = GrepEngineRequest {
+        pattern: "device".into(),
+        cwd: cwd.clone(),
+        paths: vec![cwd],
+        ..Default::default()
+    };
+
+    // When
+    let outcome = with_device_identity_directory(
+        Some(service),
+        rg_engine::search(request, &AbortSignal::default()),
+    )
+    .await;
+
+    // Then: the swap happened, yet each candidate is searched as it was when the engine opened it
+    assert_eq!(
+        std::fs::read_to_string(&linked).expect("read the swapped link"),
+        IDENTITY_TEXT
+    );
+    assert_eq!(
+        std::fs::read_link(&symlinked).expect("read the swapped symlink"),
+        identity
+    );
+    let result = outcome.expect("the search completes");
+    let rows: Vec<_> = result
+        .matches
+        .iter()
+        .map(|row| (row.path.as_str(), row.text.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("linked.txt", "device in an ordinary file"),
+            ("plain.txt", "device in a normal file"),
+            ("symlinked.txt", "device in another ordinary file"),
+        ]
+    );
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }

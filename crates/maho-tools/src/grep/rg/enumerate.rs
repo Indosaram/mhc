@@ -1,10 +1,12 @@
 use super::{
-    args::argument_cost,
-    argv::{argv_budget, pack_argv, platform, room_after},
     paths::{path_order, relative_path},
+    pinned_files,
     process::{check, run},
 };
-use crate::{definition::AbortSignal, grep::engine::*};
+use crate::{
+    definition::AbortSignal,
+    grep::{engine::*, roots::IdentityGuard},
+};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Component, Path, PathBuf},
@@ -46,7 +48,7 @@ fn io_error(error: std::io::Error) -> GrepEngineError {
 }
 
 /// Lexical `path.resolve` over an already absolute base.
-pub(crate) fn resolve(base: &Path, relative: &str) -> PathBuf {
+fn resolve(base: &Path, relative: &str) -> PathBuf {
     let mut result = PathBuf::new();
     for component in base.join(relative).components() {
         match component {
@@ -113,22 +115,19 @@ fn split_nul(output: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Lists, filters and numbers the files a search covers. A file `hides` accepts is dropped as soon as it is resolved,
-/// before the binary scan, the numbering and the search see it: rg is never handed it, and `ordinal` stays the
-/// one-based index into the kept order that the walk position, `files_searched` and the resume cursor are read from.
-#[allow(clippy::too_many_arguments)]
-pub async fn enumerate_candidates(
+/// Lists, filters and numbers the files a search covers. A file the identity guard `hides` is dropped as soon as it is
+/// resolved, and one whose descriptor is an identity file when the binary scan opens it is dropped there, both before
+/// the numbering and the search see it: `ordinal` stays the one-based index into the kept order that the walk
+/// position, `files_searched` and the resume cursor are read from.
+pub(crate) async fn enumerate_candidates(
     roots: &[Arc<Root>],
     cwd: &Path,
     walk: &[String],
     result: &mut GrepEngineResult,
-    budget: Option<usize>,
     deadline: Instant,
     signal: &AbortSignal,
-    hides: impl Fn(&Path, &std::fs::Metadata) -> std::io::Result<bool>,
+    guard: &Arc<IdentityGuard>,
 ) -> Result<Vec<Candidate>, GrepEngineError> {
-    let platform = platform();
-    let budget = budget.unwrap_or_else(|| argv_budget(platform));
     let mut candidates: BTreeMap<PathBuf, Candidate> = BTreeMap::new();
     for root in roots {
         let listed = if root.file {
@@ -139,7 +138,7 @@ pub async fn enumerate_candidates(
                 .to_vec();
             args.extend(walk.iter().cloned());
             args.extend(["--".into(), root.path.to_string_lossy().into_owned()]);
-            split_nul(&run(&args, &root.cwd, None, deadline, signal).await?)
+            split_nul(&run(&args, &root.cwd, None, &[], deadline, signal).await?)
         };
         for path in listed {
             check(deadline, signal)?;
@@ -160,7 +159,7 @@ pub async fn enumerate_candidates(
                     return Err(io_error(error));
                 }
             };
-            if hides(&canonical, &metadata).map_err(io_error)? {
+            if guard.hides(&canonical, &metadata).map_err(io_error)? {
                 continue;
             }
             let inner = relative_path(&absolute, &root.path);
@@ -196,39 +195,21 @@ pub async fn enumerate_candidates(
         }
     }
     let mut binary_paths = BTreeSet::new();
-    let mut nul_scan: Vec<String> = [
-        "-a",
-        "-l",
-        "--null",
-        "--sort",
-        "path",
-        "--encoding",
-        "none",
-        "--no-mmap",
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    nul_scan.extend(walk.iter().cloned());
-    nul_scan.extend(["-e".into(), "\\x00".into(), "--".into()]);
-    let room = room_after(&nul_scan, budget, platform);
-    // The scan names only the candidates kept above, so rg never opens a file the guard dropped; it re-walks no root.
-    // rg reads each named file in full: a NUL past its first search buffer still marks the file binary.
-    for batch in pack_argv(
-        candidates.values(),
-        |candidate| argument_cost(candidate, platform),
-        room,
-    ) {
-        let scan_cwd = &batch[0].root.cwd;
-        let mut args = nul_scan.clone();
-        args.extend(
-            batch
-                .iter()
-                .map(|candidate| candidate.absolute.to_string_lossy().into_owned()),
-        );
-        let output = run(&args, scan_cwd, None, deadline, signal).await?;
-        for path in split_nul(&output) {
-            binary_paths.insert(realpath(resolve(scan_cwd, &path)).await.map_err(io_error)?);
+    let mut refused = Vec::new();
+    // Every candidate is classified over its whole content, read only through a descriptor the identity guard
+    // authorized; one that turns out to be an identity file is dropped before the numbering.
+    for (canonical, candidate) in &candidates {
+        check(deadline, signal)?;
+        match pinned_files::contains_nul(guard, candidate, result, deadline, signal).await? {
+            Some(true) => {
+                binary_paths.insert(canonical.clone());
+            }
+            Some(false) => {}
+            None => refused.push(canonical.clone()),
         }
+    }
+    for canonical in &refused {
+        candidates.remove(canonical);
     }
     result.skipped_binary = u32::try_from(
         binary_paths

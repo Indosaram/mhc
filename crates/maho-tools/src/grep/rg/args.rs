@@ -71,9 +71,10 @@ pub fn argument_cost(candidate: &super::enumerate::Candidate, platform: &str) ->
     super::argv::argv_cost(&candidate.absolute.to_string_lossy(), platform)
 }
 
-/// One launch over enumerated candidates named as explicit paths. rg searches a named file
-/// as-is (no walk, ignore, glob, type or size filter), so enumeration stays the only filter
-/// and no launch re-walks a root (senpi#8024).
+/// The argument list a launch over `segment` is planned against, each candidate named as an explicit path: rg searches
+/// a named file as-is (no walk, ignore, glob, type or size filter), so enumeration stays the only filter and no launch
+/// re-walks a root (senpi#8024). A launch itself carries the fixed part of this list and names every file by the
+/// descriptor it reads instead (`pinned_files`).
 pub fn segment_flags(
     segment: &[&super::enumerate::Candidate],
     pattern: &str,
