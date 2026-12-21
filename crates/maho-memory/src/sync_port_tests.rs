@@ -850,7 +850,11 @@ fn identities_skips_an_invalid_identity_directory() {
 
     let listed = identities(&a.ctx, &Value::Null).expect("identities");
 
-    let keys: Vec<&str> = listed.identities.iter().map(|e| e.identity_key.as_str()).collect();
+    let keys: Vec<&str> = listed
+        .identities
+        .iter()
+        .map(|e| e.identity_key.as_str())
+        .collect();
     assert_eq!(keys, vec![ID], "{listed:?}");
 }
 
