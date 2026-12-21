@@ -29,6 +29,13 @@ pub struct LedgerEntry {
     /// Paths the source deleted since the previous adoption and removed here.
     #[serde(default)]
     pub deleted: Vec<String>,
+    /// Paths that could not be read this time; the base stays where it was so they are retried.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// The source's content blob id per path at `head`, recorded only when every path merged:
+    /// the per-path base of a later adoption when the adopted base commit is gone.
+    #[serde(default)]
+    pub blobs: BTreeMap<String, String>,
 }
 
 pub fn ledger_path(store: &MemoryStore) -> PathBuf {
@@ -191,6 +198,33 @@ fn decide(
     Action::Conflict
 }
 
+/// What adopting a path does when no base version can be read (§2.5): never a deletion and never
+/// an overwrite that could drop content only this store has.
+fn decide_without_base(
+    path: &str,
+    merged_before: bool,
+    committed: Option<&str>,
+    on_disk: Option<&str>,
+    peer: Option<&str>,
+) -> Action {
+    let Some(peer) = peer else {
+        return Action::Skip;
+    };
+    if on_disk != committed {
+        return if on_disk == Some(peer) {
+            Action::Skip
+        } else {
+            Action::Conflict
+        };
+    }
+    match committed {
+        None if merged_before => Action::Skip,
+        None => Action::Write(peer.to_owned()),
+        Some(local) if local == peer => Action::Skip,
+        Some(local) => decide(path, None, Some(local), Some(local), Some(peer)),
+    }
+}
+
 /// The text of `path` at commit `sha` of `store`: `Ok(None)` only when the commit's tree has no
 /// such path, `Err` when git cannot answer (a missing object, a failed command), so a lookup
 /// failure is never mistaken for a deletion.
@@ -204,34 +238,16 @@ fn text_at(store: &MemoryStore, sha: &str, path: &str) -> Result<Option<String>,
         .map(Some)
 }
 
-/// The newest commit of `target` that recorded an adoption of `source`, limited to commits that
-/// touched `path` when one is given.
-fn adopt_commit_of(
-    target: &MemoryStore,
-    source: &str,
-    path: Option<&str>,
-) -> Result<Option<String>, String> {
-    let grep = format!("--grep=chore(adopt): merge {source} at ");
-    let mut args = vec!["log", "-1", "--format=%H", "--fixed-strings", grep.as_str()];
-    if let Some(path) = path {
-        args.extend(["--", path]);
-    }
-    let sha = target.git_ok(&target.paths.repo, &args)?;
-    let sha = sha.trim();
-    Ok((!sha.is_empty()).then(|| sha.to_owned()))
-}
-
 fn adopt_commit(target: &MemoryStore, source: &str) -> Option<String> {
-    adopt_commit_of(target, source, None).ok().flatten()
-}
-
-/// What an earlier adoption of `source` last wrote to `path` in `target`: the path at the newest
-/// adoption commit of `source` that touched it, `None` when no adoption brought it in.
-fn adopted_text(target: &MemoryStore, source: &str, path: &str) -> Result<Option<String>, String> {
-    match adopt_commit_of(target, source, Some(path))? {
-        Some(sha) => text_at(target, &sha, path),
-        None => Ok(None),
-    }
+    let grep = format!("--grep=chore(adopt): merge {source} at ");
+    let sha = target
+        .git_ok(
+            &target.paths.repo,
+            &["log", "-1", "--format=%H", "--fixed-strings", &grep],
+        )
+        .ok()?;
+    let sha = sha.trim();
+    (!sha.is_empty()).then(|| sha.to_owned())
 }
 
 /// The ledger of `target`; a ledger file that no longer parses is kept aside as
@@ -254,47 +270,59 @@ fn load_ledger(target: &MemoryStore) -> Vec<LedgerEntry> {
     }
 }
 
-/// Where the base of a later adoption of one source comes from.
+/// The ref in the adopting store that holds the source commit last adopted in full (every
+/// changed path merged): the base of the next adoption, kept in the adopting store so a reset or
+/// recreated source and a lost ledger do not lose it.
+pub fn adopted_ref(source: &str) -> String {
+    let hash: String = crate::store::sha256_hex(source).chars().take(16).collect();
+    format!("refs/mhc-adopted/{hash}")
+}
+
+fn incoming_ref(source: &str) -> String {
+    format!("{}-incoming", adopted_ref(source))
+}
+
+fn resolve(store: &MemoryStore, reference: &str) -> Option<String> {
+    store
+        .git(&[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{reference}^{{commit}}"),
+        ])
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| output.text().trim().to_owned())
+}
+
+fn content_paths_at(store: &MemoryStore, sha: &str) -> Result<BTreeMap<String, String>, String> {
+    let listing = store.git_ok(&store.paths.repo, &["ls-tree", "-r", "-z", sha])?;
+    Ok(crate::git_tree::parse_ls_tree_blobs(&listing)
+        .into_iter()
+        .filter(|blob| crate::engine::is_content_path(&blob.path))
+        .map(|blob| (blob.path, blob.oid))
+        .collect())
+}
+
+/// How the base of each path of one adoption is known.
 enum Base {
-    /// The source's own version at the previously adopted, still reachable `HEAD`.
-    Source(String),
-    /// What the adopting store's own adoption commits of this source last wrote to each path, when
-    /// the source's recorded `HEAD` is gone (the source was reset or recreated) or the ledger was
-    /// lost.
-    Adopted,
-    /// No base: a first adoption.
-    None,
+    /// The source commit last adopted in full, read from the adopting store's own ref.
+    Adopted(String),
+    /// A first adoption: nothing of this source was ever merged, so every path has no base.
+    First,
+    /// The source was adopted before but its base commit is gone (an adoption from a build that
+    /// kept no ref, with the objects pruned): the per-path blob ids of the ledger are used when
+    /// the objects still exist, and a path with no readable base is never overwritten blindly.
+    Lost(BTreeMap<String, String>),
 }
 
-/// The content paths that differ between `from` and `to` in `store`, or `None` when `from` is no
-/// longer a commit there (the store was reset), which makes the caller rescan everything.
-fn changed_paths(store: &MemoryStore, from: &str, to: &str) -> Option<Vec<String>> {
-    let reachable = store
-        .git(&["cat-file", "-e", &format!("{from}^{{commit}}")])
-        .is_ok_and(|output| output.success);
-    if !reachable {
-        return None;
-    }
-    let listing = store
-        .git_ok(
-            &store.paths.repo,
-            &["diff", "--name-only", "-z", "--no-renames", from, to],
-        )
-        .ok()?;
-    Some(
-        listing
-            .split('\0')
-            .filter(|path| crate::engine::is_content_path(path))
-            .map(str::to_owned)
-            .collect(),
-    )
-}
-
-/// Merge the committed content of each existing store in `sources` into `target` (§2.5), skipping
-/// sources the ledger already holds at their current `HEAD`. A source adopted before contributes
-/// only what changed since the adopted `HEAD`, merged three-way against that version. `date`
-/// (`yyyymmdd`) and `machine` name the conflict files. Returns the new ledger entries. The caller
-/// has opened `target`.
+/// Merge the committed content of each existing store in `sources` into `target` (§2.5). Each
+/// source's `HEAD` is fetched into the adopting store, and the paths that changed since the
+/// source commit last adopted in full are merged three-way against that commit. A source whose
+/// `HEAD` was already adopted in full is skipped. A source that cannot be read (a fetch or lookup
+/// failure) is reported, merges what it can, and keeps its previous base so the rest is retried
+/// on the next run. `date` (`yyyymmdd`) and `machine` name the conflict files. Returns the new
+/// ledger entries. The caller has opened `target`.
 pub fn adopt(
     root: &Path,
     target: &MemoryStore,
@@ -309,11 +337,16 @@ pub fn adopt(
         .map(|source| MemoryStore::new(root, source))
         .filter(|store| store.paths.repo.join(".git").is_dir())
         .filter_map(|store| store.head().map(|head| (store, head)))
-        .filter(|(store, head)| {
-            !ledger
-                .iter()
-                .any(|entry| entry.source == store.identity && entry.head == *head)
-        })
+        .filter(
+            |(store, head)| match resolve(target, &adopted_ref(&store.identity)) {
+                Some(adopted) => adopted != *head,
+                None => !ledger
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.source == store.identity)
+                    .is_some_and(|entry| entry.head == *head && entry.skipped.is_empty()),
+            },
+        )
         .collect();
     if pending.is_empty() {
         return Ok(Vec::new());
@@ -321,128 +354,199 @@ pub fn adopt(
     let machine = safe_form(machine);
     let _writer = target.writer_lock("memory-adopt")?;
     let mut entries = Vec::new();
-    for (source, head) in pending {
-        let committed: BTreeMap<String, Option<String>> = target
-            .committed_files()?
-            .into_iter()
-            .map(|file| (file.path, file.content))
-            .collect();
-        let local_of = |path: &str| match committed.get(path) {
-            Some(Some(content)) => Some(content.clone()),
-            Some(None) => target.committed_text(path),
-            None => None,
-        };
-        let previous = ledger
-            .iter()
-            .rev()
-            .find(|entry| entry.source == source.identity)
-            .map(|entry| entry.head.clone());
-        let merged_before: std::collections::BTreeSet<String> = ledger
-            .iter()
-            .filter(|entry| entry.source == source.identity)
-            .flat_map(|entry| entry.merged.iter().cloned())
-            .collect();
-        let (base, paths) = match previous
-            .as_deref()
-            .and_then(|from| changed_paths(&source, from, &head).map(|paths| (from, paths)))
-        {
-            Some((from, paths)) => (Base::Source(from.to_owned()), paths),
-            None => (
-                adopt_commit(target, &source.identity).map_or(Base::None, |_| Base::Adopted),
-                source
-                    .committed_files_at(&head)?
-                    .into_iter()
-                    .map(|file| file.path)
-                    .collect(),
-            ),
-        };
-        let mut entry = LedgerEntry {
-            source: source.identity.clone(),
-            source_repo: source.paths.repo.to_string_lossy().into_owned(),
-            head: head.clone(),
-            adopted_at: crate::engine::now_iso(),
-            ..LedgerEntry::default()
-        };
-        let mut written = Vec::new();
-        for path in paths {
-            let looked_up = text_at(&source, &head, &path).and_then(|peer| {
-                let base = match &base {
-                    Base::Source(sha) => text_at(&source, sha, &path)?,
-                    Base::Adopted => adopted_text(target, &source.identity, &path)?,
-                    Base::None => None,
-                };
-                Ok((peer, base))
-            });
-            let (peer, path_base) = match looked_up {
-                Ok(found) => found,
-                Err(error) => {
-                    crate::engine::warn(&format!(
-                        "memory: adopting {path} from {} skipped: {error}",
-                        source.identity
-                    ));
-                    continue;
-                }
+    for (source, _) in pending {
+        match adopt_one(target, &source, &ledger, date, &machine) {
+            Ok(entry) => {
+                ledger.push(entry.clone());
+                write_atomic(
+                    &ledger_path(target),
+                    serde_json::to_string_pretty(&ledger)
+                        .map_err(|error| error.to_string())?
+                        .as_bytes(),
+                )?;
+                entries.push(entry);
+            }
+            Err(error) => crate::engine::warn(&format!(
+                "memory: adopting {} into {} skipped, retried next time: {error}",
+                source.identity, target.identity
+            )),
+        }
+    }
+    Ok(entries)
+}
+
+fn adopt_one(
+    target: &MemoryStore,
+    source: &MemoryStore,
+    ledger: &[LedgerEntry],
+    date: &str,
+    machine: &str,
+) -> Result<LedgerEntry, String> {
+    let incoming = incoming_ref(&source.identity);
+    let source_repo = source.paths.repo.to_string_lossy().into_owned();
+    target.git_ok(
+        &target.paths.repo,
+        &[
+            "fetch",
+            "-q",
+            "--no-tags",
+            &source_repo,
+            &format!("+HEAD:{incoming}"),
+        ],
+    )?;
+    let head = resolve(target, &incoming).ok_or("the fetched source HEAD is not a commit")?;
+    let incoming_blobs = content_paths_at(target, &head)?;
+    let history: Vec<&LedgerEntry> = ledger
+        .iter()
+        .filter(|entry| entry.source == source.identity)
+        .collect();
+    let merged_before: std::collections::BTreeSet<&str> = history
+        .iter()
+        .flat_map(|entry| entry.merged.iter().map(String::as_str))
+        .collect();
+    let base = match resolve(target, &adopted_ref(&source.identity)) {
+        Some(sha) => Base::Adopted(sha),
+        None if history.is_empty() && adopt_commit(target, &source.identity).is_none() => {
+            Base::First
+        }
+        None => Base::Lost(
+            history
+                .iter()
+                .rev()
+                .find(|entry| !entry.blobs.is_empty())
+                .map(|entry| entry.blobs.clone())
+                .unwrap_or_default(),
+        ),
+    };
+    let paths: Vec<String> = match &base {
+        Base::Adopted(sha) => target
+            .git_ok(
+                &target.paths.repo,
+                &["diff", "--name-only", "-z", "--no-renames", sha, &head],
+            )?
+            .split('\0')
+            .filter(|path| crate::engine::is_content_path(path))
+            .map(str::to_owned)
+            .collect(),
+        Base::First | Base::Lost(_) => incoming_blobs.keys().cloned().collect(),
+    };
+    let committed: BTreeMap<String, Option<String>> = target
+        .committed_files()?
+        .into_iter()
+        .map(|file| (file.path, file.content))
+        .collect();
+    let mut entry = LedgerEntry {
+        source: source.identity.clone(),
+        source_repo,
+        head: head.clone(),
+        adopted_at: crate::engine::now_iso(),
+        blobs: incoming_blobs,
+        ..LedgerEntry::default()
+    };
+    let mut written = Vec::new();
+    for path in paths {
+        let looked_up = text_at(target, &head, &path).and_then(|peer| {
+            let path_base = match &base {
+                Base::Adopted(sha) => Some(text_at(target, sha, &path)?),
+                Base::First => Some(None),
+                Base::Lost(blobs) => match blobs.get(&path) {
+                    Some(oid) => target
+                        .git(&["cat-file", "blob", oid])
+                        .ok()
+                        .filter(|output| output.success)
+                        .map(|output| Some(output.text())),
+                    None => None,
+                },
             };
-            let local = local_of(&path);
-            // Without any base, a file an earlier adoption brought in and this store removed since
-            // stays removed.
-            if matches!(base, Base::None) && local.is_none() && merged_before.contains(&path) {
+            let local = match committed.get(&path) {
+                Some(Some(content)) => Some(content.clone()),
+                Some(None) => Some(
+                    target
+                        .committed_text(&path)
+                        .ok_or_else(|| format!("{path}: unreadable at HEAD"))?,
+                ),
+                None => None,
+            };
+            Ok((peer, path_base, local))
+        });
+        let (peer, path_base, local) = match looked_up {
+            Ok(found) => found,
+            Err(error) => {
+                crate::engine::warn(&format!(
+                    "memory: adopting {path} from {} skipped: {error}",
+                    source.identity
+                ));
+                entry.skipped.push(path);
                 continue;
             }
-            let on_disk = std::fs::read_to_string(target.paths.repo.join(&path)).ok();
-            match decide(
+        };
+        let on_disk = std::fs::read_to_string(target.paths.repo.join(&path)).ok();
+        let action = match path_base {
+            Some(path_base) => decide(
                 &path,
                 path_base.as_deref(),
                 local.as_deref(),
                 on_disk.as_deref(),
                 peer.as_deref(),
-            ) {
-                Action::Skip => {}
-                Action::Write(text) => {
-                    write_atomic(&target.paths.repo.join(&path), text.as_bytes())?;
-                    entry.merged.push(path.clone());
-                    written.push(path);
+            ),
+            // No base can be read: never overwrite or delete on a guess.
+            None => decide_without_base(
+                &path,
+                merged_before.contains(path.as_str()),
+                local.as_deref(),
+                on_disk.as_deref(),
+                peer.as_deref(),
+            ),
+        };
+        match action {
+            Action::Skip => {}
+            Action::Write(text) => {
+                write_atomic(&target.paths.repo.join(&path), text.as_bytes())?;
+                entry.merged.push(path.clone());
+                written.push(path);
+            }
+            Action::Delete => {
+                std::fs::remove_file(target.paths.repo.join(&path))
+                    .map_err(|error| format!("{path}: {error}"))?;
+                entry.deleted.push(path.clone());
+                written.push(path);
+            }
+            Action::Conflict => {
+                let Some(peer) = peer else { continue };
+                let conflict = conflict_path(&target.paths.repo, &path, date, machine, &peer);
+                if !committed.contains_key(&conflict) {
+                    write_atomic(&target.paths.repo.join(&conflict), peer.as_bytes())?;
+                    written.push(conflict.clone());
                 }
-                Action::Delete => {
-                    std::fs::remove_file(target.paths.repo.join(&path))
-                        .map_err(|error| format!("{path}: {error}"))?;
-                    entry.deleted.push(path.clone());
-                    written.push(path);
-                }
-                Action::Conflict => {
-                    let Some(peer) = peer else { continue };
-                    let conflict = conflict_path(&target.paths.repo, &path, date, &machine, &peer);
-                    if !committed.contains_key(&conflict) {
-                        write_atomic(&target.paths.repo.join(&conflict), peer.as_bytes())?;
-                        written.push(conflict.clone());
-                    }
-                    entry.conflicts.push(conflict);
-                }
+                entry.conflicts.push(conflict);
             }
         }
-        let short: String = head.chars().take(12).collect();
-        target.commit_paths(
-            &written,
-            &format!("chore(adopt): merge {} at {short}", source.identity),
-        )?;
-        if !entry.conflicts.is_empty() {
-            crate::engine::warn(&format!(
-                "memory: adopting {} into {} kept {} conflicting file(s) as .sync-conflict- copies",
-                source.identity,
-                target.identity,
-                entry.conflicts.len()
-            ));
-        }
-        ledger.push(entry.clone());
-        write_atomic(
-            &ledger_path(target),
-            serde_json::to_string_pretty(&ledger)
-                .map_err(|error| error.to_string())?
-                .as_bytes(),
-        )?;
-        entries.push(entry);
     }
-    Ok(entries)
+    let short: String = head.chars().take(12).collect();
+    target.commit_paths(
+        &written,
+        &format!("chore(adopt): merge {} at {short}", source.identity),
+    )?;
+    // Only a fully merged commit becomes the next base; a skipped path is retried from the old one.
+    if !entry.skipped.is_empty() {
+        entry.blobs.clear();
+    }
+    if entry.skipped.is_empty() {
+        target.git_ok(
+            &target.paths.repo,
+            &["update-ref", &adopted_ref(&source.identity), &head],
+        )?;
+    }
+    target.git_ok(&target.paths.repo, &["update-ref", "-d", &incoming])?;
+    if !entry.conflicts.is_empty() {
+        crate::engine::warn(&format!(
+            "memory: adopting {} into {} kept {} conflicting file(s) as .sync-conflict- copies",
+            source.identity,
+            target.identity,
+            entry.conflicts.len()
+        ));
+    }
+    Ok(entry)
 }
 
 /// The marker under a store's `runtime/` naming the canonical origin of the checkouts it served.
@@ -1015,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recreated_source_or_a_lost_ledger_uses_the_adoption_commit_as_base() {
+    fn a_recreated_source_or_a_lost_ledger_keeps_the_adopted_base() {
         if !crate::engine::git_available() {
             return;
         }
@@ -1128,6 +1232,19 @@ mod tests {
         assert!(conflict_files(&target).is_empty());
     }
 
+    fn loose_object(store: &MemoryStore, rev: &str) -> PathBuf {
+        let oid = store
+            .git_ok(&store.paths.repo, &["rev-parse", rev])
+            .expect("oid");
+        let oid = oid.trim();
+        store
+            .paths
+            .repo
+            .join(".git/objects")
+            .join(&oid[..2])
+            .join(&oid[2..])
+    }
+
     #[test]
     fn a_failed_lookup_is_not_read_as_a_deletion() {
         if !crate::engine::git_available() {
@@ -1142,26 +1259,199 @@ mod tests {
         adopt(root.path(), &target, &sources, "20261221", "m").expect("first");
         commit_changes(&source, &[("notes/x.md", Some(&note("two")))]);
         // The new blob goes missing: git still lists the path but cannot read it.
-        let oid = source
-            .git_ok(&source.paths.repo, &["rev-parse", "HEAD:notes/x.md"])
-            .expect("oid");
-        let oid = oid.trim();
-        std::fs::remove_file(
-            source
-                .paths
-                .repo
-                .join(".git/objects")
-                .join(&oid[..2])
-                .join(&oid[2..]),
-        )
-        .expect("remove blob");
+        let blob = loose_object(&source, "HEAD:notes/x.md");
+        let bytes = std::fs::read(&blob).expect("blob");
+        std::fs::remove_file(&blob).expect("remove blob");
         assert!(text_at(&source, "HEAD", "notes/x.md").is_err());
         assert_eq!(text_at(&source, "HEAD", "notes/none.md"), Ok(None));
         let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("again");
+        assert!(entries.is_empty());
         assert_eq!(target.committed_text("notes/x.md"), Some(note("one")));
-        assert!(entries[0].deleted.is_empty());
-        assert!(entries[0].merged.is_empty());
         assert!(conflict_files(&target).is_empty());
+        // Once the source is readable again, the change it could not deliver arrives.
+        std::fs::write(&blob, bytes).expect("restore blob");
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("third");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(target.committed_text("notes/x.md"), Some(note("two")));
+        assert!(conflict_files(&target).is_empty());
+    }
+
+    #[test]
+    fn a_path_skipped_on_lookup_is_retried_from_the_same_base() {
+        if !crate::engine::git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let fact = |body: &str| format!("---\ndescription: f\n---\n{body}\n");
+        let source = store_with(
+            root.path(),
+            "app-1111aaaa",
+            &[("notes/facts/x.md", &fact("- one"))],
+        );
+        let target = MemoryStore::new(root.path(), "app-2222bbbb");
+        target.open().expect("open");
+        let sources = vec!["app-1111aaaa".to_owned()];
+        adopt(root.path(), &target, &sources, "20261221", "m").expect("first");
+        let base = resolve(&target, &adopted_ref("app-1111aaaa")).expect("adopted ref");
+        commit_changes(
+            &target,
+            &[("notes/facts/x.md", Some(&fact("- one\n- local")))],
+        );
+        commit_changes(
+            &source,
+            &[
+                ("notes/facts/x.md", Some(&fact("- one\n- two"))),
+                ("notes/y.md", Some(&fact("why"))),
+            ],
+        );
+        // The base version of x.md is no longer readable in the adopting store.
+        let blob = loose_object(&target, &format!("{base}:notes/facts/x.md"));
+        let bytes = std::fs::read(&blob).expect("blob");
+        std::fs::remove_file(&blob).expect("remove blob");
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("again");
+        assert_eq!(entries[0].skipped, vec!["notes/facts/x.md".to_owned()]);
+        assert!(entries[0].blobs.is_empty());
+        assert_eq!(target.committed_text("notes/y.md"), Some(fact("why")));
+        assert_eq!(
+            resolve(&target, &adopted_ref("app-1111aaaa")).as_deref(),
+            Some(base.as_str())
+        );
+        // The source has no new commit, but the skipped path is retried from the old base.
+        std::fs::write(&blob, bytes).expect("restore blob");
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("retry");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].skipped.is_empty());
+        let text = target.committed_text("notes/facts/x.md").expect("x");
+        assert!(text.contains("- local") && text.contains("- two"), "{text}");
+        assert_eq!(target.committed_text("notes/y.md"), Some(fact("why")));
+        assert!(conflict_files(&target).is_empty());
+        assert_ne!(
+            resolve(&target, &adopted_ref("app-1111aaaa")).as_deref(),
+            Some(base.as_str())
+        );
+    }
+
+    #[test]
+    fn a_union_of_two_sources_keeps_local_lines_after_a_source_is_recreated() {
+        if !crate::engine::git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let fact = |body: &str| format!("---\ndescription: f\n---\n{body}\n");
+        store_with(
+            root.path(),
+            "one-1111aaaa",
+            &[("notes/facts/f.md", &fact("- from one"))],
+        );
+        store_with(
+            root.path(),
+            "two-2222bbbb",
+            &[("notes/facts/f.md", &fact("- from two"))],
+        );
+        let target = MemoryStore::new(root.path(), "app-3333cccc");
+        target.open().expect("open");
+        let sources = vec!["one-1111aaaa".to_owned(), "two-2222bbbb".to_owned()];
+        adopt(root.path(), &target, &sources, "20261221", "m").expect("first");
+        let merged = target.committed_text("notes/facts/f.md").expect("f");
+        assert!(
+            merged.contains("- from one") && merged.contains("- from two"),
+            "{merged}"
+        );
+        commit_changes(
+            &target,
+            &[("notes/facts/f.md", Some(&format!("{merged}- mine\n")))],
+        );
+        recreate(
+            root.path(),
+            "one-1111aaaa",
+            &[
+                ("notes/facts/f.md", &fact("- from one\n- one again")),
+                ("notes/recreated.md", &fact("new history")),
+            ],
+        );
+        let entries = adopt(root.path(), &target, &sources, "20261221", "m").expect("again");
+        assert_eq!(entries.len(), 1);
+        let text = target.committed_text("notes/facts/f.md").expect("f");
+        for line in ["- from one", "- from two", "- mine", "- one again"] {
+            assert!(text.contains(line), "{line} missing: {text}");
+        }
+        assert!(conflict_files(&target).is_empty());
+
+        // Without the adopted ref (an adoption recorded by an older build), the ledger's blob ids
+        // are the base, and a missing base never becomes a blind overwrite.
+        target
+            .git_ok(
+                &target.paths.repo,
+                &["update-ref", "-d", &adopted_ref("one-1111aaaa")],
+            )
+            .expect("drop ref");
+        recreate(
+            root.path(),
+            "one-1111aaaa",
+            &[
+                (
+                    "notes/facts/f.md",
+                    &fact("- from one\n- one again\n- third"),
+                ),
+                ("notes/recreated.md", &fact("history three")),
+            ],
+        );
+        adopt(root.path(), &target, &sources, "20261221", "m").expect("third");
+        let text = target.committed_text("notes/facts/f.md").expect("f");
+        for line in [
+            "- from one",
+            "- from two",
+            "- mine",
+            "- one again",
+            "- third",
+        ] {
+            assert!(text.contains(line), "{line} missing: {text}");
+        }
+        assert_eq!(
+            target.committed_text("notes/recreated.md"),
+            Some(fact("history three"))
+        );
+        assert!(conflict_files(&target).is_empty());
+    }
+
+    #[test]
+    fn without_a_base_nothing_is_deleted_or_overwritten_blindly() {
+        // A source deletion with no base is not applied.
+        assert!(matches!(
+            decide_without_base("notes/a.md", true, Some("l\n"), Some("l\n"), None),
+            Action::Skip
+        ));
+        // A file removed here after an earlier adoption stays removed.
+        assert!(matches!(
+            decide_without_base("notes/a.md", true, None, None, Some("p\n")),
+            Action::Skip
+        ));
+        // A file this store never had arrives.
+        assert!(matches!(
+            decide_without_base("notes/a.md", false, None, None, Some("p\n")),
+            Action::Write(text) if text == "p\n"
+        ));
+        // A differing ordinary file becomes a conflict copy, never an overwrite.
+        assert!(matches!(
+            decide_without_base("notes/a.md", false, Some("l\n"), Some("l\n"), Some("p\n")),
+            Action::Conflict
+        ));
+        // A differing union file only gains lines.
+        assert!(matches!(
+            decide_without_base(
+                "notes/facts/a.md",
+                false,
+                Some("- l\n"),
+                Some("- l\n"),
+                Some("- p\n"),
+            ),
+            Action::Write(text) if text == "- l\n\n- p\n"
+        ));
+        // A dirty working file is left alone.
+        assert!(matches!(
+            decide_without_base("notes/a.md", false, Some("l\n"), Some("wip\n"), Some("p\n")),
+            Action::Conflict
+        ));
     }
 
     #[test]

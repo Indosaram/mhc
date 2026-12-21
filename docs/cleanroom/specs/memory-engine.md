@@ -137,22 +137,25 @@ store by a session that is not recall-only (an unbound session, or a tool call's
   checkout). A legacy store that has no `runtime/origin.json` and whose checkout was deleted (or
   whose linked worktree entry was pruned) before a marker-writing build opened it is not adopted:
   stores record no working directory, so its origin cannot be recovered.
-- A source is adopted when its `repo/` is a git repository with a `HEAD` and the adoption ledger
-  `runtime/adoptions.json` of the adopting store has no entry for that source at that `HEAD`.
-- First adoption of a source: every committed content file at its `HEAD` is a candidate, with no
-  base. Later adoption of a source with a ledger entry: only the content paths that differ
-  between the newest recorded `HEAD` and the current one (`git diff --name-only --no-renames`)
-  are candidates, each with the source's version at the recorded `HEAD` as the base.
-- When the recorded `HEAD` is no longer a commit of the source (the source was reset or
-  recreated), or the ledger is missing or unreadable (an unreadable ledger is kept as
-  `adoptions.json.unreadable`, never deleted), every committed content file of the source is a
-  candidate. If the adopting store has a commit `chore(adopt): merge <source id> at ...`, the base
-  of each path is the path's content at the newest such commit that touched it (what an earlier
-  adoption last wrote; absent when no adoption brought the path in). Without any such commit
-  there is no base, and a path a ledger entry of this source lists under `merged` that is absent
-  from the adopting store is skipped (it was removed after it was adopted).
-- A path whose source or base version git cannot read (a missing object, a failed command) is
-  skipped with a diagnostic; only a path absent from the commit's tree counts as deleted.
+- Each adoption fetches the source's `HEAD` into the adopting store
+  (`refs/mhc-adopted/<16 hex of SHA-256 of the source id>-incoming`, removed afterwards), so every
+  version is read from the adopting store's own objects. When every candidate path merged, the
+  ref `refs/mhc-adopted/<16 hex>` is moved to that commit: it is the base of the next adoption and
+  keeps its objects reachable, so a reset or recreated source and a lost ledger do not lose it.
+- A source is skipped when that ref already names its `HEAD`, or, without the ref, when the
+  newest ledger entry of the source has that `HEAD` and no skipped paths. A source that cannot be
+  fetched is reported and retried on the next run, with no ledger entry.
+- Candidates and base: with the ref, the content paths that differ between the ref and the
+  fetched `HEAD` (`git diff --name-only --no-renames`), each with its version at the ref as the
+  base. A first adoption (no ref, no ledger entry and no `chore(adopt): merge <source id>` commit)
+  takes every committed content file with no base. Otherwise (the source was adopted by a build
+  that kept no ref, or the ref was removed) every committed content file is a candidate and its
+  base is the blob the newest fully merged ledger entry recorded for that path (`blobs`), when that
+  object still exists; a path with no readable base follows the no-base rules below.
+- A path whose source, base or local version git cannot read is skipped with a diagnostic and
+  listed under `skipped`; only a path absent from the commit's tree counts as deleted. A run with
+  a skipped path leaves the ref where it was, so the next run retries those paths from the same
+  base even when the source has no new commit.
 - Under the adopting store's writer lock, each candidate path is merged; `local` is the adopting
   store's committed version, `peer` the source's version at its `HEAD` (absent when deleted):
   - `peer` equals the base: nothing (only the adopting store changed it, if anyone did);
@@ -169,13 +172,19 @@ store by a session that is not recall-only (an unbound session, or a tool call's
     neither `local` nor the base carries, in `peer`'s order (a line the base had and `local`
     lacks was removed here on purpose); `local`'s frontmatter stays;
   - otherwise: conflict copy.
+  With no readable base: a source deletion is not applied; a path this store never had is
+  copied; a path a ledger entry lists under `merged` that is absent here stays absent; an equal
+  file is left; a differing file still exactly as seeded takes the source's version; a differing
+  append-style file is unioned (it only gains lines); any other differing file, and a dirty one,
+  gets a conflict copy. Nothing is overwritten or deleted on a guess.
   A conflict copy keeps the local file in place and writes `peer` to
   `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a name
   already taken by different content gets `-2`, `-3`, ...); a diagnostic names the number of
   conflict files.
 - The written and deleted paths are committed as `chore(adopt): merge <source id> at <12-hex
   HEAD>` and an entry `{source, source_repo, head, adopted_at, merged, conflicts, deleted}` is
-  appended to the ledger.
+  appended to the ledger, with `skipped` and, for a fully merged run, `blobs` (path to blob id at
+  `head`).
 - Source stores are only read: nothing in them is changed, moved or deleted (only their
   `runtime/origin.json` marker is written).
 - A failed adoption is reported as a diagnostic and never fails the turn or the tool call.
