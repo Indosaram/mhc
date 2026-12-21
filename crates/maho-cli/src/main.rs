@@ -40,6 +40,9 @@ fn main() {
     // own and panics on the first TLS handshake that relies on the process default used by reqwest.
     // An `Err` only means a provider is already installed.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // senpi `stale-extension-containment.ts`: a retired generation's background task that touches
+    // its ctx must not surface as a crash report.
+    maho_core::stale_extension_containment::install_stale_extension_panic_containment();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
     // thread only waits in `join`, so the process stays effectively single-threaded through the
@@ -51,8 +54,15 @@ fn main() {
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
-            // The panic hook already reported it; keep the exit code a main-thread panic has.
-            Err(_) => std::process::exit(101),
+            // The panic hook already reported it, except a stale extension ctx, which it contains;
+            // keep the exit code a main-thread panic has.
+            Err(payload) => {
+                if let Some(failure) = payload.downcast_ref::<maho_ext_api::ExtensionFailure>() {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr(), "{}", failure.message);
+                }
+                std::process::exit(101)
+            }
         },
         Err(error) => Err(format!("failed to start the entry thread: {error}")),
     };

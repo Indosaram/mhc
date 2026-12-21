@@ -405,7 +405,10 @@ run's launcher in `active.lock`, so its own crash is detectable the same way.
    `quick`; configured models first, then the built-in category's lane) that the session recorded
    credentials for (`runtime/reflection/lane.json` `available`, written each turn with the session
    model), else the recorded session model. Without a credentials record only a configured category
-   model is used before the session model. Bounded by `memory.reflection.timeout_minutes` (kill on expiry → `timed_out`).
+   model is used before the session model. A child that fails because its provider refuses the
+   model for now (HTTP 429/5xx, or a retry delay too long to wait for) is started again from a
+   fresh worktree on the next such candidate; the session model is not a fallback for a refused
+   category model. Each attempt is bounded by `memory.reflection.timeout_minutes` (kill on expiry → `timed_out`).
 5. Outcome:
    - child failed to start or exited non-zero → `failed`;
    - no changes in the worktree → `no_changes`;
