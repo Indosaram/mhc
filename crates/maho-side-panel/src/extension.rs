@@ -177,7 +177,7 @@ fn fullscreen_layout(agent_dir: &Path) -> bool {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         })
-        .is_some_and(|mode| mode == "fullscreen")
+        .is_none_or(|mode| mode != "regular")
 }
 
 fn session_facts(ctx: &ExtensionContext) -> SessionFacts {
@@ -703,5 +703,25 @@ mod tests {
             &json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }),
         );
         assert_eq!(facts.cache_hit_rate, None);
+    }
+
+    #[test]
+    fn fullscreen_layout_defaults_to_true_unless_settings_select_regular() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(fullscreen_layout(dir.path()));
+
+        std::fs::write(dir.path().join("settings.json"), "{}").expect("write empty");
+        assert!(fullscreen_layout(dir.path()));
+
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"tuiMode":"fullscreen"}"#,
+        )
+        .expect("write fullscreen");
+        assert!(fullscreen_layout(dir.path()));
+
+        std::fs::write(dir.path().join("settings.json"), r#"{"tuiMode":"regular"}"#)
+            .expect("write regular");
+        assert!(!fullscreen_layout(dir.path()));
     }
 }

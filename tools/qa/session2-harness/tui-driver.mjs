@@ -175,7 +175,7 @@ const waitFor = (label, pred, ms = 45_000) =>
 // write is awaited before the buffer is read (no blank/stale screenshots).
 const writeSync = (data) => new Promise((resolvePromise) => vt.write(data, () => resolvePromise()));
 
-const modeArgs = MODE === "fullscreen" ? ["--tui-mode", "fullscreen"] : [];
+const modeArgs = ["--tui-mode", MODE === "fullscreen" ? "fullscreen" : "regular"];
 const themeArgs = themePath ? ["--theme", themePath, ...(themeName ? ["--use-theme", themeName] : [])] : [];
 const proc = Bun.spawn(
 	[binary, ...modeArgs, ...themeArgs, "--offline", "--no-tools", "--no-skills", "--no-prompt-templates", "--model", "offline/offline"],

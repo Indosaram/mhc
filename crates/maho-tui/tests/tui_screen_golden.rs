@@ -5544,3 +5544,89 @@ mod alt_screen_controls {
         assert!(shows(&alt, "↑ ↓"));
     }
 }
+
+struct SharedLines {
+    lines: Rc<RefCell<Vec<String>>>,
+    renders: Rc<RefCell<usize>>,
+}
+
+impl Component for SharedLines {
+    fn render(&mut self, _width: usize) -> Vec<String> {
+        *self.renders.borrow_mut() += 1;
+        self.lines.borrow().clone()
+    }
+}
+
+#[test]
+fn staged_dock_tail_matches_a_full_render_without_rerendering_history() {
+    let history: Vec<String> = (0..300).map(|i| format!("history line {i}")).collect();
+    let dock = |selected: usize, rows: usize| -> Vec<String> {
+        (0..rows)
+            .map(|i| format!("{} model-{i}", if i == selected { ">" } else { " " }))
+            .collect()
+    };
+    let frame = |tail: &[String]| -> Vec<String> {
+        history
+            .iter()
+            .cloned()
+            .chain(tail.iter().cloned())
+            .collect()
+    };
+    let screen_with = |lines: &Rc<RefCell<Vec<String>>>, renders: &Rc<RefCell<usize>>| {
+        let mut screen = TuiMainScreen::new();
+        screen.base.set_mux_detector(Box::new(|| false));
+        screen.base.add_child(Rc::new(RefCell::new(SharedLines {
+            lines: Rc::clone(lines),
+            renders: Rc::clone(renders),
+        })));
+        screen
+    };
+    let terminal = || RecordingTerminal {
+        columns: 80,
+        rows: 24,
+        out: String::new(),
+    };
+
+    let staged_lines = Rc::new(RefCell::new(frame(&dock(0, 6))));
+    let staged_renders = Rc::new(RefCell::new(0));
+    let mut staged = screen_with(&staged_lines, &staged_renders);
+    let mut staged_term = terminal();
+    let full_lines = Rc::new(RefCell::new(frame(&dock(0, 6))));
+    let full_renders = Rc::new(RefCell::new(0));
+    let mut full = screen_with(&full_lines, &full_renders);
+    let mut full_term = terminal();
+    staged.base.do_render(&mut staged_term);
+    full.base.do_render(&mut full_term);
+
+    for (selected, rows) in [(1, 6), (2, 6), (0, 4), (3, 4)] {
+        let tail = dock(selected, rows);
+        *staged_lines.borrow_mut() = frame(&tail);
+        *full_lines.borrow_mut() = frame(&tail);
+        let renders_before = *staged_renders.borrow();
+        staged_term.out.clear();
+        full_term.out.clear();
+        staged.base.stage_raw_tail_update(history.len(), tail);
+        staged.base.do_render(&mut staged_term);
+        full.base.do_render(&mut full_term);
+
+        assert_eq!(
+            staged_term.out, full_term.out,
+            "selected {selected}, {rows} dock rows: staged tail bytes differ from a full render"
+        );
+        assert_eq!(
+            staged.base.state.borrow().previous_lines,
+            full.base.state.borrow().previous_lines
+        );
+        assert_eq!(
+            staged.base.previous_lines_utf16_bytes(),
+            full.base.previous_lines_utf16_bytes()
+        );
+        if rows == 6 {
+            assert_eq!(
+                *staged_renders.borrow(),
+                renders_before,
+                "a same-height dock update must not re-render the history"
+            );
+        }
+    }
+}

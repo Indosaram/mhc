@@ -119,6 +119,10 @@ fn a_silent_host_disables_input_after_the_freshness_window() {
         stop_path_unavailable(&refused),
         (&json!("StopPathUnavailable"), &json!("heartbeat-stale"))
     );
+    let status = engine.call(12, "stopPath.status", json!({}));
+    let caps = engine.call(13, "capabilities", json!({}));
+    assert_eq!(status["result"]["reason"], json!("heartbeat-stale"));
+    assert_eq!(caps["result"]["stopReason"], json!("heartbeat-stale"));
 }
 
 #[test]

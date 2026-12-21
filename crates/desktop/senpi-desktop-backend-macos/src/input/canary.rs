@@ -121,8 +121,26 @@ pub(super) fn run(input: &mut MacInput) -> CoreResult<CanaryResult> {
     }
 }
 
-fn deliver_and_confirm(input: &mut MacInput, mut child: std::process::Child) -> CoreResult<()> {
-    let dialog = wait_for_dialog(i32::try_from(child.id()).unwrap_or(-1)).ok_or_else(|| {
+/// Kills and reaps the spawned `osascript` canary dialog on any early return.
+struct ChildGuard(Option<std::process::Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn deliver_and_confirm(input: &mut MacInput, child: std::process::Child) -> CoreResult<()> {
+    let mut guard = ChildGuard(Some(child));
+    let spawned_pid = guard
+        .0
+        .as_ref()
+        .and_then(|child| i32::try_from(child.id()).ok())
+        .unwrap_or(-1);
+    let dialog = wait_for_dialog(spawned_pid).ok_or_else(|| {
         DesktopError::input_failed("the canary dialog never exposed its OK button")
     })?;
     skylight::activate_without_raise(dialog.pid, dialog.wid)?;
@@ -147,10 +165,17 @@ fn deliver_and_confirm(input: &mut MacInput, mut child: std::process::Child) -> 
     pressed?;
     let started = Instant::now();
     loop {
+        let Some(child) = guard.0.as_mut() else {
+            return Err(DesktopError::input_failed(
+                "the canary dialog process was already released",
+            ));
+        };
         match child.try_wait() {
             Ok(Some(_)) => {
-                let receipt = child
-                    .wait_with_output()
+                let receipt = guard
+                    .0
+                    .take()
+                    .and_then(|child| child.wait_with_output().ok())
                     .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
                     .unwrap_or_default();
                 return if receipt.contains(&format!("text returned:{RECEIPT_MARKER}")) {
@@ -166,7 +191,6 @@ fn deliver_and_confirm(input: &mut MacInput, mut child: std::process::Child) -> 
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
                 return Err(DesktopError::input_failed(
                     "the canary dialog did not dismiss within the receipt deadline",
                 ));

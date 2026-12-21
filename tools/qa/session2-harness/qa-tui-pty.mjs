@@ -45,7 +45,7 @@ const waitFor = (label, pred, ms = 45000) => new Promise((resolvePromise, reject
 	check();
 });
 
-const modeArgs = MODE === "fullscreen" ? ["--tui-mode", "fullscreen"] : [];
+const modeArgs = ["--tui-mode", MODE === "fullscreen" ? "fullscreen" : "regular"];
 const proc = Bun.spawn([binary, ...modeArgs, "--offline", "--no-tools", "--no-skills", "--no-prompt-templates", "--model", "offline/offline"], {
 	cwd,
 	env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HOME: home, MAHO_CODING_AGENT_DIR: agent, TERM: "xterm-256color", COLORTERM: "truecolor", LANG: "en_US.UTF-8" },

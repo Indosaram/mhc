@@ -33,6 +33,17 @@ fn status(suspended: bool) -> Value {
     })
 }
 
+fn relay_only_status() -> Value {
+    json!({
+        "suspended": false,
+        "globalLive": false,
+        "hostRelayLive": true,
+        "heartbeatFresh": true,
+        "stopPath": "host-relay",
+        "reason": "host-relay-not-allowed",
+    })
+}
+
 fn serve(
     input: impl std::io::Read,
     mut output: impl Write,
@@ -63,6 +74,22 @@ fn serve(
             if writeln!(output, "{changed}").is_err() {
                 break;
             }
+        }
+        if failing.contains(&"relay-only")
+            && matches!(method.as_str(), "stopPath.start" | "stopPath.status")
+        {
+            let reply =
+                json!({"jsonrpc": "2.0", "id": message["id"], "result": relay_only_status()});
+            if writeln!(output, "{reply}")
+                .and_then(|()| output.flush())
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        if failing.contains(&"heartbeat-id") && method == "stopPath.heartbeat" {
+            let _ = requests.send(("heartbeat-wire".to_owned(), message.clone()));
         }
         let Some(id) = message.get("id").cloned() else {
             continue;
@@ -267,7 +294,12 @@ fn turning_on_opens_the_engine_session_in_order() {
     // When the user runs /computer on
     turn_on(&mut fixture);
     // Then hello, session.open and stopPath.start reach the engine, in that order
-    let requests = fixture.engine.drain();
+    let requests: Vec<(String, Value)> = fixture
+        .engine
+        .drain()
+        .into_iter()
+        .filter(|(method, _)| method != "stopPath.heartbeat")
+        .collect();
     let methods: Vec<&str> = requests.iter().map(|(method, _)| method.as_str()).collect();
     assert_eq!(methods, ["engine.hello", "session.open", "stopPath.start"]);
     let open = &requests[1].1;
@@ -499,7 +531,13 @@ fn computer_actions_refuses_unused_fields_before_any_input() {
             .and_then(|details| details.get("code")),
         Some(&json!(INVALID_ARGUMENTS))
     );
-    assert!(shared.engine.drain().is_empty());
+    assert!(
+        shared
+            .engine
+            .methods()
+            .into_iter()
+            .all(|method| method == "stopPath.heartbeat")
+    );
 }
 
 #[test]
@@ -713,5 +751,60 @@ fn settings_defaults_follow_the_spec() {
     assert_eq!(
         session_open_params(&gc_off, None)["screenshotGc"]["staleMs"],
         json!(u64::MAX)
+    );
+}
+
+#[test]
+fn heartbeat_sends_request_ids_and_delivers_stop_changes_while_idle() {
+    let (launcher, engine) = fake_engine(&["heartbeat-id", "chord:stopPath.heartbeat"]);
+    let io = launcher(Path::new("fake")).expect("fake engine");
+    let mut client = EngineClient::attach(io);
+    client.start_heartbeat_every(Duration::from_millis(10));
+    let wire = loop {
+        let (method, payload) = engine
+            .requests
+            .recv_timeout(WAIT)
+            .expect("heartbeat wire frame");
+        if method == "heartbeat-wire" {
+            break payload;
+        }
+    };
+    assert_eq!(wire["method"], json!("stopPath.heartbeat"));
+    assert!(wire["id"].is_u64(), "{wire}");
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if client
+            .stop_status()
+            .is_some_and(|status| is_suspended(&status))
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stopPath.changed never arrived"
+        );
+        std::thread::yield_now();
+    }
+    client.shutdown();
+    engine.exited.recv_timeout(WAIT).expect("engine exit");
+}
+
+#[test]
+fn turning_on_and_status_surface_degraded_stop_paths() {
+    let mut fixture = fixture(json!({}), &["relay-only"]);
+    let on = fixture
+        .desktop
+        .command("on", Some(fixture.session_dir.path()));
+    assert!(
+        matches!(&on, CommandReply::Warning(text)
+            if text.contains("host-relay") && text.contains("host-relay-not-allowed")),
+        "{on:?}"
+    );
+    let status = fixture.desktop.command("status", None);
+    assert!(
+        status
+            .text()
+            .contains("Stop path: host-relay (host-relay-not-allowed)"),
+        "{status:?}"
     );
 }

@@ -1,8 +1,6 @@
 //! Port of senpi `packages/tui/src/tui-main-screen.ts`.
 
 use std::cell::RefCell;
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::image_stub::is_image_line;
@@ -47,9 +45,7 @@ pub struct TuiMainScreen {
     clicks: MouseClickSynthesizer,
     mouse_press: Option<MousePress>,
     layout_revision: u64,
-    /// Fingerprint of the last committed `previous_lines` (see [`lines_fingerprint`]); only used
-    /// to detect line changes for `layout_revision`, so a full copy is not kept.
-    committed_mouse_lines: (usize, u64),
+    committed_mouse_generation: u64,
     committed_mouse_components: Vec<Rc<RefCell<dyn Component>>>,
     /// Screen cell of the last left-button press, kept even when the press hits no component so
     /// a drag can still be measured against where it started (see
@@ -76,7 +72,7 @@ impl TuiMainScreen {
             clicks: MouseClickSynthesizer::new(),
             mouse_press: None,
             layout_revision: 0,
-            committed_mouse_lines: lines_fingerprint(&[]),
+            committed_mouse_generation: 0,
             committed_mouse_components: Vec::new(),
             press_origin: None,
         }
@@ -192,9 +188,9 @@ impl TuiMainScreen {
         }
 
         let lines_changed = {
-            let fingerprint = lines_fingerprint(&self.base.state.borrow().previous_lines);
-            let lines_changed = fingerprint != self.committed_mouse_lines;
-            self.committed_mouse_lines = fingerprint;
+            let generation = self.base.lines_generation();
+            let lines_changed = self.committed_mouse_generation != generation;
+            self.committed_mouse_generation = generation;
             lines_changed
         };
         let components_changed = components.len() != self.committed_mouse_components.len()
@@ -563,14 +559,6 @@ impl Default for TuiMainScreen {
     }
 }
 
-/// Allocation-free `(len, hash)` fingerprint of a committed frame's lines; `Hash` for a slice of
-/// strings covers the length and per-line boundaries, so line splits are distinguished.
-fn lines_fingerprint(lines: &[String]) -> (usize, u64) {
-    let mut hasher = DefaultHasher::new();
-    lines.hash(&mut hasher);
-    (lines.len(), hasher.finish())
-}
-
 /// Pointer identity for [`MouseClickSynthesizer`]'s target-equality checks.
 fn component_key(component: &Rc<RefCell<dyn Component>>) -> usize {
     Rc::as_ptr(component) as *const () as usize
@@ -578,8 +566,6 @@ fn component_key(component: &Rc<RefCell<dyn Component>>) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::lines_fingerprint;
-
     #[test]
     fn release_rejects_changed_frame_even_without_note_render() {
         use super::*;
@@ -615,21 +601,20 @@ mod tests {
     }
 
     #[test]
-    fn lines_fingerprint_tracks_line_content_and_boundaries() {
-        let a = vec!["ab".to_string(), "c".to_string()];
-        assert_eq!(lines_fingerprint(&a), lines_fingerprint(&a.clone()));
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["a".to_string(), "bc".to_string()])
-        );
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["ab".to_string(), "d".to_string()])
-        );
-        assert_ne!(
-            lines_fingerprint(&a),
-            lines_fingerprint(&["abc".to_string()])
-        );
-        assert_ne!(lines_fingerprint(&[]), lines_fingerprint(&[String::new()]));
+    fn lines_generation_tracks_direct_line_replacement() {
+        let screen = super::TuiMainScreen::new();
+        let initial = screen.base.lines_generation();
+        assert_eq!(screen.base.lines_generation(), initial);
+        screen.base.state.borrow_mut().previous_lines = vec!["a".into(), "b".into()];
+        let replaced = screen.base.lines_generation();
+        assert_ne!(replaced, initial);
+        assert_eq!(screen.base.lines_generation(), replaced);
+        screen
+            .base
+            .state
+            .borrow_mut()
+            .previous_lines
+            .push("c".into());
+        assert_ne!(screen.base.lines_generation(), replaced);
     }
 }

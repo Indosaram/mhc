@@ -30,6 +30,8 @@ enum Message {
         op: Op,
         reply: Reply,
     },
+    /// Re-arms a failed receipt canary and refreshes cached capabilities.
+    ResumeCanary,
     /// Drops the backend, acknowledges, and ends the thread.
     Close {
         ack: flume::Sender<()>,
@@ -112,6 +114,14 @@ impl Session {
         self.enqueue(|reply| Message::Op { op, reply })
     }
 
+    /// Re-arms a failed receipt canary on the session thread (best-effort when
+    /// the session is open).
+    pub fn resume_canary(&self) {
+        if let Some(queue) = self.queue.lock().as_ref() {
+            queue.send(Message::ResumeCanary).unwrap_or(());
+        }
+    }
+
     /// Releases the backend after every earlier request. Idempotent: a second
     /// close answers `Unit` at once.
     pub fn close(&self) -> Pending {
@@ -144,6 +154,13 @@ impl Session {
 fn serve(mut worker: Worker, requests: &flume::Receiver<Message>) {
     while let Ok(message) = requests.recv() {
         let (reply, result) = match message {
+            Message::ResumeCanary => {
+                if let Ok(backend) = worker.backend.as_mut() {
+                    backend.resume_canary();
+                }
+                worker.refresh_capabilities();
+                continue;
+            }
             Message::Close { ack } => {
                 drop(worker);
                 // A close waiter that timed out no longer listens.
@@ -229,5 +246,89 @@ impl Pending {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use senpi_desktop_core::ax::AxBackend;
+    use senpi_desktop_core::backend::{Backend, DeliveryMode, PointerEvent};
+    use senpi_desktop_core::frame::FrameGeometry;
+    use senpi_desktop_core::keys::KeyName;
+    use senpi_desktop_core::types::{CaptureCaps, DesktopDisplay, DesktopWindow, Target};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CanaryBackend(Arc<AtomicBool>);
+
+    impl Backend for CanaryBackend {
+        fn capabilities(&mut self) -> DesktopCapabilities {
+            DesktopCapabilities {
+                stop_reason: self
+                    .0
+                    .load(Ordering::SeqCst)
+                    .then(|| "skylight-canary-failed".into()),
+                ..DesktopCapabilities::unavailable()
+            }
+        }
+        fn displays(&mut self) -> CoreResult<Vec<DesktopDisplay>> {
+            Ok(Vec::new())
+        }
+        fn windows(&mut self) -> CoreResult<Vec<DesktopWindow>> {
+            Ok(Vec::new())
+        }
+        fn capture(
+            &mut self,
+            _: &Target,
+            _: &CaptureCaps,
+        ) -> CoreResult<(image::RgbaImage, FrameGeometry)> {
+            Err(DesktopError::capture_failed("unused"))
+        }
+        fn pointer(
+            &mut self,
+            _: &Target,
+            _: PointerEvent,
+            _: &FrameGeometry,
+            _: DeliveryMode,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+        fn type_text(&mut self, _: &Target, _: &str, _: DeliveryMode) -> CoreResult<()> {
+            Ok(())
+        }
+        fn key_chord(&mut self, _: &Target, _: &[KeyName], _: DeliveryMode) -> CoreResult<()> {
+            Ok(())
+        }
+        fn raise_window(&mut self, _: &str) -> CoreResult<()> {
+            Ok(())
+        }
+        fn ax(&mut self) -> Option<&mut dyn AxBackend> {
+            None
+        }
+        fn resume_canary(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct Factory(Arc<AtomicBool>);
+    impl BackendFactory for Factory {
+        fn create(&self, _: &DesktopSessionOptions) -> CoreResult<Box<dyn Backend>> {
+            Ok(Box::new(CanaryBackend(Arc::clone(&self.0))))
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_canary_clears_backend_failure_and_refreshes_capabilities() {
+        let failed = Arc::new(AtomicBool::new(true));
+        let session = Session::start(Factory(Arc::clone(&failed)), SessionTimeouts::default())
+            .expect("session");
+        assert_eq!(
+            session.capabilities().stop_reason.as_deref(),
+            Some("skylight-canary-failed")
+        );
+        session.resume_canary();
+        session.close().wait().await.expect("close");
+        assert!(!failed.load(Ordering::SeqCst));
+        assert_eq!(session.capabilities().stop_reason, None);
     }
 }

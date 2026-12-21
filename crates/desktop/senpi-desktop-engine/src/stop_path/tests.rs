@@ -99,3 +99,83 @@ fn successful_start_clears_the_previous_global_failure() {
     assert_eq!(supervisor.status().global_failure, None);
     assert_eq!(status.reason, None);
 }
+
+#[test]
+fn report_reports_heartbeat_stale_for_stale_global_and_allowed_relay() {
+    struct Live;
+    impl StopPathListener for Live {
+        fn start(&mut self, _: &Chord, sup: Arc<Supervisor>) -> Result<(), StopPathError> {
+            sup.set_live(senpi_desktop_safety::StopPathId::Global, true);
+            Ok(())
+        }
+        fn is_live(&self) -> bool {
+            false
+        }
+        fn restart(&mut self) {}
+    }
+
+    let clock = Arc::new(FakeClock::new(0));
+    let supervisor = Arc::new(Supervisor::new(clock.clone()));
+    let paths = StopPaths::new(
+        supervisor,
+        &BackendSelection::Platform,
+        ResumeToken::new("test".into()),
+    );
+    paths.state.lock().global = Some(Box::new(Live));
+    let chord = Chord::parse("ctrl+alt+shift+escape").unwrap();
+    paths.start(&chord);
+    clock.advance(senpi_desktop_safety::HEARTBEAT_FRESH_MS + 1);
+    assert_eq!(paths.status().reason.as_deref(), Some("heartbeat-stale"));
+    assert_eq!(
+        paths.report().stop_reason.as_deref(),
+        Some("heartbeat-stale")
+    );
+
+    let relay_clock = Arc::new(FakeClock::new(0));
+    let relay_sup = Arc::new(Supervisor::new(relay_clock.clone()));
+    let relay_paths = StopPaths::new(
+        relay_sup,
+        &BackendSelection::Platform,
+        ResumeToken::new("test".into()),
+    );
+    relay_paths.state.lock().global = None;
+    relay_paths.state.lock().global_failure_reason = Some("invalid-chord".to_owned());
+    relay_paths.set_policy(StopPolicy {
+        allow_host_relay_only: true,
+    });
+    relay_paths.start(&chord);
+    relay_clock.advance(senpi_desktop_safety::HEARTBEAT_FRESH_MS + 1);
+    assert_eq!(
+        relay_paths.status().reason.as_deref(),
+        Some("heartbeat-stale")
+    );
+    assert_eq!(
+        relay_paths.report().stop_reason.as_deref(),
+        Some("heartbeat-stale")
+    );
+}
+
+#[test]
+fn stamp_preserves_backend_stop_reason_when_global_is_fresh() {
+    let caps = DesktopCapabilities {
+        stop_reason: Some("skylight-canary-failed".to_owned()),
+        ..DesktopCapabilities::unavailable()
+    };
+    let fresh_global = StopReport {
+        stop_path: "global".to_owned(),
+        stop_reason: None,
+    };
+    assert_eq!(
+        fresh_global.stamp(caps.clone()).stop_reason.as_deref(),
+        Some("skylight-canary-failed")
+    );
+
+    let stale_global = StopReport {
+        stop_path: "global".to_owned(),
+        stop_reason: Some("heartbeat-stale".to_owned()),
+    };
+    assert_eq!(
+        stale_global.stamp(caps).stop_reason.as_deref(),
+        Some("heartbeat-stale")
+    );
+}
