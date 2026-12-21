@@ -652,6 +652,11 @@ impl Engine {
             return;
         }
         crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, store);
+        if let Err(error) =
+            crate::sync_port::record_bank(store, &crate::banks::project_bank(&self.cwd))
+        {
+            crate::engine::warn(&format!("memory sync: recording the recall bank: {error}"));
+        }
     }
 
     pub fn is_on(&self) -> bool {

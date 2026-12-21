@@ -46,6 +46,15 @@ const JOURNAL_FILE: &str = "apply-journal.json";
 const NONCE_TRAILER: &str = "Sync-Apply:";
 const MAX_MACHINE_CHARS: usize = 64;
 const MAX_RECALL_ID_CHARS: usize = 128;
+const MAX_HLC_COUNTER: u32 = 999_999;
+/// How far ahead of this machine's clock a peer's hlc may be and still advance it.
+const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+/// `runtime/sync/bank.json`: the recall bank sessions of this identity write to.
+pub const BANK_FILE: &str = "bank.json";
+
+fn now_ms() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+}
 
 /// Token prefixes of credentials, the rule of Ferryx `ferryx-hub` `memory_import::looks_like_secret`.
 const SECRET_PREFIXES: [&str; 10] = [
@@ -316,14 +325,18 @@ impl SyncState {
     }
 
     fn tick(&mut self, machine: &str) -> String {
-        let now = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
-        if now > self.clock.wall_ms {
+        if now_ms() > self.clock.wall_ms {
             self.clock = Clock {
-                wall_ms: now,
+                wall_ms: now_ms(),
+                counter: 0,
+            };
+        } else if self.clock.counter >= MAX_HLC_COUNTER {
+            self.clock = Clock {
+                wall_ms: self.clock.wall_ms + 1,
                 counter: 0,
             };
         } else {
-            self.clock.counter = self.clock.counter.saturating_add(1);
+            self.clock.counter += 1;
         }
         format!(
             "{:013}.{:06}.{machine}",
@@ -331,8 +344,11 @@ impl SyncState {
         )
     }
 
+    /// Move the clock past a peer's `hlc`, unless that clock runs more than [`MAX_CLOCK_SKEW_MS`]
+    /// ahead of this machine's: a peer with a wrong clock must not drag every later stamp with it.
     fn observe(&mut self, hlc: &str) {
         if let Some((wall_ms, counter, _)) = parse_hlc(hlc)
+            && wall_ms <= now_ms() + MAX_CLOCK_SKEW_MS
             && (wall_ms, counter) > (self.clock.wall_ms, self.clock.counter)
         {
             self.clock = Clock { wall_ms, counter };
@@ -437,8 +453,31 @@ fn existing_store(root: &Path, identity: &str) -> Result<MemoryStore, String> {
     Ok(store)
 }
 
-fn bank_path(data_dir: &Path, identity: &str) -> Result<PathBuf, String> {
-    Banks::new(data_dir).db_path(&identity_bank(identity))
+/// Record `bank` as the recall bank sessions of `store` write to, so the sync port reads and
+/// writes the same bank (a session in a directory without a remote writes a path-keyed bank).
+pub fn record_bank(store: &MemoryStore, bank: &str) -> Result<(), String> {
+    let path = store.paths.runtime.join(STATE_DIR).join(BANK_FILE);
+    let body = serde_json::json!({ "bank": bank }).to_string();
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
+        return Ok(());
+    }
+    write_atomic(&path, body.as_bytes())
+}
+
+/// The recall bank of `store`: the one its sessions recorded, else the bank named by the identity.
+/// An identity whose name does not form a bank name has no bank rather than the shared default.
+pub fn bank_of(store: &MemoryStore) -> Result<String, String> {
+    let recorded = std::fs::read_to_string(store.paths.runtime.join(STATE_DIR).join(BANK_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("bank")?.as_str().map(str::to_owned));
+    recorded
+        .or_else(|| identity_bank(&store.identity))
+        .ok_or_else(|| format!("identity {} names no recall bank", store.identity))
+}
+
+fn bank_path(data_dir: &Path, store: &MemoryStore) -> Result<PathBuf, String> {
+    Banks::new(data_dir).db_path(&bank_of(store)?)
 }
 
 fn recall_records(path: &Path) -> Result<Vec<(String, RecallRecord)>, String> {
@@ -483,7 +522,7 @@ pub fn export(
         current.push((file.path, content));
     }
     collect_changes(&mut state, &mut out, RowKind::File, current, &ctx.machine);
-    let records = recall_records(&bank_path(&ctx.data_dir, identity)?)?;
+    let records = recall_records(&bank_path(&ctx.data_dir, &store)?)?;
     let mut current = Vec::new();
     for (id, record) in records {
         let content = if !valid_recall_id(&id) {
@@ -771,12 +810,21 @@ fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     };
     let mut restored = Vec::new();
     if let Ok(journal) = serde_json::from_str::<Journal>(&text) {
-        let log = store.git_ok(&store.paths.repo, &["log", "-n", "200", "--format=%B"])?;
-        let committed = log.contains(&format!("{NONCE_TRAILER} {}", journal.nonce));
+        let trailer = format!("{NONCE_TRAILER} {}", journal.nonce);
+        let committed = !store
+            .git_ok(
+                &store.paths.repo,
+                &["log", "-F", "--grep", &trailer, "--format=%H", "-n", "1"],
+            )?
+            .trim()
+            .is_empty();
         if !committed {
             for (file, (before, after)) in &journal.files {
                 let target = store.paths.repo.join(file);
-                if std::fs::read_to_string(&target).ok() != *after {
+                // A file whose new bytes are already committed is not this apply's to undo.
+                if std::fs::read_to_string(&target).ok() != *after
+                    || store.committed_text(file) == *after
+                {
                     continue;
                 }
                 match before {
@@ -950,10 +998,14 @@ fn apply_group(
             out.outcomes.push(outcome("already-applied", None));
             continue;
         }
-        let tombstoned = state
-            .known(row.kind)
-            .get(&row.key)
-            .is_some_and(|known| known.deleted && !row.deleted && !hlc_newer(&row.hlc, &known.hlc));
+        // An edit wins over a delete: only the deleted version itself, no newer than its
+        // tombstone, is suppressed, so every arrival order ends in the same store.
+        let tombstoned = state.known(row.kind).get(&row.key).is_some_and(|known| {
+            known.deleted
+                && !row.deleted
+                && row.content_sha256 == known.sha
+                && !hlc_newer(&row.hlc, &known.hlc)
+        });
         if tombstoned {
             seen.push(seen_as);
             out.outcomes.push(outcome("tombstoned", None));
@@ -1049,7 +1101,7 @@ fn apply_group(
             }
             RowKind::Recall => {
                 if recall.is_none() {
-                    let bank = bank_path(&ctx.data_dir, &store.identity)?;
+                    let bank = bank_path(&ctx.data_dir, store)?;
                     recall = Some(Store::open(&bank, crate::extension::AGENT_SESSION)?);
                 }
                 let bank_store = recall.as_ref().ok_or("the recall bank did not open")?;
@@ -1059,17 +1111,17 @@ fn apply_group(
                     .map(RecallRecord::to_content)
                     .transpose()?
                     .map(|text| sha256_hex(&text));
-                let local_hlc = state
-                    .recall
-                    .get(&row.key)
-                    .map(|known| known.hlc.clone())
-                    .unwrap_or_default();
+                let changed_here_ms = existing
+                    .as_ref()
+                    .and_then(|record| record.timestamp.as_deref())
+                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                    .and_then(|stamp| u64::try_from(stamp.timestamp_millis()).ok())
+                    .unwrap_or(0);
+                let peer_ms = parse_hlc(&row.hlc).map_or(0, |(wall_ms, _, _)| wall_ms);
                 if row.deleted {
                     let name = match existing_sha.as_deref() {
                         None => "unchanged",
-                        Some(sha)
-                            if sha == row.content_sha256 || hlc_newer(&row.hlc, &local_hlc) =>
-                        {
+                        Some(sha) if sha == row.content_sha256 => {
                             bank_store.sync_delete(&row.key)?;
                             applied += 1;
                             "removed"
@@ -1089,8 +1141,7 @@ fn apply_group(
                         None => true,
                         Some(sha) if sha == row.content_sha256 => false,
                         Some(sha) => {
-                            row.parent_sha256.as_deref() == Some(sha)
-                                || hlc_newer(&row.hlc, &local_hlc)
+                            row.parent_sha256.as_deref() == Some(sha) || peer_ms > changed_here_ms
                         }
                     };
                     let name = if replace {
@@ -1221,8 +1272,8 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         identities.push(IdentityEntry {
             repo: store.paths.repo.to_string_lossy().into_owned(),
             head: store.head(),
-            bank: identity_bank(&name),
-            bank_path: bank_path(&ctx.data_dir, &name)?
+            bank: bank_of(&store)?,
+            bank_path: bank_path(&ctx.data_dir, &store)?
                 .to_string_lossy()
                 .into_owned(),
             identity_key: name,

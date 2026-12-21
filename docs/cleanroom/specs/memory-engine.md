@@ -301,18 +301,26 @@ never overwritten; a missing file is written; a row whose parent is the local ve
 file still as seeded, is replaced; append-style files are unioned; any other difference keeps the
 local file and writes the peer's version to `<path>.sync-conflict-<yyyymmdd>-<machine>.md` with a
 diagnostic notice. A tombstone removes the file only while it still holds the deleted version. A
-recall row inserts or replaces the memory with its id, keeping the scope it had where it was written
-(the newer hlc wins a concurrent edit); a
-recall tombstone deletes it. A row is applied at most once per `(kind, key, content_sha256)`, rows
-whose `origin_machine` is this machine are skipped, and a row no newer than a tombstone of its key is
-dropped.
+recall row inserts or replaces the memory with its id, keeping the scope it had where it was written;
+against a different local memory it wins only when its parent is that memory or its hlc is later
+than the memory's stored timestamp. A recall tombstone deletes the memory only while it still holds
+the deleted version. An edit wins over a delete: a live row is dropped only when it carries the very
+version a tombstone deleted and is no newer than that tombstone, so the rows converge in any arrival
+order. A row is applied at most once per `(kind, key, content_sha256)` and rows whose
+`origin_machine` is this machine are skipped. A peer hlc more than 5 minutes ahead of this machine's
+clock does not advance it, and a counter at 999999 moves the clock on by one millisecond.
+
+The recall bank of an identity is the one its sessions write: a session records its project bank
+in `runtime/sync/bank.json`; without a record it is the bank named by the identity, and an identity
+that names no bank is refused rather than mapped to the shared default bank.
 
 Machine state lives outside the repo: the machine id `<host>-<8 hex>` in
 `<memory root>/sync-machine.json`, and per identity `runtime/sync/state.json` (cursor generation,
 clock, the last synced sha per key, the applied ledger, last export, last apply, last conflict and the
 conflict copies written). Before it writes, apply records the files' old and new bytes in
-`runtime/sync/apply-journal.json`; the next export or apply finds a journal whose commit did not land,
-puts back every file that still holds the new bytes and unstages them, so an apply killed midway
+`runtime/sync/apply-journal.json`; the next export or apply finds a journal whose commit is nowhere in
+the history, puts back every file that still holds the new bytes (unless those bytes are committed)
+and unstages them, so an apply killed midway
 leaves the store as it was.
 
 `mhc memory status` and `/memfs status` show the last apply, the last export, the last conflict and
