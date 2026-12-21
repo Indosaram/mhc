@@ -134,18 +134,28 @@ store by a session that is not recall-only (an unbound session, or a tool call's
   repository (the main working tree, and each `worktrees/*/gitdir` entry of the common git
   directory, so an unpruned removed worktree counts); and every store under `agents/` whose
   `runtime/origin.json` names the same canonical origin (another checkout path, or a deleted
-  checkout). A store whose checkout was deleted before any build that records markers opened it
-  has no marker and is not found.
+  checkout). A legacy store that has no `runtime/origin.json` and whose checkout was deleted (or
+  whose linked worktree entry was pruned) before a marker-writing build opened it is not adopted:
+  stores record no working directory, so its origin cannot be recovered.
 - A source is adopted when its `repo/` is a git repository with a `HEAD` and the adoption ledger
   `runtime/adoptions.json` of the adopting store has no entry for that source at that `HEAD`.
 - First adoption of a source: every committed content file at its `HEAD` is a candidate, with no
   base. Later adoption of a source with a ledger entry: only the content paths that differ
   between the newest recorded `HEAD` and the current one (`git diff --name-only --no-renames`)
-  are candidates, each with the source's version at the recorded `HEAD` as the base; if the
-  recorded `HEAD` is no longer a commit of the source (the store was reset), it is a first
-  adoption again.
+  are candidates, each with the source's version at the recorded `HEAD` as the base.
+- When the recorded `HEAD` is no longer a commit of the source (the source was reset or
+  recreated), or the ledger is missing or unreadable (an unreadable ledger is kept as
+  `adoptions.json.unreadable`, never deleted), every committed content file of the source is a
+  candidate. If the adopting store has a commit `chore(adopt): merge <source id> at ...`, the base
+  of each path is the path's content at the newest such commit that touched it (what an earlier
+  adoption last wrote; absent when no adoption brought the path in). Without any such commit
+  there is no base, and a path a ledger entry of this source lists under `merged` that is absent
+  from the adopting store is skipped (it was removed after it was adopted).
+- A path whose source or base version git cannot read (a missing object, a failed command) is
+  skipped with a diagnostic; only a path absent from the commit's tree counts as deleted.
 - Under the adopting store's writer lock, each candidate path is merged; `local` is the adopting
   store's committed version, `peer` the source's version at its `HEAD` (absent when deleted):
+  - `peer` equals the base: nothing (only the adopting store changed it, if anyone did);
   - the path has uncommitted changes in the adopting store: kept as is; a present `peer` that
     differs from the working file goes to a conflict copy;
   - `peer` absent: the file is deleted (and the path listed under `deleted`) only when `local`
@@ -155,8 +165,9 @@ store by a session that is not recall-only (an unbound session, or a tool call's
   - `local` absent while the base is present (deleted here, changed there): conflict copy;
   - `local` is still exactly its seed (§3.2): `peer` is written;
   - append-style files (`notes/facts/*.md`, `reference/self/observations.md`,
-    `people/<slug>/*.md`) are unioned: `local`, then every non-blank body line of `peer` it
-    does not already carry, in `peer`'s order; `local`'s frontmatter stays;
+    `people/<slug>/*.md`) are unioned: `local`, then every non-blank body line of `peer` that
+    neither `local` nor the base carries, in `peer`'s order (a line the base had and `local`
+    lacks was removed here on purpose); `local`'s frontmatter stays;
   - otherwise: conflict copy.
   A conflict copy keeps the local file in place and writes `peer` to
   `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a name
