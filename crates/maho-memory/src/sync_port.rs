@@ -692,9 +692,9 @@ pub fn export(
             Ok(rows) => {
                 open.insert(bank.as_str());
                 for (id, record) in rows {
-                    if !records.contains_key(&id) {
-                        owners.insert(id.clone(), bank.clone());
-                        records.insert(id, record);
+                    if let std::collections::btree_map::Entry::Vacant(slot) = records.entry(id) {
+                        owners.insert(slot.key().clone(), bank.clone());
+                        slot.insert(record);
                     }
                 }
             }
