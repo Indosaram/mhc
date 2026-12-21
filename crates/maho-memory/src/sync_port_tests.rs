@@ -48,7 +48,7 @@ impl Machine {
 
     fn bank(&self) -> Store {
         Store::open(
-            &bank_path(&self.ctx.data_dir, &self.store).expect("bank"),
+            &first_bank(&self.ctx.data_dir, &self.store),
             crate::extension::AGENT_SESSION,
         )
         .expect("open bank")
@@ -79,6 +79,23 @@ impl Machine {
     fn apply_export(&self, exported: &ExportOutput) -> ApplyOutput {
         self.apply(&serde_json::to_string(exported).expect("json"))
     }
+}
+
+fn first_bank(data_dir: &Path, store: &MemoryStore) -> PathBuf {
+    let banks = banks_of(store).expect("banks");
+    Banks::new(data_dir).db_path(&banks[0]).expect("bank path")
+}
+
+fn memories(m: &Machine) -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = m
+        .bank()
+        .sync_records()
+        .expect("records")
+        .into_iter()
+        .map(|(id, record)| (id, record.content))
+        .collect();
+    all.sort();
+    all
 }
 
 fn keys(rows: &[SyncRow]) -> Vec<String> {
@@ -574,11 +591,8 @@ fn a_synced_recall_row_keeps_its_scope() {
 
     let row = b.bank().sync_record(&id).expect("read").expect("row");
     assert_eq!(row.scope.as_deref(), Some("session"));
-    let other_session = Store::open(
-        &bank_path(&b.ctx.data_dir, &b.store).expect("bank"),
-        "another-session",
-    )
-    .expect("open");
+    let other_session =
+        Store::open(&first_bank(&b.ctx.data_dir, &b.store), "another-session").expect("open");
     assert!(!other_session.forget(&id).expect("forget"));
     assert!(b.bank().sync_record(&id).expect("read").is_some());
 }
@@ -692,31 +706,160 @@ fn a_journal_found_deep_in_history_or_already_committed_restores_nothing() {
 }
 
 #[test]
-fn the_recall_bank_is_the_one_sessions_recorded() {
+fn one_identity_used_from_two_directories_syncs_both_banks_without_tombstones() {
     if !crate::engine::git_available() {
         return;
     }
     let a = machine("mac-a");
-    assert_eq!(bank_of(&a.store).as_deref(), Ok(ID));
-    record_bank(&a.store, "work-32mzh27kxzmrs").expect("record");
-    let id = Store::open(
+    assert_eq!(banks_of(&a.store), Ok(vec![ID.to_owned()]));
+    let one = a._dir.path().join("work-one");
+    let two = a._dir.path().join("work-two");
+    let open = |cwd: &Path| {
+        record_bank(&a.store, Scoping::PerProject, cwd).expect("record");
+        Store::open(
+            &Banks::new(&a.ctx.data_dir)
+                .db_path(&bank_scope(Scoping::PerProject, cwd).bank)
+                .expect("path"),
+            crate::extension::AGENT_SESSION,
+        )
+        .expect("bank")
+    };
+    let first = open(&one)
+        .remember("written from work-one", &RememberOptions::default())
+        .expect("remember");
+    let exported = a.export(None);
+    assert!(keys(&exported.rows).contains(&first));
+
+    let second = open(&two)
+        .remember("written from work-two", &RememberOptions::default())
+        .expect("remember");
+    let next = a.export(Some(&exported.cursor));
+
+    assert_eq!(keys(&next.rows), vec![second.clone()], "{:?}", next.rows);
+    assert!(next.rows.iter().all(|row| !row.deleted));
+    assert_eq!(banks_of(&a.store).expect("banks").len(), 2);
+    // Removing a bank from disk is not a delete of its memories.
+    std::fs::remove_dir_all(
+        Banks::new(&a.ctx.data_dir)
+            .db_path(&bank_scope(Scoping::PerProject, &one).bank)
+            .expect("path")
+            .parent()
+            .expect("dir"),
+    )
+    .expect("remove bank");
+    let after = a.export(Some(&next.cursor));
+    assert!(
+        after.rows.iter().all(|row| !row.deleted),
+        "{:?}",
+        after.rows
+    );
+    let unnamed = MemoryStore::new(&a.ctx.root, "...");
+    assert!(banks_of(&unnamed).is_err());
+}
+
+#[test]
+fn global_scoping_turns_recall_sync_off_and_says_so() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    record_bank(&a.store, Scoping::Global, a._dir.path()).expect("record");
+    Store::open(
         &Banks::new(&a.ctx.data_dir)
-            .db_path("work-32mzh27kxzmrs")
+            .db_path(DEFAULT_BANK)
             .expect("path"),
         crate::extension::AGENT_SESSION,
     )
     .expect("bank")
-    .remember(
-        "written by a session in a path-keyed bank",
-        &RememberOptions::default(),
-    )
+    .remember("a global memory", &RememberOptions::default())
     .expect("remember");
 
     let exported = a.export(None);
 
-    assert!(keys(&exported.rows).contains(&id), "{:?}", exported.rows);
-    let unnamed = MemoryStore::new(&a.ctx.root, "...");
-    assert!(bank_of(&unnamed).is_err());
+    assert!(exported.rows.iter().all(|row| row.kind == RowKind::File));
+    let status = status_lines(&a.store).join("\n");
+    assert!(
+        status.contains("recall memories are not synced"),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_memory_both_machines_edited_is_kept_in_both_versions_everywhere() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let b = machine("box-b");
+    let id = a.retain("base text");
+    let base = a.export(None);
+    b.apply_export(&base);
+    let b_base = b.export(None);
+    assert!(
+        a.bank()
+            .update(&id, Some("edited on A"), None)
+            .expect("update")
+    );
+    assert!(
+        b.bank()
+            .update(&id, Some("edited on B"), None)
+            .expect("update")
+    );
+
+    let from_a = a.export(Some(&base.cursor));
+    let from_b = b.export(Some(&b_base.cursor));
+    let on_b = b.apply_export(&from_a);
+    let on_a = a.apply_export(&from_b);
+    for _ in 0..2 {
+        let next_a = a.export(None);
+        let next_b = b.export(None);
+        b.apply_export(&next_a);
+        a.apply_export(&next_b);
+    }
+
+    assert_eq!(on_a.outcomes[0].outcome, "kept-both", "{on_a:?}");
+    assert_eq!(on_b.outcomes[0].outcome, "kept-both", "{on_b:?}");
+    let left = memories(&a);
+    assert_eq!(left, memories(&b));
+    let texts: Vec<&str> = left.iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(texts.len(), 2, "{left:?}");
+    assert!(
+        texts.contains(&"edited on A") && texts.contains(&"edited on B"),
+        "{left:?}"
+    );
+}
+
+#[test]
+fn a_nonce_that_prefixes_a_committed_one_is_not_taken_as_committed() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let guard = b.store.writer_lock("test").expect("lock");
+    write_atomic(&b.store.paths.repo.join("notes/x.md"), b"x").expect("write");
+    b.store
+        .commit_paths(
+            &["notes/x.md".to_owned()],
+            "chore(sync): apply 1 rows from pc-c\n\nSync-Apply: abcd1",
+        )
+        .expect("commit");
+    drop(guard);
+    write_atomic(&b.store.paths.repo.join("notes/y.md"), b"y").expect("write");
+    let journal = Journal {
+        nonce: "abcd".into(),
+        files: BTreeMap::from([("notes/y.md".to_owned(), (None, Some("y".to_owned())))]),
+    };
+    write_atomic(
+        &journal_path(&b.store),
+        serde_json::to_string(&journal).expect("json").as_bytes(),
+    )
+    .expect("journal");
+
+    let applied = b.apply("[]");
+
+    assert_eq!(applied.recovered, vec!["notes/y.md".to_owned()]);
+    assert!(!b.store.paths.repo.join("notes/y.md").exists());
+    assert_eq!(b.text("notes/x.md").as_deref(), Some("x"));
 }
 
 #[test]
@@ -735,67 +878,6 @@ fn the_clock_ignores_far_future_peers_and_rolls_a_full_counter() {
     let next = state.tick("m");
     assert_eq!(parse_hlc(&next), Some((near + 1, 0, "m")));
     assert!(hlc_newer(&next, &first));
-}
-
-#[test]
-fn a_recall_edit_older_than_the_local_change_keeps_the_local_memory() {
-    if !crate::engine::git_available() {
-        return;
-    }
-    let b = machine("box-b");
-    let id = b
-        .bank()
-        .remember(
-            "local text",
-            &RememberOptions {
-                timestamp: Some("2026-12-21T12:00:00.000Z".into()),
-                ..Default::default()
-            },
-        )
-        .expect("remember");
-    let row = |text: &str, iso: &str, machine: &str| {
-        let content = serde_json::to_string(&RecallRecord {
-            content: text.into(),
-            source: None,
-            importance: 0.5,
-            timestamp: None,
-            metadata: None,
-            valid_until: None,
-            memory_type: None,
-            scope: None,
-        })
-        .expect("json");
-        let wall = chrono::DateTime::parse_from_rfc3339(iso)
-            .expect("iso")
-            .timestamp_millis();
-        serde_json::json!([{
-            "kind": "recall", "key": id, "content": content,
-            "content_sha256": sha256_hex(&content), "origin_machine": machine,
-            "hlc": format!("{wall:013}.000000.{machine}"),
-        }])
-        .to_string()
-    };
-
-    let older = b.apply(&row("older peer text", "2026-12-21T11:00:00Z", "pc-c"));
-    assert_eq!(older.outcomes[0].outcome, "kept-local", "{older:?}");
-    assert_eq!(
-        b.bank()
-            .sync_record(&id)
-            .expect("read")
-            .expect("row")
-            .content,
-        "local text"
-    );
-    let newer = b.apply(&row("newer peer text", "2026-12-21T13:00:00Z", "pc-d"));
-    assert_eq!(newer.outcomes[0].outcome, "written", "{newer:?}");
-    assert_eq!(
-        b.bank()
-            .sync_record(&id)
-            .expect("read")
-            .expect("row")
-            .content,
-        "newer peer text"
-    );
 }
 
 #[test]

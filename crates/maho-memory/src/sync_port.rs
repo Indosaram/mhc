@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adoption::{conflict_path, is_union_path, union_text};
-use crate::banks::{Banks, identity_bank};
+use crate::banks::{Banks, DEFAULT_BANK, Scoping, bank_scope, identity_bank};
 use crate::engine::{
     EngineConfig, MAX_PROJECTED_FILE_BYTES, MemoryStore, is_content_path, now_iso, safe_form,
     write_atomic,
@@ -304,6 +304,9 @@ pub struct SyncState {
     files: BTreeMap<String, Known>,
     #[serde(default)]
     recall: BTreeMap<String, Known>,
+    /// The bank each synced memory was last seen in.
+    #[serde(default)]
+    recall_banks: BTreeMap<String, String>,
     /// `<kind>\t<key>\t<sha>\t<deleted>` of every row applied or exported: a row seen once is
     /// never applied again.
     #[serde(default)]
@@ -453,38 +456,108 @@ fn existing_store(root: &Path, identity: &str) -> Result<MemoryStore, String> {
     Ok(store)
 }
 
-/// Record `bank` as the recall bank sessions of `store` write to, so the sync port reads and
-/// writes the same bank (a session in a directory without a remote writes a path-keyed bank).
-pub fn record_bank(store: &MemoryStore, bank: &str) -> Result<(), String> {
-    let path = store.paths.runtime.join(STATE_DIR).join(BANK_FILE);
-    let body = serde_json::json!({ "bank": bank }).to_string();
-    if std::fs::read_to_string(&path).ok().as_deref() == Some(body.as_str()) {
+/// The recall banks sessions of one identity wrote to (`runtime/sync/bank.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BankRecord {
+    #[serde(default)]
+    pub banks: BTreeSet<String>,
+    /// A session of this identity ran with `Scoping::Global`: its memories went to the shared
+    /// default bank, which is never synced.
+    #[serde(default)]
+    pub global: bool,
+}
+
+fn bank_record_path(store: &MemoryStore) -> PathBuf {
+    store.paths.runtime.join(STATE_DIR).join(BANK_FILE)
+}
+
+fn read_bank_record(store: &MemoryStore) -> BankRecord {
+    std::fs::read_to_string(bank_record_path(store))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Add the bank a session of `store` writes to (`bank_scope(scoping, cwd).bank`) to the banks the
+/// sync port reads and writes, so a memory stays synced whichever directory wrote it.
+pub fn record_bank(store: &MemoryStore, scoping: Scoping, cwd: &Path) -> Result<(), String> {
+    let mut record = read_bank_record(store);
+    let before = record.clone();
+    let bank = bank_scope(scoping, cwd).bank;
+    if scoping == Scoping::Global || bank == DEFAULT_BANK {
+        record.global = true;
+    } else {
+        record.banks.insert(bank);
+    }
+    if record == before && bank_record_path(store).is_file() {
         return Ok(());
     }
-    write_atomic(&path, body.as_bytes())
+    let text = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+    write_atomic(&bank_record_path(store), text.as_bytes())
 }
 
-/// The recall bank of `store`: the one its sessions recorded, else the bank named by the identity.
-/// An identity whose name does not form a bank name has no bank rather than the shared default.
-pub fn bank_of(store: &MemoryStore) -> Result<String, String> {
-    let recorded = std::fs::read_to_string(store.paths.runtime.join(STATE_DIR).join(BANK_FILE))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("bank")?.as_str().map(str::to_owned));
-    recorded
-        .or_else(|| identity_bank(&store.identity))
-        .ok_or_else(|| format!("identity {} names no recall bank", store.identity))
-}
-
-fn bank_path(data_dir: &Path, store: &MemoryStore) -> Result<PathBuf, String> {
-    Banks::new(data_dir).db_path(&bank_of(store)?)
-}
-
-fn recall_records(path: &Path) -> Result<Vec<(String, RecallRecord)>, String> {
-    if !path.is_file() {
-        return Ok(Vec::new());
+/// The recall banks of `store`, the one new memories go to first: the banks its sessions
+/// recorded, else the bank named by the identity. Empty when its sessions only wrote the shared
+/// default bank. An identity whose name does not form a bank name is refused.
+pub fn banks_of(store: &MemoryStore) -> Result<Vec<String>, String> {
+    let record = read_bank_record(store);
+    let named = identity_bank(&store.identity);
+    if record.banks.is_empty() {
+        if record.global {
+            return Ok(Vec::new());
+        }
+        return named
+            .map(|bank| vec![bank])
+            .ok_or_else(|| format!("identity {} names no recall bank", store.identity));
     }
-    Store::open(path, crate::extension::AGENT_SESSION)?.sync_records()
+    let mut banks: Vec<String> = record.banks.into_iter().collect();
+    if let Some(named) = named
+        && let Some(at) = banks.iter().position(|bank| *bank == named)
+    {
+        banks.swap(0, at);
+    }
+    Ok(banks)
+}
+
+/// The open recall banks of one identity.
+struct RecallBanks {
+    banks: Vec<(String, Store)>,
+}
+
+impl RecallBanks {
+    /// Open the banks of `store`; with `create`, the first is created when missing.
+    fn open(data_dir: &Path, store: &MemoryStore, create: bool) -> Result<Self, String> {
+        let layout = Banks::new(data_dir);
+        let mut banks = Vec::new();
+        for (index, bank) in banks_of(store)?.into_iter().enumerate() {
+            let path = layout.db_path(&bank)?;
+            if path.is_file() || (create && index == 0) {
+                banks.push((bank, Store::open(&path, crate::extension::AGENT_SESSION)?));
+            }
+        }
+        Ok(Self { banks })
+    }
+
+    fn find(&self, id: &str) -> Result<Option<(&Store, RecallRecord)>, String> {
+        for (_, bank) in &self.banks {
+            if let Some(record) = bank.sync_record(id)? {
+                return Ok(Some((bank, record)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn first(&self) -> Result<&Store, String> {
+        self.banks.first().map(|(_, bank)| bank).ok_or_else(|| {
+            "recall sync is off: this identity's sessions use the shared default bank".to_owned()
+        })
+    }
+}
+
+/// The id a concurrently edited memory's other version is kept under: `<id>-<first 8 of sha>`.
+fn derived_id(id: &str, sha: &str) -> String {
+    let head: String = id.chars().take(MAX_RECALL_ID_CHARS - 9).collect();
+    format!("{head}-{}", &sha[..8])
 }
 
 /// `mhc memory sync-export`: the rows of `identity` that changed since `since`. A cursor other than
@@ -521,10 +594,31 @@ pub fn export(
         };
         current.push((file.path, content));
     }
-    collect_changes(&mut state, &mut out, RowKind::File, current, &ctx.machine);
-    let records = recall_records(&bank_path(&ctx.data_dir, &store)?)?;
+    collect_changes(
+        &mut state,
+        &mut out,
+        RowKind::File,
+        current,
+        &ctx.machine,
+        &|_| true,
+    );
+    let banks = RecallBanks::open(&ctx.data_dir, &store, false)?;
+    let mut records: BTreeMap<String, RecallRecord> = BTreeMap::new();
+    for (_, bank) in &banks.banks {
+        for (id, record) in bank.sync_records()? {
+            records.entry(id).or_insert(record);
+        }
+    }
+    let open: BTreeSet<&str> = banks.banks.iter().map(|(bank, _)| bank.as_str()).collect();
+    let mut owners = state.recall_banks.clone();
     let mut current = Vec::new();
     for (id, record) in records {
+        for (bank, store) in &banks.banks {
+            if store.sync_record(&id)?.is_some() {
+                owners.insert(id.clone(), bank.clone());
+                break;
+            }
+        }
         let content = if !valid_recall_id(&id) {
             Current::Malformed
         } else if looks_like_secret(&record.content) {
@@ -539,7 +633,22 @@ pub fn export(
         };
         current.push((id, content));
     }
-    collect_changes(&mut state, &mut out, RowKind::Recall, current, &ctx.machine);
+    // A memory that vanished is a delete only when the bank that held it is still read here: a
+    // bank no longer recorded or removed from disk says nothing about its memories.
+    let still_read = |id: &str| {
+        owners
+            .get(id)
+            .is_none_or(|bank| open.contains(bank.as_str()))
+    };
+    collect_changes(
+        &mut state,
+        &mut out,
+        RowKind::Recall,
+        current,
+        &ctx.machine,
+        &still_read,
+    );
+    state.recall_banks = owners;
     if !out.rows.is_empty() || full {
         state.generation += 1;
         state.last_export = Some(ExportRecord {
@@ -570,6 +679,7 @@ fn collect_changes(
     kind: RowKind,
     current: Vec<(String, Current)>,
     machine: &str,
+    tombstone_ok: &dyn Fn(&str) -> bool,
 ) {
     let present: BTreeSet<String> = current.iter().map(|(key, _)| key.clone()).collect();
     for (key, content) in current {
@@ -632,7 +742,7 @@ fn collect_changes(
     let gone: Vec<(String, Known)> = state
         .known(kind)
         .iter()
-        .filter(|(key, _)| !present.contains(*key))
+        .filter(|(key, _)| !present.contains(*key) && tombstone_ok(key))
         .map(|(key, known)| (key.clone(), known.clone()))
         .collect();
     for (key, mut known) in gone {
@@ -665,7 +775,8 @@ pub struct RowOutcome {
     pub key: String,
     pub origin_machine: String,
     /// `written`, `merged`, `removed`, `conflict`, `kept-local`, `unchanged`, `already-applied`,
-    /// `own-row` or `tombstoned`.
+    /// `own-row`, `tombstoned` or `kept-both` (a memory both sides changed: the other version is kept
+    /// under `<id>-<sha8>`).
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_path: Option<String>,
@@ -811,13 +922,14 @@ fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     let mut restored = Vec::new();
     if let Ok(journal) = serde_json::from_str::<Journal>(&text) {
         let trailer = format!("{NONCE_TRAILER} {}", journal.nonce);
-        let committed = !store
+        // `--grep` matches a substring; a commit counts only with the exact trailer line.
+        let committed = store
             .git_ok(
                 &store.paths.repo,
-                &["log", "-F", "--grep", &trailer, "--format=%H", "-n", "1"],
+                &["log", "-F", "--grep", &trailer, "--format=%B"],
             )?
-            .trim()
-            .is_empty();
+            .lines()
+            .any(|line| line.trim_end() == trailer);
         if !committed {
             for (file, (before, after)) in &journal.files {
                 let target = store.paths.repo.join(file);
@@ -978,7 +1090,7 @@ fn apply_group(
     let mut known_updates: Vec<(RowKind, String, Known)> = Vec::new();
     let mut seen = Vec::new();
     let mut applied = 0usize;
-    let mut recall: Option<Store> = None;
+    let mut recall: Option<RecallBanks> = None;
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
     for row in group {
         state.observe(&row.hlc);
@@ -1101,32 +1213,24 @@ fn apply_group(
             }
             RowKind::Recall => {
                 if recall.is_none() {
-                    let bank = bank_path(&ctx.data_dir, store)?;
-                    recall = Some(Store::open(&bank, crate::extension::AGENT_SESSION)?);
+                    recall = Some(RecallBanks::open(&ctx.data_dir, store, true)?);
                 }
-                let bank_store = recall.as_ref().ok_or("the recall bank did not open")?;
-                let existing = bank_store.sync_record(&row.key)?;
-                let existing_sha = existing
+                let banks = recall.as_ref().ok_or("the recall banks did not open")?;
+                let found = banks.find(&row.key)?;
+                let existing_sha = found
                     .as_ref()
-                    .map(RecallRecord::to_content)
+                    .map(|(_, record)| record.to_content())
                     .transpose()?
                     .map(|text| sha256_hex(&text));
-                let changed_here_ms = existing
-                    .as_ref()
-                    .and_then(|record| record.timestamp.as_deref())
-                    .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
-                    .and_then(|stamp| u64::try_from(stamp.timestamp_millis()).ok())
-                    .unwrap_or(0);
-                let peer_ms = parse_hlc(&row.hlc).map_or(0, |(wall_ms, _, _)| wall_ms);
                 if row.deleted {
-                    let name = match existing_sha.as_deref() {
-                        None => "unchanged",
-                        Some(sha) if sha == row.content_sha256 => {
-                            bank_store.sync_delete(&row.key)?;
+                    let name = match (&found, existing_sha.as_deref()) {
+                        (Some((bank, _)), Some(sha)) if sha == row.content_sha256 => {
+                            bank.sync_delete(&row.key)?;
                             applied += 1;
                             "removed"
                         }
-                        Some(_) => "kept-local",
+                        (Some(_), _) => "kept-local",
+                        (None, _) => "unchanged",
                     };
                     if name != "kept-local" {
                         known_updates.push((
@@ -1137,32 +1241,41 @@ fn apply_group(
                     }
                     out.outcomes.push(outcome(name, None));
                 } else {
-                    let replace = match existing_sha.as_deref() {
-                        None => true,
-                        Some(sha) if sha == row.content_sha256 => false,
-                        Some(sha) => {
-                            row.parent_sha256.as_deref() == Some(sha) || peer_ms > changed_here_ms
+                    let peer: RecallRecord =
+                        serde_json::from_str(&row.content).map_err(|error| error.to_string())?;
+                    let (name, kept) = match (found, existing_sha) {
+                        (Some(_), Some(sha)) if sha == row.content_sha256 => ("unchanged", sha),
+                        (Some((bank, _)), Some(sha))
+                            if row.parent_sha256.as_deref() == Some(sha.as_str()) =>
+                        {
+                            bank.sync_upsert(&row.key, &peer)?;
+                            ("written", row.content_sha256.clone())
+                        }
+                        // Both sides changed the memory: keep both. The version with the larger
+                        // sha keeps the id and the other moves to `<id>-<sha8>`, so every machine
+                        // ends with the same two memories whichever applies first.
+                        (Some((bank, local)), Some(sha)) => {
+                            if row.content_sha256 > sha {
+                                bank.sync_upsert(&derived_id(&row.key, &sha), &local)?;
+                                bank.sync_upsert(&row.key, &peer)?;
+                                ("kept-both", row.content_sha256.clone())
+                            } else {
+                                bank.sync_upsert(
+                                    &derived_id(&row.key, &row.content_sha256),
+                                    &peer,
+                                )?;
+                                ("kept-both", sha)
+                            }
+                        }
+                        _ => {
+                            banks.first()?.sync_upsert(&row.key, &peer)?;
+                            ("written", row.content_sha256.clone())
                         }
                     };
-                    let name = if replace {
-                        let record: RecallRecord = serde_json::from_str(&row.content)
-                            .map_err(|error| error.to_string())?;
-                        bank_store.sync_upsert(&row.key, &record)?;
+                    if name != "unchanged" {
                         applied += 1;
-                        "written"
-                    } else if existing_sha.as_deref() == Some(row.content_sha256.as_str()) {
-                        "unchanged"
-                    } else {
-                        "kept-local"
-                    };
-                    if name != "kept-local" {
-                        let stored = bank_store
-                            .sync_record(&row.key)?
-                            .map(|record| record.to_content())
-                            .transpose()?
-                            .map_or_else(|| row.content_sha256.clone(), |text| sha256_hex(&text));
-                        known_updates.push((RowKind::Recall, row.key.clone(), live(stored)));
                     }
+                    known_updates.push((RowKind::Recall, row.key.clone(), live(kept)));
                     out.outcomes.push(outcome(name, None));
                 }
             }
@@ -1236,8 +1349,9 @@ pub struct IdentityEntry {
     pub identity_key: String,
     pub repo: String,
     pub head: Option<String>,
-    pub bank: String,
-    pub bank_path: String,
+    /// Empty when this identity's sessions only wrote the shared default bank.
+    pub banks: Vec<String>,
+    pub bank_paths: Vec<String>,
 }
 
 /// What `sync-identities` prints.
@@ -1272,10 +1386,15 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         identities.push(IdentityEntry {
             repo: store.paths.repo.to_string_lossy().into_owned(),
             head: store.head(),
-            bank: bank_of(&store)?,
-            bank_path: bank_path(&ctx.data_dir, &store)?
-                .to_string_lossy()
-                .into_owned(),
+            bank_paths: banks_of(&store)?
+                .iter()
+                .map(|bank| {
+                    Banks::new(&ctx.data_dir)
+                        .db_path(bank)
+                        .map(|path| path.to_string_lossy().into_owned())
+                })
+                .collect::<Result<_, _>>()?,
+            banks: banks_of(&store)?,
             identity_key: name,
         });
     }
@@ -1288,10 +1407,18 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
 /// The sync lines of `mhc memory status` and `/memfs status`: last apply, last conflict and the
 /// conflict copies still in the repository.
 pub fn status_lines(store: &MemoryStore) -> Vec<String> {
-    let Some(state) = read_state(store) else {
-        return vec!["Sync: not synced yet".to_owned()];
-    };
+    let record = read_bank_record(store);
     let mut lines = Vec::new();
+    if record.global && record.banks.is_empty() {
+        lines.push(
+            "Sync: recall memories are not synced: this identity's sessions use global scoping (the shared default bank)"
+                .to_owned(),
+        );
+    }
+    let Some(state) = read_state(store) else {
+        lines.push("Sync: not synced yet".to_owned());
+        return lines;
+    };
     lines.push(match &state.last_apply {
         Some(apply) => format!(
             "Sync: last apply {} — {} of {} rows applied from {}, {} refused, {} conflicts",

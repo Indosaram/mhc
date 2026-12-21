@@ -141,9 +141,7 @@ pub fn legacy_root() -> PathBuf {
 }
 
 fn scoping() -> Scoping {
-    non_empty_env("MAHO_MEMORY_SCOPING")
-        .and_then(|value| Scoping::parse(&value))
-        .unwrap_or(Scoping::PerProjectTagged)
+    Scoping::from_env()
 }
 
 /// The memory extension for this process.

@@ -25,6 +25,14 @@ pub enum Scoping {
 }
 
 impl Scoping {
+    /// `$MAHO_MEMORY_SCOPING`, else `PerProjectTagged`: the scoping every session of this process uses.
+    pub fn from_env() -> Self {
+        std::env::var("MAHO_MEMORY_SCOPING")
+            .ok()
+            .and_then(|value| Self::parse(&value))
+            .unwrap_or(Self::PerProjectTagged)
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
             "global" => Some(Self::Global),
