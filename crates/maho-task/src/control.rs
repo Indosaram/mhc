@@ -392,7 +392,7 @@ fn queue(manager: &TaskManager, id: &str, message: &str) -> Option<Outcome> {
     })
 }
 
-/// `task_cancel` (spec §2): `cancelled`, `noop` or `not_found`.
+/// `task_cancel` (spec §2): `cancelled`, `cancelling`, `noop` or `not_found`.
 pub async fn cancel(
     manager: &Arc<TaskManager>,
     caller: &Caller,
@@ -432,7 +432,18 @@ pub async fn cancel(
             // cancel was recorded.
             lock(manager.cancelling()).remove(&id);
         }
-        if status.is_active() || status == TaskStatus::Cancelled {
+        if status.is_active() {
+            return Outcome::new(
+                "cancelling",
+                format!(
+                    "Task {id} was told to stop but is still {}; it becomes cancelled once it ends.",
+                    status.as_str()
+                ),
+                json!({"id": id, "previous": previous.as_str(), "status": status.as_str(),
+                    "dropped_messages": dropped, "signalled": false}),
+            );
+        }
+        if status == TaskStatus::Cancelled {
             return cancelled_result(&id, previous, TaskStatus::Cancelled, dropped, false);
         }
         return Outcome::new(
@@ -607,12 +618,19 @@ pub async fn task_kill(
         return None;
     }
     let outcome = cancel(manager, caller, &id, Some(KILL_REASON)).await;
-    if outcome.kind == "cancelled" {
-        ui.notify(&format!("Cancelled task {id}."), NotificationType::Info);
-        Some(id)
-    } else {
-        ui.notify(&outcome.text, NotificationType::Error);
-        None
+    match outcome.kind {
+        "cancelled" => {
+            ui.notify(&format!("Cancelled task {id}."), NotificationType::Info);
+            Some(id)
+        }
+        "cancelling" => {
+            ui.notify(&outcome.text, NotificationType::Info);
+            Some(id)
+        }
+        _ => {
+            ui.notify(&outcome.text, NotificationType::Error);
+            None
+        }
     }
 }
 

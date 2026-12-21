@@ -152,16 +152,55 @@ pub fn detect_gate(input: &Value) -> Option<(GateRule, Option<String>)> {
 /// `required` is not already `true`, set `required: true` and return the diagnostic. Every other
 /// input is left untouched and yields `None`.
 pub fn force_required(tool_name: &str, input: &mut Value) -> Option<GateDiagnostic> {
+    #[cfg(feature = "tla-trace")]
+    let init_required = input.get("required").and_then(Value::as_bool) == Some(true);
+
     if !QUESTION_TOOL_NAMES.contains(&tool_name) {
+        #[cfg(feature = "tla-trace")]
+        tla_trace::emit(
+            tool_name,
+            "SkipNonQuestionTool",
+            init_required,
+            init_required,
+            input,
+            None,
+        );
         return None;
     }
     if input.get("required").and_then(Value::as_bool) == Some(true) {
+        #[cfg(feature = "tla-trace")]
+        tla_trace::emit(
+            tool_name,
+            "SkipAlreadyRequired",
+            init_required,
+            true,
+            input,
+            None,
+        );
         return None;
     }
-    let (rule, header) = detect_gate(input)?;
-    input
-        .as_object_mut()?
-        .insert("required".into(), Value::Bool(true));
+    let Some((rule, header)) = detect_gate(input) else {
+        #[cfg(feature = "tla-trace")]
+        tla_trace::emit(
+            tool_name,
+            "NoGateDetected",
+            init_required,
+            false,
+            input,
+            None,
+        );
+        return None;
+    };
+    let obj = input.as_object_mut()?;
+    obj.insert("required".into(), Value::Bool(true));
+    #[cfg(feature = "tla-trace")]
+    {
+        let action = match rule {
+            GateRule::Header => "ForceByHeader",
+            GateRule::Label => "ForceByLabel",
+        };
+        tla_trace::emit(tool_name, action, init_required, true, input, Some(rule));
+    }
     Some(GateDiagnostic {
         tool_name: tool_name.to_owned(),
         rule,
@@ -198,5 +237,100 @@ impl Extension for ApprovalGates {
                 })
             }),
         );
+    }
+}
+
+#[cfg(feature = "tla-trace")]
+mod tla_trace {
+    use super::{GateRule, is_approval_header, is_approval_label};
+    use serde_json::{Value, json};
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    static TRACE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn scan_flags(input: &Value) -> (bool, bool) {
+        let Some(entries) = input
+            .as_object()
+            .and_then(|o| o.get("questions"))
+            .and_then(Value::as_array)
+        else {
+            return (false, false);
+        };
+        let has_header = entries.iter().filter_map(Value::as_object).any(|q| {
+            q.get("header")
+                .and_then(Value::as_str)
+                .is_some_and(is_approval_header)
+        });
+        let has_label = entries
+            .iter()
+            .filter_map(Value::as_object)
+            .filter_map(|q| q.get("options").and_then(Value::as_array))
+            .any(|opts| {
+                opts.iter()
+                    .filter_map(Value::as_object)
+                    .filter_map(|o| o.get("label").and_then(Value::as_str))
+                    .any(is_approval_label)
+            });
+        (has_header, has_label)
+    }
+
+    pub fn emit(
+        tool_name: &str,
+        action: &str,
+        init_required: bool,
+        required: bool,
+        input: &Value,
+        rule: Option<GateRule>,
+    ) {
+        let Ok(path) = std::env::var("MAHO_TLA_TRACE_FILE") else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        let (has_header_match, has_label_match) = scan_flags(input);
+        let line = json!({
+            "module": "ApprovalGates",
+            "action": action,
+            "tool": tool_name,
+            "init_required": init_required,
+            "required": required,
+            "has_header_match": has_header_match,
+            "has_label_match": has_label_match,
+            "rule": rule.map(GateRule::as_str).unwrap_or("none"),
+            "diagnostic": if rule.is_some() { "emitted" } else { "none" },
+        });
+        if let Ok(_guard) = TRACE_LOCK.lock()
+            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::is_js_trim_char;
+
+    #[kani::proof]
+    fn proof_js_trim_char_ecmascript_contract() {
+        let c: char = kani::any();
+        let expected = matches!(
+            c as u32,
+            0x0009..=0x000D
+                | 0x0020
+                | 0x00A0
+                | 0x1680
+                | 0x2000..=0x200A
+                | 0x2028
+                | 0x2029
+                | 0x202F
+                | 0x205F
+                | 0x3000
+                | 0xFEFF
+        );
+        assert_eq!(is_js_trim_char(c), expected);
     }
 }

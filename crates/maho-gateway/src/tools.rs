@@ -67,6 +67,11 @@ pub struct Caller {
     pub hop: u32,
 }
 
+/// The hop count of a message sent by a session at `hop`; `None` past `max_hops`.
+fn next_hop(hop: u32, max_hops: u32) -> Option<u32> {
+    hop.checked_add(1).filter(|next| *next <= max_hops)
+}
+
 /// `session_send {to, message, mode?}`.
 pub fn send(store: &Store, caller: &Caller, max_hops: u32, params: &Value) -> ToolOutcome {
     let text_of = |key: &str| {
@@ -89,12 +94,12 @@ pub fn send(store: &Store, caller: &Caller, max_hops: u32, params: &Value) -> To
             None => return error(format!("unknown mode \"{mode}\" (use followUp or steer)")),
         },
     };
-    let hop = caller.hop.saturating_add(1);
-    if hop > max_hops {
+    let Some(hop) = next_hop(caller.hop, max_hops) else {
         return error(format!(
-            "relay limit reached: this message would be hop {hop}, the limit is {max_hops}; answer the user instead of relaying further"
+            "relay limit reached: this message would be hop {}, the limit is {max_hops}; answer the user instead of relaying further",
+            u64::from(caller.hop) + 1
         ));
-    }
+    };
     let target = match store.resolve(to, Some(&caller.session_id)) {
         Ok(target) => target,
         Err(err) => return error(err.to_string()),
@@ -128,5 +133,34 @@ pub fn send(store: &Store, caller: &Caller, max_hops: u32, params: &Value) -> To
             is_error: false,
         },
         Err(err) => error(format!("could not write the delivery: {err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_hop;
+
+    #[test]
+    fn the_hop_limit_holds_at_both_ends_of_the_range() {
+        assert_eq!(next_hop(0, 0), None);
+        assert_eq!(next_hop(0, 1), Some(1));
+        assert_eq!(next_hop(1, 1), None);
+        assert_eq!(next_hop(u32::MAX - 1, u32::MAX), Some(u32::MAX));
+        assert_eq!(next_hop(u32::MAX, u32::MAX), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::next_hop;
+
+    #[kani::proof]
+    fn proof_next_hop_is_one_more_and_never_past_the_limit() {
+        let hop: u32 = kani::any();
+        let max_hops: u32 = kani::any();
+        match next_hop(hop, max_hops) {
+            Some(next) => assert!(next - 1 == hop && next <= max_hops),
+            None => assert!(hop >= max_hops),
+        }
     }
 }

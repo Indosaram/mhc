@@ -70,3 +70,65 @@ pub fn native_overlay(container: &Value) -> Value {
     }
     overlay
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{deep_merge, is_control_key, native_overlay, without_control_keys};
+    use crate::schema::is_unsafe_key;
+    use serde_json::json;
+
+    #[test]
+    fn deep_merge_drops_unsafe_keys_recursively() {
+        let mut base = json!({"a": 1, "nested": {"keep": true}});
+        let incoming = json!({
+            "__proto__": {"polluted": true},
+            "constructor": {"bad": 1},
+            "prototype": {"bad": 2},
+            "nested": {
+                "__proto__": 1,
+                "arr": [{"constructor": 1, "ok": 2}]
+            }
+        });
+        deep_merge(&mut base, &incoming);
+        assert!(base.get("__proto__").is_none());
+        assert!(base.get("constructor").is_none());
+        assert!(base.get("prototype").is_none());
+        assert_eq!(base["nested"]["keep"], json!(true));
+        assert!(base["nested"].get("__proto__").is_none());
+        assert_eq!(base["nested"]["arr"][0], json!({"ok": 2}));
+    }
+
+    #[test]
+    fn deep_merge_replaces_object_with_scalar_and_sanitizes() {
+        let mut base = json!({"a": {"x": 1}});
+        let incoming = json!([{"prototype": "bad", "good": 3}]);
+        deep_merge(&mut base, &incoming);
+        assert_eq!(base, json!([{"good": 3}]));
+    }
+
+    #[test]
+    fn without_control_keys_strips_top_level_only() {
+        let input = json!({
+            "profiles": {"p": {}},
+            "[native]": {"x": 1},
+            "[senpi]": {"x": 2},
+            "keep": {"profiles": {"inner": true}}
+        });
+        let stripped = without_control_keys(&input);
+        assert!(stripped.get("profiles").is_none());
+        assert!(stripped.get("[native]").is_none());
+        assert!(stripped.get("[senpi]").is_none());
+        assert_eq!(stripped["keep"]["profiles"]["inner"], json!(true));
+        assert!(is_control_key("profiles"));
+        assert!(!is_unsafe_key("profiles"));
+    }
+
+    #[test]
+    fn native_overlay_orders_senpi_before_native() {
+        let input = json!({
+            "[senpi]": {"a": 1, "b": 2, "profiles": {"drop": true}},
+            "[native]": {"b": 3, "c": 4}
+        });
+        assert_eq!(native_overlay(&input), json!({"a": 1, "b": 3, "c": 4}));
+    }
+}

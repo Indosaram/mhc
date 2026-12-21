@@ -215,3 +215,77 @@ pub fn find_free_port(start: u16, host: Option<&str>) -> std::io::Result<u16> {
         format!("no free port at or above {start} on {host}"),
     ))
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{
+        escape_for_double_quotes, extract_semver, format_duration, is_plain_program_name,
+        merge_unique, merge_unique_ci,
+    };
+
+    #[test]
+    fn plain_program_name_boundaries() {
+        assert!(is_plain_program_name("git"));
+        assert!(is_plain_program_name("rg.exe"));
+        assert!(!is_plain_program_name(""));
+        assert!(!is_plain_program_name("."));
+        assert!(!is_plain_program_name(".."));
+        assert!(!is_plain_program_name("a..b"));
+        assert!(!is_plain_program_name("a/b"));
+        assert!(!is_plain_program_name("a\\b"));
+        assert!(!is_plain_program_name("a\0b"));
+        assert!(!is_plain_program_name("C:cmd"));
+        assert!(!is_plain_program_name("c:cmd"));
+    }
+
+    #[test]
+    fn escape_for_double_quotes_escapes_all_specials() {
+        let specials = "\\$`\";|&#()";
+        let escaped = escape_for_double_quotes(specials);
+        assert_eq!(escaped.len(), specials.len() * 2);
+        let bytes = escaped.as_bytes();
+        for i in 0..specials.len() {
+            assert_eq!(bytes[i * 2], b'\\');
+            assert_eq!(bytes[i * 2 + 1], specials.as_bytes()[i]);
+        }
+        assert_eq!(escape_for_double_quotes("plain_text-123"), "plain_text-123");
+    }
+
+    #[test]
+    fn format_duration_extreme_values() {
+        assert_eq!(format_duration(i64::MIN), "0s");
+        assert_eq!(format_duration(-1), "0s");
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(999), "0s");
+        assert_eq!(format_duration(1_000), "1s");
+        assert_eq!(format_duration(61_000), "1m 1s");
+        assert_eq!(format_duration(3_661_000), "1h 1m 1s");
+        let _ = format_duration(i64::MAX);
+    }
+
+    #[test]
+    fn extract_semver_boundaries() {
+        assert_eq!(extract_semver(""), None);
+        assert_eq!(extract_semver("   "), None);
+        assert_eq!(extract_semver("v1.2.3").as_deref(), Some("1.2.3"));
+        assert_eq!(
+            extract_semver("tool 1.2.3-rc.1+build.4").as_deref(),
+            Some("1.2.3-rc.1+build.4")
+        );
+        assert_eq!(extract_semver("10:20:30 2.0.1").as_deref(), Some("2.0.1"));
+        assert_eq!(extract_semver(":1.2.3"), None);
+        assert_eq!(extract_semver("1.2.3.4").as_deref(), Some("1.2.3"));
+        assert_eq!(extract_semver("1.2"), None);
+    }
+
+    #[test]
+    fn merge_unique_preserves_first_occurrence() {
+        let a = vec!["Alpha".to_owned(), "beta".to_owned()];
+        let b = vec!["alpha".to_owned(), "beta".to_owned(), "Gamma".to_owned()];
+        assert_eq!(
+            merge_unique(&a, &b),
+            vec!["Alpha", "beta", "alpha", "Gamma"]
+        );
+        assert_eq!(merge_unique_ci(&a, &b), vec!["Alpha", "beta", "Gamma"]);
+    }
+}

@@ -92,3 +92,36 @@ pub fn resolve_symlink(path: &Path) -> PathBuf {
 pub fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{is_markdown_file, normalize_lexically};
+    use std::path::Path;
+
+    #[test]
+    fn normalize_lexically_common_cases() {
+        assert_eq!(normalize_lexically(Path::new("")), Path::new(""));
+        assert_eq!(normalize_lexically(Path::new(".")), Path::new(""));
+        assert_eq!(normalize_lexically(Path::new("/..")), Path::new("/"));
+        assert_eq!(normalize_lexically(Path::new("/../..")), Path::new("/"));
+        assert_eq!(
+            normalize_lexically(Path::new("/a/./b/../c")),
+            Path::new("/a/c")
+        );
+        assert_eq!(
+            normalize_lexically(Path::new("a/./b/../c")),
+            Path::new("a/c")
+        );
+    }
+
+    #[test]
+    fn is_markdown_file_boundaries() {
+        assert!(is_markdown_file("README.md", true));
+        assert!(!is_markdown_file("README.md", false));
+        assert!(!is_markdown_file(".md", true));
+        assert!(!is_markdown_file(".hidden.md", true));
+        assert!(!is_markdown_file("README.MD", true));
+        assert!(!is_markdown_file("README.txt", true));
+        assert!(!is_markdown_file("", true));
+    }
+}

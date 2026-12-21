@@ -582,3 +582,36 @@ fn utf8_len(first: u8) -> usize {
         _ => 1,
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{MAX_DEPTH, parse_jsonc, parse_jsonc_lenient, utf8_len};
+
+    #[test]
+    fn parse_jsonc_bom_comments_and_trailing_comma() {
+        let input = "\u{FEFF}// lead\n{ /* block */ \"a\": 1, }";
+        let val = parse_jsonc(input);
+        assert!(val.is_ok());
+    }
+
+    #[test]
+    fn parse_jsonc_empty_returns_error() {
+        assert!(parse_jsonc("").is_err());
+        assert!(parse_jsonc("  // only comment\n").is_err());
+    }
+
+    #[test]
+    fn parse_jsonc_deep_nesting_is_bounded() {
+        let input = "[".repeat(MAX_DEPTH + 10);
+        let parsed = parse_jsonc_lenient(&input);
+        assert!(!parsed.is_ok());
+    }
+
+    #[test]
+    fn utf8_len_exhaustive_u8() {
+        for b in 0u8..=u8::MAX {
+            let len = utf8_len(b);
+            assert!((1..=4).contains(&len));
+        }
+    }
+}

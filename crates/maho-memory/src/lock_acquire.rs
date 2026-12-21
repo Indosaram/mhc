@@ -24,6 +24,9 @@ use crate::lock_record::{LockRecord, parse_lock_record};
 /// finished the body. Treating that as stale would delete a lock that is about to be held.
 pub const INCOMPLETE_LOCK_GRACE_MS: u64 = 5_000;
 
+/// Suffix of the empty file next to a lock file whose OS lock serialises its removals.
+pub const REMOVAL_GUARD_SUFFIX: &str = ".removal";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LockContention {
     pub lock_path: PathBuf,
@@ -180,12 +183,28 @@ pub fn lock_age(lock_path: &Path, now: SystemTime) -> Option<Duration> {
         .and_then(|modified| now.duration_since(modified).ok())
 }
 
+/// Hold the operating system's lock that serialises removals of `lock_path`, until dropped.
+///
+/// Reading a record and unlinking its path are two steps. Every remover takes this first, so the file
+/// it unlinks is the one it read: a present lock file can only be replaced after somebody removes it.
+fn lock_removal(lock_path: &Path) -> io::Result<File> {
+    let mut name = lock_path.file_name().unwrap_or_default().to_owned();
+    name.push(REMOVAL_GUARD_SUFFIX);
+    let guard = open_lock_handle(&lock_path.with_file_name(name))?;
+    guard.lock()?;
+    Ok(guard)
+}
+
 /// Remove `lock_path` only if it still holds `nonce`.
 ///
 /// The nonce check is the whole point: a release that removed the file unconditionally would delete a
 /// successor's lock after this holder's lease had already been reclaimed as stale, handing the lock to
 /// a third process while the second still believes it is exclusive.
 pub fn release(lock_path: &Path, nonce: &str) -> io::Result<bool> {
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    let _removal = lock_removal(lock_path)?;
     let Some(owner) = read_owner(lock_path)? else {
         return Ok(false);
     };
@@ -211,27 +230,34 @@ pub fn try_acquire(
         if publish(lock_path, record, &record.nonce)? {
             return Ok(());
         }
-        let owner = read_owner(lock_path)?;
-        let age = lock_age(lock_path, now);
-        let state = freshness(
-            owner.as_ref().and_then(|owner| owner.as_ref()),
-            Some(liveness),
-            local,
-            age,
-        );
+        let classify = || {
+            let owner = read_owner(lock_path)?.flatten();
+            let age = lock_age(lock_path, now);
+            let state = freshness(owner.as_ref(), Some(liveness), local, age);
+            Ok::<_, io::Error>((owner, state))
+        };
+        let (mut owner, mut state) = classify()?;
+        let mut removal = None;
+        if state == Freshness::ProvenDead {
+            // Look again now that nobody else can remove the file: another process may have
+            // reclaimed it and acquired the lock since.
+            removal = Some(lock_removal(lock_path)?);
+            (owner, state) = classify()?;
+        }
         if state != Freshness::ProvenDead {
             return Err(AcquireError::Contention(Box::new(LockContention {
                 lock_path: lock_path.to_owned(),
-                owner: owner.flatten(),
+                owner,
             })));
         }
-        // The owner is dead, so removing its file cannot steal a live lock. A concurrent reclaimer may
-        // have won the race; the loop retries the link once and then reports contention truthfully.
+        // The loop retries the link once and then reports contention truthfully: a concurrent
+        // acquirer may publish as soon as the dead owner's file is gone.
         match std::fs::remove_file(lock_path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(AcquireError::Io(error)),
         }
+        drop(removal);
     }
     Err(AcquireError::Contention(Box::new(LockContention {
         lock_path: lock_path.to_owned(),
@@ -496,6 +522,33 @@ mod tests {
             .expect("present")
             .expect("record");
         assert_eq!(owner.nonce, "mine");
+    }
+
+    #[test]
+    fn a_lock_replaced_after_it_was_judged_dead_is_not_removed() {
+        /// Reports pid 42 dead, but another process reclaims its lock at that very moment.
+        struct ReplacedWhileProbed(PathBuf, std::cell::Cell<bool>);
+        impl Liveness for ReplacedWhileProbed {
+            fn is_alive(&self, owner: &LockRecord) -> bool {
+                if !self.1.replace(true) {
+                    std::fs::remove_file(&self.0).expect("reclaimed");
+                    publish(&self.0, &record("successor", 43), "successor").expect("published");
+                }
+                owner.pid != 42
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("memory-write.lock");
+        publish(&path, &record("theirs", 42), "theirs").expect("published");
+        let probe = ReplacedWhileProbed(path.clone(), std::cell::Cell::new(false));
+        let error = try_acquire(&path, &record("mine", 7), &probe, &local(), now()).unwrap_err();
+        let AcquireError::Contention(contention) = error else {
+            panic!("expected contention, got {error}");
+        };
+        assert_eq!(contention.owner.expect("owner").nonce, "successor");
+        let owner = read_owner(&path).expect("read").flatten().expect("record");
+        assert_eq!(owner.nonce, "successor");
     }
 
     #[test]

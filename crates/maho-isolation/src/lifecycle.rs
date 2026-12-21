@@ -99,8 +99,19 @@ pub fn prepare(
     let (requested, resolve_fallback) = backend::resolve(&settings.backend, &source, is_git)?;
     let base = wt.join(segment(&source, id));
     let merged = base.join(MERGED_DIR);
-    // A leftover of an earlier run of the same id goes first.
+    let slots = owner::lock_slots(&wt).map_err(|e| format!("lock {}: {e}", wt.display()))?;
+    // A leftover of an earlier run of the same id goes first, unless another process still uses it.
+    // This process runs one run of a task at a time, so its own leftover is always finished.
     if base.exists() {
+        if owner::has_live_owner(&base)
+            && let Some(other) = owner::read_owner(&base).filter(|o| o.pid != std::process::id())
+        {
+            return Err(format!(
+                "{} is in use by the running process {}",
+                base.display(),
+                other.pid
+            ));
+        }
         if let Some(previous) = owner::read_owner(&base) {
             backend::stop(
                 BackendKind::from_label(&previous.backend).unwrap_or(BackendKind::Copy),
@@ -116,6 +127,7 @@ pub fn prepare(
     let result = (|| {
         owner::write_owner(&base, id, &source, requested.as_str())
             .map_err(|e| format!("write owner marker: {e}"))?;
+        drop(slots);
         let (used, start_fallback) =
             backend::start_with_fallback(requested, &source, &merged, is_git)?;
         if used != requested {
@@ -206,23 +218,46 @@ fn retain(prepared: &Prepared) -> PathBuf {
                 .is_ok()
         }
         BackendKind::Copy => std::fs::rename(&prepared.merged, &new_merged).is_ok(),
-        // A cloned tree (and a btrfs snapshot subvolume) is a plain directory a rename moves; a
-        // mounted overlay, a ZFS clone mountpoint or a ProjFS root stays where it is.
+        // A cloned tree (and a btrfs snapshot subvolume) is a plain directory a rename moves.
         BackendKind::Cow(cow) if cow.clones_tree() || cow == crate::iso::BackendKind::Btrfs => {
             std::fs::rename(&prepared.merged, &new_merged).is_ok()
         }
-        BackendKind::Cow(_) => false,
+        // A mounted overlay, a ZFS clone mountpoint or a ProjFS root cannot be moved: copy what it
+        // shows, then release it.
+        BackendKind::Cow(_) => copy_out(prepared, &target, &new_merged),
     };
     if !moved {
         let _ = std::fs::remove_dir(&target);
         return prepared.merged.clone();
     }
-    let _ = std::fs::rename(
-        prepared.base.join(owner::OWNER_FILE),
-        target.join(owner::OWNER_FILE),
-    );
+    if !target.join(owner::OWNER_FILE).exists() {
+        let _ = std::fs::rename(
+            prepared.base.join(owner::OWNER_FILE),
+            target.join(owner::OWNER_FILE),
+        );
+    }
     let _ = tree::remove_existing(&prepared.base);
     new_merged
+}
+
+/// Copies a view that cannot be moved to `new_merged` and releases the view. The new marker says
+/// `copy`: a later sweep must not treat the plain directory as a mount or a dataset.
+fn copy_out(prepared: &Prepared, target: &Path, new_merged: &Path) -> bool {
+    let copied = tree::copy_path(&prepared.merged, new_merged).and_then(|()| {
+        owner::write_owner(
+            target,
+            &prepared.id,
+            &prepared.source,
+            BackendKind::Copy.as_str(),
+        )
+    });
+    if copied.is_err() {
+        let _ = tree::remove_existing(new_merged);
+        let _ = tree::remove_existing(&target.join(owner::OWNER_FILE));
+        return false;
+    }
+    backend::stop(prepared.kind, &prepared.source, &prepared.merged);
+    true
 }
 
 fn cleanup(prepared: &Prepared) {
@@ -609,6 +644,127 @@ fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
     dest.set_permissions(meta.permissions())
 }
 
+/// The write-back of a plain copy. New contents are written beside their targets first and the
+/// originals are moved aside rather than deleted, so a failure at any point can be undone.
+#[derive(Default)]
+struct WriteBack {
+    /// `(new content, target)` not yet in place.
+    staged: Vec<(PathBuf, PathBuf)>,
+    /// `(target, original)` moved aside.
+    originals: Vec<(PathBuf, PathBuf)>,
+    installed: Vec<PathBuf>,
+    /// Directories made for new files, outermost first.
+    made_dirs: Vec<PathBuf>,
+    names: usize,
+}
+
+impl WriteBack {
+    /// A name in `dir` for this write-back's own files.
+    fn sibling(&mut self, dir: &Path) -> PathBuf {
+        self.names += 1;
+        dir.join(format!(
+            ".mhc-write-back-{}-{}",
+            std::process::id(),
+            self.names
+        ))
+    }
+
+    fn run(
+        &mut self,
+        prepared: &Prepared,
+        manifest: &Manifest,
+        changes: &[Change],
+    ) -> Result<(), String> {
+        for change in changes {
+            let (Change::Added(rel) | Change::Modified(rel)) = change else {
+                continue;
+            };
+            let target = prepared.source.join(rel);
+            // The nearest directory there is: on the target's filesystem, so a rename works.
+            let dir = target
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.is_dir())
+                .unwrap_or(&prepared.source);
+            let staged = self.sibling(dir);
+            self.staged.push((staged.clone(), target));
+            install_entry(&prepared.merged.join(rel), &staged)
+                .map_err(|e| format!("write {rel}: {e}"))?;
+        }
+        for change in changes {
+            let (Change::Modified(rel) | Change::Removed(rel)) = change else {
+                continue;
+            };
+            let target = prepared.source.join(rel);
+            let aside = self.sibling(target.parent().unwrap_or(&prepared.source));
+            std::fs::rename(&target, &aside).map_err(|e| format!("replace {rel}: {e}"))?;
+            self.originals.push((target, aside.clone()));
+            // Nobody can change it any more at its old name; an edit since the conflict check shows.
+            if EntryMeta::of(&aside).as_ref() != manifest.get(rel) {
+                return Err(format!("{rel} changed while the result was written back"));
+            }
+        }
+        while let Some((staged, target)) = self.staged.last().cloned() {
+            self.make_parents(&target)
+                .and_then(|()| match std::fs::symlink_metadata(&target) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::rename(&staged, &target)
+                    }
+                    Err(e) => Err(e),
+                    Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+                })
+                .map_err(|e| format!("write {}: {e}", target.display()))?;
+            self.staged.pop();
+            self.installed.push(target);
+        }
+        Ok(())
+    }
+
+    fn make_parents(&mut self, target: &Path) -> std::io::Result<()> {
+        let mut missing: Vec<&Path> = target
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| !dir.is_dir())
+            .collect();
+        while let Some(dir) = missing.pop() {
+            std::fs::create_dir(dir)?;
+            self.made_dirs.push(dir.to_path_buf());
+        }
+        Ok(())
+    }
+
+    /// Puts everything back; the first original that could not be restored is reported with the
+    /// name it is kept under.
+    fn undo(&mut self) -> Result<(), String> {
+        for (staged, _) in self.staged.drain(..) {
+            let _ = tree::remove_existing(&staged);
+        }
+        for target in self.installed.drain(..) {
+            let _ = tree::remove_existing(&target);
+        }
+        for dir in self.made_dirs.drain(..).rev() {
+            let _ = std::fs::remove_dir(dir);
+        }
+        let mut failed = None;
+        for (target, aside) in self.originals.drain(..) {
+            if let Err(error) = std::fs::rename(&aside, &target) {
+                failed.get_or_insert(format!(
+                    "{} is kept as {}: {error}",
+                    target.display(),
+                    aside.display()
+                ));
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    fn discard_originals(self) {
+        for (_, aside) in self.originals {
+            let _ = std::fs::remove_file(aside);
+        }
+    }
+}
+
 fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
     let changes = plain_changes(prepared, manifest)?;
     if changes.is_empty() {
@@ -654,22 +810,14 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
             true,
         ));
     }
-    for change in &changes {
-        match change {
-            Change::Added(rel) | Change::Modified(rel) => {
-                let target = prepared.source.join(rel);
-                if matches!(change, Change::Modified(_)) {
-                    std::fs::remove_file(&target).map_err(|e| format!("replace {rel}: {e}"))?;
-                }
-                install_entry(&prepared.merged.join(rel), &target)
-                    .map_err(|e| format!("write {rel}: {e}"))?;
-            }
-            Change::Removed(rel) => {
-                std::fs::remove_file(prepared.source.join(rel))
-                    .map_err(|e| format!("remove {rel}: {e}"))?;
-            }
-        }
+    let mut write_back = WriteBack::default();
+    if let Err(error) = write_back.run(prepared, manifest, &changes) {
+        return Err(match write_back.undo() {
+            Ok(()) => format!("{error}; the workspace was left as it was"),
+            Err(undo) => format!("{error}; restoring the workspace also failed: {undo}"),
+        });
     }
+    write_back.discard_originals();
     Ok((
         format!(
             "applied {} to {} (patch kept at {}).",
@@ -679,4 +827,101 @@ fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
         ),
         false,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (source, wt) = (dir.path().join("src"), dir.path().join("wt"));
+        std::fs::create_dir(&source).expect("mkdir");
+        std::fs::write(source.join("a.txt"), "a\n").expect("write");
+        std::fs::write(source.join("b.txt"), "b\n").expect("write");
+        (dir, canonical(&source), wt)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slot_in_use_by_another_live_process_is_left_alone() {
+        let (_dir, source, wt) = dirs();
+        let settings = IsolationSettings::default();
+        let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+        let marker = first.base.join(owner::OWNER_FILE);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&marker).expect("marker")).expect("json");
+        // The test's own parent outlives it.
+        let parent = std::os::unix::process::parent_id();
+        value["pid"] = parent.into();
+        value["startToken"] = owner::process_start_token(parent).into();
+        std::fs::write(&marker, value.to_string()).expect("write");
+
+        let error = prepare(&wt, "T", &source, &settings).expect_err("in use");
+        assert!(error.contains(&format!("process {parent}")), "{error}");
+        assert!(first.merged.join("a.txt").exists());
+
+        // The same slot is taken over once its owner is gone.
+        value["startToken"] = "another process had this pid".into();
+        std::fs::write(&marker, value.to_string()).expect("write");
+        let supported = owner::process_start_token(parent).is_some();
+        assert_eq!(prepare(&wt, "T", &source, &settings).is_ok(), supported);
+    }
+
+    #[test]
+    fn a_view_that_cannot_be_moved_is_copied_out_and_no_longer_uses_the_slot() {
+        let (_dir, source, wt) = dirs();
+        let mut prepared =
+            prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        prepared.kind = BackendKind::Cow(crate::iso::BackendKind::Overlayfs);
+        std::fs::write(prepared.merged.join("a.txt"), "result\n").expect("write");
+        let kept = retain(&prepared);
+        assert_eq!(
+            std::fs::read_to_string(kept.join("a.txt")).expect("kept"),
+            "result\n"
+        );
+        assert!(!prepared.base.exists());
+        let marker = owner::read_owner(kept.parent().expect("base")).expect("marker");
+        assert_eq!(marker.backend, "copy");
+    }
+
+    #[test]
+    fn a_failed_write_back_leaves_the_workspace_as_it_was() {
+        let (_dir, source, wt) = dirs();
+        let prepared = prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let Baseline::Plain(manifest) = &prepared.baseline else {
+            panic!("plain baseline");
+        };
+        std::fs::write(prepared.merged.join("a.txt"), "new\n").expect("write");
+        std::fs::create_dir(prepared.merged.join("sub")).expect("mkdir");
+        std::fs::write(prepared.merged.join("sub/made.txt"), "m\n").expect("write");
+        let changes = [
+            Change::Modified("a.txt".into()),
+            Change::Added("sub/made.txt".into()),
+            Change::Removed("b.txt".into()),
+        ];
+        // The parent edits a file after the conflict check.
+        std::fs::write(source.join("b.txt"), "edited meanwhile\n").expect("write");
+
+        let mut write_back = WriteBack::default();
+        let error = write_back
+            .run(&prepared, manifest, &changes)
+            .expect_err("changed");
+        assert!(error.contains("b.txt changed"), "{error}");
+        write_back.undo().expect("undo");
+
+        assert_eq!(names(&source), ["a.txt", "b.txt"]);
+        let read = |name: &str| std::fs::read_to_string(source.join(name)).expect("read");
+        assert_eq!(read("a.txt"), "a\n");
+        assert_eq!(read("b.txt"), "edited meanwhile\n");
+    }
 }

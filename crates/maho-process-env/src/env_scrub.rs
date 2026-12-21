@@ -140,3 +140,63 @@ mod tests {
         assert_eq!(vars.len(), 3);
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn numbered_oauth_token_exhaustive_u8_boundary() {
+        for n in 0u8..=u8::MAX {
+            let key = format!("CLAUDE_CODE_OAUTH_TOKEN_{n}");
+            let expected = (2..=16).contains(&n);
+            assert_eq!(
+                is_secret_key(&key, &[]),
+                expected,
+                "unexpected result for {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_zero_and_plus_sign_oauth_token_are_scrubbed() {
+        assert!(is_secret_key("CLAUDE_CODE_OAUTH_TOKEN_02", &[]));
+        assert!(is_secret_key("CLAUDE_CODE_OAUTH_TOKEN_+2", &[]));
+        assert!(!is_secret_key("CLAUDE_CODE_OAUTH_TOKEN_-2", &[]));
+        assert!(!is_secret_key("CLAUDE_CODE_OAUTH_TOKEN_01", &[]));
+    }
+
+    #[test]
+    fn never_list_is_case_insensitive() {
+        for key in ["ssh_auth_sock", "Ssh_Auth_Sock", "path", "Path", "home"] {
+            assert!(!is_secret_key(key, &[]), "{key} must never be scrubbed");
+        }
+    }
+
+    #[test]
+    fn empty_key_and_database_url_boundaries() {
+        assert!(!is_secret_key("", &[]));
+        assert!(is_secret_key("DATABASE_URL", &[]));
+        assert!(is_secret_key("database_url", &[]));
+        assert!(!is_secret_key("MY_DATABASE_URL", &[]));
+        assert!(!is_secret_key("DATABASE_URL_EXTRA", &[]));
+    }
+
+    #[test]
+    fn scrub_secrets_is_idempotent() {
+        let mut vars: BTreeMap<String, String> = [
+            ("PATH", "/bin"),
+            ("GITHUB_TOKEN", "secret"),
+            ("CLAUDE_CODE_OAUTH_TOKEN_2", "secret"),
+            ("APP_MODE", "dev"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let pass = vec!["CUSTOM_SECRET".to_owned()];
+        scrub_secrets(&mut vars, &pass);
+        let once = vars.clone();
+        scrub_secrets(&mut vars, &pass);
+        assert_eq!(vars, once);
+    }
+}

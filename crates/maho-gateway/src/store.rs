@@ -539,3 +539,39 @@ impl Store {
         pending
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::valid_id;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_valid_id_rejects_path_traversal_and_empty() {
+        assert!(!valid_id(""));
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let b2: u8 = kani::any();
+        let b3: u8 = kani::any();
+        kani::assume(b0 < 128 && b1 < 128 && b2 < 128 && b3 < 128);
+        let bytes = [b0, b1, b2, b3];
+        let has_unsafe = bytes
+            .iter()
+            .any(|&b| b == b'/' || b == b'\\' || b == b'.' || b == 0);
+        kani::assume(has_unsafe);
+        let s = std::str::from_utf8(&bytes).expect("ASCII is valid UTF-8");
+        assert!(!valid_id(s));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn proof_valid_id_accepts_safe_charset() {
+        let b0: u8 = kani::any();
+        let b1: u8 = kani::any();
+        let b2: u8 = kani::any();
+        let is_safe = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        kani::assume(is_safe(b0) && is_safe(b1) && is_safe(b2));
+        let bytes = [b0, b1, b2];
+        let s = std::str::from_utf8(&bytes).expect("ASCII is valid UTF-8");
+        assert!(valid_id(s));
+    }
+}

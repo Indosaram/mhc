@@ -1,7 +1,7 @@
 //! Port of senpi packages/coding-agent/src/core/session-work-barrier.ts.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 
@@ -95,9 +95,12 @@ impl SessionWorkBarrier {
     }
 
     fn finish(&self) {
-        let previous = self.active_work_depth.fetch_sub(1, Ordering::SeqCst);
-        if previous <= 1 {
-            self.active_work_depth.store(0, Ordering::SeqCst);
+        let transition =
+            self.active_work_depth
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
+                    if prev > 0 { Some(prev - 1) } else { None }
+                });
+        if transition == Ok(1) {
             self.notify.notify_waiters();
             if let Some(on_active_change) = &self.on_active_change {
                 on_active_change();
@@ -226,6 +229,72 @@ mod tests {
         assert!(barrier.release("b-1"));
         assert!(!expired.load(std::sync::atomic::Ordering::SeqCst));
     }
+
+    #[test]
+    fn finish_at_zero_does_not_underflow_or_emit_active_change() {
+        let edges = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&edges);
+        let barrier = Arc::new(SessionWorkBarrier::with_on_active_change(Arc::new(
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+        )));
+
+        barrier.finish();
+        assert_eq!(barrier.active_work_depth.load(Ordering::SeqCst), 0);
+        assert!(!barrier.has_active_work());
+        assert_eq!(edges.load(Ordering::SeqCst), 0);
+
+        let guard = barrier.begin();
+        assert_eq!(barrier.active_work_depth.load(Ordering::SeqCst), 1);
+        drop(guard);
+        assert_eq!(barrier.active_work_depth.load(Ordering::SeqCst), 0);
+        assert_eq!(edges.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn concurrent_begin_and_finish_never_lose_updates() {
+        let barrier = Arc::new(SessionWorkBarrier::new());
+        let held = barrier.begin();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    for _ in 0..1000 {
+                        let guard = barrier.begin();
+                        guard.finish();
+                    }
+                });
+            }
+        });
+        assert_eq!(barrier.active_work_depth.load(Ordering::SeqCst), 1);
+        held.finish();
+        assert_eq!(barrier.active_work_depth.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn tool_barrier_rearm_same_id_uses_distinct_generation() {
+        let barrier = ToolBarrier::new(|_| {});
+        let arm = || {
+            barrier.arm(ToolBarrierSpec {
+                id: "same-id".into(),
+                deadline_ms: 10_000,
+            });
+            let armed = barrier
+                .armed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            armed.as_ref().expect("armed").generation
+        };
+        let first = arm();
+        let second = arm();
+
+        // The first timer had already fired and was waiting for the mutex when it was replaced.
+        assert!(take_expired(&barrier.armed, first).is_none());
+        assert_eq!(barrier.id().as_deref(), Some("same-id"));
+        assert!(take_expired(&barrier.armed, second).is_some());
+        assert_eq!(barrier.id(), None);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -273,14 +342,28 @@ pub fn tool_barrier_spec_error(value: &serde_json::Value) -> Option<String> {
 
 struct ArmedBarrier {
     spec: ToolBarrierSpec,
+    generation: u64,
     notify: Arc<tokio::sync::Notify>,
     timer_handle: tokio::task::JoinHandle<()>,
+}
+
+/// Takes the armed barrier if it is still the one of `generation`. An id can be armed again while the
+/// timer of its previous arming is already past the point where aborting it has an effect.
+fn take_expired(
+    armed: &std::sync::Mutex<Option<ArmedBarrier>>,
+    generation: u64,
+) -> Option<ArmedBarrier> {
+    armed
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take_if(|barrier| barrier.generation == generation)
 }
 
 #[derive(Clone)]
 pub struct ToolBarrier {
     armed: Arc<std::sync::Mutex<Option<ArmedBarrier>>>,
     on_expired: Arc<dyn Fn(ToolBarrierSpec) + Send + Sync>,
+    next_generation: Arc<AtomicU64>,
 }
 
 impl ToolBarrier {
@@ -288,6 +371,7 @@ impl ToolBarrier {
         Self {
             armed: Arc::new(std::sync::Mutex::new(None)),
             on_expired: Arc::new(on_expired),
+            next_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -301,25 +385,16 @@ impl ToolBarrier {
             previous.notify.notify_waiters();
         }
 
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let notify = Arc::new(tokio::sync::Notify::new());
         let notify_clone = Arc::clone(&notify);
         let armed_clone = Arc::clone(&self.armed);
         let on_expired = Arc::clone(&self.on_expired);
-        let spec_clone = spec.clone();
+        let deadline = std::time::Duration::from_millis(spec.deadline_ms);
 
         let timer_handle = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(spec_clone.deadline_ms)).await;
-            let expired = {
-                let mut guard = armed_clone
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if guard.as_ref().is_some_and(|a| a.spec.id == spec_clone.id) {
-                    guard.take()
-                } else {
-                    None
-                }
-            };
-            if let Some(armed) = expired {
+            tokio::time::sleep(deadline).await;
+            if let Some(armed) = take_expired(&armed_clone, generation) {
                 notify_clone.notify_waiters();
                 on_expired(armed.spec);
             }
@@ -327,6 +402,7 @@ impl ToolBarrier {
 
         *guard = Some(ArmedBarrier {
             spec,
+            generation,
             notify,
             timer_handle,
         });

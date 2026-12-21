@@ -76,6 +76,7 @@ Parameters: `id` (task id or name, required), `reason` (optional string, recorde
 | --- | --- | --- |
 | `queued` | `cancelled` | never started; status `cancelled` |
 | `running` (owned here) | `cancelled` | child killed; status `cancelled`; pending list dropped |
+| `queued` or `running` (owned here), not ended within 10 s | `cancelling` | the stop request stands; the text and `status` name the current status, which becomes `cancelled` when the run ends |
 | `running` (owned by another process) | `cancelled` | the owner pid is signalled; status `cancelled` once it exits |
 | `cancelled` | `noop` | text says it is already cancelled |
 | `interrupted` | `cancelled` | owner process is already gone, nothing to kill; status `cancelled`; pending list dropped |

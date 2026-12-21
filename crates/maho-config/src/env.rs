@@ -138,3 +138,41 @@ fn profile_from_config_dir(dir: &str) -> Option<String> {
     let parent = segments[segments.len() - 2];
     (parent == "profiles" && !name.is_empty()).then(|| name.to_owned())
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::{Env, forward_slashes, has_drive_prefix, home_dir_with};
+    use std::path::Path;
+
+    #[test]
+    fn has_drive_prefix_boundaries() {
+        assert!(has_drive_prefix("C:"));
+        assert!(has_drive_prefix("c:\\Users"));
+        assert!(!has_drive_prefix(""));
+        assert!(!has_drive_prefix("C"));
+        assert!(!has_drive_prefix("1:"));
+        assert!(!has_drive_prefix("_:"));
+    }
+
+    #[test]
+    fn forward_slashes_replaces_backslashes() {
+        assert_eq!(forward_slashes("a\\b\\c"), "a/b/c");
+        assert_eq!(forward_slashes("/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn home_dir_with_precedence_and_empty_skipped() {
+        let mut env = Env::new();
+        env.insert("HOME".to_owned(), "".to_owned());
+        env.insert("USERPROFILE".to_owned(), "/tmp/up".to_owned());
+        assert_eq!(
+            home_dir_with(&env, Path::new("/work")),
+            Path::new("/tmp/up")
+        );
+        env.insert("HOME".to_owned(), "/tmp/hm".to_owned());
+        assert_eq!(
+            home_dir_with(&env, Path::new("/work")),
+            Path::new("/tmp/hm")
+        );
+    }
+}

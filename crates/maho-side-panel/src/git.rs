@@ -97,11 +97,14 @@ pub fn parse_status(out: &str) -> Vec<ChangedFile> {
     let mut files = Vec::new();
     let mut parts = out.split('\0').filter(|p| !p.is_empty());
     while let Some(entry) = parts.next() {
-        if entry.len() < 4 {
+        let (Some(xy), Some(path)) = (entry.get(..2), entry.get(3..)) else {
+            continue;
+        };
+        if path.is_empty() {
             continue;
         }
-        let xy = entry[..2].to_owned();
-        let path = entry[3..].to_owned();
+        let xy = xy.to_owned();
+        let path = path.to_owned();
         let from = if xy.contains('R') || xy.contains('C') {
             parts.next().map(str::to_owned)
         } else {
@@ -312,5 +315,29 @@ fn head_label(git_dir: &std::path::Path) -> Option<String> {
                 .to_owned(),
         );
     }
-    (head.len() >= 7).then(|| head[..7].to_owned())
+    (head.chars().count() >= 7).then(|| head.chars().take(7).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{head_label, parse_status};
+
+    #[test]
+    fn parse_status_skips_non_char_boundary_entries() {
+        let out = "a\u{00E9}b\0M \u{00E9}path\0M  valid.rs\0";
+        let files = parse_status(out);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].xy, "M ");
+        assert_eq!(files[0].path, "valid.rs");
+    }
+
+    #[test]
+    fn head_label_handles_multibyte_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let head = dir.path().join("HEAD");
+        std::fs::write(&head, "\u{e9}".repeat(4)).expect("write");
+        assert_eq!(head_label(dir.path()), None);
+        std::fs::write(&head, "\u{e9}".repeat(8)).expect("write");
+        assert_eq!(head_label(dir.path()), Some("\u{e9}".repeat(7)));
+    }
 }
