@@ -717,6 +717,9 @@ impl Engine {
             .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
         let store = MemoryStore::new(&self.root, &identity);
         store.open()?;
+        if bound.is_none() && !self.role.memory_denied() {
+            crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, &store);
+        }
         let state = Arc::new(SessionState {
             config: EngineConfig::for_identity(&self.view, &identity),
             store,
@@ -1593,6 +1596,9 @@ impl Engine {
         let identity = identity_for(&self.view, &self.cwd);
         let store = MemoryStore::new(&self.root, &identity);
         store.open().ok()?;
+        if !self.role.memory_denied() {
+            crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, &store);
+        }
         Some((store, EngineConfig::for_identity(&self.view, &identity)))
     }
 

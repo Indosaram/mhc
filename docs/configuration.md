@@ -183,9 +183,13 @@ With `memory.enabled` on (the default) and `git` on `PATH`, `<builtin:memory>` r
 memory engine next to the `retain`/`recall` tools:
 
 - **Store.** Each project gets an identity: `memory.agent` when it is set to something other than
-  `auto`, else `<directory name>-<8 hex of SHA-256 of the absolute path>` (a linked git worktree
-  uses its main checkout; an explicit `memory.auto_identity: "path"` gives the worktree its own
-  identity instead). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
+  `auto`, else `<repository name>-<8 hex of SHA-256 of the canonical origin URL>`
+  (`memory.auto_identity: "remote"`, the default), so every checkout path, linked worktree and
+  machine of one repository share a store; a directory without a git `origin` keeps
+  `<directory name>-<8 hex of SHA-256 of the absolute path>`. An explicit `"path"` keys by the
+  working directory itself and `"git"` by the main checkout path. A new remote-keyed store adopts
+  this checkout's earlier path-keyed stores (merging their content, ledger in
+  `runtime/adoptions.json`; the old stores are kept). The store is `$MAHO_MEMORY_HOME/agents/<identity>/repo` (default
   `~/.omo/memory`), a git repository seeded with a persona, a human card, boundaries, a
   self-aware summary, a self-observations log and a `memory-discipline` skill. A session keeps the
   identity it started with (a `memory-binding` session entry). `memory.agents.<identity>.*`

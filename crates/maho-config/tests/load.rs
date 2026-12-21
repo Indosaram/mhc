@@ -1193,7 +1193,7 @@ fn memory_schema_accepts_reflection_max_concurrent_runs_auto_identity_and_projec
     defaults.write("home/.omo/omo.json", r#"{"memory": {"enabled": true}}"#);
     let d = defaults.load("home");
     assert!(d.diagnostics.is_empty(), "{:?}", d.diagnostics);
-    assert_eq!(d.view["memory"]["auto_identity"], json!("path"));
+    assert_eq!(d.view["memory"]["auto_identity"], json!("remote"));
     assert_eq!(
         d.view["memory"]["reflection"]["max_concurrent_runs"],
         json!(1)

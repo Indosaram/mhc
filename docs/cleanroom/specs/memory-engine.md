@@ -57,10 +57,36 @@ commit) is reported and that part is skipped for the turn; it never fails the us
      canonicalization beyond what the process gives);
    - id = `<slug>-<hash>`.
 
-   `memory.auto_identity` changes step 2 only when a config layer sets the key explicitly: `path`
-   derives the id from the working directory itself (a linked worktree gets its own identity),
-   `git` resolves a linked worktree first. An unset key behaves as `git`, so existing users keep
-   their identity (owner decision recorded in `omo-regressions-decisions.md`).
+   `memory.auto_identity` selects how step 2 keys the store:
+   - `remote` (the default, and what an unset key means): the id is keyed by the repository's
+     `origin`, so every checkout path, every linked worktree and every machine get one store for
+     one project. Walk up from the working directory to the nearest `.git`; a `.git` file is a
+     linked worktree pointer, verified as in `memory-linked-worktrees.md`, and resolves to the main
+     checkout's common git directory. Read the first `url` of `[remote "origin"]` from that
+     directory's `config` and canonicalize it (`remote_identity::canonical_remote`): accept URL
+     syntax (`scheme://[user[:password]@]host[:port]/path`) and scp syntax (`[user@]host:path`);
+     drop the scheme, the user and any credentials (everything up to the last `@` of the
+     authority, so no credential reaches the hash), a default port (ssh 22, https 443, http 80,
+     git 9418), a query or fragment, empty, `.` and `~` path segments, trailing `/` and every
+     trailing `.git`; lowercase host and path. The result is `host[:port]/path`. `slug` = safe
+     form of its final path segment, `hash` = the first 8 lowercase hex digits of SHA-256 over the
+     canonical string, id = `<slug>-<hash>`. A subdirectory of the checkout uses the same id.
+     Example: `git@github.com:Indosaram/ferryx.git` and
+     `https://token@github.com/indosaram/ferryx` both canonicalize to
+     `github.com/indosaram/ferryx`.
+     With no `.git`, no `origin`, or an origin that is a local path, a `file://` URL or has no
+     host or path, the id falls back to the path identity above (a linked worktree hashing its
+     main checkout path with the trailing separator, as stores created before the key existed).
+   - `path`: the id is derived from the working directory itself (a linked worktree gets its own
+     identity).
+   - `git`: the path identity above, with a linked worktree resolved to its main checkout without
+     the trailing separator.
+
+   A session already bound to a path-keyed identity keeps it (§2.4); a new session in the same
+   checkout opens the remote-keyed store and adopts the path-keyed ones (§2.5). The mnemopi project
+   bank of a directory is the same remote-keyed id (made a valid bank name); without an origin it
+   stays `<basename>-<hash of the absolute path>`. A project bank written under the path-keyed name
+   that still exists is added to the recall banks, right after the project bank.
 
    Interface fact (must match existing stores): `/home/projects/mhc` → `mhc-e1e16759`,
    `/home/indo/piratetalk` → `piratetalk-900010b4`, `/tmp` → `tmp-e9671acd`, `/` → `agent-8a5edab2`.
@@ -90,6 +116,35 @@ A session keeps the identity it started with, even if it is later resumed from a
   `memory-binding` with data `{"identity": <id>, "repoPathHash": <hex SHA-256 of the absolute
   repo path>, "boundAt": <epoch ms>}`.
 - The binding is cached per session id for the process lifetime.
+
+### 2.5 Adopting path-keyed stores
+
+When a session that is not recall-only opens the remote-keyed store of its working directory
+(no binding, or a tool call's store), the engine adopts the path-keyed stores of that directory:
+the identities `path`, `git` and the unset-key fallback of §2.1 derive for it, which all belong to
+the same canonical origin. A store on another checkout path is adopted the first time a session
+runs there.
+
+- A source is adopted when its `repo/` is a git repository with a `HEAD` and the adoption ledger
+  `runtime/adoptions.json` of the adopting store has no entry for that source at that `HEAD`. A
+  source that gains commits later is adopted again; one at a recorded `HEAD` is skipped.
+- Under the adopting store's writer lock, every committed content file of the source at its
+  `HEAD` is merged into the adopting store:
+  - a path the adopting store does not have is copied;
+  - identical content is skipped;
+  - a path the adopting store still has exactly as its seed (§3.2) takes the source's version;
+  - append-style files (`notes/facts/*.md`, `reference/self/observations.md`,
+    `people/<slug>/*.md`) are unioned: the local file, then every non-blank body line of the
+    source's file it does not already carry, in the source's order; the local frontmatter stays;
+  - any other differing file, and any path with uncommitted changes in the adopting store, keeps
+    the local file in place and writes the source's version to
+    `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a
+    name already taken by different content gets `-2`, `-3`, ...), and a diagnostic names the
+    number of conflict files.
+- The written paths are committed as `chore(adopt): merge <source id> at <12-hex HEAD>` and an
+  entry `{source, source_repo, head, adopted_at, merged, conflicts}` is appended to the ledger.
+- Source stores are only read: nothing in them is changed, moved or deleted.
+- A failed adoption is reported as a diagnostic and never fails the turn or the tool call.
 
 ## 3. The store
 

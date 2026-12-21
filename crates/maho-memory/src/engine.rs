@@ -161,6 +161,56 @@ pub fn derive_path_identity(cwd: &Path) -> String {
     format!("{}-{hash}", safe_form(&name))
 }
 
+/// The identity for `memory.auto_identity: "remote"` (§2.1): `<slug>-<hash>` over the repository's
+/// canonical `origin` URL, the same for every checkout and linked worktree of the repository on every
+/// machine. `None` when the repository has no usable origin.
+pub fn derive_remote_identity(cwd: &Path, probe: &dyn GitLayoutProbe) -> Option<String> {
+    let key = crate::remote_identity::remote_key(cwd, probe)?;
+    Some(format!("{}-{}", safe_form(&key.slug), key.hash8()))
+}
+
+/// The remote-keyed identity `cwd` uses under `view`, when the view selects remote keying (the
+/// default) and the repository has a usable origin; `None` for an explicit `memory.agent`, an
+/// explicit `path` or `git` mode, or a repository without an origin.
+pub fn remote_identity_with(
+    view: &Value,
+    cwd: &Path,
+    probe: &dyn GitLayoutProbe,
+) -> Option<String> {
+    if explicit_agent(view).is_some() {
+        return None;
+    }
+    match view
+        .pointer("/memory/auto_identity")
+        .and_then(Value::as_str)
+    {
+        None | Some("remote") => derive_remote_identity(cwd, probe),
+        Some(_) => None,
+    }
+}
+
+fn explicit_agent(view: &Value) -> Option<&str> {
+    view.pointer("/memory/agent")
+        .and_then(Value::as_str)
+        .filter(|agent| agent.trim() != "auto" && !agent.trim().is_empty())
+}
+
+/// The path-keyed identities `cwd` has had under every earlier mode: the ones a remote-keyed
+/// store adopts (§2.5). The remote identity itself is never among them.
+pub fn path_keyed_identities(cwd: &Path, probe: &dyn GitLayoutProbe) -> Vec<String> {
+    let mut out = Vec::new();
+    for identity in [
+        derive_identity(cwd, probe),
+        derive_git_identity(cwd, probe),
+        derive_path_identity(cwd),
+    ] {
+        if !out.contains(&identity) {
+            out.push(identity);
+        }
+    }
+    out
+}
+
 /// The identity a session in `cwd` uses when it has no binding (§2.1).
 pub fn identity_for(view: &Value, cwd: &Path) -> String {
     identity_with(view, cwd, &FsLayoutProbe)
@@ -170,19 +220,20 @@ pub fn identity_for(view: &Value, cwd: &Path) -> String {
 ///
 /// `memory.auto_identity` is honoured only when the view carries it, which [`engine_view`] keeps
 /// only for an explicitly configured key: `path` derives from `cwd` itself, `git` resolves a
-/// linked worktree to its main checkout's identity, and an unset key keeps the identity linked
-/// worktrees had before the key existed ([`derive_identity`]).
+/// linked worktree to its main checkout's identity, and `remote` (also what an unset key means)
+/// keys the store by the repository's canonical origin, falling back to the identity linked
+/// worktrees had before the key existed ([`derive_identity`]) when there is no origin.
 pub fn identity_with(view: &Value, cwd: &Path, probe: &dyn GitLayoutProbe) -> String {
-    match view.pointer("/memory/agent").and_then(Value::as_str) {
-        Some(agent) if agent.trim() != "auto" && !agent.trim().is_empty() => safe_form(agent),
-        _ => match view
-            .pointer("/memory/auto_identity")
-            .and_then(Value::as_str)
-        {
-            Some("path") => derive_path_identity(cwd),
-            Some("git") => derive_git_identity(cwd, probe),
-            _ => derive_identity(cwd, probe),
-        },
+    if let Some(agent) = explicit_agent(view) {
+        return safe_form(agent);
+    }
+    match view
+        .pointer("/memory/auto_identity")
+        .and_then(Value::as_str)
+    {
+        Some("path") => derive_path_identity(cwd),
+        Some("git") => derive_git_identity(cwd, probe),
+        _ => derive_remote_identity(cwd, probe).unwrap_or_else(|| derive_identity(cwd, probe)),
     }
 }
 
@@ -1277,6 +1328,109 @@ mod tests {
         );
         assert_ne!(on_feat_unset, on_feat_git);
         assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
+    }
+
+    #[test]
+    fn remote_identity_joins_every_checkout_of_one_origin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let first = dir.path().join("one").join("app");
+        let second = dir.path().join("two").join("renamed-clone");
+        let plain = dir.path().join("plain");
+        for (checkout, origin) in [
+            (&first, Some("git@GitHub.com:Me/App.git")),
+            (&second, Some("https://me:ghp_token@github.com/me/app/")),
+            (&plain, None),
+        ] {
+            std::fs::create_dir_all(checkout.join("src")).expect("checkout");
+            git(checkout, &["init", "-q"]);
+            if let Some(origin) = origin {
+                git(checkout, &["remote", "add", "origin", origin]);
+            }
+        }
+        git(
+            &first,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let worktree = dir.path().join("wt-feature");
+        git(
+            &first,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                &worktree.to_string_lossy(),
+            ],
+        );
+        // An untracked file in the worktree does not change its identity.
+        std::fs::write(worktree.join("scratch.txt"), "wip").expect("dirty");
+
+        let hash: String = sha256_hex("github.com/me/app").chars().take(8).collect();
+        let expected = format!("app-{hash}");
+        let unset = serde_json::json!({"memory": {}});
+        let remote = serde_json::json!({"memory": {"auto_identity": "remote"}});
+        for view in [&unset, &remote] {
+            for cwd in [&first, &first.join("src"), &second, &worktree] {
+                assert_eq!(identity_for(view, cwd), expected, "{}", cwd.display());
+            }
+        }
+        assert_eq!(
+            remote_identity_with(&unset, &worktree, &FsLayoutProbe).as_deref(),
+            Some(expected.as_str())
+        );
+
+        // A repository without an origin keeps its path identity.
+        assert_eq!(
+            identity_for(&unset, &plain),
+            derive_identity(&plain, &FsLayoutProbe)
+        );
+        assert_eq!(identity_for(&unset, &plain), derive_path_identity(&plain));
+        assert_eq!(remote_identity_with(&unset, &plain, &FsLayoutProbe), None);
+
+        // Explicit modes and an explicit agent name are unchanged.
+        let path_view = serde_json::json!({"memory": {"auto_identity": "path"}});
+        assert_eq!(
+            identity_for(&path_view, &first),
+            derive_path_identity(&first)
+        );
+        assert_ne!(
+            identity_for(&path_view, &first),
+            identity_for(&path_view, &second)
+        );
+        assert_eq!(
+            remote_identity_with(&path_view, &first, &FsLayoutProbe),
+            None
+        );
+        let agent = serde_json::json!({"memory": {"agent": "My Agent"}});
+        assert_eq!(identity_for(&agent, &first), "my-agent");
+        assert_eq!(remote_identity_with(&agent, &first, &FsLayoutProbe), None);
+
+        // The mnemopi project bank comes from the same key.
+        let bank = crate::banks::project_bank(&first);
+        assert_eq!(bank, expected);
+        assert_eq!(crate::banks::project_bank(&second), bank);
+        assert_eq!(crate::banks::project_bank(&worktree), bank);
+        assert_eq!(
+            crate::banks::project_bank(&plain),
+            crate::banks::path_bank(&plain)
+        );
+
+        // The path-keyed identities adoption reads never include the remote one.
+        let sources = path_keyed_identities(&worktree, &FsLayoutProbe);
+        assert!(sources.contains(&derive_path_identity(&worktree)));
+        assert!(sources.contains(&derive_identity(&worktree, &FsLayoutProbe)));
+        assert!(!sources.contains(&expected));
     }
 
     #[test]

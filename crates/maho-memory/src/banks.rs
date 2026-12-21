@@ -170,8 +170,18 @@ pub fn sanitize_name(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| limit_name(trimmed))
 }
 
-/// `<sanitized basename>-<hash of the absolute path>`, derived from `cwd` alone.
+/// The project bank of `cwd`: the remote-keyed memory identity of its repository
+/// (`memory-engine.md` §2.1) when it has a usable `origin`, else [`path_bank`].
 pub fn project_bank(cwd: &Path) -> String {
+    crate::engine::derive_remote_identity(cwd, &crate::engine::FsLayoutProbe)
+        .and_then(|identity| sanitize_name(&identity))
+        .map(|name| limit_name(&name))
+        .unwrap_or_else(|| path_bank(cwd))
+}
+
+/// `<sanitized basename>-<hash of the absolute path>`, derived from `cwd` alone: the project bank
+/// before banks were keyed by the remote, still read for recall (`MemoryContext::new`).
+pub fn path_bank(cwd: &Path) -> String {
     let root = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let base = root
         .file_name()
