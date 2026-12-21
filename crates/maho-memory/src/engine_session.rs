@@ -75,6 +75,8 @@ pub struct Engine {
     view: Value,
     off_reason: Option<String>,
     warned_off: AtomicBool,
+    /// Whether this engine already ran the adoption check for its working directory (§2.5).
+    adoption_checked: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     role: Arc<SessionRole>,
     save_reminder: crate::save_reminder::SaveReminder,
@@ -533,6 +535,7 @@ impl Engine {
             view: view.clone(),
             off_reason,
             warned_off: AtomicBool::new(false),
+            adoption_checked: AtomicBool::new(false),
             sessions: Mutex::default(),
             role: Arc::default(),
             save_reminder: crate::save_reminder::SaveReminder::new(),
@@ -642,6 +645,15 @@ impl Engine {
         self.save_reminder.on_saved(session, turn);
     }
 
+    /// Run the adoption of path-keyed stores (§2.5) for this engine's working directory once:
+    /// its first writable open of the directory's own store.
+    fn adopt_once(&self, store: &MemoryStore) {
+        if self.role.memory_denied() || self.adoption_checked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, store);
+    }
+
     pub fn is_on(&self) -> bool {
         self.off_reason.is_none()
     }
@@ -717,8 +729,8 @@ impl Engine {
             .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
         let store = MemoryStore::new(&self.root, &identity);
         store.open()?;
-        if bound.is_none() && !self.role.memory_denied() {
-            crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, &store);
+        if bound.is_none() {
+            self.adopt_once(&store);
         }
         let state = Arc::new(SessionState {
             config: EngineConfig::for_identity(&self.view, &identity),
@@ -1596,9 +1608,7 @@ impl Engine {
         let identity = identity_for(&self.view, &self.cwd);
         let store = MemoryStore::new(&self.root, &identity);
         store.open().ok()?;
-        if !self.role.memory_denied() {
-            crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, &store);
-        }
+        self.adopt_once(&store);
         Some((store, EngineConfig::for_identity(&self.view, &identity)))
     }
 
@@ -1925,6 +1935,49 @@ mod tests {
                 "history of {len}"
             );
         }
+    }
+
+    /// Given a checkout with an origin and a path-keyed store, when the engine opens the
+    /// directory's store twice, then the adoption check runs on the first open only.
+    #[test]
+    fn the_adoption_check_runs_once_per_engine() {
+        if !git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let work = tempfile::tempdir().expect("work");
+        let checkout = work.path().join("app");
+        std::fs::create_dir_all(&checkout).expect("checkout");
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@example.com:team/app.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&checkout)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let legacy = crate::engine::derive_identity(&checkout, &crate::engine::FsLayoutProbe);
+        let old = MemoryStore::new(root.path(), &legacy);
+        old.open().expect("open");
+        let view = serde_json::json!({});
+        let mut engine = Engine::new(&checkout, &view);
+        engine.root = root.path().to_path_buf();
+        engine.off_reason = None;
+        let (store, _) = engine.store_for("s1").expect("store");
+        assert_ne!(store.identity, legacy);
+        assert_eq!(crate::adoption::read_ledger(&store).len(), 1);
+        let guard = old.writer_lock("test").expect("lock");
+        crate::engine::write_atomic(&old.paths.repo.join("notes/later.md"), b"later\n")
+            .expect("write");
+        old.commit_paths(&["notes/later.md".to_owned()], "test: later")
+            .expect("commit");
+        drop(guard);
+        let (again, _) = engine.store_for("s2").expect("store");
+        assert_eq!(again.identity, store.identity);
+        assert_eq!(crate::adoption::read_ledger(&again).len(), 1);
     }
 
     /// Given a cached session, when its identity is read, then the cached store's identity is used

@@ -71,6 +71,9 @@ commit) is reported and that part is skipped for the turn; it never fails the us
      trailing `.git`; lowercase host and path. The result is `host[:port]/path`. `slug` = safe
      form of its final path segment, `hash` = the first 8 lowercase hex digits of SHA-256 over the
      canonical string, id = `<slug>-<hash>`. A subdirectory of the checkout uses the same id.
+     Only the repository's own config file is read: `include.path`, `includeIf` and
+     `url.<base>.insteadOf` / `pushInsteadOf` rewrites (from any config) are not applied, so the
+     key is the URL as written in `[remote "origin"]`.
      Example: `git@github.com:Indosaram/ferryx.git` and
      `https://token@github.com/indosaram/ferryx` both canonicalize to
      `github.com/indosaram/ferryx`.
@@ -119,31 +122,51 @@ A session keeps the identity it started with, even if it is later resumed from a
 
 ### 2.5 Adopting path-keyed stores
 
-When a session that is not recall-only opens the remote-keyed store of its working directory
-(no binding, or a tool call's store), the engine adopts the path-keyed stores of that directory:
-the identities `path`, `git` and the unset-key fallback of §2.1 derive for it, which all belong to
-the same canonical origin. A store on another checkout path is adopted the first time a session
-runs there.
+Each engine runs this once for its working directory, on the first open of the directory's own
+store by a session that is not recall-only (an unbound session, or a tool call's store):
 
+- When the directory has a canonical origin (§2.1), it is recorded as `{"canonical": <key>}` in
+  `runtime/origin.json` of each existing path-keyed store of the directory (the `path`, `git` and
+  unset-key fallback ids) and of the opened store, whatever `memory.auto_identity` says. A store
+  keeps the marker after its checkout is deleted.
+- When the opened store is the directory's remote-keyed id, it adopts every same-origin source:
+  the path-keyed ids of the directory; the path-keyed ids of every checkout git registers for the
+  repository (the main working tree, and each `worktrees/*/gitdir` entry of the common git
+  directory, so an unpruned removed worktree counts); and every store under `agents/` whose
+  `runtime/origin.json` names the same canonical origin (another checkout path, or a deleted
+  checkout). A store whose checkout was deleted before any build that records markers opened it
+  has no marker and is not found.
 - A source is adopted when its `repo/` is a git repository with a `HEAD` and the adoption ledger
-  `runtime/adoptions.json` of the adopting store has no entry for that source at that `HEAD`. A
-  source that gains commits later is adopted again; one at a recorded `HEAD` is skipped.
-- Under the adopting store's writer lock, every committed content file of the source at its
-  `HEAD` is merged into the adopting store:
-  - a path the adopting store does not have is copied;
-  - identical content is skipped;
-  - a path the adopting store still has exactly as its seed (§3.2) takes the source's version;
+  `runtime/adoptions.json` of the adopting store has no entry for that source at that `HEAD`.
+- First adoption of a source: every committed content file at its `HEAD` is a candidate, with no
+  base. Later adoption of a source with a ledger entry: only the content paths that differ
+  between the newest recorded `HEAD` and the current one (`git diff --name-only --no-renames`)
+  are candidates, each with the source's version at the recorded `HEAD` as the base; if the
+  recorded `HEAD` is no longer a commit of the source (the store was reset), it is a first
+  adoption again.
+- Under the adopting store's writer lock, each candidate path is merged; `local` is the adopting
+  store's committed version, `peer` the source's version at its `HEAD` (absent when deleted):
+  - the path has uncommitted changes in the adopting store: kept as is; a present `peer` that
+    differs from the working file goes to a conflict copy;
+  - `peer` absent: the file is deleted (and the path listed under `deleted`) only when `local`
+    equals the base; otherwise nothing happens;
+  - `local` equals `peer`: nothing;
+  - `local` equals the base (both absent included): `peer` is written;
+  - `local` absent while the base is present (deleted here, changed there): conflict copy;
+  - `local` is still exactly its seed (§3.2): `peer` is written;
   - append-style files (`notes/facts/*.md`, `reference/self/observations.md`,
-    `people/<slug>/*.md`) are unioned: the local file, then every non-blank body line of the
-    source's file it does not already carry, in the source's order; the local frontmatter stays;
-  - any other differing file, and any path with uncommitted changes in the adopting store, keeps
-    the local file in place and writes the source's version to
-    `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a
-    name already taken by different content gets `-2`, `-3`, ...), and a diagnostic names the
-    number of conflict files.
-- The written paths are committed as `chore(adopt): merge <source id> at <12-hex HEAD>` and an
-  entry `{source, source_repo, head, adopted_at, merged, conflicts}` is appended to the ledger.
-- Source stores are only read: nothing in them is changed, moved or deleted.
+    `people/<slug>/*.md`) are unioned: `local`, then every non-blank body line of `peer` it
+    does not already carry, in `peer`'s order; `local`'s frontmatter stays;
+  - otherwise: conflict copy.
+  A conflict copy keeps the local file in place and writes `peer` to
+  `<path>.sync-conflict-<yyyymmdd>-<machine>.md` (`machine` = safe form of the host name; a name
+  already taken by different content gets `-2`, `-3`, ...); a diagnostic names the number of
+  conflict files.
+- The written and deleted paths are committed as `chore(adopt): merge <source id> at <12-hex
+  HEAD>` and an entry `{source, source_repo, head, adopted_at, merged, conflicts, deleted}` is
+  appended to the ledger.
+- Source stores are only read: nothing in them is changed, moved or deleted (only their
+  `runtime/origin.json` marker is written).
 - A failed adoption is reported as a diagnostic and never fails the turn or the tool call.
 
 ## 3. The store
