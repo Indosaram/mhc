@@ -124,6 +124,7 @@ pub mod session_provider;
 pub mod soul_paths;
 pub mod stale_holder;
 pub mod store;
+pub mod sync_port;
 pub mod text;
 pub mod time_format;
 pub mod transcript_search;

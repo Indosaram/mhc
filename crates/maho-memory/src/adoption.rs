@@ -115,7 +115,13 @@ pub fn union_text_from(base: Option<&str>, local: &str, peer: &str) -> String {
 }
 
 /// The `.sync-conflict-` sibling of `path` that does not exist yet or already holds `content`.
-fn conflict_path(repo: &Path, path: &str, date: &str, machine: &str, content: &str) -> String {
+pub(crate) fn conflict_path(
+    repo: &Path,
+    path: &str,
+    date: &str,
+    machine: &str,
+    content: &str,
+) -> String {
     let base = format!("{path}.sync-conflict-{date}-{machine}");
     let mut n = 1;
     loop {

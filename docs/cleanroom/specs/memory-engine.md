@@ -261,6 +261,63 @@ configured (`memory.sync.remote`, else the repo's `origin`), the engine pushes t
 the background. A failure is recorded as the push-failed condition for the reminder (§4.4) with the
 first line of git's stderr as the reason; a later successful push clears it. No remote → nothing.
 
+### 3.6 Local sync port
+
+Memory moves between the owner's own machines through a transport outside mhc (the Ferryx
+supervisor exchange). mhc only offers a local port, so that transport never touches the store, its
+locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
+
+- `mhc memory sync-identities --json` lists `{machine, identities: [{identity_key, repo, head, bank,
+  bank_path}]}`: every store under the memory root with a repository whose `memory.sync.enabled`
+  (per-identity overrides included) is not `false`.
+- `mhc memory sync-export --identity-key <k> --since <cursor> --json` prints `{identity_key, machine,
+  since, cursor, full, rows, refused, skipped}`. A row is `{kind: file|recall, key, content,
+  content_sha256, parent_sha256, deleted, origin_machine, hlc}`: `key` is the repo path of a file or the
+  id of a memory in the identity's recall bank (the bank named by the identity key, which is the
+  project bank of a remote-keyed identity). `parent_sha256` is the version this machine last synced,
+  a tombstone (`deleted: true`) has empty content and the sha of the version it deletes, and `hlc` is
+  `<unix ms, 13 digits>.<counter, 6 digits>.<machine>`. The cursor is `v1.<machine>.<generation>`;
+  any `--since` other than the store's current cursor (absent, older, malformed or another
+  machine's) returns every row with `full: true`. An export with no changed row keeps the cursor.
+- `mhc memory sync-apply [--identity-key <k>] --json` reads a sync-export document or a bare row array
+  on stdin (at most 64 MiB) and prints `{identity_key, machine, status, rows, applied, conflicts,
+  commits, outcomes, refused, recovered}`, `status` being `applied`, `partial` (some rows refused) or
+  `noop`. A malformed row (unknown kind, missing field, bad sha or hlc, content over 256 KiB, content
+  that does not match its sha) is refused on its own; input that is not JSON or has no rows array
+  fails the whole call with a non-zero exit.
+
+Never synced, in either direction: anything outside the content homes (§4.1), a path with a
+`runtime`, `locks`, `reflection-slots`, `transient-runs` or `recall-wake` segment, `.sync-conflict-`
+copies, files over 256 KiB, and content that looks like a credential. The credential rule is Ferryx
+`ferryx-hub` `looks_like_secret`: a PEM block, a secret/token/password/API-key name followed by `=`
+or `:`, a bearer credential, or a token starting with a known key prefix (`sk-`, `ghp_`,
+`github_pat_`, `xox`, `AKIA`, `xapp-`, `sk_live_`, `glpat-`, `AIza`, `eyJ`). Export reports such
+rows under `refused` and apply refuses them.
+
+Apply holds the writer lock (§3.3) and commits each origin machine's rows as one commit
+`chore(sync): apply N rows from <machine>` (N rows changed the store) with a `Sync-Apply: <nonce>`
+trailer. For a file row, against the committed text (§2.5's rules): an uncommitted local edit is
+never overwritten; a missing file is written; a row whose parent is the local version, or a local
+file still as seeded, is replaced; append-style files are unioned; any other difference keeps the
+local file and writes the peer's version to `<path>.sync-conflict-<yyyymmdd>-<machine>.md` with a
+diagnostic notice. A tombstone removes the file only while it still holds the deleted version. A
+recall row inserts or replaces the memory with its id, keeping the scope it had where it was written
+(the newer hlc wins a concurrent edit); a
+recall tombstone deletes it. A row is applied at most once per `(kind, key, content_sha256)`, rows
+whose `origin_machine` is this machine are skipped, and a row no newer than a tombstone of its key is
+dropped.
+
+Machine state lives outside the repo: the machine id `<host>-<8 hex>` in
+`<memory root>/sync-machine.json`, and per identity `runtime/sync/state.json` (cursor generation,
+clock, the last synced sha per key, the applied ledger, last export, last apply, last conflict and the
+conflict copies written). Before it writes, apply records the files' old and new bytes in
+`runtime/sync/apply-journal.json`; the next export or apply finds a journal whose commit did not land,
+puts back every file that still holds the new bytes and unstages them, so an apply killed midway
+leaves the store as it was.
+
+`mhc memory status` and `/memfs status` show the last apply, the last export, the last conflict and
+the conflict copies still in the repository.
+
 ## 4. Projection into the system prompt
 
 On every `before_agent_start` (preview included: projection is read-only and consumes nothing):

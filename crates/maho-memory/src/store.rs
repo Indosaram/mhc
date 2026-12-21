@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+const SYNC_COLUMNS: &str =
+    "content, source, importance, timestamp, metadata_json, valid_until, memory_type, scope";
+
 pub(crate) fn sql_err(error: rusqlite::Error) -> String {
     format!("memory store: {error}")
 }
@@ -755,6 +758,99 @@ impl Store {
             })
             .map_err(sql_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_err)
+    }
+
+    /// Every working memory of the bank by id, as the sync port carries it (`sync_port` §3.6).
+    pub(crate) fn sync_records(&self) -> Result<Vec<(String, crate::sync_port::RecallRecord)>> {
+        let mut statement = self
+            .conn
+            .prepare(&format!(
+                "SELECT id, {SYNC_COLUMNS} FROM working_memory ORDER BY id"
+            ))
+            .map_err(sql_err)?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get(0)?, Self::sync_record_of(row, 1)?)))
+            .map_err(sql_err)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql_err)
+    }
+
+    /// The working memory `id` as the sync port carries it.
+    pub(crate) fn sync_record(&self, id: &str) -> Result<Option<crate::sync_port::RecallRecord>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {SYNC_COLUMNS} FROM working_memory WHERE id = ?1"),
+                [id],
+                |row| Self::sync_record_of(row, 0),
+            )
+            .optional()
+            .map_err(sql_err)
+    }
+
+    fn sync_record_of(
+        row: &Row<'_>,
+        first: usize,
+    ) -> rusqlite::Result<crate::sync_port::RecallRecord> {
+        Ok(crate::sync_port::RecallRecord {
+            content: row.get(first)?,
+            source: row.get(first + 1)?,
+            importance: row.get::<_, Option<f64>>(first + 2)?.unwrap_or(0.5),
+            timestamp: row.get(first + 3)?,
+            metadata: row.get(first + 4)?,
+            valid_until: row.get(first + 5)?,
+            memory_type: row.get(first + 6)?,
+            scope: row.get(first + 7)?,
+        })
+    }
+
+    /// Insert or replace the working memory `id` with a synced record, whatever session wrote it. The
+    /// row keeps the scope it had on the machine that wrote it (an existing row keeps its own when
+    /// the record carries none), so a synced memory is no more forgettable here than it was there.
+    pub(crate) fn sync_upsert(
+        &self,
+        id: &str,
+        record: &crate::sync_port::RecallRecord,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO working_memory
+                 (id, content, source, timestamp, session_id, importance, metadata_json, valid_until,
+                  memory_type, scope, consolidated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, COALESCE(?11, 'session'), ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                     content = excluded.content,
+                     embed_text = NULL,
+                     source = excluded.source,
+                     timestamp = excluded.timestamp,
+                     importance = excluded.importance,
+                     metadata_json = excluded.metadata_json,
+                     valid_until = excluded.valid_until,
+                     memory_type = excluded.memory_type,
+                     scope = COALESCE(?11, working_memory.scope)",
+                params![
+                    id,
+                    record.content,
+                    record.source,
+                    record.timestamp,
+                    self.session_id,
+                    record.importance,
+                    record.metadata,
+                    record.valid_until,
+                    record.memory_type,
+                    now_iso(),
+                    record.scope
+                ],
+            )
+            .map_err(sql_err)?;
+        Ok(())
+    }
+
+    /// Delete the working memory `id`, whatever session wrote it.
+    pub(crate) fn sync_delete(&self, id: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM working_memory WHERE id = ?1", [id])
+            .map_err(sql_err)?;
+        Ok(changed > 0)
     }
 
     /// The bank as mnemopi's export document (`mnemopi_export` header, `working_memory`,

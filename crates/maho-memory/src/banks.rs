@@ -174,9 +174,13 @@ pub fn sanitize_name(value: &str) -> Option<String> {
 /// (`memory-engine.md` §2.1) when it has a usable `origin`, else [`path_bank`].
 pub fn project_bank(cwd: &Path) -> String {
     crate::engine::derive_remote_identity(cwd, &crate::engine::FsLayoutProbe)
-        .and_then(|identity| sanitize_name(&identity))
-        .map(|name| limit_name(&name))
+        .map(|identity| identity_bank(&identity))
         .unwrap_or_else(|| path_bank(cwd))
+}
+
+/// The recall bank of the memory identity `identity`: the project bank of a remote-keyed identity.
+pub fn identity_bank(identity: &str) -> String {
+    sanitize_name(identity).map_or_else(|| DEFAULT_BANK.to_owned(), |name| limit_name(&name))
 }
 
 /// `<sanitized basename>-<hash of the absolute path>`, derived from `cwd` alone: the project bank

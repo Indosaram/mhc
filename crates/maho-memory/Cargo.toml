@@ -17,6 +17,7 @@ maho-ai = { path = "../maho-ai" }
 maho-task = { path = "../maho-task" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 wait-timeout = "=0.2.1"
+regex.workspace = true
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
