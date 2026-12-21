@@ -1311,7 +1311,6 @@ fn apply_group(
                             &row.key,
                             RECALL_OFF_GLOBAL,
                         ));
-                        seen.push(seen_as);
                         continue;
                     }
                     Some(Ok(banks)) => apply_recall(banks, &row),
@@ -1432,6 +1431,7 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         Err(error) => return Err(format!("{}: {error}", agents.display())),
     };
     names.sort();
+    let layout = Banks::new(&ctx.data_dir);
     let mut identities = Vec::new();
     for name in names {
         let store = MemoryStore::new(&ctx.root, &name);
@@ -1440,18 +1440,29 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         {
             continue;
         }
+        let Ok(banks) = banks_of(&store) else {
+            crate::engine::warn(&format!("memory sync: skipping invalid identity {name:?}"));
+            continue;
+        };
+        let Ok(bank_paths) = banks
+            .iter()
+            .map(|bank| {
+                layout
+                    .db_path(bank)
+                    .map(|path| path.to_string_lossy().into_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            crate::engine::warn(&format!(
+                "memory sync: skipping identity {name:?} with invalid bank path"
+            ));
+            continue;
+        };
         identities.push(IdentityEntry {
             repo: store.paths.repo.to_string_lossy().into_owned(),
             head: store.head(),
-            bank_paths: banks_of(&store)?
-                .iter()
-                .map(|bank| {
-                    Banks::new(&ctx.data_dir)
-                        .db_path(bank)
-                        .map(|path| path.to_string_lossy().into_owned())
-                })
-                .collect::<Result<_, _>>()?,
-            banks: banks_of(&store)?,
+            banks,
+            bank_paths,
             identity_key: name,
         });
     }

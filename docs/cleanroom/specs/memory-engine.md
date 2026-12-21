@@ -316,10 +316,11 @@ The recall banks of an identity are the ones its sessions write: each session ad
 Without a record the bank is the one named by the identity; an identity that names no bank is
 refused rather than mapped to the shared default bank. Sessions under global scoping write the
 shared default bank, which is never synced: recall sync is then off, apply refuses incoming recall
-rows one by one (the file rows still commit), and the status says so. A recall bank that cannot be
-read is skipped by export with a notice, and its memories are neither exported nor tombstoned. A
-memory missing from export is a tombstone only while the bank that held it is still recorded and on
-disk.
+rows one by one (the file rows still commit), and the status says so. Refused recall rows are not
+recorded as applied, so a later apply writes them once the identity switches to project scoping. A
+recall bank that cannot be read is skipped by export with a notice, and its memories are neither
+exported nor tombstoned. A memory missing from export is a tombstone only while the bank that held
+it is still recorded and on disk.
 
 Machine state lives outside the repo: the machine id `<host>-<8 hex>` in
 `<memory root>/sync-machine.json`, and per identity `runtime/sync/state.json` (cursor generation,

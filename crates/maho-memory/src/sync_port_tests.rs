@@ -807,12 +807,51 @@ fn a_global_store_refuses_recall_rows_and_still_commits_the_files() {
     assert_eq!(applied.refused[0].key, id);
     assert_eq!(applied.refused[0].reason, RECALL_OFF_GLOBAL);
     assert_eq!(applied.commits.len(), 1);
-    // The refused row is not retried, and the next round still works.
+    let head = b.store.head();
+    // Re-applying while global refuses the row again without committing or marking it seen.
     let again = b.apply_export(&exported);
-    assert_eq!(again.status, "noop", "{again:?}");
+    assert_eq!(again.status, "partial", "{again:?}");
+    assert_eq!(again.applied, 0, "{again:?}");
+    assert!(again.commits.is_empty(), "{again:?}");
+    assert_eq!(b.store.head(), head);
+    assert_eq!(again.refused.len(), 1, "{again:?}");
+    assert_eq!(again.refused[0].key, id);
+    assert_eq!(again.refused[0].reason, RECALL_OFF_GLOBAL);
+    let state = read_state(&b.store).expect("state");
+    assert!(!state.recall.contains_key(&id), "{state:?}");
+    let b_export = b.export(None);
+    assert!(
+        b_export.rows.iter().all(|row| row.key != id),
+        "{b_export:?}"
+    );
+
     record_bank(&b.store, Scoping::PerProject, b._dir.path()).expect("record");
     let status = status_lines(&b.store).join("\n");
     assert!(status.contains("written under global scoping"), "{status}");
+    let switched = b.apply_export(&exported);
+    assert_eq!(switched.status, "applied", "{switched:?}");
+    assert_eq!(switched.applied, 1, "{switched:?}");
+    assert!(switched.refused.is_empty(), "{switched:?}");
+    assert!(switched.commits.is_empty(), "{switched:?}");
+    let row = b.bank().sync_record(&id).expect("read").expect("row");
+    assert_eq!(row.content, "a project memory");
+    let settled = b.apply_export(&exported);
+    assert_eq!(settled.status, "noop", "{settled:?}");
+}
+
+#[test]
+fn identities_skips_an_invalid_identity_directory() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let invalid = MemoryStore::new(&a.ctx.root, "...");
+    std::fs::create_dir_all(invalid.paths.repo.join(".git")).expect("mkdir");
+
+    let listed = identities(&a.ctx, &Value::Null).expect("identities");
+
+    let keys: Vec<&str> = listed.identities.iter().map(|e| e.identity_key.as_str()).collect();
+    assert_eq!(keys, vec![ID], "{listed:?}");
 }
 
 #[test]
