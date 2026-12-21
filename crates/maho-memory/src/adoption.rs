@@ -1041,11 +1041,16 @@ mod tests {
             ],
         );
 
-        // The source store is recreated: its new history does not contain the ledger's HEAD.
+        // The source store is recreated: its new history does not contain the ledger's HEAD (an
+        // extra file keeps the recreated commit from hashing to the old one).
         let source = recreate(
             root.path(),
             "app-1111aaaa",
-            &[("notes/a.md", &a), ("notes/b.md", &b)],
+            &[
+                ("notes/a.md", &a),
+                ("notes/b.md", &b),
+                ("notes/recreated.md", &note("recreated")),
+            ],
         );
         commit_changes(&source, &[("notes/c.md", Some(&note("gamma")))]);
         assert!(
@@ -1062,6 +1067,10 @@ mod tests {
             Some(note("beta edited here"))
         );
         assert_eq!(target.committed_text("notes/c.md"), Some(note("gamma")));
+        assert_eq!(
+            target.committed_text("notes/recreated.md"),
+            Some(note("recreated"))
+        );
         assert!(conflict_files(&target).is_empty());
 
         // The ledger becomes unreadable: it is kept aside and the adoption commit is the base.
