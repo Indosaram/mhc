@@ -554,6 +554,78 @@ impl RecallBanks {
     }
 }
 
+const RECALL_OFF_GLOBAL: &str = "recall sync is off: global scoping";
+
+/// How one recall row landed: its outcome, whether it changed the bank, and the version (and
+/// whether it is a tombstone) this machine now holds for its id.
+struct RecallLanding {
+    name: &'static str,
+    changed: bool,
+    known: Option<(String, bool)>,
+}
+
+fn apply_recall(banks: &RecallBanks, row: &SyncRow) -> Result<RecallLanding, String> {
+    let found = banks.find(&row.key)?;
+    let existing_sha = found
+        .as_ref()
+        .map(|(_, record)| record.to_content())
+        .transpose()?
+        .map(|text| sha256_hex(&text));
+    if row.deleted {
+        return Ok(match (&found, existing_sha.as_deref()) {
+            (Some((bank, _)), Some(sha)) if sha == row.content_sha256 => {
+                bank.sync_delete(&row.key)?;
+                RecallLanding {
+                    name: "removed",
+                    changed: true,
+                    known: Some((row.content_sha256.clone(), true)),
+                }
+            }
+            (Some(_), _) => RecallLanding {
+                name: "kept-local",
+                changed: false,
+                known: None,
+            },
+            (None, _) => RecallLanding {
+                name: "unchanged",
+                changed: false,
+                known: Some((row.content_sha256.clone(), true)),
+            },
+        });
+    }
+    let peer: RecallRecord =
+        serde_json::from_str(&row.content).map_err(|error| error.to_string())?;
+    let (name, kept) = match (found, existing_sha) {
+        (Some(_), Some(sha)) if sha == row.content_sha256 => ("unchanged", sha),
+        (Some((bank, _)), Some(sha)) if row.parent_sha256.as_deref() == Some(sha.as_str()) => {
+            bank.sync_upsert(&row.key, &peer)?;
+            ("written", row.content_sha256.clone())
+        }
+        // Both sides changed the memory: keep both. The version with the larger sha keeps the id
+        // and the other moves to `<id>-<sha8>`, so every machine ends with the same two memories
+        // whichever applies first.
+        (Some((bank, local)), Some(sha)) => {
+            if row.content_sha256 > sha {
+                bank.sync_upsert(&derived_id(&row.key, &sha), &local)?;
+                bank.sync_upsert(&row.key, &peer)?;
+                ("kept-both", row.content_sha256.clone())
+            } else {
+                bank.sync_upsert(&derived_id(&row.key, &row.content_sha256), &peer)?;
+                ("kept-both", sha)
+            }
+        }
+        _ => {
+            banks.first()?.sync_upsert(&row.key, &peer)?;
+            ("written", row.content_sha256.clone())
+        }
+    };
+    Ok(RecallLanding {
+        name,
+        changed: name != "unchanged",
+        known: Some((kept, false)),
+    })
+}
+
 /// The id a concurrently edited memory's other version is kept under: `<id>-<first 8 of sha>`.
 fn derived_id(id: &str, sha: &str) -> String {
     let head: String = id.chars().take(MAX_RECALL_ID_CHARS - 9).collect();
@@ -602,33 +674,48 @@ pub fn export(
         &ctx.machine,
         &|_| true,
     );
-    let banks = RecallBanks::open(&ctx.data_dir, &store, false)?;
+    // A bank that cannot be read is skipped with a notice; its memories are neither exported nor
+    // tombstoned, and the file rows still go out.
+    let banks = RecallBanks::open(&ctx.data_dir, &store, false).unwrap_or_else(|error| {
+        out.skipped.push(Refusal::new(
+            RowKind::Recall,
+            "*",
+            format!("recall banks: {error}"),
+        ));
+        RecallBanks { banks: Vec::new() }
+    });
     let mut records: BTreeMap<String, RecallRecord> = BTreeMap::new();
-    for (_, bank) in &banks.banks {
-        for (id, record) in bank.sync_records()? {
-            records.entry(id).or_insert(record);
+    let mut owners = state.recall_banks.clone();
+    let mut open: BTreeSet<&str> = BTreeSet::new();
+    for (bank, bank_store) in &banks.banks {
+        match bank_store.sync_records() {
+            Ok(rows) => {
+                open.insert(bank.as_str());
+                for (id, record) in rows {
+                    if !records.contains_key(&id) {
+                        owners.insert(id.clone(), bank.clone());
+                        records.insert(id, record);
+                    }
+                }
+            }
+            Err(error) => out.skipped.push(Refusal::new(
+                RowKind::Recall,
+                bank,
+                format!("recall bank unreadable: {error}"),
+            )),
         }
     }
-    let open: BTreeSet<&str> = banks.banks.iter().map(|(bank, _)| bank.as_str()).collect();
-    let mut owners = state.recall_banks.clone();
     let mut current = Vec::new();
     for (id, record) in records {
-        for (bank, store) in &banks.banks {
-            if store.sync_record(&id)?.is_some() {
-                owners.insert(id.clone(), bank.clone());
-                break;
-            }
-        }
         let content = if !valid_recall_id(&id) {
             Current::Malformed
         } else if looks_like_secret(&record.content) {
             Current::Secret
         } else {
-            let text = record.to_content()?;
-            if text.len() > MAX_CONTENT_BYTES {
-                Current::Oversize
-            } else {
-                Current::Content(text)
+            match record.to_content() {
+                Ok(text) if text.len() > MAX_CONTENT_BYTES => Current::Oversize,
+                Ok(text) => Current::Content(text),
+                Err(_) => Current::Malformed,
             }
         };
         current.push((id, content));
@@ -1090,7 +1177,7 @@ fn apply_group(
     let mut known_updates: Vec<(RowKind, String, Known)> = Vec::new();
     let mut seen = Vec::new();
     let mut applied = 0usize;
-    let mut recall: Option<RecallBanks> = None;
+    let mut recall: Option<Result<RecallBanks, String>> = None;
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
     for row in group {
         state.observe(&row.hlc);
@@ -1213,70 +1300,40 @@ fn apply_group(
             }
             RowKind::Recall => {
                 if recall.is_none() {
-                    recall = Some(RecallBanks::open(&ctx.data_dir, store, true)?);
+                    recall = Some(RecallBanks::open(&ctx.data_dir, store, true));
                 }
-                let banks = recall.as_ref().ok_or("the recall banks did not open")?;
-                let found = banks.find(&row.key)?;
-                let existing_sha = found
-                    .as_ref()
-                    .map(|(_, record)| record.to_content())
-                    .transpose()?
-                    .map(|text| sha256_hex(&text));
-                if row.deleted {
-                    let name = match (&found, existing_sha.as_deref()) {
-                        (Some((bank, _)), Some(sha)) if sha == row.content_sha256 => {
-                            bank.sync_delete(&row.key)?;
-                            applied += 1;
-                            "removed"
-                        }
-                        (Some(_), _) => "kept-local",
-                        (None, _) => "unchanged",
-                    };
-                    if name != "kept-local" {
-                        known_updates.push((
+                // A recall row that cannot land is refused on its own; the group's file rows
+                // still commit.
+                let result = match recall.as_ref() {
+                    Some(Ok(banks)) if banks.banks.is_empty() && !row.deleted => {
+                        out.refused.push(Refusal::new(
                             RowKind::Recall,
-                            row.key.clone(),
-                            tombstone(&row.content_sha256),
+                            &row.key,
+                            RECALL_OFF_GLOBAL,
                         ));
+                        seen.push(seen_as);
+                        continue;
                     }
-                    out.outcomes.push(outcome(name, None));
-                } else {
-                    let peer: RecallRecord =
-                        serde_json::from_str(&row.content).map_err(|error| error.to_string())?;
-                    let (name, kept) = match (found, existing_sha) {
-                        (Some(_), Some(sha)) if sha == row.content_sha256 => ("unchanged", sha),
-                        (Some((bank, _)), Some(sha))
-                            if row.parent_sha256.as_deref() == Some(sha.as_str()) =>
-                        {
-                            bank.sync_upsert(&row.key, &peer)?;
-                            ("written", row.content_sha256.clone())
+                    Some(Ok(banks)) => apply_recall(banks, &row),
+                    Some(Err(error)) => Err(error.clone()),
+                    None => Err("the recall banks did not open".to_owned()),
+                };
+                match result {
+                    Ok(landed) => {
+                        if landed.changed {
+                            applied += 1;
                         }
-                        // Both sides changed the memory: keep both. The version with the larger
-                        // sha keeps the id and the other moves to `<id>-<sha8>`, so every machine
-                        // ends with the same two memories whichever applies first.
-                        (Some((bank, local)), Some(sha)) => {
-                            if row.content_sha256 > sha {
-                                bank.sync_upsert(&derived_id(&row.key, &sha), &local)?;
-                                bank.sync_upsert(&row.key, &peer)?;
-                                ("kept-both", row.content_sha256.clone())
-                            } else {
-                                bank.sync_upsert(
-                                    &derived_id(&row.key, &row.content_sha256),
-                                    &peer,
-                                )?;
-                                ("kept-both", sha)
-                            }
+                        if let Some((sha, deleted)) = landed.known {
+                            let known = if deleted { tombstone(&sha) } else { live(sha) };
+                            known_updates.push((RowKind::Recall, row.key.clone(), known));
                         }
-                        _ => {
-                            banks.first()?.sync_upsert(&row.key, &peer)?;
-                            ("written", row.content_sha256.clone())
-                        }
-                    };
-                    if name != "unchanged" {
-                        applied += 1;
+                        out.outcomes.push(outcome(landed.name, None));
                     }
-                    known_updates.push((RowKind::Recall, row.key.clone(), live(kept)));
-                    out.outcomes.push(outcome(name, None));
+                    Err(error) => {
+                        out.refused
+                            .push(Refusal::new(RowKind::Recall, &row.key, error));
+                        continue;
+                    }
                 }
             }
         }
@@ -1409,10 +1466,14 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
 pub fn status_lines(store: &MemoryStore) -> Vec<String> {
     let record = read_bank_record(store);
     let mut lines = Vec::new();
-    if record.global && record.banks.is_empty() {
+    if record.global {
         lines.push(
-            "Sync: recall memories are not synced: this identity's sessions use global scoping (the shared default bank)"
-                .to_owned(),
+            if record.banks.is_empty() {
+                "Sync: recall memories are not synced: this identity's sessions use global scoping (the shared default bank)"
+            } else {
+                "Sync: memories written under global scoping (the shared default bank) are not synced"
+            }
+            .to_owned(),
         );
     }
     let Some(state) = read_state(store) else {

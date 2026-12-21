@@ -785,6 +785,37 @@ fn global_scoping_turns_recall_sync_off_and_says_so() {
 }
 
 #[test]
+fn a_global_store_refuses_recall_rows_and_still_commits_the_files() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let b = machine("box-b");
+    a.commit(&[("notes/n.md", Some("---\ndescription: n\n---\nn\n"))]);
+    let id = a.retain("a project memory");
+    record_bank(&b.store, Scoping::Global, b._dir.path()).expect("record");
+    let exported = a.export(None);
+
+    let applied = b.apply_export(&exported);
+
+    assert_eq!(applied.status, "partial", "{applied:?}");
+    assert_eq!(
+        b.text("notes/n.md").as_deref(),
+        Some("---\ndescription: n\n---\nn\n")
+    );
+    assert_eq!(applied.refused.len(), 1, "{applied:?}");
+    assert_eq!(applied.refused[0].key, id);
+    assert_eq!(applied.refused[0].reason, RECALL_OFF_GLOBAL);
+    assert_eq!(applied.commits.len(), 1);
+    // The refused row is not retried, and the next round still works.
+    let again = b.apply_export(&exported);
+    assert_eq!(again.status, "noop", "{again:?}");
+    record_bank(&b.store, Scoping::PerProject, b._dir.path()).expect("record");
+    let status = status_lines(&b.store).join("\n");
+    assert!(status.contains("written under global scoping"), "{status}");
+}
+
+#[test]
 fn a_memory_both_machines_edited_is_kept_in_both_versions_everywhere() {
     if !crate::engine::git_available() {
         return;
