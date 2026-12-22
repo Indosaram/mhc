@@ -1201,6 +1201,50 @@ fn dropping_an_open_edit_and_its_copy_is_exported_as_a_new_event() {
 }
 
 #[test]
+fn a_newer_version_replaces_the_copy_of_the_one_it_came_from() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (mut a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+    let mut next = |text: &str| {
+        a.0.commit(&[(PLAN, Some(&note(text)))]);
+        let exported = a.0.export(Some(&a.1));
+        a.1.clone_from(&exported.cursor);
+        exported
+    };
+    let copy = b.0.apply_export(&next("from a")).conflicts.remove(0);
+
+    let second = b.0.apply_export(&next("from a, again"));
+
+    assert_eq!(second.conflicts, [copy.clone()]);
+    assert_eq!(copies(&b.0).len(), 1, "{:?}", copies(&b.0));
+    assert_eq!(b.0.text(&copy), Some(note("from a, again")));
+
+    // A copy the owner wrote in stays.
+    b.0.commit(&[(&copy, Some(&note("from a, and mine")))]);
+    let third = next("from a, a third time");
+    let other = b.0.apply_export(&third).conflicts.remove(0);
+    assert_ne!(other, copy);
+    assert_eq!(b.0.text(&copy), Some(note("from a, and mine")));
+
+    // The transport says that what is held here has replaced the other copy's version since.
+    let mut held = b.0.export(None).rows;
+    held.retain(|row| row.key == PLAN);
+    held[0].merged.push(MergedVersion {
+        content_sha256: third.rows[0].content_sha256.clone(),
+        hlc: third.rows[0].hlc.clone(),
+    });
+    let cursor = b.0.export(None).cursor;
+    let applied = b.0.apply(&serde_json::to_string(&held).expect("json"));
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    assert_eq!(b.0.text(&other), None);
+    assert_eq!(b.0.text(&copy), Some(note("from a, and mine")));
+    assert!(b.0.export(Some(&cursor)).rows.is_empty(), "nothing to send");
+}
+
+#[test]
 fn deleting_one_side_leaves_the_other_on_three_machines() {
     if !crate::engine::git_available() {
         return;

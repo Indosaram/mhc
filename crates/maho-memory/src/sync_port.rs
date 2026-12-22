@@ -149,8 +149,9 @@ pub struct SyncRow {
     pub origin_machine: String,
     /// Hybrid logical clock `<unix ms, 13 digits>.<counter, 6 digits>.<machine>`.
     pub hlc: String,
-    /// Export only: versions that were kept beside this file until the owner removed their
-    /// `.sync-conflict-` copy, so this version replaces them.
+    /// Versions this one replaces besides its parent. An export names those that were kept beside
+    /// the file until the owner removed their `.sync-conflict-` copy; a transport may add all it
+    /// knows of, and an apply then removes their copies here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<MergedVersion>,
     /// Export only: other identities of this machine this memory came from or is shared with (an
@@ -1381,6 +1382,21 @@ fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> Fil
     FileAction::Conflict
 }
 
+/// Whether `path` is a [`conflict_path`] of `key` for `machine`, of any day.
+fn is_copy_of(path: &str, key: &str, machine: &str) -> bool {
+    path.strip_prefix(key)
+        .and_then(|rest| rest.strip_prefix(".sync-conflict-"))
+        .and_then(|rest| rest.split_once('-'))
+        .and_then(|(_, rest)| rest.strip_prefix(machine))
+        .and_then(|rest| rest.strip_suffix(".md"))
+        .is_some_and(|number| {
+            number.is_empty()
+                || number
+                    .strip_prefix('-')
+                    .is_some_and(|n| n.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+}
+
 /// Whether the file text `local` takes the file row `row` into account by itself.
 fn text_contains(row: &SyncRow, local: Option<&str>) -> bool {
     let Some(local) = local else {
@@ -1498,6 +1514,32 @@ fn apply_group(
         if row.kind == RowKind::Recall && recall.is_none() {
             recall = Some(RecallBanks::open(&ctx.data_dir, store, true));
         }
+        // Copies of versions this one replaces are out of date, unless the owner wrote in them.
+        let mut outdated: Vec<Beside> = Vec::new();
+        if row.kind == RowKind::File && !row.deleted {
+            let replaced = |beside: &Beside| {
+                beside.key == row.key
+                    && beside.version.content_sha256 != row.content_sha256
+                    && (row.parent_sha256.as_ref() == Some(&beside.version.content_sha256)
+                        || row.merged.iter().any(|version| {
+                            version.content_sha256 == beside.version.content_sha256
+                                && !hlc_newer(&beside.version.hlc, &version.hlc)
+                        }))
+            };
+            for beside in std::mem::take(&mut state.beside) {
+                let text = replaced(&beside)
+                    .then(|| std::fs::read_to_string(store.paths.repo.join(&beside.path)).ok())
+                    .flatten();
+                match text {
+                    Some(text) if sha256_hex(&text) == beside.version.content_sha256 => {
+                        before.entry(beside.path.clone()).or_insert(Some(text));
+                        pending.insert(beside.path.clone(), None);
+                        outdated.push(beside);
+                    }
+                    _ => state.beside.push(beside),
+                }
+            }
+        }
         // A version kept beside a file that was deleted since: an edit wins over a delete.
         let returns = row.kind == RowKind::File
             && !row.deleted
@@ -1516,10 +1558,9 @@ fn apply_group(
         // the last exchange, which the sender does not know.
         let follows = (own || replayed)
             && row.parent_sha256.is_some()
-            && state
-                .known(row.kind)
-                .get(&row.key)
-                .is_some_and(|known| !known.deleted && Some(&known.sha) == row.parent_sha256.as_ref())
+            && state.known(row.kind).get(&row.key).is_some_and(|known| {
+                !known.deleted && Some(&known.sha) == row.parent_sha256.as_ref()
+            })
             && match (row.kind, recall.as_ref()) {
                 (RowKind::File, _) => {
                     local.as_deref().map(sha256_hex) == row.parent_sha256
@@ -1545,6 +1586,7 @@ fn apply_group(
             let synced = state.known(row.kind).get(&row.key).is_some_and(|known| {
                 known.sha == row.content_sha256 && (known.deleted || !row.deleted)
             });
+            applied += usize::from(!outdated.is_empty());
             let name = if own { "own-row" } else { "already-applied" };
             out.outcomes.push(outcome(name, holds, contains || synced));
             continue;
@@ -1563,6 +1605,7 @@ fn apply_group(
                 _ => local.as_deref().map(sha256_hex),
             };
             seen.push((seen_as, row.hlc.clone()));
+            applied += usize::from(!outdated.is_empty());
             out.outcomes.push(outcome("tombstoned", holds, true));
             continue;
         }
@@ -1631,13 +1674,21 @@ fn apply_group(
                         out.outcomes.push(outcome("removed", None, true));
                     }
                     FileAction::Conflict => {
-                        let path = conflict_path(
-                            &store.paths.repo,
-                            &row.key,
-                            &date,
-                            &safe_form(machine),
-                            &row.content,
-                        );
+                        let machine_name = safe_form(machine);
+                        let path = outdated
+                            .iter()
+                            .map(|beside| &beside.path)
+                            .find(|path| is_copy_of(path, &row.key, &machine_name))
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                conflict_path(
+                                    &store.paths.repo,
+                                    &row.key,
+                                    &date,
+                                    &machine_name,
+                                    &row.content,
+                                )
+                            });
                         stage(&path, Some(row.content.clone()));
                         applied += 1;
                         out.conflicts.push(path.clone());
@@ -1669,6 +1720,7 @@ fn apply_group(
                         });
                     }
                     FileAction::Keep(name, contains) => {
+                        applied += usize::from(!outdated.is_empty());
                         // An uncommitted edit may already be the row's text.
                         let holds =
                             if !row.deleted && on_disk.as_deref() == Some(row.content.as_str()) {

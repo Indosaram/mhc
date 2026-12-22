@@ -827,7 +827,8 @@ impl MemoryStore {
                 .any(|line| line.split_once(' ').is_some_and(|(_, name)| name == branch)),
             Err(error) => error.kind() != std::io::ErrorKind::NotFound,
         };
-        let logged = std::fs::metadata(git.join("logs").join("HEAD")).is_ok_and(|log| log.len() > 0);
+        let logged =
+            std::fs::metadata(git.join("logs").join("HEAD")).is_ok_and(|log| log.len() > 0);
         !packed && !logged && !git.join(branch).exists() && !git.join("reftable").exists()
     }
 
@@ -1370,14 +1371,27 @@ mod tests {
 
     #[test]
     fn a_configured_agent_name_is_made_safe() {
+        // The path may exist on the machine that runs this, as a checkout with an origin.
+        struct NoCheckout;
+        impl GitLayoutProbe for NoCheckout {
+            fn entry_kind(&self, _: &Path) -> Option<GitEntryKind> {
+                None
+            }
+            fn read_text(&self, _: &Path) -> Option<String> {
+                None
+            }
+            fn real_path(&self, _: &Path) -> Option<PathBuf> {
+                None
+            }
+        }
         let view = serde_json::json!({"memory": {"agent": "My Agent"}});
         assert_eq!(
-            identity_for(&view, Path::new("/home/projects/mhc")),
+            identity_with(&view, Path::new("/home/projects/mhc"), &NoCheckout),
             "my-agent"
         );
         let auto = serde_json::json!({"memory": {"agent": "auto"}});
         assert_eq!(
-            identity_for(&auto, Path::new("/home/projects/mhc")),
+            identity_with(&auto, Path::new("/home/projects/mhc"), &NoCheckout),
             "mhc-e1e16759"
         );
     }

@@ -329,6 +329,9 @@ order. The seed of a file this store has written in changes nothing. A version i
 file deleted and created again), when it was kept beside a file that was deleted since, or when its
 parent is the last synced version and the store still holds that unchanged: the sender then knows what
 is here and says the row replaces it (the owner dropped an uncommitted edit, or settled a conflict).
+A live row's parent and `merged` versions are replaced by it (a transport may add every ancestor it
+knows to `merged`): their `.sync-conflict-` copies are removed, or overwritten when the row itself is
+kept beside the file. A copy the owner has written in stays.
 A replay is harmless, since the store then holds the row and not its parent. Other rows whose
 `origin_machine` is this machine are skipped. When a row's text is written, a copy of the same text
 kept beside the file is removed. A peer hlc more than 5 minutes ahead of this machine's
