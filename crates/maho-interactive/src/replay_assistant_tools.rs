@@ -1,5 +1,5 @@
 use crate::{
-    aborted_error_label::{UNRUN_AFTER_COMPACTION_PAUSE, aborted_error_label, is_compaction_pause},
+    aborted_error_label::{aborted_error_label, unrun_after_own_stop},
     components::{
         tool_execution::ToolExecutionComponent, tool_execution_types::ToolExecutionResult,
     },
@@ -45,10 +45,10 @@ pub fn replay_assistant_tools(message: &AssistantMessage, host: &mut impl Replay
             component.borrow_mut().set_expanded(host.expanded());
             host.add_child(component.clone());
             if matches!(message.stop_reason, StopReason::Aborted | StopReason::Error) {
-                // A compaction pause leaves its tool calls unrun, not failed (senpi#4172).
-                let paused = is_compaction_pause(message);
-                let error = if paused {
-                    UNRUN_AFTER_COMPACTION_PAUSE.to_owned()
+                // The session's own stop leaves its tool calls unrun, not failed (senpi#4172).
+                let unrun = unrun_after_own_stop(message);
+                let error = if let Some(text) = unrun {
+                    text.to_owned()
                 } else if message.stop_reason == StopReason::Aborted {
                     aborted_error_label(message.error_message.as_deref(), 0, None)
                 } else {
@@ -63,7 +63,7 @@ pub fn replay_assistant_tools(message: &AssistantMessage, host: &mut impl Replay
                     ToolExecutionResult {
                         content: vec![ToolContent::text(error)],
                         details: None,
-                        is_error: !paused,
+                        is_error: unrun.is_none(),
                     },
                     false,
                 );

@@ -63,15 +63,18 @@ pub fn aborted_message_for_rendering(
     source: Option<AgentAbortSource>,
 ) -> serde_json::Value {
     let mut rendered = message.clone();
-    // A compaction pause is not a failure: its own text stands, live and on replay (senpi#4172).
+    // A compaction pause or a stream-rule interruption is not a failure: its own text stands, live and
+    // on replay (senpi#4172).
     if message
         .get("stopReason")
         .and_then(serde_json::Value::as_str)
         == Some("aborted")
-        && message
-            .get("abortSource")
-            .and_then(serde_json::Value::as_str)
-            != Some("compaction")
+        && !matches!(
+            message
+                .get("abortSource")
+                .and_then(serde_json::Value::as_str),
+            Some("compaction" | "stream_rule")
+        )
     {
         rendered["errorMessage"] = serde_json::Value::String(aborted_error_label(
             message
@@ -84,11 +87,16 @@ pub fn aborted_message_for_rendering(
     rendered
 }
 
-/// Compaction stopped the turn on purpose: its unrun tool calls are not failures (senpi#4172).
-pub fn is_compaction_pause(message: &maho_ai::types::AssistantMessage) -> bool {
-    message.stop_reason == maho_ai::types::StopReason::Aborted
-        && message.abort_source == Some(maho_ai::types::AbortSource::Compaction)
+/// The session stopped the turn on purpose, to compact (senpi#4172) or for a stream rule: its unrun
+/// tool calls are not failures. Returns the result text those calls get, or `None` for any other turn.
+pub fn unrun_after_own_stop(message: &maho_ai::types::AssistantMessage) -> Option<&'static str> {
+    use maho_ai::types::{AbortSource, StopReason};
+    if message.stop_reason != StopReason::Aborted {
+        return None;
+    }
+    match message.abort_source? {
+        AbortSource::Compaction => Some("Not run: paused to compact the conversation."),
+        AbortSource::StreamRule => Some("Not run: a stream rule interrupted the output."),
+        AbortSource::Provider => None,
+    }
 }
-
-/// Result text for a tool call a compaction pause left unrun (senpi#4172).
-pub const UNRUN_AFTER_COMPACTION_PAUSE: &str = "Not run: paused to compact the conversation.";

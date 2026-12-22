@@ -403,6 +403,22 @@ fn a_compaction_pause_keeps_its_text_while_stops_keep_their_labels() {
         "System operation aborted"
     );
 }
+/// A stream-rule interruption is the session's own stop, never a provider failure.
+#[test]
+fn a_stream_rule_interruption_is_not_labelled_a_provider_failure() {
+    use maho_interactive::aborted_error_label::*;
+    let interrupted = serde_json::json!({
+        "stopReason": "aborted",
+        "abortSource": "stream_rule",
+        "errorMessage": "Output interrupted by the collapse-repetition stream rule",
+    });
+    for source in [None, Some(AgentAbortSource::System)] {
+        assert_eq!(
+            aborted_message_for_rendering(&interrupted, 0, source),
+            interrupted
+        );
+    }
+}
 #[test]
 fn compaction_preview_and_idle_respect_width() {
     use maho_interactive::components::status_indicator::*;
