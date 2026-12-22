@@ -54,8 +54,9 @@ const MAX_HLC_COUNTER: u32 = 999_999;
 /// How far ahead of this machine's clock a peer's hlc may be and still advance it.
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
 /// What a caller may rely on, in `sync-identities` as `sync_contract`. 2: apply outcomes carry
-/// `holds_sha256` and `contains`, export rows `merged` and `shared_with`, and a version that
-/// returns with a newer hlc is applied again.
+/// `holds_sha256` and `contains`, export rows `merged` and `shared_with`, a version that returns
+/// with a newer hlc, or names the synced text as its parent, is applied again, and a settled
+/// conflict is exported as a new event.
 pub const SYNC_CONTRACT: u32 = 2;
 /// Versions one export row names as merged at most, the latest ones.
 const MAX_MERGED: usize = 32;
@@ -488,15 +489,25 @@ pub struct Refusal {
     pub kind: Option<RowKind>,
     pub key: String,
     pub reason: String,
+    /// Apply only: the same row is refused again until this store is set up differently or the row
+    /// changes, so there is no use in sending it every round.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub permanent: bool,
 }
 
 impl Refusal {
+    fn permanent(mut self) -> Self {
+        self.permanent = true;
+        self
+    }
+
     fn new(kind: RowKind, key: &str, reason: impl Into<String>) -> Self {
         Self {
             index: None,
             kind: Some(kind),
             key: key.to_owned(),
             reason: reason.into(),
+            permanent: false,
         }
     }
 }
@@ -919,7 +930,8 @@ struct Scan<'a> {
     machine: &'a str,
     /// Whether a row that is gone was deleted.
     tombstone_ok: &'a dyn Fn(&str) -> bool,
-    /// Rows to export although unchanged: a conflict beside them was settled.
+    /// Rows to export although unchanged, as a new event: a conflict beside them was settled, and
+    /// what is here now is the owner's answer to it.
     settled: &'a BTreeSet<String>,
     shared_with: &'a dyn Fn(&str) -> Vec<String>,
 }
@@ -1001,7 +1013,7 @@ fn collect_changes(
         if !changed && !out.full && !scan.settled.contains(&key) {
             continue;
         }
-        let hlc = match (&known, changed) {
+        let hlc = match (&known, changed || scan.settled.contains(&key)) {
             (Some(known), false) => known.hlc.clone(),
             _ => state.tick(machine),
         };
@@ -1030,6 +1042,18 @@ fn collect_changes(
             hlc,
         });
     }
+    // The owner removed a peer's version without ever having committed one here: a delete of it.
+    for key in scan.settled.iter().filter(|key| !present.contains(*key)) {
+        let last = merged_of(state, key).pop();
+        if let (Some(version), None) = (last, state.known(kind).get(key)) {
+            let known = Known {
+                sha: version.content_sha256,
+                hlc: version.hlc,
+                deleted: false,
+            };
+            state.known(kind).insert(key.clone(), known);
+        }
+    }
     let gone: Vec<(String, Known)> = state
         .known(kind)
         .iter()
@@ -1040,7 +1064,7 @@ fn collect_changes(
         if known.deleted && !out.full && !scan.settled.contains(&key) {
             continue;
         }
-        if !known.deleted {
+        if !known.deleted || scan.settled.contains(&key) {
             known.deleted = true;
             known.hlc = state.tick(machine);
             state.see(seen_key(kind, &key, &known.sha, true), &known.hlc);
@@ -1133,6 +1157,7 @@ pub fn parse_input(input: &str) -> Result<(Option<String>, ParsedRows), String> 
                 kind,
                 key,
                 reason,
+                permanent: true,
             })
         })
         .collect();
@@ -1212,6 +1237,9 @@ struct Journal {
 /// Finish what an apply killed before it removed its journal left behind: when its commit did not
 /// land, every journaled file that still holds the bytes it wrote gets its old bytes back and the
 /// paths are unstaged. Returns the restored paths. The caller holds the writer lock.
+///
+/// Every export and apply starts here, so what cannot be undone is reported and left as it is: the
+/// file then counts as an uncommitted edit, which nothing overwrites or exports.
 fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     let path = journal_path(store);
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -1229,30 +1257,41 @@ fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
             .lines()
             .any(|line| line.trim_end() == trailer);
         if !committed {
+            let there = committed_texts(store)?;
+            let mut stuck = 0usize;
             for (file, (before, after)) in &journal.files {
                 let target = store.paths.repo.join(file);
                 // A file whose new bytes are already committed is not this apply's to undo.
                 if std::fs::read_to_string(&target).ok() != *after
-                    || store.committed_text(file) == *after
+                    || there.text(store, file) == *after
                 {
                     continue;
                 }
-                match before {
-                    Some(text) => write_atomic(&target, text.as_bytes())?,
-                    None => {
-                        let _missing = std::fs::remove_file(&target);
-                    }
+                let undone = match before {
+                    Some(text) => write_atomic(&target, text.as_bytes()).is_ok(),
+                    None => std::fs::remove_file(&target).is_ok(),
+                };
+                if undone {
+                    restored.push(file.clone());
+                } else {
+                    stuck += 1;
                 }
-                restored.push(file.clone());
             }
-            if !journal.files.is_empty() {
-                let mut reset = vec!["reset", "-q", "--"];
-                reset.extend(journal.files.keys().map(String::as_str));
-                store.git_ok(&store.paths.repo, &reset)?;
+            let paths: BTreeSet<&str> = journal.files.keys().map(String::as_str).collect();
+            if let Err(error) = store.unstage_paths(&paths) {
+                crate::engine::warn(&format!("memory sync: files stay staged: {error}"));
+            }
+            if stuck > 0 {
+                crate::engine::warn(&format!(
+                    "memory sync: {stuck} file(s) an interrupted apply wrote could not be restored"
+                ));
             }
         }
     }
-    std::fs::remove_file(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // One that stays is read again and finds nothing left to undo.
+    if let Err(error) = std::fs::remove_file(&path) {
+        crate::engine::warn(&format!("{}: {error}", path.display()));
+    }
     if !restored.is_empty() {
         crate::engine::warn(&format!(
             "memory sync: restored {} file(s) an interrupted apply left behind",
@@ -1260,6 +1299,30 @@ fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
         ));
     }
     Ok(restored)
+}
+
+/// The content files at `HEAD`, read in one go: a git process per row takes a large batch past the
+/// time its caller gives it.
+struct CommittedTexts(BTreeMap<String, Option<String>>);
+
+fn committed_texts(store: &MemoryStore) -> Result<CommittedTexts, String> {
+    Ok(CommittedTexts(
+        store
+            .committed_files()?
+            .into_iter()
+            .map(|file| (file.path, file.content))
+            .collect(),
+    ))
+}
+
+impl CommittedTexts {
+    fn text(&self, store: &MemoryStore, path: &str) -> Option<String> {
+        match self.0.get(path)? {
+            Some(text) => Some(text.clone()),
+            // Over the size that is read with the others.
+            None => store.committed_text(path),
+        }
+    }
 }
 
 enum FileAction {
@@ -1362,8 +1425,17 @@ pub fn apply(ctx: &SyncContext, identity: &str, rows: ParsedRows) -> Result<Appl
         }
     }
     let mut machines = Vec::new();
+    let mut committed = committed_texts(&store)?;
     for (machine, group) in groups {
-        apply_group(&store, ctx, &machine, group, &mut state, &mut out)?;
+        apply_group(
+            &store,
+            ctx,
+            &machine,
+            group,
+            &mut committed,
+            &mut state,
+            &mut out,
+        )?;
         write_state(&store, &state)?;
         machines.push(machine);
     }
@@ -1392,6 +1464,7 @@ fn apply_group(
     ctx: &SyncContext,
     machine: &str,
     group: Vec<SyncRow>,
+    committed: &mut CommittedTexts,
     state: &mut SyncState,
     out: &mut ApplyOutput,
 ) -> Result<(), String> {
@@ -1418,7 +1491,7 @@ fn apply_group(
         let local = match row.kind {
             RowKind::File => match pending.get(&row.key) {
                 Some(text) => text.clone(),
-                None => store.committed_text(&row.key),
+                None => committed.text(store, &row.key),
             },
             RowKind::Recall => None,
         };
@@ -1438,7 +1511,28 @@ fn apply_group(
                 .get(&seen_as)
                 .is_some_and(|at| !hlc_newer(&row.hlc, at));
         let own = row.origin_machine == ctx.machine;
-        if own || replayed {
+        // The sender knows what this store holds and says the row replaces it, so a version that was
+        // seen before (kept beside, replaced since) is taken now. Not over a change made here since
+        // the last exchange, which the sender does not know.
+        let follows = (own || replayed)
+            && row.parent_sha256.is_some()
+            && state
+                .known(row.kind)
+                .get(&row.key)
+                .is_some_and(|known| !known.deleted && Some(&known.sha) == row.parent_sha256.as_ref())
+            && match (row.kind, recall.as_ref()) {
+                (RowKind::File, _) => {
+                    local.as_deref().map(sha256_hex) == row.parent_sha256
+                        && (pending.contains_key(&row.key)
+                            || std::fs::read_to_string(store.paths.repo.join(&row.key)).ok()
+                                == local)
+                }
+                (RowKind::Recall, Some(Ok(banks))) => {
+                    recall_holding(banks, &row)?.0 == row.parent_sha256
+                }
+                (RowKind::Recall, _) => false,
+            };
+        if (own || replayed) && !follows {
             let (holds, contains) = match (row.kind, recall.as_ref()) {
                 (RowKind::File, _) => (
                     local.as_deref().map(sha256_hex),
@@ -1502,6 +1596,22 @@ fn apply_group(
                     FileAction::Write(text, name) => {
                         let holds = Some(sha256_hex(&text));
                         stage(&row.key, Some(text));
+                        // Its own text kept beside it has nothing left to resolve.
+                        let (taken, open): (Vec<Beside>, Vec<Beside>) =
+                            std::mem::take(&mut state.beside)
+                                .into_iter()
+                                .partition(|beside| {
+                                    beside.key == row.key
+                                        && beside.version.content_sha256 == row.content_sha256
+                                        && std::fs::read_to_string(
+                                            store.paths.repo.join(&beside.path),
+                                        )
+                                        .is_ok_and(|text| text == row.content)
+                                });
+                        state.beside = open;
+                        for beside in taken {
+                            stage(&beside.path, None);
+                        }
                         known_updates.push((
                             RowKind::File,
                             row.key.clone(),
@@ -1583,11 +1693,9 @@ fn apply_group(
                 // still commit.
                 let result = match recall.as_ref() {
                     Some(Ok(banks)) if banks.banks.is_empty() && !row.deleted => {
-                        out.refused.push(Refusal::new(
-                            RowKind::Recall,
-                            &row.key,
-                            RECALL_OFF_GLOBAL,
-                        ));
+                        out.refused.push(
+                            Refusal::new(RowKind::Recall, &row.key, RECALL_OFF_GLOBAL).permanent(),
+                        );
                         continue;
                     }
                     Some(Ok(banks)) => apply_recall(banks, &row),
@@ -1645,10 +1753,20 @@ fn apply_group(
         match written {
             Ok(commit) => {
                 out.commits.extend(commit);
-                std::fs::remove_file(journal_path(store)).map_err(|error| error.to_string())?;
+                if let Err(error) = std::fs::remove_file(journal_path(store)) {
+                    crate::engine::warn(&format!("{}: {error}", journal_path(store).display()));
+                }
+                for (path, text) in pending {
+                    match text {
+                        Some(text) => committed.0.insert(path, Some(text)),
+                        None => committed.0.remove(&path),
+                    };
+                }
             }
             Err(error) => {
-                recover(store)?;
+                if let Err(left) = recover(store) {
+                    crate::engine::warn(&format!("memory sync: {left}"));
+                }
                 return Err(error);
             }
         }
@@ -1734,7 +1852,9 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
     let mut skipped = Vec::new();
     for name in identity_names(&ctx.root)? {
         let store = MemoryStore::new(&ctx.root, &name);
+        // One without any commit holds no memory: there is nothing to sync and nothing wrong.
         if !store.paths.repo.join(".git").is_dir()
+            || store.never_committed()
             || !EngineConfig::for_identity(view, &name).flag("/sync/enabled", true)
         {
             continue;

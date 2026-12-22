@@ -270,7 +270,8 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
 - `mhc memory sync-identities --json` lists `{machine, sync_contract, identities: [{identity_key,
   repo, head, banks, bank_paths}], skipped: [{identity_key, reason}]}`: every store under the memory
   root with a repository whose `memory.sync.enabled` (per-identity overrides included) is not
-  `false`. One that cannot be read is under `skipped`. `sync_contract` is `2`; an mhc without the
+  `false`. One that cannot be read is under `skipped`; a repository that never had a commit holds no
+  memory and is not listed at all. `sync_contract` is `2`; an mhc without the
   field answers apply without `holds_sha256` and `contains`, and a caller must not sync with it.
 - `mhc memory sync-export --identity-key <k> --since <cursor> --json` prints `{identity_key, machine,
   since, cursor, full, rows, refused, skipped}`. A row is `{kind: file|recall, key, content,
@@ -284,7 +285,7 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
   file this store still has exactly as seeded and never exported is left out. Two optional fields:
   `merged: [{content_sha256, hlc}]` names the versions that were kept beside the file as
   `.sync-conflict-` copies the owner has removed, so this version replaces them (removing a copy
-  exports the file again even when the file did not change); `shared_with: [identity]` names the other
+  exports the file again with a new `hlc` even when the file did not change); `shared_with: [identity]` names the other
   identities of this machine the memory came from (an adopted store, §2.5, read from the adoption
   commits, directly or through another adopted store) or whose recall bank it lives in. A memory
   `mhc memory import` made from another identity's file is not exported and is listed in `skipped`: the
@@ -299,6 +300,8 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
   key after the row (`null`: nothing), and `contains` says whether that takes the row's version into
   account (it is that version, was merged with it or came after it). `contains: false` means the
   version was left out or only kept beside the local one, so an edit made here does not replace it.
+  A refusal is `{index?, kind?, key, reason, permanent?}`; `permanent: true` means the same row is
+  refused again until the store's settings or the row change, so it need not be sent every round.
 
 Never synced, in either direction: anything outside the content homes (§4.1), a path with a
 `runtime`, `locks`, `reflection-slots`, `transient-runs` or `recall-wake` segment, `.sync-conflict-`
@@ -323,8 +326,12 @@ the deleted version. An edit wins over a delete: a live row is dropped only when
 version a tombstone deleted and is no newer than that tombstone, so the rows converge in any arrival
 order. The seed of a file this store has written in changes nothing. A version is applied once per
 `(kind, key, content_sha256, deleted)` and again only when it returns with a newer hlc (a revert, a
-file deleted and created again), or when it was kept beside a file that was deleted since. Rows whose
-`origin_machine` is this machine are skipped. A peer hlc more than 5 minutes ahead of this machine's
+file deleted and created again), when it was kept beside a file that was deleted since, or when its
+parent is the last synced version and the store still holds that unchanged: the sender then knows what
+is here and says the row replaces it (the owner dropped an uncommitted edit, or settled a conflict).
+A replay is harmless, since the store then holds the row and not its parent. Other rows whose
+`origin_machine` is this machine are skipped. When a row's text is written, a copy of the same text
+kept beside the file is removed. A peer hlc more than 5 minutes ahead of this machine's
 clock does not advance it, and a counter at 999999 moves the clock on by one millisecond.
 
 The recall banks of an identity are the ones its sessions write: each session adds its write bank

@@ -417,6 +417,24 @@ pub fn run_git(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    run_git_on(dir, hooks, None, args, stdin, timeout)
+}
+
+/// [`run_git`] on the index file `index` instead of the repository's own.
+fn run_git_on(
+    dir: &Path,
+    hooks: &Path,
+    index: Option<&Path>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    #[cfg(test)]
+    assert!(
+        args.iter().map(|arg| arg.len() + 3).sum::<usize>() < 32_000,
+        "a git {} command line Windows cannot start",
+        args[0]
+    );
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -435,6 +453,9 @@ pub fn run_git(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(index) = index {
+        command.env("GIT_INDEX_FILE", index);
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("git {}: {error}", args.first().unwrap_or(&"")))?;
@@ -559,7 +580,18 @@ impl MemoryStore {
 
     /// Run git and require success.
     pub fn git_ok(&self, dir: &Path, args: &[&str]) -> Result<String, String> {
-        let output = self.git_in(dir, args)?;
+        self.git_fed(dir, None, args, None)
+    }
+
+    /// [`MemoryStore::git_ok`] with `stdin`, on the index file `index` when one is named.
+    fn git_fed(
+        &self,
+        dir: &Path,
+        index: Option<&Path>,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<String, String> {
+        let output = run_git_on(dir, &self.hooks_dir(), index, args, stdin, GIT_TIMEOUT)?;
         if output.success {
             Ok(output.text())
         } else {
@@ -682,6 +714,9 @@ impl MemoryStore {
         self.commit_paths_in(&self.paths.repo, paths, message)
     }
 
+    /// Paths go to git on stdin and mean themselves: a command line holds 32,767 characters on
+    /// Windows, and a pathspec would read `[a].md` as a pattern. `update-index` does both in every
+    /// git version, unlike `--pathspec-from-file` (git 2.26).
     pub fn commit_paths_in(
         &self,
         dir: &Path,
@@ -691,20 +726,109 @@ impl MemoryStore {
         if paths.is_empty() {
             return Ok(None);
         }
-        let mut add = vec!["add", "-A", "--"];
-        add.extend(paths.iter().map(String::as_str));
-        self.git_ok(dir, &add)?;
-        let mut staged = vec!["diff", "--cached", "--quiet", "--"];
-        staged.extend(paths.iter().map(String::as_str));
-        if self.git_in(dir, &staged)?.success {
+        let mut listed = paths.join("\0").into_bytes();
+        listed.push(0);
+        let stage = [
+            "update-index",
+            "-z",
+            "--add",
+            "--remove",
+            "--replace",
+            "--stdin",
+        ];
+        self.git_fed(dir, None, &stage, Some(&listed))?;
+        let staged = self.git_ok(
+            dir,
+            &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+        )?;
+        let wanted: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+        let (ours, others): (Vec<&str>, Vec<&str>) = staged
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .partition(|path| wanted.contains(path));
+        if ours.is_empty() {
             return Ok(None);
         }
-        let mut commit = vec!["commit", "-q", "--no-verify", "-m", message, "--"];
-        commit.extend(paths.iter().map(String::as_str));
-        self.git_ok(dir, &commit)?;
+        if self
+            .git_in(dir, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])?
+            .success
+        {
+            return Err("git commit: a merge is in progress".to_owned());
+        }
+        let commit = ["commit", "-q", "--no-verify", "-m", message];
+        if others.is_empty() {
+            self.git_ok(dir, &commit)?;
+        } else {
+            // Something else is staged and stays so: commit from an index that has only `paths`.
+            let index = self
+                .paths
+                .runtime
+                .join(format!("commit-index-{}", crate::random_ids::random_id()));
+            let index = std::path::absolute(&index).map_err(|error| error.to_string())?;
+            let head = self.git_in(dir, &["rev-parse", "-q", "--verify", "HEAD"])?;
+            let committed = if head.success {
+                self.git_fed(dir, Some(&index), &["read-tree", "HEAD"], None)
+            } else {
+                Ok(String::new())
+            }
+            .and_then(|_| self.git_fed(dir, Some(&index), &stage, Some(&listed)))
+            .and_then(|_| self.git_fed(dir, Some(&index), &commit, None));
+            let _missing = std::fs::remove_file(&index);
+            committed?;
+        }
         Ok(Some(
             self.git_ok(dir, &["rev-parse", "HEAD"])?.trim().to_owned(),
         ))
+    }
+
+    /// Put `paths` back in the index as `HEAD` has them. The caller holds the writer lock.
+    pub(crate) fn unstage_paths(&self, paths: &BTreeSet<&str>) -> Result<(), String> {
+        let repo = &self.paths.repo;
+        let tree = self.git_ok(repo, &["ls-tree", "-r", "-z", "HEAD"])?;
+        let mut absent = paths.clone();
+        let mut entries = String::new();
+        let mut oid_length = 40;
+        for record in tree.split('\0') {
+            let Some((entry, path)) = record.split_once('\t') else {
+                continue;
+            };
+            oid_length = entry.rsplit(' ').next().map_or(oid_length, str::len);
+            if absent.remove(path) {
+                entries.push_str(record);
+                entries.push('\0');
+            }
+        }
+        for path in absent {
+            entries.push_str(&format!("0 {}\t{path}\0", "0".repeat(oid_length)));
+        }
+        self.git_fed(
+            repo,
+            None,
+            &["update-index", "-z", "--index-info"],
+            Some(entries.as_bytes()),
+        )
+        .map(|_| ())
+    }
+
+    /// Whether this repository never had a commit, so it holds no memory. `false` for one whose
+    /// `HEAD` should name a commit and cannot be read. Reads files only: most stores of a machine
+    /// may be like this.
+    pub fn never_committed(&self) -> bool {
+        let git = self.paths.repo.join(".git");
+        let Ok(head) = std::fs::read_to_string(git.join("HEAD")) else {
+            return false;
+        };
+        let Some(branch) = head.trim().strip_prefix("ref: ") else {
+            return false;
+        };
+        let packed = match std::fs::read_to_string(git.join("packed-refs")) {
+            Ok(refs) => refs
+                .lines()
+                .any(|line| line.split_once(' ').is_some_and(|(_, name)| name == branch)),
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
+        let logged = std::fs::metadata(git.join("logs").join("HEAD")).is_ok_and(|log| log.len() > 0);
+        !packed && !logged && !git.join(branch).exists() && !git.join("reftable").exists()
     }
 
     /// Every committed content file at `HEAD`, read with `ls-tree` and `cat-file --batch` (§4.1).

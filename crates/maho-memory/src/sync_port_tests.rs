@@ -1069,14 +1069,256 @@ fn a_conflict_is_reported_as_not_contained_until_its_copy_is_removed() {
     let settled = b.0.export(Some(&edited.cursor));
 
     assert_eq!(keys(&settled.rows), [PLAN]);
-    assert_eq!(settled.rows[0].hlc, edited.rows[0].hlc);
+    // The owner's answer is a new event: a peer that saw this text before takes it.
+    assert!(hlc_newer(&settled.rows[0].hlc, &edited.rows[0].hlc));
     let merged = &settled.rows[0].merged;
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].content_sha256, sha256_hex(&note("from a")));
     // A lost answer does not lose it.
     let again = b.0.export(None);
-    let row = again.rows.iter().find(|row| row.key == PLAN);
-    assert_eq!(&row.expect("row").merged, merged);
+    let row = again.rows.iter().find(|row| row.key == PLAN).expect("row");
+    assert_eq!(&row.merged, merged);
+    assert_eq!(row.hlc, settled.rows[0].hlc);
+}
+
+/// The rows as the exchange hands them on: one that merged what `to` holds names it as its parent.
+fn hand_on(rows: &[SyncRow], to: &Machine) -> String {
+    let rows: Vec<SyncRow> = rows
+        .iter()
+        .cloned()
+        .map(|mut row| {
+            let holds = to.text(&row.key).as_deref().map(sha256_hex);
+            if row
+                .merged
+                .iter()
+                .any(|version| Some(&version.content_sha256) == holds.as_ref())
+            {
+                row.parent_sha256 = holds;
+            }
+            row
+        })
+        .collect();
+    serde_json::to_string(&rows).expect("json")
+}
+
+fn copies(m: &Machine) -> Vec<String> {
+    m.store
+        .working_files()
+        .into_iter()
+        .map(|(path, _)| path)
+        .chain(
+            std::fs::read_dir(m.store.paths.repo.join("notes"))
+                .expect("notes")
+                .map(|entry| {
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+        )
+        .filter(|path| path.contains(".sync-conflict-"))
+        .collect()
+}
+
+#[test]
+fn keeping_the_own_file_ends_a_conflict_on_both_machines() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+    let from_a = a.0.export(Some(&a.1));
+    let from_b = b.0.export(Some(&b.1));
+    let copy = b.0.apply_export(&from_a).conflicts.remove(0);
+    assert_eq!(a.0.apply_export(&from_b).conflicts.len(), 1);
+
+    b.0.commit(&[(&copy, None)]);
+    let settled = b.0.export(Some(&from_b.cursor));
+    let input = hand_on(&settled.rows, &a.0);
+    let applied = a.0.apply(&input);
+
+    assert_eq!(applied.outcomes[0].outcome, "written", "{applied:?}");
+    assert!(applied.outcomes[0].contains);
+    assert_eq!(a.0.text(PLAN), Some(note("from b")));
+    assert!(copies(&a.0).is_empty(), "{:?}", copies(&a.0));
+
+    // The answer was lost and the row comes again.
+    let head = a.0.store.head();
+    let again = a.0.apply(&input);
+    assert_eq!(again.outcomes[0].outcome, "already-applied");
+    assert!(again.outcomes[0].contains);
+    assert_eq!(a.0.store.head(), head);
+
+    // Nothing moves any more, in either direction.
+    assert!(a.0.export(Some(&from_a.cursor)).rows.is_empty());
+    assert!(b.0.export(Some(&settled.cursor)).rows.is_empty());
+}
+
+#[test]
+fn a_version_seen_before_replaces_the_text_it_names_as_its_parent() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    let from_a = a.0.export(Some(&a.1));
+    // An edit that is not committed yet keeps the row out, then is dropped.
+    let file = b.0.store.paths.repo.join(PLAN);
+    write_atomic(&file, note("draft").as_bytes()).expect("write");
+    assert!(!b.0.apply_export(&from_a).outcomes[0].contains);
+    let kept_out = b.0.apply_export(&from_a);
+    assert_eq!(kept_out.outcomes[0].outcome, "already-applied");
+    write_atomic(&file, note("base").as_bytes()).expect("write");
+
+    let applied = b.0.apply_export(&from_a);
+
+    assert_eq!(b.0.text(PLAN), Some(note("from a")), "{applied:?}");
+    assert!(applied.outcomes[0].contains);
+    assert!(copies(&b.0).is_empty());
+}
+
+#[test]
+fn deleting_one_side_leaves_the_other_on_three_machines() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    let c = machine("pc-c");
+    c.apply_export(&a.0.export(None));
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+    let from_a = a.0.export(Some(&a.1));
+    let from_b = b.0.export(Some(&b.1));
+    a.0.apply_export(&from_b);
+    b.0.apply_export(&from_a);
+    c.apply_export(&from_a);
+    c.apply_export(&from_b);
+
+    a.0.commit(&[(PLAN, None)]);
+    let deleted = a.0.export(Some(&from_a.cursor));
+    for machine in [&b.0, &c] {
+        machine.apply_export(&deleted);
+    }
+    for machine in [&a.0, &b.0, &c] {
+        machine.apply_export(&from_b);
+    }
+
+    for machine in [&a.0, &b.0, &c] {
+        assert_eq!(machine.text(PLAN), Some(note("from b")));
+    }
+    assert!(copies(&a.0).is_empty());
+    assert!(copies(&c).is_empty());
+}
+
+/// Rows whose paths together are longer than a Windows command line.
+fn many_rows() -> Vec<Value> {
+    (0..300)
+        .map(|n| {
+            let key = format!("notes/{}/{n}.md", "long-directory-name-".repeat(6));
+            file_row(&key, Some(&note(&n.to_string())), None, "mac-a", 1000)
+        })
+        .collect()
+}
+
+#[test]
+fn a_batch_with_more_paths_than_a_command_line_holds_is_applied() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let rows = many_rows();
+    let paths: usize = rows
+        .iter()
+        .map(|row| row["key"].as_str().expect("key").len() + 1)
+        .sum();
+    assert!(paths > 32_767, "{paths}");
+
+    let applied = b.apply(&Value::Array(rows).to_string());
+
+    assert_eq!(applied.applied, 300);
+    assert_eq!(applied.commits.len(), 1);
+    assert!(
+        b.store
+            .status_in(&b.store.paths.repo, &[])
+            .expect("status")
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_large_batch_that_did_not_commit_is_undone_by_the_next_call() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let rows = Value::Array(many_rows()).to_string();
+    let lock = b.store.paths.repo.join(".git/index.lock");
+    std::fs::write(&lock, "").expect("lock");
+    let (_, parsed) = parse_input(&rows).expect("parse");
+    apply(&b.ctx, ID, parsed).expect_err("the index is locked");
+    std::fs::remove_file(&lock).expect("unlock");
+    assert!(!journal_path(&b.store).exists());
+
+    let exported = b.export(None);
+
+    assert!(exported.rows.is_empty(), "{:?}", keys(&exported.rows));
+    assert_eq!(b.apply(&rows).applied, 300);
+}
+
+#[test]
+fn an_undo_that_fails_does_not_block_the_store() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (_, b) = pair("base");
+    // The file an apply wrote is a directory by now: nothing here can be put back.
+    let journal = Journal {
+        nonce: "n1".into(),
+        files: BTreeMap::from([("notes/new.md".to_owned(), (None, None))]),
+    };
+    std::fs::create_dir_all(b.0.store.paths.repo.join("notes/new.md")).expect("mkdir");
+    write_atomic(
+        &journal_path(&b.0.store),
+        serde_json::to_string(&journal).expect("json").as_bytes(),
+    )
+    .expect("journal");
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+    let lock = b.0.store.paths.repo.join(".git/index.lock");
+    std::fs::write(&lock, "").expect("lock");
+
+    let exported = b.0.export(Some(&b.1));
+
+    assert_eq!(keys(&exported.rows), [PLAN]);
+    assert!(!journal_path(&b.0.store).exists());
+}
+
+#[test]
+fn a_path_with_pattern_characters_means_itself_and_other_staged_files_stay() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    let repo = &b.store.paths.repo;
+    write_atomic(&repo.join("notes/a.md"), b"mine").expect("write");
+    write_atomic(&repo.join("notes/staged.md"), b"staged").expect("write");
+    b.store
+        .git_ok(repo, &["add", "notes/staged.md"])
+        .expect("stage");
+    let row = file_row("notes/[a].md", Some(&note("x")), None, "mac-a", 1000);
+
+    let applied = b.apply(&Value::Array(vec![row]).to_string());
+
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    assert_eq!(b.text("notes/[a].md"), Some(note("x")));
+    assert_eq!(b.text("notes/a.md"), None);
+    assert_eq!(b.text("notes/staged.md"), None);
+    let staged = b
+        .store
+        .git_ok(repo, &["diff", "--cached", "--name-only"])
+        .expect("diff");
+    assert_eq!(staged.trim(), "notes/staged.md");
 }
 
 #[test]
@@ -1209,13 +1451,28 @@ fn identities_name_the_contract_and_the_stores_they_leave_out() {
     let a = machine("mac-a");
     let broken = MemoryStore::new(&a.ctx.root, "broken");
     std::fs::create_dir_all(broken.paths.repo.join(".git")).expect("mkdir");
+    // A repository nobody ever committed to holds no memory; one whose commit is lost does.
+    let unborn = MemoryStore::new(&a.ctx.root, "unborn");
+    std::fs::create_dir_all(&unborn.paths.repo).expect("mkdir");
+    unborn
+        .git_ok(&unborn.paths.repo, &["init", "-q"])
+        .expect("init");
+    let lost = MemoryStore::new(&a.ctx.root, "lost");
+    lost.open().expect("open");
+    let head = std::fs::read_to_string(lost.paths.repo.join(".git/HEAD")).expect("head");
+    let branch = head.trim().strip_prefix("ref: ").expect("branch");
+    std::fs::remove_file(lost.paths.repo.join(".git").join(branch)).expect("remove");
 
     let listed = identities(&a.ctx, &Value::Null).expect("identities");
 
     assert_eq!(listed.sync_contract, 2);
     assert_eq!(listed.identities.len(), 1);
-    assert_eq!(listed.skipped.len(), 1);
-    assert_eq!(listed.skipped[0].identity_key, "broken");
+    let left_out: Vec<&str> = listed
+        .skipped
+        .iter()
+        .map(|store| store.identity_key.as_str())
+        .collect();
+    assert_eq!(left_out, ["broken", "lost"]);
 }
 
 #[test]
