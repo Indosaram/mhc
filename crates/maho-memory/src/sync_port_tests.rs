@@ -1180,6 +1180,27 @@ fn a_version_seen_before_replaces_the_text_it_names_as_its_parent() {
 }
 
 #[test]
+fn dropping_an_open_edit_and_its_copy_is_exported_as_a_new_event() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    let file = b.0.store.paths.repo.join(PLAN);
+    write_atomic(&file, note("draft").as_bytes()).expect("write");
+    let copy = send(&a, &b.0).conflicts.remove(0);
+    write_atomic(&file, note("base").as_bytes()).expect("write");
+    b.0.commit(&[(&copy, None)]);
+
+    let settled = b.0.export(Some(&b.1));
+    a.0.apply(&hand_on(&settled.rows, &a.0));
+
+    assert_eq!(keys(&settled.rows), [PLAN]);
+    assert_eq!(a.0.text(PLAN), Some(note("base")));
+    assert!(b.0.export(Some(&settled.cursor)).rows.is_empty());
+}
+
+#[test]
 fn deleting_one_side_leaves_the_other_on_three_machines() {
     if !crate::engine::git_available() {
         return;
