@@ -1156,8 +1156,12 @@ fn an_adopted_file_names_every_store_it_came_from() {
     commit_in("first", "notes/first.md");
     commit_in("second", PLAN);
     let second = MemoryStore::new(&a.ctx.root, "second");
-    a.commit(&[(PLAN, Some(&note("own"))), ("notes/own.md", Some(&note("own")))]);
-    crate::adoption::adopt(&a.ctx.root, &second, &["first".into()], "20261222", "m").expect("adopt");
+    a.commit(&[
+        (PLAN, Some(&note("own"))),
+        ("notes/own.md", Some(&note("own"))),
+    ]);
+    crate::adoption::adopt(&a.ctx.root, &second, &["first".into()], "20261222", "m")
+        .expect("adopt");
     crate::adoption::adopt(&a.ctx.root, &a.store, &["second".into()], "20261222", "m")
         .expect("adopt");
     // The ledger is not what the answer rests on.
@@ -1170,7 +1174,11 @@ fn an_adopted_file_names_every_store_it_came_from() {
         row.expect("row").shared_with.clone()
     };
     assert_eq!(origins("notes/first.md"), ["first", "second"]);
-    assert_eq!(origins(PLAN), ["second"], "only a conflict copy was written");
+    assert_eq!(
+        origins(PLAN),
+        ["second"],
+        "only a conflict copy was written"
+    );
     assert!(origins("notes/own.md").is_empty());
 }
 
@@ -1214,5 +1222,8 @@ fn identities_name_the_contract_and_the_stores_they_leave_out() {
 fn the_seen_list_of_an_earlier_build_is_read() {
     let state: SyncState =
         serde_json::from_str(r#"{"seen": ["file\tnotes/a.md\tabc\tfalse"]}"#).expect("state");
-    assert_eq!(state.seen.get("file\tnotes/a.md\tabc\tfalse"), Some(&String::new()));
+    assert_eq!(
+        state.seen.get("file\tnotes/a.md\tabc\tfalse"),
+        Some(&String::new())
+    );
 }

@@ -179,9 +179,7 @@ fn adopted_through(
     )?;
     let mut sources = std::collections::BTreeSet::new();
     for commit in log.split('\u{1e}') {
-        let mut fields = commit
-            .split(['\0', '\n'])
-            .filter(|field| !field.is_empty());
+        let mut fields = commit.split(['\0', '\n']).filter(|field| !field.is_empty());
         let Some((source, _)) = fields
             .next()
             .and_then(|subject| subject.strip_prefix("chore(adopt): merge "))
@@ -191,7 +189,9 @@ fn adopted_through(
         };
         sources.insert(source.to_owned());
         for path in fields {
-            let path = path.split_once(".sync-conflict-").map_or(path, |(of, _)| of);
+            let path = path
+                .split_once(".sync-conflict-")
+                .map_or(path, |(of, _)| of);
             out.entry(path.to_owned())
                 .or_default()
                 .insert(source.to_owned());

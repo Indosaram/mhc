@@ -763,9 +763,8 @@ pub fn export(
     let mut current: Vec<(String, Current)> = Vec::new();
     let files = store.committed_files()?;
     let committed: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
-    let settled = state.settle_conflicts(&|path| {
-        committed.contains(path) || store.paths.repo.join(path).exists()
-    });
+    let settled = state
+        .settle_conflicts(&|path| committed.contains(path) || store.paths.repo.join(path).exists());
     let adopted = crate::adoption::adopted_from(&ctx.root, &store)?;
     for file in &files {
         // A file as this machine seeded it is nobody's memory: exported, it would meet the same
@@ -1535,11 +1534,12 @@ fn apply_group(
                     }
                     FileAction::Keep(name, contains) => {
                         // An uncommitted edit may already be the row's text.
-                        let holds = if !row.deleted && on_disk.as_deref() == Some(row.content.as_str()) {
-                            Some(row.content_sha256.clone())
-                        } else {
-                            holds
-                        };
+                        let holds =
+                            if !row.deleted && on_disk.as_deref() == Some(row.content.as_str()) {
+                                Some(row.content_sha256.clone())
+                            } else {
+                                holds
+                            };
                         if name == "unchanged" {
                             let known = if row.deleted {
                                 tombstone(&row.content_sha256)
