@@ -48,7 +48,7 @@ pub use agent::{
 pub use agent_loop::{AgentEventSink, AgentLoopError, build_provider_context};
 pub use assistant_terminal_state::{
     AgentStreamError, COMPACTION_ABORT_MESSAGE, CompactionAbortError,
-    EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError,
+    EMPTY_TOOL_USE_DEMOTION_DIAGNOSTIC, ProviderRetryWatchdogAbortError, StreamRuleAbortError,
     TerminalAssistantMessageEvent, create_terminal_failure_assistant_message,
     demote_tool_use_without_tool_calls, is_stream_idle_timeout_error,
     normalize_terminal_assistant_message, promote_stop_with_pending_tool_calls, settle_stop_reason,

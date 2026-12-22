@@ -302,9 +302,15 @@ pub fn create_assistant_render_descriptors(
         index += 1;
     }
     let error_message = message["errorMessage"].as_str();
-    // Compaction stopped the turn on purpose and the work continues: a status, not an error (senpi#4172).
+    // The session stopped the turn on purpose, to compact (senpi#4172) or for a stream rule: a status, not
+    // an error.
+    let own_stop = match message["abortSource"].as_str() {
+        Some("compaction") => Some(maho_agent::COMPACTION_ABORT_MESSAGE),
+        Some("stream_rule") => Some("Output interrupted by a stream rule"),
+        _ => None,
+    };
     if message["stopReason"] == "aborted"
-        && message["abortSource"] == "compaction"
+        && let Some(own_stop) = own_stop
         && !options.has_tool_calls
         && !options.provider_error_owned
     {
@@ -315,7 +321,7 @@ pub fn create_assistant_render_descriptors(
                 ThemeColor::Muted,
                 error_message
                     .filter(|message| !message.is_empty())
-                    .unwrap_or(maho_agent::COMPACTION_ABORT_MESSAGE),
+                    .unwrap_or(own_stop),
             ),
             None,
         ));

@@ -4377,6 +4377,7 @@ version = "0.0.0"
 dependencies = [
  "dirs",
  "globset",
+ "maho-agent",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
