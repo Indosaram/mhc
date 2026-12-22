@@ -20027,12 +20027,48 @@ fn interrupted_test_session() -> AgentSession {
     session
 }
 
+/// The RPC host answers a pause and a resume with a snapshot that reads the holds.
+#[tokio::test]
+async fn a_listener_told_of_a_pause_or_resume_can_read_the_holds() {
+    let session = test_session();
+    let (seen_tx, seen) = std::sync::mpsc::channel();
+    let reader = Arc::downgrade(&session.inner);
+    let _subscription = session.subscribe(Arc::new(move |event| {
+        if matches!(
+            event,
+            maho_ext_api::AgentSessionEvent::SessionPaused { .. }
+                | maho_ext_api::AgentSessionEvent::SessionResumed { .. }
+        ) && let Some(inner) = reader.upgrade()
+        {
+            let _ = seen_tx.send(AgentSession { inner }.holds().len());
+        }
+    }));
+    // On a thread of its own, so a deadlock fails the test instead of hanging it.
+    let held = session.clone();
+    std::thread::spawn(move || {
+        held.hold_automatic_turns();
+        let keys: Vec<String> = held.holds().into_iter().map(|hold| hold.key).collect();
+        let released = held
+            .engine_turn_hold
+            .lock()
+            .release(&keys, HoldReleaseCause::Input);
+        released.expect("released");
+    });
+    let wait = std::time::Duration::from_secs(10);
+    assert_eq!(seen.recv_timeout(wait), Ok(1), "the pause is announced");
+    assert_eq!(seen.recv_timeout(wait), Ok(0), "the resume is announced");
+}
+
 #[tokio::test]
 async fn host_restart_continuation_retries_after_delivery_failure() {
     let session = test_session();
     session.set_continued_from_host_restart(true);
     session.hold_automatic_turns();
-    lock(&session.inner.engine_turn_hold).note("probe", Some(json!({})));
+    session
+        .inner
+        .engine_turn_hold
+        .lock()
+        .note("probe", Some(json!({})));
 
     assert!(session.continue_after_host_restart().await.is_err());
     assert!(
@@ -20066,7 +20102,7 @@ async fn host_restart_does_not_mark_done_when_hold_release_fails() {
         Arc::new(|_| {}),
     );
     hold.add_hold(HoldKind::SessionHold, Some("other"), None);
-    *lock(&session.inner.engine_turn_hold) = hold;
+    *session.inner.engine_turn_hold.lock() = hold;
     session.hold_automatic_turns();
     session.set_continued_from_host_restart(true);
     assert!(session.continue_after_host_restart().await.is_err());
@@ -21158,7 +21194,7 @@ fn parked_engine_wakes_due_matches_the_whole_branch_pause_check() {
                 let old = !(session.is_streaming()
                     || session.requires_human_continuation()
                     || session.agent_run_active.load(Ordering::SeqCst)
-                    || lock(&session.engine_turn_hold).held()
+                    || session.engine_turn_hold.lock().held()
                     || crate::engine_paused::engine_pause_since_last_turn(
                         &session.with_session_manager(|manager| manager.current_branch()),
                     ))
@@ -21230,7 +21266,7 @@ async fn stop_then_typed_prompt_tells_extensions_the_hold_resumed() {
         .expect("the input release announces the resume (maho-task/workpool release held work)")
         .expect("channel open");
     assert_eq!(resumed, ("resumed".to_owned(), paused_seq));
-    assert!(!lock(&session.engine_turn_hold).held());
+    assert!(!session.engine_turn_hold.lock().held());
     session.dispose().await;
 }
 
@@ -21261,7 +21297,7 @@ async fn a_manual_continue_ends_the_pause_it_resumes_from() {
         )
         .await
         .expect("held update");
-    assert_eq!(lock(&session.engine_turn_hold).notice_count(), 1);
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 1);
 
     let (idle_tx, mut idle) = tokio::sync::mpsc::unbounded_channel();
     let _subscription = session.subscribe(Arc::new(move |event| {
@@ -21273,14 +21309,14 @@ async fn a_manual_continue_ends_the_pause_it_resumes_from() {
         .prompt(".", PromptOptions::default())
         .await
         .expect("manual continue");
-    assert!(!lock(&session.engine_turn_hold).held());
+    assert!(!session.engine_turn_hold.lock().held());
     tokio::time::timeout(std::time::Duration::from_secs(10), idle.recv())
         .await
         .expect("the continued turn settles")
         .expect("channel open");
 
     assert!(session.holds().is_empty());
-    assert_eq!(lock(&session.engine_turn_hold).notice_count(), 0);
+    assert_eq!(session.engine_turn_hold.lock().notice_count(), 0);
     let delivered = session
         .with_session_manager(|manager| manager.entries())
         .iter()
