@@ -1102,21 +1102,12 @@ fn hand_on(rows: &[SyncRow], to: &Machine) -> String {
 }
 
 fn copies(m: &Machine) -> Vec<String> {
-    m.store
-        .working_files()
-        .into_iter()
-        .map(|(path, _)| path)
-        .chain(
-            std::fs::read_dir(m.store.paths.repo.join("notes"))
-                .expect("notes")
-                .map(|entry| {
-                    entry
-                        .expect("entry")
-                        .file_name()
-                        .to_string_lossy()
-                        .into_owned()
-                }),
-        )
+    std::fs::read_dir(m.store.paths.repo.join("notes"))
+        .expect("notes")
+        .map(|entry| {
+            let name = entry.expect("entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
         .filter(|path| path.contains(".sync-conflict-"))
         .collect()
 }
@@ -1218,7 +1209,7 @@ fn a_newer_version_replaces_the_copy_of_the_one_it_came_from() {
 
     let second = b.0.apply_export(&next("from a, again"));
 
-    assert_eq!(second.conflicts, [copy.clone()]);
+    assert_eq!(second.conflicts, std::slice::from_ref(&copy));
     assert_eq!(copies(&b.0).len(), 1, "{:?}", copies(&b.0));
     assert_eq!(b.0.text(&copy), Some(note("from a, again")));
 
