@@ -31,6 +31,11 @@ impl ExtensionActions for GatedActions {
             self.inner.send_message(message, options)
         }
     }
+    fn continue_interrupted_turn(&self, message: CustomMessage) -> Result<(), ExtensionFailure> {
+        let inner = Arc::clone(&self.inner);
+        self.gate
+            .admit(Box::new(move || inner.continue_interrupted_turn(message)))
+    }
     fn send_user_message(
         &self,
         content: UserMessageContent,
@@ -773,6 +778,10 @@ impl ExtensionContextActions for ContextSessionManager {
     fn abort(&self, source: Option<AbortSource>) {
         self.active();
         self.actions.abort(source);
+    }
+    fn interrupt_for_stream_rule(&self, rule: &str) {
+        self.active();
+        self.actions.interrupt_for_stream_rule(rule);
     }
     fn has_pending_messages(&self) -> bool {
         self.active();

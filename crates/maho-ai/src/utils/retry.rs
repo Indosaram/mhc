@@ -578,6 +578,10 @@ pub fn describe_provider_stall_for_user(
 }
 
 pub fn is_provider_timeout_error(message: &AssistantMessage) -> bool {
+    // A stream rule's own text names the rule, and a rule may be called anything.
+    if message.abort_source == Some(AbortSource::StreamRule) {
+        return false;
+    }
     if message.abort_source == Some(AbortSource::Provider)
         || is_provider_stream_stall_error(message)
     {

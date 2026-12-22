@@ -1731,7 +1731,7 @@ fn stream_error(error: StreamError) -> AgentStreamError {
 }
 
 /// `AbortError`: the reason the signal carries, else the DOM default. A
-/// `ProviderRetryWatchdogAbortError` or `CompactionAbortError` reason keeps its class so the
+/// `ProviderRetryWatchdogAbortError`, `CompactionAbortError` or `StreamRuleAbortError` reason keeps its class so the
 /// terminal message gets its `abortSource`.
 fn abort_error(signal: Option<&AbortSignal>) -> AgentStreamError {
     match signal.and_then(AbortSignal::reason) {

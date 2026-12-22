@@ -4,7 +4,7 @@
 //! entries `session-hold` (`{op: add|release}`), `session-notice` and `session-notices-consumed`
 //! (the latter two owned by `engine_turn_hold_notices`). Session entries are untyped JSON.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -471,6 +471,24 @@ impl EngineTurnHold {
         self.is_held()
             || (!self.attended && self.release_barrier)
             || (source == "goal" && self.goal_deferred)
+    }
+
+    /// The keys of the holds that pause this session itself: no run fence, no parent's hold.
+    pub fn own_hold_keys(&self) -> BTreeSet<String> {
+        self.records
+            .iter()
+            .filter(|(_, hold)| !matches!(hold.kind, HoldKind::RunFence | HoldKind::InheritedHold))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether nothing but the holds in `keys` keeps a wake back.
+    pub fn held_only_by(&self, keys: &BTreeSet<String>) -> bool {
+        (self.attended || !self.release_barrier)
+            && self
+                .records
+                .iter()
+                .all(|(key, hold)| hold.kind == HoldKind::RunFence || keys.contains(key))
     }
 
     pub fn note(&mut self, source: &str, message: Option<Value>) {

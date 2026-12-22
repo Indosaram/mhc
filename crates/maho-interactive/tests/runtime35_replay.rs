@@ -107,6 +107,21 @@ fn a_tool_call_the_compaction_pause_left_unrun_replays_as_not_run() {
 }
 
 #[test]
+fn a_tool_call_a_stream_rule_left_unrun_replays_as_not_run() {
+    let mut interrupted = message(StopReason::Aborted);
+    interrupted.abort_source = Some(maho_ai::types::AbortSource::StreamRule);
+    let mut host = Host::default();
+    replay_assistant_tools(&interrupted, &mut host);
+    assert_eq!(host.tools.len(), 2);
+    for tool in &host.tools {
+        assert!(
+            !tool.borrow().exploration_view().4,
+            "not styled as an error"
+        );
+    }
+}
+
+#[test]
 fn message_without_tools_is_replayed_once_without_segmentation() {
     let mut host = Host::default();
     let mut message = message(StopReason::Stop);

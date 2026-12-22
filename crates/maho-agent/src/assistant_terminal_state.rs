@@ -56,6 +56,9 @@ pub enum AgentStreamError {
     /// \`CompactionAbortError\`: the session's compaction stopped the running turn (senpi#4172).
     #[error("Paused to compact the conversation")]
     CompactionAbort,
+    /// `StreamRuleAbortError`: a stream rule cut the output off to correct it.
+    #[error("{}", stream_rule_abort_message(rule))]
+    StreamRuleAbort { rule: String },
     #[error("{message}")]
     ProviderFailure {
         message: String,
@@ -84,6 +87,7 @@ impl AgentStreamError {
                 provider_cause.clone()
             }
             AgentStreamError::CompactionAbort => COMPACTION_ABORT_MESSAGE.to_owned(),
+            AgentStreamError::StreamRuleAbort { rule } => stream_rule_abort_message(rule),
             AgentStreamError::Other { message }
             | AgentStreamError::ProviderFailure { message, .. }
             | AgentStreamError::OAuthRefreshUnavailable { message } => message.clone(),
@@ -92,10 +96,13 @@ impl AgentStreamError {
 }
 
 impl AgentStreamError {
-    /// `AbortError`: the class an abort-signal reason carries. A provider retry watchdog or a
-    /// compaction reason keeps its class so the terminal message gets its `abortSource`
+    /// `AbortError`: the class an abort-signal reason carries. A provider retry watchdog, a
+    /// compaction or a stream rule reason keeps its class so the terminal message gets its `abortSource`
     /// (senpi `ownedAbortSource`); any other reason is normalized to its message.
     pub fn from_abort_reason(reason: maho_ai::utils::abort::AbortReason) -> Self {
+        if let Some(StreamRuleAbortError { rule }) = reason.payload() {
+            return AgentStreamError::StreamRuleAbort { rule: rule.clone() };
+        }
         match reason.name.as_str() {
             PROVIDER_RETRY_WATCHDOG_ABORT_ERROR_NAME => {
                 AgentStreamError::ProviderRetryWatchdogAbort {
@@ -132,6 +139,29 @@ impl CompactionAbortError {
     }
 }
 
+/// The neutral text of a turn a stream rule cut off. It claims no resume: whether a correction
+/// follows is decided once the turn has settled.
+fn stream_rule_abort_message(rule: &str) -> String {
+    format!("Output interrupted by the {rule} stream rule")
+}
+
+/// The reason a session passes when a stream rule stops the running turn. It travels as the abort
+/// reason's typed payload; the terminal message carries `abortSource: "stream_rule"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamRuleAbortError {
+    pub rule: String,
+}
+
+impl StreamRuleAbortError {
+    pub fn into_abort_reason(self) -> maho_ai::utils::abort::AbortReason {
+        maho_ai::utils::abort::AbortReason::new(
+            "StreamRuleAbortError",
+            stream_rule_abort_message(&self.rule),
+        )
+        .with_payload(self)
+    }
+}
+
 /// \`ProviderRetryWatchdogAbortError\`: a retry watchdog aborted the provider request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{provider_cause}")]
@@ -158,14 +188,15 @@ impl ProviderRetryWatchdogAbortError {
     }
 }
 
-/// senpi `ownedAbortSource`: the `abortSource` an abort reason owns, the provider retry watchdog
-/// or the session's compaction.
+/// senpi `ownedAbortSource`: the `abortSource` an abort reason owns, the provider retry watchdog,
+/// the session's compaction or a stream rule.
 pub fn owned_abort_source(error: &AgentStreamError) -> Option<maho_ai::types::AbortSource> {
     match error {
         AgentStreamError::ProviderRetryWatchdogAbort { .. } => {
             Some(maho_ai::types::AbortSource::Provider)
         }
         AgentStreamError::CompactionAbort => Some(maho_ai::types::AbortSource::Compaction),
+        AgentStreamError::StreamRuleAbort { .. } => Some(maho_ai::types::AbortSource::StreamRule),
         _ => None,
     }
 }
@@ -313,7 +344,7 @@ pub fn create_terminal_failure_assistant_message(
     } else {
         "Error"
     };
-    // senpi `ownedAbortSource`: only a provider retry watchdog or a compaction reason owns the
+    // senpi `ownedAbortSource`: only a provider retry watchdog, a compaction or a stream rule owns the
     // abort; the field stays absent otherwise, even when the partial message carried one.
     let abort_source = owned_abort_source(error);
     let mut message = AssistantMessage {
@@ -450,6 +481,34 @@ mod diagnostic_tests {
         let user =
             AgentStreamError::from_abort_reason(maho_ai::utils::abort::AbortReason::dom_default());
         assert_eq!(owned_abort_source(&user), None);
+    }
+
+    /// The rule name reaches the message through the typed reason, and no rule name can make the
+    /// interruption look like a provider timeout.
+    #[test]
+    fn a_stream_rule_abort_reason_owns_the_terminal_abort() {
+        let reason = StreamRuleAbortError {
+            rule: "request timed out".into(),
+        }
+        .into_abort_reason();
+        let error = AgentStreamError::from_abort_reason(reason);
+        assert_eq!(
+            error,
+            AgentStreamError::StreamRuleAbort {
+                rule: "request timed out".into()
+            }
+        );
+        let message = create_terminal_failure_assistant_message(
+            &crate::agent::default_model(),
+            StopReason::Aborted,
+            &error,
+            None,
+        );
+        assert_eq!(
+            serde_json::to_value(&message).expect("serialize")["abortSource"],
+            "stream_rule"
+        );
+        assert!(!maho_ai::utils::retry::is_provider_timeout_error(&message));
     }
 
     #[test]
