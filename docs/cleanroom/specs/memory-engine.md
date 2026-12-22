@@ -286,7 +286,9 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
   `.sync-conflict-` copies the owner has removed, so this version replaces them (removing a copy
   exports the file again even when the file did not change); `shared_with: [identity]` names the other
   identities of this machine the memory came from (an adopted store, §2.5, read from the adoption
-  commits, directly or through another adopted store) or whose recall bank it lives in.
+  commits, directly or through another adopted store) or whose recall bank it lives in. A memory
+  `mhc memory import` made from another identity's file is not exported and is listed in `skipped`: the
+  file syncs with its own identity.
 - `mhc memory sync-apply [--identity-key <k>] --json` reads a sync-export document or a bare row array
   on stdin (at most 64 MiB) and prints `{identity_key, machine, status, rows, applied, conflicts,
   commits, outcomes, refused, recovered}`, `status` being `applied`, `partial` (some rows refused) or

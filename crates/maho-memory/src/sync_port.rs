@@ -837,6 +837,8 @@ pub fn export(
     for (id, record) in records {
         let content = if !valid_recall_id(&id) {
             Current::Malformed
+        } else if imported_from_elsewhere(identity, &record) {
+            Current::Imported
         } else if looks_like_secret(&record.content) {
             Current::Secret
         } else {
@@ -928,6 +930,22 @@ enum Current {
     Secret,
     Oversize,
     Malformed,
+    /// Copied by `mhc memory import` from a file of another identity, which syncs on its own.
+    Imported,
+}
+
+/// Whether `mhc memory import` made this memory from a file that is not `identity`'s own. The import
+/// takes every store of the machine into one bank, so the copy says nothing about who may see it.
+fn imported_from_elsewhere(identity: &str, record: &RecallRecord) -> bool {
+    let path = record
+        .metadata
+        .as_deref()
+        .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+        .and_then(|metadata| metadata.get("legacy_path")?.as_str().map(str::to_owned));
+    path.is_some_and(|path| {
+        path.split_once('/')
+            .is_none_or(|(store, _)| store != identity)
+    })
 }
 
 /// Add the rows of `kind` whose content differs from what was last synced (every row when
@@ -964,6 +982,14 @@ fn collect_changes(
             Current::Malformed => {
                 out.skipped
                     .push(Refusal::new(kind, &key, "malformed memory id"));
+                continue;
+            }
+            Current::Imported => {
+                out.skipped.push(Refusal::new(
+                    kind,
+                    &key,
+                    "imported from another memory store",
+                ));
                 continue;
             }
         };

@@ -1227,3 +1227,34 @@ fn the_seen_list_of_an_earlier_build_is_read() {
         Some(&String::new())
     );
 }
+
+/// `mhc memory import` copies the files of every store into one bank.
+#[test]
+fn a_memory_imported_from_another_store_is_not_exported() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let import = |path: &str, content: &str| {
+        a.bank()
+            .remember(
+                content,
+                &RememberOptions {
+                    source: "import".into(),
+                    scope: "global".into(),
+                    metadata: Some(serde_json::json!({"legacy_path": path})),
+                    ..Default::default()
+                },
+            )
+            .expect("remember")
+    };
+    let own = import(&format!("{ID}/notes/a.md"), "from its own file");
+    let other = import("other-5678abcd/notes/b.md", "from another store");
+
+    let exported = a.export(None);
+
+    assert!(keys(&exported.rows).contains(&own));
+    assert!(!keys(&exported.rows).contains(&other));
+    let skipped: Vec<_> = exported.skipped.iter().map(|row| &row.key).collect();
+    assert_eq!(skipped, [&other]);
+}
