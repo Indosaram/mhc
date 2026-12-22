@@ -267,9 +267,11 @@ Memory moves between the owner's own machines through a transport outside mhc (t
 supervisor exchange). mhc only offers a local port, so that transport never touches the store, its
 locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
 
-- `mhc memory sync-identities --json` lists `{machine, identities: [{identity_key, repo, head, bank,
-  bank_path}]}`: every store under the memory root with a repository whose `memory.sync.enabled`
-  (per-identity overrides included) is not `false`.
+- `mhc memory sync-identities --json` lists `{machine, sync_contract, identities: [{identity_key,
+  repo, head, banks, bank_paths}], skipped: [{identity_key, reason}]}`: every store under the memory
+  root with a repository whose `memory.sync.enabled` (per-identity overrides included) is not
+  `false`. One that cannot be read is under `skipped`. `sync_contract` is `2`; an mhc without the
+  field answers apply without `holds_sha256` and `contains`, and a caller must not sync with it.
 - `mhc memory sync-export --identity-key <k> --since <cursor> --json` prints `{identity_key, machine,
   since, cursor, full, rows, refused, skipped}`. A row is `{kind: file|recall, key, content,
   content_sha256, parent_sha256, deleted, origin_machine, hlc}`: `key` is the repo path of a file or the
@@ -278,13 +280,23 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
   a tombstone (`deleted: true`) has empty content and the sha of the version it deletes, and `hlc` is
   `<unix ms, 13 digits>.<counter, 6 digits>.<machine>`. The cursor is `v1.<machine>.<generation>`;
   any `--since` other than the store's current cursor (absent, older, malformed or another
-  machine's) returns every row with `full: true`. An export with no changed row keeps the cursor.
+  machine's) returns every row with `full: true`. An export with no changed row keeps the cursor. A
+  file this store still has exactly as seeded and never exported is left out. Two optional fields:
+  `merged: [{content_sha256, hlc}]` names the versions that were kept beside the file as
+  `.sync-conflict-` copies the owner has removed, so this version replaces them (removing a copy
+  exports the file again even when the file did not change); `shared_with: [identity]` names the other
+  identities of this machine the memory came from (an adopted store, §2.5, read from the adoption
+  commits, directly or through another adopted store) or whose recall bank it lives in.
 - `mhc memory sync-apply [--identity-key <k>] --json` reads a sync-export document or a bare row array
   on stdin (at most 64 MiB) and prints `{identity_key, machine, status, rows, applied, conflicts,
   commits, outcomes, refused, recovered}`, `status` being `applied`, `partial` (some rows refused) or
   `noop`. A malformed row (unknown kind, missing field, bad sha or hlc, content over 256 KiB, content
   that does not match its sha) is refused on its own; input that is not JSON or has no rows array
-  fails the whole call with a non-zero exit.
+  fails the whole call with a non-zero exit. An outcome is `{kind, key, origin_machine, outcome,
+  conflict_path?, holds_sha256, contains}`: `holds_sha256` is the sha of what the store holds for the
+  key after the row (`null`: nothing), and `contains` says whether that takes the row's version into
+  account (it is that version, was merged with it or came after it). `contains: false` means the
+  version was left out or only kept beside the local one, so an edit made here does not replace it.
 
 Never synced, in either direction: anything outside the content homes (§4.1), a path with a
 `runtime`, `locks`, `reflection-slots`, `transient-runs` or `recall-wake` segment, `.sync-conflict-`
@@ -307,7 +319,9 @@ kept: the one with the larger sha keeps the id and the other is stored as `<id>-
 machine ends with the same memories. A recall tombstone deletes the memory only while it still holds
 the deleted version. An edit wins over a delete: a live row is dropped only when it carries the very
 version a tombstone deleted and is no newer than that tombstone, so the rows converge in any arrival
-order. A row is applied at most once per `(kind, key, content_sha256)` and rows whose
+order. The seed of a file this store has written in changes nothing. A version is applied once per
+`(kind, key, content_sha256, deleted)` and again only when it returns with a newer hlc (a revert, a
+file deleted and created again), or when it was kept beside a file that was deleted since. Rows whose
 `origin_machine` is this machine are skipped. A peer hlc more than 5 minutes ahead of this machine's
 clock does not advance it, and a counter at 999999 moves the clock on by one millisecond.
 

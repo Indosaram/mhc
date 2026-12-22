@@ -145,6 +145,74 @@ enum Action {
     Conflict,
 }
 
+/// The identities each path of `store` got content from by adoption, directly or through an adopted
+/// store, read from its adoption commits: the ledger can be lost, the history that holds the
+/// content cannot. A path only a conflict copy was written for counts too.
+pub(crate) fn adopted_from(
+    root: &Path,
+    store: &MemoryStore,
+) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    let mut visited = std::collections::BTreeSet::new();
+    adopted_through(root, store, &mut visited)
+}
+
+fn adopted_through(
+    root: &Path,
+    store: &MemoryStore,
+    visited: &mut std::collections::BTreeSet<String>,
+) -> Result<BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    let mut out: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    if !visited.insert(store.identity.clone()) {
+        return Ok(out);
+    }
+    let log = store.git_ok(
+        &store.paths.repo,
+        &[
+            "log",
+            "-z",
+            "--no-renames",
+            "--name-only",
+            "--fixed-strings",
+            "--grep=chore(adopt): merge ",
+            "--format=%x1e%s",
+        ],
+    )?;
+    let mut sources = std::collections::BTreeSet::new();
+    for commit in log.split('\u{1e}') {
+        let mut fields = commit
+            .split(['\0', '\n'])
+            .filter(|field| !field.is_empty());
+        let Some((source, _)) = fields
+            .next()
+            .and_then(|subject| subject.strip_prefix("chore(adopt): merge "))
+            .and_then(|rest| rest.rsplit_once(" at "))
+        else {
+            continue;
+        };
+        sources.insert(source.to_owned());
+        for path in fields {
+            let path = path.split_once(".sync-conflict-").map_or(path, |(of, _)| of);
+            out.entry(path.to_owned())
+                .or_default()
+                .insert(source.to_owned());
+        }
+    }
+    for source in sources {
+        let nested = MemoryStore::new(root, &source);
+        if !nested.paths.repo.join(".git").is_dir() || nested.head().is_none() {
+            continue;
+        }
+        for (path, origins) in adopted_through(root, &nested, visited)? {
+            if let Some(known) = out.get_mut(&path) {
+                known.extend(origins);
+            }
+        }
+    }
+    // Only a cycle is cut: another store that adopted the same source reads it again.
+    visited.remove(&store.identity);
+    Ok(out)
+}
+
 /// What adopting `peer` (the source's version, `None` when the source deleted it) does to one
 /// path of the adopting store. `base` is the source's version at the previously adopted `HEAD`
 /// (`None` on a first adoption or for a path the source added since).

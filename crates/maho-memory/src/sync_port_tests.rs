@@ -982,3 +982,237 @@ fn the_secret_rule_matches_ferryx() {
         assert!(!looks_like_secret(text), "{text}");
     }
 }
+
+const PLAN: &str = "notes/plan.md";
+
+fn note(body: &str) -> String {
+    format!("---\ndescription: p\n---\n{body}\n")
+}
+
+/// Two machines that both hold `base` at [`PLAN`], each with its cursor.
+fn pair(base: &str) -> ((Machine, String), (Machine, String)) {
+    let a = machine("mac-a");
+    let b = machine("box-b");
+    a.commit(&[(PLAN, Some(&note(base)))]);
+    let from_a = a.export(None);
+    b.apply_export(&from_a);
+    let from_b = b.export(None);
+    ((a, from_a.cursor), (b, from_b.cursor))
+}
+
+fn send(from: &(Machine, String), to: &Machine) -> ApplyOutput {
+    to.apply_export(&from.0.export(Some(&from.1)))
+}
+
+#[test]
+fn a_revert_and_a_recreated_file_are_applied_again() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (mut a, b) = pair("one");
+    for step in [Some("two"), Some("one"), None, Some("one")] {
+        let text = step.map(note);
+        a.0.commit(&[(PLAN, text.as_deref())]);
+        let exported = a.0.export(Some(&a.1));
+        a.1.clone_from(&exported.cursor);
+        let applied = b.0.apply_export(&exported);
+        let outcome = &applied.outcomes[0];
+        assert_eq!(b.0.text(PLAN), text, "{applied:?}");
+        assert_eq!(outcome.holds_sha256, text.as_deref().map(sha256_hex));
+        assert!(outcome.contains, "{applied:?}");
+        // The same rows again change nothing.
+        assert_eq!(b.0.apply_export(&exported).applied, 0);
+        assert_eq!(b.0.text(PLAN), text);
+    }
+}
+
+#[test]
+fn a_replayed_row_says_what_the_store_really_holds() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("one");
+    let first = a.0.export(None);
+    b.0.commit(&[(PLAN, Some(&note("two")))]);
+
+    let replay = b.0.apply_export(&first);
+
+    let outcome = replay.outcomes.iter().find(|row| row.key == PLAN);
+    let outcome = outcome.expect("outcome");
+    assert_eq!(outcome.outcome, "already-applied");
+    assert_eq!(outcome.holds_sha256, Some(sha256_hex(&note("two"))));
+}
+
+#[test]
+fn a_conflict_is_reported_as_not_contained_until_its_copy_is_removed() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+
+    let applied = send(&a, &b.0);
+
+    let outcome = &applied.outcomes[0];
+    assert_eq!(outcome.outcome, "conflict");
+    assert!(!outcome.contains, "{applied:?}");
+    assert_eq!(outcome.holds_sha256, Some(sha256_hex(&note("from b"))));
+    let copy = outcome.conflict_path.clone().expect("copy");
+    // An edit made without the other text does not claim it.
+    b.0.commit(&[(PLAN, Some(&note("from b, again")))]);
+    let edited = b.0.export(Some(&b.1));
+    assert_eq!(keys(&edited.rows), [PLAN]);
+    assert!(edited.rows[0].merged.is_empty());
+
+    b.0.commit(&[(&copy, None)]);
+    let settled = b.0.export(Some(&edited.cursor));
+
+    assert_eq!(keys(&settled.rows), [PLAN]);
+    assert_eq!(settled.rows[0].hlc, edited.rows[0].hlc);
+    let merged = &settled.rows[0].merged;
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].content_sha256, sha256_hex(&note("from a")));
+    // A lost answer does not lose it.
+    let again = b.0.export(None);
+    let row = again.rows.iter().find(|row| row.key == PLAN);
+    assert_eq!(&row.expect("row").merged, merged);
+}
+
+#[test]
+fn a_version_kept_beside_returns_when_the_local_file_is_deleted() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+    let from_a = a.0.export(Some(&a.1));
+    b.0.apply_export(&from_a);
+    b.0.commit(&[(PLAN, None)]);
+    b.0.export(Some(&b.1));
+
+    let applied = b.0.apply_export(&from_a);
+
+    assert_eq!(b.0.text(PLAN), Some(note("from a")), "{applied:?}");
+    assert!(applied.outcomes[0].contains);
+}
+
+#[test]
+fn a_tombstone_of_another_version_is_not_contained() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, None)]);
+    b.0.commit(&[(PLAN, Some(&note("from b")))]);
+
+    let applied = send(&a, &b.0);
+
+    assert_eq!(applied.outcomes[0].outcome, "kept-local");
+    assert!(!applied.outcomes[0].contains);
+    assert_eq!(b.0.text(PLAN), Some(note("from b")));
+}
+
+#[test]
+fn seed_files_are_not_exported_and_never_make_a_conflict() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    const HUMAN: &str = "system/human.md";
+    let a = machine("mac-a");
+    let b = machine("box-b");
+    let seed = b.text(HUMAN).expect("seeded");
+    assert!(!keys(&b.export(None).rows).contains(&HUMAN.to_owned()));
+    a.commit(&[(HUMAN, Some(&note("the owner")))]);
+    let from_a = a.export(None);
+    assert_eq!(keys(&from_a.rows), [HUMAN]);
+    b.apply_export(&from_a);
+    assert_eq!(b.text(HUMAN), Some(note("the owner")));
+
+    // The seed of a machine from before this rule.
+    let old = file_row(HUMAN, Some(&seed), None, "pc-c", 9_000_000_000_000);
+    let applied = a.apply(&serde_json::json!([old]).to_string());
+    assert!(applied.conflicts.is_empty(), "{applied:?}");
+    assert!(applied.outcomes[0].contains, "{applied:?}");
+    assert_eq!(a.text(HUMAN), Some(note("the owner")));
+}
+
+#[test]
+fn an_adopted_file_names_every_store_it_came_from() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let commit_in = |identity: &str, path: &str| {
+        let store = MemoryStore::new(&a.ctx.root, identity);
+        store.open().expect("open");
+        let _guard = store.writer_lock("test").expect("lock");
+        write_atomic(&store.paths.repo.join(path), note(identity).as_bytes()).expect("write");
+        store
+            .commit_paths(&[path.to_owned()], "test: content")
+            .expect("commit");
+    };
+    commit_in("first", "notes/first.md");
+    commit_in("second", PLAN);
+    let second = MemoryStore::new(&a.ctx.root, "second");
+    a.commit(&[(PLAN, Some(&note("own"))), ("notes/own.md", Some(&note("own")))]);
+    crate::adoption::adopt(&a.ctx.root, &second, &["first".into()], "20261222", "m").expect("adopt");
+    crate::adoption::adopt(&a.ctx.root, &a.store, &["second".into()], "20261222", "m")
+        .expect("adopt");
+    // The ledger is not what the answer rests on.
+    std::fs::remove_file(crate::adoption::ledger_path(&a.store)).expect("ledger");
+
+    let exported = a.export(None);
+
+    let origins = |key: &str| {
+        let row = exported.rows.iter().find(|row| row.key == key);
+        row.expect("row").shared_with.clone()
+    };
+    assert_eq!(origins("notes/first.md"), ["first", "second"]);
+    assert_eq!(origins(PLAN), ["second"], "only a conflict copy was written");
+    assert!(origins("notes/own.md").is_empty());
+}
+
+#[test]
+fn a_memory_in_a_bank_two_identities_write_names_the_other() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let other = MemoryStore::new(&a.ctx.root, "other-5678abcd");
+    other.open().expect("open");
+    let shared = a._dir.path().join("work");
+    record_bank(&other, Scoping::PerProject, &shared).expect("record");
+    record_bank(&a.store, Scoping::PerProject, &shared).expect("record");
+    let id = a.retain("in the shared bank");
+
+    let exported = a.export(None);
+
+    let row = exported.rows.iter().find(|row| row.key == id);
+    assert_eq!(row.expect("row").shared_with, ["other-5678abcd"]);
+}
+
+#[test]
+fn identities_name_the_contract_and_the_stores_they_leave_out() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let broken = MemoryStore::new(&a.ctx.root, "broken");
+    std::fs::create_dir_all(broken.paths.repo.join(".git")).expect("mkdir");
+
+    let listed = identities(&a.ctx, &Value::Null).expect("identities");
+
+    assert_eq!(listed.sync_contract, 2);
+    assert_eq!(listed.identities.len(), 1);
+    assert_eq!(listed.skipped.len(), 1);
+    assert_eq!(listed.skipped[0].identity_key, "broken");
+}
+
+#[test]
+fn the_seen_list_of_an_earlier_build_is_read() {
+    let state: SyncState =
+        serde_json::from_str(r#"{"seen": ["file\tnotes/a.md\tabc\tfalse"]}"#).expect("state");
+    assert_eq!(state.seen.get("file\tnotes/a.md\tabc\tfalse"), Some(&String::new()));
+}

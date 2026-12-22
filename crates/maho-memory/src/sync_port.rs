@@ -8,6 +8,10 @@
 //! memory writer lock with the adoption merge rules (`crate::adoption`): append-style files are
 //! unioned, any other concurrent edit keeps the local file and writes the peer's version beside it
 //! as `<path>.sync-conflict-<yyyymmdd>-<machine>.md`, and a delete travels as a tombstone.
+//!
+//! The caller keeps the ancestry of the versions, so apply answers for each row what this store
+//! holds for its key now and whether that contains the row's version, and export names the
+//! versions whose conflict copy the owner removed and the identities whose memory a row came from.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,6 +53,12 @@ const MAX_RECALL_ID_CHARS: usize = 128;
 const MAX_HLC_COUNTER: u32 = 999_999;
 /// How far ahead of this machine's clock a peer's hlc may be and still advance it.
 const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1000;
+/// What a caller may rely on, in `sync-identities` as `sync_contract`. 2: apply outcomes carry
+/// `holds_sha256` and `contains`, export rows `merged` and `shared_with`, and a version that
+/// returns with a newer hlc is applied again.
+pub const SYNC_CONTRACT: u32 = 2;
+/// Versions one export row names as merged at most, the latest ones.
+const MAX_MERGED: usize = 32;
 /// `runtime/sync/bank.json`: the recall bank sessions of this identity write to.
 pub const BANK_FILE: &str = "bank.json";
 
@@ -137,6 +147,21 @@ pub struct SyncRow {
     pub deleted: bool,
     pub origin_machine: String,
     /// Hybrid logical clock `<unix ms, 13 digits>.<counter, 6 digits>.<machine>`.
+    pub hlc: String,
+    /// Export only: versions that were kept beside this file until the owner removed their
+    /// `.sync-conflict-` copy, so this version replaces them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<MergedVersion>,
+    /// Export only: other identities of this machine this memory came from or is shared with (an
+    /// adopted store, a recall bank both write).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+/// A peer's version of a memory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedVersion {
+    pub content_sha256: String,
     pub hlc: String,
 }
 
@@ -286,6 +311,14 @@ pub struct ApplyRecord {
     pub conflicts: usize,
 }
 
+/// A peer's version kept as the `.sync-conflict-` file `path` beside the file `key`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Beside {
+    path: String,
+    key: String,
+    version: MergedVersion,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConflictRecord {
     pub at: String,
@@ -307,10 +340,10 @@ pub struct SyncState {
     /// The bank each synced memory was last seen in.
     #[serde(default)]
     recall_banks: BTreeMap<String, String>,
-    /// `<kind>\t<key>\t<sha>\t<deleted>` of every row applied or exported: a row seen once is
-    /// never applied again.
-    #[serde(default)]
-    seen: BTreeSet<String>,
+    /// `<kind>\t<key>\t<sha>\t<deleted>` of every row applied or exported, with its latest hlc: a row
+    /// is applied again only when it returns with a newer one (a revert, a recreated file).
+    #[serde(default, deserialize_with = "read_seen")]
+    seen: BTreeMap<String, String>,
     #[serde(default)]
     pub last_export: Option<ExportRecord>,
     #[serde(default)]
@@ -320,6 +353,28 @@ pub struct SyncState {
     /// Every `.sync-conflict-` file apply wrote; the ones still in the repo are pending.
     #[serde(default)]
     pub conflicts: Vec<String>,
+    /// The versions behind the conflict copies that are still there.
+    #[serde(default)]
+    beside: Vec<Beside>,
+    /// By file: the versions whose conflict copy the owner removed.
+    #[serde(default)]
+    merged: BTreeMap<String, Vec<MergedVersion>>,
+}
+
+/// Earlier builds kept `seen` as a list without the hlc.
+fn read_seen<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Seen {
+        Timed(BTreeMap<String, String>),
+        Listed(Vec<String>),
+    }
+    Ok(match Seen::deserialize(input)? {
+        Seen::Timed(seen) => seen,
+        Seen::Listed(keys) => keys.into_iter().map(|key| (key, String::new())).collect(),
+    })
 }
 
 impl SyncState {
@@ -356,6 +411,32 @@ impl SyncState {
         {
             self.clock = Clock { wall_ms, counter };
         }
+    }
+
+    fn see(&mut self, key: String, hlc: &str) {
+        let at = self.seen.entry(key).or_default();
+        if hlc_newer(hlc, at) {
+            hlc.clone_into(at);
+        }
+    }
+
+    /// Move the conflict copies that are gone from `there` to the merged versions of their file.
+    /// Returns the files they belonged to.
+    fn settle_conflicts(&mut self, there: &dyn Fn(&str) -> bool) -> BTreeSet<String> {
+        let mut settled = BTreeSet::new();
+        for beside in std::mem::take(&mut self.beside) {
+            if there(&beside.path) {
+                self.beside.push(beside);
+                continue;
+            }
+            let merged = self.merged.entry(beside.key.clone()).or_default();
+            merged.retain(|version| *version != beside.version);
+            merged.push(beside.version);
+            let extra = merged.len().saturating_sub(MAX_MERGED);
+            merged.drain(..extra);
+            settled.insert(beside.key);
+        }
+        settled
     }
 
     fn known(&mut self, kind: RowKind) -> &mut BTreeMap<String, Known> {
@@ -556,11 +637,13 @@ impl RecallBanks {
 
 const RECALL_OFF_GLOBAL: &str = "recall sync is off: global scoping";
 
-/// How one recall row landed: its outcome, whether it changed the bank, and the version (and
-/// whether it is a tombstone) this machine now holds for its id.
+/// How one recall row landed: its outcome, whether it changed the bank, the version its id holds
+/// now, and the version (and whether it is a tombstone) this machine last synced, `None` when the
+/// row was not taken.
 struct RecallLanding {
     name: &'static str,
     changed: bool,
+    holds: Option<String>,
     known: Option<(String, bool)>,
 }
 
@@ -578,17 +661,20 @@ fn apply_recall(banks: &RecallBanks, row: &SyncRow) -> Result<RecallLanding, Str
                 RecallLanding {
                     name: "removed",
                     changed: true,
+                    holds: None,
                     known: Some((row.content_sha256.clone(), true)),
                 }
             }
             (Some(_), _) => RecallLanding {
                 name: "kept-local",
                 changed: false,
+                holds: existing_sha.clone(),
                 known: None,
             },
             (None, _) => RecallLanding {
                 name: "unchanged",
                 changed: false,
+                holds: None,
                 known: Some((row.content_sha256.clone(), true)),
             },
         });
@@ -622,8 +708,28 @@ fn apply_recall(banks: &RecallBanks, row: &SyncRow) -> Result<RecallLanding, Str
     Ok(RecallLanding {
         name,
         changed: name != "unchanged",
+        holds: Some(kept.clone()),
         known: Some((kept, false)),
     })
+}
+
+/// The version `row`'s id holds, and whether `row`'s version is in the banks: as that id, or under
+/// the id `kept-both` moved it to.
+fn recall_holding(banks: &RecallBanks, row: &SyncRow) -> Result<(Option<String>, bool), String> {
+    let holds = banks
+        .find(&row.key)?
+        .map(|(_, record)| record.to_content())
+        .transpose()?
+        .map(|text| sha256_hex(&text));
+    let contains = if row.deleted {
+        holds.is_none()
+    } else {
+        holds.as_deref() == Some(row.content_sha256.as_str())
+            || banks
+                .find(&derived_id(&row.key, &row.content_sha256))?
+                .is_some()
+    };
+    Ok((holds, contains))
 }
 
 /// The id a concurrently edited memory's other version is kept under: `<id>-<first 8 of sha>`.
@@ -655,24 +761,47 @@ pub fn export(
         skipped: Vec::new(),
     };
     let mut current: Vec<(String, Current)> = Vec::new();
-    for file in store.committed_files()? {
-        if !syncable_path(&file.path) {
+    let files = store.committed_files()?;
+    let committed: BTreeSet<&str> = files.iter().map(|file| file.path.as_str()).collect();
+    let settled = state.settle_conflicts(&|path| {
+        committed.contains(path) || store.paths.repo.join(path).exists()
+    });
+    let adopted = crate::adoption::adopted_from(&ctx.root, &store)?;
+    for file in &files {
+        // A file as this machine seeded it is nobody's memory: exported, it would meet the same
+        // file another machine has written in as a conflicting version.
+        if !syncable_path(&file.path)
+            || (!state.files.contains_key(&file.path)
+                && file
+                    .content
+                    .as_deref()
+                    .is_some_and(|text| is_seed(&file.path, text)))
+        {
             continue;
         }
-        let content = match file.content {
+        let content = match &file.content {
             None => Current::Oversize,
-            Some(text) if looks_like_secret(&text) => Current::Secret,
-            Some(text) => Current::Content(text),
+            Some(text) if looks_like_secret(text) => Current::Secret,
+            Some(text) => Current::Content(text.clone()),
         };
-        current.push((file.path, content));
+        current.push((file.path.clone(), content));
     }
     collect_changes(
         &mut state,
         &mut out,
         RowKind::File,
         current,
-        &ctx.machine,
-        &|_| true,
+        &Scan {
+            machine: &ctx.machine,
+            tombstone_ok: &|_| true,
+            settled: &settled,
+            shared_with: &|path| {
+                adopted
+                    .get(path)
+                    .map(|sources| sources.iter().cloned().collect())
+                    .unwrap_or_default()
+            },
+        },
     );
     // A bank that cannot be read is skipped with a notice; its memories are neither exported nor
     // tombstoned, and the file rows still go out.
@@ -720,6 +849,7 @@ pub fn export(
         };
         current.push((id, content));
     }
+    let sharers = bank_sharers(&ctx.root, identity)?;
     // A memory that vanished is a delete only when the bank that held it is still read here: a
     // bank no longer recorded or removed from disk says nothing about its memories.
     let still_read = |id: &str| {
@@ -732,8 +862,18 @@ pub fn export(
         &mut out,
         RowKind::Recall,
         current,
-        &ctx.machine,
-        &still_read,
+        &Scan {
+            machine: &ctx.machine,
+            tombstone_ok: &still_read,
+            settled: &BTreeSet::new(),
+            shared_with: &|id| {
+                owners
+                    .get(id)
+                    .and_then(|bank| sharers.get(bank))
+                    .cloned()
+                    .unwrap_or_default()
+            },
+        },
     );
     state.recall_banks = owners;
     if !out.rows.is_empty() || full {
@@ -748,6 +888,39 @@ pub fn export(
     }
     out.cursor = state.cursor(&ctx.machine);
     Ok(out)
+}
+
+/// The other identities with a store under `root`, by each recall bank they write.
+fn bank_sharers(root: &Path, identity: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut sharers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in identity_names(root)? {
+        let store = MemoryStore::new(root, &name);
+        if name == identity || !store.paths.repo.join(".git").is_dir() {
+            continue;
+        }
+        // An identity that names no bank writes none.
+        for bank in banks_of(&store).unwrap_or_default() {
+            sharers.entry(bank).or_default().push(name.clone());
+        }
+    }
+    Ok(sharers)
+}
+
+/// Whether `text` is what a new store is seeded with at `path`.
+fn is_seed(path: &str, text: &str) -> bool {
+    crate::seeds::default_seed_files()
+        .into_iter()
+        .any(|seed| seed.relative_path == path && seed.content == text)
+}
+
+/// How [`collect_changes`] reads one kind of row.
+struct Scan<'a> {
+    machine: &'a str,
+    /// Whether a row that is gone was deleted.
+    tombstone_ok: &'a dyn Fn(&str) -> bool,
+    /// Rows to export although unchanged: a conflict beside them was settled.
+    settled: &'a BTreeSet<String>,
+    shared_with: &'a dyn Fn(&str) -> Vec<String>,
 }
 
 /// One row as the store holds it now.
@@ -765,9 +938,13 @@ fn collect_changes(
     out: &mut ExportOutput,
     kind: RowKind,
     current: Vec<(String, Current)>,
-    machine: &str,
-    tombstone_ok: &dyn Fn(&str) -> bool,
+    scan: &Scan<'_>,
 ) {
+    let machine = scan.machine;
+    let merged_of = |state: &SyncState, key: &str| match kind {
+        RowKind::File => state.merged.get(key).cloned().unwrap_or_default(),
+        RowKind::Recall => Vec::new(),
+    };
     let present: BTreeSet<String> = current.iter().map(|(key, _)| key.clone()).collect();
     for (key, content) in current {
         let content = match content {
@@ -796,7 +973,7 @@ fn collect_changes(
         let changed = known
             .as_ref()
             .is_none_or(|known| known.deleted || known.sha != sha);
-        if !changed && !out.full {
+        if !changed && !out.full && !scan.settled.contains(&key) {
             continue;
         }
         let hlc = match (&known, changed) {
@@ -806,7 +983,7 @@ fn collect_changes(
         let parent = known
             .filter(|known| changed && !known.deleted)
             .map(|known| known.sha);
-        state.seen.insert(seen_key(kind, &key, &sha, false));
+        state.see(seen_key(kind, &key, &sha, false), &hlc);
         state.known(kind).insert(
             key.clone(),
             Known {
@@ -816,6 +993,8 @@ fn collect_changes(
             },
         );
         out.rows.push(SyncRow {
+            merged: merged_of(state, &key),
+            shared_with: (scan.shared_with)(&key),
             kind,
             key,
             content,
@@ -829,20 +1008,22 @@ fn collect_changes(
     let gone: Vec<(String, Known)> = state
         .known(kind)
         .iter()
-        .filter(|(key, _)| !present.contains(*key) && tombstone_ok(key))
+        .filter(|(key, _)| !present.contains(*key) && (scan.tombstone_ok)(key))
         .map(|(key, known)| (key.clone(), known.clone()))
         .collect();
     for (key, mut known) in gone {
-        if known.deleted && !out.full {
+        if known.deleted && !out.full && !scan.settled.contains(&key) {
             continue;
         }
         if !known.deleted {
             known.deleted = true;
             known.hlc = state.tick(machine);
-            state.seen.insert(seen_key(kind, &key, &known.sha, true));
+            state.see(seen_key(kind, &key, &known.sha, true), &known.hlc);
             state.known(kind).insert(key.clone(), known.clone());
         }
         out.rows.push(SyncRow {
+            merged: merged_of(state, &key),
+            shared_with: (scan.shared_with)(&key),
             kind,
             key,
             content: String::new(),
@@ -867,6 +1048,11 @@ pub struct RowOutcome {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub conflict_path: Option<String>,
+    /// SHA-256 of what this store holds for the key after the row, `null` when it holds nothing.
+    pub holds_sha256: Option<String>,
+    /// Whether what it holds takes the row's version into account: it is that version, was merged
+    /// with it, or came after it. `false`: the version was left out or only kept beside it.
+    pub contains: bool,
 }
 
 /// What `sync-apply` prints.
@@ -1055,7 +1241,8 @@ enum FileAction {
     Write(String, &'static str),
     Remove,
     Conflict,
-    Keep(&'static str),
+    /// Leave the file; whether it takes the row's version into account.
+    Keep(&'static str, bool),
 }
 
 /// How a file row lands on a store whose committed (or already pending) text is `local` and
@@ -1063,18 +1250,18 @@ enum FileAction {
 fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> FileAction {
     if row.deleted {
         return match local {
-            None => FileAction::Keep("unchanged"),
+            None => FileAction::Keep("unchanged", true),
             Some(text) if sha256_hex(text) == row.content_sha256 && on_disk == local => {
                 FileAction::Remove
             }
-            Some(_) => FileAction::Keep("kept-local"),
+            Some(_) => FileAction::Keep("kept-local", false),
         };
     }
     let peer = row.content.as_str();
     // An uncommitted edit belongs to a live session: never overwrite it.
     if on_disk != local {
         return if on_disk == Some(peer) {
-            FileAction::Keep("unchanged")
+            FileAction::Keep("unchanged", true)
         } else {
             FileAction::Conflict
         };
@@ -1083,26 +1270,38 @@ fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> Fil
         return FileAction::Write(peer.to_owned(), "written");
     };
     if local == peer {
-        return FileAction::Keep("unchanged");
+        return FileAction::Keep("unchanged", true);
     }
     if row.parent_sha256.as_deref() == Some(sha256_hex(local).as_str()) {
         return FileAction::Write(peer.to_owned(), "written");
     }
-    let seeded = crate::seeds::default_seed_files()
-        .into_iter()
-        .any(|seed| seed.relative_path == row.key && seed.content == local);
-    if seeded {
+    if is_seed(&row.key, local) {
         return FileAction::Write(peer.to_owned(), "written");
+    }
+    // The seed of another machine carries nothing this file lacks.
+    if is_seed(&row.key, peer) {
+        return FileAction::Keep("kept-local", true);
     }
     if is_union_path(&row.key) {
         let merged = union_text(local, peer);
         return if merged == local {
-            FileAction::Keep("unchanged")
+            FileAction::Keep("unchanged", true)
         } else {
             FileAction::Write(merged, "merged")
         };
     }
     FileAction::Conflict
+}
+
+/// Whether the file text `local` takes the file row `row` into account by itself.
+fn text_contains(row: &SyncRow, local: Option<&str>) -> bool {
+    let Some(local) = local else {
+        return row.deleted;
+    };
+    !row.deleted
+        && (local == row.content
+            || is_seed(&row.key, &row.content)
+            || (is_union_path(&row.key) && union_text(local, &row.content) == local))
 }
 
 /// `mhc memory sync-apply`: apply `rows` (from [`parse_input`]) to `identity` under the writer
@@ -1181,20 +1380,54 @@ fn apply_group(
     let date = chrono::Utc::now().format("%Y%m%d").to_string();
     for row in group {
         state.observe(&row.hlc);
-        let outcome = |name: &str, conflict: Option<String>| RowOutcome {
+        let outcome = |name: &str, holds: Option<String>, contains: bool| RowOutcome {
             kind: row.kind,
             key: row.key.clone(),
             origin_machine: row.origin_machine.clone(),
             outcome: name.to_owned(),
-            conflict_path: conflict,
+            conflict_path: None,
+            holds_sha256: holds,
+            contains,
         };
         let seen_as = seen_key(row.kind, &row.key, &row.content_sha256, row.deleted);
-        if row.origin_machine == ctx.machine {
-            out.outcomes.push(outcome("own-row", None));
-            continue;
+        let local = match row.kind {
+            RowKind::File => match pending.get(&row.key) {
+                Some(text) => text.clone(),
+                None => store.committed_text(&row.key),
+            },
+            RowKind::Recall => None,
+        };
+        if row.kind == RowKind::Recall && recall.is_none() {
+            recall = Some(RecallBanks::open(&ctx.data_dir, store, true));
         }
-        if state.seen.contains(&seen_as) {
-            out.outcomes.push(outcome("already-applied", None));
+        // A version kept beside a file that was deleted since: an edit wins over a delete.
+        let returns = row.kind == RowKind::File
+            && !row.deleted
+            && local.is_none()
+            && state.beside.iter().any(|beside| {
+                beside.key == row.key && beside.version.content_sha256 == row.content_sha256
+            });
+        let replayed = !returns
+            && state
+                .seen
+                .get(&seen_as)
+                .is_some_and(|at| !hlc_newer(&row.hlc, at));
+        let own = row.origin_machine == ctx.machine;
+        if own || replayed {
+            let (holds, contains) = match (row.kind, recall.as_ref()) {
+                (RowKind::File, _) => (
+                    local.as_deref().map(sha256_hex),
+                    text_contains(&row, local.as_deref()),
+                ),
+                (RowKind::Recall, Some(Ok(banks))) => recall_holding(banks, &row)?,
+                (RowKind::Recall, _) => (None, false),
+            };
+            // Merged earlier and not exported since, or deleted since.
+            let synced = state.known(row.kind).get(&row.key).is_some_and(|known| {
+                known.sha == row.content_sha256 && (known.deleted || !row.deleted)
+            });
+            let name = if own { "own-row" } else { "already-applied" };
+            out.outcomes.push(outcome(name, holds, contains || synced));
             continue;
         }
         // An edit wins over a delete: only the deleted version itself, no newer than its
@@ -1206,8 +1439,12 @@ fn apply_group(
                 && !hlc_newer(&row.hlc, &known.hlc)
         });
         if tombstoned {
-            seen.push(seen_as);
-            out.outcomes.push(outcome("tombstoned", None));
+            let holds = match (row.kind, recall.as_ref()) {
+                (RowKind::Recall, Some(Ok(banks))) => recall_holding(banks, &row)?.0,
+                _ => local.as_deref().map(sha256_hex),
+            };
+            seen.push((seen_as, row.hlc.clone()));
+            out.outcomes.push(outcome("tombstoned", holds, true));
             continue;
         }
         let tombstone = |sha: &str| Known {
@@ -1222,10 +1459,6 @@ fn apply_group(
         };
         match row.kind {
             RowKind::File => {
-                let local = match pending.get(&row.key) {
-                    Some(text) => text.clone(),
-                    None => store.committed_text(&row.key),
-                };
                 let on_disk = match pending.get(&row.key) {
                     Some(text) => text.clone(),
                     None => std::fs::read_to_string(store.paths.repo.join(&row.key)).ok(),
@@ -1239,8 +1472,10 @@ fn apply_group(
                     }
                     pending.insert(path.to_owned(), text);
                 };
+                let holds = local.as_deref().map(sha256_hex);
                 match file_action(&row, local.as_deref(), on_disk.as_deref()) {
                     FileAction::Write(text, name) => {
+                        let holds = Some(sha256_hex(&text));
                         stage(&row.key, Some(text));
                         known_updates.push((
                             RowKind::File,
@@ -1248,7 +1483,7 @@ fn apply_group(
                             live(row.content_sha256.clone()),
                         ));
                         applied += 1;
-                        out.outcomes.push(outcome(name, None));
+                        out.outcomes.push(outcome(name, holds, true));
                     }
                     FileAction::Remove => {
                         stage(&row.key, None);
@@ -1258,7 +1493,7 @@ fn apply_group(
                             tombstone(&row.content_sha256),
                         ));
                         applied += 1;
-                        out.outcomes.push(outcome("removed", None));
+                        out.outcomes.push(outcome("removed", None, true));
                     }
                     FileAction::Conflict => {
                         let path = conflict_path(
@@ -1274,6 +1509,16 @@ fn apply_group(
                         if !state.conflicts.contains(&path) {
                             state.conflicts.push(path.clone());
                         }
+                        let beside = Beside {
+                            path: path.clone(),
+                            key: row.key.clone(),
+                            version: MergedVersion {
+                                content_sha256: row.content_sha256.clone(),
+                                hlc: row.hlc.clone(),
+                            },
+                        };
+                        state.beside.retain(|other| other.path != beside.path);
+                        state.beside.push(beside);
                         state.last_conflict = Some(ConflictRecord {
                             at: now_iso(),
                             path: path.clone(),
@@ -1283,9 +1528,18 @@ fn apply_group(
                             "memory sync: {} changed here and on {machine}; kept the local file and wrote theirs to {path}",
                             row.key
                         ));
-                        out.outcomes.push(outcome("conflict", Some(path)));
+                        out.outcomes.push(RowOutcome {
+                            conflict_path: Some(path),
+                            ..outcome("conflict", holds, false)
+                        });
                     }
-                    FileAction::Keep(name) => {
+                    FileAction::Keep(name, contains) => {
+                        // An uncommitted edit may already be the row's text.
+                        let holds = if !row.deleted && on_disk.as_deref() == Some(row.content.as_str()) {
+                            Some(row.content_sha256.clone())
+                        } else {
+                            holds
+                        };
                         if name == "unchanged" {
                             let known = if row.deleted {
                                 tombstone(&row.content_sha256)
@@ -1294,14 +1548,11 @@ fn apply_group(
                             };
                             known_updates.push((RowKind::File, row.key.clone(), known));
                         }
-                        out.outcomes.push(outcome(name, None));
+                        out.outcomes.push(outcome(name, holds, contains));
                     }
                 }
             }
             RowKind::Recall => {
-                if recall.is_none() {
-                    recall = Some(RecallBanks::open(&ctx.data_dir, store, true));
-                }
                 // A recall row that cannot land is refused on its own; the group's file rows
                 // still commit.
                 let result = match recall.as_ref() {
@@ -1322,11 +1573,15 @@ fn apply_group(
                         if landed.changed {
                             applied += 1;
                         }
+                        out.outcomes.push(outcome(
+                            landed.name,
+                            landed.holds,
+                            landed.known.is_some(),
+                        ));
                         if let Some((sha, deleted)) = landed.known {
                             let known = if deleted { tombstone(&sha) } else { live(sha) };
                             known_updates.push((RowKind::Recall, row.key.clone(), known));
                         }
-                        out.outcomes.push(outcome(landed.name, None));
                     }
                     Err(error) => {
                         out.refused
@@ -1336,7 +1591,7 @@ fn apply_group(
                 }
             }
         }
-        seen.push(seen_as);
+        seen.push((seen_as, row.hlc.clone()));
     }
     if !pending.is_empty() {
         let nonce = crate::random_ids::random_id();
@@ -1376,7 +1631,9 @@ fn apply_group(
     for (kind, key, known) in known_updates {
         state.known(kind).insert(key, known);
     }
-    state.seen.extend(seen);
+    for (key, hlc) in seen {
+        state.see(key, &hlc);
+    }
     Ok(())
 }
 
@@ -1414,13 +1671,22 @@ pub struct IdentityEntry {
 #[derive(Clone, Debug, Serialize)]
 pub struct IdentitiesOutput {
     pub machine: String,
+    /// [`SYNC_CONTRACT`].
+    pub sync_contract: u32,
     pub identities: Vec<IdentityEntry>,
+    /// Stores that should sync and cannot.
+    pub skipped: Vec<SkippedIdentity>,
 }
 
-/// `mhc memory sync-identities`: every store under the memory root with a repository whose
-/// `memory.sync.enabled` (per-identity overrides included, default on) is set.
-pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, String> {
-    let agents = ctx.root.join(crate::identity_layout::AGENTS_DIRNAME);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkippedIdentity {
+    pub identity_key: String,
+    pub reason: String,
+}
+
+/// The identity directories under the memory root, sorted.
+fn identity_names(root: &Path) -> Result<Vec<String>, String> {
+    let agents = root.join(crate::identity_layout::AGENTS_DIRNAME);
     let mut names: Vec<String> = match std::fs::read_dir(&agents) {
         Ok(entries) => entries
             .filter_map(Result::ok)
@@ -1431,9 +1697,16 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         Err(error) => return Err(format!("{}: {error}", agents.display())),
     };
     names.sort();
+    Ok(names)
+}
+
+/// `mhc memory sync-identities`: every store under the memory root with a repository whose
+/// `memory.sync.enabled` (per-identity overrides included, default on) is set.
+pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, String> {
     let layout = Banks::new(&ctx.data_dir);
     let mut identities = Vec::new();
-    for name in names {
+    let mut skipped = Vec::new();
+    for name in identity_names(&ctx.root)? {
         let store = MemoryStore::new(&ctx.root, &name);
         if !store.paths.repo.join(".git").is_dir()
             || !EngineConfig::for_identity(view, &name).flag("/sync/enabled", true)
@@ -1442,6 +1715,10 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         }
         let Ok(banks) = banks_of(&store) else {
             crate::engine::warn(&format!("memory sync: skipping invalid identity {name:?}"));
+            skipped.push(SkippedIdentity {
+                identity_key: name,
+                reason: "names no recall bank".into(),
+            });
             continue;
         };
         let Ok(bank_paths) = banks
@@ -1456,11 +1733,23 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
             crate::engine::warn(&format!(
                 "memory sync: skipping identity {name:?} with invalid bank path"
             ));
+            skipped.push(SkippedIdentity {
+                identity_key: name,
+                reason: "invalid recall bank path".into(),
+            });
             continue;
         };
+        let head = store.head();
+        if head.is_none() {
+            skipped.push(SkippedIdentity {
+                identity_key: name,
+                reason: "its repository has no readable commit".into(),
+            });
+            continue;
+        }
         identities.push(IdentityEntry {
             repo: store.paths.repo.to_string_lossy().into_owned(),
-            head: store.head(),
+            head,
             banks,
             bank_paths,
             identity_key: name,
@@ -1468,7 +1757,9 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
     }
     Ok(IdentitiesOutput {
         machine: ctx.machine.clone(),
+        sync_contract: SYNC_CONTRACT,
         identities,
+        skipped,
     })
 }
 
