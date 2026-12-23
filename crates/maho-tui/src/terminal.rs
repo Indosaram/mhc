@@ -877,6 +877,8 @@ pub struct ProcessTerminal {
     started: bool,
     /// The renderer's last screen switch was into the alternate screen.
     alt_screen_open: bool,
+    /// `start` switched the console output mode and code page, and they are not back yet.
+    console_output_changed: bool,
     was_raw: bool,
     tmux_exec_file: Option<TmuxExecFile>,
     on_external_stdout_write: Option<ExternalStdoutHandler>,
@@ -941,6 +943,7 @@ impl ProcessTerminal {
             native_platform: options.native_platform,
             started: false,
             alt_screen_open: false,
+            console_output_changed: false,
             was_raw: false,
             tmux_exec_file: options.tmux_exec_file,
             on_external_stdout_write: options.on_external_stdout_write,
@@ -1353,11 +1356,29 @@ impl ProcessTerminal {
 
     /// A Windows console starts in the OEM code page with VT processing off, so every escape the
     /// renderer writes would be printed literally and non-ASCII text would be mojibake. Enable
-    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write; [`Self::stop`]
-    /// restores the previous state.
-    fn enable_windows_vt_output(&self) {
+    /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write;
+    /// [`Self::restore_windows_console_output`] puts the previous state back.
+    fn enable_windows_vt_output(&mut self) {
+        // Still on after a stop that left the alternate screen open: enabling again would save the
+        // TUI's own state as the one to restore.
+        if self.console_output_changed {
+            return;
+        }
         if let Some(helper) = self.console_helper() {
             let _ = helper.enable_virtual_terminal_output();
+            self.console_output_changed = true;
+        }
+    }
+
+    /// Waits until the terminal is stopped and the alternate screen is closed. The renderer closes
+    /// that screen after `stop`, and without VT processing the console would print the sequence.
+    fn restore_windows_console_output(&mut self) {
+        if self.started || self.alt_screen_open || !self.console_output_changed {
+            return;
+        }
+        self.console_output_changed = false;
+        if let Some(helper) = self.console_helper() {
+            helper.restore_console_output();
         }
     }
 
@@ -1404,10 +1425,10 @@ impl ProcessTerminal {
         if let Some(helper) = self.console_helper() {
             // After raw mode: both are bits of the same input mode.
             helper.restore_console_input();
-            helper.restore_console_output();
         }
         self.schedule_stdin_error_handler_cleanup();
         self.started = false;
+        self.restore_windows_console_output();
         match restored {
             Err(error) if !is_dead_terminal_error(&error) => Err(error),
             _ => Ok(()),
@@ -1683,6 +1704,7 @@ impl Terminal for ProcessTerminal {
         self.raw_write(data);
         if let Some(at) = data.rfind(ALT_SCREEN_SWITCH) {
             self.alt_screen_open = data[at..].starts_with(ENTER_ALT_SCREEN);
+            self.restore_windows_console_output();
         }
         if !self.write_log_path.is_empty()
             && let Ok(mut file) = std::fs::OpenOptions::new()
