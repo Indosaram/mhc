@@ -299,6 +299,14 @@ struct Entry {
     exited_at: Option<f64>,
     detached: SharedDetached,
 }
+impl Entry {
+    /// The command still runs: it is not reported as exited, and the next stop tries again.
+    fn kill_refused(&mut self) {
+        self.stop_requested = false;
+        self.force_killed = false;
+        self.stopping = true;
+    }
+}
 pub struct TerminalManager {
     entries: BTreeMap<String, Entry>,
     monitor_ids: BTreeMap<String, String>,
@@ -774,7 +782,7 @@ impl TerminalManager {
                     Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
                     Err(error) => {
                         first_error.get_or_insert(error);
-                        entry.runtime.settle_cancelled();
+                        entry.kill_refused();
                     }
                 },
             }
@@ -855,7 +863,7 @@ impl TerminalManager {
                 Ok(()) => pending.push((id.clone(), entry.runtime.subscribe_exit())),
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    entry.runtime.settle_cancelled();
+                    entry.kill_refused();
                 }
             }
         }
@@ -1651,6 +1659,20 @@ mod tests {
         assert_eq!(capped.stop, Duration::from_millis(2_147_483_647));
         assert_eq!(capped.forced, Duration::from_millis(2_147_483_647));
         assert_eq!(capped.detached, Duration::from_millis(250));
+    }
+    #[tokio::test]
+    async fn a_refused_kill_is_reported_again_until_it_works() -> Result<(), ManagerError> {
+        let mut manager = TerminalManager::new(1);
+        let id = manager.create("read", crate::shared::test_sh_options("read value"))?;
+        manager.get(&id).expect("session").refuse_signals = true;
+        for _ in 0..2 {
+            assert!(manager.stop(&id).is_err());
+            assert!(!manager.get(&id).expect("session").exited()?);
+        }
+        manager.get(&id).expect("session").refuse_signals = false;
+        assert!(manager.stop(&id)?);
+        assert!(manager.get(&id).expect("session").exited()?);
+        Ok(())
     }
     /// registry.test.ts "keeps a stopped-but-live session in stopping state until exit is observed".
     #[tokio::test]

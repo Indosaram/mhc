@@ -33,8 +33,9 @@ impl Drop for ForegroundSessionGuard {
         {
             if let Err(error) = runtime.kill() {
                 maho_ext_api::diagnostic(&format!("terminal foreground cleanup failed: {error}"));
+            } else {
+                runtime.settle_cancelled();
             }
-            runtime.settle_cancelled();
         }
     }
 }
@@ -571,8 +572,9 @@ pub async fn execute_configured_bash_with_context(
     {
         if let Err(error) = runtime.kill() {
             maho_ext_api::diagnostic(&format!("terminal abort cleanup failed: {error}"));
+        } else {
+            runtime.settle_cancelled();
         }
-        runtime.settle_cancelled();
     }
     let mut manager = manager
         .lock()

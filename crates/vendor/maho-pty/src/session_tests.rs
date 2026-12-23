@@ -711,7 +711,8 @@ fn a_detached_process_does_not_keep_the_session() {
 
     assert_eq!(exit.exit_code, Some(0));
     assert!(!exit.cancelled);
-    assert!(session.terminal_held());
+    // macOS takes the terminal from every process when the session leader exits.
+    assert_eq!(session.terminal_held(), !cfg!(target_os = "macos"));
     assert_eq!(ended.try_recv(), Err(mpsc::TryRecvError::Empty));
     // SAFETY: kill takes plain integers; the FIFO shows that the holder still runs.
     assert_eq!(unsafe { libc::kill(holder, libc::SIGKILL) }, 0);

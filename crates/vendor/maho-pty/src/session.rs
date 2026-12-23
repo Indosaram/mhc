@@ -363,11 +363,13 @@ impl PtySession {
     pub fn kill(&mut self) -> PtyResult<()> {
         self.shared.cancelled.store(true, Ordering::SeqCst);
         let result = self.shared.tree.signal(PtySignal::Kill);
-        self.timeout = None;
-        match result {
-            Err(PtyError::Closed) => Ok(()),
-            result => result,
+        if matches!(result, Ok(()) | Err(PtyError::Closed)) {
+            self.timeout = None;
+            return Ok(());
         }
+        // Still running, so the deadline stays in force.
+        self.shared.cancelled.store(false, Ordering::SeqCst);
+        result
     }
 
     pub fn wait(&mut self) -> PtyResult<PtyExit> {

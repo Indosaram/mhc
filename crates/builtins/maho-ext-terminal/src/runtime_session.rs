@@ -445,6 +445,8 @@ pub struct TerminalRuntimeSession {
     argv: Vec<String>,
     session: TerminalSessionBackend,
     kill_requested: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) refuse_signals: bool,
     output: Arc<Mutex<OutputState>>,
     exit: ExitState,
     exit_thread: Option<std::thread::JoinHandle<()>>,
@@ -580,6 +582,8 @@ impl TerminalRuntimeSession {
             argv,
             session,
             kill_requested,
+            #[cfg(test)]
+            refuse_signals: false,
             output,
             exit,
             exit_thread: Some(exit_thread),
@@ -838,6 +842,10 @@ impl TerminalRuntimeSession {
         self.signal("SIGKILL")
     }
     fn signal(&mut self, signal: &str) -> Result<(), RuntimeError> {
+        #[cfg(test)]
+        if self.refuse_signals {
+            return Err(PtyError::Failed("refused".to_owned()).into());
+        }
         self.kill_requested.store(true, Ordering::SeqCst);
         let result = match &mut self.session {
             TerminalSessionBackend::Native(session) if signal == "SIGKILL" => session.kill(),
