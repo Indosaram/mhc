@@ -1546,6 +1546,20 @@ mod tests {
         assert_eq!(identity_for(&unset, &main), identity_for(&git_view, &main));
     }
 
+    /// Ferryx derives the same identity for other harnesses and pins the same pair
+    /// (`agent_memory_project.rs`). A change here splits their memory from mhc's.
+    #[test]
+    fn a_remote_identity_is_the_one_other_programs_expect() {
+        let dir = tempfile::tempdir().expect("dir");
+        git(dir.path(), &["init", "-q"]);
+        let origin = "git@github.com:Indosaram/ferryx.git";
+        git(dir.path(), &["remote", "add", "origin", origin]);
+        assert_eq!(
+            derive_remote_identity(dir.path(), &FsLayoutProbe).as_deref(),
+            Some("ferryx-787dc34f")
+        );
+    }
+
     #[test]
     fn remote_identity_joins_every_checkout_of_one_origin() {
         let dir = tempfile::tempdir().expect("dir");
