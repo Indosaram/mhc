@@ -336,24 +336,28 @@ pub fn import_native_credential(
         },
     )
 }
-pub fn local_auth_path(
+/// Where cursor-agent keeps its file-store credential on `os` (a `std::env::consts::OS` name) when
+/// it runs with `environment` and `home`.
+pub fn cursor_auth_path(
+    os: &str,
     environment: &std::collections::BTreeMap<String, String>,
     home: &std::path::Path,
-) -> Option<std::path::PathBuf> {
-    match std::env::consts::OS {
-        "macos" => Some(home.join(".cursor/auth.json")),
-        "linux" => Some(
-            environment
-                .get("XDG_CONFIG_HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"))
-                .join("cursor/auth.json"),
-        ),
-        "windows" => environment
-            .get("APPDATA")
-            .map(|path| std::path::Path::new(path).join("Cursor/auth.json")),
-        _ => None,
-    }
+) -> std::path::PathBuf {
+    let directory = |name: &str| {
+        crate::environment::lookup(environment, name, os == "windows")
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let config = match os {
+        "macos" => home.join(".cursor"),
+        "windows" => directory("APPDATA")
+            .unwrap_or_else(|| crate::environment::roaming_app_data(home))
+            .join("Cursor"),
+        _ => directory("XDG_CONFIG_HOME")
+            .unwrap_or_else(|| home.join(".config"))
+            .join("cursor"),
+    };
+    config.join("auth.json")
 }
 pub async fn read_local_credential(
     environment: &std::collections::BTreeMap<String, String>,
@@ -393,13 +397,11 @@ pub async fn read_local_credential(
             ));
         }
     }
-    let parsed = match local_auth_path(environment, home) {
-        Some(path) => tokio::fs::read(path)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok()),
-        None => None,
-    };
+    let path = cursor_auth_path(std::env::consts::OS, environment, home);
+    let parsed = tokio::fs::read(path)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
     if let Some(parsed) = parsed
         && let (Some(access), Some(refresh)) = (
             parsed["accessToken"]
@@ -466,6 +468,41 @@ mod tests {
 
         assert!(result.is_err());
     }
+    #[test]
+    fn auth_path_follows_cursor_agent_on_each_system() {
+        let home = std::path::Path::new("home");
+        let none = std::collections::BTreeMap::new();
+        let roaming = home.join("AppData").join("Roaming");
+        for (os, expected) in [
+            ("macos", home.join(".cursor").join("auth.json")),
+            (
+                "linux",
+                home.join(".config").join("cursor").join("auth.json"),
+            ),
+            ("windows", roaming.join("Cursor").join("auth.json")),
+        ] {
+            assert_eq!(cursor_auth_path(os, &none, home), expected, "{os}");
+        }
+        let moved = std::collections::BTreeMap::from([
+            ("XDG_CONFIG_HOME".into(), "xdg".into()),
+            ("AppData".into(), "roaming".into()),
+        ]);
+        for (os, expected) in [
+            ("macos", home.join(".cursor").join("auth.json")),
+            (
+                "linux",
+                std::path::Path::new("xdg").join("cursor").join("auth.json"),
+            ),
+            (
+                "windows",
+                std::path::Path::new("roaming")
+                    .join("Cursor")
+                    .join("auth.json"),
+            ),
+        ] {
+            assert_eq!(cursor_auth_path(os, &moved, home), expected, "{os}");
+        }
+    }
     #[tokio::test]
     async fn local_file_import_reads_flat_tokens_and_uses_one_hour_expiry() {
         let directory = tempfile::tempdir().expect("home");
@@ -487,7 +524,7 @@ mod tests {
                     .into_owned(),
             ),
         ]);
-        let path = local_auth_path(&environment, directory.path()).expect("supported platform");
+        let path = cursor_auth_path(std::env::consts::OS, &environment, directory.path());
         std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
         std::fs::write(
             &path,

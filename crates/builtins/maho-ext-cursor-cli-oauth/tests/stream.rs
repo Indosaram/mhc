@@ -31,7 +31,7 @@ async fn held_process_allows_status_and_other_session_but_orders_same_session() 
     .expect("address file");
     std::fs::write(&executable,r#"#!/usr/bin/python3
 import json,socket,sys
-prompt=sys.argv[sys.argv.index('-p')+1]
+prompt=sys.stdin.read()
 if prompt=='A2':
  assert sys.argv[sys.argv.index('--resume')+1]=='chat-A'
 chat='chat-'+prompt

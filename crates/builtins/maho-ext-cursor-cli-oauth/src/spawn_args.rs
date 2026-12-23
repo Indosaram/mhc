@@ -7,6 +7,7 @@ pub enum ExecutionMode {
 
 #[derive(Default)]
 pub struct CursorCliArgsInput<'a> {
+    /// Sent on stdin, never as an argument: Windows limits a whole command line to 32767 characters.
     pub prompt: &'a str,
     pub model: Option<&'a str>,
     pub resume_chat_id: Option<&'a str>,
@@ -19,7 +20,6 @@ pub struct CursorCliArgsInput<'a> {
 pub fn build_cursor_cli_args(input: CursorCliArgsInput<'_>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
-        input.prompt,
         "--output-format",
         "stream-json",
         "--stream-partial-output",
@@ -48,10 +48,9 @@ pub fn build_cursor_cli_args(input: CursorCliArgsInput<'_>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn expected(prompt: &str, suffix: &[&str]) -> Vec<String> {
+    fn expected(suffix: &[&str]) -> Vec<String> {
         [
             "-p",
-            prompt,
             "--output-format",
             "stream-json",
             "--stream-partial-output",
@@ -71,7 +70,7 @@ mod tests {
                 force: true,
                 ..Default::default()
             }),
-            expected("Implement", &["--model", "cursor-large", "--force"])
+            expected(&["--model", "cursor-large", "--force"])
         );
     }
     #[test]
@@ -84,10 +83,7 @@ mod tests {
                 force: true,
                 ..Default::default()
             }),
-            expected(
-                "Continue",
-                &["--model", "cursor-small", "--resume", "chat-123", "--force"]
-            )
+            expected(&["--model", "cursor-small", "--resume", "chat-123", "--force"])
         );
     }
     #[test]
@@ -99,7 +95,7 @@ mod tests {
                 execution_mode: ExecutionMode::Plan,
                 ..Default::default()
             }),
-            expected("Plan", &["--force", "--mode", "plan"])
+            expected(&["--force", "--mode", "plan"])
         );
     }
     #[test]
@@ -109,7 +105,7 @@ mod tests {
                 prompt: "Ask",
                 ..Default::default()
             }),
-            expected("Ask", &[])
+            expected(&[])
         );
     }
     #[test]
@@ -123,35 +119,32 @@ mod tests {
                 execution_mode: ExecutionMode::Plan,
                 sandbox_mode: Some("workspace-write")
             }),
-            expected(
-                "Run",
-                &[
-                    "--model",
-                    "cursor-large",
-                    "--resume",
-                    "chat-456",
-                    "--force",
-                    "--mode",
-                    "plan",
-                    "--sandbox",
-                    "workspace-write"
-                ]
-            )
+            expected(&[
+                "--model",
+                "cursor-large",
+                "--resume",
+                "chat-456",
+                "--force",
+                "--mode",
+                "plan",
+                "--sandbox",
+                "workspace-write"
+            ])
         );
     }
     #[test]
-    fn shell_text_stays_one_argument() {
+    fn shell_text_stays_out_of_the_arguments() {
         let prompt = "Review; echo $(whoami) --force --resume stolen-chat";
         assert_eq!(
             build_cursor_cli_args(CursorCliArgsInput {
                 prompt,
                 ..Default::default()
             }),
-            expected(prompt, &[])
+            expected(&[])
         );
     }
     #[test]
-    fn adversarial_prompts_preserved() {
+    fn adversarial_prompts_stay_out_of_the_arguments() {
         for prompt in [
             "",
             "line one\nline two",
@@ -163,7 +156,7 @@ mod tests {
                     prompt,
                     ..Default::default()
                 }),
-                expected(prompt, &[])
+                expected(&[])
             );
         }
     }
@@ -191,7 +184,7 @@ mod tests {
                 sandbox_mode: Some(""),
                 ..Default::default()
             }),
-            expected("", &[])
+            expected(&[])
         );
     }
 }

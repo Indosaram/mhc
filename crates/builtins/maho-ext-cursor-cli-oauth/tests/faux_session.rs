@@ -423,7 +423,12 @@ async fn native_startup_probes_account_home_and_replaces_offline_catalog() {
     use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().expect("dir");
     let executable = directory.path().join("cursor-agent");
-    std::fs::write(&executable,"#!/bin/sh\n[ \"$1\" = models ] || exit 9\n[ -f \"$HOME/.cursor/auth.json\" ] || exit 8\nprintf 'model-a - Model A\\n'\n").expect("script");
+    let auth_file = if cfg!(target_os = "macos") {
+        ".cursor/auth.json"
+    } else {
+        ".config/cursor/auth.json"
+    };
+    std::fs::write(&executable,format!("#!/bin/sh\n[ \"$1\" = models ] || exit 9\n[ -f \"$HOME/{auth_file}\" ] || exit 8\nprintf 'model-a - Model A\\n'\n")).expect("script");
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
         .expect("permissions");
     let store = Arc::new(InMemoryCredentialStore::new());

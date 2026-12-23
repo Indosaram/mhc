@@ -35,17 +35,11 @@ pub async fn run_models_probe(
     environment: &BTreeMap<String, String>,
 ) -> Result<(), ModelProbeError> {
     let output = std::fs::File::create(stdout_path).map_err(ModelProbeError::Io)?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut child = crate::executable::cursor_agent_command(executable, home, environment)
         .arg("models")
-        .env_clear()
-        .envs(crate::environment::cursor_agent_environment(
-            home,
-            environment,
-        ))
         .stdin(std::process::Stdio::null())
         .stdout(output)
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .map_err(ModelProbeError::Io)?;
     match tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await {
