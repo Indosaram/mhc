@@ -2288,7 +2288,7 @@ mod tests {
             cli::{parse_permission_flag, parse_permission_preset_flag},
             config::{DEFAULT_PERMISSION_PRESET, rules_for_preset},
             events::PermissionEventEmitter,
-            parsers::create_builtin_parser_registry_in,
+            parsers::{ShellKind, create_builtin_parser_registry_in},
             service::{DecisionOptions, PermissionService},
             types::Action,
         };
@@ -2298,7 +2298,8 @@ mod tests {
         let rules = worktree_permission_rules(&worktree, &conversations).expect("rules");
         let root = worktree.canonicalize().expect("canonical");
         let home = dir.path().join("home");
-        let registry = create_builtin_parser_registry_in(&dir.path().join("agent"));
+        let registry =
+            create_builtin_parser_registry_in(&dir.path().join("agent"), ShellKind::Bash);
         // What a child resolves from its command line: the default preset, then
         // `--permission-preset`, then `--permission` (no settings file adds rules here).
         let resolve = |argv: &[String]| {
@@ -2323,6 +2324,7 @@ mod tests {
                 let options = DecisionOptions {
                     rule_aliases: request.rule_aliases.clone(),
                     original_paths: request.original_paths.clone(),
+                    executed: request.executed.clone(),
                 };
                 for pattern in &request.patterns {
                     let decision = service.decide(&request.permission, pattern, &options);

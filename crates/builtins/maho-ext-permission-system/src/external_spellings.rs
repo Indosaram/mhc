@@ -2,7 +2,7 @@
 
 use crate::{
     external_pattern::{
-        canonical_path_case_with, is_absolute, join_sep, root_of, same_lexical_path,
+        canonical_path_case_with, is_absolute, join_sep, native_path, root_of, same_lexical_path,
     },
     types::{Action, Rule},
 };
@@ -32,8 +32,9 @@ const MAX_SPELLINGS: usize = 16;
 const MAX_HOPS: usize = 40;
 
 fn absolute(value: &str) -> String {
-    if is_absolute(value) {
-        return value.to_owned();
+    let value = native_path(value);
+    if is_absolute(&value) {
+        return value.into_owned();
     }
     let cwd = std::env::current_dir()
         .map(|cwd| cwd.to_string_lossy().into_owned())
@@ -176,9 +177,7 @@ pub fn decide_external_paths(
                         if !add(&mut spellings, intermediate, &resolved) {
                             return Ok(false);
                         }
-                        std::fs::read_link(&candidate)?
-                            .to_string_lossy()
-                            .into_owned()
+                        native_path(&std::fs::read_link(&candidate)?.to_string_lossy()).into_owned()
                     }
                     Err(error) if crate::external_pattern::is_missing(&error) => {
                         // No links can be followed inside a missing tail.

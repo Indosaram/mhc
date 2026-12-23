@@ -48,6 +48,18 @@ fn loop_stops() {
     symlink("a", root.path().join("b")).expect("link");
     assert!(!is_external_path("a/file.txt", root.path(), root.path()));
 }
+/// The tools split a Unix path only at `/`, so `a\b\c` is one folder name and three `..` leave the project.
+#[test]
+fn a_backslash_does_not_hide_a_path_that_leaves_the_project() {
+    let root = tempfile::tempdir().expect("dir");
+    let cwd = root.path().join("outer/project");
+    std::fs::create_dir_all(&cwd).expect("mkdir");
+    assert!(is_external_path(
+        r"a\b\c/../../../secret.txt",
+        &cwd,
+        root.path()
+    ));
+}
 #[test]
 fn shell_paths() {
     assert_eq!(

@@ -1,7 +1,7 @@
 use maho_ext_permission_system::{
     events::PermissionEventEmitter,
     external_dir::resolve_without_open,
-    parsers::create_builtin_parser_registry,
+    parsers::{ShellKind, create_builtin_parser_registry, create_builtin_parser_registry_in},
     service::{DecisionOptions, PermissionService},
     types::{Action, Rule},
 };
@@ -231,8 +231,7 @@ fn quoted_read_path_is_classified_as_the_file_the_read_tool_opens() {
 
     let agent = tempfile::tempdir().expect("agent");
     std::fs::write(agent.path().join("auth.json"), "{}").expect("auth");
-    let registry =
-        maho_ext_permission_system::parsers::create_builtin_parser_registry_in(agent.path());
+    let registry = create_builtin_parser_registry_in(agent.path(), ShellKind::Bash);
     let quoted = format!("'{}'", agent.path().join("auth.json").display());
     let requests = registry.parse("read", &json!({ "path": quoted }), (project.path(), home));
     assert!(
@@ -332,6 +331,7 @@ fn external_action(rule: String, path: &str, cwd: &Path) -> Action {
             &DecisionOptions {
                 rule_aliases: external.rule_aliases,
                 original_paths: external.original_paths,
+                ..DecisionOptions::default()
             },
         )
         .action
@@ -381,7 +381,7 @@ fn a_credential_file_is_protected_in_every_spelling_the_tool_opens() {
     std::fs::create_dir(&agent).expect("agent");
     let auth = agent.join("auth.json");
     std::fs::write(&auth, "{}").expect("auth");
-    let registry = maho_ext_permission_system::parsers::create_builtin_parser_registry_in(&agent);
+    let registry = create_builtin_parser_registry_in(&agent, ShellKind::Bash);
     for path in [auth.display().to_string(), format!("@{}", auth.display())] {
         for tool in ["write", "edit", "grep"] {
             let requests = registry.parse(
@@ -397,4 +397,105 @@ fn a_credential_file_is_protected_in_every_spelling_the_tool_opens() {
             );
         }
     }
+}
+
+#[test]
+fn a_denied_external_folder_stays_denied_in_the_case_its_volume_ignores() {
+    let root = tempfile::tempdir().expect("root");
+    let project = root.path().join("project");
+    std::fs::create_dir(&project).expect("project");
+    let real = resolve_without_open(root.path());
+    std::fs::create_dir(real.join("denied")).expect("denied");
+    let expected = if real.join("DENIED").exists() {
+        Action::Deny
+    } else {
+        Action::Allow
+    };
+    assert_eq!(
+        external_action(
+            format!("{}/denied/*", real.display()),
+            "../DENIED/f.txt",
+            &project
+        ),
+        expected
+    );
+    assert_eq!(
+        external_action(
+            format!("{}/denied/*", real.display()),
+            "../denied/f.txt",
+            &project
+        ),
+        Action::Deny
+    );
+}
+
+/// The decision a remembered `echo` approval gives a command that runs in `shell`.
+fn remembered_echo(command: &str, shell: ShellKind) -> Action {
+    let rule = |pattern: &str, action| Rule {
+        permission: "bash".into(),
+        pattern: pattern.into(),
+        action,
+    };
+    let service = PermissionService::new(
+        vec![rule("*", Action::Ask), rule("rmdir *", Action::Deny)],
+        vec![rule("echo", Action::Allow), rule("echo *", Action::Allow)],
+        PermissionEventEmitter::default(),
+    );
+    let project = Path::new("/workspace/project");
+    let requests = create_builtin_parser_registry_in(Path::new("/agent"), shell).parse(
+        "bash",
+        &json!({ "command": command }),
+        (project, Path::new("/home/user")),
+    );
+    let mut action = Action::Allow;
+    for request in requests
+        .iter()
+        .filter(|request| request.permission == "bash")
+    {
+        for pattern in &request.patterns {
+            match service
+                .decide("bash", pattern, &DecisionOptions::default())
+                .action
+            {
+                Action::Deny => return Action::Deny,
+                Action::Ask if !request.auto_approve_ask => action = Action::Ask,
+                Action::Ask | Action::Allow => {}
+            }
+        }
+    }
+    action
+}
+
+#[test]
+fn a_command_of_another_shell_is_not_approved_by_a_bash_reading() {
+    for shell in [ShellKind::Bash, ShellKind::Sh] {
+        assert_eq!(remembered_echo("echo hi", shell), Action::Allow);
+        assert_eq!(remembered_echo("echo '& del x &'", shell), Action::Allow);
+    }
+    for shell in [ShellKind::Cmd, ShellKind::Powershell] {
+        assert_eq!(remembered_echo("echo '& del x &'", shell), Action::Ask);
+        assert_eq!(remembered_echo("echo hi", shell), Action::Ask);
+        assert_eq!(remembered_echo("echo '& rmdir x &'", shell), Action::Deny);
+    }
+}
+
+/// Git Bash opens `/tmp/x` below `%TEMP%`; cmd.exe opens `\tmp\x`.
+#[cfg(windows)]
+#[test]
+fn a_bash_command_path_is_checked_where_the_shell_opens_it() {
+    let external = |shell| {
+        create_builtin_parser_registry_in(Path::new(r"C:\agent"), shell)
+            .parse(
+                "bash",
+                &json!({"command": "cat /tmp/mhc-spelling-x"}),
+                (Path::new(r"C:\mhc-project"), Path::new(r"C:\Users\u")),
+            )
+            .into_iter()
+            .find(|request| request.permission == "external_directory")
+            .expect("external request")
+            .patterns
+    };
+    let native = resolve_without_open(&std::env::temp_dir().join("mhc-spelling-x"));
+    assert_eq!(external(ShellKind::Bash), [native.to_string_lossy()]);
+    assert_ne!(external(ShellKind::Cmd), [native.to_string_lossy()]);
 }

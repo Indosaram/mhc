@@ -38,12 +38,16 @@ pub fn preset_within(preset: PermissionPresetName, bound: PermissionPresetName) 
     presets_within(bound).contains(&preset)
 }
 pub fn expand(path: &str, home: &str) -> String {
+    expand_on(path, home, cfg!(windows))
+}
+/// [`expand`] with the platform named: only Windows reads `~\` as the home directory.
+pub fn expand_on(path: &str, home: &str, windows: bool) -> String {
     if path == "~" {
         return home.into();
     }
     if let Some(suffix) = path
         .strip_prefix('~')
-        .filter(|suffix| suffix.starts_with('/'))
+        .filter(|suffix| suffix.starts_with('/') || (windows && suffix.starts_with('\\')))
     {
         return format!("{home}{suffix}");
     }

@@ -4,7 +4,7 @@
 //! senpi captures it asynchronously and keys loaded entries to it through a WeakMap; here `fstat` is
 //! synchronous, so a loader returns the identity next to its entries instead.
 
-use std::fs::File;
+use std::{fs::File, io, path::Path};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -78,8 +78,18 @@ fn identity_of(file: &File, path: &str) -> Option<FileIdentity> {
 /// plus the file index. `std::fs::Metadata` does not expose them on stable, so the descriptor is
 /// queried directly; the identity must stay tied to the handle this process opened.
 #[cfg(windows)]
-#[allow(unsafe_code)]
 fn identity_of(file: &File, path: &str) -> Option<FileIdentity> {
+    let (dev, ino) = handle_identity(file).ok()?;
+    Some(FileIdentity {
+        path: path.to_owned(),
+        dev: dev.to_string(),
+        ino: ino.to_string(),
+    })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn handle_identity(file: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -91,14 +101,54 @@ fn identity_of(file: &File, path: &str) -> Option<FileIdentity> {
     // out-pointer to one BY_HANDLE_FILE_INFORMATION.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
     if ok == 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    Some(FileIdentity {
-        path: path.to_owned(),
-        dev: info.dwVolumeSerialNumber.to_string(),
-        ino: index.to_string(),
-    })
+    Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// The volume and the file number behind `path`, a file or a directory, without reading it. `follow` says whether a
+/// final link stands for its target.
+#[cfg(unix)]
+pub fn path_identity(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    }?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// The volume and the file number behind `path`, a file or a directory, without reading it. `follow` says whether a
+/// final link stands for its target.
+#[cfg(windows)]
+pub fn path_identity(path: &Path, follow: bool) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+
+    let link = if follow {
+        0
+    } else {
+        FILE_FLAG_OPEN_REPARSE_POINT
+    };
+    // No access right is asked for, so a file nobody may read, or one that is open elsewhere, still answers.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | link)
+        .open(path)?;
+    match handle_identity(&file)? {
+        // Some network volumes number no file: every path there would look like the same one.
+        (_, 0) => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        identity => Ok(identity),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn path_identity(_path: &Path, _follow: bool) -> io::Result<(u64, u64)> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -132,5 +182,22 @@ mod tests {
         assert!(!same_file(&reopened, &first));
         let second = capture_file_identity(&reopened, &path_text).expect("identity");
         assert!(same_file(&reopened, &second));
+    }
+
+    #[test]
+    fn a_path_identity_is_the_same_for_every_name_of_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (file, link) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&file, "a").expect("write");
+        std::fs::hard_link(&file, &link).expect("hard link");
+        let identity = |path: &Path| path_identity(path, true).expect("identity");
+        assert_eq!(identity(&file), identity(&link));
+        assert_ne!(identity(&file), identity(dir.path()));
+        assert_eq!(
+            path_identity(&dir.path().join("missing"), true)
+                .expect_err("missing")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }

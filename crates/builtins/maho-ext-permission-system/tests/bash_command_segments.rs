@@ -61,7 +61,7 @@ async fn decide(
             request,
             AskOptions {
                 auto_approve_ask: parsed.auto_approve_ask,
-                rule_aliases: None,
+                ..AskOptions::default()
             },
         );
         let pending = service.list();

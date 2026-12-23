@@ -214,14 +214,15 @@ fn upstream_direct_parser_cases() {
         ),
     ];
     for (name, input, expected) in cases {
-        assert_eq!(
-            registry.parse(
-                name,
-                &input,
-                (Path::new("/Users/me/project"), Path::new("/Users/me"))
-            ),
-            expected,
-            "{name}: {input}"
+        let mut requests = registry.parse(
+            name,
+            &input,
+            (Path::new("/Users/me/project"), Path::new("/Users/me")),
         );
+        // tests/path_rules.rs covers the opened paths.
+        for request in &mut requests {
+            request.executed = None;
+        }
+        assert_eq!(requests, expected, "{name}: {input}");
     }
 }

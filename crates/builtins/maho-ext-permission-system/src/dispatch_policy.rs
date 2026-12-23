@@ -49,6 +49,7 @@ pub fn decide_dispatch_policy(
             let options = DecisionOptions {
                 rule_aliases: permission.rule_aliases.clone(),
                 original_paths: permission.original_paths.clone(),
+                executed: permission.executed.clone(),
             };
             let rules: Vec<Value> = permission
                 .patterns
