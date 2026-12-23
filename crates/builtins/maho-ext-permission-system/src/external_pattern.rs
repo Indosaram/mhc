@@ -251,6 +251,12 @@ impl ExternalPathMatcher<'_> {
     /// remembered scopes and missing descendants. Lexical matching keeps ancestry and
     /// canonicalizes case through directory entries; resolved matching follows literal prefixes.
     pub fn matches(&self, value: &str, pattern: &str) -> bool {
+        // The tools open `/tmp/x` and `/c/x` as native Windows paths, so a rule in that spelling names the same place.
+        let native = maho_tools::path_utils::native_shell_path(pattern);
+        if native != pattern && wildcard::matches(value, &native) {
+            return true;
+        }
+        let pattern: &str = &native;
         if !is_absolute(value) || !is_absolute(pattern) {
             return false;
         }
