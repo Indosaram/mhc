@@ -5,6 +5,7 @@ use crate::limits;
 use crate::rpc::{Connection, RequestError};
 use crate::servers::EXT_TO_LANG;
 use crate::types::Diagnostic;
+use maho_support::spawn_program;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -97,6 +98,89 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A server process together with every process it starts. An npm-installed server runs behind a
+/// wrapper (`cmd.exe` on Windows, often a shell on Unix), so ending only the direct child would
+/// leave the server itself running.
+///
+/// On Unix the child leads its own process group; on Windows it is put in a job. Dropping a tree
+/// whose child has not been waited for kills it.
+pub(crate) struct ServerTree {
+    pub(crate) child: tokio::process::Child,
+    #[cfg(windows)]
+    job: Option<maho_tool_child::windows_job::WindowsJob>,
+}
+
+impl ServerTree {
+    pub(crate) fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        command.kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = command.spawn()?;
+        Ok(Self {
+            #[cfg(windows)]
+            job: child.id().and_then(server_job),
+            child,
+        })
+    }
+
+    /// Kills the whole tree; the child still has to be waited for.
+    pub(crate) fn kill(&mut self) {
+        // The id is gone once the child was waited for, so it never names a reused process group.
+        #[cfg(unix)]
+        if let Some(group) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
+            let _signalled = nix::sys::signal::killpg(
+                nix::unistd::Pid::from_raw(group),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate(1);
+        }
+        let _signalled = self.child.start_kill();
+    }
+}
+
+impl Drop for ServerTree {
+    fn drop(&mut self) {
+        if self.child.id().is_some() {
+            self.kill();
+        }
+        // Closing the job also ends what the server left running.
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.close();
+        }
+    }
+}
+
+/// A job holding `pid`. `None` when Windows refuses (a process that already exited cannot join
+/// one): only the direct child can be ended then.
+#[cfg(windows)]
+fn server_job(pid: u32) -> Option<maho_tool_child::windows_job::WindowsJob> {
+    use maho_tool_child::windows_job::{WindowsJob, load_kernel32_job};
+    let assigned = WindowsJob::create(load_kernel32_job()?).and_then(|job| match job.assign(pid) {
+        Ok(()) => Ok(job),
+        Err(error) => {
+            job.close();
+            Err(error)
+        }
+    });
+    assigned
+        .inspect_err(|error| {
+            maho_support::log(
+                &format!("LSP server {pid} runs without a job object: {error}"),
+                None,
+            );
+        })
+        .ok()
+}
+
 #[derive(Default)]
 struct Document {
     version: i64,
@@ -169,29 +253,6 @@ impl LspClient {
         lock(&self.pull_errors).clone()
     }
 
-    /// Environment the server is spawned with: ours, the server's overlay, `PATH` extended with
-    /// `<root>/node_modules/.bin` when the root lies inside a trusted project.
-    pub fn spawn_env(&self) -> Vec<(String, String)> {
-        let base = std::env::var("PATH")
-            .or_else(|_| std::env::var("Path"))
-            .unwrap_or_default();
-        let base = self.server.env.get("PATH").cloned().unwrap_or(base);
-        let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
-        parts.extend(self.server.project_bin_dirs(&self.root));
-        let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
-            .map(|joined| joined.to_string_lossy().into_owned())
-            .unwrap_or(base);
-        let mut env: Vec<(String, String)> = self
-            .server
-            .env
-            .iter()
-            .filter(|(key, _)| key.as_str() != "PATH")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        env.push(("PATH".to_owned(), path));
-        env
-    }
-
     /// Spawns the server process (when not already connected).
     pub async fn start(&self) -> Result<(), LspError> {
         if lock(&self.connection).is_some() {
@@ -203,23 +264,29 @@ impl LspClient {
                 self.server.id
             )));
         };
-        let mut command = tokio::process::Command::new(program);
+        let resolved = self
+            .server
+            .search_program(&self.root, cfg!(windows), spawn_program)
+            .unwrap_or_else(|| program.into());
+        let mut command = tokio::process::Command::new(resolved);
         command
             .args(args)
             .current_dir(&self.root)
-            .envs(self.spawn_env())
+            .envs(self.server.spawn_env(&self.root))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| {
+            .stderr(Stdio::piped());
+        let mut tree = ServerTree::spawn(&mut command).map_err(|error| {
             LspError::Spawn(format!(
                 "Failed to spawn LSP server {} ({program}): {error}",
                 self.server.id
             ))
         })?;
-        let (stdin, stdout, stderr) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (stdin, stdout, stderr) = (
+            tree.child.stdin.take(),
+            tree.child.stdout.take(),
+            tree.child.stderr.take(),
+        );
         let stderr_reader = stderr.map(|mut stderr| {
             let tail = Arc::clone(&self.stderr);
             tokio::spawn(async move {
@@ -236,16 +303,16 @@ impl LspClient {
                 }
             })
         });
-        let pid = child.id();
+        let pid = tree.child.id();
         let (exit_sender, exit) = watch::channel(None);
         let (kill, mut kill_requests) = mpsc::unbounded_channel::<()>();
         let drain = self.timings.startup_probe;
         tokio::spawn(async move {
             let status = tokio::select! {
-                status = child.wait() => status,
+                status = tree.child.wait() => status,
                 _ = kill_requests.recv() => {
-                    let _signal = child.start_kill();
-                    child.wait().await
+                    tree.kill();
+                    tree.child.wait().await
                 }
             };
             // The exit is published once stderr is drained (bounded), so an exit report carries
@@ -659,7 +726,8 @@ impl LspClient {
         Ok(self.connection()?.stored_diagnostics(&uri))
     }
 
-    /// `shutdown` + `exit`, then terminate the owned process (SIGKILL after the grace period).
+    /// `shutdown` + `exit`, then terminate the owned process (killing its tree after the grace
+    /// period).
     pub async fn stop(&self) {
         let connection = lock(&self.connection).take();
         if let Some(connection) = connection {
@@ -729,11 +797,11 @@ pub fn absolute(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::test_support::plant_program;
 
     fn spawn_path(server: ResolvedServer, root: &Path) -> Vec<PathBuf> {
-        let client = LspClient::new(root.to_path_buf(), server, ClientTimings::immediate());
-        let path = client
-            .spawn_env()
+        let path = server
+            .spawn_env(root)
             .into_iter()
             .find(|(key, _)| key == "PATH")
             .map(|(_, value)| value)
@@ -768,20 +836,8 @@ mod tests {
         assert!(spawn_path(server, project).contains(&bin));
     }
 
-    /// Writes an executable that exits at once into `bin_dir`: a server start that finds it
-    /// spawns, one that does not fails to spawn.
-    #[cfg(unix)]
-    fn plant_server(bin_dir: &Path, program: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::create_dir_all(bin_dir).expect("mkdir");
-        let path = bin_dir.join(program);
-        std::fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
-
     // The planted server of the repro, one workspace down: `sub/package.json` makes `sub` the root
     // of the file below it, and only the project folder's own `node_modules/.bin` may supply one.
-    #[cfg(unix)]
     #[tokio::test]
     async fn given_a_trusted_project_when_a_nested_server_is_planted_then_it_is_not_spawned() {
         let project = tempfile::tempdir().expect("project");
@@ -798,7 +854,12 @@ mod tests {
         // Given the nested workspace holds the only copy of the program
         let root = crate::tools::find_workspace_root(&nested.join("a.zig"));
         assert_eq!(root, nested);
-        plant_server(&nested.join("node_modules/.bin"), "planted-nested-lsp");
+        plant_program(
+            &nested.join("node_modules/.bin"),
+            "planted-nested-lsp",
+            "exit 0",
+            "exit /b 0",
+        );
 
         // When a server starts for the file below it, then the program is not found
         let client = LspClient::new(
@@ -810,9 +871,11 @@ mod tests {
         assert!(matches!(started, Err(LspError::Spawn(_))), "{started:?}");
 
         // But a program in the project folder's own `node_modules/.bin` is
-        plant_server(
+        plant_program(
             &project.path().join("node_modules/.bin"),
             "planted-project-lsp",
+            "exit 0",
+            "exit /b 0",
         );
         let client = LspClient::new(
             project.path().to_path_buf(),
@@ -821,6 +884,107 @@ mod tests {
         );
         let started = client.start().await;
         assert!(!matches!(started, Err(LspError::Spawn(_))), "{started:?}");
+    }
+
+    // H-07: a server that npm installs as a `.cmd` file on Windows is started by its bare name, and
+    // one that exits at once is reported with what it printed.
+    #[tokio::test]
+    async fn given_a_server_that_exits_at_once_when_initializing_then_its_stderr_is_reported() {
+        let bin = tempfile::tempdir().expect("bin");
+        plant_program(
+            bin.path(),
+            "exits-at-once-lsp",
+            "echo no-license >&2; exit 3",
+            "echo no-license 1>&2\r\nexit /b 3",
+        );
+        let mut server = ResolvedServer::new("exits", &["exits-at-once-lsp"], &[".x"]);
+        server
+            .env
+            .insert("PATH".to_owned(), bin.path().display().to_string());
+        let timings = ClientTimings {
+            startup_probe: Duration::from_secs(30),
+            ..ClientTimings::immediate()
+        };
+        let client = LspClient::new(bin.path().to_path_buf(), server, timings);
+        client.start().await.expect("spawned");
+        match client.initialize().await {
+            Err(LspError::ProcessExited {
+                exit_code: Some(3),
+                stderr_tail: Some(tail),
+                ..
+            }) => assert!(tail.contains("no-license"), "{tail}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// A wrapper whose own child holds the inherited stdout open; the first output says it runs.
+    fn wrapper_command() -> tokio::process::Command {
+        let argv: &[&str] = if cfg!(windows) {
+            &["cmd", "/d", "/c", "ping", "-n", "600", "127.0.0.1"]
+        } else {
+            &["sh", "-c", "sleep 600 & echo started; wait"]
+        };
+        let mut command = tokio::process::Command::new(argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        command
+    }
+
+    // L-114: the wrapper's child goes with it, on a kill and when the owner is dropped (runtime
+    // shutdown). The end of stdout is the event that says no process holds it any more.
+    #[tokio::test]
+    async fn given_a_wrapper_started_server_when_killed_or_dropped_then_its_child_ends_too() {
+        for dropped in [false, true] {
+            let mut tree = ServerTree::spawn(&mut wrapper_command()).expect("spawn");
+            let mut stdout = tree.child.stdout.take().expect("stdout");
+            stdout.read_u8().await.expect("the wrapper's child runs");
+            let owner = if dropped {
+                drop(tree);
+                None
+            } else {
+                tree.kill();
+                Some(tree)
+            };
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(30), stdout.read_to_end(&mut rest))
+                .await
+                .unwrap_or_else(|_| panic!("dropped={dropped}: a grandchild holds stdout"))
+                .expect("read");
+            drop(owner);
+        }
+    }
+
+    // L-114: a client that goes away without `stop` hard-kills its server's whole tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn given_a_wrapper_started_server_when_its_client_is_dropped_then_the_connection_ends() {
+        let ready = json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": "file:///ready", "diagnostics": []}});
+        let frame = crate::rpc::encode_frame(ready.to_string().as_bytes());
+        let script = format!(
+            "sleep 600 & printf '%s' '{}'; wait",
+            String::from_utf8(frame).expect("text frame")
+        );
+        let root = tempfile::tempdir().expect("root");
+        let server = ResolvedServer::new("wrapped", &["sh", "-c", &script], &[".x"]);
+        let client = LspClient::new(
+            root.path().to_path_buf(),
+            server,
+            ClientTimings::immediate(),
+        );
+        client.start().await.expect("spawned");
+        let connection = client.connection().expect("connection");
+        let bound = Duration::from_secs(30);
+        connection
+            .wait_for_diagnostics("file:///ready", 0, 0, bound)
+            .await;
+        assert_eq!(connection.diagnostics_generation(), 1);
+
+        drop(client);
+        tokio::time::timeout(bound, connection.wait_closed())
+            .await
+            .expect("the server's child no longer holds its stdout");
     }
 
     /// A push-only server on an in-memory pipe: `initialize` announces no pull provider,

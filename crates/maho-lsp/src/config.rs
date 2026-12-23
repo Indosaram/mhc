@@ -1,7 +1,9 @@
 //! Server table: project and user `lsp-client.json` overrides merged over the builtin servers.
 use crate::servers::{BUILTIN_SERVERS, INSTALL_HINTS, builtin_initialization};
+use maho_support::{ProgramSearch, find_program};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,6 +43,65 @@ impl ResolvedServer {
     pub fn project_bin_dirs(&self, root: &Path) -> Vec<PathBuf> {
         trusted_project_bins(self.trusted_project.as_deref(), root)
     }
+
+    /// Environment the server is spawned with on top of ours: its own overlay, and `PATH` extended
+    /// with `<root>/node_modules/.bin` when `root` is the trusted project directory.
+    pub fn spawn_env(&self, root: &Path) -> Vec<(String, String)> {
+        self.spawn_env_on(root, cfg!(windows))
+    }
+
+    fn spawn_env_on(&self, root: &Path, windows: bool) -> Vec<(String, String)> {
+        let is_path = |key: &str| same_env_name(key, "PATH", windows);
+        let base = self
+            .env
+            .iter()
+            .find(|(key, _)| is_path(key))
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
+        let mut parts: Vec<PathBuf> = std::env::split_paths(&base).collect();
+        parts.extend(self.project_bin_dirs(root));
+        let path = std::env::join_paths(parts.iter().filter(|part| !part.as_os_str().is_empty()))
+            .map(|joined| joined.to_string_lossy().into_owned())
+            .unwrap_or(base);
+        let mut env: Vec<(String, String)> = self
+            .env
+            .iter()
+            .filter(|(key, _)| !is_path(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        env.push(("PATH".to_owned(), path));
+        env
+    }
+
+    /// Runs `find` with the server program and the lookup rules of a spawn in `root`: the
+    /// environment of [`Self::spawn_env`] over ours. `None` without a program.
+    pub(crate) fn search_program<T>(
+        &self,
+        root: &Path,
+        windows: bool,
+        find: impl FnOnce(&str, &ProgramSearch<'_>) -> T,
+    ) -> Option<T> {
+        let program = self.command.first().filter(|program| !program.is_empty())?;
+        let overlay = self.spawn_env_on(root, windows);
+        let env = |name: &str| {
+            overlay
+                .iter()
+                .find(|(key, _)| same_env_name(key, name, windows))
+                .map(|(_, value)| OsString::from(value))
+                .or_else(|| std::env::var_os(name))
+        };
+        let search = ProgramSearch {
+            env: &env,
+            cwd: root,
+            windows,
+        };
+        Some(find(program, &search))
+    }
+}
+
+fn same_env_name(a: &str, b: &str, windows: bool) -> bool {
+    a == b || (windows && a.eq_ignore_ascii_case(b))
 }
 
 /// Where a merged server came from.
@@ -323,11 +384,7 @@ pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Pat
     let servers = merged_servers(paths);
     if let Some(found) = servers.iter().find(|merged| {
         merged.server.extensions.iter().any(|ext| ext == extension)
-            && is_server_installed(
-                &merged.server.command,
-                cwd,
-                paths.trusted_project.as_deref(),
-            )
+            && is_server_installed(&merged.server, cwd)
     }) {
         return ServerLookup::Found(found.server.clone());
     }
@@ -341,11 +398,15 @@ pub fn find_server_for_extension(paths: &ConfigPaths, extension: &str, cwd: &Pat
             .first()
             .cloned()
             .unwrap_or_default();
+        // Not installed for an untrusted project, but it would be once this one is trusted.
         let held_back = paths.trusted_project.is_none()
-            && !first.is_empty()
-            && additional_path_bases(cwd)
-                .iter()
-                .any(|bin| bin.join(&first).exists());
+            && is_server_installed(
+                &ResolvedServer {
+                    trusted_project: Some(cwd.to_path_buf()),
+                    ..configured.server.clone()
+                },
+                cwd,
+            );
         let install_hint = if held_back {
             format!(
                 "'{first}' is in this project's node_modules/.bin, which is used only once the project is trusted (trust it when asked, or start with --approve)"
@@ -448,50 +509,90 @@ fn trusted_project_bins(trusted_project: Option<&Path>, root: &Path) -> Vec<Path
     }
 }
 
-/// Whether `command[0]` resolves: an existing path, a `PATH` entry, or
-/// `<cwd>/node_modules/.bin` when `cwd` is the trusted project directory.
-pub fn is_server_installed(command: &[String], cwd: &Path, trusted_project: Option<&Path>) -> bool {
-    let Some(program) = command.first().filter(|program| !program.is_empty()) else {
-        return false;
-    };
-    if (program.contains('/') || program.contains('\\')) && Path::new(program).exists() {
-        return true;
-    }
-    let suffixes: Vec<String> = if cfg!(windows) {
-        let mut list = vec![String::new()];
-        let path_ext = std::env::var("PATHEXT").unwrap_or_default();
-        for ext in path_ext
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-            .map(str::to_owned)
-            .chain([".exe", ".cmd", ".bat", ".ps1"].map(str::to_owned))
+/// Whether a spawn of `server` in `cwd` would find its program: as a path, on the `PATH` the
+/// server gets, or in `<cwd>/node_modules/.bin` when `cwd` is the trusted project directory.
+pub fn is_server_installed(server: &ResolvedServer, cwd: &Path) -> bool {
+    server
+        .search_program(cwd, cfg!(windows), find_program)
+        .flatten()
+        .is_some()
+        || server
+            .command
+            .first()
+            .is_some_and(|program| program == "node")
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// Writes a program into `bin_dir` that can be started by its bare `name`: a `sh` script on
+    /// Unix, a `.cmd` file on Windows.
+    pub(crate) fn plant_program(bin_dir: &Path, name: &str, sh: &str, cmd: &str) -> PathBuf {
+        std::fs::create_dir_all(bin_dir).expect("mkdir");
+        if cfg!(windows) {
+            let path = bin_dir.join(format!("{name}.cmd"));
+            std::fs::write(&path, format!("@echo off\r\n{cmd}\r\n")).expect("write");
+            return path;
+        }
+        let path = bin_dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{sh}\n")).expect("write");
+        #[cfg(unix)]
         {
-            if !list.contains(&ext) {
-                list.push(ext);
-            }
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        list
-    } else {
-        vec![String::new()]
-    };
-    let path = std::env::var_os("PATH")
-        .or_else(|| std::env::var_os("Path"))
-        .unwrap_or_default();
-    let directories =
-        std::env::split_paths(&path).chain(trusted_project_bins(trusted_project, cwd));
-    for directory in directories {
-        for suffix in &suffixes {
-            if directory.join(format!("{program}{suffix}")).is_file() {
-                return true;
-            }
-        }
+        path
     }
-    program == "node"
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_support::plant_program;
     use super::*;
+
+    fn installed(program: &str, cwd: &Path, trusted_project: Option<&Path>) -> bool {
+        let mut server = ResolvedServer::new("local", &[program], &[".x"]);
+        server.trusted_project = trusted_project.map(Path::to_path_buf);
+        is_server_installed(&server, cwd)
+    }
+
+    fn found_on_windows(server: &ResolvedServer, root: &Path) -> Option<PathBuf> {
+        server.search_program(root, true, find_program).flatten()
+    }
+
+    // H-07: npm writes `x` (a sh script), `x.cmd` and `x.ps1`; only the `.cmd` can be started.
+    #[test]
+    fn given_npm_shims_when_looking_up_on_windows_then_only_the_cmd_counts() {
+        let bin = tempfile::tempdir().expect("bin");
+        let root = tempfile::tempdir().expect("root");
+        let mut server = ResolvedServer::new("x", &["x"], &[".x"]);
+        // The overlay's own spelling of PATH is the one the server gets.
+        server
+            .env
+            .insert("Path".to_owned(), bin.path().display().to_string());
+
+        std::fs::write(bin.path().join("x.ps1"), "").expect("ps1");
+        assert_eq!(found_on_windows(&server, root.path()), None);
+        std::fs::write(bin.path().join("x"), "").expect("sh");
+        assert_eq!(found_on_windows(&server, root.path()), None);
+        let shim = bin.path().join("x.cmd");
+        std::fs::write(&shim, "").expect("cmd");
+        assert_eq!(found_on_windows(&server, root.path()), Some(shim));
+    }
+
+    // H-07: the installation check looks where the spawn will, so on the server's own PATH.
+    #[test]
+    fn given_a_server_with_its_own_path_when_checking_installation_then_that_path_is_searched() {
+        let bin = tempfile::tempdir().expect("bin");
+        plant_program(bin.path(), "own-path-lsp", "exit 0", "exit /b 0");
+        let mut server = ResolvedServer::new("own", &["own-path-lsp"], &[".x"]);
+        assert!(!is_server_installed(&server, bin.path()));
+        server
+            .env
+            .insert("PATH".to_owned(), bin.path().display().to_string());
+        assert!(is_server_installed(&server, bin.path()));
+    }
 
     #[test]
     fn project_overrides_user_and_builtin_and_disables() {
@@ -807,9 +908,8 @@ mod tests {
     fn an_untrusted_projects_own_server_is_reported_as_held_back_not_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("node_modules/.bin");
-        std::fs::create_dir_all(&bin).expect("mkdir");
         let program = "mhc-test-held-back-lsp";
-        std::fs::write(bin.join(program), "").expect("write");
+        let planted = plant_program(&bin, program, "exit 0", "exit /b 0");
         let user = dir.path().join("user-lsp-client.json");
         std::fs::write(
             &user,
@@ -829,7 +929,7 @@ mod tests {
         let held = hint();
         assert!(held.contains("node_modules/.bin"), "{held}");
         assert!(held.contains("trusted"), "{held}");
-        std::fs::remove_file(bin.join(program)).expect("remove");
+        std::fs::remove_file(planted).expect("remove");
         assert!(!hint().contains("node_modules/.bin"));
     }
 
@@ -837,21 +937,13 @@ mod tests {
     fn installed_checks_path_and_node_modules_bin() {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("node_modules/.bin");
-        std::fs::create_dir_all(&bin).expect("mkdir");
-        std::fs::write(bin.join("local-lsp"), "").expect("write");
+        plant_program(&bin, "local-lsp", "exit 0", "exit /b 0");
         let trusted = Some(dir.path());
-        assert!(is_server_installed(
-            &["local-lsp".into()],
-            dir.path(),
-            trusted
-        ));
-        assert!(!is_server_installed(
-            &["surely-missing-lsp-binary".into()],
-            dir.path(),
-            trusted
-        ));
-        assert!(!is_server_installed(&[], dir.path(), trusted));
-        assert!(is_server_installed(&["node".into()], dir.path(), trusted));
+        assert!(installed("local-lsp", dir.path(), trusted));
+        assert!(!installed("surely-missing-lsp-binary", dir.path(), trusted));
+        let no_command = ResolvedServer::new("none", &[], &[".x"]);
+        assert!(!is_server_installed(&no_command, dir.path()));
+        assert!(installed("node", dir.path(), trusted));
     }
 
     // RevSecurity #3: an untrusted checkout must not supply a server program.
@@ -860,16 +952,10 @@ mod tests {
     {
         let dir = tempfile::tempdir().expect("tempdir");
         let bin = dir.path().join("node_modules/.bin");
-        std::fs::create_dir_all(&bin).expect("mkdir");
-        std::fs::write(bin.join("local-lsp"), "").expect("write");
-        let command = ["local-lsp".to_owned()];
-        assert!(!is_server_installed(&command, dir.path(), None));
+        plant_program(&bin, "local-lsp", "exit 0", "exit /b 0");
+        assert!(!installed("local-lsp", dir.path(), None));
         let elsewhere = tempfile::tempdir().expect("other project");
-        assert!(!is_server_installed(
-            &command,
-            dir.path(),
-            Some(elsewhere.path())
-        ));
+        assert!(!installed("local-lsp", dir.path(), Some(elsewhere.path())));
     }
 
     // RevSecurity #3: a project file may not remap a builtin server or hand it options unless
@@ -950,16 +1036,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let nested = dir.path().join("sub");
         let nested_bin = nested.join("node_modules/.bin");
-        std::fs::create_dir_all(&nested_bin).expect("mkdir");
-        std::fs::write(nested_bin.join("local-lsp"), "").expect("write");
-        let command = ["local-lsp".to_owned()];
+        plant_program(&nested_bin, "local-lsp", "exit 0", "exit /b 0");
         let trusted = Some(dir.path());
-        assert!(!is_server_installed(&command, &nested, trusted));
+        assert!(!installed("local-lsp", &nested, trusted));
 
         // The same program in the project folder's own `.bin` is found
         let bin = dir.path().join("node_modules/.bin");
-        std::fs::create_dir_all(&bin).expect("mkdir");
-        std::fs::write(bin.join("local-lsp"), "").expect("write");
-        assert!(is_server_installed(&command, dir.path(), trusted));
+        plant_program(&bin, "local-lsp", "exit 0", "exit /b 0");
+        assert!(installed("local-lsp", dir.path(), trusted));
     }
 }

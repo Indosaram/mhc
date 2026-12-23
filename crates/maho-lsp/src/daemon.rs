@@ -9,7 +9,7 @@
 //! when it detaches. `mhcLsp/ping` answers `pong` without binding.
 //!
 //! Design after the MIT oh-my-pi LSP mux (`packages/coding-agent/src/lsp/mux`); see PROVENANCE.md.
-use crate::client::LspClient;
+use crate::client::{LspClient, ServerTree};
 use crate::rpc::{Connection, read_frame, write_frame};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -263,7 +263,11 @@ pub async fn connect_shared(
         command: command.clone(),
         args: args.to_vec(),
         cwd: client.root().display().to_string(),
-        env: client.spawn_env().into_iter().collect(),
+        env: client
+            .server()
+            .spawn_env(client.root())
+            .into_iter()
+            .collect(),
         initialization_options: client.server().initialization.clone(),
     };
     let stream = dial(socket).await?;
@@ -342,11 +346,11 @@ fn spawn_server(params: &ConnectParams, key: String) -> std::io::Result<Arc<Serv
         .envs(&params.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let mut child = command.spawn()?;
-    let pid = child.id();
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        .stderr(Stdio::null());
+    let mut tree = ServerTree::spawn(&mut command)?;
+    let pid = tree.child.id();
+    let (Some(mut stdin), Some(stdout)) = (tree.child.stdin.take(), tree.child.stdout.take())
+    else {
         return Err(std::io::Error::other("server stdio missing"));
     };
     let (to_server, mut queue) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -374,10 +378,10 @@ fn spawn_server(params: &ConnectParams, key: String) -> std::io::Result<Arc<Serv
     let flag = Arc::clone(&alive);
     tokio::spawn(async move {
         tokio::select! {
-            _ = child.wait() => {}
+            _ = tree.child.wait() => {}
             _ = kill_requests.recv() => {
-                let _signal = child.start_kill();
-                let _waited = child.wait().await;
+                tree.kill();
+                let _waited = tree.child.wait().await;
             }
         }
         flag.store(false, Ordering::SeqCst);
