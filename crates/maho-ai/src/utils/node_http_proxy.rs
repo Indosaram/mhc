@@ -2,6 +2,8 @@
 
 use crate::types::ProviderEnv;
 use crate::utils::provider_env::get_provider_env_value;
+use ipnet::IpNet;
+use std::net::IpAddr;
 use url::Url;
 
 fn default_proxy_port(protocol: &str) -> u16 {
@@ -103,7 +105,13 @@ fn should_proxy_hostname(hostname: &str, port: u32, env: Option<&ProviderEnv>) -
             .or_else(|| domain.strip_prefix('.'))
             .or_else(|| domain.strip_prefix('*'))
             .unwrap_or(domain);
-        domain.is_empty() || (target != domain && !target.ends_with(&format!(".{domain}")))
+        let in_network = domain.parse::<IpNet>().is_ok_and(|network| {
+            target
+                .parse::<IpAddr>()
+                .is_ok_and(|address| network.contains(&address))
+        });
+        domain.is_empty()
+            || (!in_network && target != domain && !target.ends_with(&format!(".{domain}")))
     })
 }
 
@@ -124,7 +132,8 @@ fn get_proxy_for_url(target: &Url, env: Option<&ProviderEnv>) -> String {
         proxy = get_proxy_env("all_proxy", env);
     }
     if !proxy.is_empty() && !proxy.contains("://") {
-        proxy = format!("{protocol}://{proxy}");
+        // As curl and reqwest read it: the scheme is how to talk to the proxy, not to the target.
+        proxy = format!("http://{proxy}");
     }
     proxy
 }
@@ -153,7 +162,13 @@ pub fn resolve_http_proxy_url_for_target(
         return Ok(None);
     }
     let proxy_url = Url::parse(&proxy).map_err(|error| ProxyUrlError::Invalid {
-        proxy: serde_json::to_string(&proxy).unwrap_or_else(|_| proxy.clone()),
+        // Without the credentials.
+        proxy: format!(
+            "{:?}",
+            proxy
+                .rsplit_once('@')
+                .map_or(proxy.as_str(), |(_, host)| host)
+        ),
         reason: error.to_string(),
     })?;
     match proxy_url.scheme() {
@@ -315,7 +330,7 @@ mod tests {
             resolve_http_proxy_url_for_target("https://api.example.com/v1", Some(&scoped))
                 .expect("ok")
                 .map(|u| u.to_string()),
-            Some("https://proxy.local:8080/".into())
+            Some("http://proxy.local:8080/".into())
         );
         assert_eq!(
             resolve_http_proxy_url_for_target("https://a.internal.example/", Some(&scoped)),
@@ -343,6 +358,44 @@ mod tests {
             resolve_http_proxy_url_for_target("not a url", Some(&all)),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn a_proxy_without_a_scheme_is_an_http_proxy() {
+        for name in ["HTTPS_PROXY", "ALL_PROXY"] {
+            let scoped = env(&[(name, "proxy.corp:8080")]);
+            let proxy = resolve_http_proxy_url_for_target("https://api.example.com", Some(&scoped))
+                .expect("proxy setting")
+                .expect("a proxy");
+            assert_eq!(proxy.as_str(), "http://proxy.corp:8080/", "{name}");
+        }
+    }
+
+    #[test]
+    fn no_proxy_accepts_networks() {
+        let scoped = env(&[
+            ("HTTPS_PROXY", "http://proxy.example:8080"),
+            ("NO_PROXY", "10.0.0.0/8, fd00::/8"),
+        ]);
+        let proxied = |target: &str| {
+            resolve_http_proxy_url_for_target(target, Some(&scoped))
+                .expect("proxy setting")
+                .is_some()
+        };
+        assert!(!proxied("https://10.1.2.3/"));
+        assert!(!proxied("https://[fd00::1]:8443/"));
+        assert!(proxied("https://11.1.2.3/"));
+        assert!(proxied("https://[2001:db8::1]/"));
+    }
+
+    #[test]
+    fn an_invalid_proxy_is_reported_without_its_password() {
+        let scoped = env(&[("HTTPS_PROXY", "http://user:secret@proxy.corp:port")]);
+        let error = resolve_http_proxy_url_for_target("https://api.example.com", Some(&scoped))
+            .expect_err("invalid port")
+            .to_string();
+        assert!(error.contains("proxy.corp:port"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 
     #[test]

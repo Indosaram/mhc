@@ -255,6 +255,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_proxy_without_a_scheme_gets_a_plain_connect() {
+        let (proxy, head) = connect_proxy("HTTP/1.1 403 Forbidden", None).await;
+        let env = env(&[("HTTPS_PROXY", proxy.to_string())]);
+        let refused = connect(&url("https://origin.invalid/"), &[], Some(&env)).await;
+        assert!(matches!(refused, Err(DialError::Proxy { .. })));
+        let head = head.await.expect("request head");
+        assert!(head.starts_with("CONNECT origin.invalid:443 "), "{head}");
+    }
+
+    #[tokio::test]
     async fn a_no_proxy_host_is_reached_directly() {
         let origin = pong_server().await;
         let env = env(&[
