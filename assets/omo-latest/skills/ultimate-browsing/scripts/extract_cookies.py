@@ -6,9 +6,9 @@ paths and cookie_crypto derives keys + decrypts values, both pure and testable
 with synthetic fixtures on any OS. This module wires them to a real browser DB
 and a local Chrome CDP session controlled by playwright-core scripts.
 
-Usage:
-    python -B extract_cookies.py --browser chrome --domain youtube.com --output /tmp/cookies.json
-    python -B extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
+Usage (Python 3.11+ with `cryptography`; on Linux also `--with secretstorage` to read the keyring):
+    uv run --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --output cookies.json
+    uv run --python 3.12 --with cryptography python -B extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
 """
 from __future__ import annotations
 
@@ -20,13 +20,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
-from typing import Callable, NotRequired, TypedDict
+from typing import Callable, NamedTuple, NotRequired, TypedDict
 
 # Keep the sibling import below from writing __pycache__ next to this script.
 sys.dont_write_bytecode = True
 
 from cookie_crypto import (
+    AppBoundCookie,
+    UndecryptableCookie,
     decrypt_chromium_value,
     derive_key,
     linux_keyring_secret,
@@ -54,6 +57,16 @@ class CookieRecord(TypedDict):
     secure: bool
     httpOnly: bool
     sameSite: str
+
+
+class Extraction(NamedTuple):
+    cookies: list[CookieRecord]
+    app_bound: int = 0
+    undecryptable: int = 0
+
+
+class CookieDatabaseLocked(RuntimeError):
+    """Raised when the running browser holds its cookie database open exclusively."""
 
 
 class CdpCookie(TypedDict):
@@ -120,7 +133,7 @@ process.stdin.on("end", () => {
 """
 
 
-def _secure_cookie_db_copy(db_path: Path) -> Path:
+def _secure_cookie_db_copy(db_path: Path, platform: str) -> Path:
     handle = tempfile.NamedTemporaryFile(prefix="omo-cookies-", suffix=".sqlite", delete=False)
     tmp = Path(handle.name)
     handle.close()
@@ -128,8 +141,10 @@ def _secure_cookie_db_copy(db_path: Path) -> Path:
         shutil.copyfile(db_path, tmp)
         tmp.chmod(0o600)
         return tmp
-    except (OSError, shutil.Error):
+    except (OSError, shutil.Error) as error:
         tmp.unlink(missing_ok=True)
+        if platform == "win32" and isinstance(error, PermissionError):
+            raise CookieDatabaseLocked(f"Cannot read {db_path}. Close the browser and try again.") from error
         raise
 
 
@@ -137,11 +152,11 @@ def write_cookie_file(path: Path, cookies: list[CookieRecord]) -> None:
     if path.is_symlink():
         raise ValueError(f"refusing to write cookies through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
+    # mkstemp creates the file owner-only on Unix; on Windows the folder's ACL applies.
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
             json.dump(cookies, f, indent=2)
             f.write("\n")
         os.replace(tmp_path, path)
@@ -149,49 +164,59 @@ def write_cookie_file(path: Path, cookies: list[CookieRecord]) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def extract_firefox(db_path: Path, domains: list[str]) -> list[CookieRecord]:
-    tmp = _secure_cookie_db_copy(db_path)
+def _read_rows(db_path: Path, platform: str, sql: str, params: list[str]) -> list[tuple]:
+    tmp = _secure_cookie_db_copy(db_path, platform)
     try:
-        where, params = domain_where_clause("host", domains)
-        conn = sqlite3.connect(str(tmp))
-        rows = conn.execute(
-            f"SELECT name, value, host, path, expiry, isSecure, isHttpOnly, sameSite "
-            f"FROM moz_cookies WHERE ({where}) ORDER BY host, name",
-            params,
-        ).fetchall()
-        conn.close()
+        with closing(sqlite3.connect(str(tmp))) as conn:
+            return conn.execute(sql, params).fetchall()
     finally:
         tmp.unlink(missing_ok=True)
-    return [
+
+
+def extract_firefox(db_path: Path, domains: list[str], platform: str) -> Extraction:
+    where, params = domain_where_clause("host", domains)
+    rows = _read_rows(
+        db_path,
+        platform,
+        f"SELECT name, value, host, path, expiry, isSecure, isHttpOnly, sameSite "
+        f"FROM moz_cookies WHERE ({where}) ORDER BY host, name",
+        params,
+    )
+    return Extraction([
         {
             "name": n, "value": v, "domain": h, "path": p, "expires": e,
             "secure": bool(sec), "httpOnly": bool(ho), "sameSite": _SAMESITE.get(ss, "Lax"),
         }
         for n, v, h, p, e, sec, ho, ss in rows
-    ]
+    ])
 
 
-def extract_chromium(db_path: Path, domains: list[str], platform: str, key: bytes) -> list[CookieRecord]:
-    tmp = _secure_cookie_db_copy(db_path)
-    try:
-        where, params = domain_where_clause("host_key", domains)
-        conn = sqlite3.connect(str(tmp))
-        rows = conn.execute(
-            f"SELECT name, encrypted_value, host_key, path, expires_utc, is_secure, is_httponly, samesite "
-            f"FROM cookies WHERE ({where}) ORDER BY host_key, name",
-            params,
-        ).fetchall()
-        conn.close()
-    finally:
-        tmp.unlink(missing_ok=True)
-    out = []
-    for n, enc, h, p, exp, sec, ho, ss in rows:
+def extract_chromium(db_path: Path, domains: list[str], platform: str, key: bytes) -> Extraction:
+    where, params = domain_where_clause("host_key", domains)
+    rows = _read_rows(
+        db_path,
+        platform,
+        f"SELECT name, value, encrypted_value, host_key, path, expires_utc, is_secure, is_httponly, samesite "
+        f"FROM cookies WHERE ({where}) ORDER BY host_key, name",
+        params,
+    )
+    out: list[CookieRecord] = []
+    app_bound = undecryptable = 0
+    for n, plain, enc, h, p, exp, sec, ho, ss in rows:
+        try:
+            value = decrypt_chromium_value(platform, key, enc, h) if enc else plain
+        except AppBoundCookie:
+            app_bound += 1
+            continue
+        except UndecryptableCookie:
+            undecryptable += 1
+            continue
         unix_expires = int((exp / 1_000_000) - 11644473600) if exp and exp > 0 else 0
         out.append({
-            "name": n, "value": decrypt_chromium_value(platform, key, enc), "domain": h, "path": p,
+            "name": n, "value": value, "domain": h, "path": p,
             "expires": unix_expires, "secure": bool(sec), "httpOnly": bool(ho), "sameSite": _SAMESITE.get(ss, "Lax"),
         })
-    return out
+    return Extraction(out, app_bound, undecryptable)
 
 
 def _browser_spec(browser: str) -> BrowserSpec:
@@ -220,11 +245,11 @@ def extract_cookies(
     platform: str = sys.platform,
     keyring_reader: Callable[[str], bytes] | None = None,
     base_override: Path | None = None,
-) -> list[CookieRecord]:
+) -> Extraction:
     spec = _browser_spec(browser)
     db = resolve_cookie_db(browser, platform, base_override=base_override)
     if spec["kind"] == "firefox":
-        return extract_firefox(db, domains)
+        return extract_firefox(db, domains, platform)
     reader = keyring_reader or default_keyring_reader(platform, spec)
     safe_storage = spec["safe_storage"]
     if safe_storage is None:
@@ -261,23 +286,38 @@ def inject_cookies(cookies: list[CookieRecord], cdp_port: int) -> None:
     print(f"Injected {ok}/{len(filtered)} cookies into local Chrome (playwright-core CDP {cdp_port})")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Extract browser cookies (cross-platform)")
     parser.add_argument("--browser", required=True, choices=sorted(BROWSERS.keys()))
     parser.add_argument("--domain", required=True, action="append", dest="domains")
     parser.add_argument("--output", help="Write cookies JSON to file")
     parser.add_argument("--inject", action="store_true", help="Inject into the local Chrome CDP endpoint used by a playwright-core script")
     parser.add_argument("--cdp", type=int, default=9242, help="CDP port (default 9242)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    cookies = extract_cookies(args.browser, args.domains)
+    try:
+        cookies, app_bound, undecryptable = extract_cookies(args.browser, args.domains)
+    except CookieDatabaseLocked as error:
+        print(error, file=sys.stderr)
+        return 1
+    if app_bound:
+        print(
+            f"Skipped {app_bound} cookies protected by Chrome app-bound encryption; "
+            "use the browser skill with your signed-in browser instead.",
+            file=sys.stderr,
+        )
+    if undecryptable:
+        print(f"Skipped {undecryptable} cookies that could not be decrypted with this profile's key.", file=sys.stderr)
+    if not cookies and (app_bound or undecryptable):
+        return 1
     print(f"Extracted {len(cookies)} cookies from {args.browser}")
     if args.output:
         write_cookie_file(Path(args.output), cookies)
         print(f"Saved to {args.output}")
     if args.inject:
         inject_cookies(cookies, args.cdp)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
