@@ -32,6 +32,7 @@ flate2 = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 idna = "=1.1.0"
+ipnet = "=2.11.0"
 indexmap = { workspace = true, features = ["serde"] }
 regex = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -47,17 +48,20 @@ url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 h2 = "=0.4.19"
+# dial.rs: the CONNECT and SOCKS handshakes, the ones reqwest uses.
+hyper-util = { version = "=0.1.20", features = ["client-legacy", "client-proxy", "http1", "tokio"] }
 maho-support = { path = "../maho-support", features = ["http"] }
-rustls = "=0.23.45"
+percent-encoding.workspace = true
 rustls-pki-types = "=1.14.0"
 tokio-rustls = "=0.26.4"
-webpki-roots = "=1.0.5"
+tower-service = "=0.3.3"
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream", "http2"] }
 ring = "=0.17.14"
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "fs", "io-util", "net"] }
 uuid = { workspace = true, features = ["v4", "v7"] }
 zstd = "=0.14.3"
-tokio-tungstenite = { version = "=0.28.0", features = ["rustls-tls-webpki-roots"] }
+# dial.rs opens the connection and its TLS: the TLS features of this crate trust the bundled roots only.
+tokio-tungstenite = { version = "=0.28.0", default-features = false, features = ["handshake"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "=0.3.85"

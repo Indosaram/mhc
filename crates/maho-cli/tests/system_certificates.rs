@@ -196,17 +196,59 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
     assert_answered(&output, served);
 }
 
+#[tokio::test]
+async fn model_web_socket_accepts_a_ca_from_ssl_cert_file() {
+    let fx = fixture();
+    let ca = private_ca("mhc server CA");
+    let server = TlsServer::bind(&ca).await;
+    let mut command = print_model(
+        &fx,
+        &write_pem(&fx, &ca),
+        &server.origin,
+        &json!({"api": "openai-responses", "compat": {"supportsWebSocket": true}}),
+        &json!({"retry": {"enabled": false}, "transport": "websocket"}),
+    );
+    command.args(["--no-tools", "--no-extensions"]);
+    // Only the upgrade is a GET: a model call over HTTP is a POST, which the reader refuses.
+    let (output, served) = run_against(command, async move {
+        read_request_path(&mut server.accept().await?).await
+    })
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        served.expect("the upgrade was requested"),
+        "/v1/responses",
+        "{stderr}"
+    );
+    assert!(!output.status.success(), "the server hung up: {stderr}");
+}
+
 /// `mhc -p` with the only model at `origin`.
 fn print_with(fx: &Fixture, ca_file: &Path, origin: &str) -> tokio::process::Command {
-    let models = json!({"providers": {"offline": {
-        "api": "openai-completions",
+    // mhc retries a refused certificate for about 35 s.
+    let settings = json!({"retry": {"enabled": false}});
+    let transport = json!({"api": "openai-completions"});
+    print_model(fx, ca_file, origin, &transport, &settings)
+}
+
+/// `mhc -p` with `settings` and the only model at `origin`, reached as `transport` says.
+fn print_model(
+    fx: &Fixture,
+    ca_file: &Path,
+    origin: &str,
+    transport: &serde_json::Value,
+    settings: &serde_json::Value,
+) -> tokio::process::Command {
+    let mut provider = json!({
         "baseUrl": format!("{origin}/v1"),
         "apiKey": "offline-fixture",
         "models": [{"id": "offline", "reasoning": false, "input": ["text"], "contextWindow": 128000, "maxTokens": 4096}],
-    }}});
+    });
+    for (key, value) in transport.as_object().expect("provider settings") {
+        provider[key] = value.clone();
+    }
+    let models = json!({"providers": {"offline": provider}});
     std::fs::write(fx.agent.join("models.json"), models.to_string()).expect("models.json");
-    // mhc retries a refused certificate for about 35 s.
-    let settings = json!({"retry": {"enabled": false}});
     std::fs::write(fx.agent.join("settings.json"), settings.to_string()).expect("settings.json");
     let mut command = mhc_trusting(fx, ca_file);
     command.args([
