@@ -222,7 +222,8 @@ both. The daemon script and oversized screenshots are stored in `<agent dir>/com
 
 ### Network certificates
 
-Provider requests trust the bundled root certificates and the operating system's store.
+Provider requests trust the bundled root certificates and the operating system's store, which is read
+once, at the first HTTPS connection.
 `SSL_CERT_FILE` (PEM) or `SSL_CERT_DIR` replaces the system store; `NODE_EXTRA_CA_CERTS` is not read.
 The Cursor and OpenAI WebSocket connections still trust only the bundled roots, so they fail behind a
 proxy that re-signs TLS traffic.

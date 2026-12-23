@@ -79,7 +79,7 @@ impl FeedbackExtension {
 pub fn http_transport() -> Transport {
     Arc::new(|request: HttpRequest| {
         let future: crate::reports::TransportFuture = Box::pin(async move {
-            let client = reqwest::Client::new();
+            let client = maho_support::http::client();
             let mut builder = client.post(&request.url).body(request.body);
             for (name, value) in &request.headers {
                 // reqwest sets `content-length` from these same body bytes; adding it again

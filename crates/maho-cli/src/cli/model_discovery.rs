@@ -296,7 +296,7 @@ pub async fn discover_provider_models(
             );
         }
     }
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;

@@ -102,7 +102,7 @@ pub struct OAuthClient {
 impl Default for OAuthClient {
     fn default() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: maho_ai::utils::http_client::client(),
             broker: BROKER_URL.into(),
             init: CLI_INIT_URL.into(),
             poll: CLI_POLL_URL.into(),

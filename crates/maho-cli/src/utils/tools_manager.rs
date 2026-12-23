@@ -170,9 +170,9 @@ impl ToolFetch for ReqwestToolFetch {
     ) -> futures::future::BoxFuture<'_, Result<ToolFetchResponse, ToolFetchError>> {
         Box::pin(async move {
             let client = if request.follow_redirects {
-                reqwest::Client::new()
+                maho_ai::utils::http_client::client()
             } else {
-                reqwest::Client::builder()
+                maho_ai::utils::http_client::client_builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|error| error.to_string())?

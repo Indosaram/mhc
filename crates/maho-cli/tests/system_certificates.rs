@@ -186,9 +186,21 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
     let fx = fixture();
     let ca = private_ca("mhc server CA");
     let server = TlsServer::bind(&ca).await;
+    let mut command = print_with(&fx, &write_pem(&fx, &ca), &server.origin);
+    command.args(["--no-tools", "--no-extensions"]);
+    // The server goes away after one connection: a later one is refused instead of waiting for an answer.
+    let (output, served) = run_against(command, async move {
+        answer_completion(&mut server.accept().await?).await
+    })
+    .await;
+    assert_answered(&output, served);
+}
+
+/// `mhc -p` with the only model at `origin`.
+fn print_with(fx: &Fixture, ca_file: &Path, origin: &str) -> tokio::process::Command {
     let models = json!({"providers": {"offline": {
         "api": "openai-completions",
-        "baseUrl": format!("{}/v1", server.origin),
+        "baseUrl": format!("{origin}/v1"),
         "apiKey": "offline-fixture",
         "models": [{"id": "offline", "reasoning": false, "input": ["text"], "contextWindow": 128000, "maxTokens": 4096}],
     }}});
@@ -196,22 +208,19 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
     // mhc retries a refused certificate for about 35 s.
     let settings = json!({"retry": {"enabled": false}});
     std::fs::write(fx.agent.join("settings.json"), settings.to_string()).expect("settings.json");
-    let mut command = mhc_trusting(&fx, &write_pem(&fx, &ca));
+    let mut command = mhc_trusting(fx, ca_file);
     command.args([
         "-p",
         "--offline",
         "--no-session",
-        "--no-tools",
-        "--no-extensions",
         "--model",
         "offline/offline",
         "hello",
     ]);
-    // The server goes away after one connection: a later one is refused instead of waiting for an answer.
-    let (output, served) = run_against(command, async move {
-        answer_completion(&mut server.accept().await?).await
-    })
-    .await;
+    command
+}
+
+fn assert_answered(output: &Output, served: std::io::Result<()>) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     served.unwrap_or_else(|error| panic!("the model call was not served: {error}\n{stderr}"));
     assert!(output.status.success(), "{stderr}");
@@ -220,4 +229,72 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
         "offline acceptance\n",
         "{stderr}"
     );
+}
+
+/// Counts how often a file is opened, which is once per read of the certificate store.
+#[cfg(target_os = "linux")]
+struct OpenCounter(nix::sys::inotify::Inotify);
+
+#[cfg(target_os = "linux")]
+impl OpenCounter {
+    fn watch(file: &Path) -> Self {
+        use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK).expect("inotify");
+        // The kernel merges equal events in a row; a close between two opens keeps them apart.
+        let events = AddWatchFlags::IN_OPEN | AddWatchFlags::IN_CLOSE_NOWRITE;
+        inotify.add_watch(file, events).expect("watch the CA file");
+        Self(inotify)
+    }
+
+    /// Call it after the child exited: every event is queued by then.
+    fn opens(&self) -> usize {
+        use nix::sys::inotify::AddWatchFlags;
+        let mut opens = 0;
+        loop {
+            match self.0.read_events() {
+                Ok(events) => {
+                    opens += events
+                        .iter()
+                        .filter(|event| event.mask.contains(AddWatchFlags::IN_OPEN))
+                        .count();
+                }
+                Err(nix::errno::Errno::EAGAIN) => return opens,
+                Err(error) => panic!("inotify: {error}"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_without_https_never_reads_the_certificate_store() {
+    let fx = fixture();
+    let ca_file = write_pem(&fx, &private_ca("mhc server CA"));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind server");
+    let origin = format!("http://{}", listener.local_addr().expect("server address"));
+    let command = print_with(&fx, &ca_file, &origin);
+    let counter = OpenCounter::watch(&ca_file);
+    let (output, served) = run_against(command, async move {
+        answer_completion(&mut listener.accept().await?.0).await
+    })
+    .await;
+    assert_answered(&output, served);
+    assert_eq!(counter.opens(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_start_with_https_reads_the_certificate_store_once() {
+    let fx = fixture();
+    let ca = private_ca("mhc server CA");
+    let server = TlsServer::bind(&ca).await;
+    let ca_file = write_pem(&fx, &ca);
+    let command = print_with(&fx, &ca_file, &server.origin);
+    let counter = OpenCounter::watch(&ca_file);
+    let (output, served) = run_against(command, async move {
+        answer_completion(&mut server.accept().await?).await
+    })
+    .await;
+    assert_answered(&output, served);
+    assert_eq!(counter.opens(), 1);
 }

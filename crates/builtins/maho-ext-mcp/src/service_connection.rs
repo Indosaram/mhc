@@ -99,7 +99,7 @@ fn create_session_connection(
             logger: Some(logger.clone()),
             redirect_url: None,
             on_redirect: None,
-            client: reqwest::Client::new(),
+            client: maho_ai::utils::http_client::client(),
         });
     if let Ok(warnings) =
         crate::auth::context::detect_literal_bearer_warnings(name, declared.unwrap_or(&config))

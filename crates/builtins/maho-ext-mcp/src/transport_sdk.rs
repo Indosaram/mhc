@@ -575,7 +575,7 @@ impl McpClient {
                 Self::materialize_stdio_with_policy(server, spec, logger, project_policy).await
             }
             McpTransportSpec::Http { url, headers } => {
-                let client = reqwest::Client::builder()
+                let client = maho_ai::utils::http_client::client_builder()
                     .build()
                     .map_err(|e| failure(server, McpErrorKind::Connect, e.to_string(), "create"))?;
                 Ok(Self::with_http_transport(

@@ -298,7 +298,7 @@ async fn read_proxy_body(
 ) -> Result<(), ProxyError> {
     // PERF-DIVERGENCE(senpi proxy.ts): upstream uses fetch's global connection pool and one JSON.stringify; we reuse a static reqwest client (keep-alive, one TLS setup) and serialize a borrowed struct once instead of building a Value tree. Request bytes are identical (same key order).
     static CLIENT: std::sync::LazyLock<reqwest::Client> =
-        std::sync::LazyLock::new(reqwest::Client::new);
+        std::sync::LazyLock::new(maho_ai::utils::http_client::client);
     #[derive(Serialize)]
     struct ProxyRequestBody<'a> {
         model: &'a Model,

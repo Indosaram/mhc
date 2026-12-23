@@ -24,7 +24,7 @@ pub type ResolveVertexAccess = Arc<
 pub fn default_resolve_vertex_access() -> ResolveVertexAccess {
     Arc::new(|env| {
         Box::pin(async move {
-            get_vertex_adc_access(&reqwest::Client::new(), None, env.as_ref())
+            get_vertex_adc_access(&maho_ai::utils::http_client::client(), None, env.as_ref())
                 .await
                 .map_err(|error| error.to_string())
         })

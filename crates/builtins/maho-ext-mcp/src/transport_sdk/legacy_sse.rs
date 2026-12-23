@@ -34,7 +34,7 @@ impl McpClient {
             return Err(invalid("invalid legacy SSE URL"));
         }
         // Even non-Authorization configuration headers may contain credentials.
-        let client = Client::builder()
+        let client = maho_ai::utils::http_client::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()

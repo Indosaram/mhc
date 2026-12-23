@@ -158,7 +158,7 @@ pub fn stored_key_hint(auth_type: &str, stored: Option<&Value>) -> Option<String
 /// senpi `verifyApiKey`'s default `fetch`: one GET that never follows a redirect and gives up after 15 s; `None`
 /// when no answer came.
 pub async fn fetch_probe_status(probe: Probe) -> Option<u16> {
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15))
         .build()

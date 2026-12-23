@@ -112,9 +112,17 @@ pub fn parse_retry_after(value: Option<&str>) -> Option<u64> {
 }
 
 /// The production transport over reqwest (rustls).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ReqwestClient {
     client: reqwest::Client,
+}
+
+impl Default for ReqwestClient {
+    fn default() -> Self {
+        Self {
+            client: maho_ai::utils::http_client::client(),
+        }
+    }
 }
 
 impl HttpClient for ReqwestClient {

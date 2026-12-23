@@ -388,7 +388,7 @@ async fn refresh_from(
         ));
     }
     let key = credential_api_key(&context);
-    let client = reqwest::Client::new();
+    let client = maho_ai::utils::http_client::client();
     let mut models = if let Some(key) = key {
         crate::live_catalog::fetch_live(&client, live_url, key, &headers, &context.signal)
             .await
