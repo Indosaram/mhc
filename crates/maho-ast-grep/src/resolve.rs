@@ -68,9 +68,7 @@ pub fn brew_dirs_for(platform: &str, home: Option<&Path>) -> Vec<PathBuf> {
 
 impl Toolchain {
     pub fn from_env() -> Self {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
+        let home = maho_support::home_dir();
         let platform = node_platform().to_owned();
         Self {
             override_path: std::env::var(SG_PATH_ENV)
@@ -116,12 +114,34 @@ impl Toolchain {
                 out.push(dir.join(name));
             }
         }
+        if self.platform == "win32" {
+            for dir in &self.path_dirs {
+                out.extend(self.npm_programs(dir));
+            }
+        }
         for name in self.exe_names() {
             for dir in &self.brew_dirs {
                 out.push(dir.join(name));
             }
         }
         out
+    }
+
+    /// The programs behind the `ast-grep.cmd` that `npm install --global @ast-grep/cli` puts in
+    /// `dir` on Windows: the one its install script places, then the platform package's own, which
+    /// is there when install scripts are blocked. The `.cmd` itself is no candidate: a batch file
+    /// cannot be given an argument with a line break, and patterns often have one.
+    fn npm_programs(&self, dir: &Path) -> Vec<PathBuf> {
+        if !dir.join("ast-grep.cmd").is_file() {
+            return Vec::new();
+        }
+        let scope = |modules: &Path| modules.join("node_modules").join("@ast-grep");
+        let cli = scope(dir).join("cli");
+        let platform_package = scope(&cli).join(format!("cli-win32-{}-msvc", self.arch));
+        vec![
+            cli.join("ast-grep.exe"),
+            platform_package.join("ast-grep.exe"),
+        ]
     }
 
     /// Install hints for the platform.

@@ -100,18 +100,19 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// A server process together with every process it starts. An npm-installed server runs behind a
 /// wrapper (`cmd.exe` on Windows, often a shell on Unix), so ending only the direct child would
-/// leave the server itself running.
+/// leave the server itself running. `maho-format` runs formatters in one for the same reason.
 ///
 /// On Unix the child leads its own process group; on Windows it is put in a job. Dropping a tree
 /// whose child has not been waited for kills it.
-pub(crate) struct ServerTree {
-    pub(crate) child: tokio::process::Child,
+pub struct ServerTree {
+    pub child: tokio::process::Child,
     #[cfg(windows)]
     job: Option<maho_tool_child::windows_job::WindowsJob>,
 }
 
 impl ServerTree {
-    pub(crate) fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+    /// Spawns `command` as the root of a new tree, without a console window on Windows.
+    pub fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
         command.kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);
@@ -129,7 +130,7 @@ impl ServerTree {
     }
 
     /// Kills the whole tree; the child still has to be waited for.
-    pub(crate) fn kill(&mut self) {
+    pub fn kill(&mut self) {
         // The id is gone once the child was waited for, so it never names a reused process group.
         #[cfg(unix)]
         if let Some(group) = self.child.id().and_then(|pid| i32::try_from(pid).ok()) {
@@ -174,7 +175,7 @@ fn server_job(pid: u32) -> Option<maho_tool_child::windows_job::WindowsJob> {
     assigned
         .inspect_err(|error| {
             maho_support::log(
-                &format!("LSP server {pid} runs without a job object: {error}"),
+                &format!("process {pid} runs without a job object: {error}"),
                 None,
             );
         })

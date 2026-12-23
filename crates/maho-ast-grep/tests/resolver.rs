@@ -57,6 +57,68 @@ async fn a_program_that_passed_the_probe_is_not_run_again() {
     assert_eq!(log.lines().count(), 1);
 }
 
+/// L-013: `npm install --global @ast-grep/cli` puts only wrappers on `PATH`; the program is in the
+/// package, or in its platform package when install scripts are blocked.
+#[cfg(unix)]
+#[tokio::test]
+async fn given_an_npm_global_install_on_windows_when_resolving_then_the_packaged_program_is_found()
+{
+    use maho_ast_grep::resolve::{Toolchain, resolve};
+    for package in [
+        "node_modules/@ast-grep/cli",
+        "node_modules/@ast-grep/cli/node_modules/@ast-grep/cli-win32-x64-msvc",
+    ] {
+        let bin = tempfile::tempdir().expect("tempdir");
+        for wrapper in ["ast-grep", "ast-grep.cmd", "ast-grep.ps1"] {
+            common::fake::program(bin.path(), wrapper, "exit 0");
+        }
+        let package = bin.path().join(package);
+        std::fs::create_dir_all(&package).expect("mkdir");
+        let program = common::fake::program(&package, "ast-grep.exe", "exit 0");
+        let toolchain = Toolchain {
+            path_dirs: vec![bin.path().to_path_buf()],
+            platform: "win32".into(),
+            arch: "x64".into(),
+            ..Toolchain::default()
+        };
+        let found = resolve(&toolchain).await.expect("resolved");
+        assert_eq!(found, program);
+    }
+}
+
+/// L-013: an `ast-grep.exe` anywhere on `PATH` comes before npm's packages, and no wrapper is ever
+/// a candidate.
+#[test]
+fn npm_programs_come_after_every_exe_on_path_and_only_next_to_the_wrapper() {
+    use maho_ast_grep::resolve::Toolchain;
+    let npm = tempfile::tempdir().expect("tempdir");
+    let other = tempfile::tempdir().expect("tempdir");
+    let candidates = |platform: &str| {
+        Toolchain {
+            path_dirs: vec![npm.path().to_path_buf(), other.path().to_path_buf()],
+            platform: platform.into(),
+            arch: "arm64".into(),
+            ..Toolchain::default()
+        }
+        .candidates()
+    };
+    let on_path = [
+        npm.path().join("ast-grep.exe"),
+        other.path().join("ast-grep.exe"),
+        npm.path().join("sg.exe"),
+        other.path().join("sg.exe"),
+    ];
+    assert_eq!(candidates("win32"), on_path);
+
+    std::fs::write(npm.path().join("ast-grep.cmd"), "").expect("write");
+    let cli = npm.path().join("node_modules/@ast-grep/cli");
+    let mut expected = on_path.to_vec();
+    expected.push(cli.join("ast-grep.exe"));
+    expected.push(cli.join("node_modules/@ast-grep/cli-win32-arm64-msvc/ast-grep.exe"));
+    assert_eq!(candidates("win32"), expected);
+    assert_eq!(candidates("linux").len(), 4);
+}
+
 #[test]
 fn managed_install_comes_before_path_and_brew_comes_last() {
     use maho_ast_grep::resolve::Toolchain;
