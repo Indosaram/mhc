@@ -92,10 +92,10 @@ enum TargetResolver {
     /// grep: an existing literal name wins; only a missing name with a file prefix is a selector.
     Grep,
 }
-/// `resolveToCwd(raw, cwd)`: the tool's path expansion, then a lexical resolve that keeps the root
+/// `resolveToCwd(raw, cwd)`: the tool's own path expansion, then a lexical resolve that keeps the root
 /// as written (a drive-less `/etc` stays `/etc` on Windows, a `\\?\C:\` root keeps its prefix).
 fn to_cwd(raw: &str, cwd: &Path) -> String {
-    lexical_resolve(cwd, &maho_tools::path_utils::expand_path(raw))
+    lexical_resolve(cwd, &maho_tools::path_utils::expand_path(raw, cwd))
         .to_string_lossy()
         .into_owned()
 }
@@ -152,6 +152,7 @@ fn with_external_directory_requests(
         external_directory_requests(requests, paths, location, directory, resolver),
         paths,
         location,
+        resolver,
         agent_dir,
     )
 }
@@ -226,16 +227,25 @@ fn external_directory_requests(
     }
     requests
 }
-/// Emits `credential_file` for any path that is one of mhc's credential files, whether or not it is external.
+/// Emits `credential_file` for any path that is one of mhc's credential files, whether or not it is external, as
+/// written or as `resolver` says the tool opens it.
 fn credential(
     mut requests: Vec<PermissionRequest>,
     paths: &[String],
     location: (&Path, &Path),
+    resolver: TargetResolver,
     agent_dir: &Path,
 ) -> Vec<PermissionRequest> {
+    let protected = |path: &str| is_credential_path(path, location.0, location.1, agent_dir);
     let paths: Vec<String> = paths
         .iter()
-        .filter(|path| is_credential_path(path, location.0, location.1, agent_dir))
+        .filter(|path| {
+            protected(path)
+                || resolver
+                    .resolve(path, location.0)
+                    .iter()
+                    .any(|opened| protected(opened))
+        })
         .cloned()
         .collect();
     if !paths.is_empty() {
@@ -398,6 +408,7 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path) -> ParserRegistry {
                     requests,
                     &extract_command_paths(command),
                     (cwd, home),
+                    TargetResolver::Raw,
                     &agent,
                 )
             }),
@@ -615,6 +626,7 @@ fn parse_read_permission(
         requests,
         &[resolve_read_path(file_path, location.0)],
         location,
+        TargetResolver::Raw,
         agent_dir,
     )
 }

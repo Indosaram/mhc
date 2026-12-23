@@ -62,6 +62,48 @@ async fn read_accepts_shell_quoted_paths() {
     );
 }
 #[tokio::test]
+async fn tools_open_an_existing_name_with_its_own_unicode_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("\u{c0ac}\u{c9c4}\u{3000}1");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("a\u{202f}b.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let (folder_name, file_name) = (
+        "\u{c0ac}\u{c9c4}\u{3000}1",
+        "\u{c0ac}\u{c9c4}\u{3000}1/a\u{202f}b.txt",
+    );
+    let cwd = || dir.path().to_path_buf();
+    let listed = execute(
+        &create_ls_tool_definition(cwd(), LsToolOptions::default()),
+        json!({"path": folder_name}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&listed).contains("a\u{202f}b.txt"));
+    let found = execute(
+        &create_grep_tool_definition(cwd(), GrepToolOptions::default()),
+        json!({"path": file_name, "pattern": "needle"}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&found).contains("needle"));
+    execute(
+        &create_edit_tool_definition(cwd(), EditToolOptions::default()),
+        json!({"path": file_name, "edits": [{"oldText": "needle", "newText": "edited"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+    execute(
+        &create_write_tool_definition(cwd(), WriteToolOptions::default()),
+        json!({"path": file_name, "content": "written\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written\n");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+#[tokio::test]
 async fn read_line_cap_and_model_only_notice() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
