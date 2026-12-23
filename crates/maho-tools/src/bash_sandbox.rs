@@ -319,7 +319,13 @@ mod tests {
         }
     }
     fn found(name: &str) -> Option<PathBuf> {
-        Some(Path::new("/usr/bin").join(name))
+        // Built as text: these are Unix paths on every host, and `join` adds a backslash on Windows.
+        let path = if name.starts_with('/') {
+            name.to_owned()
+        } else {
+            format!("/usr/bin/{name}")
+        };
+        Some(PathBuf::from(path))
     }
 
     #[test]
