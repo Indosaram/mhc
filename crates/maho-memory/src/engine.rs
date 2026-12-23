@@ -442,6 +442,11 @@ fn run_git_on(
         .arg(format!("core.hooksPath={}", hooks.display()))
         .arg("-c")
         .arg("core.quotePath=true")
+        // Files are read as they are on disk, so git must not write other bytes than it stored.
+        .arg("-c")
+        .arg("core.autocrlf=false")
+        .arg("-c")
+        .arg("core.eol=lf")
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -666,6 +671,15 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
+        // Also for a git the owner or an agent runs here by hand.
+        for (key, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
+            let set = self
+                .git_in(&self.paths.repo, &["config", "--local", "--get", key])
+                .is_ok_and(|output| output.success && output.text().trim() == value);
+            if !set {
+                self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
+            }
+        }
         if let Ok(bytes) = std::fs::read(&config) {
             prepared_repos().insert(self.paths.repo.clone(), bytes);
         }
@@ -779,6 +793,25 @@ impl MemoryStore {
         Ok(Some(
             self.git_ok(dir, &["rev-parse", "HEAD"])?.trim().to_owned(),
         ))
+    }
+
+    /// Give files that differ from `HEAD` only by line endings their committed text back: a git
+    /// with `core.autocrlf=true` checked them out, nobody edited them. The caller holds the writer
+    /// lock.
+    pub(crate) fn restore_line_endings(&self) -> Result<(), String> {
+        for file in self.committed_files()? {
+            let Some(committed) = file.content else {
+                continue;
+            };
+            let target = self.paths.repo.join(&file.path);
+            let Ok(text) = std::fs::read_to_string(&target) else {
+                continue;
+            };
+            if text != committed && text.replace("\r\n", "\n") == committed.replace("\r\n", "\n") {
+                write_atomic(&target, committed.as_bytes())?;
+            }
+        }
+        Ok(())
     }
 
     /// Put `paths` back in the index as `HEAD` has them. The caller holds the writer lock.

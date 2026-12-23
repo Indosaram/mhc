@@ -46,6 +46,17 @@ pub fn settle_parent(store: &MemoryStore, now: SystemTime) -> Result<ParentState
     if entries.is_empty() {
         return Ok(ParentState::Clean);
     }
+    // A checkout with other line endings is no change of anybody.
+    let entries = match store.writer_lock("memory-line-endings") {
+        Ok(_guard) if *repo == store.paths.repo => {
+            store.restore_line_endings()?;
+            store.status_in(repo, &[])?
+        }
+        _ => entries,
+    };
+    if entries.is_empty() {
+        return Ok(ParentState::Clean);
+    }
     if !all_recoverable(store, repo, &entries, now) {
         return Ok(ParentState::Dirty {
             paths: paths_of(&entries),

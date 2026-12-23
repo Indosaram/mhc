@@ -804,7 +804,7 @@ pub fn export(
         current,
         &Scan {
             machine: &ctx.machine,
-            tombstone_ok: &|_| true,
+            tombstone_ok: &|path| !committed.contains(path),
             settled: &settled,
             shared_with: &|path| {
                 adopted
@@ -1044,7 +1044,12 @@ fn collect_changes(
         });
     }
     // The owner removed a peer's version without ever having committed one here: a delete of it.
-    for key in scan.settled.iter().filter(|key| !present.contains(*key)) {
+    // Not of a seed file that is still here, which is left out of `present`.
+    for key in scan
+        .settled
+        .iter()
+        .filter(|key| !present.contains(*key) && (scan.tombstone_ok)(key))
+    {
         let last = merged_of(state, key).pop();
         if let (Some(version), None) = (last, state.known(kind).get(key)) {
             let known = Known {
@@ -1243,6 +1248,10 @@ struct Journal {
 /// file then counts as an uncommitted edit, which nothing overwrites or exports.
 fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     let path = journal_path(store);
+    // Every comparison below and in the callers may then compare bytes.
+    if let Err(error) = store.restore_line_endings() {
+        crate::engine::warn(&format!("memory sync: line endings: {error}"));
+    }
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(Vec::new());
     };
@@ -1340,7 +1349,10 @@ fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> Fil
     if row.deleted {
         return match local {
             None => FileAction::Keep("unchanged", true),
-            Some(text) if sha256_hex(text) == row.content_sha256 && on_disk == local => {
+            Some(text)
+                if sha256_hex(text) == row.content_sha256
+                    && (on_disk == local || on_disk.is_none()) =>
+            {
                 FileAction::Remove
             }
             Some(_) => FileAction::Keep("kept-local", false),
@@ -1350,7 +1362,8 @@ fn file_action(row: &SyncRow, local: Option<&str>, on_disk: Option<&str>) -> Fil
     // An uncommitted edit belongs to a live session: never overwrite it.
     if on_disk != local {
         return if on_disk == Some(peer) {
-            FileAction::Keep("unchanged", true)
+            // Only what `HEAD` holds is synced: this commits it.
+            FileAction::Write(peer.to_owned(), "written")
         } else {
             FileAction::Conflict
         };
@@ -1442,16 +1455,42 @@ pub fn apply(ctx: &SyncContext, identity: &str, rows: ParsedRows) -> Result<Appl
     }
     let mut machines = Vec::new();
     let mut committed = committed_texts(&store)?;
-    for (machine, group) in groups {
-        apply_group(
-            &store,
-            ctx,
-            &machine,
-            group,
-            &mut committed,
-            &mut state,
-            &mut out,
-        )?;
+    for (machine, mut group) in groups {
+        loop {
+            let (state_before, out_before) = (state.clone(), out.clone());
+            let applied = apply_group(
+                &store,
+                ctx,
+                &machine,
+                group.clone(),
+                &mut committed,
+                &mut state,
+                &mut out,
+            );
+            let blocked = match applied {
+                Ok(()) => break,
+                Err(ApplyError::Other(error)) => return Err(error),
+                Err(ApplyError::Blocked(paths)) => paths,
+            };
+            // One bad path must not keep the others out: again without its rows.
+            (state, out) = (state_before, out_before);
+            let (refused, rest): (Vec<SyncRow>, Vec<SyncRow>) =
+                group.into_iter().partition(|row| {
+                    row.kind == RowKind::File
+                        && blocked.iter().any(|path| {
+                            path.strip_prefix(&row.key).is_some_and(|rest| {
+                                rest.is_empty() || rest.starts_with(".sync-conflict-")
+                            })
+                        })
+                });
+            if refused.is_empty() {
+                return Err("a file of the memory store cannot be written".to_owned());
+            }
+            out.refused.extend(refused.iter().map(|row| {
+                Refusal::new(RowKind::File, &row.key, "the file cannot be written here")
+            }));
+            group = rest;
+        }
         write_state(&store, &state)?;
         machines.push(machine);
     }
@@ -1483,7 +1522,7 @@ fn apply_group(
     committed: &mut CommittedTexts,
     state: &mut SyncState,
     out: &mut ApplyOutput,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
     // What this group has written so far, so a later row for the same path sees it.
     let mut pending: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut before: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1721,13 +1760,6 @@ fn apply_group(
                     }
                     FileAction::Keep(name, contains) => {
                         applied += usize::from(!outdated.is_empty());
-                        // An uncommitted edit may already be the row's text.
-                        let holds =
-                            if !row.deleted && on_disk.as_deref() == Some(row.content.as_str()) {
-                                Some(row.content_sha256.clone())
-                            } else {
-                                holds
-                            };
                         if name == "unchanged" {
                             let known = if row.deleted {
                                 tombstone(&row.content_sha256)
@@ -1800,7 +1832,7 @@ fn apply_group(
             let message = format!(
                 "chore(sync): apply {applied} rows from {machine}\n\n{NONCE_TRAILER} {nonce}"
             );
-            store.commit_paths(&paths, &message)
+            Ok(store.commit_paths(&paths, &message)?)
         });
         match written {
             Ok(commit) => {
@@ -1836,20 +1868,42 @@ fn apply_group(
 fn write_pending(
     store: &MemoryStore,
     pending: &BTreeMap<String, Option<String>>,
-) -> Result<(), String> {
+) -> Result<(), ApplyError> {
+    let mut blocked = Vec::new();
     for (path, text) in pending {
         let target = store.paths.repo.join(path);
-        match text {
-            Some(text) => write_atomic(&target, text.as_bytes())?,
+        let written = match text {
+            Some(text) => write_atomic(&target, text.as_bytes()),
             None => match std::fs::remove_file(&target) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {error}", target.display()));
+                    Err(error.to_string())
                 }
-                _ => {}
+                _ => Ok(()),
             },
+        };
+        if let Err(error) = written {
+            crate::engine::warn(&format!("memory sync: {}: {error}", target.display()));
+            blocked.push(path.clone());
         }
     }
-    Ok(())
+    if blocked.is_empty() {
+        Ok(())
+    } else {
+        Err(ApplyError::Blocked(blocked))
+    }
+}
+
+/// Why a group of rows was not applied; nothing of its files is left.
+enum ApplyError {
+    /// These paths cannot be written. The other rows can still land.
+    Blocked(Vec<String>),
+    Other(String),
+}
+
+impl From<String> for ApplyError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
 }
 
 /// One identity `sync-identities` lists.
@@ -1872,6 +1926,8 @@ pub struct IdentitiesOutput {
     pub identities: Vec<IdentityEntry>,
     /// Stores that should sync and cannot.
     pub skipped: Vec<SkippedIdentity>,
+    /// Stores without any commit, which hold no memory.
+    pub empty: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -1902,11 +1958,15 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
     let layout = Banks::new(&ctx.data_dir);
     let mut identities = Vec::new();
     let mut skipped = Vec::new();
+    let mut empty = 0;
     for name in identity_names(&ctx.root)? {
         let store = MemoryStore::new(&ctx.root, &name);
         // One without any commit holds no memory: there is nothing to sync and nothing wrong.
+        if store.paths.repo.join(".git").is_dir() && store.never_committed() {
+            empty += 1;
+            continue;
+        }
         if !store.paths.repo.join(".git").is_dir()
-            || store.never_committed()
             || !EngineConfig::for_identity(view, &name).flag("/sync/enabled", true)
         {
             continue;
@@ -1954,6 +2014,7 @@ pub fn identities(ctx: &SyncContext, view: &Value) -> Result<IdentitiesOutput, S
         });
     }
     Ok(IdentitiesOutput {
+        empty,
         machine: ctx.machine.clone(),
         sync_contract: SYNC_CONTRACT,
         identities,

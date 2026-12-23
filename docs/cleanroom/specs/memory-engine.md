@@ -271,7 +271,7 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
   repo, head, banks, bank_paths}], skipped: [{identity_key, reason}]}`: every store under the memory
   root with a repository whose `memory.sync.enabled` (per-identity overrides included) is not
   `false`. One that cannot be read is under `skipped`; a repository that never had a commit holds no
-  memory and is not listed at all. `sync_contract` is `2`; an mhc without the
+  memory and is only counted in `empty`. `sync_contract` is `2`; an mhc without the
   field answers apply without `holds_sha256` and `contains`, and a caller must not sync with it.
 - `mhc memory sync-export --identity-key <k> --since <cursor> --json` prints `{identity_key, machine,
   since, cursor, full, rows, refused, skipped}`. A row is `{kind: file|recall, key, content,
@@ -332,6 +332,10 @@ is here and says the row replaces it (the owner dropped an uncommitted edit, or 
 A live row's parent and `merged` versions are replaced by it (a transport may add every ancestor it
 knows to `merged`): their `.sync-conflict-` copies are removed, or overwritten when the row itself is
 kept beside the file. A copy the owner has written in stays.
+A row counts as synced only when `HEAD` holds it. A path that cannot be written refuses its own rows
+and the others land. mhc runs git with `core.autocrlf=false` and `core.eol=lf` and pins both in the
+repository; a file that differs from `HEAD` only by line endings is no edit, and every export and
+apply gives it its committed bytes back first.
 A replay is harmless, since the store then holds the row and not its parent. Other rows whose
 `origin_machine` is this machine are skipped. When a row's text is written, a copy of the same text
 kept beside the file is removed. A peer hlc more than 5 minutes ahead of this machine's

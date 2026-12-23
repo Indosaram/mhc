@@ -1235,6 +1235,169 @@ fn a_newer_version_replaces_the_copy_of_the_one_it_came_from() {
     assert!(b.0.export(Some(&cursor)).rows.is_empty(), "nothing to send");
 }
 
+/// Merges a branch that edits `files` into the store with `git`, as a reflection does, where the
+/// user's git is set to convert line endings.
+fn merge_edits(m: &Machine, files: &[(&str, &str)], git: &dyn Fn(&[&str])) {
+    let repo = &m.store.paths.repo;
+    let main = m
+        .store
+        .git_ok(repo, &["branch", "--show-current"])
+        .expect("branch");
+    m.store
+        .git_ok(repo, &["checkout", "-q", "-b", "reflection"])
+        .expect("checkout");
+    let files: Vec<(&str, Option<&str>)> =
+        files.iter().map(|(path, text)| (*path, Some(*text))).collect();
+    m.commit(&files);
+    m.store
+        .git_ok(repo, &["checkout", "-q", main.trim()])
+        .expect("checkout");
+    m.store
+        .git_ok(repo, &["config", "--local", "core.autocrlf", "true"])
+        .expect("config");
+    git(&["merge", "-q", "--no-ff", "-m", "reflection", "reflection"]);
+}
+
+const FACTS: &str = "notes/facts/f.md";
+
+#[test]
+fn a_checkout_with_other_line_endings_is_no_edit() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    let repo = b.0.store.paths.repo.clone();
+    let gone = "notes/gone.md";
+    // By a git that does not carry mhc's settings, so the files on disk get CRLF.
+    merge_edits(
+        &b.0,
+        &[(PLAN, &note("merged")), (FACTS, &note("- b")), (gone, &note("old"))],
+        &|args| {
+            let done = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(done.success());
+        },
+    );
+    let on_disk = |path: &str| std::fs::read_to_string(repo.join(path)).expect("read");
+    assert!(on_disk(PLAN).contains("\r\n"));
+    a.0.apply_export(&b.0.export(Some(&b.1)));
+    for path in [PLAN, FACTS, gone] {
+        let crlf = on_disk(path).replace("\r\n", "\n").replace('\n', "\r\n");
+        std::fs::write(repo.join(path), crlf).expect("write");
+    }
+
+    a.0.commit(&[
+        (PLAN, Some(&note("from a"))),
+        (FACTS, Some(&note("- b\n- a"))),
+        (gone, None),
+    ]);
+    let applied = send(&a, &b.0);
+
+    assert!(applied.conflicts.is_empty(), "{applied:?}");
+    assert_eq!(b.0.text(PLAN), Some(note("from a")));
+    assert_eq!(b.0.text(FACTS), Some(note("- b\n- a")));
+    assert_eq!(b.0.text(gone), None);
+    assert!(!repo.join(gone).exists());
+}
+
+#[test]
+fn a_merge_writes_the_stored_bytes_whatever_the_users_git_is_set_to() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (_, b) = pair("base");
+    let repo = b.0.store.paths.repo.clone();
+    let windows = "---\r\ndescription: w\r\n---\r\nreally CRLF\r\n";
+    merge_edits(
+        &b.0,
+        &[(PLAN, &note("merged")), ("notes/w.md", windows)],
+        &|args| {
+            b.0.store.git_ok(&repo, args).expect("merge");
+        },
+    );
+    let on_disk = |path: &str| std::fs::read_to_string(repo.join(path)).expect("read");
+    assert_eq!(on_disk(PLAN), note("merged"));
+
+    let exported = b.0.export(Some(&b.1));
+
+    let row = exported.rows.iter().find(|row| row.key == "notes/w.md");
+    assert_eq!(row.expect("row").content, windows);
+    assert_eq!(on_disk("notes/w.md"), windows);
+    // The next session pins the setting for other gits as well.
+    b.0.store.open().expect("open");
+    let set = b
+        .0
+        .store
+        .git_ok(&repo, &["config", "--local", "core.autocrlf"])
+        .expect("config");
+    assert_eq!(set.trim(), "false");
+}
+
+#[test]
+fn a_text_on_disk_counts_as_synced_only_once_it_is_committed() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let (a, b) = pair("base");
+    a.0.commit(&[(PLAN, Some(&note("from a")))]);
+    // An apply that could be neither committed nor undone left the text.
+    let file = b.0.store.paths.repo.join(PLAN);
+    write_atomic(&file, note("from a").as_bytes()).expect("write");
+
+    let applied = send(&a, &b.0);
+
+    assert!(applied.outcomes[0].contains);
+    assert_eq!(b.0.text(PLAN), Some(note("from a")));
+    assert!(b.0.export(Some(&b.1)).rows.is_empty());
+}
+
+#[test]
+fn a_path_that_cannot_be_written_is_refused_alone() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let b = machine("box-b");
+    // A file where the row needs a directory.
+    std::fs::write(b.store.paths.repo.join("notes/taken"), "x").expect("write");
+    let rows = ["notes/taken/x.md", "notes/fine.md"]
+        .map(|key| file_row(key, Some(&note("x")), None, "mac-a", 1000));
+
+    let applied = b.apply(&Value::Array(rows.to_vec()).to_string());
+
+    assert_eq!(applied.refused.len(), 1, "{applied:?}");
+    assert_eq!(applied.refused[0].key, "notes/taken/x.md");
+    assert!(!applied.refused[0].permanent);
+    assert_eq!(applied.applied, 1);
+    assert_eq!(b.text("notes/fine.md"), Some(note("x")));
+}
+
+#[test]
+fn dropping_a_draft_in_a_seed_file_deletes_nothing() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    const HUMAN: &str = "system/human.md";
+    let b = machine("box-b");
+    let seed = b.text(HUMAN).expect("seed");
+    let file = b.store.paths.repo.join(HUMAN);
+    std::fs::write(&file, format!("{seed}draft\n")).expect("write");
+    let row = file_row(HUMAN, Some(&note("the owner")), None, "mac-a", 1000);
+    let copy = b
+        .apply(&Value::Array(vec![row]).to_string())
+        .conflicts
+        .remove(0);
+    std::fs::write(&file, &seed).expect("write");
+    b.commit(&[(&copy, None)]);
+
+    let exported = b.export(None);
+    assert!(!keys(&exported.rows).contains(&HUMAN.to_owned()));
+    assert!(b.export(Some(&exported.cursor)).rows.is_empty());
+}
+
 #[test]
 fn deleting_one_side_leaves_the_other_on_three_machines() {
     if !crate::engine::git_available() {
@@ -1529,6 +1692,7 @@ fn identities_name_the_contract_and_the_stores_they_leave_out() {
         .map(|store| store.identity_key.as_str())
         .collect();
     assert_eq!(left_out, ["broken", "lost"]);
+    assert_eq!(listed.empty, 1);
 }
 
 #[test]
