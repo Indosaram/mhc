@@ -15,9 +15,14 @@ pub mod chatgpt_subscription_auth;
 pub mod claude_sampling;
 pub mod config_reference;
 pub mod config_reference_error;
+#[cfg(test)]
+#[path = "../tests/support/connect_proxy.rs"]
+pub(crate) mod connect_proxy;
 pub mod cursor_context_limit;
 pub mod deferred_tools;
 pub mod diagnostics;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dial;
 pub mod drop_failed_assistant_turns;
 pub mod empty_response_errors;
 pub mod error_body;

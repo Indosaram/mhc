@@ -35,18 +35,20 @@ use bytes::Bytes;
 use prost::Message as _;
 use serde_json::{Map, Value, json};
 
+use crate::api::openai_responses::wait_for_abort;
 use crate::cursor::composer_prompt::{CURSOR_COMPOSER_PROMPT, is_cursor_composer_model};
 use crate::models::calculate_cost;
 use crate::session_resources::register_session_resource_cleanup;
 use crate::types::{
     AssistantMessage, AssistantMessageEvent, ContentBlock, Context, DoneReason, ErrorReason,
-    Message, Model, SimpleStreamOptions, StreamOptions, TextContent, Tool, ToolCall,
+    Message, Model, ProviderEnv, SimpleStreamOptions, StreamOptions, TextContent, Tool, ToolCall,
     ToolResultMessage, Usage,
 };
 use crate::utils::abort::AbortSignal;
 use crate::utils::block_symbols::StreamingBlockState;
 use crate::utils::cursor_context_limit::record_cursor_context_limit;
 use crate::utils::diagnostics::now_ms;
+use crate::utils::dial::{DialError, connect};
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::provider_headers_to_record;
 use crate::utils::json_parse::{parse_json_with_repair, parse_streaming_json};
@@ -3401,61 +3403,76 @@ impl CursorTransport {
     }
 }
 
-fn parse_base_url(base_url: &str) -> Result<(String, String, bool), String> {
-    let url = url::Url::parse(base_url).map_err(|error| error.to_string())?;
-    let scheme = url.scheme().to_owned();
-    let host = url
-        .host_str()
-        .ok_or_else(|| "base url has no host".to_owned())?
-        .to_owned();
-    let port = url
-        .port_or_known_default()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
-    Ok((format!("{host}:{port}"), host, scheme == "https"))
-}
-
 async fn open_h2(
     base_url: &str,
-) -> Result<(h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>), String> {
-    let (authority, host, tls) = parse_base_url(base_url)?;
-    let tcp = tokio::net::TcpStream::connect(&authority)
+    env: Option<&ProviderEnv>,
+) -> Result<(h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>), StreamFailure> {
+    let target = url::Url::parse(base_url).map_err(|error| StreamFailure {
+        message: error.to_string(),
+        retryable: None,
+    })?;
+    let stream = connect(&target, &[b"h2"], env)
         .await
-        .map_err(|error| error.to_string())?;
-    let _ = tcp.set_nodelay(true);
-
-    if tls {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        let server_name = rustls_pki_types::ServerName::try_from(host.clone())
-            .map_err(|error| error.to_string())?;
-        let stream = connector
-            .connect(server_name, tcp)
+        .map_err(|error| StreamFailure {
+            message: error.to_string(),
+            // Another attempt reads the same address and the same proxy setting.
+            retryable: match error {
+                DialError::NoAddress | DialError::ProxySetting(_) => None,
+                DialError::Proxy { .. } | DialError::Io(_) => {
+                    Some(CursorStreamRetryCause::Transport)
+                }
+            },
+        })?;
+    let (send_request, connection) =
+        h2::client::handshake(stream)
             .await
-            .map_err(|error| error.to_string())?;
-        handshake(stream).await
-    } else {
-        handshake(tcp).await
-    }
-}
-
-async fn handshake<S>(
-    stream: S,
-) -> Result<(h2::client::SendRequest<Bytes>, tokio::task::JoinHandle<()>), String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (send_request, connection) = h2::client::handshake(stream)
-        .await
-        .map_err(|error| error.to_string())?;
+            .map_err(|error| StreamFailure {
+                message: error.to_string(),
+                retryable: Some(CursorStreamRetryCause::Transport),
+            })?;
     let task = tokio::spawn(async move {
         let _ = connection.await;
     });
     Ok((send_request, task))
+}
+
+/// Connects and sends `request`, up to a successful response: the channel to write to and the body.
+async fn open_run(
+    base_url: &str,
+    request: http::Request<()>,
+    env: Option<&ProviderEnv>,
+) -> Result<(CursorTransport, h2::RecvStream), StreamFailure> {
+    let (mut send_request, connection) = open_h2(base_url, env).await?;
+    let (response, send_stream) =
+        send_request
+            .send_request(request, false)
+            .map_err(|error| StreamFailure {
+                message: error.to_string(),
+                retryable: Some(CursorStreamRetryCause::Transport),
+            })?;
+    let response = match response.await {
+        Ok(response) => response,
+        Err(error) => {
+            connection.abort();
+            return Err(StreamFailure {
+                message: map_h2_transport_error(None, &error.to_string(), base_url),
+                retryable: Some(CursorStreamRetryCause::Transport),
+            });
+        }
+    };
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        connection.abort();
+        return Err(StreamFailure {
+            message: format!("Cursor run request failed with status {status}"),
+            retryable: None,
+        });
+    }
+    let transport = CursorTransport {
+        send: Arc::new(tokio::sync::Mutex::new(Some(send_stream))),
+        closed: Arc::new(AtomicBool::new(false)),
+    };
+    Ok((transport, response.into_body()))
 }
 
 fn build_run_request_headers(
@@ -5976,7 +5993,7 @@ async fn fetch_usable_models_response(
     api_key: &str,
     body: &[u8],
 ) -> Option<Vec<u8>> {
-    let (mut send_request, connection) = open_h2(base_url).await.ok()?;
+    let (mut send_request, connection) = open_h2(base_url, None).await.ok()?;
     let request = http::Request::builder()
         .method("POST")
         .uri(CURSOR_GET_USABLE_MODELS_PATH)
@@ -6185,11 +6202,6 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
         provider_headers_to_record(ctx.options.base.request.headers.as_ref()).as_ref(),
     );
 
-    let (mut send_request, connection) =
-        open_h2(&base_url).await.map_err(|message| StreamFailure {
-            message,
-            retryable: Some(CursorStreamRetryCause::Transport),
-        })?;
     let request =
         build_run_request_headers(&base_url, &api_key, &caller_headers).map_err(|message| {
             StreamFailure {
@@ -6197,51 +6209,30 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
                 retryable: None,
             }
         })?;
-    let (response, send_stream) =
-        send_request
-            .send_request(request, false)
-            .map_err(|error| StreamFailure {
-                message: error.to_string(),
-                retryable: Some(CursorStreamRetryCause::Transport),
-            })?;
-    let transport = CursorTransport {
-        send: Arc::new(tokio::sync::Mutex::new(Some(send_stream))),
-        closed: Arc::new(AtomicBool::new(false)),
-    };
-
-    let response = match response.await {
-        Ok(response) => response,
-        Err(error) => {
-            connection.abort();
-            transport.close();
-            let message = map_h2_transport_error(None, &error.to_string(), &base_url);
+    let abort_signal = ctx.options.base.request.signal.clone();
+    let health_fail_threshold_ms = ctx
+        .options
+        .stream_health_fail_threshold_ms
+        .unwrap_or(CURSOR_STREAM_HEALTH_FAIL_THRESHOLD_MS);
+    let (transport, mut body) = tokio::select! {
+        biased;
+        () = wait_for_abort(abort_signal.as_ref()) => {
+            return Err(StreamFailure { message: "Request was aborted".to_owned(), retryable: None });
+        }
+        () = tokio::time::sleep(Duration::from_millis(health_fail_threshold_ms)) => {
             return Err(StreamFailure {
-                message,
+                message: format!("Cursor connection timed out after {health_fail_threshold_ms}ms"),
                 retryable: Some(CursorStreamRetryCause::Transport),
             });
         }
+        opened = open_run(&base_url, request, ctx.options.base.request.env.as_ref()) => opened?,
     };
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        connection.abort();
-        transport.close();
-        return Err(StreamFailure {
-            message: format!("Cursor run request failed with status {status}"),
-            retryable: None,
-        });
-    }
 
     if ctx.attempt == 1 {
         ctx.stream.push(AssistantMessageEvent::Start {
             partial: ctx.output.clone(),
         });
     }
-
-    let mut body = response.into_body();
-    let health_fail_threshold_ms = ctx
-        .options
-        .stream_health_fail_threshold_ms
-        .unwrap_or(CURSOR_STREAM_HEALTH_FAIL_THRESHOLD_MS);
 
     let heartbeat = {
         let transport = transport.clone();
@@ -6272,7 +6263,6 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
     let mut pending: Vec<u8> = Vec::new();
     let mut end_stream_error: Option<String> = None;
     let mut saw_turn_ended = false;
-    let abort_signal = ctx.options.base.request.signal.clone();
 
     let outcome: Result<AttemptOutcome, StreamFailure> = loop {
         if saw_turn_ended {
@@ -6282,12 +6272,7 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
         tokio::pin!(deadline);
         let next = tokio::select! {
             biased;
-            _ = async {
-                match &abort_signal {
-                    Some(signal) => signal.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            } => {
+            () = wait_for_abort(abort_signal.as_ref()) => {
                 break Err(StreamFailure { message: "Request was aborted".to_owned(), retryable: None });
             }
             _ = &mut deadline => {

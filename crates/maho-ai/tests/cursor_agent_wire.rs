@@ -11,8 +11,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use h2::server;
 use prost::Message as _;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 
 use maho_ai::api::cursor_agent::r#gen::agent_pb::{
     AgentClientMessage, AgentServerMessage, ConversationAction, ExecServerMessage,
@@ -26,8 +27,10 @@ use maho_ai::api::cursor_agent::types::{
 use maho_ai::api::cursor_agent::{frame_connect_message, stream_with_options};
 use maho_ai::types::{
     AssistantMessageEvent, ContentBlock, Context, InputModality, Message, Model, ModelCost,
-    StopReason, ToolResultMessage, UserContent, UserMessage,
+    ProviderEnv, StopReason, ToolResultMessage, UserContent, UserMessage,
 };
+
+use crate::support::connect_proxy::connect_proxy;
 
 const CONNECT_END_STREAM_FLAG: u8 = 0b0000_0010;
 
@@ -881,6 +884,105 @@ async fn aborts_cleanly_when_the_caller_cancels_mid_stream() {
     let _ = stream.collect().await;
     let message = stream.result().await.expect("result");
     assert_eq!(message.stop_reason, StopReason::Aborted);
+}
+
+#[tokio::test]
+async fn the_run_goes_through_the_proxy_of_the_request() {
+    let base_url = start_server(|mut stream| async move {
+        stream.send(text_delta_frame("Hello")).await;
+        stream.send(turn_ended_frame()).await;
+        stream.end();
+    })
+    .await;
+    let origin = base_url
+        .strip_prefix("http://")
+        .expect("http URL")
+        .parse()
+        .expect("server address");
+    let (proxy, head) = connect_proxy("HTTP/1.1 200 Connection established", Some(origin)).await;
+    let mut base = options_with_key("test-token");
+    base.request.env = Some(ProviderEnv::from([(
+        "HTTP_PROXY".to_owned(),
+        format!("http://{proxy}"),
+    )]));
+    // The name does not resolve, so only the proxy can reach it.
+    let (_events, message) = collect(
+        "http://cursor.invalid",
+        CursorAgentOptions {
+            base,
+            stream_stall_max_retries: Some(0),
+            ..CursorAgentOptions::default()
+        },
+        hello_context(),
+    )
+    .await;
+    assert_eq!(message.error_message, None);
+    assert_eq!(message.stop_reason, StopReason::Stop);
+    let head = head.await.expect("request head");
+    assert!(head.starts_with("CONNECT cursor.invalid:80 "), "{head}");
+}
+
+/// Accepts one connection, reports its first byte, and never answers.
+async fn start_silent_server() -> (String, oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let (contacted_tx, contacted) = oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        socket.read_u8().await.expect("first byte");
+        contacted_tx.send(()).expect("the test keeps the receiver");
+        // Keeps the socket open until the test's runtime ends.
+        std::future::pending::<()>().await;
+    });
+    (format!("http://{address}"), contacted)
+}
+
+#[tokio::test]
+async fn a_server_that_never_answers_ends_the_attempt_at_the_health_threshold() {
+    let (base_url, _contacted) = start_silent_server().await;
+    let options = CursorAgentOptions {
+        base: options_with_key("test-token"),
+        stream_health_fail_threshold_ms: Some(100),
+        stream_stall_max_retries: Some(0),
+        ..CursorAgentOptions::default()
+    };
+    let (_events, message) = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect(&base_url, options, hello_context()),
+    )
+    .await
+    .expect("the attempt ended");
+    assert_eq!(message.stop_reason, StopReason::Error);
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Cursor connection timed out after 100ms")
+    );
+}
+
+#[tokio::test]
+async fn an_abort_ends_a_connection_the_server_never_answers() {
+    let (base_url, contacted) = start_silent_server().await;
+    let controller = maho_ai::utils::abort::AbortController::new();
+    let mut base = options_with_key("test-token");
+    base.request.signal = Some(controller.signal());
+    let options = CursorAgentOptions {
+        base,
+        ..CursorAgentOptions::default()
+    };
+    let stream = stream_with_options(&build_model(&base_url), &hello_context(), Some(options));
+    // Shorter than the 30 s after which the connection would time out by itself.
+    let message = tokio::time::timeout(Duration::from_secs(10), async {
+        contacted.await.expect("the client connected");
+        controller.abort(None);
+        stream.result().await.expect("result")
+    })
+    .await
+    .expect("the abort ended the attempt");
+    assert_eq!(message.stop_reason, StopReason::Aborted);
+    assert_eq!(
+        message.error_message.as_deref(),
+        Some("Request was aborted")
+    );
 }
 
 #[tokio::test]

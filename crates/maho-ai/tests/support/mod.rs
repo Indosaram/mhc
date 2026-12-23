@@ -7,5 +7,6 @@
 
 #![allow(dead_code)]
 
+pub mod connect_proxy;
 pub mod mock_server;
 pub mod replay;
