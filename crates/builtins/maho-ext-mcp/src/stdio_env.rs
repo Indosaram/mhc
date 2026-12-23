@@ -1,5 +1,22 @@
-//! Secret filtering for the host session environment handed to stdio servers.
-use std::collections::BTreeMap;
+//! The environment of a stdio server: secret filtering of the host session's part, then the layers.
+use std::{collections::BTreeMap, ffi::OsString};
+
+/// Variables of this process that every server outside a project policy starts with.
+const AMBIENT_KEYS: [&str; 13] = [
+    "HOME",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "USER",
+    "USERPROFILE",
+    "SystemRoot",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+];
 
 const EXACT_KEYS: &[&str] = &[
     "NO_UPDATE_NOTIFIER",
@@ -48,4 +65,47 @@ pub fn filter_host_env(env: &BTreeMap<String, String>) -> BTreeMap<String, Strin
         .filter(|(key, _)| !is_filtered_env_key(key))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
+}
+
+/// The filtered host environment with the server's configured variables on top.
+pub fn server_env(
+    host: Option<&BTreeMap<String, String>>,
+    configured: Option<&BTreeMap<String, String>>,
+    windows: bool,
+) -> BTreeMap<String, String> {
+    let mut env = host.map(filter_host_env).unwrap_or_default();
+    overlay(&mut env, configured.cloned().unwrap_or_default(), windows);
+    env
+}
+
+/// The complete environment a server is spawned with: `env` over the ambient variables, if wanted.
+pub fn spawn_env(env: &BTreeMap<String, String>, ambient: bool) -> BTreeMap<String, OsString> {
+    let mut merged = BTreeMap::new();
+    if ambient {
+        for key in AMBIENT_KEYS {
+            if let Some(value) = std::env::var_os(key)
+                && !value.to_string_lossy().starts_with("()")
+            {
+                merged.insert(key.to_owned(), value);
+            }
+        }
+    }
+    let env = env
+        .iter()
+        .map(|(key, value)| (key.clone(), OsString::from(value)))
+        .collect();
+    overlay(&mut merged, env, cfg!(windows));
+    merged
+}
+
+/// Windows ignores the case of variable names: there a configured `PATH` must replace the host's
+/// `Path` instead of sitting next to it. The spelling already present is kept.
+fn overlay<V>(env: &mut BTreeMap<String, V>, layer: BTreeMap<String, V>, windows: bool) {
+    for (key, value) in layer {
+        let present = env
+            .keys()
+            .find(|present| windows && present.eq_ignore_ascii_case(&key))
+            .cloned();
+        env.insert(present.unwrap_or(key), value);
+    }
 }

@@ -123,48 +123,21 @@ pub async fn diagnose_mcp_connect_failure(
     else {
         return connect_error(server, cause, None);
     };
-    let mut merged = BTreeMap::new();
-    for key in [
-        "HOME",
-        "LOGNAME",
-        "PATH",
-        "SHELL",
-        "TERM",
-        "USER",
-        "USERPROFILE",
-        "SystemRoot",
-        "ComSpec",
-        "PATHEXT",
-        "TEMP",
-        "TMP",
-        "USERNAME",
-    ] {
-        if let Ok(value) = std::env::var(key)
-            && !value.starts_with("()")
-        {
-            merged.insert(key.to_owned(), value);
-        }
-    }
-    if let Some(env) = env {
-        merged.extend(crate::stdio_env::filter_host_env(env));
-    }
-    merged.extend(config.env.clone().unwrap_or_default());
-    let mut process = tokio::process::Command::new(command);
-    process
-        .args(config.args.as_deref().unwrap_or(&[]))
-        .env_clear()
-        .envs(&merged)
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    if let Some(cwd) = &config.cwd {
-        process.current_dir(cwd);
-    }
-    // senpi#3965: an MCP server command can be a console-subsystem exe on Windows; never flash its own console window.
-    #[cfg(windows)]
-    process.creation_flags(0x0800_0000);
-    process.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = async {
-        let mut child = process.spawn()?;
+    let merged = crate::stdio_env::spawn_env(
+        &crate::stdio_env::server_env(env, config.env.as_ref(), cfg!(windows)),
+        true,
+    );
+    let spawned = crate::transport_sdk::stdio_command(
+        command,
+        config.args.as_deref().unwrap_or(&[]),
+        config.cwd.as_deref(),
+        &merged,
+    )
+    .stdin(Stdio::null())
+    .spawn();
+    let root = spawned.as_ref().ok().and_then(tokio::process::Child::id);
+    let mut output = Box::pin(async move {
+        let mut child = spawned?;
         let mut stdout = child.stdout.take().expect("piped diagnostic stdout");
         let mut stderr = child.stderr.take().expect("piped diagnostic stderr");
         let mut out = Vec::new();
@@ -186,22 +159,36 @@ pub async fn diagnose_mcp_connect_failure(
         let (stdout, stderr) = (out, err);
         child.wait().await?;
         Ok::<_, std::io::Error>((stdout, stderr))
-    };
+    });
     let diagnostic = match tokio::time::timeout(
         Duration::from_millis(MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS),
-        output,
+        &mut output,
     )
     .await
     {
-        Err(_) => Some(format!(
-            "diagnostic rerun timed out after {MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS}ms"
-        )),
+        Err(_) => {
+            // The server is a grandchild behind a wrapper such as npx.cmd, out of kill_on_drop's reach.
+            if let Some(root) = root {
+                let wait = Duration::from_millis(200);
+                tokio::select! {
+                    () = crate::process_tree::reap_process_tree(root, wait, wait) => {}
+                    // Polled so that the killed root is waited for; only the reap ends the select.
+                    () = async {
+                        let _ = output.await;
+                        std::future::pending::<()>().await;
+                    } => {}
+                }
+            }
+            Some(format!(
+                "diagnostic rerun timed out after {MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS}ms"
+            ))
+        }
         Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             let cwd = config.cwd.clone().unwrap_or_else(|| {
                 std::env::current_dir()
                     .map_or_else(|_| String::new(), |path| path.display().to_string())
             });
-            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",merged.get("PATH").map_or("",String::as_str))).join("\n"))
+            Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",merged.get("PATH").map_or_else(Default::default,|path|path.to_string_lossy()))).join("\n"))
         }
         Ok(Err(_)) => None,
         Ok(Ok((stdout, stderr))) => {
