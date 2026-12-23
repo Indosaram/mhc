@@ -150,7 +150,7 @@ async fn read_within_limit(
 /// Replace the file's contents with `bytes`, like `std::fs::write`. The open does not truncate: the descriptor must be
 /// authorized before even a destructive write, and a write whose open the filesystem answers only after the call gave
 /// up must not empty the file then, so truncation waits for the handle.
-async fn write_whole(
+pub async fn write_whole(
     path: &Path,
     bytes: &[u8],
     signal: &AbortSignal,

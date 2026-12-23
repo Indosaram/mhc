@@ -12,27 +12,37 @@ use unicode_normalization::UnicodeNormalization;
 /// DIVERGENCE: upstream always turns a Unicode space into an ASCII one. A name that exists with its own Unicode space
 /// (a macOS screenshot, an ideographic space) wins here; only such an argument costs an lstat.
 pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
-    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let converted = normalize_unicode_spaces(path);
     if converted != path {
-        let literal = expand_path_with(path, home);
+        let literal = expand_path_with(path, home_variable);
         if std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok() {
             return literal;
         }
     }
-    expand_path_with(&converted, home)
+    expand_path_with(&converted, home_variable)
+}
+
+/// The home directory `~` stands for in a path argument.
+pub fn home_variable() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
 }
 
 pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
     let expanded = expand_percent_variables(path.strip_prefix('@').unwrap_or(path));
     // Parity with senpi's `normalizePath`: a `/mnt/c/...`, `/cygdrive/c/...` or `/c/...` path pasted
     // from WSL/Git Bash names a Windows drive on Windows, and a `file://` URL is a local path.
-    let normalized = native_shell_path(&expanded);
-    if normalized.starts_with("file://")
-        && let Some(local) = file_url_to_path(&normalized)
+    if expanded.starts_with("file://")
+        && let Some(local) = file_url_to_path(&expanded)
     {
         return local;
     }
+    expand_shell_path(&expanded, home)
+}
+
+/// The path a Unix shell spelling names: `~` is `home`, and on Windows `/c/x` and `/tmp/x` are native paths. Every
+/// other character is kept, for a caller whose paths carry no `@`, URL or Unicode space notation.
+pub fn expand_shell_path(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+    let normalized = native_shell_path(path);
     let is_tilde = normalized == "~"
         || normalized.starts_with("~/")
         || (cfg!(windows) && normalized.starts_with("~\\"));

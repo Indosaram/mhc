@@ -634,6 +634,7 @@ mod tests {
         assert!(decide(patch("*** Add File: src/added.ts")).await);
         assert!(!decide(patch("*** Add File: x\u{2028}/../../outside/target.txt")).await);
         assert!(!decide(patch("*** Add File: .env")).await);
+        assert!(!decide(patch("*** Add File: ~/outside.txt")).await);
         assert!(!decide(json!({"input":"not a patch"})).await);
     }
 

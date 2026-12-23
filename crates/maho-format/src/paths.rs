@@ -1,4 +1,5 @@
 //! Spec §2: paths named by a tool call, resolved against the cwd and normalized lexically.
+use maho_tools::path_utils::{expand_shell_path, home_variable};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
@@ -70,15 +71,10 @@ pub fn collect_paths(tool_name: &str, input: &Value, details: Option<&Value>) ->
     out.0
 }
 
-/// `path` against `cwd` (absolute paths stay), with `.` dropped and `..` popping a component.
+/// `path` against `cwd` (absolute paths stay), with `.` dropped and `..` popping a component. `~` and the Windows
+/// shell spellings name the file the tool wrote.
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let raw = Path::new(path);
-    let joined = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        cwd.join(raw)
-    };
-    normalize(&joined)
+    normalize(&cwd.join(expand_shell_path(path, home_variable)))
 }
 
 /// Lexical normalization; no symlink resolution.

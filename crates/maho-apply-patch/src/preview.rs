@@ -4,13 +4,38 @@ use crate::{
     types::{ApplyPatchOperation, ApplyPatchPreview, ApplyPatchPreviewFile, ParsedPatch},
     workspace::resolve_patch_path,
 };
-use std::path::Path;
+use maho_tools::text_encoding::{TextEncoding, decode_text};
+use std::{borrow::Cow, path::Path};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatchFileSnapshot {
     pub exists: bool,
     pub content: String,
     pub binary: bool,
     pub bytes: Option<Vec<u8>>,
+    /// How the file stores `content`.
+    pub encoding: TextEncoding,
+    /// Whether the text starts with U+FEFF, which `content` leaves out.
+    pub bom: bool,
+}
+impl PatchFileSnapshot {
+    /// The file bytes for `content` in the encoding of this file, with its byte order mark.
+    ///
+    /// SAFETY-DIVERGENCE(senpi gpt-apply-patch/apply.ts): upstream drops the byte order mark, and refuses CP949 and
+    /// UTF-16 text as binary.
+    pub(crate) fn encode(&self, content: &str, path: &str) -> Result<Vec<u8>, String> {
+        let text = if self.bom {
+            Cow::Owned(format!("\u{feff}{content}"))
+        } else {
+            Cow::Borrowed(content)
+        };
+        self.encoding.encode(&text).map_err(|character| {
+            format!(
+                "apply_patch cannot update {path}: it is stored as {}, which has no code for '{character}' (U+{:04X}), so the file was not changed. Leave that character out or convert the file to UTF-8 first.",
+                self.encoding.detected_name(),
+                u32::from(character)
+            )
+        })
+    }
 }
 /// Opens through the identity guard, so a patch can neither read nor replace a device identity file (senpi#7528).
 pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, std::io::Error> {
@@ -26,28 +51,41 @@ pub async fn read_patch_file_snapshot(path: &Path) -> Result<PatchFileSnapshot, 
     };
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).await?;
-    if bytes.contains(&0) {
-        return Ok(PatchFileSnapshot {
-            exists: true,
-            content: String::new(),
-            binary: true,
-            bytes: Some(bytes),
+    let text = decode_text(&bytes)
+        .ok()
+        .filter(|decoded| !decoded.text.contains('\0'))
+        .map(|decoded| {
+            let unmarked = decoded.text.strip_prefix('\u{feff}');
+            PatchFileSnapshot {
+                exists: true,
+                content: unmarked.unwrap_or(&decoded.text).into(),
+                encoding: decoded.encoding,
+                bom: unmarked.is_some(),
+                ..Default::default()
+            }
         });
+    Ok(text.unwrap_or_else(|| PatchFileSnapshot {
+        exists: true,
+        binary: true,
+        bytes: Some(bytes),
+        ..Default::default()
+    }))
+}
+/// The file a move writes to, or `None` when `destination` is the source file itself: the same path, another spelling
+/// of it (letter case, a linked directory) or a second link to it.
+pub(crate) async fn read_move_destination(
+    source: &Path,
+    destination: &Path,
+) -> Result<Option<PatchFileSnapshot>, std::io::Error> {
+    if destination == source {
+        return Ok(None);
     }
-    match String::from_utf8(bytes) {
-        Ok(content) => Ok(PatchFileSnapshot {
-            exists: true,
-            content: content.strip_prefix('\u{feff}').unwrap_or(&content).into(),
-            binary: false,
-            bytes: None,
-        }),
-        Err(error) => Ok(PatchFileSnapshot {
-            exists: true,
-            content: String::new(),
-            binary: true,
-            bytes: Some(error.into_bytes()),
-        }),
-    }
+    let snapshot = read_patch_file_snapshot(destination).await?;
+    let same_file = snapshot.exists
+        && maho_machine_ops::is_same_file(source, destination)
+            .await
+            .map_err(|error| std::io::Error::other(error.message))?;
+    Ok((!same_file).then_some(snapshot))
 }
 pub fn build_patch_preview_file(
     hunk: &ParsedPatch,
@@ -152,25 +190,21 @@ pub async fn create_patch_preview(cwd: &Path, hunks: &[ParsedPatch]) -> ApplyPat
                 | ParsedPatch::Delete { file_path }
                 | ParsedPatch::Update { file_path, .. } => file_path,
             };
-            let source = read_patch_file_snapshot(&resolve_patch_path(cwd, Path::new(path)))
+            let source_path = resolve_patch_path(cwd, Path::new(path));
+            let source = read_patch_file_snapshot(&source_path)
                 .await
                 .map_err(|error| error.to_string())?;
-            let destination = if let ParsedPatch::Update {
-                move_path: Some(destination),
-                ..
-            } = hunk
-            {
-                if destination != path && !destination.is_empty() {
-                    Some(
-                        read_patch_file_snapshot(&resolve_patch_path(cwd, Path::new(destination)))
-                            .await
-                            .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
+            let destination = match hunk {
+                ParsedPatch::Update {
+                    move_path: Some(destination),
+                    ..
+                } if !destination.is_empty() => read_move_destination(
+                    &source_path,
+                    &resolve_patch_path(cwd, Path::new(destination)),
+                )
+                .await
+                .map_err(|error| error.to_string())?,
+                _ => None,
             };
             let content = match hunk {
                 ParsedPatch::Add { content, .. } => content.clone(),
@@ -185,7 +219,9 @@ pub async fn create_patch_preview(cwd: &Path, hunks: &[ParsedPatch]) -> ApplyPat
                     } else if chunks.is_empty() {
                         source.content.clone()
                     } else {
-                        replace_chunks(&source.content, path, chunks)?.0
+                        let content = replace_chunks(&source.content, path, chunks)?.0;
+                        source.encode(&content, path)?;
+                        content
                     }
                 }
             };

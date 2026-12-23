@@ -13,8 +13,9 @@ const UTF16_BE_BOM: [u8; 2] = [0xfe, 0xff];
 
 /// How a file stores its text. The UTF-16 variants always carry a byte order mark, which is not part of the text;
 /// a UTF-8 byte order mark stays in the text as U+FEFF.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextEncoding {
+    #[default]
     Utf8,
     Utf16Le,
     Utf16Be,
