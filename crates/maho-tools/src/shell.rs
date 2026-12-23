@@ -27,7 +27,7 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV};
+pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV, is_wsl_launcher};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();

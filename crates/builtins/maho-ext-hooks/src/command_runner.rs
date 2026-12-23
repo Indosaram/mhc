@@ -8,6 +8,10 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
+/// How long a pipe may stay silent after the hook ended before a process that still holds it open is
+/// no longer waited for.
+const EXIT_OUTPUT_GRACE: Duration = Duration::from_millis(250);
+
 pub struct CommandHookRunOptions<'a> {
     pub cwd: &'a Path,
     pub env_passthrough: &'a [String],
@@ -59,23 +63,16 @@ pub async fn run_command_hook(
             .unwrap_or(serde_json::Value::Null),
     )
     .map_err(std::io::Error::other)?;
-    let inherited = std::env::vars().collect::<BTreeMap<_, _>>();
+    let inherited = maho_support::utf8_env()
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
     let env = build_hook_environment(
         handler,
         event,
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
-    let mut process = if cfg!(windows) {
-        let shell = maho_tools::shell::get_shell_config(None).map_err(std::io::Error::other)?;
-        let mut process = tokio::process::Command::new(shell.shell);
-        process.args(shell.args).arg(command);
-        process
-    } else {
-        let mut process = tokio::process::Command::new("/bin/sh");
-        process.args(["-c", command]);
-        process
-    };
+    let mut process = shell_process(command, handler.config.command_windows.is_some());
     process
         .current_dir(options.cwd)
         .env_clear()
@@ -91,25 +88,63 @@ pub async fn run_command_hook(
     #[cfg(windows)]
     process.creation_flags(0x0000_0200 | 0x0800_0000);
     let mut child = process.spawn()?;
-    let pid = child.id();
-    let tracked_pid = pid.and_then(|pid| i32::try_from(pid).ok());
+    let tracked_pid = child.id().and_then(|pid| i32::try_from(pid).ok());
     if let Some(pid) = tracked_pid {
         maho_tools::shell::track_detached_child_pid(pid);
     }
-    let result = run_spawned_hook(
-        command,
-        input,
-        &options,
-        start,
-        timeout_seconds,
-        &mut child,
-        pid,
-    )
-    .await;
+    let result =
+        run_spawned_hook(command, input, &options, start, timeout_seconds, &mut child).await;
     if let Some(pid) = tracked_pid {
         maho_tools::shell::untrack_detached_child_pid(pid);
     }
     result
+}
+
+/// The shell a hook command runs in.
+///
+/// DIVERGENCE(hooks/command-runner.ts): upstream runs every command in cmd.exe on Windows. Here only
+/// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in Git Bash when
+/// there is one and in cmd.exe otherwise.
+#[cfg(windows)]
+fn shell_process(command: &str, is_windows_command: bool) -> tokio::process::Command {
+    if let Some(bash) = bash_for_hook(is_windows_command, || {
+        maho_tools::shell::get_shell_config(None)
+    }) {
+        let mut process = tokio::process::Command::new(bash.shell);
+        process.args(bash.args).arg(command);
+        return process;
+    }
+    let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let mut process = tokio::process::Command::new(cmd);
+    // cmd.exe does not understand the `\"` escaping of `arg`, so the text is passed as written.
+    process.raw_arg(format!("/d /s /c \"{command}\""));
+    process
+}
+
+#[cfg(not(windows))]
+fn shell_process(command: &str, _is_windows_command: bool) -> tokio::process::Command {
+    let mut process = tokio::process::Command::new("/bin/sh");
+    process.args(["-c", command]);
+    process
+}
+
+/// The bash a hook runs in on Windows; `None` means cmd.exe.
+///
+/// WSL bash is never used, not even when it is the configured shell: it takes its script from standard
+/// input, where a hook gets its JSON, so the command would not run and a blocking hook would pass.
+#[cfg(any(windows, test))]
+fn bash_for_hook(
+    is_windows_command: bool,
+    bash: impl FnOnce() -> Result<maho_tools::shell::ShellConfig, String>,
+) -> Option<maho_tools::shell::ShellConfig> {
+    use maho_tools::shell::{ShellKind, is_wsl_launcher};
+    if is_windows_command {
+        return None;
+    }
+    bash().ok().filter(|config| {
+        matches!(config.kind, Some(ShellKind::Bash | ShellKind::Sh))
+            && !is_wsl_launcher(&config.shell)
+    })
 }
 
 async fn run_spawned_hook(
@@ -119,7 +154,6 @@ async fn run_spawned_hook(
     start: Instant,
     timeout_seconds: f64,
     child: &mut tokio::process::Child,
-    pid: Option<u32>,
 ) -> std::io::Result<CommandHookRunResult> {
     let stdout = child
         .stdout
@@ -137,8 +171,8 @@ async fn run_spawned_hook(
         .output_policy
         .and_then(|p| p.max_stderr_bytes)
         .unwrap_or(DEFAULT_STDERR_LIMIT_BYTES);
-    let out = tokio::spawn(capture_stream(stdout, stdout_limit));
-    let err = tokio::spawn(capture_stream(stderr, stderr_limit));
+    let mut stdout = StreamCapture::new(stdout, stdout_limit);
+    let mut stderr = StreamCapture::new(stderr, stderr_limit);
     let payload = serde_json::to_vec(input).map_err(std::io::Error::other)?;
     let mut stdin = child.stdin.take();
     let write = async move {
@@ -161,16 +195,60 @@ async fn run_spawned_hook(
         }
     };
     tokio::pin!(cancel);
-    let (status, timed_out, aborted) = loop {
+    let (status, timed_out, mut aborted) = loop {
         tokio::select! {
-            result=&mut write,if !written=>{written=true;if let Err(error)=result&&error.kind()!=std::io::ErrorKind::BrokenPipe {kill_child_tree(child,pid).await?;child.wait().await?;return Err(error);}}
-            status=child.wait()=>break (status?,false,false),
-            _=&mut timeout=>{kill_child_tree(child,pid).await?;break (child.wait().await?,true,false)},
-            _=&mut cancel=>{kill_child_tree(child,pid).await?;break (child.wait().await?,false,true)},
+            result = &mut write, if !written => {
+                written = true;
+                if let Err(error) = result
+                    && error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    kill_child_tree(child).await?;
+                    return Err(error);
+                }
+            }
+            result = stdout.read_chunk() => result?,
+            result = stderr.read_chunk() => result?,
+            status = child.wait() => break (status?, false, false),
+            () = &mut timeout => {
+                kill_child_tree(child).await?;
+                break (child.wait().await?, true, false);
+            }
+            () = &mut cancel => {
+                kill_child_tree(child).await?;
+                break (child.wait().await?, false, true);
+            }
         }
     };
-    let stdout = out.await.map_err(std::io::Error::other)??;
-    let stderr = err.await.map_err(std::io::Error::other)??;
+    // A process the hook left behind can hold the pipes open for as long as it lives.
+    if timed_out || aborted {
+        // The tree is dead, so only a process that left it can still write: do not follow it.
+        let rest = async {
+            while stdout.is_open() || stderr.is_open() {
+                tokio::select! {
+                    result = stdout.read_chunk() => result?,
+                    result = stderr.read_chunk() => result?,
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        if let Ok(result) = tokio::time::timeout(EXIT_OUTPUT_GRACE, rest).await {
+            result?;
+        }
+    } else {
+        // The hook ended by itself, so its exit code stands even when the timeout ends this wait.
+        while stdout.is_open() || stderr.is_open() {
+            tokio::select! {
+                result = stdout.read_chunk() => result?,
+                result = stderr.read_chunk() => result?,
+                () = tokio::time::sleep(EXIT_OUTPUT_GRACE) => break,
+                () = &mut timeout => break,
+                () = &mut cancel => {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+    }
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
@@ -196,47 +274,20 @@ async fn run_spawned_hook(
         timed_out,
         aborted,
         timeout_seconds,
-        stdout,
-        stderr,
+        stdout.finish(),
+        stderr.finish(),
     )
 }
 
-async fn kill_child_tree(
-    child: &mut tokio::process::Child,
-    pid: Option<u32>,
-) -> std::io::Result<()> {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        let pid = i32::try_from(pid).map_err(std::io::Error::other)?;
-        match nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        ) {
-            Ok(()) => {}
-            Err(nix::errno::Errno::ESRCH) => {}
-            Err(error) => return Err(std::io::Error::other(error)),
-        }
-        return Ok(());
+/// End the hook and its descendants, and reap the hook.
+async fn kill_child_tree(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    // The id is there only until the child is reaped, so it cannot name another process.
+    if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        tokio::task::spawn_blocking(move || maho_tools::shell::kill_process_tree(pid))
+            .await
+            .map_err(std::io::Error::other)?;
     }
-    #[cfg(windows)]
-    if let Some(pid) = pid {
-        let env = std::env::vars().collect();
-        for taskkill in maho_tools::shell::windows_taskkill_candidates(&env) {
-            let status = tokio::process::Command::new(taskkill)
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
-            if matches!(status, Ok(status) if status.success() || status.code()==Some(128)) {
-                return Ok(());
-            }
-        }
-        child.start_kill()?;
-        return Ok(());
-    }
-    child.start_kill()
+    child.kill().await
 }
 
 #[derive(Default)]
@@ -245,25 +296,51 @@ struct Captured {
     total_bytes: usize,
     kept_bytes: usize,
 }
-async fn capture_stream(
-    mut stream: impl AsyncRead + Unpin,
+
+/// Keeps the first `limit` bytes of a stream and counts the rest.
+struct StreamCapture<R> {
+    /// `None` once the stream ended.
+    stream: Option<R>,
     limit: usize,
-) -> std::io::Result<Captured> {
-    let mut captured = Captured::default();
-    let mut buffer = [0; 8192];
-    loop {
-        let bytes = stream.read(&mut buffer).await?;
-        if bytes == 0 {
-            break;
+    kept: Vec<u8>,
+    total_bytes: usize,
+    buffer: Vec<u8>,
+}
+impl<R: AsyncRead + Unpin> StreamCapture<R> {
+    fn new(stream: R, limit: usize) -> Self {
+        Self {
+            stream: Some(stream),
+            limit,
+            kept: Vec::new(),
+            total_bytes: 0,
+            buffer: vec![0; 8192],
         }
-        captured.total_bytes += bytes;
-        let keep = bytes.min(limit.saturating_sub(captured.kept_bytes));
-        captured
-            .text
-            .push_str(&String::from_utf8_lossy(&buffer[..keep]));
-        captured.kept_bytes += keep;
     }
-    Ok(captured)
+    fn is_open(&self) -> bool {
+        self.stream.is_some()
+    }
+    /// Take what the stream has next. Never returns after its end; dropping the future loses nothing.
+    async fn read_chunk(&mut self) -> std::io::Result<()> {
+        let Some(stream) = &mut self.stream else {
+            return std::future::pending().await;
+        };
+        let bytes = stream.read(&mut self.buffer).await?;
+        if bytes == 0 {
+            self.stream = None;
+        }
+        self.total_bytes += bytes;
+        let keep = bytes.min(self.limit.saturating_sub(self.kept.len()));
+        self.kept.extend_from_slice(&self.buffer[..keep]);
+        Ok(())
+    }
+    /// Decoded once here, so a character split between two reads stays whole.
+    fn finish(self) -> Captured {
+        Captured {
+            text: String::from_utf8_lossy(&self.kept).into_owned(),
+            total_bytes: self.total_bytes,
+            kept_bytes: self.kept.len(),
+        }
+    }
 }
 
 #[expect(
@@ -424,12 +501,220 @@ mod tests {
         assert_eq!(result.exit_code, None);
         Ok(())
     }
+    async fn capture(stream: impl AsyncRead + Unpin, limit: usize) -> std::io::Result<Captured> {
+        let mut capture = StreamCapture::new(stream, limit);
+        while capture.is_open() {
+            capture.read_chunk().await?;
+        }
+        Ok(capture.finish())
+    }
     #[tokio::test]
     async fn capture_caps_before_concatenation() -> std::io::Result<()> {
-        let captured = capture_stream(&vec![b'x'; 4096][..], 128).await?;
+        let captured = capture(&vec![b'x'; 4096][..], 128).await?;
         assert_eq!(captured.total_bytes, 4096);
         assert_eq!(captured.kept_bytes, 128);
         assert_eq!(captured.text.len(), 128);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn capture_keeps_a_character_split_between_reads() -> std::io::Result<()> {
+        let (first, second) = "가".as_bytes().split_at(1);
+        assert_eq!(capture(first.chain(second), 128).await?.text, "가");
+        Ok(())
+    }
+    #[test]
+    fn hooks_never_run_in_wsl_bash() {
+        use maho_tools::shell::shell_config_for_path;
+        let choose = |windows_command, path: &str| {
+            bash_for_hook(windows_command, || Ok(shell_config_for_path(path)))
+                .map(|config| config.shell)
+        };
+        for launcher in [
+            r"C:\Windows\System32\bash.exe",
+            r"C:\Windows\Sysnative\bash.exe",
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+        ] {
+            assert_eq!(choose(false, launcher), None, "{launcher}");
+        }
+        let git = r"C:\Program Files\Git\bin\bash.exe";
+        assert_eq!(choose(false, git).as_deref(), Some(git));
+        assert_eq!(choose(true, git), None);
+        assert_eq!(choose(false, r"C:\Windows\System32\cmd.exe"), None);
+        assert_eq!(bash_for_hook(false, || Err("no bash".to_owned())), None);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_child_that_holds_the_pipes_does_not_hold_the_hook() -> std::io::Result<()> {
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_command_hook(
+                &handler("sleep 60 & echo $!"),
+                &json!({"event":"SessionStart"}),
+                options(Path::new("/")),
+            ),
+        )
+        .await
+        .map_err(std::io::Error::other)??;
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!result.timed_out && !result.aborted);
+        // It was left running, as a hook that starts a server expects.
+        kill_pid(&result.stdout);
+        Ok(())
+    }
+    /// End a process that must still be alive.
+    #[cfg(unix)]
+    fn kill_pid(pid: &str) {
+        let pid = pid.trim().parse().expect("pid");
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .expect("process is alive");
+    }
+    /// A named pipe whose lines, and then `None` when no process holds its write end, are received.
+    #[cfg(unix)]
+    fn hook_pipe(dir: &Path) -> (String, std::sync::mpsc::Receiver<Option<String>>) {
+        use std::io::BufRead;
+        let path = dir.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(made.success());
+        let name = path.to_string_lossy().into_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let file = std::fs::File::open(path).expect("open the pipe");
+            for line in std::io::BufReader::new(file).lines() {
+                if sender.send(Some(line.expect("line"))).is_err() {
+                    return;
+                }
+            }
+            // The test may have failed already and dropped its end.
+            let _ = sender.send(None);
+        });
+        (name, receiver)
+    }
+    /// Run a hook that writes one line to its pipe, and let its timeout pass only after that line.
+    ///
+    /// The clock is paused, and it moves to the next timer only while no blocking task runs, so the
+    /// blocking receive holds the timeout back until the hook is ready.
+    #[cfg(unix)]
+    async fn time_out_when_ready(
+        script: impl FnOnce(&str) -> String,
+    ) -> std::io::Result<(
+        CommandHookRunResult,
+        String,
+        std::sync::mpsc::Receiver<Option<String>>,
+    )> {
+        let dir = tempfile::tempdir()?;
+        let (pipe, lines) = hook_pipe(dir.path());
+        let ready = tokio::task::spawn_blocking(move || {
+            let line = lines
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the hook gets ready")
+                .expect("a line before the end");
+            (line, lines)
+        });
+        let mut hook = handler(&script(&pipe));
+        hook.config.timeout = Some(1.0);
+        // No outer time limit: on this clock it would pass while the killed hook is being reaped.
+        let result =
+            run_command_hook(&hook, &json!({"event":"SessionStart"}), options(dir.path())).await?;
+        let (line, lines) = ready.await.map_err(std::io::Error::other)?;
+        Ok((result, line, lines))
+    }
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn timeout_ends_the_children_of_the_hook() -> std::io::Result<()> {
+        let (result, line, lines) =
+            time_out_when_ready(|pipe| format!("exec 3>'{pipe}'; sleep 60 & echo ready >&3; wait"))
+                .await?;
+        assert_eq!(line, "ready");
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
+        // The background child inherited the write end: the pipe ends when that child is gone.
+        assert_eq!(lines.recv_timeout(Duration::from_secs(20)), Ok(None));
+        Ok(())
+    }
+    /// Linux only for the `setsid` program; the code under test is the same on macOS.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn timeout_does_not_wait_for_a_child_in_its_own_session() -> std::io::Result<()> {
+        let (result, pid, _lines) = time_out_when_ready(|pipe| {
+            format!("exec 3>'{pipe}'; setsid sh -c 'echo $$ >&3; exec sleep 60 3>&-' & wait")
+        })
+        .await?;
+        assert!(result.timed_out);
+        kill_pid(&pid);
+        Ok(())
+    }
+    #[cfg(windows)]
+    async fn run_windows(command: &str, windows: Option<&str>) -> std::io::Result<String> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("with space"))?;
+        std::fs::write(
+            dir.path().join(r"with space\check.cmd"),
+            "@echo checked %~1\r\n",
+        )?;
+        let mut hook = handler(command);
+        hook.config.command_windows = windows.map(str::to_owned);
+        hook.source.plugin_env = Some(BTreeMap::from([(
+            "PLUGIN_ROOT".to_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        )]));
+        let result =
+            run_command_hook(&hook, &json!({"event":"SessionStart"}), options(dir.path())).await?;
+        assert_eq!(result.exit_code, Some(2), "{}", result.stderr);
+        Ok(result
+            .stdout
+            .trim()
+            .replace(&*dir.path().to_string_lossy(), "<root>"))
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn command_windows_runs_in_cmd() -> std::io::Result<()> {
+        assert_eq!(
+            run_windows("exit 1", Some("echo %PLUGIN_ROOT%& exit 2")).await?,
+            "<root>"
+        );
+        assert_eq!(
+            run_windows(
+                "exit 1",
+                Some(r#"call "%PLUGIN_ROOT%\with space\check.cmd" "a b"& exit 2"#)
+            )
+            .await?,
+            "checked a b"
+        );
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn plain_command_runs_in_git_bash() -> std::io::Result<()> {
+        assert_eq!(
+            run_windows("printf '%s' \"$PLUGIN_ROOT\"; exit 2", None).await?,
+            "<root>"
+        );
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_child_that_holds_the_pipe_does_not_hold_the_hook() -> std::io::Result<()> {
+        let mut hook = handler("exit 1");
+        hook.config.command_windows =
+            Some("echo started& start /b ping -n 40 127.0.0.1 2>nul".to_owned());
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            run_command_hook(
+                &hook,
+                &json!({"event":"SessionStart"}),
+                options(&std::env::temp_dir()),
+            ),
+        )
+        .await
+        .map_err(std::io::Error::other)??;
+        assert!(result.stdout.starts_with("started"));
+        assert!(!result.timed_out && !result.aborted);
         Ok(())
     }
     #[test]

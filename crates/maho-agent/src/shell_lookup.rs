@@ -248,7 +248,7 @@ fn git_root(dir: &str) -> Option<&str> {
 }
 
 /// The `bash.exe` files Windows ships to start WSL.
-fn is_wsl_launcher(path: &str) -> bool {
+pub fn is_wsl_launcher(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
     normalized.contains(r"\windows\system32\")
         || normalized.contains(r"\windows\sysnative\")

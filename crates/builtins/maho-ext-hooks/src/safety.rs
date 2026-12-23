@@ -5,6 +5,20 @@ use crate::types::{ExecutableHookHandler, HookDiagnostic, HookSourceScope, Suppo
 use std::collections::BTreeMap;
 pub const DEFAULT_HOOK_TIMEOUT_SECONDS: f64 = 600.0;
 
+/// Where Windows programs keep their settings and find each other; npm and gh fail without them.
+///
+/// DIVERGENCE(hooks/safety.ts): upstream passes none of these. They hold paths, not secrets.
+const WINDOWS_PROFILE_KEYS: [&str; 8] = [
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "windir",
+];
+
 pub fn is_valid_hook_timeout_seconds(timeout: f64) -> bool {
     timeout.is_finite() && timeout > 0.0
 }
@@ -25,46 +39,7 @@ pub fn build_hook_environment(
     source_env: &BTreeMap<String, String>,
     passthrough: &[String],
 ) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    let keys = [
-        "PATH",
-        "HOME",
-        "USER",
-        "USERNAME",
-        "LOGNAME",
-        "SHELL",
-        "TMPDIR",
-        "TMP",
-        "TEMP",
-        "SystemRoot",
-        "SystemDrive",
-        "ComSpec",
-        "PATHEXT",
-        "USERPROFILE",
-    ];
-    for key in keys
-        .into_iter()
-        .chain(passthrough.iter().map(String::as_str))
-    {
-        let value = if cfg!(windows) {
-            source_env
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v)
-        } else {
-            source_env.get(key)
-        };
-        if let Some(value) = value {
-            env.insert(key.to_owned(), value.clone());
-        }
-    }
-    #[cfg(windows)]
-    if let Some((_, v)) = source_env
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("USERPROFILE"))
-    {
-        env.entry("HOME".to_owned()).or_insert_with(|| v.clone());
-    }
+    let mut env = inherited_hook_environment(source_env, passthrough, cfg!(windows));
     if let Some(plugin) = &handler.source.plugin_env {
         for key in [
             "PLUGIN_ROOT",
@@ -82,6 +57,54 @@ pub fn build_hook_environment(
         handler.source.source_path.clone(),
     );
     env.insert("SENPI_HOOK_EVENT".to_owned(), event.as_str().to_owned());
+    env
+}
+
+/// The variables a hook gets from this process: a fixed list and the ones the user allows.
+fn inherited_hook_environment(
+    source_env: &BTreeMap<String, String>,
+    passthrough: &[String],
+    windows: bool,
+) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let keys = [
+        "PATH",
+        "HOME",
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SystemRoot",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+        "USERPROFILE",
+    ];
+    let windows_keys: &[&str] = if windows { &WINDOWS_PROFILE_KEYS } else { &[] };
+    for key in keys
+        .iter()
+        .chain(windows_keys)
+        .copied()
+        .chain(passthrough.iter().map(String::as_str))
+    {
+        let value = if windows {
+            source_env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v)
+        } else {
+            source_env.get(key)
+        };
+        if let Some(value) = value {
+            env.insert(key.to_owned(), value.clone());
+        }
+    }
+    if windows && let Some(profile) = env.get("USERPROFILE").cloned() {
+        env.entry("HOME".to_owned()).or_insert(profile);
+    }
     env
 }
 
@@ -298,6 +321,40 @@ mod tests {
         assert_eq!(env["SENPI_HOOK_EVENT"], "PreToolUse");
         assert_eq!(env["SENPI_HOOK_SOURCE"], handler.source.source_path);
         Ok(())
+    }
+    #[test]
+    fn windows_hooks_get_the_profile_folders_in_any_casing() {
+        let source = BTreeMap::from(
+            [
+                ("AppData", r"C:\Users\me\AppData\Roaming"),
+                ("LocalAppData", r"C:\Users\me\AppData\Local"),
+                ("PROGRAMDATA", r"C:\ProgramData"),
+                ("PROGRAMFILES", r"C:\Program Files"),
+                ("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                ("HomeDrive", "C:"),
+                ("HomePath", r"\Users\me"),
+                ("WINDIR", r"C:\Windows"),
+                ("UserProfile", r"C:\Users\me"),
+                ("API_TOKEN", "secret"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        let env = inherited_hook_environment(&source, &[], true);
+        for (key, value) in [
+            ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+            ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+            ("ProgramData", r"C:\ProgramData"),
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            ("HOMEDRIVE", "C:"),
+            ("HOMEPATH", r"\Users\me"),
+            ("windir", r"C:\Windows"),
+            ("HOME", r"C:\Users\me"),
+        ] {
+            assert_eq!(env.get(key).map(String::as_str), Some(value), "{key}");
+        }
+        assert!(!env.contains_key("API_TOKEN"));
+        assert!(inherited_hook_environment(&source, &[], false).is_empty());
     }
     #[tokio::test]
     async fn command_runner_redacts_tokens_before_spill_and_truncation() -> std::io::Result<()> {
