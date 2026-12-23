@@ -11,7 +11,6 @@ autotests = false
 maho-ai = { path = "../maho-ai" }
 maho-machine-ops = { path = "../maho-machine-ops" }
 maho-tools = { path = "../maho-tools" }
-icu_collator = "=2.3.1"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.149"
 tokio = { version = "=1.52.3", features = ["fs", "io-util", "rt"] }
@@ -21,7 +20,7 @@ workspace = true
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-tokio = { version = "=1.52.3", features = ["macros"] }
+tokio = { version = "=1.52.3", features = ["macros", "time"] }
 
 [[test]]
 name = "integration"

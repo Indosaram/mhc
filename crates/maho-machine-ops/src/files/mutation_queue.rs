@@ -125,10 +125,7 @@ async fn get_mutation_queue_key(path: &Path) -> Result<PathBuf, MachineOpError> 
     Ok(fold_path_for_case_insensitive_filesystem(canonical))
 }
 
-async fn register_slot(path: &Path) -> Result<Slot, MachineOpError> {
-    // Resolve before taking the registration lock: `canonicalize` hits the filesystem and would
-    // otherwise serialize every concurrent mutation behind one blocking walk.
-    let key = get_mutation_queue_key(path).await?;
+async fn register_slot(key: PathBuf) -> Slot {
     let _order = REGISTRATION.get_or_init(|| Mutex::new(())).lock().await;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (done, tail) = watch::channel(false);
@@ -151,13 +148,13 @@ async fn register_slot(path: &Path) -> Result<Slot, MachineOpError> {
             None
         }
     };
-    Ok(Slot {
+    Slot {
         key,
         id,
         prev,
         done: Some(done),
         held: false,
-    })
+    }
 }
 
 async fn cancelled(cancel: Option<CancelSignal>) -> String {
@@ -242,7 +239,18 @@ pub async fn acquire_file_mutation_lock(
     path: &Path,
     cancel: Option<CancelSignal>,
 ) -> Result<FileMutationLock, FileMutationLockError> {
-    let mut slot = register_slot(path).await?;
+    // Resolve before taking the registration lock: `canonicalize` hits the filesystem and would
+    // otherwise serialize every concurrent mutation behind one blocking walk.
+    let key = get_mutation_queue_key(path).await?;
+    acquire_key(key, path, cancel).await
+}
+
+async fn acquire_key(
+    key: PathBuf,
+    path: &Path,
+    cancel: Option<CancelSignal>,
+) -> Result<FileMutationLock, FileMutationLockError> {
+    let mut slot = register_slot(key).await;
     wait_turn(&mut slot, cancel).await?;
     Ok(FileMutationLock {
         slot,
@@ -250,15 +258,35 @@ pub async fn acquire_file_mutation_lock(
     })
 }
 
-pub async fn lock_file_mutation(path: &Path) -> Result<FileMutationLock, MachineOpError> {
-    match acquire_file_mutation_lock(path, None).await {
-        Ok(lock) => Ok(lock),
-        Err(FileMutationLockError::Op(error)) => Err(error),
-        Err(other) => Err(MachineOpError::new(
-            crate::errors::OpErrorCode::IoError,
-            other.to_string(),
-        )),
+fn lock_error(error: FileMutationLockError) -> MachineOpError {
+    match error {
+        FileMutationLockError::Op(error) => error,
+        other => MachineOpError::new(crate::errors::OpErrorCode::IoError, other.to_string()),
     }
+}
+
+pub async fn lock_file_mutation(path: &Path) -> Result<FileMutationLock, MachineOpError> {
+    acquire_file_mutation_lock(path, None)
+        .await
+        .map_err(lock_error)
+}
+
+/// Takes the mutation slots of several files in sorted canonical key order, so callers naming the same files in another
+/// order cannot wait for each other. Two spellings of one file share a slot, which is taken once.
+pub async fn lock_file_mutations(
+    paths: &[PathBuf],
+) -> Result<Vec<FileMutationLock>, MachineOpError> {
+    let mut by_key: BTreeMap<PathBuf, &Path> = BTreeMap::new();
+    for path in paths {
+        by_key
+            .entry(get_mutation_queue_key(path).await?)
+            .or_insert(path);
+    }
+    let mut locks = Vec::with_capacity(by_key.len());
+    for (key, path) in by_key {
+        locks.push(acquire_key(key, path, None).await.map_err(lock_error)?);
+    }
+    Ok(locks)
 }
 
 /// Serialize file mutation operations targeting the same file; other files still run in parallel.
@@ -276,18 +304,8 @@ pub async fn with_file_mutation_queues<T, F>(paths: &[PathBuf], f: F) -> Result<
 where
     F: FnOnce() -> Pin<Box<dyn Future<Output = T> + Send>> + Send,
 {
-    let mut by_key: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for path in paths {
-        let key = get_mutation_queue_key(path).await?;
-        by_key.entry(key).or_insert_with(|| path.clone());
-    }
-    let mut locks = Vec::with_capacity(by_key.len());
-    for (_, path) in by_key {
-        locks.push(lock_file_mutation(&path).await?);
-    }
-    let result = f().await;
-    drop(locks);
-    Ok(result)
+    let _locks = lock_file_mutations(paths).await?;
+    Ok(f().await)
 }
 
 #[cfg(test)]
@@ -315,6 +333,25 @@ mod tests {
             .expect("bounded")
             .expect("join")
             .expect("second acquired");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_spellings_of_one_file_take_its_slot_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("mkdir");
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).expect("link");
+        let spellings = [
+            real.join("a.txt"),
+            dir.path().join("link/a.txt"),
+            real.join("b.txt"),
+        ];
+        let locks = timeout(BOUND, lock_file_mutations(&spellings))
+            .await
+            .expect("bounded")
+            .expect("locks");
+        assert_eq!(locks.len(), 2);
     }
 
     #[tokio::test]

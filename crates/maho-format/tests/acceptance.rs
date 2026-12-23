@@ -149,6 +149,8 @@ fn at05_paths_are_normalized_lexically() {
     let cwd = Path::new("/work/proj");
     assert_eq!(resolve(cwd, "docs/../docs/r.md"), cwd.join("docs/r.md"));
     assert_eq!(resolve(cwd, "./pkg/./m.go"), cwd.join("pkg/m.go"));
+    let home = PathBuf::from(maho_tools::path_utils::home_variable().expect("home"));
+    assert_eq!(resolve(cwd, "~/docs/../r.md"), home.join("r.md"));
     #[cfg(unix)]
     assert_eq!(resolve(cwd, "/abs/./x/../y.rs"), PathBuf::from("/abs/y.rs"));
 }

@@ -4,11 +4,6 @@ pub struct PatchDiff {
     pub added: usize,
     pub removed: usize,
 }
-pub fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
-    let collator = icu_collator::Collator::try_new(Default::default(), Default::default())
-        .unwrap_or_else(|error| std::panic::panic_any(error));
-    collator.compare(left, right)
-}
 pub fn create_patch_diff(old: &str, new: &str) -> PatchDiff {
     let width = old
         .split('\n')
@@ -98,9 +93,5 @@ mod tests {
     #[test]
     fn newline_only_change_counts_both_lines() {
         assert_eq!(create_patch_diff("a", "a\n").diff, "-1 a\n+1 a");
-    }
-    #[test]
-    fn locale_order_uses_collation_not_codepoint_order() {
-        assert_eq!(locale_compare("ä", "z"), std::cmp::Ordering::Less);
     }
 }

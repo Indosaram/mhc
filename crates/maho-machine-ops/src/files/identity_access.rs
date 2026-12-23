@@ -217,6 +217,14 @@ async fn is_same_object(
     }
 }
 
+/// Whether `path` and `other` name one existing file: other spellings of one name, or links to it.
+pub async fn is_same_file(path: &Path, other: &Path) -> Result<bool, MachineOpError> {
+    match metadata(path).await? {
+        Some(info) => is_same_object(path, &info, other).await,
+        None => Ok(false),
+    }
+}
+
 fn refused(name: &Path) -> MachineOpError {
     MachineOpError::new(
         OpErrorCode::PolicyDenied,
