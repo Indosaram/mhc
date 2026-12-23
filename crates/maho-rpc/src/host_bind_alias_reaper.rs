@@ -8,27 +8,27 @@
 
 use crate::host_ensure_stop::{DaemonPidFile, PidFileOwnership, resolve_pid_file_ownership};
 use crate::host_reservations::read_process_start_time;
+use crate::host_socket_bind::{ALIAS_LINK, ALIAS_OWNER, ALIAS_PREFIX, bind_alias_roots};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub const ALIAS_PREFIX: &str = "senpi-bind-";
-pub const ALIAS_LINK: &str = "d";
-pub const ALIAS_OWNER: &str = ".owner";
 const MIN_AGE: Duration = Duration::from_secs(60);
 const MAX_ALIASES_PER_ROOT: usize = 64;
 
-/// The roots a long-path bind may place its alias in.
-pub fn bind_alias_roots() -> Vec<PathBuf> {
-    vec![std::env::temp_dir(), PathBuf::from("/tmp")]
-}
-
+/// The 6 letters and digits `listen_owned` ends an alias with, or the 12 hex digits earlier builds used.
 fn is_alias_name(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix(ALIAS_PREFIX) else {
         return false;
     };
-    suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    match suffix.len() {
+        6 => suffix.bytes().all(|b| b.is_ascii_alphanumeric()),
+        12 => suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        _ => false,
+    }
 }
 
 pub fn reap_orphaned_bind_aliases() {
@@ -170,6 +170,39 @@ mod tests {
         dir
     }
 
+    /// The alias comes from the real binder, so that the two cannot disagree about its name again.
+    #[tokio::test]
+    async fn an_alias_of_the_binder_is_kept_while_its_owner_lives_and_reaped_after() {
+        let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+        // The endpoint fits a socket address; its bind directory does not, so the bind needs an alias.
+        let padding = 100 - dir.path().as_os_str().len() - 1;
+        let socket = dir.path().join("x".repeat(padding));
+        let (_listener, _, scratch) =
+            crate::host_socket_bind::listen_owned(socket.to_str().expect("utf8")).expect("listen");
+        tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("published");
+        let [_, alias] = &scratch.paths[..] else {
+            panic!("no alias: {scratch:?}");
+        };
+        // Moved into a root of its own: the shared one holds the aliases of other processes.
+        let root = tempfile::tempdir_in(alias.parent().expect("alias root")).expect("private root");
+        let alias = {
+            let moved = root.path().join(alias.file_name().expect("alias name"));
+            std::fs::rename(alias, &moved).expect("move");
+            moved
+        };
+        make_old(&alias);
+        reap_orphaned_bind_aliases_in(root.path());
+        assert!(alias.exists());
+
+        let dead_owner = r#"{"pid":2147483000,"processStartTime":"1"}"#;
+        std::fs::write(alias.join(ALIAS_OWNER), dead_owner).expect("owner");
+        make_old(&alias);
+        reap_orphaned_bind_aliases_in(root.path());
+        assert!(!alias.exists());
+    }
+
     #[test]
     fn removes_old_dead_alias_without_touching_target_or_live_or_young_or_malformed() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -181,6 +214,14 @@ mod tests {
         std::fs::write(outside.join("keep"), "x").expect("keep");
         let dead_owner = "{\"pid\":2147483000,\"processStartTime\":\"1\"}";
         make_alias(root, "senpi-bind-AbC123", &outside, Some(dead_owner), true);
+        // The name an earlier build gave its alias.
+        make_alias(
+            root,
+            "senpi-bind-0123456789ab",
+            &outside,
+            Some(dead_owner),
+            true,
+        );
 
         // Live owner (this test process) preserved even if target missing.
         let own = std::process::id();
@@ -226,6 +267,7 @@ mod tests {
         reap_orphaned_bind_aliases_in(root);
 
         assert!(!root.join("senpi-bind-AbC123").exists());
+        assert!(!root.join("senpi-bind-0123456789ab").exists());
         assert!(outside.join("keep").exists());
         assert!(root.join("senpi-bind-LiVe12").exists());
         assert!(root.join("senpi-bind-YoUnG1").exists());

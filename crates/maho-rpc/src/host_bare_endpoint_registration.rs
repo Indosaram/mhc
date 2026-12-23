@@ -44,6 +44,19 @@ where
     pub log: L,
 }
 
+impl<L> BareEndpointRegistration<L>
+where
+    L: FnMut(String),
+{
+    /// Writes the registry record of the endpoint. The caller holds the endpoint's lock.
+    pub(crate) fn record(mut self) {
+        let paths = create_host_daemon_paths(&self.socket, &self.agent_dir);
+        if let Err(cause) = create_daemon_directories(&paths) {
+            (self.log)(format!("endpoint registry record not written: {cause}"));
+        }
+    }
+}
+
 pub async fn bind_registered_endpoint<T, F, L>(
     mut registration: BareEndpointRegistration<L>,
     bind: impl FnOnce() -> F,
@@ -69,10 +82,7 @@ where
                 None
             }
         };
-    let paths = create_host_daemon_paths(&registration.socket, &registration.agent_dir);
-    if let Err(cause) = create_daemon_directories(&paths) {
-        (registration.log)(format!("endpoint registry record not written: {cause}"));
-    }
+    registration.record();
     let result = bind().await;
     if let Some(lock) = lock.as_mut() {
         let _ = lock.release();
