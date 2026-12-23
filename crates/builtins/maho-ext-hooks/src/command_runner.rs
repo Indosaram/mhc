@@ -31,6 +31,8 @@ pub struct CommandHookRunResult {
     pub duration_ms: f64,
     pub output_safety: HookOutputSafetyMetadata,
     pub timeout_seconds: f64,
+    /// A plain `command` ran in cmd.exe because this Windows machine has no usable bash.
+    pub without_bash: bool,
 }
 
 pub async fn run_command_hook(
@@ -72,7 +74,8 @@ pub async fn run_command_hook(
         options.source_env.unwrap_or(&inherited),
         options.env_passthrough,
     );
-    let mut process = shell_process(command, handler.config.command_windows.is_some());
+    let (mut process, without_bash) =
+        shell_process(command, handler.config.command_windows.is_some());
     process
         .current_dir(options.cwd)
         .env_clear()
@@ -97,53 +100,62 @@ pub async fn run_command_hook(
     if let Some(pid) = tracked_pid {
         maho_tools::shell::untrack_detached_child_pid(pid);
     }
-    result
+    result.map(|result| CommandHookRunResult {
+        without_bash,
+        ..result
+    })
 }
 
-/// The shell a hook command runs in.
+/// The process for a hook command, and whether it is a plain `command` that found no usable bash.
 ///
 /// DIVERGENCE(hooks/command-runner.ts): upstream runs every command in cmd.exe on Windows. Here only
-/// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in Git Bash when
+/// `commandWindows` does; a plain `command` is POSIX text for most hooks, so it runs in bash when
 /// there is one and in cmd.exe otherwise.
 #[cfg(windows)]
-fn shell_process(command: &str, is_windows_command: bool) -> tokio::process::Command {
-    if let Some(bash) = bash_for_hook(is_windows_command, || {
-        maho_tools::shell::get_shell_config(None)
-    }) {
+fn shell_process(command: &str, is_windows_command: bool) -> (tokio::process::Command, bool) {
+    use maho_tools::shell::{find_system_windows_bash, get_shell_config};
+    if !is_windows_command
+        && let Some(bash) = bash_for_hook(get_shell_config(None), || {
+            find_system_windows_bash().found.map(|(bash, _)| bash)
+        })
+    {
         let mut process = tokio::process::Command::new(bash.shell);
         process.args(bash.args).arg(command);
-        return process;
+        return (process, false);
     }
     let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
     let mut process = tokio::process::Command::new(cmd);
     // cmd.exe does not understand the `\"` escaping of `arg`, so the text is passed as written.
     process.raw_arg(format!("/d /s /c \"{command}\""));
-    process
+    (process, !is_windows_command)
 }
 
 #[cfg(not(windows))]
-fn shell_process(command: &str, _is_windows_command: bool) -> tokio::process::Command {
+fn shell_process(command: &str, _is_windows_command: bool) -> (tokio::process::Command, bool) {
     let mut process = tokio::process::Command::new("/bin/sh");
     process.args(["-c", command]);
-    process
+    (process, false)
 }
 
-/// The bash a hook runs in on Windows; `None` means cmd.exe.
+/// The bash a plain `command` runs in on Windows: the default shell, else an installed Git Bash.
 ///
-/// WSL bash is never used, not even when it is the configured shell: it takes its script from standard
-/// input, where a hook gets its JSON, so the command would not run and a blocking hook would pass.
+/// The default shell can be one the user configured, so it can be missing, WSL or no POSIX shell. WSL
+/// bash is never used: it takes its script from standard input, where a hook gets its JSON, so the
+/// command would not run and a blocking hook would pass.
 #[cfg(any(windows, test))]
 fn bash_for_hook(
-    is_windows_command: bool,
-    bash: impl FnOnce() -> Result<maho_tools::shell::ShellConfig, String>,
+    default_shell: Result<maho_tools::shell::ShellConfig, String>,
+    installed_bash: impl FnOnce() -> Option<String>,
 ) -> Option<maho_tools::shell::ShellConfig> {
-    use maho_tools::shell::{ShellKind, is_wsl_launcher};
-    if is_windows_command {
-        return None;
-    }
-    bash().ok().filter(|config| {
+    use maho_tools::shell::{ShellConfig, ShellKind, is_wsl_launcher, shell_config_for_path};
+    let is_usable = |config: &ShellConfig| {
         matches!(config.kind, Some(ShellKind::Bash | ShellKind::Sh))
             && !is_wsl_launcher(&config.shell)
+    };
+    default_shell.ok().filter(is_usable).or_else(|| {
+        installed_bash()
+            .map(|path| shell_config_for_path(&path))
+            .filter(is_usable)
     })
 }
 
@@ -392,6 +404,7 @@ fn build_result(
             stderr: stderr.safety,
         },
         timeout_seconds,
+        without_bash: false,
     })
 }
 
@@ -522,25 +535,69 @@ mod tests {
         assert_eq!(capture(first.chain(second), 128).await?.text, "가");
         Ok(())
     }
-    #[test]
-    fn hooks_never_run_in_wsl_bash() {
-        use maho_tools::shell::shell_config_for_path;
-        let choose = |windows_command, path: &str| {
-            bash_for_hook(windows_command, || Ok(shell_config_for_path(path)))
-                .map(|config| config.shell)
-        };
-        for launcher in [
+    const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+    /// Default shells a hook must not run in, and the error for a configured shell that is missing.
+    fn unusable_default_shells() -> Vec<Result<maho_tools::shell::ShellConfig, String>> {
+        let mut shells: Vec<_> = [
             r"C:\Windows\System32\bash.exe",
             r"C:\Windows\Sysnative\bash.exe",
             r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
-        ] {
-            assert_eq!(choose(false, launcher), None, "{launcher}");
+            r"C:\Windows\System32\cmd.exe",
+        ]
+        .map(|path| Ok(maho_tools::shell::shell_config_for_path(path)))
+        .into();
+        shells.push(Err(
+            r"SENPI_GIT_BASH_PATH points to a missing shell: D:\gone\bash.exe".to_owned(),
+        ));
+        shells
+    }
+    #[test]
+    fn hooks_use_installed_git_bash_when_the_configured_shell_is_unusable() {
+        for shell in unusable_default_shells() {
+            let label = format!("{shell:?}");
+            let bash = bash_for_hook(shell, || Some(GIT_BASH.to_owned())).expect("Git Bash");
+            assert_eq!(bash.shell, GIT_BASH, "{label}");
+            assert_eq!(bash.args, ["-c"], "{label}");
+            assert_eq!(bash.command_transport, None, "{label}");
         }
-        let git = r"C:\Program Files\Git\bin\bash.exe";
-        assert_eq!(choose(false, git).as_deref(), Some(git));
-        assert_eq!(choose(true, git), None);
-        assert_eq!(choose(false, r"C:\Windows\System32\cmd.exe"), None);
-        assert_eq!(bash_for_hook(false, || Err("no bash".to_owned())), None);
+    }
+    #[test]
+    fn hooks_never_run_in_wsl_bash() {
+        for shell in unusable_default_shells() {
+            let label = format!("{shell:?}");
+            assert_eq!(bash_for_hook(shell, || None), None, "{label}");
+        }
+        let wsl = r"C:\Windows\System32\bash.exe";
+        assert_eq!(
+            bash_for_hook(Err("none".to_owned()), || Some(wsl.to_owned())),
+            None
+        );
+    }
+    #[test]
+    fn hooks_use_a_usable_default_shell_without_another_lookup() {
+        let msys = maho_tools::shell::shell_config_for_path(r"D:\msys64\usr\bin\bash.exe");
+        let chosen = bash_for_hook(Ok(msys.clone()), || panic!("looked for another bash"));
+        assert_eq!(chosen, Some(msys));
+    }
+    /// Runs `timeout_kills_process_group` again in a process with a variable that is not Unicode, so
+    /// reading the environment for the hook and for ending it must not panic.
+    #[test]
+    fn a_variable_that_is_not_unicode_does_not_break_a_hook_or_its_timeout() {
+        #[cfg(unix)]
+        let value: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(vec![0xff]);
+        #[cfg(windows)]
+        let value: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let output = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args([
+                "--exact",
+                "command_runner::tests::timeout_kills_process_group",
+            ])
+            .env("MHC_TEST_NOT_UNICODE", value)
+            .output()
+            .expect("run the test program");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
     #[cfg(unix)]
     #[tokio::test]
