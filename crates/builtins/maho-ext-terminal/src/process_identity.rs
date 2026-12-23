@@ -1,5 +1,6 @@
 //! Port of senpi `terminal/process-identity.ts`: boot and own-process start instants used to
 //! tell a live lease holder or watcher apart from a recycled pid.
+use maho_support::process_probe::ProcessProbe;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,29 @@ fn floor_to_second(ms: f64) -> f64 {
     (ms / 1000.0).floor() * 1000.0
 }
 
+/// macOS keeps `sysctl` here. The path is fixed because a PATH without `/usr/sbin` would lose the
+/// boot instant, and every recorded identity would then look like one of an earlier boot.
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_SYSCTL: &str = "/usr/sbin/sysctl";
+
+#[cfg(any(target_os = "macos", test))]
+fn darwin_boot_time_command() -> std::process::Command {
+    let mut command = std::process::Command::new(DARWIN_SYSCTL);
+    command.args(["-n", "kern.boottime"]);
+    command
+}
+
+/// The epoch second in `sysctl -n kern.boottime` output, `{ sec = 1700000000, usec = 5 } <date>`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_darwin_boot_seconds(output: &str) -> Option<f64> {
+    let (_, after) = output.split_once("sec = ")?;
+    after
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// `os.uptime()` in integral seconds, as Node reports it.
 fn os_uptime_seconds() -> f64 {
     #[cfg(target_os = "linux")]
@@ -38,19 +62,10 @@ fn os_uptime_seconds() -> f64 {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(boot) = std::process::Command::new("sysctl")
-            .args(["-n", "kern.boottime"])
+        if let Some(boot) = darwin_boot_time_command()
             .output()
             .ok()
-            .and_then(|out| {
-                let text = String::from_utf8_lossy(&out.stdout).into_owned();
-                let start = text.find("sec = ")? + 6;
-                text[start..]
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()?
-                    .parse::<f64>()
-                    .ok()
-            })
+            .and_then(|out| parse_darwin_boot_seconds(&String::from_utf8_lossy(&out.stdout)))
         {
             return (now_ms() / 1000.0 - boot).floor();
         }
@@ -75,24 +90,12 @@ pub fn process_boot_at_ms(now: Option<&dyn Fn() -> f64>) -> f64 {
     whole_seconds(now - os_uptime_seconds() * 1000.0)
 }
 
-/// `process.uptime()` in ms. Linux derives it from `/proc/self/stat` start ticks (USER_HZ 100,
-/// as `group_ownership::process_start_time_ms` assumes); elsewhere the origin is this module's
-/// first use, the native analogue of a worker isolate's uptime origin.
+/// `process.uptime()` in ms, from the start the system reports for this process. When the system
+/// does not tell, the origin is this module's first use, the native analogue of a worker isolate's
+/// uptime origin.
 fn process_uptime_ms() -> f64 {
-    #[cfg(target_os = "linux")]
-    {
-        let start_ticks = std::fs::read_to_string("/proc/self/stat")
-            .ok()
-            .and_then(|stat| {
-                let (_, fields) = stat.rsplit_once(") ")?;
-                fields.split_whitespace().nth(19)?.parse::<f64>().ok()
-            });
-        let uptime = std::fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok());
-        if let (Some(ticks), Some(uptime)) = (start_ticks, uptime) {
-            return (uptime - ticks / 100.0).max(0.0) * 1000.0;
-        }
+    if let Some(started) = read_os_started_at_ms(std::process::id()) {
+        return (now_ms() - started).max(0.0);
     }
     static FIRST_USE: OnceLock<std::time::Instant> = OnceLock::new();
     FIRST_USE
@@ -104,11 +107,18 @@ fn process_uptime_ms() -> f64 {
 
 static OWN_START_AT_LOAD: OnceLock<f64> = OnceLock::new();
 
-/// `ownProcessStartedAtMs`: captured once (a monotonic uptime stops during a Linux suspend), and
-/// floored like `ps -o lstart` so it never lands after now.
+/// `ownProcessStartedAtMs`: captured once, and floored like `ps -o lstart` so it never lands after
+/// now. It is the start another process reads for this pid, so the two can be compared. Versions
+/// that did not read it on macOS and Windows recorded a later instant, their first use of this
+/// module.
 pub fn own_process_started_at_ms(now: Option<&dyn Fn() -> f64>) -> f64 {
     match now {
-        None => *OWN_START_AT_LOAD.get_or_init(|| floor_to_second(now_ms() - process_uptime_ms())),
+        None => *OWN_START_AT_LOAD.get_or_init(|| {
+            floor_to_second(
+                read_os_started_at_ms(std::process::id())
+                    .unwrap_or_else(|| now_ms() - process_uptime_ms()),
+            )
+        }),
         Some(now) => floor_to_second(now() - process_uptime_ms()),
     }
 }
@@ -121,28 +131,15 @@ pub fn same_boot(boot_at_ms: f64, other_boot_at_ms: Option<f64>) -> bool {
 }
 
 /// The start instant the OS reports for `pid`, in epoch milliseconds, the frame
-/// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the platform cannot say or
-/// the process is gone. Linux reads `/proc/<pid>/stat`; macOS asks libproc for the process's
-/// `proc_bsdinfo` start through maho-rpc's reader, in process and with no `ps` child per spawn.
-/// The lease reader `manifest_lease::read_process_start_ms` stays Linux-only on purpose: off
-/// Linux its `None` is what `classify_lease` trusts as the holder.
+/// `orphan_reaper::confirm_owner` reads its evidence in; `None` where the system does not say or
+/// the process is gone. Read in process on every system, with no `ps` child per spawn. On macOS
+/// `ps` prints the same instant, floored to the second, as `lstart`, which
+/// `orphan_reaper::parse_darwin_evidence` reads in UTC.
 pub fn read_os_started_at_ms(pid: u32) -> Option<f64> {
-    #[cfg(target_os = "macos")]
-    {
-        darwin_started_at_ms(&maho_rpc::host_reservations::read_process_start_time(pid)?)
+    match maho_support::process_probe::probe(pid) {
+        ProcessProbe::Alive { started_ms, .. } => started_ms.map(|started| started as f64),
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::manifest_lease::read_process_start_ms(f64::from(pid))
-    }
-}
-
-/// libproc's start as maho-rpc's `read_process_start_time` formats it, `<sec>.<usec>`
-/// (`pbi_start_tvsec`, `pbi_start_tvusec`), in epoch milliseconds. `ps` prints the same instant,
-/// floored to the second, as `lstart`, which `orphan_reaper::parse_darwin_evidence` reads in UTC.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn darwin_started_at_ms(start: &str) -> Option<f64> {
-    maho_tool_child::group_ownership::process_start_time_ms(start)
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -203,22 +200,40 @@ mod tests {
         assert!(!same_boot(boot, None));
     }
 
+    /// The recorded own start and the start another process reads for this pid are one instant, on
+    /// every system. The tolerance covers Linux, where the boot second moves with the clock.
     #[test]
-    fn reads_a_libproc_start_pair_as_epoch_milliseconds() {
-        // maho-rpc formats `pbi_start_tvsec` and `pbi_start_tvusec` as `<sec>.<usec>`, the
-        // microseconds zero padded to six digits.
+    fn the_own_start_is_the_one_the_system_reports_for_this_pid() {
+        let first = read_os_started_at_ms(std::process::id());
+        assert!(first.is_some());
+        assert!(same_process_start(
+            first,
+            read_os_started_at_ms(std::process::id())
+        ));
+        assert!(same_process_start(
+            Some(own_process_started_at_ms(None)),
+            first
+        ));
+    }
+
+    #[test]
+    fn darwin_boot_instant_comes_from_a_fixed_program_path() {
+        assert_eq!(darwin_boot_time_command().get_program(), "/usr/sbin/sysctl");
         assert_eq!(
-            darwin_started_at_ms("1700000100.700000"),
-            Some(1_700_000_100_700.0)
+            parse_darwin_boot_seconds(
+                "{ sec = 1700000100, usec = 250 } Tue Nov 14 22:15:00 2023\n"
+            ),
+            Some(1_700_000_100.0)
         );
-        assert_eq!(
-            darwin_started_at_ms("1700000100.000250"),
-            Some(1_700_000_100_000.25)
-        );
-        assert_eq!(
-            darwin_started_at_ms("1700000100.000000"),
-            Some(1_700_000_100_000.0)
-        );
-        assert_eq!(darwin_started_at_ms("not a start"), None);
+        assert_eq!(parse_darwin_boot_seconds(""), None);
+        assert_eq!(parse_darwin_boot_seconds("sec = x"), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_boot_instant_is_read_with_an_empty_path() {
+        let output = darwin_boot_time_command().env("PATH", "").output().unwrap();
+        let boot = parse_darwin_boot_seconds(&String::from_utf8_lossy(&output.stdout)).unwrap();
+        assert!(same_boot(process_boot_at_ms(None), Some(boot * 1000.0)));
     }
 }
