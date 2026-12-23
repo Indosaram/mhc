@@ -1,0 +1,213 @@
+//! The real `mhc` against a loopback TLS server whose certificate a private CA signed. The CA reaches
+//! the child process only through `SSL_CERT_FILE`, which stands in for the operating system's store.
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine;
+use rustls::pki_types::PrivateKeyDer;
+use serde_json::json;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::server::TlsStream;
+
+use crate::native_update_support::{
+    Fixture, fixture, mhc, read_request_path, real_version, run, write_http,
+};
+use crate::print_entry::answer_completion;
+
+const SAFETY_BOUND: Duration = Duration::from_secs(60);
+
+type Ca = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
+
+fn private_ca() -> Ca {
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "mhc fixture CA");
+    let key = rcgen::KeyPair::generate().expect("CA key");
+    rcgen::CertifiedIssuer::self_signed(params, key).expect("CA certificate")
+}
+
+fn write_pem(fx: &Fixture, ca: &Ca) -> PathBuf {
+    let path = fx.dir.path().join("ca.pem");
+    let body = base64::engine::general_purpose::STANDARD.encode(ca.der());
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in body.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    std::fs::write(&path, pem).expect("write CA file");
+    path
+}
+
+struct TlsServer {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    origin: String,
+}
+
+impl TlsServer {
+    async fn bind(ca: &Ca) -> Self {
+        let key = rcgen::KeyPair::generate().expect("server key");
+        let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .expect("server parameters")
+            .signed_by(&key, ca)
+            .expect("server certificate");
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        )
+        .expect("server TLS");
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind TLS server");
+        let address = listener.local_addr().expect("TLS server address");
+        Self {
+            listener,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+            origin: format!("https://{address}"),
+        }
+    }
+
+    async fn accept(&self) -> std::io::Result<TlsStream<TcpStream>> {
+        let (socket, _) = self.listener.accept().await?;
+        self.acceptor.accept(socket).await
+    }
+}
+
+fn mhc_trusting(fx: &Fixture, ca_file: &Path) -> tokio::process::Command {
+    let mut command = mhc(fx, Path::new(env!("CARGO_BIN_EXE_mhc")));
+    command
+        .env("SSL_CERT_FILE", ca_file)
+        .env_remove("SSL_CERT_DIR");
+    command
+}
+
+fn update_from(fx: &Fixture, ca_file: &Path, origin: &str) -> tokio::process::Command {
+    let mut command = mhc_trusting(fx, ca_file);
+    command
+        .arg("update")
+        .env("MHC_UPDATE_RELEASE_URL", format!("{origin}/latest"));
+    command
+}
+
+/// Drives the child and the server side together, so neither can wait for the other unbounded.
+async fn run_against<T>(
+    command: tokio::process::Command,
+    server: impl Future<Output = std::io::Result<T>>,
+) -> (Output, std::io::Result<T>) {
+    tokio::join!(run(command), async {
+        tokio::time::timeout(SAFETY_BOUND, server)
+            .await
+            .unwrap_or_else(|elapsed| Err(elapsed.into()))
+    })
+}
+
+#[tokio::test]
+async fn update_lookup_accepts_a_ca_from_ssl_cert_file() {
+    let fx = fixture();
+    let ca = private_ca();
+    let server = TlsServer::bind(&ca).await;
+    let target = maho_cli::native_update::release::target().expect("native update target");
+    let asset = maho_cli::native_update::release::asset_name_for_target(target)
+        .expect("release asset name");
+    let origin = &server.origin;
+    let release = json!({
+        "tag_name": format!("v{}", real_version()),
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {"name": asset, "browser_download_url": format!("{origin}/{asset}")},
+            {"name": format!("{asset}.sha256"), "browser_download_url": format!("{origin}/{asset}.sha256")},
+        ],
+    })
+    .to_string();
+    let command = update_from(&fx, &write_pem(&fx, &ca), origin);
+    let (output, served) = run_against(command, async {
+        let mut stream = server.accept().await?;
+        let path = read_request_path(&mut stream).await?;
+        write_http(&mut stream, "200 OK", release.as_bytes()).await?;
+        Ok::<_, std::io::Error>(path)
+    })
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        served.expect("the lookup was served"),
+        "/latest",
+        "{stderr}"
+    );
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("is up to date"), "{stdout}{stderr}");
+}
+
+#[tokio::test]
+async fn update_lookup_rejects_a_ca_that_is_not_trusted() {
+    let fx = fixture();
+    let server = TlsServer::bind(&private_ca()).await;
+    let command = update_from(&fx, &write_pem(&fx, &private_ca()), &server.origin);
+    let (output, served) = run_against(command, server.accept()).await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("release lookup request failed"), "{stderr}");
+    let refused = served.expect_err("the client refused the certificate");
+    assert!(
+        matches!(
+            refused
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::UnknownCA
+            ))
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn model_call_accepts_a_ca_from_ssl_cert_file() {
+    let fx = fixture();
+    let ca = private_ca();
+    let server = TlsServer::bind(&ca).await;
+    let models = json!({"providers": {"offline": {
+        "api": "openai-completions",
+        "baseUrl": format!("{}/v1", server.origin),
+        "apiKey": "offline-fixture",
+        "models": [{"id": "offline", "reasoning": false, "input": ["text"], "contextWindow": 128000, "maxTokens": 4096}],
+    }}});
+    std::fs::write(fx.agent.join("models.json"), models.to_string()).expect("models.json");
+    let mut command = mhc_trusting(&fx, &write_pem(&fx, &ca));
+    command.args([
+        "-p",
+        "--offline",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--model",
+        "offline/offline",
+        "hello",
+    ]);
+    let (output, served) = run_against(command, async {
+        answer_completion(&mut server.accept().await?).await
+    })
+    .await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    served.unwrap_or_else(|error| panic!("the model call was not served: {error}\n{stderr}"));
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "offline acceptance\n",
+        "{stderr}"
+    );
+}
