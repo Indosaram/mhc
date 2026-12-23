@@ -94,6 +94,26 @@ fn full_path_glob(pattern: &str) -> String {
     }
 }
 
+/// The arguments that have fd match `pattern`, which holds a separator, against whole Windows paths. As a regular
+/// expression, because fd's globs differ by release there: up to 10.5.0 they are matched against the `\` path as it is,
+/// so that `/` never matches and `*` runs over directories, and from 10.5.1 on against the path rewritten with `/`.
+fn windows_path_args(pattern: &str) -> Result<Vec<String>, MachineOpError> {
+    let case = if pattern.chars().any(char::is_uppercase) {
+        "--case-sensitive"
+    } else {
+        "--ignore-case"
+    };
+    Ok(vec![
+        "--regex".to_owned(),
+        case.to_owned(),
+        "--full-path".to_owned(),
+        "--".to_owned(),
+        glob_regex(&full_path_glob(pattern), r"/\\")?
+            .as_str()
+            .to_owned(),
+    ])
+}
+
 /// One line of fd's output as the path it names. A Unix name is any bytes, so a line need not be UTF-8.
 #[cfg(unix)]
 fn path_from_line(line: &[u8]) -> std::io::Result<PathBuf> {
@@ -122,11 +142,7 @@ async fn run_fd_glob(
     limit: usize,
     signal: &AbortSignal,
 ) -> Result<GlobResult, MachineOpError> {
-    let mut args: Vec<String> = vec![
-        "--glob".to_owned(),
-        "--color=never".to_owned(),
-        "--hidden".to_owned(),
-    ];
+    let mut args: Vec<String> = vec!["--color=never".to_owned(), "--hidden".to_owned()];
     let walk = identity_walk(search_path).await?;
     // Preserve ENOENT for a missing search root rather than reporting a missing fd executable.
     tokio::fs::metadata(&walk.start)
@@ -143,16 +159,18 @@ async fn run_fd_glob(
     args.push("--max-results".to_owned());
     args.push(limit.to_string());
 
-    let mut effective_pattern = pattern.to_owned();
-    if pattern.contains('/') {
-        args.push("--full-path".to_owned());
-        effective_pattern = full_path_glob(pattern);
-        if cfg!(windows) {
-            effective_pattern = effective_pattern.replace('/', r"[/\\]");
-        }
+    if !pattern.contains('/') {
+        args.extend(["--glob".to_owned(), "--".to_owned(), pattern.to_owned()]);
+    } else if cfg!(windows) {
+        args.extend(windows_path_args(pattern)?);
+    } else {
+        args.extend([
+            "--glob".to_owned(),
+            "--full-path".to_owned(),
+            "--".to_owned(),
+            full_path_glob(pattern),
+        ]);
     }
-    args.push("--".to_owned());
-    args.push(effective_pattern);
     args.push(search_path.to_string_lossy().into_owned());
 
     if signal.is_aborted() {
@@ -259,6 +277,11 @@ async fn run_fd_glob(
 
 /// Glob syntax (`**`, `*`, `?`, `{a,b}`, `[...]`) to a whole-string regular expression over `/`-separated paths.
 pub fn glob_to_regex(glob: &str) -> Result<Regex, MachineOpError> {
+    glob_regex(glob, "/")
+}
+
+/// [`glob_to_regex`] over paths separated by any of `separators`, written as inside a character class.
+fn glob_regex(glob: &str, separators: &str) -> Result<Regex, MachineOpError> {
     let chars: Vec<char> = glob.chars().collect();
     let mut source = String::new();
     let mut brace_depth: usize = 0;
@@ -270,19 +293,23 @@ pub fn glob_to_regex(glob: &str) -> Result<Regex, MachineOpError> {
                 if chars.get(index + 1) == Some(&'*') {
                     let slash_follows = chars.get(index + 2) == Some(&'/');
                     if slash_follows {
-                        source.push_str("(?:.*/)?");
+                        source.push_str(&format!("(?:.*[{separators}])?"));
                         index += 3;
                     } else {
                         source.push_str(".*");
                         index += 2;
                     }
                 } else {
-                    source.push_str("[^/]*");
+                    source.push_str(&format!("[^{separators}]*"));
                     index += 1;
                 }
             }
             '?' => {
-                source.push_str("[^/]");
+                source.push_str(&format!("[^{separators}]"));
+                index += 1;
+            }
+            '/' => {
+                source.push_str(&format!("[{separators}]"));
                 index += 1;
             }
             '{' => {

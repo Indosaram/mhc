@@ -547,6 +547,10 @@ impl FileOps for LocalFileOps {
                 cwd = base;
                 pattern = rest;
             }
+            if cfg!(windows) {
+                // Both searches split a pattern at `/` only, and no Windows name holds a `\`.
+                pattern = pattern.replace('\\', "/");
+            }
             check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
             let args = json!({ "pattern": req.pattern, "cwd": req.cwd });
             gated(OpName::FilesGlob, &args, ctx, || async {
