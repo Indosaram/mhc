@@ -64,9 +64,18 @@ pub(crate) fn is_missing_symlink_right(error: &std::io::Error) -> bool {
 }
 
 /// Links a directory with `symlink`, or with a junction when this user may not create symlinks.
+/// A junction that does not reach `target` is removed again and reported.
 pub(crate) fn link_dir(target: &Path, path: &Path, symlink: MakeLink) -> std::io::Result<()> {
     match symlink(target, path) {
-        Err(error) if is_missing_symlink_right(&error) => create_dir_link(target, path),
+        Err(error) if is_missing_symlink_right(&error) => {
+            create_dir_link(target, path)?;
+            // Windows accepts a junction to a mapped network drive but cannot follow it.
+            if let Err(error) = std::fs::metadata(path) {
+                remove_dir_link(path)?;
+                return Err(error);
+            }
+            Ok(())
+        }
         result => result,
     }
 }
@@ -381,6 +390,17 @@ mod tests {
                 "transcript"
             );
         }
+    }
+
+    #[test]
+    fn a_fallback_link_that_does_not_reach_its_target_is_removed_and_reported() {
+        let temp = tempfile::tempdir().expect("temp");
+        let link = temp.path().join("link");
+        // A missing folder stands in for a network drive that a junction cannot follow.
+        let error = link_dir(&temp.path().join("unreachable"), &link, refuse_symlink)
+            .expect_err("the link is unusable");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!maho_support::is_symlink(&link));
     }
 
     #[test]
