@@ -115,10 +115,7 @@ fn proven_live_generations(paths: &HostDaemonPaths, socket: &str) -> Vec<Candida
         let same_endpoint = record
             .get("socket")
             .and_then(Value::as_str)
-            .is_some_and(|recorded| {
-                crate::host_ensure::normalize_socket_path(recorded)
-                    == crate::host_ensure::normalize_socket_path(socket)
-            });
+            .is_some_and(|recorded| crate::host_endpoint_names::records_endpoint(recorded, socket));
         if !same_endpoint {
             continue;
         }

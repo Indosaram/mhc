@@ -138,7 +138,7 @@ fn owned_by_this_user(_metadata: &fs::Metadata) -> bool {
 /// A predictable directory under the shared `/tmp` is used only if it is a real directory of this user. It is opened
 /// without following a symlink and checked through that handle before its mode is tightened, so nothing planted at the
 /// path - a symlink or another user's directory - is ever changed or used.
-fn claim_private_directory(root: &Path, create: bool) -> io::Result<()> {
+pub fn claim_private_directory(root: &Path, create: bool) -> io::Result<()> {
     if create {
         match private_dir_builder(false).create(root) {
             Ok(()) => {}

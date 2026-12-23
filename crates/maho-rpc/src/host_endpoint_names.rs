@@ -1,6 +1,7 @@
 //! How an endpoint is NAMED (senpi `rpc/host-endpoint-names.ts`): its canonical spelling, the daemon
 //! directory name every client derives from it, and the shard socket names. The shard key and parser
 //! live in `host_endpoints` and are re-exported here.
+use crate::host_ensure::normalize_socket_path;
 use crate::session_path_key::canonical_session_path;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -78,7 +79,17 @@ fn win32_normalize(path: &str) -> String {
     out
 }
 
-fn directory_name_of(endpoint: &str) -> String {
+/// This system in the terms every endpoint name takes: `win32`, or the Rust name elsewhere.
+pub(crate) fn platform() -> &'static str {
+    if cfg!(windows) {
+        "win32"
+    } else {
+        std::env::consts::OS
+    }
+}
+
+/// The directory name of exactly this spelling, which is how earlier builds named every endpoint.
+pub(crate) fn directory_name_of(endpoint: &str) -> String {
     hex::encode(Sha256::digest(endpoint.as_bytes()))[..16].to_owned()
 }
 
@@ -93,11 +104,20 @@ pub fn same_endpoint(socket: &str, other: &str, platform: &str) -> bool {
         || canonical_endpoint_path(socket, platform) == canonical_endpoint_path(other, platform)
 }
 
+/// Whether a record that names `recorded` is about the endpoint `socket` on this system.
+pub(crate) fn records_endpoint(recorded: &str, socket: &str) -> bool {
+    same_endpoint(
+        normalize_socket_path(recorded),
+        normalize_socket_path(socket),
+        platform(),
+    )
+}
+
 /// Whether a record naming `socket` belongs in the directory called `name`: the canonical name, or the
-/// name a build that hashed the spelling itself gave it (that directory must stay collectable).
+/// name a build that hashed the spelling itself gave it (that directory must stay collectable). Earlier builds of
+/// this port did so on win32 too.
 pub fn socket_names_directory(socket: &str, name: &str, platform: &str) -> bool {
-    daemon_directory_name(socket, platform) == name
-        || (platform != "win32" && directory_name_of(socket) == name)
+    daemon_directory_name(socket, platform) == name || directory_name_of(socket) == name
 }
 
 pub use crate::host_endpoints::{
@@ -142,6 +162,29 @@ mod tests {
             "\\\\.\\pipe\\senpi\\x"
         );
         assert_eq!(win32_normalize("C:/a/./b/../c"), "C:\\a\\c");
+    }
+
+    #[test]
+    fn win32_case_and_slash_variants_share_a_directory_and_a_spelled_one_is_still_named() {
+        let spelled = "C:\\Users\\Me\\rpc\\rpc.sock";
+        let name = daemon_directory_name(spelled, "win32");
+        for other in [
+            "c:/users/me/rpc/rpc.sock",
+            "C:/Users/Me/./rpc/RPC.sock",
+            "C:\\Users\\Me\\x\\..\\rpc\\\\rpc.sock",
+        ] {
+            assert_eq!(daemon_directory_name(other, "win32"), name, "{other}");
+            assert!(same_endpoint(spelled, other, "win32"), "{other}");
+        }
+        assert_ne!(
+            daemon_directory_name("C:\\Users\\Me\\rpc\\other.sock", "win32"),
+            name
+        );
+        assert!(socket_names_directory(
+            spelled,
+            &directory_name_of(spelled),
+            "win32"
+        ));
     }
 
     #[test]

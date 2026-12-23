@@ -13,6 +13,15 @@ pub struct RegisteredHost {
     pub generation: f64,
     pub writer: Option<Value>,
 }
+impl RegisteredHost {
+    /// Whether this record is about the endpoint `socket`, in any spelling. A record without a socket is about the
+    /// endpoint whose directory holds it.
+    pub fn is_for(&self, socket: &str) -> bool {
+        self.socket
+            .as_deref()
+            .is_none_or(|recorded| crate::host_endpoint_names::records_endpoint(recorded, socket))
+    }
+}
 pub fn read_host_registration(paths: &HostDaemonPaths) -> std::io::Result<Option<RegisteredHost>> {
     let pointer = read_file_or_undefined(&paths.pointer_file)?;
     let Some(pointer) = parse_json(pointer.as_deref()) else {
@@ -79,14 +88,7 @@ pub fn proven_owner<'a>(
     registered: Option<&'a RegisteredHost>,
     socket: &str,
 ) -> Option<&'a RegisteredHost> {
-    let registered = registered?;
-    if registered
-        .socket
-        .as_deref()
-        .is_some_and(|recorded| recorded != socket)
-    {
-        return None;
-    }
+    let registered = registered.filter(|registered| registered.is_for(socket))?;
     let recorded = registered.process_start_time.as_deref()?;
     (read_process_start_time(registered.pid).as_deref() == Some(recorded)).then_some(registered)
 }
@@ -270,9 +272,13 @@ pub fn read_legacy_host_record(paths: &HostDaemonPaths) -> Option<Value> {
 /// Whether the legacy record names a live process whose start time still matches
 /// (senpi `legacyHostIsLive`).
 pub fn legacy_host_is_live(paths: &HostDaemonPaths) -> bool {
-    let Some(record) = read_legacy_host_record(paths) else {
-        return false;
-    };
+    read_legacy_host_record(paths)
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(legacy_record_is_live)
+}
+/// [`legacy_host_is_live`] for a record that was already read.
+pub(crate) fn legacy_record_is_live(record: &serde_json::Map<String, Value>) -> bool {
     let Some(pid) = record
         .get("pid")
         .and_then(Value::as_u64)
@@ -283,9 +289,12 @@ pub fn legacy_host_is_live(paths: &HostDaemonPaths) -> bool {
     let recorded = record.get("processStartTime").and_then(Value::as_str);
     // senpi `processMatchesPidFile` defaults to `processIsRunning`: an unreaped zombie is not a live host.
     crate::host_reservations::process_is_running(pid)
-        && recorded.is_none_or(|recorded| {
-            crate::host_reservations::read_process_start_time(pid).as_deref() == Some(recorded)
-        })
+        && !is_another_process(recorded, read_process_start_time(pid).as_deref())
+}
+/// Only two start times that differ prove the pid was reused: a live process whose start cannot be read may still
+/// be the recorded one.
+fn is_another_process(recorded: Option<&str>, observed: Option<&str>) -> bool {
+    matches!((recorded, observed), (Some(recorded), Some(observed)) if recorded != observed)
 }
 pub fn clear_host_registration(paths: &HostDaemonPaths) -> std::io::Result<()> {
     let pointer = read_file_or_undefined(&paths.pointer_file)?;
@@ -401,6 +410,40 @@ mod tests {
         .unwrap();
         assert!(!legacy_host_is_live(&paths));
         assert_eq!(this_process_start_time(), read_process_start_time(pid));
+    }
+    #[test]
+    fn a_legacy_host_with_an_unreadable_start_is_not_taken_for_another_process() {
+        assert!(is_another_process(Some("1"), Some("2")));
+        assert!(!is_another_process(Some("1"), Some("1")));
+        assert!(!is_another_process(Some("1"), None));
+        assert!(!is_another_process(None, Some("2")));
+    }
+    #[test]
+    fn a_record_is_for_every_spelling_of_its_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let pid = std::process::id();
+        let mut registered = RegisteredHost {
+            pid,
+            process_start_time: read_process_start_time(pid),
+            socket: Some(socket.clone()),
+            instance_id: "one".into(),
+            generation: 0.,
+            writer: None,
+        };
+        for spelling in [
+            socket.clone(),
+            format!("unix://{socket}"),
+            format!("{}/./h.sock", temp.path().display()),
+        ] {
+            assert!(
+                proven_owner(Some(&registered), &spelling).is_some(),
+                "{spelling}"
+            );
+        }
+        assert!(!registered.is_for(&temp.path().join("other.sock").to_string_lossy()));
+        registered.socket = None;
+        assert!(registered.is_for(&socket));
     }
     #[cfg(target_os = "linux")]
     #[test]
