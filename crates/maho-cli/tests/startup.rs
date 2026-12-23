@@ -121,6 +121,39 @@ fn only_the_terminal_ui_is_refused_on_a_terminal_without_a_console() {
     }
 }
 
+#[test]
+fn commands_that_prompt_on_the_terminal_need_a_console() {
+    let mode = |line: &str| {
+        let argv: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        command_app_mode(&argv)
+    };
+    for line in [
+        "config",
+        "config --local",
+        "config -a",
+        "setup",
+        "setup --force",
+    ] {
+        assert_eq!(mode(line), AppMode::Interactive, "{line}");
+        assert!(decide(true, false, mode(line)).is_err(), "{line}");
+    }
+    for line in [
+        "",
+        "config --help",
+        "config import-pi",
+        "config --unknown",
+        "setup --help",
+        "setup --check",
+        "setup --unknown",
+        "setup --provider anthropic --yes",
+        "install source",
+        "doctor",
+        "hello config",
+    ] {
+        assert_eq!(mode(line), AppMode::Print, "{line}");
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::process::Stdio;
@@ -152,33 +185,38 @@ mod windows {
     #[tokio::test]
     async fn mhc_in_mintty_without_conpty_exits_with_advice_and_draws_nothing() {
         let fx = crate::native_update_support::fixture();
-        let (_keyboard, stdin) = mintty_pipe("from-master");
-        let (mut screen, stdout) = mintty_pipe("to-master");
-        screen.connect().await.expect("connected");
-        let mut command =
-            crate::native_update_support::mhc(&fx, std::path::Path::new(env!("CARGO_BIN_EXE_mhc")));
-        command.stdin(stdin).stdout(stdout);
-        let child = command.spawn().expect("start mhc");
-        // It holds this process's copy of the client end, which would keep the pipe open.
-        drop(command);
-        let output = tokio::time::timeout(BOUND, child.wait_with_output())
-            .await
-            .expect("mhc exits in time")
-            .expect("mhc output");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(stderr.contains("winpty mhc"), "{stderr}");
-        let mut byte = [0u8; 1];
-        let drawn = tokio::time::timeout(BOUND, screen.read(&mut byte))
-            .await
-            .expect("the pipe ends");
-        assert!(
-            match &drawn {
-                Ok(count) => *count == 0,
-                Err(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
-            },
-            "{drawn:?}"
-        );
+        let cases: [&[&str]; 4] = [&[], &["config"], &["setup"], &["-p", "--resume"]];
+        for (index, args) in cases.into_iter().enumerate() {
+            let (_keyboard, stdin) = mintty_pipe(&format!("{index}-from-master"));
+            let (mut screen, stdout) = mintty_pipe(&format!("{index}-to-master"));
+            screen.connect().await.expect("connected");
+            let mut command = crate::native_update_support::mhc(
+                &fx,
+                std::path::Path::new(env!("CARGO_BIN_EXE_mhc")),
+            );
+            command.args(args).stdin(stdin).stdout(stdout);
+            let child = command.spawn().expect("start mhc");
+            // It holds this process's copy of the client end, which would keep the pipe open.
+            drop(command);
+            let output = tokio::time::timeout(BOUND, child.wait_with_output())
+                .await
+                .expect("mhc exits in time")
+                .expect("mhc output");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("winpty mhc"), "{args:?}: {stderr}");
+            let mut byte = [0u8; 1];
+            let drawn = tokio::time::timeout(BOUND, screen.read(&mut byte))
+                .await
+                .expect("the pipe ends");
+            assert!(
+                match &drawn {
+                    Ok(count) => *count == 0,
+                    Err(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
+                },
+                "{args:?}: {drawn:?}"
+            );
+        }
     }
 
     /// The real launcher runs this test executable as its payload. The payload makes its standard handles private,
