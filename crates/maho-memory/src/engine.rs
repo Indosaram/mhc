@@ -1792,20 +1792,19 @@ mod tests {
 
     const HUMAN: &str = "system/human.md";
 
-    /// A store whose files on disk got CRLF from another git, and the committed text of [`HUMAN`].
-    fn converted_store(dir: &Path) -> (MemoryStore, String) {
+    /// A store whose files on disk, [`HUMAN`] and `note`, got CRLF from another git, and the
+    /// committed text of [`HUMAN`].
+    fn converted_store(dir: &Path, note: &str) -> (MemoryStore, String) {
         let store = MemoryStore::new(dir, "proj-12345678");
         store.open().expect("open");
         std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
         std::fs::write(
-            store.paths.repo.join("notes/a.md"),
+            store.paths.repo.join(note),
             "---\ndescription: a\n---\nbody\n",
         )
         .expect("note");
-        store
-            .commit_paths(&["notes/a.md".to_owned()], "a")
-            .expect("commit");
-        for path in ["notes/a.md", HUMAN] {
+        store.commit_paths(&[note.to_owned()], "a").expect("commit");
+        for path in [note, HUMAN] {
             let committed = store.committed_text(path).expect("committed");
             std::fs::write(store.paths.repo.join(path), committed.replace('\n', "\r\n"))
                 .expect("write");
@@ -1821,7 +1820,7 @@ mod tests {
     #[test]
     fn an_edit_saved_while_line_endings_are_restored_stays() {
         let dir = tempfile::tempdir().expect("dir");
-        let (store, committed) = converted_store(dir.path());
+        let (store, committed) = converted_store(dir.path(), "notes/a.md");
         let changes = store.line_ending_changes().expect("changes");
         assert_eq!(changes.len(), 2);
         std::fs::write(store.paths.repo.join("notes/a.md"), "edited\r\n").expect("edit");
@@ -1835,20 +1834,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_file_whose_line_endings_cannot_be_restored_holds_nothing_back() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("dir");
-        let (store, committed) = converted_store(dir.path());
-        let notes = store.paths.repo.join("notes");
-        let mode = |bits| {
-            std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(bits)).expect("mode");
-        };
-        mode(0o555);
+        // The longest name a file can have leaves no room for the longer one of the temporary file
+        // next to it, whoever runs this. Permissions would not stop root.
+        let note = format!("notes/{}.md", "a".repeat(255 - ".md".len()));
+        let (store, committed) = converted_store(dir.path(), &note);
 
         let locked = store.writer_lock("test");
 
-        mode(0o755);
         assert!(locked.is_ok());
-        assert!(on_disk(&store, "notes/a.md").contains("\r\n"));
+        assert!(on_disk(&store, &note).contains("\r\n"));
         assert_eq!(on_disk(&store, HUMAN), committed);
     }
 
