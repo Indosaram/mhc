@@ -4,6 +4,7 @@
 //! crate; its port is in `maho_core::subscription_limits::usage_accounts`.
 use crate::{claude_cli_auth_status::logout_claude_cli, claude_cli_process::ClaudeCliRun};
 use maho_ai::utils::abort::AbortSignal;
+use maho_support::{create_dir_link, remove_dir_link};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -53,10 +54,32 @@ pub fn claude_cli_shared_root(env: &BTreeMap<String, String>) -> PathBuf {
     }
 }
 
-fn link_entry(entry: &str, target: &Path, path: &Path) -> std::io::Result<()> {
+/// Creates the link `path` to `target`: `(target, path)`.
+pub(crate) type MakeLink = fn(&Path, &Path) -> std::io::Result<()>;
+
+/// Windows creates symlinks only with Developer Mode or administrator rights.
+pub(crate) fn is_missing_symlink_right(error: &std::io::Error) -> bool {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
+}
+
+/// Links a directory with `symlink`, or with a junction when this user may not create symlinks.
+pub(crate) fn link_dir(target: &Path, path: &Path, symlink: MakeLink) -> std::io::Result<()> {
+    match symlink(target, path) {
+        Err(error) if is_missing_symlink_right(&error) => create_dir_link(target, path),
+        result => result,
+    }
+}
+
+fn link_entry(
+    entry: &str,
+    target: &Path,
+    path: &Path,
+    symlink_dir: MakeLink,
+) -> std::io::Result<()> {
     if !SHARED_FILES.contains(&entry) {
         std::fs::create_dir_all(target)?;
-        return symlink_dir(target, path);
+        return link_dir(target, path, symlink_dir);
     }
     if std::fs::symlink_metadata(target).is_err() {
         return Ok(());
@@ -70,19 +93,19 @@ fn link_entry(entry: &str, target: &Path, path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn symlink_dir(target: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_dir(target: &Path, path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, path)
 }
 #[cfg(unix)]
-fn symlink_file(target: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_file(target: &Path, path: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, path)
 }
 #[cfg(windows)]
-fn symlink_dir(target: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_dir(target: &Path, path: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(target, path)
 }
 #[cfg(windows)]
-fn symlink_file(target: &Path, path: &Path) -> std::io::Result<()> {
+pub(crate) fn symlink_file(target: &Path, path: &Path) -> std::io::Result<()> {
     std::os::windows::fs::symlink_file(target, path)
 }
 
@@ -137,6 +160,15 @@ pub fn ensure_account_dir(
     dir_id: &str,
     shared_root: &Path,
 ) -> anyhow::Result<PathBuf> {
+    ensure_account_dir_with(agent_dir, dir_id, shared_root, symlink_dir)
+}
+
+fn ensure_account_dir_with(
+    agent_dir: &Path,
+    dir_id: &str,
+    shared_root: &Path,
+    symlink_dir: MakeLink,
+) -> anyhow::Result<PathBuf> {
     let account_dir = account_dir_for(agent_dir, dir_id)?;
     create_private_account_dir(&account_dir)?;
     for entry in CLAUDE_CLI_SHARED_LINKS {
@@ -148,17 +180,20 @@ pub fn ensure_account_dir(
                 if resolved_location(&account_dir.join(&linked)) == resolved_location(&target) {
                     continue;
                 }
-                // `remove_file` unlinks a symlink on Unix, and on Windows it only handles file
-                // symlinks; a directory symlink there needs `remove_dir`. Try the plain unlink first
-                // and fall back, so a genuine failure still surfaces as an error.
-                if std::fs::remove_file(&path).is_err() {
-                    std::fs::remove_dir(&path)?;
-                }
+                // On Windows `remove_file` only unlinks file symlinks; directory symlinks and
+                // junctions need `remove_dir_link`, whose error is the one that surfaces.
+                std::fs::remove_file(&path).or_else(|_| remove_dir_link(&path))?;
             }
             Ok(_) => continue,
             Err(_) => {}
         }
-        link_entry(entry, &target, &path)?;
+        link_entry(entry, &target, &path, symlink_dir).map_err(|error| {
+            anyhow::anyhow!(
+                "Could not link {} to {}: {error}",
+                path.display(),
+                target.display()
+            )
+        })?;
     }
     Ok(account_dir)
 }
@@ -238,7 +273,7 @@ fn finish_account_dir_removal(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    // Unlike manually walking shared paths, remove_dir_all never follows symlinks.
+    // Unlike manually walking shared paths, remove_dir_all never follows symlinks or junctions.
     match std::fs::remove_dir_all(account_dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -251,7 +286,7 @@ fn finish_account_dir_removal(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -290,6 +325,95 @@ mod tests {
         assert!(account_dir_for(Path::new("/agent"), "nope").is_err());
     }
 
+    /// A Windows user without Developer Mode or administrator rights.
+    fn refuse_symlink(_target: &Path, _path: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::from_raw_os_error(1314))
+    }
+
+    #[tokio::test]
+    async fn without_the_symlink_right_shared_dirs_are_linked_and_survive_repair_and_removal() {
+        let temp = tempfile::tempdir().expect("temp");
+        let agent = temp.path().join("agent");
+        let old_shared = temp.path().join("old-claude");
+        let shared = temp.path().join("claude");
+        assert!(
+            account_dir_for(&agent, DIR_ID)
+                .unwrap()
+                .starts_with(temp.path())
+        );
+        for root in [&old_shared, &shared] {
+            let dir = ensure_account_dir_with(&agent, DIR_ID, root, refuse_symlink)
+                .expect("account without the symlink right");
+            for entry in CLAUDE_CLI_SHARED_LINKS {
+                if SHARED_FILES.contains(&entry) {
+                    continue;
+                }
+                let link = dir.join(entry);
+                assert!(maho_support::is_symlink(&link), "{entry}");
+                assert_eq!(
+                    std::fs::canonicalize(&link).expect("linked dir"),
+                    std::fs::canonicalize(root.join(entry)).expect("shared dir")
+                );
+            }
+            std::fs::write(dir.join("projects").join("keep"), "transcript").expect("write");
+        }
+        // Links that already point at the shared root are kept, so none is created again.
+        ensure_account_dir_with(&agent, DIR_ID, &shared, |_, path| {
+            panic!("linked again: {}", path.display())
+        })
+        .expect("second call");
+        assert_eq!(
+            remove_account_dir(RemoveAccountDirOptions {
+                agent_dir: &agent,
+                dir_id: DIR_ID,
+                executable: None,
+                parent_env: &BTreeMap::new(),
+                signal: None,
+            })
+            .await
+            .expect("remove"),
+            RemoveAccountDirOutcome::RemovedWithoutSignOut
+        );
+        assert!(!account_dir_for(&agent, DIR_ID).unwrap().exists());
+        for root in [&old_shared, &shared] {
+            assert_eq!(
+                std::fs::read_to_string(root.join("projects").join("keep")).expect("shared file"),
+                "transcript"
+            );
+        }
+    }
+
+    #[test]
+    fn a_real_folder_that_blocks_a_link_is_kept_and_named_in_the_error() {
+        // The folder appears after the check for an existing entry.
+        fn folder_then_refusal(_target: &Path, path: &Path) -> std::io::Result<()> {
+            std::fs::create_dir(path)?;
+            std::fs::write(path.join("own"), "account data")?;
+            Err(std::io::Error::from_raw_os_error(1314))
+        }
+        let temp = tempfile::tempdir().expect("temp");
+        let agent = temp.path().join("agent");
+        let blocked = account_dir_for(&agent, DIR_ID).unwrap().join("projects");
+        assert!(blocked.starts_with(temp.path()));
+        let error = ensure_account_dir_with(
+            &agent,
+            DIR_ID,
+            &temp.path().join("claude"),
+            folder_then_refusal,
+        )
+        .expect_err("the folder is in the way");
+        assert!(
+            error.to_string().contains(&*blocked.to_string_lossy()),
+            "{error}"
+        );
+        assert!(!maho_support::is_symlink(&blocked));
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("own")).expect("kept"),
+            "account data"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn ensure_creates_links_repairs_a_moved_one_and_keeps_account_data() {
         let temp = tempfile::tempdir().expect("temp");
