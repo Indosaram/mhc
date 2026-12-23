@@ -171,7 +171,7 @@ impl Signing {
             .clone();
         let mut state = state.lock().await;
         let client = || {
-            reqwest::Client::builder()
+            maho_ai::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| ExtensionFailure::new(error.to_string()))

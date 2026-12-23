@@ -47,6 +47,7 @@ url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 h2 = "=0.4.19"
+maho-support = { path = "../maho-support", features = ["http"] }
 rustls = "=0.23.45"
 rustls-pki-types = "=1.14.0"
 tokio-rustls = "=0.26.4"

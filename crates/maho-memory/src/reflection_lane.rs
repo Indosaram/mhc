@@ -181,6 +181,8 @@ impl ProcessChild {
             }
             None => Command::new(&self.executable),
         };
+        // The child works in its worktree, not in the repository mhc was started for.
+        maho_support::clear_repository_env(&mut command);
         command.args(permissions.args()).args(&launch.args);
         if launch.without_repository_credentials {
             for name in repository_credentials(std::env::vars_os().map(|(name, _)| name)) {
@@ -2051,14 +2053,27 @@ mod tests {
     }
 
     /// omo #16172: a child launched without repository credentials has every credential name
-    /// removed from its environment, inherited or not; any other launch inherits the environment.
+    /// removed from its environment, inherited or not; any other launch inherits them. No launch
+    /// inherits the repository mhc was started for.
     #[test]
     fn a_child_without_repository_credentials_has_them_removed_from_its_environment() {
         let child = ProcessChild {
             executable: PathBuf::from("/bin/mhc"),
             permissions: ChildPermissions::default(),
         };
-        assert!(removed_env(&child.command(&launch_with(None))).is_empty());
+        let removed = removed_env(&child.command(&launch_with(None)));
+        for name in ["GIT_DIR", "GIT_INDEX_FILE"] {
+            assert!(
+                removed.iter().any(|removed| removed == name),
+                "{name}: {removed:?}"
+            );
+        }
+        assert!(
+            !removed
+                .iter()
+                .any(|removed| REPOSITORY_CREDENTIAL_NAMES.contains(&removed.as_str())),
+            "{removed:?}"
+        );
         let launch = ChildLaunch {
             without_repository_credentials: true,
             ..launch_with(None)
@@ -2273,7 +2288,7 @@ mod tests {
             cli::{parse_permission_flag, parse_permission_preset_flag},
             config::{DEFAULT_PERMISSION_PRESET, rules_for_preset},
             events::PermissionEventEmitter,
-            parsers::create_builtin_parser_registry_in,
+            parsers::{ShellKind, create_builtin_parser_registry_in},
             service::{DecisionOptions, PermissionService},
             types::Action,
         };
@@ -2283,7 +2298,8 @@ mod tests {
         let rules = worktree_permission_rules(&worktree, &conversations).expect("rules");
         let root = worktree.canonicalize().expect("canonical");
         let home = dir.path().join("home");
-        let registry = create_builtin_parser_registry_in(&dir.path().join("agent"));
+        let registry =
+            create_builtin_parser_registry_in(&dir.path().join("agent"), ShellKind::Bash);
         // What a child resolves from its command line: the default preset, then
         // `--permission-preset`, then `--permission` (no settings file adds rules here).
         let resolve = |argv: &[String]| {
@@ -2308,6 +2324,7 @@ mod tests {
                 let options = DecisionOptions {
                     rule_aliases: request.rule_aliases.clone(),
                     original_paths: request.original_paths.clone(),
+                    executed: request.executed.clone(),
                 };
                 for pattern in &request.patterns {
                     let decision = service.decide(&request.permission, pattern, &options);

@@ -9,6 +9,7 @@ use crate::settings::TimeoutAction;
 use indexmap::IndexMap;
 use maho_pty::PtyExit;
 use maho_tools::ToolContext;
+use maho_tools::bash_sandbox::BashSandboxMode;
 use maho_tools::definition::{ToolChildJob, ToolChildJobPlacement, ToolContent, ToolResult};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -183,6 +184,16 @@ pub fn lost_session_result(id: &str, generation: u64) -> ToolResult {
 }
 
 pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> ToolChildJob {
+    terminal_child_job_on(ctx, kind, cfg!(windows))
+}
+
+/// DIVERGENCE(terminal/tools/child-placement.ts): the launch barrier of the tool child is a POSIX
+/// shell script, so on Windows every terminal tool runs in this process.
+fn terminal_child_job_on(
+    ctx: &TerminalToolContext,
+    kind: &'static str,
+    windows: bool,
+) -> ToolChildJob {
     let is_bash = kind == TERMINAL_CHILD_JOB_KINDS.bash;
     let (wake, child_exited) = if is_bash {
         let (wake, child_exited) = background_relay(ctx);
@@ -195,7 +206,9 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
         kind: kind.to_owned(),
         wake,
         child_exited,
-        placement: if is_bash {
+        placement: if windows {
+            Some(Arc::new(|_: &Value| ToolChildJobPlacement::Server))
+        } else if is_bash {
             None
         } else {
             Some(Arc::new(move |params: &Value| {
@@ -231,7 +244,10 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
         )),
         args: Arc::new(
             move |params: &Value, tool_call_id: &str, exec_ctx: Option<&dyn ToolContext>| {
+                let policy = args_ctx.policy();
                 let mut env = (args_ctx.get_env)();
+                // Here and not on the child: the job's arguments must not carry the secrets.
+                policy.scrub(&mut env);
                 // The in-process body clears a stale inherited engine; a session that has one overrides it below.
                 env.remove("OMO_BROWSER_ENGINE");
                 env.extend(session_env_overrides(exec_ctx));
@@ -251,10 +267,22 @@ pub fn terminal_child_job(ctx: &TerminalToolContext, kind: &'static str) -> Tool
                         TimeoutAction::Kill => "kill",
                     },
                 });
-                if let (Some(shell_path), Some(fields)) =
-                    (args_ctx.shell_path(), args.as_object_mut())
+                if let (Some(shell_path), Some(fields)) = (policy.shell_path, args.as_object_mut())
                 {
                     fields.insert("shellPath".to_owned(), Value::String(shell_path));
+                }
+                if let (Some(error), Some(fields)) = (policy.load_error, args.as_object_mut()) {
+                    fields.insert("policyError".to_owned(), Value::String(error));
+                }
+                if policy.sandbox != BashSandboxMode::Off
+                    && let Some(fields) = args.as_object_mut()
+                {
+                    let agent_dir = policy
+                        .agent_dir
+                        .map(|dir| dir.to_string_lossy().into_owned());
+                    fields.insert("bashSandbox".to_owned(), json!(policy.sandbox.as_str()));
+                    fields.insert("agentDir".to_owned(), json!(agent_dir));
+                    fields.insert("sessionId".to_owned(), json!(policy.session_id));
                 }
                 if let (Some(minutes), Some(fields)) =
                     (settings.background_auto_reap_minutes, args.as_object_mut())
@@ -371,7 +399,7 @@ fn background_relay(ctx: &TerminalToolContext) -> (Wake, ChildExited) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::TERMINAL_SETTINGS_DEFAULTS;
+    use crate::settings::{ShellPolicy, TERMINAL_SETTINGS_DEFAULTS};
     use std::collections::BTreeMap;
 
     // senpi#3566 todo 9 / senpi#3740 review: a child's session ids carry its generation (`bash_c<gen>_<n>`), so they never
@@ -380,7 +408,10 @@ mod tests {
 
     fn context() -> TerminalToolContext {
         TerminalToolContext::new(
-            Arc::new(Mutex::new((TERMINAL_SETTINGS_DEFAULTS, None))),
+            Arc::new(Mutex::new((
+                TERMINAL_SETTINGS_DEFAULTS,
+                ShellPolicy::default(),
+            ))),
             Arc::new(BTreeMap::new),
         )
     }
@@ -423,7 +454,7 @@ mod tests {
     fn places_each_call_with_the_owner_its_id_names() {
         assert!(is_child_session_id("bash_c2_1"));
         assert!(!is_child_session_id("bash_1"));
-        let output = terminal_child_job(&context(), TERMINAL_CHILD_JOB_KINDS.output);
+        let output = terminal_child_job_on(&context(), TERMINAL_CHILD_JOB_KINDS.output, false);
         let place = output.placement.as_ref().expect("output job places calls");
         assert_eq!(
             place(&json!({ "bash_id": "bash_c2_1" })),
@@ -441,14 +472,63 @@ mod tests {
             place(&json!({ "bash_id": "watch_1" })),
             ToolChildJobPlacement::Server
         );
-        let kill = terminal_child_job(&context(), TERMINAL_CHILD_JOB_KINDS.kill);
+        let kill = terminal_child_job_on(&context(), TERMINAL_CHILD_JOB_KINDS.kill, false);
         let place = kill.placement.as_ref().expect("kill job places calls");
         assert_eq!(place(&json!({ "all": true })), ToolChildJobPlacement::Both);
         assert!(
-            terminal_child_job(&context(), TERMINAL_CHILD_JOB_KINDS.bash)
+            terminal_child_job_on(&context(), TERMINAL_CHILD_JOB_KINDS.bash, false)
                 .placement
                 .is_none()
         );
+    }
+
+    #[test]
+    fn windows_keeps_every_terminal_tool_in_this_process() {
+        let kinds = &TERMINAL_CHILD_JOB_KINDS;
+        for kind in [
+            kinds.bash,
+            kinds.output,
+            kinds.input,
+            kinds.resize,
+            kinds.kill,
+        ] {
+            let job = terminal_child_job_on(&context(), kind, true);
+            let place = job.placement.as_ref().expect("placed on the server");
+            for params in [json!({ "bash_id": "bash_c2_1" }), json!({ "all": true })] {
+                assert_eq!(place(&params), ToolChildJobPlacement::Server, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_childs_arguments_hold_no_secret_and_name_the_sandbox() {
+        let mut context = context();
+        context.get_env = Arc::new(|| {
+            ["GH_TOKEN", "NPM_TOKEN", "PATH"]
+                .map(|name| (name.to_owned(), "value".to_owned()))
+                .into()
+        });
+        let job = terminal_child_job(&context, TERMINAL_CHILD_JOB_KINDS.bash);
+        let args = || (job.args)(&json!({ "command": "x" }), "call", None);
+        let scrubbed = args();
+        assert_eq!(scrubbed["env"], json!({ "PATH": "value" }));
+        assert_eq!(scrubbed.get("bashSandbox"), None);
+        assert_eq!(scrubbed.get("policyError"), None);
+
+        {
+            let mut configuration = context.configuration.lock().expect("configuration");
+            configuration.1.env_passthrough = Some(vec!["GH_TOKEN".to_owned()]);
+            configuration.1.sandbox = BashSandboxMode::Required;
+            configuration.1.agent_dir = Some("/agent".into());
+            configuration.1.session_id = "s1".to_owned();
+            configuration.1.load_error = Some("unreadable".to_owned());
+        }
+        let kept = args();
+        assert_eq!(kept["env"], json!({ "GH_TOKEN": "value", "PATH": "value" }));
+        assert_eq!(kept["bashSandbox"], "required");
+        assert_eq!(kept["agentDir"], "/agent");
+        assert_eq!(kept["sessionId"], "s1");
+        assert_eq!(kept["policyError"], "unreadable");
     }
 
     #[test]

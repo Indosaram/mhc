@@ -676,7 +676,7 @@ pub async fn generate_core_route_compaction(
                         std::sync::Arc::new(|model, context, options| {
                             maho_ai::compat::stream_simple(model, context, Some(options.clone()))
                         });
-                    let client = reqwest::Client::new();
+                    let client = maho_ai::utils::http_client::client();
                     let operation = crate::openai_remote::run_remote_compaction(
                         crate::openai_remote::RemoteCompactionOptions {
                             model: &request_model,

@@ -1,6 +1,7 @@
 use crate::accounts::{CursorCliAccountSlot, assert_valid_account_name};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
 };
@@ -13,6 +14,26 @@ pub struct AccountHomeRunResult<T> {
     pub result: T,
     pub slot: CursorCliAccountSlot,
     pub home: PathBuf,
+}
+
+/// Where cursor-agent reads the credential of an account: its environment names no other config
+/// directory than the account home.
+fn account_auth_path(home: &Path) -> PathBuf {
+    crate::oauth_login::cursor_auth_path(std::env::consts::OS, &BTreeMap::new(), home)
+}
+
+/// Remove the credential that earlier versions wrote to `.cursor` on every system, unless
+/// `auth_path` is linked to it.
+fn remove_stale_credential(stale: &Path, auth_path: &Path) -> std::io::Result<()> {
+    match std::fs::canonicalize(stale) {
+        Ok(target) if target == std::fs::canonicalize(auth_path)? => return Ok(()),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        Ok(_) | Err(_) => {}
+    }
+    match std::fs::remove_file(stale) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub async fn run_in_account_home<T, F, Fut>(
@@ -36,7 +57,17 @@ where
     let account = accounts.join(&slot.name);
     let home = account.join("home");
     let cursor = home.join(".cursor");
-    for directory in [&extension, &accounts, &account, &home, &cursor] {
+    let auth_path = account_auth_path(&home);
+    let mut directories = vec![&*extension, &*accounts, &*account, &*home, &*cursor];
+    let nested = directories.len();
+    directories.extend(
+        auth_path
+            .ancestors()
+            .skip(1)
+            .take_while(|directory| *directory != home),
+    );
+    directories[nested..].reverse();
+    for directory in directories {
         std::fs::create_dir_all(directory)?;
         #[cfg(unix)]
         {
@@ -44,7 +75,6 @@ where
             std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    let auth_path = cursor.join("auth.json");
     let credential = json!({"accessToken":slot.access,"refreshToken":slot.refresh,"apiKey":null,"bedrockCredentials":null});
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -67,6 +97,11 @@ where
         slot.access.len(),
         slot.refresh.len()
     ));
+    if let Err(error) = remove_stale_credential(&cursor.join("auth.json"), &auth_path) {
+        log(format!(
+            "cursor_cli_oauth_stale_credential_kept error={error}"
+        ));
+    }
     let result = run(AccountHomeContext {
         home: home.clone(),
         auth_path: auth_path.clone(),
@@ -156,6 +191,70 @@ mod tests {
         .unwrap();
         assert_eq!(result.result, "spawned");
         assert_eq!(result.slot, account);
+    }
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn linux_credential_is_private_in_the_config_directory_and_the_stale_one_goes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("cursor-cli-oauth/accounts/work/home");
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::write(home.join(".cursor/auth.json"), "stale").unwrap();
+        run_in_account_home(
+            root.path(),
+            &slot(),
+            |context| async move {
+                assert_eq!(
+                    context.auth_path,
+                    context.home.join(".config/cursor/auth.json")
+                );
+                let credential: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&context.auth_path)?)?;
+                assert_eq!(credential["accessToken"], "access-token-secret");
+                for directory in [".config", ".config/cursor", ".cursor"] {
+                    let mode = std::fs::metadata(context.home.join(directory))?.permissions();
+                    assert_eq!(mode.mode() & 0o777, 0o700, "{directory}");
+                }
+                assert!(!context.home.join(".cursor/auth.json").exists());
+                Ok(())
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn stale_credential_stays_when_the_new_path_is_linked_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("cursor-cli-oauth/accounts/work/home");
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        std::fs::create_dir_all(home.join(".config/cursor")).unwrap();
+        std::fs::write(home.join(".cursor/auth.json"), "stale").unwrap();
+        std::os::unix::fs::symlink(
+            "../../.cursor/auth.json",
+            home.join(".config/cursor/auth.json"),
+        )
+        .unwrap();
+        let run = run_in_account_home(
+            root.path(),
+            &slot(),
+            |context| async move {
+                // Read before the agent writes: a removed file would be created again by that write.
+                let linked = context.home.join(".cursor/auth.json");
+                let credential: Value = serde_json::from_str(
+                    &std::fs::read_to_string(&linked).expect("the linked credential stays"),
+                )?;
+                assert_eq!(credential["refreshToken"], "refresh-token-secret");
+                std::fs::write(linked,json!({"accessToken":"access-token-secret","refreshToken":"rotated","apiKey":null,"bedrockCredentials":null}).to_string())?;
+                Ok(())
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.slot.refresh, "rotated");
+        assert!(home.join(".config/cursor/auth.json").is_symlink());
     }
     #[tokio::test]
     async fn invalid_names_create_nothing() {

@@ -17,6 +17,9 @@ impl EditOperations for LocalEditOperations {
         Box::pin(async move { Ok(tokio::fs::read(path).await?) })
     }
     fn write_file<'a>(&'a self, path: &'a Path, content: &'a str) -> ToolFuture<'a, ()> {
+        self.write_file_bytes(path, content.as_bytes())
+    }
+    fn write_file_bytes<'a>(&'a self, path: &'a Path, content: &'a [u8]) -> ToolFuture<'a, ()> {
         Box::pin(async move { Ok(tokio::fs::write(path, content).await?) })
     }
     fn access<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, ()> {

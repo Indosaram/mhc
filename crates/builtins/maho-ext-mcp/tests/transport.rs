@@ -93,6 +93,94 @@ fn stdio_config_env_overrides_caller_without_ambient_expansion() {
     assert_eq!(env.len(), 1);
 }
 #[test]
+fn windows_command_resolves_to_its_cmd_file_on_the_servers_path() {
+    let root = tempfile::tempdir().unwrap();
+    let (host, server) = (root.path().join("host"), root.path().join("server"));
+    for dir in [&host, &server] {
+        std::fs::create_dir(dir).unwrap();
+        // npm writes a shell script without extension next to the .cmd file.
+        for name in ["npx", "npx.cmd"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+    }
+    let path = |dir: &std::path::Path| dir.to_string_lossy().into_owned();
+    let env = maho_ext_mcp::stdio_env::server_env(
+        Some(&BTreeMap::from([("Path".into(), path(&host))])),
+        Some(&BTreeMap::from([("PATH".into(), path(&server))])),
+        true,
+    );
+    // One variable on Windows: the configured value wins under the host's spelling.
+    assert_eq!(env, BTreeMap::from([("Path".into(), path(&server))]));
+    let env = maho_ext_mcp::stdio_env::spawn_env(&env, false);
+    assert_eq!(
+        stdio_program("npx", None, &env, true),
+        server.join("npx.cmd").into_os_string()
+    );
+    let cwd = path(root.path());
+    assert_eq!(
+        stdio_program("./server/npx", Some(&cwd), &env, true),
+        server.join("npx.cmd").into_os_string()
+    );
+    for (command, windows) in [("npx", false), ("not-installed", true)] {
+        assert_eq!(stdio_program(command, None, &env, windows), command);
+    }
+}
+#[test]
+fn unix_env_names_keep_their_case() {
+    let env = maho_ext_mcp::stdio_env::server_env(
+        Some(&BTreeMap::from([("Path".into(), "host".into())])),
+        Some(&BTreeMap::from([("PATH".into(), "server".into())])),
+        false,
+    );
+    assert_eq!(env["Path"], "host");
+    assert_eq!(env["PATH"], "server");
+}
+#[cfg(windows)]
+#[tokio::test]
+async fn cmd_wrapper_connects_by_bare_name_and_shuts_down_with_its_server() {
+    use std::sync::{Arc, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("mcp-wrapper.cmd"),
+        format!(
+            "@\"{}\" \"{}/tests/fixtures/cancellation.mjs\" %*\r\n",
+            support::node(),
+            env!("CARGO_MANIFEST_DIR")
+        ),
+    )
+    .unwrap();
+    let config = McpServerConfig {
+        transport: Some(Transport::Stdio),
+        command: Some("mcp-wrapper".into()),
+        args: Some(vec!["a b".into(), "x&y".into()]),
+        env: Some(BTreeMap::from([(
+            "PATH".into(),
+            root.path().to_string_lossy().into_owned(),
+        )])),
+        connect_timeout_ms: Some(15000.0),
+        ..Default::default()
+    };
+    let logger = Arc::new(Mutex::new(
+        maho_ext_mcp::log::McpLogger::new("wrapper", root.path(), None).unwrap(),
+    ));
+    let connection = create_mcp_transport("wrapper", &config, None, logger).unwrap();
+    let client = connect_mcp_transport(&connection).await.unwrap();
+    assert_eq!(client.server_info.read().await["name"], "cancel-fixture");
+    let pids =
+        maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap()).await;
+    // Only the server counts: Windows may keep the tree's conhost.exe a little longer.
+    let servers: Vec<u32> = maho_agent::harness::env::windows_process_probe::process_rows()
+        .into_iter()
+        .filter(|row| pids.contains(&row.pid) && row.name.eq_ignore_ascii_case("node.exe"))
+        .map(|row| row.pid)
+        .collect();
+    assert!(!servers.is_empty(), "no node.exe in {pids:?}");
+    shutdown_mcp_transport(&connection).await.unwrap();
+    for pid in servers {
+        assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
+    }
+}
+#[test]
 fn bearer_environment_is_resolved_per_creation() {
     let config = McpServerConfig {
         transport: Some(Transport::Http),

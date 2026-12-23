@@ -741,7 +741,9 @@ async fn serve_one(socket: &mut TcpStream, served: &ServedRelease) -> std::io::R
     write_http(socket, status, body).await
 }
 
-async fn read_request_path(socket: &mut TcpStream) -> std::io::Result<String> {
+pub async fn read_request_path(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> std::io::Result<String> {
     let mut received = Vec::new();
     let mut buf = [0u8; 1024];
     while !headers_complete(&received) {
@@ -785,7 +787,11 @@ fn request_path(headers: &str) -> Option<String> {
     }
 }
 
-async fn write_http(socket: &mut TcpStream, status: &str, body: &[u8]) -> std::io::Result<()> {
+pub async fn write_http(
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+    status: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let header = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

@@ -787,6 +787,72 @@ async function glibcCeilingErrors(directory) {
 	return errors;
 }
 
+// ---------- Windows C runtime ----------
+
+// Runtime DLLs a clean Windows may lack; the static C runtime build imports none of them.
+const DYNAMIC_CRT_DLL = /^(?:vcruntime140.*|msvcp140.*|concrt140|ucrtbase|api-ms-win-crt-.*)\.dll$/i;
+
+// DLL names a PE32 or PE32+ image imports, normal and delay-loaded, or null when the image is not a
+// PE. Throws when the import tables cannot be read. Pure JS: no dumpbin.
+export function peImports(buffer) {
+	if (buffer.length < 64 || buffer.toString("latin1", 0, 2) !== "MZ") return null;
+	const pe = buffer.readUInt32LE(0x3c);
+	if (buffer.toString("latin1", pe, pe + 4) !== "PE\0\0") return null;
+	const sectionCount = buffer.readUInt16LE(pe + 6);
+	const optional = pe + 24;
+	const sections = optional + buffer.readUInt16LE(pe + 20);
+	const magic = buffer.readUInt16LE(optional);
+	if (magic !== 0x10b && magic !== 0x20b) throw new Error(`unknown optional header magic 0x${magic.toString(16)}`);
+	const directories = optional + (magic === 0x20b ? 112 : 96);
+	const directoryCount = buffer.readUInt32LE(directories - 4);
+	const fileOffset = (rva) => {
+		for (let index = 0; index < sectionCount; index++) {
+			const section = sections + index * 40;
+			const delta = rva - buffer.readUInt32LE(section + 12);
+			if (delta >= 0 && delta < buffer.readUInt32LE(section + 16)) return buffer.readUInt32LE(section + 20) + delta;
+		}
+		throw new Error(`address 0x${rva.toString(16)} is outside every section`);
+	};
+	const names = [];
+	// Both tables are arrays of fixed-size descriptors ended by one without a name.
+	const readTable = (directory, descriptorSize, nameField) => {
+		if (directory >= directoryCount) return;
+		const table = buffer.readUInt32LE(directories + directory * 8);
+		if (table === 0) return;
+		for (let descriptor = fileOffset(table); ; descriptor += descriptorSize) {
+			const name = buffer.readUInt32LE(descriptor + nameField);
+			if (name === 0) return;
+			const start = fileOffset(name);
+			const end = buffer.indexOf(0, start);
+			if (end === -1) throw new Error("unterminated DLL name");
+			names.push(buffer.toString("latin1", start, end));
+		}
+	};
+	readTable(1, 20, 12);
+	readTable(13, 32, 4);
+	return names;
+}
+
+/** Checks the executables we build; a third-party PE would not follow our link flags. */
+async function dynamicCrtErrors(directory, executables) {
+	const errors = [];
+	for (const entry of executables) {
+		// A malformed or missing entry is already reported by the manifest check.
+		if (typeof entry?.path !== "string" || !existsSync(join(directory, entry.path))) continue;
+		let imports;
+		try {
+			imports = peImports(await readFile(join(directory, entry.path)));
+		} catch (error) {
+			errors.push(`${entry.path} has unreadable PE imports: ${error.message}`);
+			continue;
+		}
+		for (const dll of imports ?? []) {
+			if (DYNAMIC_CRT_DLL.test(dll)) errors.push(`${entry.path} imports ${dll}; build with target-feature=+crt-static`);
+		}
+	}
+	return errors;
+}
+
 // ---------- verification ----------
 
 export async function verify(directory) {
@@ -911,6 +977,7 @@ export async function verify(directory) {
 		if (!existsSync(join(directory, skillsDir, name, "SKILL.md"))) errors.push(`missing skill: ${name}`);
 	}
 	for (const error of await glibcCeilingErrors(directory)) errors.push(error);
+	for (const error of await dynamicCrtErrors(directory, executables)) errors.push(error);
 	return { ok: errors.length === 0, errors, manifest };
 }
 
@@ -1010,6 +1077,40 @@ async function selfTest() {
 			image.writeBigUInt64LE(BigInt(strOffset), shoff + 2 * 64 + 0x18);
 			check("glibc checker reads the highest requirement from an aarch64 ELF64 fixture", highestGlibcRequirement(image) === "2.34");
 		}
+		// Synthetic PE image with one section holding the normal and delay import tables.
+		const peFixture = ({ imports = [], delayImports = [], pe32Plus = true }) => {
+			const image = Buffer.alloc(0x600);
+			const directories = 0x58 + (pe32Plus ? 112 : 96);
+			const sections = directories + 16 * 8;
+			image.write("MZ", 0, "latin1");
+			image.writeUInt32LE(0x40, 0x3c);
+			image.write("PE\0\0", 0x40, "latin1");
+			image.writeUInt16LE(1, 0x46);
+			image.writeUInt16LE(sections - 0x58, 0x54);
+			image.writeUInt16LE(pe32Plus ? 0x20b : 0x10b, 0x58);
+			image.writeUInt32LE(16, directories - 4);
+			image.writeUInt32LE(0x1000, sections + 12);
+			image.writeUInt32LE(0x400, sections + 16);
+			image.writeUInt32LE(0x200, sections + 20);
+			let nameOffset = 0x400;
+			const table = (names, directory, offset, descriptorSize, nameField) => {
+				if (names.length === 0) return;
+				image.writeUInt32LE(offset + 0xe00, directories + directory * 8);
+				names.forEach((name, index) => {
+					image.writeUInt32LE(nameOffset + 0xe00, offset + index * descriptorSize + nameField);
+					nameOffset += image.write(`${name}\0`, nameOffset, "latin1");
+				});
+			};
+			table(imports, 1, 0x200, 20, 12);
+			table(delayImports, 13, 0x300, 32, 4);
+			return image;
+		};
+		for (const pe32Plus of [true, false]) {
+			const names = peImports(peFixture({ imports: ["KERNEL32.dll", "ntdll.dll"], delayImports: ["user32.dll"], pe32Plus }));
+			check(`PE reader lists normal and delay imports (${pe32Plus ? "PE32+" : "PE32"})`, JSON.stringify(names) === JSON.stringify(["KERNEL32.dll", "ntdll.dll", "user32.dll"]));
+		}
+		check("PE reader ignores a file that is not a PE", peImports(Buffer.from("#!/bin/sh\necho not a PE\n".repeat(8))) === null);
+
 		const repo = join(root, "repo");
 		const binDir = join(root, "bin");
 		const overlayDir = join(repo, LATEST_ASSETS_DIR);
@@ -1131,6 +1232,19 @@ async function selfTest() {
 		await expectReject("missing ast-grep sibling is diagnosed", stage(stageArgs(join(root, "missing-ast-grep"), { astGrepBinary: join(binDir, "nope") })), "native ast-grep server not found");
 		await expectReject("missing git-bash sibling is diagnosed", stage(stageArgs(join(root, "missing-git-bash"), { gitBashBinary: join(binDir, "nope") })), "git-bash MCP server not found");
 		await expectReject("missing desktop engine sibling is diagnosed", stage(stageArgs(join(root, "missing-desktop"), { desktopEngineBinary: join(binDir, "nope") })), "desktop engine not found");
+
+		// Windows C runtime: a dynamically linked executable needs DLLs a clean Windows lacks.
+		const peEngine = join(root, "pe-engine.exe");
+		const stagePe = async (name, image) => {
+			await writeFile(peEngine, image);
+			return stage(stageArgs(join(root, name), { desktopEngineBinary: peEngine }));
+		};
+		check("a PE with a static C runtime is packaged", (await stagePe("pe-static", peFixture({ imports: ["KERNEL32.dll", "api-ms-win-core-synch-l1-2-0.dll"], delayImports: ["user32.dll"] }))).ok);
+		for (const dll of ["VCRUNTIME140.dll", "vcruntime140_1.dll", "MSVCP140.dll", "concrt140.dll", "ucrtbase.dll", "api-ms-win-crt-runtime-l1-1-0.dll"]) {
+			await expectReject(`a PE importing ${dll} is refused`, stagePe(`pe-${dll}`, peFixture({ imports: ["KERNEL32.dll", dll] })), `${DESKTOP_ENGINE_NAME} imports ${dll}; build with target-feature=+crt-static`);
+		}
+		await expectReject("a PE delay-importing VCRUNTIME140.dll is refused", stagePe("pe-delay", peFixture({ delayImports: ["VCRUNTIME140.dll"] })), "imports VCRUNTIME140.dll");
+		await expectReject("a PE with unreadable imports is refused", stagePe("pe-truncated", peFixture({ imports: ["KERNEL32.dll"] }).subarray(0, 0x200)), "unreadable PE imports");
 
 		// Overlay refusals: every one must happen before the destination is cleared.
 		await writeOverlay({ commit: "not-a-commit" });

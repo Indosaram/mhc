@@ -12,9 +12,8 @@ use maho_agent::durable::testing::store_harness::StoreCaseAdapters;
 use maho_agent::execution::chain_count::{
     CHAIN_ORIGIN, ChainCountError, admit_chain_call, decode_chain_count, next_chain_count,
 };
-use maho_agent::execution::device_files::DeviceFileErrorCode;
 #[cfg(unix)]
-use maho_agent::execution::device_files::DeviceFileOptions;
+use maho_agent::execution::device_files::{DeviceFileErrorCode, DeviceFileOptions};
 use maho_agent::execution::device_files_node::local_device_files;
 use maho_agent::execution::plane::{
     PlaneClientOptions, PlaneMessage, PlaneServerOptions, create_plane_client, create_plane_server,

@@ -163,8 +163,13 @@ fn schema_shaped_inputs_produce_complete_permission_requests() {
             vec!["do something"],
         ),
     ] {
+        let mut requests = registry.parse(tool, &input, (cwd, Path::new("/home/user")));
+        // tests/path_rules.rs covers the opened paths.
+        for request in &mut requests {
+            request.executed = None;
+        }
         assert_eq!(
-            registry.parse(tool, &input, (cwd, Path::new("/home/user"))),
+            requests,
             vec![PermissionRequest {
                 permission: permission.into(),
                 patterns: vec![pattern.into()],

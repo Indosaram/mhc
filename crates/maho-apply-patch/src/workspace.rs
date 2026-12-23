@@ -1,12 +1,16 @@
+use maho_tools::path_utils::expand_shell_path;
 use std::path::{Component, Path, PathBuf};
-#[cfg(windows)]
+/// The file a patch header names. Permission checks call this too, so what is checked is what is written.
+///
+/// SAFETY-DIVERGENCE(senpi gpt-apply-patch/workspace.ts): upstream joins `~/x` to the working directory and leaves
+/// `/c/x` on the current Windows drive; both name the same file here as for the other file tools.
 pub fn resolve_patch_path(cwd: &Path, file_path: &Path) -> PathBuf {
-    resolve_windows_patch_path(cwd, file_path)
-}
-#[cfg(not(windows))]
-pub fn resolve_patch_path(cwd: &Path, file_path: &Path) -> PathBuf {
+    let file_path = match file_path.to_str() {
+        Some(text) => expand_shell_path(text),
+        None => file_path.to_path_buf(),
+    };
     let path = if file_path.is_absolute() {
-        file_path.to_path_buf()
+        file_path
     } else {
         let cwd = if cwd.is_absolute() {
             cwd.to_path_buf()
@@ -19,38 +23,11 @@ pub fn resolve_patch_path(cwd: &Path, file_path: &Path) -> PathBuf {
     for part in path.components() {
         match part {
             Component::CurDir => {}
+            // At the root, or a Windows drive root, this keeps the root.
             Component::ParentDir => {
                 resolved.pop();
             }
             other => resolved.push(other.as_os_str()),
-        }
-    }
-    resolved
-}
-#[cfg(windows)]
-fn resolve_windows_patch_path(cwd: &Path, file_path: &Path) -> PathBuf {
-    let absolute = if file_path.is_absolute() {
-        file_path.to_path_buf()
-    } else {
-        let base = if cwd.is_absolute() {
-            cwd.to_path_buf()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(cwd)
-        };
-        base.join(file_path)
-    };
-    let mut resolved = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
-            Component::RootDir => resolved.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if resolved.file_name().is_some() {
-                    resolved.pop();
-                }
-            }
-            Component::Normal(part) => resolved.push(part),
         }
     }
     resolved
@@ -88,6 +65,45 @@ mod tests {
             (Path::new("/project"), PathBuf::from("/elsewhere/file"))
         };
         assert_eq!(resolve_patch_path(project, &elsewhere), elsewhere);
+    }
+    #[test]
+    fn tilde_names_the_home_directory_and_other_characters_stay() {
+        let project = Path::new(if cfg!(windows) {
+            r"C:\project"
+        } else {
+            "/project"
+        });
+        let home = expand_shell_path("~");
+        assert!(home.is_absolute());
+        for (input, expected) in [
+            ("~/notes/x.md", home.join("notes").join("x.md")),
+            ("~", home.clone()),
+            ("~/a/../x", home.join("x")),
+            ("~x", project.join("~x")),
+            ("./~/x", project.join("~").join("x")),
+            ("@x", project.join("@x")),
+            ("a\u{3000}b", project.join("a\u{3000}b")),
+        ] {
+            assert_eq!(
+                resolve_patch_path(project, Path::new(input)),
+                expected,
+                "{input}"
+            );
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_spellings_name_native_paths() {
+        for (input, expected) in [
+            ("/c/work/x", PathBuf::from(r"C:\work\x")),
+            ("/mnt/d/x", PathBuf::from(r"D:\x")),
+            ("/tmp/x", std::env::temp_dir().join("x")),
+        ] {
+            assert_eq!(
+                resolve_patch_path(Path::new(r"E:\project"), Path::new(input)),
+                expected
+            );
+        }
     }
     #[cfg(windows)]
     #[test]

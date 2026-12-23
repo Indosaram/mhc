@@ -99,7 +99,7 @@ fn redirect_allowed(origin: &url::Url, destination: &url::Url) -> bool {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    maho_ai::utils::http_client::client_builder()
         .connect_timeout(Duration::from_secs(15))
         .user_agent(format!("mhc/{}", super::release::current_version()))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {

@@ -210,12 +210,11 @@ pub async fn start_recovery_cleanup(base: &Path) -> RootSweep {
     result
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::compact_root_owner::{ROOT_MARKER, RootMarker, RootOwner, current_root_owner};
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn removes_dead_scratch_preserves_live_and_reports_unknown() {
         use std::os::unix::fs::PermissionsExt;

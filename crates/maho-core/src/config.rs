@@ -119,16 +119,7 @@ fn is_guarded_test_run(env: &HashMap<String, String>) -> bool {
 }
 
 fn real_home_dir() -> Option<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Ok(Some(user)) = nix::unistd::User::from_uid(nix::unistd::getuid()) {
-            return Some(user.dir);
-        }
-    }
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .map(PathBuf::from)
+    maho_support::account_home().or_else(maho_support::home_dir)
 }
 
 /// Throws `RealAgentDirInTestError` when a test run (`SENPI_TEST_AGENT_DIR_GUARD=1`) resolves an agent
@@ -272,13 +263,46 @@ fn resolve_in_package(child: &str) -> String {
     crate::paths::lexical_resolve(&Path::new(&get_package_dir()).join(child).to_string_lossy())
 }
 
-/// `homedir()`.
+/// `homedir()`. The CLI entry refuses to start without a home ([`require_home_dir`]), so the `.` is
+/// reached only when the agent directory is set explicitly.
 pub fn home_dir() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| ".".to_owned())
+    maho_support::home_dir().map_or_else(
+        || ".".to_owned(),
+        |home| home.to_string_lossy().into_owned(),
+    )
+}
+
+/// The home directory that `env` names, else the one of the operating-system account.
+pub fn home_dir_in(env: &HashMap<String, String>) -> Option<PathBuf> {
+    home_dir_in_with(env, maho_support::account_home)
+}
+
+fn home_dir_in_with(
+    env: &HashMap<String, String>,
+    account: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    maho_support::home_dir_from(|key| env.get(key).map(std::ffi::OsString::from), account)
+}
+
+/// Refuses to run without a home directory, where every `~` path would land in the working
+/// directory. An explicit agent directory is accepted instead of a home.
+pub fn require_home_dir(env: &HashMap<String, String>) -> Result<(), String> {
+    require_home_dir_with(env, maho_support::account_home)
+}
+
+fn require_home_dir_with(
+    env: &HashMap<String, String>,
+    account: impl FnOnce() -> Option<PathBuf>,
+) -> Result<(), String> {
+    if env_value("CODING_AGENT_DIR", env).is_some_and(|dir| !dir.is_empty())
+        || home_dir_in_with(env, account).is_some()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Cannot find your home directory. Set HOME (or USERPROFILE on Windows), or set {}.",
+        env_agent_dir_var()
+    ))
 }
 
 pub fn home_dir_path() -> PathBuf {
@@ -336,6 +360,32 @@ mod tests {
             claude_cli_account_root_with(agent, &override_env),
             PathBuf::from("/shared/claude-accounts")
         );
+    }
+
+    #[test]
+    fn a_start_needs_a_home_or_an_explicit_agent_dir() {
+        let name = env_agent_dir_var();
+        let agent_dir = name.as_str();
+        let account = || Some(PathBuf::from("/account"));
+        let none = || None;
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert!(require_home_dir_with(&env(&[]), account).is_ok());
+        assert!(require_home_dir_with(&env(&[("HOME", "/h")]), none).is_ok());
+        assert!(require_home_dir_with(&env(&[("HOME", ""), ("USERPROFILE", "/u")]), none).is_ok());
+        assert!(require_home_dir_with(&env(&[(agent_dir, "/agent")]), none).is_ok());
+        for refused in [
+            env(&[]),
+            env(&[("HOME", ""), ("USERPROFILE", "")]),
+            env(&[(agent_dir, "")]),
+        ] {
+            let error = require_home_dir_with(&refused, none).expect_err("no home");
+            assert!(error.contains(agent_dir), "{error}");
+        }
     }
 
     #[test]

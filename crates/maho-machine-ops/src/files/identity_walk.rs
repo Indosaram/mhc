@@ -1,7 +1,10 @@
 //! Port of `packages/machine-ops/src/files/identity-walk.ts` (senpi#7528).
 
 use crate::errors::{MachineOpError, OpErrorCode};
-use crate::files::identity_access::{IDENTITY_FILE_REFUSED, identity_directories};
+use crate::files::identity_access::{
+    IDENTITY_FILE_REFUSED, identity_directories, identity_files_for_native_search, is_identity,
+    shared_home,
+};
 use crate::policy::filesystem::canonicalize_filesystem_path;
 use crate::policy::gate::normalize_resolve;
 use regex::Regex;
@@ -95,6 +98,16 @@ impl IdentityWalk {
     pub fn hidden(&self, path: &Path) -> bool {
         self.dirs.iter().any(|dir| inside(dir, path))
     }
+
+    /// Whether an enumerated entry must not be named: it lies in a protected directory, or it is an identity file, by
+    /// name, through a link or as a hard link.
+    pub(crate) async fn hides(&self, path: &Path) -> Result<bool, MachineOpError> {
+        if self.hidden(path) {
+            return Ok(true);
+        }
+        let canonical = canonicalize_filesystem_path(path).await?;
+        Ok(self.hidden(&canonical) || is_identity(&canonical).await?)
+    }
 }
 
 fn escape_glob(text: &str) -> String {
@@ -109,11 +122,21 @@ fn escape_glob(text: &str) -> String {
 }
 
 /// The protected identity directories as written, canonical, and (on Linux) through every bind mount.
+///
+/// SAFETY-DIVERGENCE(packages/machine-ops/src/files/identity-walk.ts): upstream protects the whole parent of every
+/// identity file, `~/.omo` included, which refuses ls, find and grep in the isolated worktrees below it. That one
+/// directory is shared, so only its identity files are hidden, entry by entry ([`IdentityWalk::hides`]); an override
+/// that names it changes nothing (docs/divergences.md, IDENTITY-SHARED-HOME).
 pub async fn protected_directories() -> Result<Vec<PathBuf>, MachineOpError> {
-    let originals = identity_directories();
-    let mut canonical = Vec::with_capacity(originals.len());
-    for dir in &originals {
-        canonical.push(canonicalize_filesystem_path(dir).await?);
+    let shared = canonicalize_filesystem_path(&shared_home()).await?;
+    let mut originals = Vec::new();
+    let mut canonical = Vec::new();
+    for dir in identity_directories() {
+        let resolved = canonicalize_filesystem_path(&dir).await?;
+        if resolved != shared {
+            originals.push(dir);
+            canonical.push(resolved);
+        }
     }
     let mut dirs = Vec::new();
     for dir in originals.iter().chain(&canonical) {
@@ -140,8 +163,13 @@ pub async fn identity_walk(root: &Path) -> Result<IdentityWalk, MachineOpError> 
             format!("{IDENTITY_FILE_REFUSED} {}", denied.display()),
         ));
     }
+    let files = identity_files_for_native_search().await?;
+    let loose = files
+        .iter()
+        .filter(|file| !dirs.iter().any(|dir| inside(dir, file)));
     let globs = dirs
         .iter()
+        .chain(loose)
         .filter_map(|dir| dir.strip_prefix(&start).ok())
         .map(|rest| {
             let joined = rest

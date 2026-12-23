@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+const NO_FILES: &str = "No files found matching pattern";
 pub trait FindOperations: Send + Sync {
     fn exists<'a>(&'a self, path: &'a Path) -> ToolFuture<'a, bool>;
     fn glob<'a>(
@@ -91,7 +92,7 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
             .await?;
             call.signal.check()?;
             let custom = custom_ops.is_some();
-            let results = if let Some(ops) = &custom_ops {
+            let (results, limited) = if let Some(ops) = &custom_ops {
                 if !ops.exists(&root).await? {
                     return Err(ToolError::Message(format!(
                         "Path not found: {}",
@@ -108,7 +109,8 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     )
                     .await?;
                 call.signal.check()?;
-                results
+                let limited = !results.is_empty() && results.len() >= limit;
+                (results, limited)
             } else {
                 let ctx = machine.context(Some(&call.signal), None);
                 let glob_res = machine
@@ -125,22 +127,28 @@ pub fn create_find_tool_definition(cwd: PathBuf, options: FindToolOptions) -> To
                     .await
                     .map_err(tool_error_from_machine)?;
                 call.signal.check()?;
-                glob_res
+                let results: Vec<_> = glob_res
                     .entries
                     .into_iter()
                     .map(|e| e.path.to_string_lossy().into_owned())
-                    .collect()
+                    .collect();
+                (results, glob_res.truncated)
             };
-            if results.is_empty() {
-                return Ok(ToolResult::text("No files found matching pattern"));
+            if results.is_empty() && !limited {
+                return Ok(ToolResult::text(NO_FILES));
             }
             let results: Vec<_> = results
                 .iter()
                 .map(|r| relativize_find_result_path(r, &root))
                 .collect();
-            let limited = results.len() >= limit;
+            // The search can stop at its limit with every match left out: say both.
+            let listing = if results.is_empty() {
+                NO_FILES.to_owned()
+            } else {
+                results.join("\n")
+            };
             let truncated = truncate_head(
-                &results.join("\n"),
+                &listing,
                 TruncationOptions {
                     max_lines: usize::MAX,
                     ..Default::default()

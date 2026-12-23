@@ -3,12 +3,12 @@
 //! `external_directory` rules also match by filesystem identity: the rule's literal prefix and the
 //! value's ancestors are compared by device/inode, so a symlinked or case-variant spelling of a
 //! ruled directory is still governed by that rule. Identity uses `stat`/`lstat` only, never open(2).
-//!
-//! PERF-DIVERGENCE(senpi#4351): none; DIVERGENCE: on non-Unix targets std exposes no stable
-//! device/inode pair, so identity lookups fail and only the lexical wildcard match applies there.
+//! Windows answers it with the volume serial number and the file index.
 
 use crate::wildcard;
+use maho_core::session_file_identity::path_identity;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     io,
@@ -19,36 +19,38 @@ pub(crate) type Identity = (u64, u64);
 
 /// `stat` identity (follows links), like `statSync(path, { bigint: true })`.
 pub(crate) fn stat_identity(path: &str) -> io::Result<Identity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::metadata(path)?;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no file identity on this platform",
-        ))
-    }
+    path_identity(Path::new(path), true)
 }
 
 /// `lstat` identity (does not follow a final link).
 pub(crate) fn lstat_identity(path: &str) -> io::Result<Identity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+    path_identity(Path::new(path), false)
+}
+
+/// `value` against a path rule by its text. Windows reads `/` and `\` as the same separator, and rules and stored
+/// approvals mix them (`C:\dir/*`).
+pub fn matches_path_text(value: &str, pattern: &str, windows: bool) -> bool {
+    if windows {
+        wildcard::matches(&value.replace('\\', "/"), &pattern.replace('\\', "/"))
+    } else {
+        wildcard::matches(value, pattern)
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::symlink_metadata(path)?;
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "no file identity on this platform",
-        ))
+}
+
+/// `path` with this system's separator; on Windows a rooted path without a drive gets the current one.
+pub(crate) fn native_path(path: &str) -> Cow<'_, str> {
+    if !cfg!(windows) {
+        return Cow::Borrowed(path);
     }
+    let text = path.replace('/', MAIN_SEPARATOR_STR);
+    let native = Path::new(&text);
+    if native.has_root()
+        && !native.is_absolute()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        return Cow::Owned(cwd.join(native).to_string_lossy().into_owned());
+    }
+    Cow::Owned(text)
 }
 
 pub(crate) fn is_missing(error: &io::Error) -> bool {
@@ -251,6 +253,13 @@ impl ExternalPathMatcher<'_> {
     /// remembered scopes and missing descendants. Lexical matching keeps ancestry and
     /// canonicalizes case through directory entries; resolved matching follows literal prefixes.
     pub fn matches(&self, value: &str, pattern: &str) -> bool {
+        // The tools open `/tmp/x` and `/c/x` as native Windows paths, so a rule in that spelling names the same place.
+        let shell = maho_tools::path_utils::native_shell_path(pattern);
+        let (value, native) = (native_path(value), native_path(&shell));
+        if matches_path_text(&value, &native, cfg!(windows)) {
+            return true;
+        }
+        let (value, pattern): (&str, &str) = (&value, &native);
         if !is_absolute(value) || !is_absolute(pattern) {
             return false;
         }
@@ -405,4 +414,44 @@ fn matches_suffix(parent: &str, parts: &[String], pattern: &str) -> bool {
         parent = join_sep(&parent, value);
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::external_dir::to_parent_directory_pattern_from;
+
+    #[test]
+    fn a_windows_rule_matches_with_either_separator() {
+        let target = r"C:\Users\x\secret\f";
+        for rule in [
+            r"C:\Users\x/secret/*",
+            r"C:\Users\x\secret\*",
+            "C:/Users/x/secret/*",
+        ] {
+            assert!(matches_path_text(target, rule, true), "{rule}");
+        }
+        assert!(!matches_path_text(target, r"C:\Users\x/other/*", true));
+        // A backslash is an ordinary character of a name elsewhere.
+        assert!(!matches_path_text(r"/a\b", "/a/*", false));
+    }
+
+    #[test]
+    fn an_approved_windows_folder_covers_its_other_files() {
+        let approved =
+            to_parent_directory_pattern_from(r"C:\dir\one.txt", false, r"C:\dir\one.txt");
+        assert!(matches_path_text(r"C:\dir\two.txt", &approved, true));
+        assert!(!matches_path_text(r"C:\other\two.txt", &approved, true));
+    }
+
+    #[test]
+    fn a_folder_has_one_identity_in_every_spelling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).expect("sub");
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let identity = |path: &Path| stat_identity(&text(path)).expect("identity");
+        assert_eq!(identity(&sub), identity(&sub.join("..").join("sub")));
+        assert_ne!(identity(&sub), identity(dir.path()));
+    }
 }

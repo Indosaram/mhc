@@ -165,7 +165,7 @@ impl VersionFetch for ReqwestVersionFetch {
         request: VersionFetchRequest,
     ) -> futures::future::BoxFuture<'_, Result<VersionFetchResponse, String>> {
         Box::pin(async move {
-            let response = reqwest::Client::new()
+            let response = maho_ai::utils::http_client::client()
                 .get(&request.url)
                 .header("User-Agent", request.user_agent)
                 .header("accept", request.accept)

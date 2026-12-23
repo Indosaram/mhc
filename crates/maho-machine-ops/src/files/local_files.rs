@@ -7,7 +7,7 @@ use crate::files::grep::local_grep;
 use crate::files::identity_access::{check_identity_access, open_tool_file_ms};
 use crate::files::identity_walk::identity_walk;
 use crate::files::mutation_queue::acquire_file_mutation_lock;
-use crate::policy::filesystem::{FilesystemOperation, canonicalize_filesystem_path};
+use crate::policy::filesystem::FilesystemOperation;
 use crate::policy::gate::{check_path, gated, normalize_resolve, resolve_op_path};
 use crate::types::{
     AbortSignal, EditRequest, EditResult, EntryType, FileOps, GlobRequest, GlobResult, GrepRequest,
@@ -150,7 +150,7 @@ async fn read_within_limit(
 /// Replace the file's contents with `bytes`, like `std::fs::write`. The open does not truncate: the descriptor must be
 /// authorized before even a destructive write, and a write whose open the filesystem answers only after the call gave
 /// up must not empty the file then, so truncation waits for the handle.
-async fn write_whole(
+pub async fn write_whole(
     path: &Path,
     bytes: &[u8],
     signal: &AbortSignal,
@@ -547,12 +547,16 @@ impl FileOps for LocalFileOps {
                 cwd = base;
                 pattern = rest;
             }
+            if cfg!(windows) {
+                // Both searches split a pattern at `/` only, and no Windows name holds a `\`.
+                pattern = pattern.replace('\\', "/");
+            }
             check_path(&cwd, FilesystemOperation::Enumerate, OpName::FilesGlob, ctx).await?;
             let args = json!({ "pattern": req.pattern, "cwd": req.cwd });
             gated(OpName::FilesGlob, &args, ctx, || async {
                 check_identity_access(&cwd, None).await?;
-                let result = if self.force_walk {
-                    walk_glob(&pattern, &cwd, req.limit.unwrap_or(1000), &ctx.signal).await?
+                if self.force_walk {
+                    walk_glob(&pattern, &cwd, req.limit.unwrap_or(1000), &ctx.signal).await
                 } else {
                     local_glob(
                         &pattern,
@@ -561,12 +565,8 @@ impl FileOps for LocalFileOps {
                         &ctx.signal,
                         self.resolve_fd.as_ref(),
                     )
-                    .await?
-                };
-                for entry in &result.entries {
-                    check_identity_access(&normalize_resolve(&cwd, &entry.path), None).await?;
+                    .await
                 }
-                Ok(result)
             })
             .await
         })
@@ -660,15 +660,9 @@ impl FileOps for LocalFileOps {
                 )
                 .await?
                 {
-                    let file = walk.start.join(&entry.name);
-                    if walk.hidden(&file)
-                        || (entry.entry_type == EntryType::Symlink
-                            && walk.hidden(&canonicalize_filesystem_path(&file).await?))
-                    {
-                        continue;
+                    if !walk.hides(&walk.start.join(&entry.name)).await? {
+                        entries.push(entry);
                     }
-                    check_identity_access(&file, None).await?;
-                    entries.push(entry);
                 }
                 Ok(ListResult { path, entries })
             })

@@ -33,8 +33,8 @@ pub trait Host: Send + Sync {
     fn env_var(&self, name: &str) -> Option<String>;
     /// Whether `path` exists.
     fn file_exists(&self, path: &str) -> bool;
-    /// Standard output of `where bash` (empty when the command fails).
-    fn where_bash(&self) -> String;
+    /// The server's working directory, empty when it is gone.
+    fn current_dir(&self) -> String;
     /// Run a command through Git Bash. `Err` carries the system error text when the process
     /// could not be started or awaited.
     fn run(
@@ -73,23 +73,11 @@ impl Host for SystemHost {
         std::path::Path::new(path).exists()
     }
 
-    fn where_bash(&self) -> String {
-        let mut command = std::process::Command::new("where");
-        command
-            .arg("bash")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(crate::runner::CREATE_NO_WINDOW);
-        }
-        match command.output() {
-            Ok(output) if output.status.success() => {
-                String::from_utf8_lossy(&output.stdout).into_owned()
-            }
-            _ => String::new(),
-        }
+    fn current_dir(&self) -> String {
+        std::env::current_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 
     async fn run(&self, request: RunRequest) -> Result<RunOutput, String> {

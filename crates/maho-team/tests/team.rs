@@ -543,6 +543,7 @@ async fn panes_with_fake_tmux() {
 /// Awaits a line in a file another process writes. The writer emits no in-process signal, so this
 /// is the one bounded external wait the plan permits; it wakes on file growth instead of a fixed
 /// cadence, and the timeout bounds a writer that never produces the line.
+#[cfg(unix)]
 async fn await_log_line(path: &Path, needle: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -561,6 +562,7 @@ async fn await_log_line(path: &Path, needle: &str) {
 
 /// Awaits a condition on `tmux` output. tmux is an external server with no in-process signal, so
 /// this polls it; the bounded timeout keeps a stuck server from hanging the suite.
+#[cfg(unix)]
 async fn await_tmux(tmux: &impl Fn(&[&str]) -> String, args: &[&str], done: impl Fn(&str) -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {

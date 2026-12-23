@@ -7,12 +7,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 pub const GIT_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
+pub const PROGRAM_FILES_X86_BASH: &str = r"C:\Program Files (x86)\Git\bin\bash.exe";
+pub const WORKDIR: &str = r"C:\work\repo";
 
 pub struct FakeHost {
     pub platform: String,
     pub env: BTreeMap<String, String>,
     pub files: BTreeSet<String>,
-    pub where_output: String,
     pub run_result: Result<RunOutput, String>,
     pub requests: Mutex<Vec<RunRequest>>,
 }
@@ -23,7 +24,6 @@ impl FakeHost {
             platform: platform.to_owned(),
             env: BTreeMap::new(),
             files: BTreeSet::new(),
-            where_output: String::new(),
             run_result: Ok(RunOutput {
                 exit_code: Some(0),
                 stdout: String::new(),
@@ -46,11 +46,6 @@ impl FakeHost {
 
     pub fn with_file(mut self, path: &str) -> Self {
         self.files.insert(path.to_owned());
-        self
-    }
-
-    pub fn with_where(mut self, output: &str) -> Self {
-        self.where_output = output.to_owned();
         self
     }
 
@@ -77,8 +72,8 @@ impl Host for FakeHost {
         self.files.contains(path)
     }
 
-    fn where_bash(&self) -> String {
-        self.where_output.clone()
+    fn current_dir(&self) -> String {
+        WORKDIR.to_owned()
     }
 
     async fn run(&self, request: RunRequest) -> Result<RunOutput, String> {

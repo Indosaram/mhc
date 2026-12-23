@@ -114,7 +114,7 @@ pub async fn fetch_quota(api_base: &str, api_key: Option<&str>) -> QuotaSnapshot
             ..Default::default()
         };
     };
-    let client = reqwest::Client::new();
+    let client = maho_ai::utils::http_client::client();
     let base = api_base.trim_end_matches('/');
     let request = async {
         let get = |url: String| {

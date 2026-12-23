@@ -1,13 +1,10 @@
 use super::harness::{Fixture, INSIDE_TEXT, READ_LIMIT, SECRET_TEXT, write_oversized_file};
-#[cfg(unix)]
-use maho_machine_ops::FileOps;
-#[cfg(unix)]
 use maho_machine_ops::files::local_files::LocalFileOps;
 #[cfg(unix)]
 use maho_machine_ops::with_device_identity_directory;
 use maho_machine_ops::{
-    EditRequest, EntryType, GlobRequest, GrepRequest, ListRequest, MachineOpError, OpContext,
-    OpErrorCode, PolicyDecision, PolicyHooks, ReadRequest, StatRequest, WriteRequest,
+    EditRequest, EntryType, FileOps, GlobRequest, GrepRequest, ListRequest, MachineOpError,
+    OpContext, OpErrorCode, PolicyDecision, PolicyHooks, ReadRequest, StatRequest, WriteRequest,
     op_error_code,
 };
 use std::collections::BTreeMap;
@@ -526,6 +523,61 @@ async fn files_glob_cases() {
         .await
         .expect_err("missing dir");
     assert_code(err, OpErrorCode::NotFound);
+}
+
+/// `fd` from `PATH` and the walk used without one give the same answer for a pattern with a separator, and both report
+/// one they cannot parse. On Windows `\` separates as `/` does.
+#[tokio::test]
+async fn files_glob_matches_patterns_with_separators() {
+    let f = Fixture::create(false).await;
+    for file in [
+        "tree/src/top.rs",
+        "tree/src/deep/inner/low.rs",
+        "tree/src/deep/note.txt",
+        "tree/lib/other.rs",
+    ] {
+        let path = f.root.join(file);
+        tokio::fs::create_dir_all(path.parent().expect("parent"))
+            .await
+            .expect("mkdir");
+        tokio::fs::write(path, "").await.expect("write fixture");
+    }
+    let (top, low, other) = ("src/top.rs", "src/deep/inner/low.rs", "lib/other.rs");
+    let mut cases = vec![
+        ("src/**/*.rs", vec![low, top]),
+        ("src/*.rs", vec![top]),
+        ("**/*.rs", vec![other, low, top]),
+        ("**/inner/*.rs", vec![low]),
+    ];
+    if cfg!(windows) {
+        cases.extend([
+            (r"src\**\*.rs", vec![low, top]),
+            (r"src\*.rs", vec![top]),
+            (r"**\inner\*.rs", vec![low]),
+        ]);
+    }
+
+    let tree = f.root.join("tree");
+    let ctx = f.ctx();
+    let glob = |pattern: &str| GlobRequest {
+        pattern: pattern.to_owned(),
+        cwd: Some("tree".to_owned()),
+        limit: None,
+    };
+    let walking = LocalFileOps::new_walking();
+    for (search, files) in [("fd", f.ops.files()), ("walk", &walking as &dyn FileOps)] {
+        for (pattern, expected) in &cases {
+            let found = files.glob(glob(pattern), &ctx).await.expect("glob");
+            let mut paths: Vec<_> = found.entries.into_iter().map(|e| e.path).collect();
+            paths.sort();
+            let expected: Vec<_> = expected.iter().map(|path| tree.join(path)).collect();
+            assert_eq!(paths, expected, "{search}: {pattern}");
+        }
+        files
+            .glob(glob("src/{a"), &ctx)
+            .await
+            .expect_err("an unclosed alternation is an error, not an empty result");
+    }
 }
 
 #[tokio::test]
@@ -1104,7 +1156,8 @@ async fn files_refuse_a_protected_identity_and_its_aliases() {
 #[tokio::test]
 async fn files_enumeration_skips_a_protected_identity_directory() {
     let f = Fixture::create(false).await;
-    let (service, _identity) = identity_service(&f).await;
+    let (service, identity) = identity_service(&f).await;
+    std::fs::hard_link(&identity, f.root.join("alias.txt")).expect("hard link");
     tokio::fs::write(service.join("notes.txt"), "needle\n")
         .await
         .expect("write notes");
@@ -1134,6 +1187,7 @@ async fn files_enumeration_skips_a_protected_identity_directory() {
         let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"plain.txt"), "{names:?}");
         assert!(!names.contains(&"svc"), "{names:?}");
+        assert!(!names.contains(&"alias.txt"), "{names:?}");
 
         assert_identity_refused(
             f.ops
@@ -1176,6 +1230,7 @@ async fn files_enumeration_skips_a_protected_identity_directory() {
                 .collect();
             assert!(paths.contains(&f.root.join("plain.txt")), "{paths:?}");
             assert!(paths.iter().all(|p| !p.starts_with(&service)), "{paths:?}");
+            assert!(!paths.contains(&f.root.join("alias.txt")), "{paths:?}");
         }
     })
     .await;

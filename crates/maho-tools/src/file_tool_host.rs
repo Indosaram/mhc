@@ -27,7 +27,7 @@ pub type ToolPathCanonicalizer = Arc<
         + Sync,
 >;
 
-fn normalize_unicode_spaces(input: &str) -> String {
+pub(crate) fn normalize_unicode_spaces(input: &str) -> String {
     input
         .chars()
         .map(|c| match c {

@@ -288,7 +288,7 @@ mod responsibility {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod launch_tests {
     use super::*;
 
@@ -482,6 +482,15 @@ fn launch(mut command: Command, target: &Path) -> Result<i32, String> {
     // without a console there is no Ctrl+C to forward.
     let _ctrl_c = tokio::signal::windows::ctrl_c().ok();
     let _ctrl_break = tokio::signal::windows::ctrl_break().ok();
+    // The payload gets inheritable duplicates of the standard handles. Left inheritable, the launcher's
+    // own would reach it as well, unknown to it, and through it every process it starts.
+    if let Err(error) = maho_process_env::std_handles::make_std_handles_private() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: could not keep stdio private from child processes: {error}"
+        );
+    }
     let status = command
         .status()
         .map_err(|error| format!("cannot run {}: {error}", target.display()))?;

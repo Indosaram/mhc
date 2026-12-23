@@ -233,3 +233,18 @@ fn upstream_malformed_or_blank_models_json_survives_migrations_byte_identical() 
         );
     }
 }
+#[cfg(unix)]
+#[test]
+fn moving_api_keys_keeps_a_symlinked_settings_file() {
+    let (_root, home, cwd, agent) = fixture();
+    let dotfile = home.join("settings-dotfile.json");
+    fs::write(&dotfile, r#"{"theme":"dark","apiKeys":{"openai":"k"}}"#).expect("write");
+    let link = agent.join("settings.json");
+    std::os::unix::fs::symlink(&dotfile, &link).expect("symlink");
+    run_migrations(&cwd, &home, &agent).expect("migrate");
+    assert_eq!(fs::read_link(&link).expect("still a link"), dotfile);
+    let settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&dotfile).expect("read")).expect("json");
+    assert_eq!(settings["theme"], "dark");
+    assert!(settings.get("apiKeys").is_none());
+}

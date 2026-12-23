@@ -37,6 +37,7 @@ pub mod module_host;
 pub mod module_job;
 pub mod module_job_worker;
 pub mod orphan_sweep;
+pub mod owner_only;
 pub mod payload_ref;
 pub mod payload_ref_paths;
 pub mod payload_wire;

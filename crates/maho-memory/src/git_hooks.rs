@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::engine::{GitOutput, run_git};
+use crate::engine::{GitOutput, run_git_in_hook};
 use crate::mirror::{LOG_FILE, URL_KEY};
 
 /// The hook files the engine manages.
@@ -140,13 +140,7 @@ pub fn broken_hooks(repo: &Path) -> Vec<String> {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<GitOutput, String> {
-    run_git(
-        cwd,
-        &cwd.join(".git").join("hooks"),
-        args,
-        None,
-        GIT_TIMEOUT,
-    )
+    run_git_in_hook(cwd, &cwd.join(".git").join("hooks"), args, GIT_TIMEOUT)
 }
 
 fn unsafe_name(path: &str) -> bool {
@@ -448,6 +442,56 @@ mod tests {
         let text = std::fs::read_to_string(hooks.join("pre-commit")).expect("hook");
         assert!(text.contains(MARKER));
         assert!(text.contains("--memory-hook pre-commit"));
+    }
+
+    /// `git commit -a` hands the hook a temporary index; the repository's own index is still clean.
+    #[cfg(unix)]
+    #[test]
+    fn the_pre_commit_hook_checks_the_index_git_hands_it() {
+        use std::os::unix::fs::PermissionsExt;
+        const AS_HOOK: &str = "MHC_TEST_AS_PRE_COMMIT_HOOK";
+        if std::env::var_os(AS_HOOK).is_some() {
+            let cwd = std::env::current_dir().expect("cwd");
+            let run = run_hook(&args(&["--memory-hook", "pre-commit"]), &cwd);
+            eprintln!("{}", run.stderr.join("\n"));
+            std::process::exit(run.code);
+        }
+        let dir = repo();
+        let note = "notes/release.md";
+        stage(
+            dir.path(),
+            note,
+            "---\ndescription: How releases are cut\n---\nFrom main.\n",
+        );
+        assert!(
+            git(dir.path(), &["commit", "-q", "-m", "first"])
+                .expect("git")
+                .success
+        );
+        let hook = dir.path().join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().expect("parent")).expect("hooks");
+        let test_program = shell_quote(&std::env::current_exe().expect("test program"));
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nexec {test_program} --exact git_hooks::tests::the_pre_commit_hook_checks_the_index_git_hands_it --nocapture\n"
+            ),
+        )
+        .expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(dir.path().join(note), "no frontmatter\n").expect("edit");
+
+        let commit = std::process::Command::new("git")
+            .args(["commit", "-q", "-a", "-m", "second"])
+            .current_dir(dir.path())
+            .env(AS_HOOK, "1")
+            .output()
+            .expect("git commit");
+        assert!(!commit.status.success(), "{commit:?}");
+        assert!(
+            String::from_utf8_lossy(&commit.stderr).contains(note),
+            "{commit:?}"
+        );
     }
 
     #[cfg(unix)]

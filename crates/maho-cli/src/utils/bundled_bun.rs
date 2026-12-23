@@ -101,7 +101,7 @@ fn write_if_changed(path: &Path, content: &str, executable: bool) -> std::io::Re
     }
     #[cfg(not(unix))]
     let _ = executable;
-    std::fs::rename(&tmp, path)
+    maho_support::rename_over(&tmp, path)
 }
 
 fn materialize(root: &Path, host: &BundledBunHost) -> Option<PathBuf> {

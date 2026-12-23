@@ -62,6 +62,48 @@ async fn read_accepts_shell_quoted_paths() {
     );
 }
 #[tokio::test]
+async fn tools_open_an_existing_name_with_its_own_unicode_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("\u{c0ac}\u{c9c4}\u{3000}1");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("a\u{202f}b.txt");
+    std::fs::write(&file, "needle\n").unwrap();
+    let (folder_name, file_name) = (
+        "\u{c0ac}\u{c9c4}\u{3000}1",
+        "\u{c0ac}\u{c9c4}\u{3000}1/a\u{202f}b.txt",
+    );
+    let cwd = || dir.path().to_path_buf();
+    let listed = execute(
+        &create_ls_tool_definition(cwd(), LsToolOptions::default()),
+        json!({"path": folder_name}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&listed).contains("a\u{202f}b.txt"));
+    let found = execute(
+        &create_grep_tool_definition(cwd(), GrepToolOptions::default()),
+        json!({"path": file_name, "pattern": "needle"}),
+    )
+    .await
+    .unwrap();
+    assert!(text(&found).contains("needle"));
+    execute(
+        &create_edit_tool_definition(cwd(), EditToolOptions::default()),
+        json!({"path": file_name, "edits": [{"oldText": "needle", "newText": "edited"}]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited\n");
+    execute(
+        &create_write_tool_definition(cwd(), WriteToolOptions::default()),
+        json!({"path": file_name, "content": "written\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "written\n");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+#[tokio::test]
 async fn read_line_cap_and_model_only_notice() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -79,6 +121,36 @@ async fn read_line_cap_and_model_only_notice() {
     assert!(maho_tools::model_only_text::is_model_only_text(
         &result.content[1]
     ));
+}
+#[tokio::test]
+async fn read_decodes_cp949_and_utf16_and_tells_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    for (bytes, expected, note) in [
+        (
+            b"\xc7\xd1\xb1\xdb\r\nabc\r\n".as_slice(),
+            "한글\r\nabc\r\n",
+            Some("[decoded as CP949 (guessed)]"),
+        ),
+        (
+            b"\xff\xfe\x5c\xd5\n\0".as_slice(),
+            "한\n",
+            Some("[decoded as UTF-16 LE]"),
+        ),
+        (
+            b"\xfe\xff\xd5\x5c\0\n".as_slice(),
+            "한\n",
+            Some("[decoded as UTF-16 BE]"),
+        ),
+        ("한글\n".as_bytes(), "한글\n", None),
+        (b"caf\xe9\n".as_slice(), "caf\u{fffd}\n", None),
+    ] {
+        std::fs::write(dir.path().join("a"), bytes).unwrap();
+        let result = execute(&tool, json!({"path":"a"})).await.unwrap();
+        let mut content = vec![ToolContent::text(expected)];
+        content.extend(note.map(maho_tools::model_only_text::model_only_text));
+        assert_eq!(result.content, content);
+    }
 }
 fn large_json() -> String {
     serde_json::to_string_pretty(
@@ -136,6 +208,33 @@ async fn write_creates_parents_and_reports_update() {
         std::fs::read_to_string(dir.path().join("a/b")).unwrap(),
         "two\n"
     );
+}
+#[tokio::test]
+async fn write_says_when_it_replaces_a_cp949_or_utf16_file_with_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_write_tool_definition(dir.path().into(), WriteToolOptions::default());
+    for (before, message) in [
+        (
+            b"\xc7\xd1\xb1\xdb\n".as_slice(),
+            "Successfully wrote to a. The replaced file was CP949 (guessed); the new one is UTF-8.",
+        ),
+        (
+            b"\xff\xfe\x5c\xd5".as_slice(),
+            "Successfully wrote to a. The replaced file was UTF-16 LE; the new one is UTF-8.",
+        ),
+        (b"caf\xe9\n".as_slice(), "Successfully wrote to a"),
+        ("한글\n".as_bytes(), "Successfully wrote to a"),
+    ] {
+        std::fs::write(dir.path().join("a"), before).unwrap();
+        let result = execute(&tool, json!({"path":"a","content":"새 글\n"}))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), message);
+        assert_eq!(
+            std::fs::read(dir.path().join("a")).unwrap(),
+            "새 글\n".as_bytes()
+        );
+    }
 }
 #[tokio::test]
 async fn edit_is_atomic_when_one_match_fails() {
@@ -378,6 +477,15 @@ async fn local_bash_tracks_backgrounded_process_group_until_killed() {
     assert!(tracked[0].leader_exited);
     maho_tools::shell::kill_tracked_detached_children();
     assert!(maho_tools::shell::list_tracked_detached_children().is_empty());
+}
+#[test]
+fn an_exited_child_without_survivors_is_not_kept_for_the_shutdown_kill() {
+    // No such process or group: what is left of a child that ended with everything it started.
+    let pid = 2_147_483_001;
+    maho_tools::shell::track_detached_child_pid(pid);
+    maho_tools::shell::note_detached_child_exited(pid);
+    let tracked = maho_tools::shell::list_tracked_detached_children();
+    assert!(tracked.iter().all(|entry| entry.pid != pid), "{tracked:?}");
 }
 #[test]
 fn shell_config_rejects_missing_custom_path_and_classifies_kinds() {

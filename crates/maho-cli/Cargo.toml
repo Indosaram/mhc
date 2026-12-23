@@ -13,6 +13,7 @@ maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
 maho-process-env = { path = "../maho-process-env" }
+maho-support = { path = "../maho-support" }
 maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
 maho-machine-ops = { path = "../maho-machine-ops" }
@@ -159,8 +160,14 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] 
 libc = { workspace = true }
 libproc = "=0.14.11"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# system_certificates.rs counts the reads of the certificate store.
+nix = { version = "=0.28.0", features = ["inotify"] }
+
 [dev-dependencies]
 minisign = "=0.7.9"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+tokio-rustls = "=0.26.4"
 maho-ext-host = { path = "../maho-ext-host" }
 maho-test-support = { path = "../maho-test-support", features = ["sdk"] }
 tempfile.workspace = true

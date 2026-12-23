@@ -65,6 +65,7 @@ fn decide(service: &PermissionService, request: &PermissionRequest) -> Action {
     let options = DecisionOptions {
         rule_aliases: request.rule_aliases.clone(),
         original_paths: request.original_paths.clone(),
+        ..DecisionOptions::default()
     };
     let mut action = Action::Allow;
     for pattern in &request.patterns {

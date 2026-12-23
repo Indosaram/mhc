@@ -20,6 +20,28 @@ fn patch_paths_gate_edits_and_external_directories() {
 }
 
 #[test]
+fn a_patch_path_below_the_home_directory_is_external() {
+    // Given a patch that names its file with a tilde.
+    let project = tempfile::tempdir().expect("project");
+    let input =
+        json!({"input":"*** Begin Patch\n*** Add File: ~/mhc-outside/b.rs\n+x\n*** End Patch"});
+    // When the registered builtin parser processes it.
+    let requests = create_builtin_parser_registry().parse(
+        "apply_patch",
+        &input,
+        (project.path(), project.path()),
+    );
+    // Then the folder the tool writes to is gated.
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].permission, "external_directory");
+    let target = maho_apply_patch::workspace::resolve_patch_path(
+        project.path(),
+        std::path::Path::new("~/mhc-outside/b.rs"),
+    );
+    assert!(!target.starts_with(project.path()));
+}
+
+#[test]
 fn path_monitor_requires_read_and_external_directory() {
     // Given a path-mode monitor outside the workspace.
     let project = tempfile::tempdir().expect("project");

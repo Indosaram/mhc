@@ -59,7 +59,7 @@ fn serving_pid(socket: &str, agent_dir: &std::path::Path) -> u32 {
         .flatten()
         .map_or(0, |registered| registered.pid)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn begin_handover_command(
     agent_dir: &std::path::Path,
     options: &crate::host_handoff::HandoffOptions,

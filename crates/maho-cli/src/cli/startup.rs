@@ -16,6 +16,43 @@ pub fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) 
         }
     }
 }
+/// Refuses the terminal UI on a terminal without a Windows console: Git Bash's mintty without ConPTY gives pipes that
+/// pass for a terminal, but neither input nor size can be read from them. Every other mode works on such pipes.
+pub fn decide(is_tty: bool, has_console: bool, mode: AppMode) -> Result<(), String> {
+    if mode == AppMode::Interactive && is_tty && !has_console {
+        return Err("This terminal does not give mhc a Windows console. Run mhc in Windows Terminal, use 'winpty mhc', or set MSYS=enable_pcon before starting Git Bash.".to_owned());
+    }
+    Ok(())
+}
+/// [`decide`] for this process. Every way into a terminal UI passes here before it draws.
+pub fn require_console(mode: AppMode) -> Result<(), String> {
+    use std::io::IsTerminal;
+    decide(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        maho_process_env::std_handles::has_console(),
+        mode,
+    )
+}
+/// The mode of the commands that prompt on the terminal outside a session: `mhc config` and `mhc setup` without a
+/// provider. Help, usage errors and every other command count as `Print`.
+pub fn command_app_mode(argv: &[String]) -> AppMode {
+    let prompts = match argv.first().map(String::as_str) {
+        Some("config") => matches!(
+            crate::package_manager_cli::parse_config_command(argv),
+            Ok(Some(options)) if !options.help && options.import_pi.is_none()
+        ),
+        Some("setup") => matches!(
+            maho_onboarding::cli::parse(&argv[1..]),
+            Ok(args) if !args.help && !args.check && args.provider.is_none()
+        ),
+        _ => false,
+    };
+    if prompts {
+        AppMode::Interactive
+    } else {
+        AppMode::Print
+    }
+}
 pub fn resolve_auto_title_sessions(
     mode: AppMode,
     parsed: &Args,

@@ -39,6 +39,22 @@ async fn runner_captures_streams_and_exit_code() {
 }
 
 #[tokio::test]
+async fn runner_keeps_an_msys_login_shell_in_the_workdir_with_the_inherited_path() {
+    let root = tempfile::tempdir().expect("root");
+    let command = "printf '%s|%s' \"$CHERE_INVOKING\" \"$MSYS2_PATH_TYPE\"";
+    let output = run(&request(command, 10_000), &root).await;
+    let inherited = |name: &str, default: &str| std::env::var(name).unwrap_or(default.to_owned());
+    assert_eq!(
+        output.stdout,
+        format!(
+            "{}|{}",
+            inherited("CHERE_INVOKING", "1"),
+            inherited("MSYS2_PATH_TYPE", "inherit")
+        )
+    );
+}
+
+#[tokio::test]
 async fn runner_kills_on_timeout_and_keeps_partial_output() {
     use tokio::signal::unix::{SignalKind, signal};
 

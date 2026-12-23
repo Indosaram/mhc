@@ -142,6 +142,8 @@ pub mod startup_loading_indicator;
 pub mod supervisor_route;
 #[path = "syntax_highlight.rs"]
 pub mod syntax_highlight;
+#[path = "system_certificates.rs"]
+pub mod system_certificates;
 #[path = "telemetry_default.rs"]
 pub mod telemetry_default;
 #[path = "tool_result_images.rs"]

@@ -99,9 +99,10 @@ pub async fn local_grep(
         let content = match read_grep_file(&file, root, read_max_bytes).await {
             Ok(Some(content)) => content,
             Ok(None) => continue,
-            Err(error) if file == root || error.code == OpErrorCode::PolicyDenied => {
-                return Err(error);
-            }
+            Err(error) if file == root => return Err(error),
+            // SAFETY-DIVERGENCE(packages/machine-ops/src/files/grep.ts): upstream fails the whole search on an identity
+            // file or a hard link to one met by the walk; here it is skipped unread (docs/divergences.md,
+            // IDENTITY-SHARED-HOME). Named as the root it is still refused above.
             Err(_) => continue,
         };
         if content.contains(&0) {

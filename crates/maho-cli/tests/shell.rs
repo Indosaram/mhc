@@ -32,20 +32,14 @@ fn tracked_snapshots_are_independent() {
             .any(|entry| entry.pid == 2147483000)
     );
 }
-#[tokio::test]
-async fn explicit_shell_resolution_checks_file_and_invocation() {
+#[test]
+fn explicit_shell_resolution_checks_file_and_invocation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cmd.exe");
     std::fs::write(&path, b"").unwrap();
-    let config = get_shell_config(Some(path.to_str().unwrap()))
-        .await
-        .unwrap();
+    let config = get_shell_config(Some(path.to_str().unwrap())).unwrap();
     assert_eq!(config.args, ["/c"]);
-    assert!(
-        get_shell_config(Some(directory.path().join("missing").to_str().unwrap()))
-            .await
-            .is_err()
-    );
+    assert!(get_shell_config(Some(directory.path().join("missing").to_str().unwrap())).is_err());
 }
 #[test]
 fn upstream_sanitization_returns_clean_ascii_unchanged() {
@@ -86,8 +80,8 @@ fn upstream_classifies_shell_kinds_from_the_executable_name() {
     assert_eq!(resolve_shell_kind("/usr/bin/bash"), ShellKind::Bash);
     assert_eq!(resolve_shell_kind("/bin/sh"), ShellKind::Sh);
 }
-#[tokio::test]
-async fn upstream_explicit_shell_paths_resolve_by_kind() {
+#[test]
+fn upstream_explicit_shell_paths_resolve_by_kind() {
     let directory = tempfile::tempdir().unwrap();
     for (name, kind, args) in [
         ("cmd.exe", ShellKind::Cmd, &["/c"][..]),
@@ -100,9 +94,7 @@ async fn upstream_explicit_shell_paths_resolve_by_kind() {
     ] {
         let path = directory.path().join(name);
         std::fs::write(&path, b"").unwrap();
-        let config = get_shell_config(Some(path.to_str().unwrap()))
-            .await
-            .unwrap();
+        let config = get_shell_config(Some(path.to_str().unwrap())).unwrap();
         assert_eq!(config.kind, Some(kind), "{name}");
         assert_eq!(config.args, args, "{name}");
         assert_eq!(config.command_transport.unwrap_or("argv"), "argv", "{name}");

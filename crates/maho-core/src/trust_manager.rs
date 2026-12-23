@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use maho_support::{decode_text, rename_over, replace_file};
 use serde_json::Value;
 
 use crate::config::config_dir_name;
@@ -11,7 +12,6 @@ use crate::lockfile_policy::{
     FILE_STORAGE_SYNC_LOCK_BUDGET_MS, acquire_lock_async, acquire_lock_sync,
 };
 use crate::paths::{PathInputOptions, canonicalize_path, canonicalize_path_strict, resolve_path};
-use crate::text::strip_bom;
 use crate::trust_store_writers::{
     in_trust_store_lock_scope, in_trust_store_write_turn, trust_store_lock_held_in_realm,
 };
@@ -189,12 +189,14 @@ pub fn get_project_trust_options(cwd: &str, include_session_only: bool) -> Vec<P
 pub type TrustFile = BTreeMap<String, Option<bool>>;
 
 pub fn read_trust_file(path: &str) -> Result<TrustFile, String> {
-    if !Path::new(path).exists() {
-        return Ok(TrustFile::new());
-    }
-    let content = std::fs::read_to_string(path)
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(TrustFile::new()),
+        Err(error) => return Err(format!("Failed to read trust store {path}: {error}")),
+    };
+    let content = decode_text(&bytes)
         .map_err(|error| format!("Failed to read trust store {path}: {error}"))?;
-    let parsed: Value = serde_json::from_str(strip_bom(&content))
+    let parsed: Value = serde_json::from_str(&content)
         .map_err(|error| format!("Failed to read trust store {path}: {error}"))?;
     let Some(object) = parsed.as_object() else {
         return Err(format!("Invalid trust store {path}: expected an object"));
@@ -228,7 +230,8 @@ pub fn write_trust_file(path: &str, data: &TrustFile) -> Result<(), String> {
     let mut serialized = serde_json::to_string_pretty(&Value::Object(sorted))
         .map_err(|error| format!("Failed to write trust store {path}: {error}"))?;
     serialized.push('\n');
-    std::fs::write(path, serialized)
+    // Readers take no lock, and a crash must not leave half a store.
+    replace_file(Path::new(path), serialized.as_bytes(), None)
         .map_err(|error| format!("Failed to write trust store {path}: {error}"))
 }
 
@@ -598,7 +601,7 @@ fn bump_generation_file(path: &str) -> Result<(), String> {
     let tmp = format!("{path}.next");
     std::fs::write(&tmp, format!("{next}\n"))
         .map_err(|err| format!("Failed to write trust generation {tmp}: {err}"))?;
-    std::fs::rename(&tmp, path)
+    rename_over(Path::new(&tmp), Path::new(path))
         .map_err(|err| format!("Failed to rename trust generation {tmp} -> {path}: {err}"))
 }
 
@@ -810,6 +813,26 @@ mod tests {
         let content = std::fs::read_to_string(&path).expect("read");
         assert_eq!(content, "{\n  \"/a\": null,\n  \"/b\": true\n}\n");
         assert_eq!(read_trust_file(&path).expect("read"), data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trust_file_is_replaced_whole_behind_its_link() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("dotfiles.json");
+        std::fs::write(&target, "{}").expect("write");
+        let link = tmp.path().join("trust.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        // A reader that opened the store before the write keeps the complete old document.
+        let reader = std::fs::File::open(&link).expect("open");
+        let data = TrustFile::from([("/a".to_owned(), Some(true))]);
+        write_trust_file(&link.to_string_lossy(), &data).expect("write");
+        assert_eq!(std::io::read_to_string(reader).expect("read"), "{}");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        assert_eq!(
+            read_trust_file(&target.to_string_lossy()).expect("read"),
+            data
+        );
     }
 
     #[test]

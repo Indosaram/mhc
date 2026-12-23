@@ -12,5 +12,12 @@ license = "MIT"
 name = "maho_process_env"
 path = "src/lib.rs"
 
-[lints]
-workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+# Mirrors the workspace lints with unsafe_code = "deny": std_handles.rs calls Win32 handle APIs.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"

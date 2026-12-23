@@ -84,11 +84,12 @@ GitHub Actions is disabled for this repository: `.github/workflows/ci.yml` keeps
 repository settings. Verification runs on this machine.
 
 ```bash
-scripts/verify-local.sh          # fmt --check, clippy -D warnings, nextest --workspace
-scripts/verify-local.sh --fast   # fmt --check and clippy only
+scripts/verify-local.sh          # fmt --check, clippy -D warnings (Linux, Windows, wasm32), nextest --workspace
+scripts/verify-local.sh --fast   # fmt --check and the clippy steps only
 ```
 
 - It runs on the checkout as it stands, staged/unstaged/untracked included, and stops at the first failing step with that step's tail.
+- The Windows step type-checks and lints `cfg(windows)` code, tests included, with `--target x86_64-pc-windows-gnu`; it runs no Windows test. It needs `rustup target add x86_64-pc-windows-gnu` and mingw-w64 gcc (`x86_64-w64-mingw32-gcc`), and prints `windows-clippy: skipped` when either is missing. macOS code is not checked here.
 - `cargo nextest run --workspace` is the whole suite; use `-p <crate>` while iterating, but land on the workspace run.
 - Tests that compare against upstream read a pinned senpi checkout at `~/code/senpi` (`SENPI_PIN` in `tools/golden/pin.mjs`).
 - Builds/tests run only after all code work, once, on the merged result. Machine names and commands for the private build hosts stay out of this public repo; they live in the gitignored `.omo/build-hosts.local.md`.

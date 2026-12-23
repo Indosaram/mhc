@@ -290,29 +290,13 @@ fn write_settings(
     std::fs::create_dir_all(agent_dir)
         .map_err(|error| format!("cannot create {}: {error}", agent_dir.display()))?;
     let target = write_target(settings_path)?;
-    let directory = target.parent().unwrap_or(agent_dir);
-    let permissions = std::fs::metadata(&target)
-        .ok()
-        .map(|metadata| metadata.permissions());
     let backup = original.unwrap_or_else(|| b"{}\n".to_vec());
     let backup_path = create_backup(settings_path, &backup)?;
     let mut text = serde_json::to_string_pretty(settings).map_err(|error| error.to_string())?;
     text.push('\n');
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("cannot write in {}: {error}", directory.display()))?;
-    temporary
-        .write_all(text.as_bytes())
-        .and_then(|()| temporary.as_file().sync_all())
-        .map_err(|error| format!("cannot write settings: {error}"))?;
-    if let Some(permissions) = permissions {
-        temporary
-            .as_file()
-            .set_permissions(permissions)
-            .map_err(|error| format!("cannot keep the mode of {}: {error}", target.display()))?;
-    }
-    temporary
-        .persist(&target)
-        .map_err(|error| format!("cannot replace {}: {}", target.display(), error.error))?;
+    let mode = (!target.exists()).then_some(0o600);
+    maho_support::replace_file(&target, text.as_bytes(), mode)
+        .map_err(|error| format!("cannot replace {}: {error}", target.display()))?;
     Ok(backup_path)
 }
 

@@ -11,7 +11,7 @@ use crate::manager::TerminalManager;
 use crate::monitor_registry::CommandMonitor;
 use crate::restore::RestoreOutcome;
 use crate::runtime_session::{RuntimeError, TerminalRuntimeSession};
-use crate::settings::ResolvedTerminalSettings;
+use crate::settings::{ResolvedTerminalSettings, ShellPolicy};
 use crate::terminal_manifest_model::ManifestMonitor;
 use std::sync::Arc;
 
@@ -34,14 +34,14 @@ pub fn restartable_command_deps(
 pub fn restore_command_monitor(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &ResolvedTerminalSettings,
     context: &RestoreEnvironment,
     deps: &RestartableCommandDeps,
     register: impl FnMut(&str, &TerminalRuntimeSession, CommandMonitor) -> Result<(), RuntimeError>,
 ) -> (RestoreOutcome, Option<String>) {
     restore_configured_command_in_with_deps(
-        monitor, manager, shell, settings, context, deps, register,
+        monitor, manager, policy, settings, context, deps, register,
     )
 }
 
@@ -97,7 +97,7 @@ mod tests {
         let (outcome, reason) = restore_command_monitor(
             &monitor,
             &mut manager,
-            None,
+            &ShellPolicy::default(),
             &TERMINAL_SETTINGS_DEFAULTS,
             &RestoreEnvironment::default(),
             &deps_refuse,
@@ -116,7 +116,7 @@ mod tests {
         let (outcome_off, reason_off) = restore_command_monitor(
             &monitor,
             &mut manager,
-            None,
+            &ShellPolicy::default(),
             &TERMINAL_SETTINGS_DEFAULTS,
             &RestoreEnvironment::default(),
             &deps_off,

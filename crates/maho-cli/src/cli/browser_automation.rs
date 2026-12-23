@@ -3,9 +3,9 @@
 //! `<builtin:browser>`: the `browser` tool (Chromium over the DevTools protocol: navigation,
 //! accessibility snapshots with element refs, clicks, typing, screenshots, JavaScript) and the
 //! `computer` tool (coordinate-level control of a browser viewport, of this machine through the
-//! bundled desktop engine after `/computer on`, or, through the vendored desktop daemon, the host
-//! desktop or a Cua sandbox). The browser and the daemon start on first use and stop at session
-//! shutdown.
+//! bundled desktop engine after `/computer on`, or, through the vendored desktop daemon, a Cua
+//! sandbox or, also after `/computer on`, the host desktop). The browser and the daemon start on
+//! first use and stop at session shutdown.
 use maho_browser::BrowserExtension;
 use serde_json::Value;
 use std::path::Path;
@@ -15,9 +15,8 @@ use std::sync::Arc;
 /// `$MAHO_BROWSER_HEADLESS`, `$MAHO_BROWSER_CDP_URL`, `$MAHO_BROWSER_TRANSPORT`,
 /// `$MAHO_COMPUTER_PYTHON`) and the `computer` section of `omo.jsonc`.
 pub fn extension() -> BrowserExtension {
-    let mut settings = BrowserExtension::from_env();
-    settings.daemon_dir =
-        std::path::PathBuf::from(maho_core::config::get_agent_dir()).join("computer-use");
+    let agent_dir = std::path::PathBuf::from(maho_core::config::get_agent_dir());
+    let mut settings = BrowserExtension::from_env(agent_dir.join("computer-use"));
     settings.computer.load = Arc::new(computer_section);
     settings
 }
@@ -51,7 +50,10 @@ mod tests {
     #[test]
     fn the_desktop_daemon_lives_under_the_agent_dir() {
         let settings = super::extension();
-        assert!(settings.daemon_dir.ends_with("computer-use"));
+        assert_eq!(
+            settings.daemon_dir,
+            std::path::Path::new(&maho_core::config::get_agent_dir()).join("computer-use")
+        );
         assert_eq!(maho_browser::TOOL_NAMES, &["browser", "computer"]);
     }
 

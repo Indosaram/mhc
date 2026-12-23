@@ -11,6 +11,7 @@ pub use options::{
     GrepCounts, GrepError, GrepFileCount, GrepMatch, GrepMode, GrepOptions, GrepResult, GrepWarning,
 };
 pub use search::{contains_nul, search, search_guarded};
+pub use walk::walk_entries;
 
 /// Native ABI version. This is INTENTIONALLY decoupled from the package/CalVer
 /// version: it identifies the shape of the native surface (exports + signatures)

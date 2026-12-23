@@ -23,13 +23,14 @@ pub use files::filesystem_answer::{
 };
 pub use files::glob::{FdResolver, glob_to_regex};
 pub use files::identity_access::{
-    IDENTITY_FILE_REFUSED, check_identity_access, identity_files_for_native_search, open_tool_file,
-    open_tool_file_ms, with_device_identity_directory,
+    IDENTITY_FILE_REFUSED, check_identity_access, identity_files_for_native_search, is_same_file,
+    open_tool_file, open_tool_file_ms, with_device_identity_directory,
 };
 pub use files::identity_walk::{identity_walk, protected_directories};
+pub use files::local_files::write_whole;
 pub use files::mutation_queue::{
     CancelSignal, FileLockedByStuckModuleError, FileMutationLock, FileMutationLockError,
-    acquire_file_mutation_lock, lock_file_mutation, with_file_mutation_queue,
+    acquire_file_mutation_lock, lock_file_mutation, lock_file_mutations, with_file_mutation_queue,
     with_file_mutation_queues,
 };
 pub use files::realpath_without_open::{realpath_without_open, realpath_without_open_strict};

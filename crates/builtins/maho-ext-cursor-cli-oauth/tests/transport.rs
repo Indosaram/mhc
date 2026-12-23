@@ -115,6 +115,42 @@ async fn under_ceiling_prompt_spawns() {
     ));
 }
 #[tokio::test]
+async fn long_multiline_prompt_arrives_whole_on_stdin() {
+    let root = tempfile::tempdir().unwrap();
+    // More output than a pipe holds comes before the prompt is read: writing it must not block
+    // the reads.
+    let binary = executable(
+        root.path(),
+        &format!(
+            r#"printf '%s\n' "$@" > arguments
+i=0
+while [ $i -lt 3000 ]; do
+  printf '%s\n' '{{"type":"thinking","subtype":"delta","text":"output that comes before the prompt is read"}}'
+  i=$((i+1))
+done
+cat > received
+{RESULT}"#
+        ),
+    );
+    let prompt = "first \"line\" $HOME %PATH%\nsecond line\r\n".repeat(2700);
+    assert!(prompt.len() > 100_000 && prompt.len() < MAX_CURSOR_CLI_PROMPT_BYTES);
+    let handle = start(root.path(), &binary, &prompt);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), handle.completed)
+            .await
+            .expect("the prompt is written while output is read")
+            .unwrap()
+            .unwrap(),
+        TransportOutcome::Completed {
+            exit_code: Some(0),
+            ..
+        }
+    ));
+    assert!(std::fs::read(root.path().join("received")).unwrap() == prompt.as_bytes());
+    let arguments = std::fs::read_to_string(root.path().join("arguments")).unwrap();
+    assert!(!arguments.contains("second line"));
+}
+#[tokio::test]
 async fn abort_after_exact_ready_event_reaps_group() {
     let root = tempfile::tempdir().unwrap();
     let binary = executable(

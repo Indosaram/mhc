@@ -446,6 +446,8 @@ fn run_startup_dialog<C: maho_tui::tui::Component + 'static, T>(
     use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
     use maho_tui::{terminal::Terminal, tui::Component};
     use std::{cell::RefCell, rc::Rc};
+    // `mhc install` and the like ask about project trust here, outside a session.
+    super::startup::require_console(maho_core::project_trust::AppMode::Interactive)?;
     // senpi `createStartupTui`: `setRegisteredThemes(await loadStartupThemes(settingsManager))`.
     let registered = startup_package_themes();
     let theme = resolve_startup_theme_registered(
