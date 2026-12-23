@@ -72,3 +72,74 @@ fn native_picker_pages_opens_and_closes_without_finishing_on_selection() {
     assert!(closed.get());
     assert_eq!(renders.get(), 5);
 }
+
+/// A directory with the files VS Code puts on `PATH` on Windows, and a project with its own `code.cmd`.
+fn windows_code_install(script: &str) -> tempfile::TempDir {
+    let root = tempfile::tempdir().expect("root");
+    for dir in ["VS Code bin", "project"] {
+        std::fs::create_dir(root.path().join(dir)).expect("directory");
+    }
+    std::fs::write(root.path().join("VS Code bin/code"), "#!/bin/sh\n").expect("shell script");
+    std::fs::write(root.path().join("VS Code bin/code.cmd"), script).expect("batch script");
+    std::fs::write(
+        root.path().join("project/code.cmd"),
+        "@echo from the project\r\n",
+    )
+    .expect("project script");
+    root
+}
+
+fn open_command_in(
+    root: &std::path::Path,
+    path: &str,
+    windows: bool,
+) -> Option<(String, Vec<String>)> {
+    let bin = root.join("VS Code bin").into_os_string();
+    maho_ext_builtin_loose::files::open_command(
+        path,
+        &maho_support::program::ProgramSearch {
+            env: &|name| (name == "PATH").then(|| bin.clone()),
+            cwd: &root.join("project"),
+            windows,
+        },
+    )
+}
+
+#[test]
+fn windows_open_passes_a_path_with_a_space_as_one_plain_argument() {
+    let root = windows_code_install("");
+    let (program, args) =
+        open_command_in(root.path(), r"C:\a b\c d.txt", true).expect("open command");
+    assert_eq!(
+        std::path::PathBuf::from(program),
+        root.path().join("VS Code bin").join("code.cmd")
+    );
+    assert_eq!(args, [r"C:\a b\c d.txt"]);
+    assert_eq!(
+        open_command_in(root.path(), "/a b/c&d.txt", false),
+        Some(("code".into(), vec!["-g".into(), "/a b/c&d.txt".into()]))
+    );
+}
+
+#[test]
+fn windows_open_refuses_a_path_with_cmd_metacharacters() {
+    let root = windows_code_install("");
+    assert_eq!(open_command_in(root.path(), r"C:\a&calc.txt", true), None);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_code_script_receives_the_path_unchanged() {
+    let root = windows_code_install("@echo off\r\necho [%~1][%~2]\r\n");
+    let (program, args) =
+        open_command_in(root.path(), r"C:\a b\c d.txt", true).expect("open command");
+    let result = maho_ext_host::exec::exec_command(
+        &program,
+        &args,
+        &root.path().join("project"),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    assert_eq!(result.stdout.trim(), r"[C:\a b\c d.txt][]");
+}

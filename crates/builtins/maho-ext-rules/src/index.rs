@@ -25,7 +25,7 @@ impl Extension for Rules {
         Self::register_with_config(
             api,
             config_from_environment(|key| std::env::var(key).ok()),
-            std::env::var_os("HOME").map_or_else(PathBuf::new, PathBuf::from),
+            maho_core::config::home_dir_path(),
         );
     }
 }
