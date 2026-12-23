@@ -1,8 +1,10 @@
 //! Persisted task state: one `<id>.json` record per task in the state directory, next to the
 //! child's final answer (`<id>.md`), its stderr log (`<id>.log`) and its session files
 //! (`sessions/`).
+use maho_support::process_probe::{ProcessProbe, probe};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The `failure_kind` of a task whose designated models all refused it (omo #11355).
 pub const MODEL_CHAIN_EXHAUSTED: &str = "model_chain_exhausted";
@@ -165,6 +167,10 @@ pub struct TaskRecord {
     /// task.md Delta D8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_started_at_ms: Option<u64>,
+    /// The start token of that process ([`maho_support::process_probe`]), which tells it from a
+    /// later process with the same pid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<String>,
     /// The feature that started the task (`None` = a plain `task` call).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_kind: Option<OwnerKind>,
@@ -201,7 +207,37 @@ pub struct TaskRecord {
     pub isolation_merge: Option<String>,
 }
 
+/// The child process of a run, as its record keeps it.
+#[derive(Clone, Debug)]
+pub(crate) struct ChildProcess {
+    pid: u32,
+    started_at_ms: u64,
+    start: Option<String>,
+}
+
+impl ChildProcess {
+    /// The child that was started just now as `pid`.
+    pub(crate) fn started_now(pid: u32) -> Self {
+        let start = match probe(pid) {
+            ProcessProbe::Alive { start, .. } => start,
+            ProcessProbe::Dead | ProcessProbe::Unknown => None,
+        };
+        Self {
+            pid,
+            started_at_ms: now_ms(),
+            start,
+        }
+    }
+}
+
 impl TaskRecord {
+    /// Records the process of the current run (`None` = not started).
+    pub(crate) fn set_child(&mut self, child: Option<&ChildProcess>) {
+        self.pid = child.map(|child| child.pid);
+        self.pid_started_at_ms = child.map(|child| child.started_at_ms);
+        self.pid_start = child.and_then(|child| child.start.clone());
+    }
+
     /// Forgets the per-run counters before another run of the same task (the spend is kept: it
     /// covers every run).
     pub fn reset_run_usage(&mut self) {
@@ -263,6 +299,10 @@ impl StateDir {
     pub fn prompt_path(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.prompt.md"))
     }
+    /// The user message of the last run, which the child reads as its stdin.
+    pub fn input_path(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.input.md"))
+    }
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }
@@ -272,12 +312,17 @@ impl StateDir {
     /// # Errors
     /// Filesystem errors.
     pub fn save(&self, record: &TaskRecord) -> std::io::Result<()> {
+        self.save_with(record, std::thread::sleep)
+    }
+
+    /// [`StateDir::save`] with the wait between its attempts (tests).
+    fn save_with(&self, record: &TaskRecord, sleep: impl FnMut(Duration)) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.record_path(&record.id);
         // One name per write: two processes can save the same task at once.
         let temp = maho_support::atomic::unique_temp_path(&path);
         let saved = std::fs::write(&temp, serde_json::to_vec_pretty(record)?)
-            .and_then(|()| std::fs::rename(&temp, &path));
+            .and_then(|()| retry_shared(|| std::fs::rename(&temp, &path), sleep));
         if saved.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
@@ -285,7 +330,21 @@ impl StateDir {
     }
 
     pub fn load(&self, id: &str) -> Option<TaskRecord> {
-        let bytes = std::fs::read(self.record_path(id)).ok()?;
+        self.load_with(id, std::thread::sleep)
+    }
+
+    /// [`StateDir::load`] with the wait between its attempts (tests).
+    fn load_with(&self, id: &str, sleep: impl FnMut(Duration)) -> Option<TaskRecord> {
+        let path = self.record_path(id);
+        let mut bytes = Vec::new();
+        retry_shared(
+            || {
+                bytes = std::fs::read(&path)?;
+                Ok(())
+            },
+            sleep,
+        )
+        .ok()?;
         serde_json::from_slice(&bytes).ok()
     }
 
@@ -325,18 +384,19 @@ impl StateDir {
     }
 }
 
-/// Whether process `pid` is alive.
-#[cfg(unix)]
-pub fn pid_alive(pid: u32) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None).is_ok()
+/// Runs a record access again while Windows refuses it because another program (an antivirus, a
+/// second mhc) holds the file: the bounded retries of [`maho_support::rename_over`], which a read
+/// needs too.
+fn retry_shared(
+    access: impl FnMut() -> std::io::Result<()>,
+    sleep: impl FnMut(Duration),
+) -> std::io::Result<()> {
+    maho_support::rename_over_with(cfg!(windows), access, sleep)
 }
 
-#[cfg(not(unix))]
-pub fn pid_alive(_pid: u32) -> bool {
-    false
+/// Whether process `pid` is alive. A process the system does not tell about counts as alive.
+pub fn pid_alive(pid: u32) -> bool {
+    probe(pid) != ProcessProbe::Dead
 }
 
 /// Slack for comparing a process's start time with the recorded spawn time (clock-tick and
@@ -504,13 +564,38 @@ pub fn matches_task_child(record: &TaskRecord, info: &ProcessInfo) -> bool {
     true
 }
 
+/// Whether the recorded process of `record` still runs, told by its start token. `None` when a
+/// process may have the pid and no token tells whether it is the recorded one.
+fn recorded_process_runs(record: &TaskRecord) -> Option<bool> {
+    let Some(pid) = record.pid else {
+        return Some(false);
+    };
+    match probe(pid) {
+        ProcessProbe::Dead => Some(false),
+        ProcessProbe::Unknown => None,
+        ProcessProbe::Alive { start, .. } => Some(*record.pid_start.as_ref()? == start?),
+    }
+}
+
 /// Whether the recorded pid of `record` is still alive **and** still that task's child.
 pub fn is_task_child(record: &TaskRecord) -> bool {
-    record
-        .pid
-        .filter(|pid| pid_alive(*pid) || cfg!(windows))
-        .and_then(process_info)
-        .is_some_and(|info| matches_task_child(record, &info))
+    recorded_process_runs(record) != Some(false)
+        && record
+            .pid
+            .and_then(process_info)
+            .is_some_and(|info| matches_task_child(record, &info))
+}
+
+/// Whether the child of a running `record` may still run. Only a process that is certainly gone or
+/// certainly another one says no: the answer is saved, and a run that goes on would be lost.
+fn child_may_run(record: &TaskRecord) -> bool {
+    recorded_process_runs(record).unwrap_or_else(|| {
+        // A record without a token (an older mhc wrote it) is told by its command line.
+        record
+            .pid
+            .and_then(process_info)
+            .is_none_or(|info| matches_task_child(record, &info))
+    })
 }
 
 /// Marks a record `interrupted` when it is active but no live process owns it (its owner process
@@ -519,7 +604,7 @@ pub fn reconcile(record: &mut TaskRecord, owned_here: bool) -> bool {
     if !record.status.is_active() || owned_here {
         return false;
     }
-    if record.status == TaskStatus::Running && record.pid.is_some_and(pid_alive) {
+    if record.status == TaskStatus::Running && child_may_run(record) {
         return false;
     }
     record.status = TaskStatus::Interrupted;
@@ -549,7 +634,7 @@ pub fn default_state_root(agent_dir: &Path, session_id: &str) -> PathBuf {
 
 /// `task.ttl_ms` (task-integration.md §16): removes the records of `state` that settled more than
 /// `ttl_ms` before `now_ms` and have nothing left to deliver ([`TaskRecord::awaits_delivery`]),
-/// with their output, log, prompt and session files. Active and undelivered records stay. Returns
+/// with their output, log, prompt, input and session files. Active and undelivered records stay. Returns
 /// the removed ids.
 pub fn sweep_expired(state: &StateDir, ttl_ms: u64, now_ms: u64) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(&state.root) else {
@@ -577,6 +662,7 @@ pub fn sweep_expired(state: &StateDir, ttl_ms: u64, now_ms: u64) -> Vec<String> 
             state.output_path(id),
             state.log_path(id),
             state.prompt_path(id),
+            state.input_path(id),
             state.record_path(id),
         ] {
             let _ = std::fs::remove_file(path);
@@ -633,6 +719,7 @@ pub(crate) fn sample(id: &str) -> TaskRecord {
         model_refusals: Vec::new(),
         failure_kind: None,
         pid_started_at_ms: None,
+        pid_start: None,
         owner_kind: None,
         cost_usd: None,
         turns: None,
@@ -670,6 +757,73 @@ mod tests {
         assert!(reconcile(&mut record, false));
         assert_eq!(record.status, TaskStatus::Interrupted);
         assert!(!reconcile(&mut record, false));
+    }
+
+    /// A second session lists a task whose child runs: only a child that is gone, or a later
+    /// process with its pid, interrupts the record.
+    #[test]
+    fn a_running_record_with_a_live_child_stays_running() {
+        let mut record = sample("A");
+        record.set_child(Some(&ChildProcess::started_now(std::process::id())));
+        assert!(record.pid_start.is_some(), "{record:?}");
+        assert!(!reconcile(&mut record, false));
+        assert_eq!(record.status, TaskStatus::Running);
+
+        let mut reused = record.clone();
+        reused.pid_start = Some("another start".into());
+        assert!(reconcile(&mut reused, false));
+        assert_eq!(reused.status, TaskStatus::Interrupted);
+        assert!(!is_task_child(&reused));
+
+        // Without a token this program is no child of the task: its command line names no session.
+        let mut without_token = record.clone();
+        without_token.pid_start = None;
+        assert!(reconcile(&mut without_token, false));
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("exe"))
+            .arg("--list")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        record.set_child(Some(&ChildProcess::started_now(child.id())));
+        child.wait().expect("wait");
+        assert!(reconcile(&mut record, false));
+    }
+
+    /// Opens `path` as a scanner does that lets no one else replace (or, without
+    /// `share_read`, read) the file.
+    #[cfg(windows)]
+    fn hold(path: &Path, share_read: bool) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(if share_read { FILE_SHARE_READ } else { 0 })
+            .open(path)
+            .expect("hold")
+    }
+
+    /// The holder lets go after the first refused attempt.
+    #[cfg(windows)]
+    #[test]
+    fn a_record_another_program_holds_is_saved_and_loaded() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let state = StateDir::new(dir.path());
+        let mut record = sample("A");
+        state.save(&record).expect("save");
+
+        record.runs = 2;
+        let mut held = Some(hold(&state.record_path("A"), true));
+        state
+            .save_with(&record, |_| drop(held.take()))
+            .expect("saved after the release");
+        assert!(held.is_none(), "the first attempt was refused");
+
+        let mut held = Some(hold(&state.record_path("A"), false));
+        let loaded = state.load_with("A", |_| drop(held.take()));
+        assert!(held.is_none(), "the first attempt was refused");
+        assert_eq!(loaded, Some(record));
     }
 
     /// task.md Delta D8: the command-line and start-time checks.
@@ -745,6 +899,7 @@ mod tests {
         done.session_id = "done-session".into();
         state.save(&done).expect("save");
         std::fs::write(state.output_path("Done"), "out").expect("out");
+        std::fs::write(state.input_path("Done"), "in").expect("in");
         std::fs::create_dir_all(state.sessions_dir()).expect("sessions");
         let session_file = state.sessions_dir().join("2026_done-session.jsonl");
         std::fs::write(&session_file, "{}").expect("session");
@@ -766,6 +921,7 @@ mod tests {
         assert_eq!(sweep_expired(&state, 1_000, now), ["Done"]);
         assert!(!state.record_path("Done").exists());
         assert!(!state.output_path("Done").exists());
+        assert!(!state.input_path("Done").exists());
         assert!(!session_file.exists());
         for kept in ["Waiting", "Recent", "Running"] {
             assert!(state.record_path(kept).exists(), "{kept}");
