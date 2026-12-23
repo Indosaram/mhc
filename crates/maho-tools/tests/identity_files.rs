@@ -1,6 +1,9 @@
 // senpi#7528: the file tools refuse a protected identity file, including a hard link to it, before they read or
 // overwrite it, and report the refusal itself rather than a wrapped error code.
-use maho_machine_ops::with_device_identity_directory;
+use maho_machine_ops::process::in_process_holder::create_in_process_holder_link;
+use maho_machine_ops::{
+    LocalMachineOpsOptions, create_local_machine_ops, with_device_identity_directory,
+};
 use maho_tools::definition::{
     AbortSignal, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
 };
@@ -9,6 +12,7 @@ use maho_tools::find::{FindToolOptions, create_find_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
 use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, rg_engine};
 use maho_tools::ls::{LsToolOptions, create_ls_tool_definition};
+use maho_tools::machine::create_tool_machine;
 use maho_tools::managed_tools::{ManagedTool, find_on_path, set_managed_tool_resolver};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
 use serde_json::{Value, json};
@@ -301,6 +305,59 @@ async fn the_rg_engine_never_reads_a_candidate_swapped_for_an_identity_link_afte
         ]
     );
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+#[tokio::test]
+async fn find_reports_its_limit_when_a_hidden_identity_used_it_up() {
+    // Given: an fd that stops at one result, the hard link to the identity
+    let (_directory, root, service, _identity) = identity_root();
+    let bin = tempfile::tempdir().expect("tempdir");
+    let fd = bin.path().join("fd");
+    std::fs::write(
+        &fd,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+            root.join("alias.txt").display()
+        ),
+    )
+    .expect("write stub fd");
+    std::fs::set_permissions(&fd, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stub executable");
+    let ops = create_local_machine_ops(LocalMachineOpsOptions {
+        state_dir: None,
+        holder: create_in_process_holder_link(),
+        limits: None,
+        kill_process_tree: None,
+        resolve_fd: Some(Arc::new(move || {
+            let fd = fd.clone();
+            Box::pin(async move { Some(fd) })
+        })),
+    });
+    let find = create_find_tool_definition(
+        root,
+        FindToolOptions {
+            machine: Some(create_tool_machine(Some(ops), None)),
+            ..Default::default()
+        },
+    );
+
+    // When
+    let result = with_device_identity_directory(
+        Some(service),
+        run(&find, json!({"pattern": "*.txt", "limit": 1})),
+    )
+    .await
+    .expect("find answers");
+
+    // Then: the link is not named, and the answer says that the search stopped early
+    let text = serde_json::to_string(&result.content).expect("json");
+    assert!(text.contains("No files found matching pattern"), "{text}");
+    assert!(text.contains("1 results limit reached"), "{text}");
+    assert!(!text.contains("alias.txt"), "{text}");
+    assert_eq!(
+        result.details.expect("details")["resultLimitReached"],
+        json!(1)
+    );
 }
 
 const SHARED_HOME_PROBE: &str = "MAHO_TOOLS_SHARED_HOME_PROBE";
