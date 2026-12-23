@@ -333,6 +333,24 @@ fn pad_line(
     let padding = " ".repeat(width.saturating_sub(left_width + right_width));
     format!("{left}{padding}{right}")
 }
+/// Renders a slice of status groups (the first row's left side or an overflow status row),
+/// cutting it to `width` whenever the groups exceed the available columns; unclamped redraw paths
+/// (full render, scrollback replay, viewport shifts and mux repaints) write rows without slicing.
+fn render_status_row(row: &[FooterGroup], width: usize, gap: usize, theme: &Theme) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    if groups_width(row, gap) > width {
+        let mut flat = flatten_groups(row, gap).truncated(width.saturating_sub(1));
+        flat = flat.with("…", ThemeColor::Muted);
+        return render_group(&flat, theme);
+    }
+    row.iter()
+        .map(|g| render_group(g, theme))
+        .collect::<Vec<_>>()
+        .join(&" ".repeat(gap))
+}
+
 impl FooterComponent {
     pub fn new(snapshot: FooterSnapshot) -> Self {
         Self {
@@ -630,8 +648,8 @@ impl FooterComponent {
             return vec![" ".repeat(width)];
         }
         let gap = gap_for(width);
-        // Animated statuses lead, each on the first row: the spinner has to stay visible when the
-        // terminal is narrow, so activity is never what the fold removes.
+        // Animated statuses lead: spinners stay visible when the terminal is narrow, overflowing
+        // onto extra rows instead of being folded away.
         let (vital, rest): (Vec<_>, Vec<_>) = entries.iter().cloned().partition(|e| e.2);
         let memory_variants: Vec<FooterGroup> = memory
             .as_deref()
@@ -651,57 +669,56 @@ impl FooterComponent {
             .or(memory_variants.last())
             .cloned();
         let right_width = right.as_ref().map_or(0, FooterGroup::width);
-        if right_width >= width {
+        let (first, overflow) = if right_width >= width {
             let truncated = right.unwrap_or_default().truncated(width);
-            return vec![render_group(&truncated, theme)];
-        }
-        let budget = if right.is_some() {
-            width.saturating_sub(right_width + gap)
-        } else {
-            width
-        };
-        let foldable = foldable_of(&rest);
-        let fold = plan_status_fold(&foldable, budget, gap);
-        // Fill the first row with as many vital statuses as fit, then the kept static ones; the
-        // rest of the vital statuses move to their own rows so no spinner is ever folded away.
-        let mut left: Vec<FooterGroup> = Vec::new();
-        let mut overflow: Vec<FooterGroup> = Vec::new();
-        for (group, _, _) in &vital {
-            let mut candidate = left.clone();
-            candidate.push(group.clone());
-            if groups_width(&candidate, gap) <= budget {
-                left = candidate;
+            let overflow = if width == 0 {
+                Vec::new()
             } else {
-                overflow.push(group.clone());
+                vital.into_iter().map(|(group, _, _)| group).collect()
+            };
+            (render_group(&truncated, theme), overflow)
+        } else {
+            let budget = if right.is_some() {
+                width.saturating_sub(right_width + gap)
+            } else {
+                width
+            };
+            let foldable = foldable_of(&rest);
+            let fold = plan_status_fold(&foldable, budget, gap);
+            // Fill the first row with as many vital statuses as fit, then the kept static ones;
+            // the rest of the vital statuses move to their own rows so no spinner is ever folded
+            // away.
+            let mut left: Vec<FooterGroup> = Vec::new();
+            let mut overflow: Vec<FooterGroup> = Vec::new();
+            for (group, _, _) in &vital {
+                let mut candidate = left.clone();
+                candidate.push(group.clone());
+                if groups_width(&candidate, gap) <= budget {
+                    left = candidate;
+                } else {
+                    overflow.push(group.clone());
+                }
             }
-        }
-        left.extend(fold.kept.iter().map(|&i| rest[i].0.clone()));
-        if fold.folded > 0 {
-            left.push(FooterGroup::run(
-                format!("+{}", fold.folded),
-                ThemeColor::Muted,
-            ));
-        }
-        if groups_width(&left, gap) > budget {
-            let mut flat = flatten_groups(&left, gap).truncated(budget.saturating_sub(1));
-            flat = flat.with("…", ThemeColor::Muted);
-            left = vec![flat];
-        }
-        let left_width = groups_width(&left, gap);
-        let left_colored = left
-            .iter()
-            .map(|g| render_group(g, theme))
-            .collect::<Vec<_>>()
-            .join(&" ".repeat(gap));
-        let first = match right {
-            Some(right) => pad_line(
-                &left_colored,
-                left_width,
-                &render_group(&right, theme),
-                right_width,
-                width,
-            ),
-            None => left_colored,
+            left.extend(fold.kept.iter().map(|&i| rest[i].0.clone()));
+            if fold.folded > 0 {
+                left.push(FooterGroup::run(
+                    format!("+{}", fold.folded),
+                    ThemeColor::Muted,
+                ));
+            }
+            let left_colored = render_status_row(&left, budget, gap, theme);
+            let left_width = visible_width(&left_colored);
+            let first = match right {
+                Some(right) => pad_line(
+                    &left_colored,
+                    left_width,
+                    &render_group(&right, theme),
+                    right_width,
+                    width,
+                ),
+                None => left_colored,
+            };
+            (first, overflow)
         };
         let mut rows = vec![first];
         let mut row: Vec<FooterGroup> = Vec::new();
@@ -711,12 +728,7 @@ impl FooterComponent {
             if row.is_empty() || groups_width(&candidate, gap) <= width {
                 row = candidate;
             } else {
-                rows.push(
-                    row.iter()
-                        .map(|g| render_group(g, theme))
-                        .collect::<Vec<_>>()
-                        .join(&" ".repeat(gap)),
-                );
+                rows.push(render_status_row(&row, width, gap, theme));
                 row = vec![group];
             }
             if rows.len() >= MAX_STATUS_ROWS {
@@ -724,12 +736,7 @@ impl FooterComponent {
             }
         }
         if !row.is_empty() && rows.len() < MAX_STATUS_ROWS {
-            rows.push(
-                row.iter()
-                    .map(|g| render_group(g, theme))
-                    .collect::<Vec<_>>()
-                    .join(&" ".repeat(gap)),
-            );
+            rows.push(render_status_row(&row, width, gap, theme));
         }
         rows
     }
@@ -1066,5 +1073,106 @@ mod tests {
         for line in &merged_lines {
             assert!(visible_width(line) <= width, "{line:?}");
         }
+    }
+
+    /// Extra status rows holding overflowing animated statuses used to be emitted at their full
+    /// width when a single status was wider than the terminal, breaking the width bound on full,
+    /// replay and viewport-shift redraws. A narrow memory status also used to return early and
+    /// drop every animated status.
+    #[test]
+    fn extra_status_rows_are_cut_to_the_terminal_width() {
+        let base_statuses = BTreeMap::from([
+            ("  omo-native".into(), "🌟 Maho Code".into()),
+            (
+                "omo-task".into(),
+                serde_json::to_string(&maho_ext_api::BackgroundTaskStatus {
+                    running: 1,
+                    total: 1,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+            (
+                "monitors".into(),
+                "\x1b[33m◉ 1 monitor watching · 배포 확인\x1b[39m".into(),
+            ),
+        ]);
+        let with_memory = {
+            let mut statuses = base_statuses.clone();
+            statuses.insert("memory".into(), "mem:ferryx 5h ago (+174) !17".into());
+            statuses
+        };
+        let theme = Theme::builtin("dark", crate::theme::ColorMode::Truecolor).unwrap();
+        for (has_memory, statuses) in [(false, &base_statuses), (true, &with_memory)] {
+            let snapshot = FooterSnapshot {
+                extension_statuses: statuses.clone(),
+                ..Default::default()
+            };
+            let footer = FooterComponent::new(snapshot.clone());
+            for width in 0..=60 {
+                let raw_rows = footer.render_status(width, &theme);
+                assert!(
+                    raw_rows.len() <= MAX_STATUS_ROWS,
+                    "{width}: exceeded MAX_STATUS_ROWS: {raw_rows:?}"
+                );
+                for raw in &raw_rows {
+                    assert!(
+                        !raw.contains("\x1b[33m") || raw.contains("\x1b[39m"),
+                        "{width}: unclosed ANSI color in {raw:?}"
+                    );
+                }
+                let rows: Vec<String> = raw_rows
+                    .iter()
+                    .map(|line| maho_tui::utils::strip_terminal_sequences(line))
+                    .collect();
+                if width == 0 {
+                    assert_eq!(rows, vec![""]);
+                }
+                for row in &rows {
+                    assert!(
+                        maho_tui::utils::visible_width(row) <= width,
+                        "{width}: {row:?} in {rows:?}"
+                    );
+                }
+                if has_memory && width >= 3 {
+                    assert!(
+                        rows[0].contains("mem"),
+                        "{width}: memory missing on row 0 in {rows:?}"
+                    );
+                }
+                if width >= 12 {
+                    assert!(
+                        rows.iter().any(|row| row.contains("task")),
+                        "{width}: {rows:?}"
+                    );
+                    assert!(
+                        rows.iter().any(|row| row.contains("monitor")),
+                        "{width}: {rows:?}"
+                    );
+                }
+            }
+            for width in 0..=60 {
+                for line in plain(&snapshot, width) {
+                    assert!(
+                        maho_tui::utils::visible_width(&line) <= width,
+                        "{width}: {line:?}"
+                    );
+                }
+            }
+        }
+        // Wide-grapheme truncation across multi-run groups must stop at the truncated run
+        // instead of stitching bytes from later runs into a 1-column remainder.
+        let wide_multi_run = FooterGroup::run("mem", ThemeColor::Muted)
+            .with(" 배포", ThemeColor::Text)
+            .with("* !17", ThemeColor::Warning);
+        assert_eq!(wide_multi_run.truncated(7).plain(), "mem 배");
+        let badge_and_fold = flatten_groups(
+            &[
+                FooterGroup::run("🌟 Maho Code", ThemeColor::Text),
+                FooterGroup::run("+1", ThemeColor::Muted),
+            ],
+            2,
+        );
+        assert_eq!(badge_and_fold.truncated(1).plain(), "");
     }
 }

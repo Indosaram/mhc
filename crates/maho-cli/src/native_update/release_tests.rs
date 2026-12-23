@@ -561,6 +561,7 @@ async fn available_cached_returns_release_when_cached_version_is_newer() {
         Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
+        false,
     )
     .await;
 
@@ -600,6 +601,7 @@ async fn available_cached_returns_none_when_cached_version_is_older_or_equal() {
         Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
+        false,
     )
     .await;
 
@@ -631,6 +633,7 @@ async fn available_cached_avoids_storms_on_recent_cached_failure() {
         Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(false),
+        false,
     )
     .await;
 
@@ -649,6 +652,7 @@ async fn available_cached_handles_malformed_cache_without_panic() {
         Some("https://api.github.com/repos/Indosaram/mhc/releases/latest"),
         Some("linux-x86_64"),
         Some(true),
+        false,
     )
     .await;
 
@@ -713,12 +717,83 @@ async fn offline_cache_read_requires_no_release_server() {
         Some(&record.endpoint),
         Some(&record.target),
         Some(true),
+        false,
     )
     .await;
     assert_eq!(
         cached.map(|release| release.version),
         Some("9999.12.31".into())
     );
+}
+
+#[tokio::test]
+async fn a_recheck_finds_a_release_published_after_the_cached_answer() {
+    let root = tempfile::tempdir().expect("cache directory");
+    let path = root.path().join("mhc-latest-release.json");
+    let asset = own_asset("linux-x86_64");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let body = serde_json::json!({
+        "tag_name": "v9999.12.31",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {"name": asset, "browser_download_url": format!("{base}/{asset}")},
+            {"name": format!("{asset}.sha256"), "browser_download_url": format!("{base}/{asset}.sha256")},
+        ],
+    })
+    .to_string();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let _ = socket.read(&mut [0u8; 2048]).await.expect("request");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("response");
+    });
+    let endpoint = format!("{base}/releases/latest");
+    let record = CacheRecord {
+        schema_version: CACHE_SCHEMA_VERSION,
+        endpoint: endpoint.clone(),
+        target: "linux-x86_64".into(),
+        checked_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs(),
+        success: true,
+        release: Some(Release {
+            version: "0.0.0".into(),
+            tag: "v0.0.0".into(),
+            asset_name: asset.clone(),
+            asset_url: format!("{base}/{asset}"),
+            checksum_url: format!("{base}/{asset}.sha256"),
+            signature_url: None,
+        }),
+        failure_reason: None,
+    };
+    write_cache_atomic(&path, &record).expect("cache publication");
+    let check = async |recheck| {
+        available_cached_with(
+            &path,
+            Some(&endpoint),
+            Some("linux-x86_64"),
+            Some(false),
+            recheck,
+        )
+        .await
+        .map(|release| release.version)
+    };
+    assert_eq!(check(false).await, None);
+    assert_eq!(check(true).await, Some("9999.12.31".into()));
+    server.await.expect("server join");
+    // The new answer is cached for the sessions that are already running.
+    assert_eq!(check(false).await, Some("9999.12.31".into()));
 }
 
 mod signature_cases {

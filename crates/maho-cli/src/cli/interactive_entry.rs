@@ -172,11 +172,11 @@ pub async fn run(
     let auto_update = session
         .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
         .unwrap_or(true);
-    tokio::spawn(async move {
-        if let Some(release) = crate::native_update::release::available_cached().await {
-            let _ = version_sender.send(startup_update(release, auto_update).await);
-        }
-    });
+    tokio::spawn(watch_releases(
+        version_sender,
+        auto_update,
+        crate::native_update::release::available_cached,
+    ));
     if let Some(task) = retention_warning_task {
         forward_retention_warning_notice(task, notice_sender.clone());
     }
@@ -916,32 +916,65 @@ enum StartupNotice {
     Warning(String),
 }
 
+/// How often a running session looks for a newer release. Sessions share the release cache, whose
+/// lifetime bounds the actual requests.
+const RELEASE_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Looks for a newer release at startup and then for as long as the session runs, and handles each
+/// one once. `lookup` takes whether to bypass the cached answer, which only the first check does.
+async fn watch_releases<L, F>(
+    sender: tokio::sync::mpsc::UnboundedSender<StartupNotice>,
+    auto_update: bool,
+    lookup: L,
+) where
+    L: Fn(bool) -> F,
+    F: Future<Output = Option<crate::native_update::release::Release>>,
+{
+    let mut handled = None;
+    let mut recheck = true;
+    loop {
+        if let Some(release) = lookup(recheck).await
+            && handled.as_ref() != Some(&release.tag)
+        {
+            let tag = release.tag.clone();
+            // While another session installs it, leave the release for the next check.
+            if let Some(notice) = update_notice(release, auto_update).await {
+                handled = Some(tag);
+                let _ = sender.send(notice);
+            }
+        }
+        recheck = false;
+        tokio::select! {
+            () = sender.closed() => return,
+            () = tokio::time::sleep(RELEASE_CHECK_PERIOD) => {}
+        }
+    }
+}
+
 /// The notice for a newer `release`: installed in the background when `auto_update` (the `autoUpdate`
 /// setting, default on) allows it and this install can update itself, else the manual-update notice.
-async fn startup_update(
+/// `None` while another updater is running.
+async fn update_notice(
     release: crate::native_update::release::Release,
     auto_update: bool,
-) -> StartupNotice {
-    if !auto_update {
-        return StartupNotice::NewVersion {
-            release,
-            failure: None,
-        };
-    }
-    match crate::native_update::auto_update(&release).await {
-        Ok(Some(installed)) => StartupNotice::Updated {
-            installed,
-            tag: release.tag,
-        },
-        Ok(None) => StartupNotice::NewVersion {
-            release,
-            failure: None,
-        },
-        Err(error) => StartupNotice::NewVersion {
-            release,
-            failure: Some(error),
-        },
-    }
+) -> Option<StartupNotice> {
+    use crate::native_update::AutoUpdate;
+    let failure = if auto_update {
+        match crate::native_update::auto_update(&release).await {
+            Ok(AutoUpdate::Installed(installed)) => {
+                return Some(StartupNotice::Updated {
+                    installed,
+                    tag: release.tag,
+                });
+            }
+            Ok(AutoUpdate::Busy) => return None,
+            Ok(AutoUpdate::Unsupported) => None,
+            Err(error) => Some(error),
+        }
+    } else {
+        None
+    };
+    Some(StartupNotice::NewVersion { release, failure })
 }
 
 fn release_url(tag: &str) -> String {
@@ -1403,24 +1436,62 @@ mod tests {
         assert_eq!(super::poll_now(std::future::ready(7)), Some(7));
     }
 
-    #[tokio::test]
-    async fn startup_update_falls_back_to_the_manual_notice() {
-        let release = crate::native_update::release::Release {
-            version: "2099.1.1".into(),
-            tag: "v2099.1.1".into(),
+    fn newer_release(version: &str) -> crate::native_update::release::Release {
+        crate::native_update::release::Release {
+            version: version.into(),
+            tag: format!("v{version}"),
             asset_url: "https://invalid.example/mhc.tar.gz".into(),
             checksum_url: "https://invalid.example/SHA256SUMS".into(),
             signature_url: None,
             asset_name: "mhc.tar.gz".into(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_running_session_hears_of_each_new_release_once() {
+        let answers = std::cell::RefCell::new(std::collections::VecDeque::from([
+            None,
+            Some("2099.1.1"),
+            Some("2099.1.1"),
+            Some("2099.1.2"),
+        ]));
+        let rechecks = std::cell::RefCell::new(Vec::new());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch = super::watch_releases(tx, false, |recheck| {
+            rechecks.borrow_mut().push(recheck);
+            let answer = answers.borrow_mut().pop_front().flatten();
+            std::future::ready(answer.map(newer_release))
+        });
+        let listen = async {
+            let mut heard = Vec::new();
+            while heard.len() < 2 {
+                match rx.recv().await {
+                    Some(super::StartupNotice::NewVersion { release, .. }) => {
+                        heard.push(release.version);
+                    }
+                    _ => panic!("expected a new version notice"),
+                }
+            }
+            drop(rx);
+            heard
         };
+        // The watch ends by itself once the session stops listening.
+        let ((), heard) = tokio::join!(watch, listen);
+        assert_eq!(heard, ["2099.1.1", "2099.1.2"]);
+        assert_eq!(*rechecks.borrow(), [true, false, false, false]);
+    }
+
+    #[tokio::test]
+    async fn update_notice_falls_back_to_the_manual_notice() {
+        let release = newer_release("2099.1.1");
         // `autoUpdate: false`, and a test binary that is not a versioned install, both leave the
         // update to `mhc update` without trying to install.
         for auto_update in [false, true] {
-            match super::startup_update(release.clone(), auto_update).await {
-                super::StartupNotice::NewVersion {
+            match super::update_notice(release.clone(), auto_update).await {
+                Some(super::StartupNotice::NewVersion {
                     release: notified,
                     failure: None,
-                } => {
+                }) => {
                     assert_eq!(notified, release);
                 }
                 _ => panic!("expected the manual update notice (autoUpdate {auto_update})"),

@@ -41,11 +41,12 @@ impl FooterGroup {
         let mut out = Self::default();
         let mut remaining = max_width;
         for (text, color) in &self.runs {
+            let truncated = visible_width(text) > remaining;
             let kept = truncate_to_width(text, remaining, "", false);
             let kept = maho_tui::utils::strip_terminal_sequences(&kept);
             remaining = remaining.saturating_sub(visible_width(&kept));
             out = out.with(kept, *color);
-            if remaining == 0 {
+            if truncated || remaining == 0 {
                 break;
             }
         }
