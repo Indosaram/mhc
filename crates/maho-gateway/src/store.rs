@@ -1,5 +1,6 @@
 //! The on-disk store: live-session endpoint records and per-session inboxes (spec §2–§4).
 
+use maho_support::process_probe::{ProcessProbe, probe};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -220,19 +221,6 @@ pub(crate) fn json_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Whether `pid` is a running process (Linux: `/proc/<pid>`; elsewhere assumed).
-pub fn process_alive(pid: u32) -> bool {
-    if pid == std::process::id() {
-        return true;
-    }
-    let proc_root = Path::new("/proc");
-    if proc_root.join("self").exists() {
-        proc_root.join(pid.to_string()).exists()
-    } else {
-        true
-    }
-}
-
 /// Why a target did not resolve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
@@ -434,17 +422,18 @@ impl Store {
             .collect()
     }
 
-    /// Live endpoints, oldest first; records of dead processes are removed.
+    /// Live endpoints, oldest first. Only a proven exit removes a record: one whose process the
+    /// system does not tell about stays.
     pub fn live(&self) -> Vec<Endpoint> {
         let mut live: Vec<Endpoint> = self
             .endpoints()
             .into_iter()
             .filter(|endpoint| {
-                let alive = process_alive(endpoint.pid);
-                if !alive {
+                let dead = probe(endpoint.pid) == ProcessProbe::Dead;
+                if dead {
                     self.unregister(&endpoint.session_id);
                 }
-                alive
+                !dead
             })
             .collect();
         live.sort_by(|a, b| {

@@ -3,7 +3,6 @@
 use maho_ext_api::{DeliverAs, ExtensionMode, SendMessageOptions};
 use maho_gateway::cli;
 use maho_gateway::settings::Settings;
-use maho_gateway::store::process_alive;
 use maho_gateway::tools::{self, Caller};
 use maho_gateway::{
     DELIVERY_SOURCE, DELIVERY_TYPE, Delivery, Endpoint, InboxWake, Mode, Receiver, ResolveError,
@@ -32,8 +31,17 @@ fn store() -> (tempfile::TempDir, Store) {
     (dir, store)
 }
 
-/// A pid above Linux's default `pid_max`.
-const DEAD_PID: u32 = 4_000_000;
+/// The pid of a process that ended and was waited for: this test program, listing its tests.
+fn exited_pid() -> u32 {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
+        .arg("--list")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn");
+    assert!(child.wait().expect("wait").success());
+    child.id()
+}
 
 #[test]
 fn default_root_prefers_the_env_variable() {
@@ -143,15 +151,27 @@ fn invalid_ids_are_refused() {
 #[test]
 fn dead_records_are_pruned() {
     let (_dir, store) = store();
-    if !Path::new("/proc/self").exists() || process_alive(DEAD_PID) {
-        return;
-    }
-    let mut dead = endpoint("deadbeef", None, "t");
-    dead.pid = DEAD_PID;
+    let mut dead = endpoint("deadbeef", None, "1");
+    dead.pid = exited_pid();
     store.register(&dead).expect("register");
-    assert_eq!(store.endpoints().len(), 1);
-    assert!(store.live().is_empty());
-    assert!(store.endpoints().is_empty());
+    let running = endpoint("aaaa1111", None, "2");
+    store.register(&running).expect("register");
+    assert_eq!(store.endpoints().len(), 2);
+    let out = cli::run(&args(&["list"]), &store, &|_| None);
+    assert!(out.stdout.starts_with("aaaa1111\t"), "{}", out.stdout);
+    assert!(!out.stdout.contains("deadbeef"), "{}", out.stdout);
+    assert_eq!(store.endpoints(), vec![running]);
+}
+
+#[test]
+fn a_record_of_unknown_liveness_is_kept() {
+    let (_dir, store) = store();
+    let mut unknown = endpoint("aaaa1111", None, "1");
+    // Pid 0 names no single process, so no system can tell whether it ended.
+    unknown.pid = 0;
+    store.register(&unknown).expect("register");
+    assert_eq!(store.live(), vec![unknown.clone()]);
+    assert_eq!(store.endpoints(), vec![unknown]);
 }
 
 #[test]
