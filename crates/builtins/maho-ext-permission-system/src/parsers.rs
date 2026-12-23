@@ -85,8 +85,10 @@ fn uniq(values: impl IntoIterator<Item = String>) -> Vec<String> {
 /// `file://`, Unicode spaces, Windows shell drives) slips past the check (senpi#4311).
 #[derive(Clone, Copy)]
 enum TargetResolver {
-    /// The raw argument as written: tools that resolve with a plain path join (monitor, cmd.exe).
+    /// The raw argument as written: tools that resolve with a plain path join (cmd.exe).
     Raw,
+    /// monitor opens `cwd.join(expand_path(raw, cwd))`: a `..` stays for the system to apply.
+    Monitor,
     /// A bash command: on Windows Git Bash opens `/tmp/x` and `/c/x` as native paths.
     Shell,
     /// write/edit/ls/find/glob open `resolve_to_cwd(raw, cwd)`.
@@ -109,6 +111,11 @@ impl TargetResolver {
     fn resolve(self, raw: &str, cwd: &Path) -> Vec<String> {
         match self {
             Self::Raw => vec![raw.to_owned()],
+            Self::Monitor => vec![
+                cwd.join(maho_tools::path_utils::expand_path(raw, cwd))
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
             Self::Shell => vec![maho_tools::path_utils::native_shell_path(raw).into_owned()],
             Self::Tool => vec![to_cwd(raw, cwd)],
             Self::Patch => vec![
@@ -472,13 +479,13 @@ pub fn create_builtin_parser_registry_in(agent_dir: &Path, shell: ShellKind) -> 
                 let paths = vec![path.into()];
                 return with_external_directory_requests(
                     vec![PermissionRequest {
-                        executed: executed_paths(&paths, (cwd, home), TargetResolver::Raw),
+                        executed: executed_paths(&paths, (cwd, home), TargetResolver::Monitor),
                         ..request("read", paths.clone(), paths.clone())
                     }],
                     &paths,
                     (cwd, home),
                     false,
-                    TargetResolver::Raw,
+                    TargetResolver::Monitor,
                     &agent,
                 );
             }
