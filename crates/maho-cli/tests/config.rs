@@ -77,7 +77,7 @@ fn expand_tilde_path_normalizes_like_normalize_path() {
 
 /// The agent directory the binary selects with nothing but `vars` in its environment.
 fn selected_agent_dir(vars: &[(&str, &std::path::Path)]) -> std::path::PathBuf {
-    let cwd = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().expect("temp dir");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
     command
         .env_clear()
