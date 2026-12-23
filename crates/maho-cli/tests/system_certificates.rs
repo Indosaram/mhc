@@ -22,12 +22,14 @@ const SAFETY_BOUND: Duration = Duration::from_secs(60);
 
 type Ca = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
-fn private_ca() -> Ca {
+/// The name must differ between CAs of one test: a client that trusts another CA of the same name
+/// reports a bad signature instead of an unknown issuer.
+fn private_ca(name: &str) -> Ca {
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
     params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     params
         .distinguished_name
-        .push(rcgen::DnType::CommonName, "mhc fixture CA");
+        .push(rcgen::DnType::CommonName, name);
     let key = rcgen::KeyPair::generate().expect("CA key");
     rcgen::CertifiedIssuer::self_signed(params, key).expect("CA certificate")
 }
@@ -117,7 +119,7 @@ async fn run_against<T>(
 #[tokio::test]
 async fn update_lookup_accepts_a_ca_from_ssl_cert_file() {
     let fx = fixture();
-    let ca = private_ca();
+    let ca = private_ca("mhc server CA");
     let server = TlsServer::bind(&ca).await;
     let target = maho_cli::native_update::release::target().expect("native update target");
     let asset = maho_cli::native_update::release::asset_name_for_target(target)
@@ -155,8 +157,12 @@ async fn update_lookup_accepts_a_ca_from_ssl_cert_file() {
 #[tokio::test]
 async fn update_lookup_rejects_a_ca_that_is_not_trusted() {
     let fx = fixture();
-    let server = TlsServer::bind(&private_ca()).await;
-    let command = update_from(&fx, &write_pem(&fx, &private_ca()), &server.origin);
+    let server = TlsServer::bind(&private_ca("mhc server CA")).await;
+    let command = update_from(
+        &fx,
+        &write_pem(&fx, &private_ca("mhc other CA")),
+        &server.origin,
+    );
     let (output, served) = run_against(command, server.accept()).await;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -178,7 +184,7 @@ async fn update_lookup_rejects_a_ca_that_is_not_trusted() {
 #[tokio::test]
 async fn model_call_accepts_a_ca_from_ssl_cert_file() {
     let fx = fixture();
-    let ca = private_ca();
+    let ca = private_ca("mhc server CA");
     let server = TlsServer::bind(&ca).await;
     let models = json!({"providers": {"offline": {
         "api": "openai-completions",
