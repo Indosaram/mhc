@@ -168,9 +168,15 @@ async fn cmd_wrapper_connects_by_bare_name_and_shuts_down_with_its_server() {
     assert_eq!(client.server_info.read().await["name"], "cancel-fixture");
     let pids =
         maho_ext_mcp::process_tree::collect_process_tree(connection.get_root_pid().unwrap()).await;
-    assert!(pids.len() > 1);
+    // Only the server counts: Windows may keep the tree's conhost.exe a little longer.
+    let servers: Vec<u32> = maho_agent::harness::env::windows_process_probe::process_rows()
+        .into_iter()
+        .filter(|row| pids.contains(&row.pid) && row.name.eq_ignore_ascii_case("node.exe"))
+        .map(|row| row.pid)
+        .collect();
+    assert!(!servers.is_empty(), "no node.exe in {pids:?}");
     shutdown_mcp_transport(&connection).await.unwrap();
-    for pid in pids {
+    for pid in servers {
         assert!(!maho_ext_mcp::process_tree::is_process_alive(pid).await);
     }
 }
