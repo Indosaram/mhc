@@ -122,6 +122,36 @@ async fn read_line_cap_and_model_only_notice() {
         &result.content[1]
     ));
 }
+#[tokio::test]
+async fn read_decodes_cp949_and_utf16_and_tells_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_read_tool_definition(dir.path().into(), ReadToolOptions::default());
+    for (bytes, expected, note) in [
+        (
+            b"\xc7\xd1\xb1\xdb\r\nabc\r\n".as_slice(),
+            "한글\r\nabc\r\n",
+            Some("[decoded as CP949 (guessed)]"),
+        ),
+        (
+            b"\xff\xfe\x5c\xd5\n\0".as_slice(),
+            "한\n",
+            Some("[decoded as UTF-16 LE]"),
+        ),
+        (
+            b"\xfe\xff\xd5\x5c\0\n".as_slice(),
+            "한\n",
+            Some("[decoded as UTF-16 BE]"),
+        ),
+        ("한글\n".as_bytes(), "한글\n", None),
+        (b"caf\xe9\n".as_slice(), "caf\u{fffd}\n", None),
+    ] {
+        std::fs::write(dir.path().join("a"), bytes).unwrap();
+        let result = execute(&tool, json!({"path":"a"})).await.unwrap();
+        let mut content = vec![ToolContent::text(expected)];
+        content.extend(note.map(maho_tools::model_only_text::model_only_text));
+        assert_eq!(result.content, content);
+    }
+}
 fn large_json() -> String {
     serde_json::to_string_pretty(
         &(0..25)
@@ -178,6 +208,33 @@ async fn write_creates_parents_and_reports_update() {
         std::fs::read_to_string(dir.path().join("a/b")).unwrap(),
         "two\n"
     );
+}
+#[tokio::test]
+async fn write_says_when_it_replaces_a_cp949_or_utf16_file_with_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = create_write_tool_definition(dir.path().into(), WriteToolOptions::default());
+    for (before, message) in [
+        (
+            b"\xc7\xd1\xb1\xdb\n".as_slice(),
+            "Successfully wrote to a. The replaced file was CP949 (guessed); the new one is UTF-8.",
+        ),
+        (
+            b"\xff\xfe\x5c\xd5".as_slice(),
+            "Successfully wrote to a. The replaced file was UTF-16 LE; the new one is UTF-8.",
+        ),
+        (b"caf\xe9\n".as_slice(), "Successfully wrote to a"),
+        ("한글\n".as_bytes(), "Successfully wrote to a"),
+    ] {
+        std::fs::write(dir.path().join("a"), before).unwrap();
+        let result = execute(&tool, json!({"path":"a","content":"새 글\n"}))
+            .await
+            .unwrap();
+        assert_eq!(text(&result), message);
+        assert_eq!(
+            std::fs::read(dir.path().join("a")).unwrap(),
+            "새 글\n".as_bytes()
+        );
+    }
 }
 #[tokio::test]
 async fn edit_is_atomic_when_one_match_fails() {

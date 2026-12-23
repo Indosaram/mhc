@@ -5,7 +5,6 @@
 //! the extension re-exports every module under its original path.
 pub mod apply;
 pub mod errors;
-pub mod line_endings;
 pub mod params;
 pub mod parser;
 pub mod patch_diff;
@@ -19,3 +18,4 @@ pub mod streaming_render;
 pub mod text;
 pub mod types;
 pub mod workspace;
+pub use maho_tools::line_endings;

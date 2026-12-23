@@ -15,6 +15,8 @@ use crate::filesystem_policy::{
     FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
 };
 use crate::fs_error_code::tool_error_from_machine;
+use crate::model_only_text::model_only_text;
+use crate::text_encoding::{TextEncoding, decode_text};
 use crate::tool_machine::ToolMachine;
 use maho_machine_ops::{OpName, ReadRequest, StatAccess, StatRequest};
 use serde::Deserialize;
@@ -497,8 +499,11 @@ pub fn create_core_read_tool_definition(
                     });
                 }
 
-                let text_content = String::from_utf8_lossy(&buffer);
-                let shaped = shape_text_read(
+                let (text_content, encoding) = match decode_text(&buffer) {
+                    Ok(decoded) => (decoded.text, decoded.encoding),
+                    Err(_) => (String::from_utf8_lossy(&buffer), TextEncoding::Utf8),
+                };
+                let mut shaped = shape_text_read(
                     &input.path,
                     &absolute_path,
                     &text_content,
@@ -507,6 +512,12 @@ pub fn create_core_read_tool_definition(
                     folder.as_ref(),
                 )
                 .await?;
+                if encoding != TextEncoding::Utf8 {
+                    shaped.content.push(model_only_text(format!(
+                        "[decoded as {}]",
+                        encoding.detected_name()
+                    )));
+                }
                 Ok(ToolResult {
                     content: shaped.content,
                     details: shaped.details,
