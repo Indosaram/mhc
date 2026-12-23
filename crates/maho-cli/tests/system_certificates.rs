@@ -193,6 +193,9 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
         "models": [{"id": "offline", "reasoning": false, "input": ["text"], "contextWindow": 128000, "maxTokens": 4096}],
     }}});
     std::fs::write(fx.agent.join("models.json"), models.to_string()).expect("models.json");
+    // mhc retries a refused certificate for about 35 s.
+    let settings = json!({"retry": {"enabled": false}});
+    std::fs::write(fx.agent.join("settings.json"), settings.to_string()).expect("settings.json");
     let mut command = mhc_trusting(&fx, &write_pem(&fx, &ca));
     command.args([
         "-p",
@@ -204,7 +207,8 @@ async fn model_call_accepts_a_ca_from_ssl_cert_file() {
         "offline/offline",
         "hello",
     ]);
-    let (output, served) = run_against(command, async {
+    // The server goes away after one connection: a later one is refused instead of waiting for an answer.
+    let (output, served) = run_against(command, async move {
         answer_completion(&mut server.accept().await?).await
     })
     .await;

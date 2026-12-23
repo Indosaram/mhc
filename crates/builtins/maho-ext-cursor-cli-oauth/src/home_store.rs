@@ -240,7 +240,13 @@ mod tests {
             root.path(),
             &slot(),
             |context| async move {
-                std::fs::write(context.home.join(".cursor/auth.json"),json!({"accessToken":"access-token-secret","refreshToken":"rotated","apiKey":null,"bedrockCredentials":null}).to_string())?;
+                // Read before the agent writes: a removed file would be created again by that write.
+                let linked = context.home.join(".cursor/auth.json");
+                let credential: Value = serde_json::from_str(
+                    &std::fs::read_to_string(&linked).expect("the linked credential stays"),
+                )?;
+                assert_eq!(credential["refreshToken"], "refresh-token-secret");
+                std::fs::write(linked,json!({"accessToken":"access-token-secret","refreshToken":"rotated","apiKey":null,"bedrockCredentials":null}).to_string())?;
                 Ok(())
             },
             |_| {},

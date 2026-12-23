@@ -46,7 +46,6 @@ rustix = { version = "=1.1.6", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
-reqwest = { workspace = true, features = ["rustls-tls", "rustls-tls-native-roots"] }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }
 maho-ext-host = { path = "../../maho-ext-host" }
 maho-agent = { path = "../../maho-agent" }
