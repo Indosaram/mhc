@@ -15,8 +15,12 @@ use clipboard_win::{
     set_clipboard_string,
 };
 use crossterm_winapi::{ConsoleMode, Handle, HandleType};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
+/// The console had `ENABLE_VIRTUAL_TERMINAL_INPUT` off when the TUI turned it on. Only this bit is
+/// remembered: the TUI is already in raw mode by then, so the whole mode would be the raw one.
+static VT_INPUT_WAS_OFF: AtomicBool = AtomicBool::new(false);
 const BITMAP_FILE_HEADER_SIZE: usize = 14;
 const BI_BITFIELDS: u32 = 3;
 const BI_ALPHABITFIELDS: u32 = 6;
@@ -29,6 +33,19 @@ fn read_u16(data: &[u8], at: usize) -> Option<u16> {
 
 fn read_u32(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn console_input_mode() -> std::io::Result<ConsoleMode> {
+    Handle::new(HandleType::InputHandle).map(ConsoleMode::from)
+}
+
+/// The input mode to leave behind: `mode` without the VT bit when the TUI was what set it.
+fn restored_input_mode(mode: u32, vt_input_was_off: bool) -> u32 {
+    if vt_input_was_off {
+        mode & !ENABLE_VIRTUAL_TERMINAL_INPUT
+    } else {
+        mode
+    }
 }
 
 /// senpi's `dib_pixel_offset`: the pixel-array offset inside a packed DIB, or `None` when the
@@ -168,13 +185,24 @@ impl NativeClipboard for Win32PlatformHelper {
 
 impl NativePlatformHelper for Win32PlatformHelper {
     fn enable_virtual_terminal_input(&self) -> Option<bool> {
-        let enabled = Handle::new(HandleType::InputHandle)
-            .map(ConsoleMode::from)
-            .and_then(|console| {
-                let mode = console.mode()?;
-                console.set_mode(mode | ENABLE_VIRTUAL_TERMINAL_INPUT)
-            });
+        let enabled = console_input_mode().and_then(|console| {
+            let mode = console.mode()?;
+            console.set_mode(mode | ENABLE_VIRTUAL_TERMINAL_INPUT)?;
+            if mode & ENABLE_VIRTUAL_TERMINAL_INPUT == 0 {
+                VT_INPUT_WAS_OFF.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        });
         Some(enabled.is_ok())
+    }
+
+    fn restore_console_input(&self) {
+        let vt_input_was_off = VT_INPUT_WAS_OFF.swap(false, Ordering::SeqCst);
+        // Best effort: a console that is gone has no mode left to restore.
+        let _ = console_input_mode().and_then(|console| {
+            let mode = console.mode()?;
+            console.set_mode(restored_input_mode(mode, vt_input_was_off))
+        });
     }
 
     /// Enable UTF-8 output and ANSI processing, remembering the previous console state so
@@ -294,6 +322,14 @@ mod console_output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_vt_input_bit_the_tui_set_is_cleared() {
+        // Cooked input (processed, line, echo) with the bit still on after raw mode ended.
+        let mode = 0x0007 | ENABLE_VIRTUAL_TERMINAL_INPUT;
+        assert_eq!(restored_input_mode(mode, true), 0x0007);
+        assert_eq!(restored_input_mode(mode, false), mode);
+    }
 
     #[test]
     fn dib_is_wrapped_in_a_bitmap_file_header_pointing_at_the_pixels() {

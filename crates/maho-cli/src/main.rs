@@ -62,12 +62,13 @@ fn main() {
     let result = match entry {
         Ok(entry) => match entry.join() {
             Ok(result) => result,
-            // The panic hook already reported it, except a stale extension ctx, which it contains;
-            // keep the exit code a main-thread panic has.
+            // Unwinding has put the terminal back, so what the panic hook could not say there while
+            // the TUI owned it is said now; keep the exit code a main-thread panic has.
             Err(payload) => {
-                if let Some(failure) = payload.downcast_ref::<maho_ext_api::ExtensionFailure>() {
+                if let Some(text) = maho_core::output_guard::report_uncaught_panic(payload.as_ref())
+                {
                     use std::io::Write;
-                    let _ = writeln!(std::io::stderr(), "{}", failure.message);
+                    let _ = writeln!(std::io::stderr(), "{text}");
                 }
                 std::process::exit(101)
             }
