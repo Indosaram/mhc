@@ -6,6 +6,10 @@
 //! named pipe whose name includes the endpoint's secret: without a readable secret nothing proves the pipe silent and
 //! the endpoint is kept as `credential_unavailable`.
 //!
+//! An endpoint has one directory, but an earlier build named one after the spelling of the socket. Once the endpoint
+//! is recorded in the other directory, a directory without a live generation or claim is `superseded`: it goes alone,
+//! and the socket and its secret stay with the endpoint.
+//!
 //! `stale_engine` adds the one case where gc ends a RUNNING host (senpi #3268): an endpoint kept as
 //! `live_generation` or `reachable` is judged by `host_stale_engine` inside the same lock, and a stale
 //! older-engine host is stopped through `stop_host_with` and reported under `stopped`. Its directory is
@@ -225,22 +229,23 @@ pub async fn gc_endpoint(
     stale_engine: Option<&StaleEngineRequest>,
 ) -> std::io::Result<Judged> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
-    let retries = crate::ownership_safe_lock::LockRetries {
-        retries: u32::try_from(GC_LOCK_WAIT_MS / 100).unwrap_or(20),
-        ..Default::default()
-    };
     let Ok(mut lock) =
-        crate::ownership_safe_lock::acquire_ownership_safe_lock(&paths.lock_file, retries).await
+        crate::host_ensure_lock::lock_host_directory(socket, &paths, GC_LOCK_WAIT_MS).await
     else {
         return Ok(Judged::Kept("locked"));
     };
     let judged = judge_and_remove(socket, dir, &paths, stale_engine).await;
+    // `daemon.lock` lies in the directory, so there it is given back first; the shared lock is still held, so only an
+    // earlier build can take the directory in between.
+    #[cfg(windows)]
+    if matches!(judged, Ok(Judged::Removed { .. })) {
+        let _ = lock.release_daemon();
+        if !remove_released_directory(&paths)? {
+            return Ok(Judged::Kept("locked"));
+        }
+    }
     // A removal deletes the directory holding the lock file; a release failure matters only when the endpoint stays.
     let released = lock.release();
-    #[cfg(windows)]
-    if matches!(judged, Ok(Judged::Removed { .. })) && !remove_released_directory(&paths)? {
-        return Ok(Judged::Kept("locked"));
-    }
     match (&judged, released) {
         (Ok(Judged::Removed { .. }), _) => judged,
         (_, Err(error)) => Err(std::io::Error::other(error)),
@@ -252,18 +257,31 @@ enum EndpointEvidence {
     InUse(&'static str),
     Silent(&'static str),
 }
+/// The part of the evidence that lies in the directory itself.
+fn directory_in_use(paths: &crate::host_daemon_paths::HostDaemonPaths) -> Option<&'static str> {
+    if any_generation_live(paths) {
+        return Some("live_generation");
+    }
+    crate::host_reservations::read_session_path_claims(&paths.reservations_dir)
+        .iter()
+        .any(|claim| crate::host_reservations::claim_owner_is_live(&claim.owner))
+        .then_some("live_claim")
+}
+/// Whether the endpoint is recorded in another directory now, so that this one is only a leftover of it.
+fn is_superseded(socket: &str, paths: &crate::host_daemon_paths::HostDaemonPaths) -> bool {
+    // `<agent dir>/rpc-host-daemon/<name>`.
+    let Some(agent_dir) = paths.flat_dir.parent() else {
+        return false;
+    };
+    let current = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
+    current.dir != paths.dir && current.endpoint_file.exists()
+}
 async fn endpoint_in_use(
     socket: &str,
     paths: &crate::host_daemon_paths::HostDaemonPaths,
 ) -> EndpointEvidence {
-    if any_generation_live(paths) {
-        return EndpointEvidence::InUse("live_generation");
-    }
-    if crate::host_reservations::read_session_path_claims(&paths.reservations_dir)
-        .iter()
-        .any(|claim| crate::host_reservations::claim_owner_is_live(&claim.owner))
-    {
-        return EndpointEvidence::InUse("live_claim");
+    if let Some(in_use) = directory_in_use(paths) {
+        return EndpointEvidence::InUse(in_use);
     }
     let silence = match socket_silence(socket).await {
         Ok(silence) => silence,
@@ -291,6 +309,13 @@ async fn judge_and_remove(
     paths: &crate::host_daemon_paths::HostDaemonPaths,
     stale_engine: Option<&StaleEngineRequest>,
 ) -> std::io::Result<Judged> {
+    if is_superseded(socket, paths) && directory_in_use(paths).is_none() {
+        remove_endpoint_directory(dir)?;
+        return Ok(Judged::Removed {
+            reason: "superseded",
+            skipped: Vec::new(),
+        });
+    }
     match endpoint_in_use(socket, paths).await {
         EndpointEvidence::InUse(in_use) => match stale_engine {
             Some(request) if in_use != "live_claim" && in_use != "credential_unavailable" => {
@@ -476,11 +501,20 @@ fn remove_endpoint(socket: &str, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
         }
     }
     remove_if_present(Path::new(socket))?;
-    #[cfg(unix)]
-    std::fs::remove_dir_all(dir)?;
+    remove_endpoint_directory(dir)?;
+    // The secret goes last: a directory that still names the socket without its secret would be kept as
+    // `credential_unavailable` forever, while a secret left behind is reused by the next host.
     #[cfg(windows)]
-    clear_endpoint_directory(socket, dir)?;
+    {
+        let secret =
+            crate::socket_transport::socket_secret_path(socket).map_err(std::io::Error::other)?;
+        remove_if_present(Path::new(&secret))?;
+    }
     Ok(skipped)
+}
+#[cfg(unix)]
+fn remove_endpoint_directory(dir: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(dir)
 }
 fn remove_if_present(file: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(file) {
@@ -489,11 +523,10 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
     }
 }
 /// Windows does not delete the lock file while this run holds it open, so the lock file and the directory go after the
-/// release ([`remove_released_directory`]). The state goes first: until the secret and the record naming the socket are
-/// gone, a removal that failed part-way is finished by a later run. The secret goes under the lock, because an ensure
-/// that takes the endpoint next reuses the one it finds.
+/// release ([`remove_released_directory`]). The state goes first: until the record naming the socket is gone, a removal
+/// that failed part-way is finished by a later run.
 #[cfg(windows)]
-fn clear_endpoint_directory(socket: &str, dir: &Path) -> std::io::Result<()> {
+fn remove_endpoint_directory(dir: &Path) -> std::io::Result<()> {
     let paths = crate::host_daemon_paths::host_daemon_directory_paths(dir);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -507,12 +540,9 @@ fn clear_endpoint_directory(socket: &str, dir: &Path) -> std::io::Result<()> {
             std::fs::remove_file(path)?;
         }
     }
-    let secret =
-        crate::socket_transport::socket_secret_path(socket).map_err(std::io::Error::other)?;
-    remove_if_present(Path::new(&secret))?;
     remove_if_present(&paths.endpoint_file)
 }
-/// Removes the lock file and the directory [`clear_endpoint_directory`] emptied. `false` when another process took the
+/// Removes the lock file and the directory [`remove_endpoint_directory`] emptied. `false` when another process took the
 /// endpoint since the release: it has the lock file open, or already wrote its own state. Nothing of it is removed.
 #[cfg(windows)]
 fn remove_released_directory(
@@ -619,13 +649,29 @@ mod tests {
         assert_eq!(result.kept[0].reason, "credential_unavailable");
         assert!(paths.endpoint_file.exists());
     }
+    /// A removal that stops at the secret has already taken every record of the endpoint, so nothing is left that a
+    /// later run would keep as `credential_unavailable`; the socket's next host starts over.
+    #[cfg(windows)]
+    #[test]
+    fn the_record_goes_before_the_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
+        let paths = endpoint(temp.path(), &socket);
+        std::fs::write(&paths.settings_file, "{}").unwrap();
+        let secret = crate::socket_transport::socket_secret_path(&socket).unwrap();
+        // A directory in the secret's place cannot be removed as a file.
+        std::fs::create_dir(&secret).unwrap();
+        assert!(remove_endpoint(&socket, &paths.dir).is_err());
+        assert!(!paths.endpoint_file.exists() && !paths.settings_file.exists());
+        assert_eq!(list_host_endpoints(temp.path())[0].socket, None);
+    }
     #[cfg(windows)]
     #[tokio::test]
     async fn a_directory_taken_after_the_release_is_left_to_its_new_owner() {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("h.sock").to_string_lossy().into_owned();
         let paths = endpoint(temp.path(), &socket);
-        clear_endpoint_directory(&socket, &paths.dir).unwrap();
+        remove_endpoint_directory(&paths.dir).unwrap();
         let mut lock = crate::ownership_safe_lock::acquire_ownership_safe_lock(
             &paths.lock_file,
             Default::default(),
@@ -691,6 +737,40 @@ mod tests {
             "{reasons:?}"
         );
         assert!(unnamed.exists() && paths.dir.exists());
+    }
+    /// The directory an earlier build named by the spelling goes alone; the live host of the same socket keeps its
+    /// directory and its socket.
+    #[tokio::test]
+    async fn a_superseded_directory_is_removed_without_touching_the_live_endpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        let spelled = format!("{}/./h.sock", temp.path().display());
+        let paths = endpoint(temp.path(), &spelled);
+        let generation = crate::host_daemon_paths::generation_paths(&paths, "g");
+        crate::host_daemon_paths::create_generation_directory(&generation).unwrap();
+        std::fs::write(
+            &generation.pid_file,
+            serde_json::json!({"pid":std::process::id(),"processStartTime":null}).to_string(),
+        )
+        .unwrap();
+        let socket = temp.path().join("h.sock");
+        std::fs::write(&socket, "stands for the live socket").unwrap();
+        let earlier = paths
+            .flat_dir
+            .join(crate::host_endpoint_names::directory_name_of(&spelled));
+        std::fs::create_dir_all(earlier.join("generations")).unwrap();
+        std::fs::write(
+            earlier.join("endpoint.json"),
+            serde_json::json!({"socket":spelled}).to_string(),
+        )
+        .unwrap();
+        let result = gc_host_endpoints(temp.path(), &HostGcOptions::default()).await;
+        assert_eq!(result.removed.len(), 1, "{result:?}");
+        assert_eq!(result.removed[0].dir, earlier);
+        assert_eq!(result.removed[0].reason, "superseded");
+        assert_eq!(result.kept.len(), 1);
+        assert_eq!(result.kept[0].reason, "live_generation");
+        assert!(!earlier.exists());
+        assert!(paths.endpoint_file.exists() && socket.exists());
     }
     #[tokio::test]
     async fn kinds_narrow_a_run_and_other_endpoints_are_not_judged() {

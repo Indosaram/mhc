@@ -3,8 +3,7 @@
 //! Reading only: nothing here writes, unlinks or signals.
 use crate::{
     host_daemon_paths::{
-        HOST_DAEMON_LAYOUT, HostDaemonPaths, daemon_directory_name, generation_paths,
-        host_daemon_directory_paths,
+        HOST_DAEMON_LAYOUT, HostDaemonPaths, generation_paths, host_daemon_directory_paths,
     },
     host_daemon_state::{parse_json, read_file_or_undefined},
 };
@@ -101,7 +100,7 @@ fn directory_name(dir: &Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
-/// The record's socket, accepted only when it hashes to the directory it was found in.
+/// The record's socket, accepted only when it names the directory it was found in.
 fn record_naming(
     file: &Path,
     dir: &Path,
@@ -112,7 +111,12 @@ fn record_naming(
         .as_str()
         .filter(|socket| !socket.is_empty())?
         .to_owned();
-    (daemon_directory_name(&socket) == directory_name(dir)).then_some((socket, record))
+    crate::host_endpoint_names::socket_names_directory(
+        &socket,
+        &directory_name(dir),
+        crate::host_endpoint_names::platform(),
+    )
+    .then_some((socket, record))
 }
 fn layout_is_current(flat_dir: &Path) -> bool {
     parse_json(

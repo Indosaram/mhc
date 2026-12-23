@@ -7052,20 +7052,24 @@ async fn run_socket_host(
     #[cfg(unix)]
     let secret: Option<std::sync::Arc<Vec<u8>>> = None;
     // On Windows the secret handshake is the only boundary: the supervisor hands the child its internal secret
-    // file; a bare host derives one beside its logical path (senpi `ensureSocketSecret`).
+    // file; a bare host derives one beside its logical path (senpi `ensureSocketSecret`) and holds the endpoint's lock
+    // until it listens, so that no gc deletes that secret in between. A supervised host's ensure holds the lock.
     #[cfg(windows)]
-    let secret: Option<std::sync::Arc<Vec<u8>>> = {
-        let secret_file = match std::env::var(crate::socket_transport::SOCKET_SECRET_FILE_ENV) {
-            Ok(file) if !file.is_empty() => file,
+    let (secret, bare_endpoint_lock) =
+        match std::env::var(crate::socket_transport::SOCKET_SECRET_FILE_ENV) {
+            Ok(file) if !file.is_empty() => (
+                crate::socket_transport::ensure_socket_secret(std::path::Path::new(&file))?
+                    .to_vec(),
+                None,
+            ),
             _ => {
-                crate::socket_transport::socket_secret_path(&path).map_err(std::io::Error::other)?
+                let (secret, lock) =
+                    crate::host_bare_endpoint_registration::claim_bare_socket_secret(&path).await?;
+                (secret, Some(lock))
             }
         };
-        Some(std::sync::Arc::new(
-            crate::socket_transport::ensure_socket_secret(std::path::Path::new(&secret_file))?
-                .to_vec(),
-        ))
-    };
+    #[cfg(windows)]
+    let secret = Some(std::sync::Arc::new(secret));
     #[cfg(windows)]
     let pipe_address = is_pipe_address(&path);
     #[cfg(unix)]
@@ -7252,6 +7256,8 @@ async fn run_socket_host(
         crate::host_startup_wire::StartupMilestone::HostRuntime,
     );
     let mut listener = HostListener::bind(&path, secret.as_deref().map(Vec::as_slice))?;
+    #[cfg(windows)]
+    drop(bare_endpoint_lock);
     let bound = crate::socket_ownership::stat_socket_identity(std::path::Path::new(&path))?;
     // A key record that cannot be published safely ends this host: held connections are refused, never served
     // keyless (senpi `transport.publish(() => shutdown(1))`).

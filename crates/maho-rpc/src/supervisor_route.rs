@@ -18,10 +18,9 @@ pub async fn dispatch_internal_supervisor(args: &[String]) -> bool {
     let Some(launch) = crate::host_lifecycle::parse_supervisor_args(payload) else {
         return false;
     };
-    if crate::host_lifecycle::run_host_supervisor(launch)
-        .await
-        .is_err()
-    {
+    if let Err(cause) = crate::host_lifecycle::run_host_supervisor(launch).await {
+        // The launcher sends this to the endpoint's `stderr.log` and names that file in its own error.
+        eprintln!("mhc host supervisor: {cause}");
         std::process::exit(2);
     }
     true

@@ -264,12 +264,14 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
         .agent_dir
         .clone()
         .unwrap_or_else(maho_core::config::get_agent_dir);
-    let paths = crate::host_daemon_paths::create_host_daemon_paths(
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let paths = crate::host_daemon_paths::told_host_daemon_paths(
         &launch.socket,
         std::path::Path::new(&agent_dir),
+        env.get(crate::host_daemon_paths::HOST_DAEMON_DIR_ENV)
+            .map(String::as_str),
     );
     crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let env: HashMap<String, String> = std::env::vars().collect();
     let instance_id = env
         .get(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
         .filter(|value| !value.trim().is_empty())

@@ -73,7 +73,10 @@ async fn early_spawn_failure_reaps_child_and_removes_its_registration() {
         },
     )
     .await;
-    assert!(result.is_err());
+    let error = result.err().unwrap().to_string();
+    let log = prepared.paths.stderr_log.to_string_lossy().into_owned();
+    assert!(error.starts_with("RPC socket host exited before ready"));
+    assert!(error.ends_with(&format!("; see {log}")), "{error}");
     assert!(!prepared.paths.pointer_file.exists());
     assert!(
         !prepared

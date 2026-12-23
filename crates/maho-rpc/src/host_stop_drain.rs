@@ -109,10 +109,7 @@ fn proven_legacy_identity(paths: &HostDaemonPaths, socket: &str) -> Option<(u32,
     let same_endpoint = record
         .get("socket")
         .and_then(Value::as_str)
-        .is_some_and(|recorded| {
-            crate::host_ensure::normalize_socket_path(recorded)
-                == crate::host_ensure::normalize_socket_path(socket)
-        });
+        .is_some_and(|recorded| crate::host_endpoint_names::records_endpoint(recorded, socket));
     (same_endpoint && read_process_start_time(pid).as_deref() == Some(recorded))
         .then(|| (pid, recorded.to_owned()))
 }

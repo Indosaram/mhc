@@ -3,7 +3,7 @@
 //! to drop the connection's attachments before closing. Callers tell a refusal, a caller error and a broken
 //! transport apart by exit code and `reason`, never by scraping prose.
 use crate::host_endpoints::{EndpointKind, endpoint_kind_of_socket};
-use crate::host_ensure::{EnsureHostError, EnsureHostOptions, EnsuredHostInfo, HostUpgradePolicy};
+use crate::host_ensure::{EnsureHostOptions, EnsuredHostInfo, HostUpgradePolicy};
 use crate::host_launch_spec::ResolvedHostLaunchSpec;
 use crate::host_runner::{
     HOST_EXIT_ERROR, HOST_EXIT_OK, HOST_EXIT_REFUSED, HOST_EXIT_USAGE, HostOutcome, HostTarget,
@@ -221,18 +221,20 @@ async fn ensure_for_open(
     .await;
     let ensured = match ensured {
         Ok(ensured) => ensured,
-        Err(EnsureHostError::Refused(reason)) => {
+        Err(error) => {
+            let Some(reason) = error.refusal_reason() else {
+                return Err(host_error(&error.to_string(), socket));
+            };
             return Err(refusal(
                 false,
                 None,
                 body(vec![
                     ("reason", reason.into()),
                     ("socket", socket.as_str().into()),
-                    ("detail", format!("host ensure refused: {reason}").into()),
+                    ("detail", error.to_string().into()),
                 ]),
             ));
         }
-        Err(EnsureHostError::Io(error)) => return Err(host_error(&error.to_string(), socket)),
     };
     if !ensured.reused {
         let keys = crate::host_daemon_env::daemon_env_keys(&process_env(), &spec.env, platform());

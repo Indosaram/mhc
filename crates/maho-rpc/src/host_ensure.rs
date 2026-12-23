@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 pub struct LockedHostEnsure {
     pub paths: crate::host_daemon_paths::HostDaemonPaths,
-    pub lock: crate::ownership_safe_lock::OwnershipSafeLock,
+    pub lock: crate::host_ensure_lock::HostEndpointLock,
     pub registration: Option<crate::host_daemon_registration::RegisteredHost>,
     pub protocol: Option<crate::host_protocol_info::HostProtocolInfo>,
     pub decision: crate::host_decision::HostDecision,
@@ -76,21 +76,15 @@ pub async fn ensure_prepared_host(
     let attached_pid = prepared
         .registration
         .as_ref()
-        .filter(|owner| {
-            owner
-                .socket
-                .as_deref()
-                .is_none_or(|registered| registered == socket)
-        })
+        .filter(|owner| owner.is_for(socket))
         .map_or(0, |owner| owner.pid);
     // senpi `ensureHostLocked`: a registered supervisor that is gone while its host child still runs is a
     // generation nothing may replace (IS-5).
-    if let Some(registered) = prepared.registration.as_ref().filter(|owner| {
-        owner
-            .socket
-            .as_deref()
-            .is_none_or(|registered| registered == socket)
-    }) && !crate::host_reservations::process_is_live(registered.pid)
+    if let Some(registered) = prepared
+        .registration
+        .as_ref()
+        .filter(|owner| owner.is_for(socket))
+        && !crate::host_reservations::process_is_live(registered.pid)
         && crate::host_stalled_evidence::host_child_alive(
             &crate::host_daemon_paths::generation_paths(&prepared.paths, &registered.instance_id),
             |line| eprintln!("{line}"),
@@ -197,12 +191,11 @@ pub async fn ensure_prepared_host(
         if crate::host_ensure_liveness::unregistered_endpoint_held(socket).await {
             return Ok(EnsuredHost::Refused("endpoint_occupied"));
         }
-        if prepared.registration.as_ref().is_some_and(|owner| {
-            owner
-                .socket
-                .as_deref()
-                .is_none_or(|registered| registered == socket)
-        }) {
+        if prepared
+            .registration
+            .as_ref()
+            .is_some_and(|owner| owner.is_for(socket))
+        {
             crate::host_daemon_registration::clear_host_registration(&prepared.paths)?;
         }
     }
@@ -293,6 +286,28 @@ pub async fn stop_managed_host(
         "stopping managed hosts is unsupported on this platform",
     ))
 }
+/// Gives a started host a life of its own, so that closing the terminal of the CLI that started it does not end it:
+/// a session without a controlling terminal, or no console on Windows. A new session is also a new process group.
+#[cfg_attr(unix, allow(unsafe_code))]
+pub(crate) fn detach_from_terminal(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: the hook runs in the child between fork and exec. setsid(2) is async-signal-safe, and the hook
+    // allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    #[cfg(windows)]
+    command.creation_flags(DETACHED_HOST_FLAGS);
+    #[cfg(not(any(unix, windows)))]
+    let _ = command;
+}
+/// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`: closing a console ends every process attached to it.
+#[cfg(any(windows, test))]
+const DETACHED_HOST_FLAGS: u32 = 0x0000_0008 | 0x0000_0200;
 pub fn start_host(
     prepared: &LockedHostEnsure,
     socket: &str,
@@ -305,7 +320,7 @@ pub fn start_host(
     async move {
         let socket = socket.as_str();
         let HostStartOptions {
-            env,
+            mut env,
             settings,
             launch_profile_id,
             timeout,
@@ -315,6 +330,11 @@ pub fn start_host(
         let lifetime_owner = owner
             .then(crate::host_lifecycle_activity::caller_host_owner)
             .transpose()?;
+        // The supervisor works in the directory this lock chose, whatever the caller expected.
+        env.insert(
+            crate::host_daemon_paths::HOST_DAEMON_DIR_ENV.into(),
+            paths.dir.to_string_lossy().into_owned(),
+        );
         crate::host_daemon_state::write_host_settings(&paths, &settings)
             .map_err(|error| error.source)?;
         crate::host_lifecycle_activity::write_host_owner(
@@ -359,8 +379,7 @@ pub fn start_host(
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(stderr);
-            #[cfg(unix)]
-            command.process_group(0);
+            detach_from_terminal(command);
         };
         #[cfg(unix)]
         let (mut child, presenter_enrollment) =
@@ -404,14 +423,18 @@ pub fn start_host(
             loop {
                 if let Some(status) = child.try_wait()? {
                     return Err(std::io::Error::other(format!(
-                        "RPC socket host exited before ready ({status})"
+                        "RPC socket host exited before ready ({status}); see {}",
+                        paths.stderr_log.display()
                     )));
                 }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "RPC socket host did not become ready",
+                        format!(
+                            "RPC socket host did not become ready; see {}",
+                            paths.stderr_log.display()
+                        ),
                     ));
                 }
                 let probe_ms = remaining.as_millis().min(1000) as u64;
@@ -467,12 +490,7 @@ fn prepared_owner_dir(
     let registered = prepared
         .registration
         .as_ref()
-        .filter(|owner| {
-            owner
-                .socket
-                .as_deref()
-                .is_none_or(|registered| registered == socket)
-        })
+        .filter(|owner| owner.is_for(socket))
         .filter(|owner| {
             prepared
                 .protocol
@@ -510,25 +528,10 @@ pub fn start_refusal(
             }
         }
         let legacy = crate::host_daemon_state::read_file_or_undefined(&paths.legacy_pid_file)?;
-        if let Some(legacy) = crate::host_daemon_state::parse_json(legacy.as_deref())
-            && let Some(pid) = legacy
-                .get("pid")
-                .and_then(serde_json::Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-        {
-            let recorded = legacy
-                .get("processStartTime")
-                .and_then(serde_json::Value::as_str);
-            if crate::host_reservations::process_is_live(pid)
-                && recorded.is_none_or(|recorded| {
-                    crate::host_reservations::read_process_start_time(pid).as_deref()
-                        == Some(recorded)
-                })
-            {
-                return Ok(Some("legacy_host"));
-            }
-        }
-        Ok(None)
+        Ok(crate::host_daemon_state::parse_json(legacy.as_deref())
+            .as_ref()
+            .is_some_and(crate::host_daemon_registration::legacy_record_is_live)
+            .then_some("legacy_host"))
     }
 }
 pub use crate::host_holder::HostHolder;
@@ -571,13 +574,28 @@ pub fn read_host_holder(
 }
 /// I1 for a record another process wrote: while something still accepts at the public path, the generation it
 /// names may own the endpoint, so the ensure refuses `foreign_writer` - and the refusal names that generation, so
-/// a client can say WHO is in the way. An endpoint nothing accepts at is left to the caller's stranded start.
+/// a client can say WHO is in the way. An endpoint nothing accepts at is left to the caller's stranded start. A named
+/// pipe has no entry whose absence proves that, so there a proven registration is always refused.
 pub async fn refuse_if_foreign_held(
     paths: &crate::host_daemon_paths::HostDaemonPaths,
     registered: &crate::host_daemon_registration::RegisteredHost,
     socket: &str,
 ) -> Result<(), ForeignWriterRefusal> {
-    if !public_endpoint_accepts(socket).await {
+    refuse_if_foreign_held_on(
+        paths,
+        registered,
+        socket,
+        crate::host_endpoint_names::platform(),
+    )
+    .await
+}
+async fn refuse_if_foreign_held_on(
+    paths: &crate::host_daemon_paths::HostDaemonPaths,
+    registered: &crate::host_daemon_registration::RegisteredHost,
+    socket: &str,
+    platform: &str,
+) -> Result<(), ForeignWriterRefusal> {
+    if !public_endpoint_accepts_on(socket, platform).await {
         return Ok(());
     }
     Err(ForeignWriterRefusal {
@@ -592,30 +610,13 @@ pub async fn prepare_ensure_host(
     policy: crate::host_decision::HostDecisionPolicy,
 ) -> Result<LockedHostEnsure, crate::ownership_safe_lock::LockError> {
     let socket = normalize_socket_path(socket);
-    let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
-    crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
     crate::host_bind_alias_reaper::reap_orphaned_bind_aliases();
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let lock_wait = crate::host_startup_policy::startup_envelope(Some(
-        crate::host_stalled_evidence::child_stalled_stop_max_ms(&env),
-    ))
-    .lock_wait;
-    let retries = crate::ownership_safe_lock::LockRetries {
-        retries: (lock_wait / 100).max(1) as u32,
-        min_timeout: std::time::Duration::from_millis(20),
-        max_timeout: std::time::Duration::from_millis(100),
-    };
-    let lock = crate::ownership_safe_lock::acquire_ownership_safe_lock(&paths.lock_file, retries)
-        .await
-        .map_err(|error| match error {
-            crate::ownership_safe_lock::LockError::Sqlite(_) => {
-                crate::ownership_safe_lock::LockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    crate::host_startup_policy::ensure_lock_wait_detail(lock_wait),
-                ))
-            }
-            other => other,
-        })?;
+    let (paths, lock) = crate::host_ensure_lock::lock_host_endpoint(
+        socket,
+        agent_dir,
+        crate::host_ensure_lock::host_lock_wait_ms(),
+    )
+    .await?;
     let policy = if policy == crate::host_decision::HostDecisionPolicy::Upgrade {
         policy
     } else {
@@ -646,12 +647,9 @@ async fn discover_host(
     crate::host_decision::HostDecision,
 )> {
     let registration = crate::host_daemon_registration::read_host_registration(paths)?;
-    let registered_here = registration.as_ref().filter(|registered| {
-        registered
-            .socket
-            .as_deref()
-            .is_none_or(|registered| registered == socket)
-    });
+    let registered_here = registration
+        .as_ref()
+        .filter(|registered| registered.is_for(socket));
     client.started_by_us = registered_here.is_some_and(|registered| {
         crate::host_daemon_registration::written_by_this_process(registered.writer.as_ref())
     });
@@ -702,12 +700,10 @@ fn stopping_generation_target(
     crate::host_daemon_paths::HostGenerationPaths,
 )> {
     // senpi `registeredHere`: the record about this endpoint, live or not - the wait is for it to be gone.
-    let registered = prepared.registration.as_ref().filter(|registered| {
-        registered
-            .socket
-            .as_deref()
-            .is_none_or(|recorded| recorded == socket)
-    })?;
+    let registered = prepared
+        .registration
+        .as_ref()
+        .filter(|registered| registered.is_for(socket))?;
     if prepared
         .protocol
         .as_ref()
@@ -728,7 +724,11 @@ pub fn normalize_socket_path(value: &str) -> &str {
     value.strip_prefix("unix://").unwrap_or(value)
 }
 pub async fn public_endpoint_accepts(socket: &str) -> bool {
-    if socket.starts_with('\0') {
+    public_endpoint_accepts_on(socket, crate::host_endpoint_names::platform()).await
+}
+/// A named pipe and an abstract socket have no file whose absence proves that nobody listens, so both count as held.
+async fn public_endpoint_accepts_on(socket: &str, platform: &str) -> bool {
+    if platform == "win32" || socket.starts_with('\0') {
         return true;
     }
     match crate::socket_ownership::stat_socket_identity(std::path::Path::new(socket)) {
@@ -757,8 +757,21 @@ pub use crate::host_ensure_types::{EnsureHostOptions, EnsuredHostInfo, HostUpgra
 pub enum EnsureHostError {
     #[error("host ensure refused: {0}")]
     Refused(&'static str),
+    /// A host was started and never became ready; its supervisor wrote the cause to `log`.
+    #[error("host ensure refused: host_unavailable; see {}", log.display())]
+    Unavailable { log: std::path::PathBuf },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+impl EnsureHostError {
+    /// The machine-readable reason of a refusal; `None` for an IO error.
+    pub fn refusal_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Refused(reason) => Some(*reason),
+            Self::Unavailable { .. } => Some("host_unavailable"),
+            Self::Io(_) => None,
+        }
+    }
 }
 /** The supervisor argv an ensure hands its spawned host, matching `parse_supervisor_args`. */
 pub fn ensure_supervisor_args(socket: &str, agent_dir: &str, host_args: &[String]) -> Vec<String> {
@@ -806,7 +819,6 @@ async fn ensure_host_in_key_root(
         .agent_dir
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(maho_core::config::get_agent_dir()));
-    let daemon_dir = crate::host_daemon_paths::create_host_daemon_paths(&socket, &agent_dir).dir;
     let instance_id = crate::protocol_identity::resolve_instance_id(
         std::env::var(crate::protocol_identity::HOST_INSTANCE_ID_ENV)
             .ok()
@@ -846,6 +858,8 @@ async fn ensure_host_in_key_root(
         .await
         .map_err(|error| EnsureHostError::Io(std::io::Error::other(error.to_string())))?;
     prepared.stopping_timeout_ms = options.stopping_timeout_ms;
+    let daemon_dir = prepared.paths.dir.clone();
+    let log = prepared.paths.stderr_log.clone();
     let supervisor_args =
         ensure_supervisor_args(&socket, &agent_dir.to_string_lossy(), &options.host_args);
     let launch = crate::host_launch::default_host_launch(&supervisor_args)?;
@@ -903,7 +917,7 @@ async fn ensure_host_in_key_root(
             // IO error. Any other failure - a missing launch binary, a permission or address conflict -
             // stays an IO error so a real resource problem is never masked as a refusal.
             Err(error) if is_host_start_failure(&error) => {
-                return Err(EnsureHostError::Refused("host_unavailable"));
+                return Err(EnsureHostError::Unavailable { log });
             }
             Err(error) => return Err(EnsureHostError::Io(error)),
         };
@@ -994,14 +1008,11 @@ mod tests {
         registered_instance: &str,
         stopping_instance: &str,
     ) -> LockedHostEnsure {
-        let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, temp);
-        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
-        let lock = crate::ownership_safe_lock::acquire_ownership_safe_lock(
-            &temp.join(format!("{registered_instance}-{stopping_instance}.lock")),
-            Default::default(),
-        )
-        .await
-        .unwrap();
+        let (paths, mut lock) = crate::host_ensure_lock::lock_host_endpoint(socket, temp, 0)
+            .await
+            .expect("endpoint lock");
+        // The tests prepare several ensures of one endpoint side by side.
+        lock.release().expect("release");
         LockedHostEnsure {
             paths,
             lock,
@@ -1063,7 +1074,96 @@ mod tests {
             ..Default::default()
         })
         .await;
-        assert!(outcome.is_ok() || matches!(outcome, Err(EnsureHostError::Refused(_))));
+        assert!(outcome.is_ok() || outcome.is_err_and(|error| error.refusal_reason().is_some()));
+    }
+    #[test]
+    fn an_unavailable_host_keeps_its_reason_and_names_the_log() {
+        let log = std::path::PathBuf::from("stderr.log");
+        let error = EnsureHostError::Unavailable { log };
+        assert_eq!(error.refusal_reason(), Some("host_unavailable"));
+        assert!(
+            error
+                .to_string()
+                .ends_with("host_unavailable; see stderr.log")
+        );
+        assert_eq!(
+            EnsureHostError::Io(std::io::Error::other("x")).refusal_reason(),
+            None
+        );
+    }
+    #[test]
+    fn a_detached_host_has_no_console_and_its_own_group() {
+        const DETACHED_PROCESS: u32 = 0x8;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
+        assert_eq!(
+            DETACHED_HOST_FLAGS,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        );
+    }
+    /// A session of its own has no controlling terminal, so the hang-up of the starting terminal never reaches it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_detached_host_leads_its_own_session() {
+        let mut command = tokio::process::Command::new("cat");
+        // `cat` runs until its input closes.
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true);
+        detach_from_terminal(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = rustix::process::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap());
+        let session = rustix::process::getsid(pid).unwrap();
+        assert_eq!(Some(session), pid);
+        assert_ne!(session, rustix::process::getsid(None).unwrap());
+        child.kill().await.unwrap();
+    }
+    /// M-31: on Windows an endpoint that does not answer proves nothing, so a host another process registered is
+    /// left alone with its records.
+    #[tokio::test]
+    async fn a_registered_host_of_another_writer_is_never_replaced_over_a_silent_pipe() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("silent.sock");
+        let socket = socket.to_string_lossy().into_owned();
+        let paths = crate::host_daemon_paths::create_host_daemon_paths(&socket, temp.path());
+        crate::host_daemon_paths::create_daemon_directories(&paths).unwrap();
+        let pid = std::process::id();
+        crate::host_daemon_registration::write_host_registration(
+            &paths,
+            &crate::host_daemon_registration::HostRegistration {
+                pid,
+                process_start_time: crate::host_reservations::read_process_start_time(pid),
+                socket: socket.clone(),
+                instance_id: "live".into(),
+                generation: 1.,
+                launch_profile_id: String::new(),
+                build: None,
+            },
+        )
+        .unwrap();
+        let mut registered = crate::host_daemon_registration::read_host_registration(&paths)
+            .unwrap()
+            .unwrap();
+        registered.writer = Some(serde_json::json!({"pid":pid,"startTime":"another process"}));
+        assert!(
+            crate::host_daemon_registration::proven_owner(Some(&registered), &socket).is_some()
+        );
+        let refusal = refuse_if_foreign_held_on(&paths, &registered, &socket, "win32")
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.holder.instance_id, "live");
+        assert!(paths.endpoint_file.exists() && paths.pointer_file.exists());
+        assert!(
+            crate::host_daemon_paths::generation_paths(&paths, "live")
+                .pid_file
+                .exists()
+        );
+        // POSIX still proves an absent entry silent.
+        assert_eq!(
+            refuse_if_foreign_held_on(&paths, &registered, &socket, "linux").await,
+            Ok(())
+        );
+        assert!(public_endpoint_accepts_on("\0abstract", "linux").await);
     }
     // senpi host-ensure.ts: the gc pass is scheduled after an ensure returned its host, never after a failure.
     // A current-thread runtime cannot run a scheduled pass before the check, so a scheduled one is still pending.

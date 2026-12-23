@@ -80,22 +80,13 @@ pub async fn handoff_host_with_engine(
     engine: HandoffEngineOptions,
 ) -> std::io::Result<Result<crate::host_successor::RunningSuccessor, HandoffRefusal>> {
     let socket = crate::host_ensure::normalize_socket_path(socket);
-    let paths = crate::host_daemon_paths::create_host_daemon_paths(socket, agent_dir);
-    crate::host_daemon_paths::create_daemon_directories(&paths).map_err(|error| error.source)?;
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let lock_wait = crate::host_startup_policy::startup_envelope(Some(
-        crate::host_stalled_evidence::child_stalled_stop_max_ms(&env),
-    ))
-    .lock_wait;
-    let retries = crate::ownership_safe_lock::LockRetries {
-        retries: (lock_wait / 100).max(1) as u32,
-        min_timeout: std::time::Duration::from_millis(20),
-        max_timeout: std::time::Duration::from_millis(100),
-    };
-    let mut lock =
-        crate::ownership_safe_lock::acquire_ownership_safe_lock(&paths.lock_file, retries)
-            .await
-            .map_err(std::io::Error::other)?;
+    let (_, mut lock) = crate::host_ensure_lock::lock_host_endpoint(
+        socket,
+        agent_dir,
+        crate::host_ensure_lock::host_lock_wait_ms(),
+    )
+    .await
+    .map_err(std::io::Error::other)?;
     let result = handoff_host_locked_with_engine(socket, agent_dir, options, engine).await;
     lock.release().map_err(std::io::Error::other)?;
     result
