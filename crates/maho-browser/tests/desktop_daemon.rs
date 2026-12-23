@@ -77,11 +77,15 @@ fn the_daemon_script_lives_in_a_folder_only_this_user_can_use() {
         install_daemon_script(folder).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(mode(folder), 0o700, "{}", folder.display());
     }
-    // A link planted in its place is refused, even one that already leads to the right script
+    // A link planted in its place is refused, and the folder it leads to is left as it was
+    let target = dir.path().join("target");
+    std::fs::create_dir(&target).expect("link target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("mode");
     let link = dir.path().join("link");
-    std::os::unix::fs::symlink(&created, &link).expect("link");
+    std::os::unix::fs::symlink(&target, &link).expect("link");
     let error = install_daemon_script(&link).err().unwrap_or_default();
-    assert!(error.contains("not a folder owned by this user"), "{error}");
+    assert!(error.contains("it is a link"), "{error}");
+    assert_eq!(mode(&target), 0o755);
 }
 
 #[test]

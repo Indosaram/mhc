@@ -276,6 +276,11 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         )
     };
     std::fs::create_dir_all(dir).map_err(|error| refused(error.to_string()))?;
+    // Before the mode is set: that would follow a link and change the folder it leads to.
+    let metadata = std::fs::symlink_metadata(dir).map_err(|error| refused(error.to_string()))?;
+    if metadata.is_symlink() {
+        return Err(refused("it is a link".into()));
+    }
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
         .map_err(|error| refused(error.to_string()))?;
