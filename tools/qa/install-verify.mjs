@@ -139,7 +139,7 @@ writeFileSync(join(scriptDir, "install.ps1"), withKey("install.ps1", trusted.pub
 const noMinisignBin = join(tmp, "nomini-bin");
 mkdirSync(noMinisignBin);
 if (!isWindows) {
-	for (const tool of ["sh", "uname", "mktemp", "curl", "tar", "sha256sum", "shasum", "cut", "tr", "head", "sed", "grep", "cat", "mkdir", "rm", "cp", "mv", "ln", "cmp", "basename", "dirname", "flock", "chmod", "gzip"]) {
+	for (const tool of ["sh", "uname", "mktemp", "curl", "tar", "sha256sum", "shasum", "cut", "tr", "head", "sed", "grep", "cat", "mkdir", "rm", "cp", "mv", "ln", "cmp", "basename", "dirname", "flock", "perl", "chmod", "gzip", "sync", "find", "wc", "rmdir"]) {
 		const path = Bun.which(tool);
 		if (path) symlinkSync(path, join(noMinisignBin, tool));
 	}
