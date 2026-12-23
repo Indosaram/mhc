@@ -47,6 +47,8 @@ pub struct TerminalJobArgs {
     pub cwd: String,
     pub env: HashMap<String, String>,
     pub shell_path: Option<String>,
+    /// Why the server could not load the shell settings; the command is refused.
+    pub policy_error: Option<String>,
     pub sandbox: BashSandboxMode,
     pub agent_dir: Option<PathBuf>,
     pub session_id: String,
@@ -87,6 +89,9 @@ pub fn parse_args(value: &Value) -> Result<TerminalJobArgs, ToolChildJobError> {
             .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
             .collect(),
         shell_path: field("shellPath")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        policy_error: field("policyError")
             .and_then(Value::as_str)
             .map(str::to_owned),
         sandbox: field("bashSandbox")
@@ -438,6 +443,7 @@ async fn run_job(
             cwd: args.cwd.clone().into(),
         };
         let policy = ShellPolicy {
+            load_error: args.policy_error,
             shell_path: args.shell_path,
             // The server sent the environment without the secrets.
             env_passthrough: None,
@@ -585,6 +591,7 @@ mod tests {
             "defaultCols": 80,
             "defaultRows": "24",
             "timeoutAction": "kill",
+            "policyError": "unreadable",
             "bashSandbox": "required",
             "agentDir": "/agent",
             "sessionId": "s1",
@@ -592,6 +599,7 @@ mod tests {
         .expect("valid args");
         assert_eq!(args.env, HashMap::from([("A".to_owned(), "1".to_owned())]));
         assert_eq!(args.shell_path.as_deref(), Some("/bin/sh"));
+        assert_eq!(args.policy_error.as_deref(), Some("unreadable"));
         assert_eq!(args.sandbox, BashSandboxMode::Required);
         assert_eq!(
             args.agent_dir.as_deref(),

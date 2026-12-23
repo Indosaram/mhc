@@ -810,7 +810,8 @@ impl TerminalExtension {
                         std::sync::atomic::Ordering::SeqCst,
                     );
                     agent_busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                    let loaded = crate::settings::load_session_settings(ctx)?;
+                    let loaded = crate::settings::load_session_settings(ctx);
+                    let load_error = loaded.1.load_error.clone();
                     manager
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -818,7 +819,10 @@ impl TerminalExtension {
                     *configuration.lock().map_err(|_| {
                         ExtensionFailure::new("terminal configuration state poisoned")
                     })? = loaded;
-                    Ok(EventResult::None)
+                    match load_error {
+                        Some(error) => Err(ExtensionFailure::new(error)),
+                        None => Ok(EventResult::None),
+                    }
                 })
             }),
         );
