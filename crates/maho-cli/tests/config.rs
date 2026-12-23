@@ -74,3 +74,41 @@ fn expand_tilde_path_normalizes_like_normalize_path() {
         "/abs/out.html"
     );
 }
+
+/// The agent directory the binary selects with nothing but `vars` in its environment.
+fn selected_agent_dir(vars: &[(&str, &std::path::Path)]) -> std::path::PathBuf {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_mhc"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .envs(vars.iter().copied())
+        .current_dir(cwd.path())
+        .args(["config", "agent-dir", "--json"]);
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    let output = command.output().expect("mhc");
+    assert!(output.status.success(), "{output:?}");
+    let record: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json record");
+    std::path::PathBuf::from(record["dir"].as_str().expect("dir"))
+}
+
+#[test]
+fn an_empty_home_falls_back_to_the_user_profile() {
+    let profile = tempfile::tempdir().unwrap();
+    assert_eq!(
+        selected_agent_dir(&[
+            ("HOME", std::path::Path::new("")),
+            ("USERPROFILE", profile.path()),
+        ]),
+        profile.path().join(".omo").join("agent")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_home_falls_back_to_the_account_home() {
+    let account = maho_config::account_home().expect("account home");
+    assert_eq!(selected_agent_dir(&[]), account.join(".omo").join("agent"));
+}

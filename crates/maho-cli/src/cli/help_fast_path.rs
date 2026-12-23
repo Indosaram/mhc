@@ -11,10 +11,7 @@ pub fn resolve_help_project_trust(
     if let Some(decision) = parsed.project_trust_override {
         return Ok(decision);
     }
-    if !maho_core::trust_manager::has_trust_requiring_project_resources(
-        cwd,
-        std::env::var("HOME").ok().as_deref(),
-    ) {
+    if !maho_core::trust_manager::has_trust_requiring_project_resources(cwd, None) {
         return Ok(true);
     }
     Ok(maho_core::trust_manager::ProjectTrustStore::new(agent_dir).get(cwd)? == Some(true))
