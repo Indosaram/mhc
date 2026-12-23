@@ -90,6 +90,11 @@ fn launch_for(
     shell: ShellConfig,
     os: TargetOs,
 ) -> std::io::Result<ShellLaunch> {
+    if let Some(error) = &policy.load_error {
+        return Err(std::io::Error::other(format!(
+            "No command was run: the settings that say how commands are confined could not be loaded ({error}). Fix this and start a new session."
+        )));
+    }
     let stdin = (shell.command_transport == Some("stdin"))
         .then(|| maho_tools::shell::stdin_launch_script(command));
     let mut argv = vec![shell.shell.clone()];
@@ -113,6 +118,10 @@ fn launch_for(
         argv = sandboxed(argv, cwd, policy, &mut env)?;
     }
     check_command_line(&argv, &env, os)?;
+    if stdin.is_some() {
+        // The Linux shell that reads the script passes the command on as one argument.
+        check_command_line(&[command.to_owned()], &BTreeMap::new(), TargetOs::Linux)?;
+    }
 
     let mut argv = argv.into_iter();
     let mut options = PtySessionOptions::new(argv.next().unwrap_or_default()).exact_env();
@@ -333,6 +342,27 @@ mod tests {
             Some(maho_tools::shell::stdin_launch_script("echo ready"))
         );
         Ok(())
+    }
+    #[test]
+    fn a_command_sent_to_wsl_is_held_to_the_linux_limit() {
+        let launch = |length: usize| {
+            launch_for(
+                &"x".repeat(length),
+                None,
+                &ShellPolicy::default(),
+                BTreeMap::new(),
+                maho_tools::shell::shell_config_for_path("C:\\Windows\\System32\\bash.exe"),
+                TargetOs::Windows,
+            )
+        };
+        assert!(launch(131_071).is_ok());
+        let refused = launch(131_072).err().map(|error| error.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some(
+                "Command is too long for this system (131072 bytes, limit 131071). Write it to a script file and run that file."
+            )
+        );
     }
     #[test]
     fn windows_bash_logs_in_without_losing_the_directory_or_path() -> std::io::Result<()> {

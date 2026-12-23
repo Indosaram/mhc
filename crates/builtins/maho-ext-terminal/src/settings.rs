@@ -10,6 +10,9 @@ use std::sync::atomic::AtomicBool;
 /// monitors and the tool child all take the shell, the environment and the sandbox from here.
 #[derive(Clone)]
 pub struct ShellPolicy {
+    /// Why the settings could not be loaded. No command runs then: it could be one that
+    /// `bashSandbox: "required"` was meant to confine.
+    pub load_error: Option<String>,
     /// `shellPath`: the shell to use instead of the detected one.
     pub shell_path: Option<String>,
     /// SAFETY-DIVERGENCE(terminal/tools/spawn.ts): variables with secret-looking names are removed
@@ -32,6 +35,7 @@ pub struct ShellPolicy {
 impl Default for ShellPolicy {
     fn default() -> Self {
         Self {
+            load_error: None,
             shell_path: None,
             env_passthrough: Some(Vec::new()),
             sandbox: BashSandboxMode::Off,
@@ -250,19 +254,40 @@ pub fn load_terminal_settings(
 
 pub fn load_session_settings(
     ctx: &maho_ext_api::types::ExtensionContext,
-) -> Result<(ResolvedTerminalSettings, ShellPolicy), maho_ext_api::types::ExtensionFailure> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|error| maho_ext_api::types::ExtensionFailure::new(error.to_string()))?;
-    let settings = maho_core::settings_manager::SettingsManager::create(
-        &ctx.cwd.to_string_lossy(),
-        &ctx.agent_dir.to_string_lossy(),
-        &home,
+) -> (ResolvedTerminalSettings, ShellPolicy) {
+    session_settings(
+        &ctx.cwd,
+        &ctx.agent_dir,
+        ctx.session_manager.session_id(),
         ctx.is_project_trusted(),
+        maho_support::home_dir(),
+    )
+}
+
+fn session_settings(
+    cwd: &Path,
+    agent_dir: &Path,
+    session_id: &str,
+    project_trusted: bool,
+    home: Option<PathBuf>,
+) -> (ResolvedTerminalSettings, ShellPolicy) {
+    let Some(home) = home else {
+        let policy = ShellPolicy {
+            load_error: Some("no home directory was found".to_owned()),
+            ..Default::default()
+        };
+        return (TERMINAL_SETTINGS_DEFAULTS, policy);
+    };
+    let settings = maho_core::settings_manager::SettingsManager::create(
+        &cwd.to_string_lossy(),
+        &agent_dir.to_string_lossy(),
+        &home.to_string_lossy(),
+        project_trusted,
     );
-    let terminal = load_manager_terminal_settings(&settings);
-    let policy = load_shell_policy(&settings, &ctx.agent_dir, ctx.session_manager.session_id());
-    Ok((terminal, policy))
+    (
+        load_manager_terminal_settings(&settings),
+        load_shell_policy(&settings, agent_dir, session_id),
+    )
 }
 
 pub fn load_shell_policy(
@@ -270,7 +295,12 @@ pub fn load_shell_policy(
     agent_dir: &Path,
     session_id: &str,
 ) -> ShellPolicy {
+    let load_error = settings.errors().first().map(|error| {
+        let path = error.path.as_deref().unwrap_or("settings");
+        format!("{path}: {}", error.error)
+    });
     ShellPolicy {
+        load_error,
         shell_path: settings.get_shell_path(),
         env_passthrough: settings.get_bash_env_scrub_passthrough(),
         sandbox: settings.get_bash_sandbox(),
@@ -282,13 +312,13 @@ pub fn load_shell_policy(
 
 /// Read `reducedMotion` from merged settings layers (`project` overrides `global`); defaults to `false`.
 pub fn load_reduced_motion(ctx: &maho_ext_api::types::ExtensionContext) -> bool {
-    let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) else {
+    let Some(home) = maho_support::home_dir() else {
         return false;
     };
     let settings = maho_core::settings_manager::SettingsManager::create(
         &ctx.cwd.to_string_lossy(),
         &ctx.agent_dir.to_string_lossy(),
-        &home,
+        &home.to_string_lossy(),
         ctx.is_project_trusted(),
     );
     settings
@@ -369,6 +399,30 @@ mod tests {
         );
         assert_eq!(configured.sandbox, BashSandboxMode::Required);
         assert_eq!(policy(json!({"bashEnvScrub": false})).env_passthrough, None);
+    }
+
+    #[test]
+    fn settings_that_cannot_be_loaded_refuse_every_command() {
+        let root = tempfile::tempdir().expect("root");
+        let agent_dir = root.path().join("agent");
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::create_dir_all(&project).expect("project");
+        let settings = agent_dir.join("settings.json");
+        let launch = |home: Option<&Path>| {
+            let home = home.map(Path::to_path_buf);
+            let (_, policy) = session_settings(&project, &agent_dir, "session", true, home);
+            crate::tools::spawn::command_options("true", Some(&project), &policy)
+                .map(|_| policy.sandbox)
+                .map_err(|error| error.to_string())
+        };
+        std::fs::write(&settings, r#"{"bashSandbox":"off"}"#).expect("settings");
+        assert_eq!(launch(Some(root.path())), Ok(BashSandboxMode::Off));
+        let refused = launch(None).expect_err("no home");
+        assert!(refused.contains("no home directory was found"), "{refused}");
+        std::fs::write(&settings, r#"{"bashSandbox":"required""#).expect("settings");
+        let refused = launch(Some(root.path())).expect_err("broken settings");
+        assert!(refused.starts_with("No command was run: "), "{refused}");
     }
 
     #[test]

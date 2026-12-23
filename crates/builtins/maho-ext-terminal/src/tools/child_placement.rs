@@ -271,6 +271,9 @@ fn terminal_child_job_on(
                 {
                     fields.insert("shellPath".to_owned(), Value::String(shell_path));
                 }
+                if let (Some(error), Some(fields)) = (policy.load_error, args.as_object_mut()) {
+                    fields.insert("policyError".to_owned(), Value::String(error));
+                }
                 if policy.sandbox != BashSandboxMode::Off
                     && let Some(fields) = args.as_object_mut()
                 {
@@ -510,6 +513,7 @@ mod tests {
         let scrubbed = args();
         assert_eq!(scrubbed["env"], json!({ "PATH": "value" }));
         assert_eq!(scrubbed.get("bashSandbox"), None);
+        assert_eq!(scrubbed.get("policyError"), None);
 
         {
             let mut configuration = context.configuration.lock().expect("configuration");
@@ -517,12 +521,14 @@ mod tests {
             configuration.1.sandbox = BashSandboxMode::Required;
             configuration.1.agent_dir = Some("/agent".into());
             configuration.1.session_id = "s1".to_owned();
+            configuration.1.load_error = Some("unreadable".to_owned());
         }
         let kept = args();
         assert_eq!(kept["env"], json!({ "GH_TOKEN": "value", "PATH": "value" }));
         assert_eq!(kept["bashSandbox"], "required");
         assert_eq!(kept["agentDir"], "/agent");
         assert_eq!(kept["sessionId"], "s1");
+        assert_eq!(kept["policyError"], "unreadable");
     }
 
     #[test]

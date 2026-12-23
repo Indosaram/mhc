@@ -128,6 +128,10 @@ fn profile_escape(value: &str) -> String {
 ///
 /// `--new-session` keeps the command from typing into the user's terminal. It also takes away its
 /// controlling terminal, so Ctrl+C sent through `bash_input` does not reach a sandboxed command.
+///
+/// `--unshare-pid` ends everything the command started when bwrap ends. `--die-with-parent` alone ends
+/// only the first process, and the others keep running and hold the output open. The new `/proc` shows
+/// the processes of the sandbox only, with their own numbers.
 fn linux_argv(
     bwrap: &Path,
     cwd: &Path,
@@ -148,7 +152,8 @@ fn linux_argv(
         let path = path_text(path);
         push(&["--bind", &path, &path]);
     }
-    push(&["--chdir", &cwd, "--die-with-parent", "--new-session", "--"]);
+    push(&["--chdir", &cwd, "--unshare-pid"]);
+    push(&["--die-with-parent", "--new-session", "--"]);
     wrapped.extend(argv);
     wrapped
 }
@@ -326,7 +331,7 @@ mod tests {
             &[PathBuf::from("/a/sessions"), PathBuf::from("/a/cache")],
             vec!["/opt/my bash".into(), "-c".into(), "echo 'hi'".into()],
         );
-        let options = "/usr/bin/bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind /a/tmp/bash-s1 /a/tmp/bash-s1 --setenv TMPDIR /a/tmp/bash-s1 --bind /work/proj /work/proj --bind /a/sessions /a/sessions --bind /a/cache /a/cache --chdir /work/proj --die-with-parent --new-session --";
+        let options = "/usr/bin/bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind /a/tmp/bash-s1 /a/tmp/bash-s1 --setenv TMPDIR /a/tmp/bash-s1 --bind /work/proj /work/proj --bind /a/sessions /a/sessions --bind /a/cache /a/cache --chdir /work/proj --unshare-pid --die-with-parent --new-session --";
         let mut expected: Vec<&str> = options.split(' ').collect();
         expected.extend(["/opt/my bash", "-c", "echo 'hi'"]);
         assert_eq!(argv, expected);

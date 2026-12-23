@@ -1306,6 +1306,60 @@ mod tests {
             sandbox.assert_confined();
         }
     }
+    /// Every process of the command holds the pipe open, so its end proves that none is left.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn killing_a_sandboxed_command_ends_all_its_processes() {
+        let Some(sandbox) = crate::shared::TestSandbox::new() else {
+            return;
+        };
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let context = SessionContext(sandbox.project.clone());
+        let command =
+            "mkfifo alive; exec 3<>alive; sleep 60 & printf 'READY\\n'; (sleep 60; true); true";
+        let result = execute_configured_bash(
+            manager.clone(),
+            ToolCall {
+                context: Some(&context),
+                ..call(json!({"command":command,"run_in_background":true}))
+            },
+            None,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            &sandbox.policy,
+        )
+        .await
+        .unwrap();
+        let id = result.details.as_ref().unwrap()["bash_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (mut seen, mut output, exit) = {
+            let manager = manager.lock().unwrap();
+            let runtime = manager.get(&id).unwrap();
+            let (seen, output) = runtime.subscribe_output().unwrap();
+            (seen, output, runtime.subscribe_exit())
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !seen.contains("READY") {
+                seen.push_str(&output.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let mut alive = std::fs::File::open(sandbox.project.join("alive")).unwrap();
+        let (sender, all_gone) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let read = std::io::Read::read_to_end(&mut alive, &mut Vec::new());
+            sender.send(read.is_ok())
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            crate::manager::stop_shared(&manager, &id).await.unwrap();
+            wait_exit(exit).await.unwrap();
+            assert!(all_gone.await.unwrap());
+        })
+        .await
+        .expect("the command and all its processes end");
+    }
     #[tokio::test]
     async fn a_required_sandbox_that_is_missing_starts_nothing() {
         let dir = tempfile::tempdir().unwrap();
