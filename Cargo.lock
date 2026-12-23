@@ -2942,6 +2942,7 @@ dependencies = [
  "libc",
  "maho-ai",
  "maho-chord",
+ "maho-support",
  "maho-test-support",
  "pretty_assertions",
  "reqwest 0.12.28",
@@ -3004,6 +3005,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "serde",
  "serde_json",
@@ -3030,7 +3032,6 @@ dependencies = [
 name = "maho-apply-patch"
 version = "0.0.0"
 dependencies = [
- "icu_collator",
  "maho-ai",
  "maho-machine-ops",
  "maho-tools",
@@ -3199,6 +3200,7 @@ dependencies = [
  "maho-rpc",
  "maho-side-panel",
  "maho-skills",
+ "maho-support",
  "maho-task",
  "maho-team",
  "maho-telemetry",
@@ -3218,6 +3220,7 @@ dependencies = [
  "notify",
  "percent-encoding",
  "photon-rs",
+ "rcgen",
  "regex",
  "reqwest 0.12.28",
  "rpassword",
@@ -3229,6 +3232,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "winsafe",
@@ -3341,6 +3345,7 @@ dependencies = [
  "maho-ext-permission-system",
  "maho-ext-recommended-models",
  "maho-rpc-proto",
+ "maho-support",
  "maho-tool-child",
  "maho-tools",
  "maho-tui",
@@ -3416,6 +3421,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-builtin-loose",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "nix 0.28.0",
  "notify",
@@ -3609,6 +3615,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-builtin-loose",
  "maho-ext-host",
+ "maho-support",
  "maho-test-support",
  "nix 0.28.0",
  "regex",
@@ -3920,6 +3927,7 @@ dependencies = [
  "maho-ext-permission-system",
  "maho-ext-tool-search",
  "maho-interactive",
+ "maho-support",
  "maho-test-support",
  "maho-tui",
  "notify",
@@ -4059,6 +4067,8 @@ dependencies = [
  "maho-ext-gpt-apply-patch",
  "maho-ext-host",
  "maho-ext-imagegen",
+ "maho-ext-terminal",
+ "maho-support",
  "maho-test-support",
  "maho-tools",
  "regex",
@@ -4310,6 +4320,7 @@ dependencies = [
  "maho-ext-host",
  "maho-pty",
  "maho-rpc",
+ "maho-support",
  "maho-test-support",
  "maho-tool-child",
  "maho-tools",
@@ -4499,6 +4510,7 @@ dependencies = [
  "maho-config",
  "maho-ext-api",
  "maho-lsp",
+ "maho-tools",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4536,6 +4548,7 @@ dependencies = [
 name = "maho-git-bash"
 version = "0.0.0"
 dependencies = [
+ "maho-agent",
  "maho-ext-api",
  "serde_json",
  "tempfile",
@@ -4623,6 +4636,8 @@ version = "0.0.0"
 dependencies = [
  "futures",
  "maho-ext-api",
+ "maho-support",
+ "maho-tool-child",
  "nix 0.28.0",
  "serde",
  "serde_json",
@@ -4674,6 +4689,7 @@ dependencies = [
  "maho-ext-api",
  "maho-ext-host",
  "maho-ext-permission-system",
+ "maho-support",
  "maho-task",
  "nix 0.30.1",
  "rusqlite",
@@ -4726,6 +4742,9 @@ dependencies = [
 [[package]]
 name = "maho-process-env"
 version = "0.0.0"
+dependencies = [
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "maho-pty"
@@ -5012,12 +5031,15 @@ name = "maho-support"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "libc",
+ "nix 0.28.0",
  "reqwest 0.12.28",
  "serde_json",
  "sha2",
  "tar",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
  "zip",
 ]
 
@@ -5098,6 +5120,7 @@ dependencies = [
  "libc",
  "maho-ext-api",
  "maho-process-env",
+ "maho-support",
  "notify",
  "rustix 1.1.6",
  "serde",
@@ -5118,6 +5141,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "dunce",
+ "encoding_rs",
  "getrandom 0.3.4",
  "image 0.25.10",
  "maho-agent",
@@ -5125,6 +5149,7 @@ dependencies = [
  "maho-grep",
  "maho-machine-ops",
  "maho-process-env",
+ "maho-support",
  "nix 0.28.0",
  "percent-encoding",
  "regex",

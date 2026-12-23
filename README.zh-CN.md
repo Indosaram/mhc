@@ -31,8 +31,10 @@ mhc 开箱即默认采用保护隐私与安全的保守策略。所有与上游�
 - **从不收集 GeoIP。** 即使开启遥测，也始终强制禁用 IP 地理位置解析（`$geoip_disable: true`）。
 - **人物画像默认关闭。** 长期记忆会提取项目与主用户的事实，但第三方人物画像（`people/<slug>/`）默认关闭；如需启用，可在 `~/.omo/omo.jsonc` 中配置 `"memory": { "people": { "enabled": true } }`。
 - **可选的 guarded 权限预设。** 默认预设与 OmO 相同，为 `full-access`。在 `settings.json` 中设置 `"permissionPreset": "guarded"`（或传 `--permission-preset guarded`）后，工具可自由访问项目目录与 mhc 自有目录（`~/.omo/agent`、会话、记忆）；在交互模式下，访问外部路径、凭据文件（`auth.json`）或系统临时目录根路径会提示用户确认；在非交互模式（`-p`）或子智能体任务中，外部访问会被拒绝并给出覆盖提示。
-- **敏感环境变量清理。** 模型调用的 Shell 命令（bash 工具及 eval 内核）默认过滤敏感环境变量（`*_TOKEN`、`*_KEY`、`*_SECRET`、`*_AUTH`、`DATABASE_URL` 等）。可在 `settings.json` 中设置 `"bashEnvScrub": false` 关闭清理，或通过 `"bashEnvPassthrough": ["VAR_NAME"]` 白名单放行指定变量。
-- **可选 bash 沙箱。** 支持在 Linux（`bwrap`）和 macOS（`sandbox-exec`）上为 Shell 命令启用操作系统级写隔离保护；在 `settings.json` 中配置 `"bashSandbox": "auto"` 或 `"bashSandbox": "required"`（默认 `"off"`）。
+- **敏感环境变量清理。** 模型运行的命令（bash、后台会话、监视器及 eval 内核）看不到疑似密钥的变量，例如 `GH_TOKEN`、`*_TOKEN`、`*_API_KEY`、`*_SECRET`、`*_AUTH`、`DATABASE_URL`，因此仅靠 `GH_TOKEN` 登录的 `gh` 在其中处于未登录状态。可在 `settings.json` 中用 `"bashEnvPassthrough": ["GH_TOKEN"]` 放行指定变量，或用 `"bashEnvScrub": false` 关闭清理。若设置无法加载，bash、后台和监视器命令会被拒绝执行。
+- **可选 bash 沙箱。** 支持在 Linux（`bwrap`）和 macOS（`sandbox-exec`）上为 Shell 命令启用操作系统级写隔离保护；在 `settings.json` 中配置 `"bashSandbox": "auto"` 或 `"bashSandbox": "required"`（默认 `"off"`）。沙箱覆盖 bash、后台会话和监视器，不覆盖 eval 内核和 `!` 命令。Windows 没有沙箱，因此 `"required"` 会拒绝所有命令。
+- **桌面控制需手动开启。** 只有在会话中运行 `/computer on` 之后，模型才能操作本机桌面。
+- **其他文件编码。** `read` 和 `edit` 支持 UTF-16（带 BOM）和 CP949 文件，并保留原编码。CP949 是根据字节猜测的；在 CP949 文件中搜索韩文不起作用。
 - **第一方仿冒提供商风险确认。** 仿冒第一方客户端身份的提供商（如使用 Claude 订阅 OAuth 令牌的 `anthropic`、`anthropic-subscription`、`chatgpt-subscription`、`github-copilot`、`kimi-coding`、`devin`、`cursor`）在记录明确风险确认前会被阻止请求。可在交互模式下通过 `/login <provider>` 确认，或使用 `mhc auth consent <provider>` 命令记录确认。
 - **多账号轮换风险确认。** 遇速率限制时的多账号自动轮换默认关闭，仅使用主账号；需执行 `mhc auth consent <provider> --rotation` 显式确认后方可开启轮换。
 - **会话历史保留配置。** 默认永久保留会话。可在 `settings.json` 中设置 `"sessionRetentionDays": N`（1–36500），启动时自动清理闲置超过 N 天的 `*.jsonl` 会话。*注意：* 由于 OmO 不会获取 mhc 的 `.jsonl.lock` 伴生锁，若启用了会话清理，仅在 OmO 中打开且闲置超过 N 天的会话可能会被清理。
@@ -69,6 +71,8 @@ Windows x86_64（PowerShell），安装到 `%LOCALAPPDATA%\mhc` 并加入用户 
 ```powershell
 irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
 ```
+
+请在 Windows Terminal 或 PowerShell 中启动 `mhc`。在 Git Bash 窗口中请使用 `winpty mhc`（见 [Git Bash on Windows](docs/cli.md#git-bash-on-windows)）。
 
 ## 更新与升级
 

@@ -169,15 +169,67 @@ The following settings can be configured in `~/.omo/agent/settings.json` (or `.o
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `permissionPreset` | string | `"full-access"` | Permission preset for tool execution. Available presets: `full-access` (default, as upstream; unrestricted tool execution without confirmation), `guarded` (allows actions within project and mhc-owned directories, asks before accessing external paths or credential files in interactive mode, refused in headless mode), `workspace`, `accept-edits`, `auto`, `read-only`, `ask`. |
-| `bashEnvScrub` | boolean | `true` | When true, scrubs secret-looking environment variables (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_AUTH`, `DATABASE_URL`, etc.) from model-run commands (bash tool and eval kernel). Set to `false` to restore upstream unscrubbed environment inheritance. |
-| `bashEnvPassthrough` | string[] | `[]` | List of environment variable names to pass through to model commands even if their names match secret patterns. E.g. `["GITHUB_TOKEN", "MY_API_KEY"]`. |
-| `bashSandbox` | string | `"off"` | Opt-in OS-level write-confinement sandbox for the bash tool. Values: `"off"` (default; unconfined execution), `"auto"` (enables sandbox if platform runner is available), `"required"` (fails closed if sandbox runner is not available). Uses `bwrap` on Linux and `sandbox-exec` on macOS. |
+| `bashEnvScrub` | boolean | `true` | Withholds secret-looking environment variables from model-run commands (bash, background sessions, monitors and the eval kernel): names ending in `_TOKEN`, `_SECRET`, `_API_KEY`, `_ACCESS_KEY`, `_PRIVATE_KEY`, `_PASSWORD`, `_CREDENTIALS` or `_AUTH`, plus `GH_TOKEN`, `GITHUB_TOKEN`, `NPM_TOKEN`, `DATABASE_URL` and others. A `gh` or `npm publish` that relies on such a variable therefore does not see it. `false` passes everything through, as upstream does. |
+| `bashEnvPassthrough` | string[] | `[]` | Variables to pass through even though they look secret, e.g. `["GH_TOKEN"]`. Names are exact and case-sensitive. |
+| `bashSandbox` | string | `"off"` | OS-level write confinement for bash, background sessions and monitors (not the eval kernel or `!` commands). `"off"`: unconfined. `"auto"`: confined when a runner is available. `"required"`: commands are refused when it is not. Uses `bwrap` on Linux and `sandbox-exec` on macOS; Windows has no runner, so `"required"` always refuses and `"auto"` runs unconfined with a notice. On Linux background processes end with the command, and `kill_bash`, not Ctrl+C, stops one. |
 | `providerRiskConsent` | object | `{}` | Map of provider IDs (or `<provider>:rotation`) to ISO timestamp strings recording user risk consent for first-party-impersonating providers or multi-account rotation. Recorded via `/login <provider>` interactively or `mhc auth consent <provider>`. |
 | `sessionRetentionDays` | integer | unset | Days to retain idle session transcripts before automatic pruning at startup (1 to 36500). Unset means keep forever. |
 | `enableInstallTelemetry` | boolean | `false` | Opt-in flag to enable install telemetry. When false (default), no install telemetry is sent. |
 | `autoUpdate` | boolean | `true` | An interactive session looks for a newer release at every startup and every few minutes while it runs, and installs it in the background. Only signed releases are installed, and only into an install made by the release installer; new sessions use the new version and running sessions keep theirs. Set to `false` to only show the "Update Available" notice and update with `mhc update`. `--offline`, `PI_OFFLINE` and `PI_SKIP_VERSION_CHECK` skip the check entirely. |
 
+### When settings cannot be loaded
+
+If `settings.json` cannot be loaded, or no home directory is found, mhc refuses every bash,
+background and monitor command, because it cannot tell which variables to withhold or how to confine
+the command. The error names the cause; fix it and start a new session.
+
+`settings.json` and `auth.json` may be UTF-8, or UTF-16 with a byte order mark; they are saved as
+UTF-8. A file that cannot be read is reported and never replaced. A symlinked file stays a link, and
+a mount that refuses permission changes still saves.
+
+mhc uses `HOME` when it is set and not empty, then `USERPROFILE`, then the account's home directory.
+When none exists it stops; set one of them, or `MAHO_CODING_AGENT_DIR`.
+
+### Commands and paths on Windows
+
+- bash is Git Bash: the Program Files folders, a per-user install, Git on `PATH`, scoop, then another
+  bash on `PATH`. WSL bash is used only when `shellPath` or `SENPI_GIT_BASH_PATH` names it.
+- A change to the system or user environment reaches commands after mhc is restarted.
+- Tool paths and permission patterns accept `/c/x` and `/tmp` (`%TEMP%`), and `~\` as well as `~/`.
+- `cmd.exe` and PowerShell command lines are not parsed, so an allow rule for a specific command does
+  not apply to them and mhc asks. Deny rules still apply.
+- An MCP server can use `"command": "npx"` directly, without `cmd /c`. Arguments of a `.cmd` program
+  cannot contain line breaks.
+
+A monitor `path` accepts `~`, `@`, `file://` and Git Bash drive spellings; `$HOME` is not expanded.
+
+### File encodings
+
+`read`, `edit` and `apply_patch` handle UTF-8, UTF-16 with a byte order mark, and CP949 (Korean
+Windows). Edits keep the file's encoding and leave the untouched bytes as they were.
+
+- CP949 is a guess from the bytes, and `read` says so. A file in another two-byte encoding can be
+  mistaken for it.
+- An edit is refused when the encoding is not recognized or cannot store a new character.
+- `write` always stores UTF-8, and says so when it replaces a file in another encoding.
+- `grep` does not find Korean text inside CP949 files.
+
+### Computer use
+
+Acting on this machine's desktop, with the `native` or the `desktop` backend, needs `/computer on` in
+the session. Cua sandboxes do not. The `computer` permission rules for reading and for acting cover
+both. The daemon script and oversized screenshots are stored in `<agent dir>/computer-use`.
+
+### Network certificates
+
+Provider requests trust the bundled root certificates and the operating system's store.
+`SSL_CERT_FILE` (PEM) or `SSL_CERT_DIR` replaces the system store; `NODE_EXTRA_CA_CERTS` is not read.
+The Cursor and OpenAI WebSocket connections still trust only the bundled roots, so they fail behind a
+proxy that re-signs TLS traffic.
+
 ## Memory engine
+
+Memory commits ignore inherited `GIT_*` repository and author variables.
 
 With `memory.enabled` on (the default) and `git` on `PATH`, `<builtin:memory>` runs a git-backed
 memory engine next to the `retain`/`recall` tools:

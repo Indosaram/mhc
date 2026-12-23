@@ -70,6 +70,13 @@ Extensions can register more flags; they are listed at the end of `mhc --help`. 
 tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
 `"workpool"` for the worker side).
 
+### Git Bash on Windows
+
+The Git Bash window (mintty) is not a Windows console, so the terminal UI, `mhc config`, `mhc setup`
+without `--provider` and the `--resume` picker stop there with advice. Use Windows Terminal, run
+`winpty mhc`, or set `MSYS=enable_pcon` before the window starts. `-p` and the JSON and RPC modes work
+as they are.
+
 ## Session MCP servers
 
 `--mcp-config <file>` attaches MCP servers to one run without touching any settings file. The file
