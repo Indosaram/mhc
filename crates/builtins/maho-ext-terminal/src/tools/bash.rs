@@ -1,7 +1,10 @@
-use super::context::{TerminalToolResult, error_result, noticed_result, text_result};
+use super::context::{
+    TerminalToolResult, error_result, model_only_part, noticed_result, text_result,
+};
 use super::spawn::describe_exit;
 use crate::manager::TerminalManager;
 use crate::output_format::format_terminal_tool_output;
+use crate::settings::ShellPolicy;
 use crate::shared::FOREGROUND_ENV_OVERRIDES;
 use maho_pty::PtyExit;
 use maho_tools::definition::ToolCall;
@@ -68,7 +71,7 @@ pub async fn execute_bash_with_window(
         call,
         foreground_window,
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-        None,
+        &ShellPolicy::default(),
     )
     .await
 }
@@ -77,9 +80,9 @@ pub async fn execute_configured_bash(
     call: ToolCall<'_>,
     foreground_window: Option<&str>,
     settings: &crate::settings::ResolvedTerminalSettings,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
 ) -> Result<TerminalToolResult, String> {
-    execute_configured_bash_with_launch(manager, call, foreground_window, settings, shell, None)
+    execute_configured_bash_with_launch(manager, call, foreground_window, settings, policy, None)
         .await
 }
 /// bash.ts `sessionSpawnContext`: inherited session values a command must not see unless its own call's
@@ -129,6 +132,14 @@ pub fn session_env_overrides(
     }
     env
 }
+const PIPE_BACKEND_NOTE: &str = "(native PTY unavailable \u{2014} running via pipe fallback; bash_input/bash_resize are limited.)";
+/// Tells the model when a foreground command ran without a terminal.
+fn with_backend_note(mut result: TerminalToolResult, backend: &str) -> TerminalToolResult {
+    if backend == "pipe-fallback" {
+        result.content.push(model_only_part(PIPE_BACKEND_NOTE));
+    }
+    result
+}
 /// setTimeout's 32-bit delay range (bash.ts `MAX_TIMEOUT_MS`).
 const MAX_TIMEOUT_MS: f64 = 2_147_483_647.0;
 /// bash.ts `scheduleDetachedSweep` deadline: the process deadline plus the kill grace, measured from
@@ -174,7 +185,7 @@ pub async fn execute_configured_bash_with_launch(
     call: ToolCall<'_>,
     foreground_window: Option<&str>,
     settings: &crate::settings::ResolvedTerminalSettings,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     launch: Option<&super::context::TerminalChildLaunch>,
 ) -> Result<TerminalToolResult, String> {
     execute_configured_bash_with_context(
@@ -182,7 +193,7 @@ pub async fn execute_configured_bash_with_launch(
         call,
         foreground_window,
         settings,
-        shell,
+        policy,
         launch,
         None,
         None,
@@ -198,7 +209,7 @@ pub async fn execute_configured_bash_with_context(
     call: ToolCall<'_>,
     foreground_window: Option<&str>,
     settings: &crate::settings::ResolvedTerminalSettings,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     launch: Option<&super::context::TerminalChildLaunch>,
     tool_ctx: Option<&super::context::TerminalToolContext>,
     trust_annotator: Option<&maho_tools::bash_core::ShellTrustAnnotator>,
@@ -223,27 +234,29 @@ pub async fn execute_configured_bash_with_context(
             .filter(|value| value.is_finite() && *value >= 1.0)
             .map_or(fallback, |value| value.trunc() as u16)
     };
-    let (options, stdin) = super::spawn::command_options(
-        command,
-        match launch {
-            Some(launch) => Some(launch.cwd.as_path()),
-            None => call.context.map(maho_tools::definition::ToolContext::cwd),
-        },
-        shell,
-    )
+    let super::spawn::ShellLaunch {
+        mut options,
+        shell: id_command,
+        stdin,
+    } = match launch {
+        Some(launch) => super::spawn::command_options_with_env(
+            command,
+            Some(&launch.cwd),
+            policy,
+            launch.env.clone(),
+        ),
+        None => super::spawn::command_options(
+            command,
+            call.context.map(maho_tools::definition::ToolContext::cwd),
+            policy,
+        ),
+    }
     .map_err(|error| error.to_string())?;
-    let id_command = options.command.clone();
-    let mut options = options;
     if let Some(launch) = launch {
-        // spawn.ts: `ctx.launchBarrier?.wrap(shell.shell, args)`; `env: { ...ctx.getEnv(), ...envOverrides }`.
+        // spawn.ts: `ctx.launchBarrier?.wrap(shell.shell, args)`.
         let (wrapped, wrapped_args) = launch.barrier.wrap(&options.command, &options.args);
         options.command = wrapped;
         options.args = wrapped_args;
-        options.env = launch
-            .env
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
     }
     let mut options = options.size(
         dimension("cols", settings.default_cols as u16),
@@ -257,7 +270,6 @@ pub async fn execute_configured_bash_with_context(
         }
     }
     if let Some(context) = call.context {
-        options = options.cwd(context.cwd());
         for (key, value) in session_env_overrides(Some(context)) {
             options = options.env(key, value);
         }
@@ -378,9 +390,9 @@ pub async fn execute_configured_bash_with_context(
             .backend()
             == "pipe-fallback"
         {
-            "\n(native PTY unavailable \u{2014} running via pipe fallback; bash_input/bash_resize are limited.)"
+            format!("\n{PIPE_BACKEND_NOTE}")
         } else {
-            ""
+            String::new()
         };
         let mut result = text_result(format!(
             "Command running in background with ID: {id}{backend_note}{}",
@@ -553,6 +565,7 @@ pub async fn execute_configured_bash_with_context(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let runtime = manager.get(&id).ok_or("terminal session missing")?;
+    let backend = runtime.backend();
     let formatted =
         format_terminal_tool_output(&runtime.full_output().map_err(|error| error.to_string())?);
     if call.signal.is_aborted() {
@@ -572,10 +585,11 @@ pub async fn execute_configured_bash_with_context(
         format!("{}\n\n", formatted.text)
     };
     let timed_out_after = || {
-        error_result(format!(
+        let result = error_result(format!(
             "{output_prefix}Command timed out after {} seconds",
             call.params.get("timeout").unwrap_or(&Value::Null)
-        ))
+        ));
+        with_backend_note(result, backend)
     };
     if timed_out_grace {
         return Ok(timed_out_after());
@@ -598,10 +612,10 @@ pub async fn execute_configured_bash_with_context(
                     let mut result = text_result(final_text);
                     result.details = json!({"trust": trust}).as_object().cloned();
                     result.is_error = Some(true);
-                    return Ok(result);
+                    return Ok(with_backend_note(result, backend));
                 }
             }
-            return Ok(error_result(text));
+            return Ok(with_backend_note(error_result(text), backend));
         }
         let mut result = noticed_result(
             if formatted.text.is_empty() {
@@ -617,7 +631,7 @@ pub async fn execute_configured_bash_with_context(
                 .ok_or("exit details missing")?
                 .clone(),
         );
-        return Ok(result);
+        return Ok(with_backend_note(result, backend));
     }
     let description = call.params.get("description").and_then(Value::as_str);
     let auto_reap_minutes = call.params.get("auto_reap_minutes").and_then(Value::as_f64);
@@ -679,7 +693,7 @@ pub async fn execute_configured_bash_with_context(
         details["droppedChars"] = json!(delta.dropped_chars);
     }
     result.details = details.as_object().cloned();
-    Ok(result)
+    Ok(with_backend_note(result, backend))
 }
 #[cfg(test)]
 mod tests {
@@ -1203,6 +1217,141 @@ mod tests {
             )
         );
         manager.lock().unwrap().teardown().unwrap();
+    }
+    /// Runs one command to its end and returns all it printed.
+    async fn run_to_exit(
+        policy: &ShellPolicy,
+        cwd: &std::path::Path,
+        command: &str,
+        background: bool,
+    ) -> Result<String, String> {
+        let manager = Arc::new(Mutex::new(TerminalManager::default()));
+        let context = SessionContext(cwd.to_path_buf());
+        let mut params = json!({"command":command});
+        if background {
+            params["run_in_background"] = json!(true);
+        } else {
+            params["timeout"] = json!(10);
+        }
+        let result = execute_configured_bash(
+            manager.clone(),
+            ToolCall {
+                context: Some(&context),
+                ..call(params)
+            },
+            None,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            policy,
+        )
+        .await;
+        if result.is_err() {
+            assert!(manager.lock().unwrap().list().is_empty());
+        }
+        let result = result?;
+        let mut output = text_of(&result);
+        if background {
+            let id = result.details.as_ref().unwrap()["bash_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let exit = manager.lock().unwrap().get(&id).unwrap().subscribe_exit();
+            tokio::time::timeout(Duration::from_secs(5), wait_exit(exit))
+                .await
+                .unwrap()
+                .unwrap();
+            output = manager
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .full_output()
+                .unwrap();
+        }
+        crate::manager::teardown_shared(&manager).await.unwrap();
+        Ok(output)
+    }
+    #[tokio::test]
+    async fn inherited_secrets_reach_a_command_only_through_the_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = crate::shared::test_secret_policy();
+        for (passthrough, expected) in [
+            (vec![], "[]"),
+            (vec!["MAHO_FAKE_TOKEN".to_owned()], "[leaked]"),
+        ] {
+            policy.env_passthrough = Some(passthrough);
+            for background in [false, true] {
+                let command = "printf '[%s]' \"$MAHO_FAKE_TOKEN\"";
+                let output = run_to_exit(&policy, dir.path(), command, background)
+                    .await
+                    .unwrap();
+                assert!(output.contains(expected), "{background}: {output}");
+            }
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn sandboxed_commands_write_only_in_the_project() {
+        let Some(sandbox) = crate::shared::TestSandbox::new() else {
+            return;
+        };
+        for background in [false, true] {
+            run_to_exit(
+                &sandbox.policy,
+                &sandbox.project,
+                &sandbox.command(),
+                background,
+            )
+            .await
+            .unwrap();
+            sandbox.assert_confined();
+        }
+    }
+    #[tokio::test]
+    async fn a_required_sandbox_that_is_missing_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = ShellPolicy {
+            sandbox: maho_tools::bash_sandbox::BashSandboxMode::Required,
+            agent_dir: Some(dir.path().join("agent")),
+            find_tool: Arc::new(|_| None),
+            ..Default::default()
+        };
+        for background in [false, true] {
+            let error = run_to_exit(&policy, dir.path(), "echo x > ran", background)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("bashSandbox is \"required\" but "),
+                "{error}"
+            );
+            assert!(!dir.path().join("ran").exists());
+        }
+    }
+    #[tokio::test]
+    async fn a_deleted_cwd_is_an_error_and_not_a_run_in_the_home_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let fake_home = home.path().to_string_lossy().into_owned();
+        let policy = ShellPolicy {
+            shell_env: Arc::new(move || {
+                let mut env = maho_core::utils::shell::get_shell_env();
+                env.insert("HOME".to_owned(), fake_home.clone());
+                env
+            }),
+            ..Default::default()
+        };
+        let gone = home.path().join("gone");
+        for background in [false, true] {
+            let error = run_to_exit(&policy, &gone, "echo x > marker", background)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains(&format!(
+                    "Working directory does not exist: {}",
+                    gone.display()
+                )),
+                "{error}"
+            );
+            assert!(!home.path().join("marker").exists());
+        }
     }
     #[tokio::test]
     async fn foreground_window_detaches_live_read_without_killing_runtime() {

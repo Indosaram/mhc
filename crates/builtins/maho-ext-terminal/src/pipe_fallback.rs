@@ -1,5 +1,6 @@
 //! Port of senpi `packages/pty/src/pipe-fallback.ts`: a plain child-process pipe backend used
-//! when `SENPI_PTY_FORCE_PIPE` is set (memory reflection/facts children set it).
+//! when `SENPI_PTY_FORCE_PIPE` is set (memory reflection/facts children set it), or when the system
+//! has no pseudo terminal to give.
 use maho_pty::{PtyError, PtyExit, PtyResult, PtySessionOptions};
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -85,7 +86,11 @@ impl PipeFallbackSession {
                 "Invalid timeoutMs: must be a finite positive number",
             )));
         }
+        options.check_cwd()?;
         let mut command = Command::new(&options.command);
+        if options.exact_env {
+            command.env_clear();
+        }
         command
             .args(&options.args)
             .envs(options.env.iter().cloned())
@@ -263,6 +268,65 @@ mod tests {
         assert!(should_use_pipe_fallback(Some("true")));
         assert!(!should_use_pipe_fallback(Some("0")));
         assert!(!should_use_pipe_fallback(None));
+    }
+    /// What the command printed, once it has exited.
+    fn output_of(options: &PtySessionOptions) -> PtyResult<String> {
+        let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut session = PipeFallbackSession::start(options, move |chunk| {
+            let _ = sender.send(chunk.to_vec());
+        })?;
+        session
+            .wait_in_background()?
+            .join()
+            .map_err(|_| PtyError::from(std::io::Error::other("waiter panicked")))??;
+        let output = receiver.try_iter().flatten().collect();
+        Ok(String::from_utf8(output).map_err(std::io::Error::other)?)
+    }
+    #[test]
+    fn an_exact_env_holds_nothing_from_this_process() -> PtyResult<()> {
+        assert!(std::env::var_os("HOME").is_some());
+        let options = PtySessionOptions::new("/bin/sh")
+            .arg("-c")
+            .arg("printf '%s|%s' \"$KEPT\" \"${HOME-unset}\"")
+            .env("KEPT", "yes")
+            .exact_env();
+        assert_eq!(output_of(&options)?, "yes|unset");
+        Ok(())
+    }
+    #[test]
+    fn the_shell_policy_scrubs_a_pipe_session() -> std::io::Result<()> {
+        let mut policy = crate::shared::test_secret_policy();
+        for (passthrough, expected) in [
+            (vec![], "[]"),
+            (vec!["MAHO_FAKE_TOKEN".to_owned()], "[leaked]"),
+        ] {
+            policy.env_passthrough = Some(passthrough);
+            let launch = crate::tools::spawn::command_options(
+                "printf '[%s]' \"$MAHO_FAKE_TOKEN\"",
+                None,
+                &policy,
+            )?;
+            let output = output_of(&launch.options).map_err(std::io::Error::other)?;
+            assert_eq!(output, expected);
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_deleted_cwd_is_named_like_the_terminal_names_it() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gone = dir.path().join("gone");
+        let options = PtySessionOptions::new("/bin/sh")
+            .arg("-c")
+            .arg("pwd")
+            .cwd(&gone);
+        assert_eq!(
+            output_of(&options).map_err(|error| error.to_string()),
+            Err(format!(
+                "Working directory does not exist: {}\nCannot execute bash commands.",
+                gone.display()
+            ))
+        );
+        Ok(())
     }
     #[test]
     fn pipes_stdin_and_output_then_settles_after_exit() -> PtyResult<()> {

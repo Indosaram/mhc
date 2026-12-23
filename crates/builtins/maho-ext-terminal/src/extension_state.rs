@@ -814,7 +814,7 @@ mod tests {
             ctx: Arc::default(),
             configuration: Arc::new(Mutex::new((
                 crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-                None,
+                crate::settings::ShellPolicy::default(),
             ))),
             session_cwd: Arc::default(),
             backgrounds: Arc::default(),
@@ -1065,11 +1065,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = state(dir.path());
         let context = build_tool_context(&state);
-        assert_eq!(context.shell_path(), None);
-        state.configuration.lock().unwrap().1 = Some("/bin/zsh".to_owned());
+        assert_eq!(context.policy().shell_path, None);
+        state.configuration.lock().unwrap().1.shell_path = Some("/bin/zsh".to_owned());
         state.configuration.lock().unwrap().0.default_cols = 91.0;
         *state.session_cwd.lock().unwrap() = Some(dir.path().to_owned());
-        assert_eq!(context.shell_path().as_deref(), Some("/bin/zsh"));
+        assert_eq!(context.policy().shell_path.as_deref(), Some("/bin/zsh"));
         assert_eq!(context.settings().default_cols, 91.0);
         assert_eq!(context.cwd(), dir.path());
     }

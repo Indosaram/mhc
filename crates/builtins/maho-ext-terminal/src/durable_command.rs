@@ -2,6 +2,7 @@ use crate::{
     manager::TerminalManager,
     monitor_registry::{CommandMonitor, MonitorFireWindow, MonitorSnapshotEntry},
     restore::RestoreOutcome,
+    settings::ShellPolicy,
     terminal_manifest_model::{ManifestMonitor, MonitorRuntimeKind},
 };
 use std::path::Path;
@@ -55,7 +56,7 @@ pub fn restore_command(
     restore_configured_command(
         monitor,
         manager,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         &mut register,
     )
@@ -63,7 +64,7 @@ pub fn restore_command(
 pub fn restore_configured_command(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     register: impl FnMut(
         &str,
@@ -74,7 +75,7 @@ pub fn restore_configured_command(
     restore_configured_command_in(
         monitor,
         manager,
-        shell,
+        policy,
         settings,
         &RestoreEnvironment::default(),
         register,
@@ -124,7 +125,7 @@ pub fn restore_environment(
 pub fn restore_configured_command_in(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     context: &RestoreEnvironment,
     register: impl FnMut(
@@ -136,7 +137,7 @@ pub fn restore_configured_command_in(
     restore_configured_command_in_with_deps(
         monitor,
         manager,
-        shell,
+        policy,
         settings,
         context,
         &RestartableCommandDeps::default(),
@@ -150,7 +151,7 @@ pub fn restore_configured_command_in(
 pub fn restore_configured_command_in_with_deps(
     monitor: &ManifestMonitor,
     manager: &mut TerminalManager,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     context: &RestoreEnvironment,
     deps: &RestartableCommandDeps,
@@ -201,15 +202,16 @@ pub fn restore_configured_command_in_with_deps(
     else {
         return (RestoreOutcome::Lost, None);
     };
-    let Ok((options, stdin)) =
-        crate::tools::spawn::command_options(command, Some(Path::new(cwd)), shell)
-    else {
-        return (RestoreOutcome::Lost, None);
+    let launch = match crate::tools::spawn::command_options(command, Some(Path::new(cwd)), policy) {
+        Ok(launch) => launch,
+        Err(error) => return (RestoreOutcome::Lost, Some(error.to_string())),
     };
     let Ok(env) = restore_environment(monitor, context) else {
         return (RestoreOutcome::Lost, None);
     };
-    let mut options = options.size(settings.default_cols as u16, settings.default_rows as u16);
+    let mut options = launch
+        .options
+        .size(settings.default_cols as u16, settings.default_rows as u16);
     for (key, value) in env {
         options = options.env(key, value);
     }
@@ -221,10 +223,10 @@ pub fn restore_configured_command_in_with_deps(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
-    let Ok(id) = manager.create(command, options) else {
+    let Ok(id) = manager.create_with_id_command(command, &launch.shell, options) else {
         return (RestoreOutcome::Lost, None);
     };
-    if let Some(stdin) = &stdin
+    if let Some(stdin) = &launch.stdin
         && manager
             .get(&id)
             .is_none_or(|runtime| runtime.write(stdin.as_bytes()).is_err())
@@ -311,13 +313,16 @@ mod tests {
         let default_shell = maho_tools::shell::get_shell_config(None)
             .ok()
             .map(|s| s.shell);
-        let shell = if cfg!(windows) {
-            default_shell.as_deref()
-        } else {
-            Some("/bin/bash")
+        let policy = ShellPolicy {
+            shell_path: if cfg!(windows) {
+                default_shell
+            } else {
+                Some("/bin/bash".to_owned())
+            },
+            ..Default::default()
         };
         assert_eq!(
-            restore_configured_command(&saved, &mut manager, shell, &settings, |_, _, _| Ok(())),
+            restore_configured_command(&saved, &mut manager, &policy, &settings, |_, _, _| Ok(())),
             RestoreOutcome::Muted
         );
         await_shell_marker(&mut manager, "33 91\r\nshell:bash\r\n").await;
@@ -325,6 +330,47 @@ mod tests {
         runtime.wait(std::time::Duration::from_secs(5)).unwrap();
         assert_eq!(runtime.full_output().unwrap(), "33 91\r\nshell:bash\r\n");
         manager.teardown().unwrap();
+    }
+    #[tokio::test]
+    async fn a_restored_monitor_gets_no_inherited_secret() {
+        let mut saved = monitor();
+        saved.command = Some("printf '[%s]\\n' \"$MAHO_FAKE_TOKEN\"".to_owned());
+        let mut manager = TerminalManager::default();
+        assert_eq!(
+            restore_configured_command(
+                &saved,
+                &mut manager,
+                &crate::shared::test_secret_policy(),
+                &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+                |_, _, _| Ok(())
+            ),
+            RestoreOutcome::Muted
+        );
+        await_shell_marker(&mut manager, "[]").await;
+        manager.teardown().unwrap();
+    }
+    #[test]
+    fn a_monitor_that_cannot_be_sandboxed_as_required_is_lost_with_the_reason() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let policy = ShellPolicy {
+            sandbox: maho_tools::bash_sandbox::BashSandboxMode::Required,
+            agent_dir: Some(agent_dir.path().to_path_buf()),
+            find_tool: std::sync::Arc::new(|_| None),
+            ..Default::default()
+        };
+        let mut manager = TerminalManager::default();
+        let (outcome, reason) = restore_configured_command_in_with_deps(
+            &monitor(),
+            &mut manager,
+            &policy,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+            &RestoreEnvironment::default(),
+            &RestartableCommandDeps::default(),
+            |_, _, _| Ok(()),
+        );
+        assert_eq!(outcome, RestoreOutcome::Lost);
+        assert!(reason.unwrap().contains("bashSandbox is \"required\" but "));
+        assert!(manager.list().is_empty());
     }
     #[tokio::test]
     async fn restores_once_with_stable_identity_and_fresh_muted_runtime() {
@@ -373,7 +419,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &context,
                 |_, _, _| Ok(())
@@ -438,7 +484,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &context,
                 |_, _, record| {
@@ -459,7 +505,7 @@ mod tests {
             restore_configured_command_in(
                 &saved,
                 &mut manager,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 &RestoreEnvironment::default(),
                 |_, _, _| panic!("an ephemeral watch without time left registered")
@@ -522,7 +568,7 @@ mod tests {
         let (outcome, reason) = restore_configured_command_in_with_deps(
             &saved,
             &mut manager,
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
             &RestoreEnvironment::default(),
             &deps,
