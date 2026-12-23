@@ -796,6 +796,111 @@ async fn a_recheck_finds_a_release_published_after_the_cached_answer() {
     assert_eq!(check(false).await, Some("9999.12.31".into()));
 }
 
+#[test]
+fn a_failed_step_waits_longer_after_each_failure() {
+    const HOUR: u64 = 60 * 60;
+    let root = tempfile::tempdir().expect("cache directory");
+    let log = FailureLog::at(root.path().join("cache/failure.json"));
+    let mut now = 1_000_000;
+    assert_eq!(log.recent("v1", now), None);
+    for (attempt, hours) in [1, 4, 24, 24].into_iter().enumerate() {
+        let error = format!("failure {attempt}");
+        log.record("v1", &error, now).expect("record");
+        assert_eq!(log.recent("v1", now), Some(error.clone()));
+        assert_eq!(log.recent("v1", now + hours * HOUR - 1), Some(error));
+        assert_eq!(log.recent("v1", now + hours * HOUR), None);
+        assert_eq!(log.recent("v2", now), None, "another release is tried");
+        assert_eq!(log.recent("v1", now - 1), None, "the clock was set back");
+        now += hours * HOUR;
+    }
+    log.record("v2", "new release", now).expect("record");
+    assert_eq!(log.recent("v2", now + HOUR), None, "counts from one again");
+    log.record("v2", "again", now).expect("record");
+    log.clear().expect("clear");
+    log.clear().expect("clear nothing");
+    assert_eq!(log.recent("v2", now), None);
+    std::fs::write(root.path().join("cache/failure.json"), "{").expect("damage the record");
+    assert_eq!(log.recent("v2", now), None);
+}
+
+/// Two starts of mhc within the hour ask for the package once.
+#[tokio::test]
+async fn a_failed_automatic_update_is_not_downloaded_again_at_the_next_start() {
+    use crate::native_update::{auto_update_at, pointer};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let _ = socket.read(&mut [0u8; 2048]).await;
+            counted.fetch_add(1, SeqCst);
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let release = |version: &str| Release {
+        version: version.into(),
+        tag: format!("v{version}"),
+        asset_url: format!("{base}/package"),
+        checksum_url: format!("{base}/checksum"),
+        signature_url: None,
+        asset_name: own_asset("linux-x86_64"),
+    };
+    let root = tempfile::tempdir().expect("install root");
+    pointer::publish(root.path(), &pointer::Pointer::new("2026.1.1".into(), None))
+        .expect("pointer");
+    let log = FailureLog::at(root.path().join("failure.json"));
+    let start = async |version: &str, now: u64| {
+        auto_update_at(root.path(), &release(version), &log, now)
+            .await
+            .err()
+            .expect("the update fails")
+    };
+
+    let first = start("9999.1.1", 1_000).await;
+    let after_first = requests.load(SeqCst);
+    assert!(after_first > 0);
+    let second = start("9999.1.1", 1_060).await;
+    assert_eq!(requests.load(SeqCst), after_first, "nothing is downloaded");
+    assert!(second.contains(&first), "{second}");
+    start("9999.1.2", 1_120).await;
+    let after_new = requests.load(SeqCst);
+    assert!(after_new > after_first, "a new release is tried at once");
+    start("9999.1.2", 1_120 + 60 * 60).await;
+    assert!(requests.load(SeqCst) > after_new, "it is tried again later");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_running_updater_is_not_recorded_as_a_failure() {
+    use crate::native_update::{AutoUpdate, auto_update_at, lease::UpdateLease, pointer};
+
+    let root = tempfile::tempdir().expect("install root");
+    pointer::publish(root.path(), &pointer::Pointer::new("2026.1.1".into(), None))
+        .expect("pointer");
+    let _running = UpdateLease::acquire(root.path()).expect("update lease");
+    let log = FailureLog::at(root.path().join("failure.json"));
+    let release = Release {
+        version: "9999.1.1".into(),
+        tag: "v9999.1.1".into(),
+        asset_url: "http://127.0.0.1:1/package".into(),
+        checksum_url: "http://127.0.0.1:1/checksum".into(),
+        signature_url: None,
+        asset_name: own_asset("linux-x86_64"),
+    };
+    let result = auto_update_at(root.path(), &release, &log, 1_000).await;
+    assert!(matches!(result, Ok(AutoUpdate::Busy)));
+    assert_eq!(log.recent("v9999.1.1", 1_000), None);
+}
+
 mod signature_cases {
     use crate::native_update::signature::{FIRST_SIGNED_VERSION, SignatureError, verify_archive};
 

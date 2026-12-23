@@ -516,7 +516,7 @@ const CACHE_SCHEMA_VERSION: u32 = 1;
 const SUCCESS_CACHE_TTL_SECS: u64 = 300;
 const FAILURE_CACHE_TTL_SECS: u64 = 300;
 
-fn write_cache_atomic(path: &Path, record: &CacheRecord) -> Result<(), String> {
+fn write_cache_atomic(path: &Path, record: &impl Serialize) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "missing cache parent dir".to_string())?;
@@ -525,21 +525,87 @@ fn write_cache_atomic(path: &Path, record: &CacheRecord) -> Result<(), String> {
 
     let bytes = serde_json::to_vec_pretty(record)
         .map_err(|e| format!("failed to serialize cache record: {e}"))?;
+    maho_support::write_atomically(path, &bytes)
+        .map_err(|e| format!("failed to replace {}: {e}", path.display()))
+}
 
-    use std::io::Write;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("failed to create temporary cache: {e}"))?;
-    temporary
-        .write_all(&bytes)
-        .map_err(|e| format!("failed to write temporary cache: {e}"))?;
-    temporary
-        .as_file()
-        .sync_all()
-        .map_err(|e| format!("failed to sync cache: {e}"))?;
-    temporary
-        .persist(path)
-        .map_err(|e| format!("failed to atomically replace cache: {e}"))?;
-    Ok(())
+pub(super) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Serialize, Deserialize)]
+struct FailureRecord {
+    tag: String,
+    error: String,
+    at: u64,
+    count: u32,
+}
+
+/// The last failure of an unattended step, kept beside the release cache, so that starting mhc again does
+/// not repeat the step at once.
+pub(super) struct FailureLog {
+    path: PathBuf,
+}
+
+impl FailureLog {
+    /// Failed installations of a release.
+    pub(super) fn updates() -> Self {
+        Self::at(version_cache_path().with_file_name("mhc-update-failure.json"))
+    }
+
+    /// Failed replacements of the root launcher.
+    pub(super) fn launcher() -> Self {
+        Self::at(version_cache_path().with_file_name("mhc-launcher-failure.json"))
+    }
+
+    pub(super) fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// An unreadable file counts as no failure.
+    fn read(&self) -> Option<FailureRecord> {
+        serde_json::from_slice(&std::fs::read(&self.path).ok()?).ok()
+    }
+
+    /// The error of `tag` while it is too early to try it again: for 1 hour after the first failure, 4
+    /// hours after the second and 24 hours after every later one.
+    pub(super) fn recent(&self, tag: &str, now: u64) -> Option<String> {
+        let record = self.read().filter(|record| record.tag == tag)?;
+        let hours = match record.count {
+            0 | 1 => 1,
+            2 => 4,
+            _ => 24,
+        };
+        (record.at <= now && now - record.at < hours * 60 * 60).then_some(record.error)
+    }
+
+    pub(super) fn record(&self, tag: &str, error: &str, now: u64) -> Result<(), String> {
+        let count = self
+            .read()
+            .filter(|record| record.tag == tag)
+            .map_or(1, |record| record.count.saturating_add(1));
+        write_cache_atomic(
+            &self.path,
+            &FailureRecord {
+                tag: tag.to_owned(),
+                error: error.to_owned(),
+                at: now,
+                count,
+            },
+        )
+    }
+
+    pub(super) fn clear(&self) -> Result<(), String> {
+        match std::fs::remove_file(&self.path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("cannot remove {}: {error}", self.path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 fn is_env_truthy(val: Option<&str>) -> bool {
@@ -584,10 +650,7 @@ pub async fn available_cached_with(
         None => target().unwrap_or("unknown").to_string(),
     };
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = unix_now();
 
     if let Ok(bytes) = std::fs::read(cache_path)
         && let Ok(record) = serde_json::from_slice::<CacheRecord>(&bytes)

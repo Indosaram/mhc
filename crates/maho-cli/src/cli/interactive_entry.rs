@@ -172,11 +172,19 @@ pub async fn run(
     let auto_update = session
         .with_settings_manager(|settings| settings.get_bool("autoUpdate"))
         .unwrap_or(true);
-    tokio::spawn(watch_releases(
-        version_sender,
-        auto_update,
-        crate::native_update::release::available_cached,
-    ));
+    tokio::spawn(async move {
+        if auto_update && let Err(error) = crate::native_update::auto_refresh_launcher().await {
+            let _ = version_sender.send(StartupNotice::Warning(format!(
+                "Could not update the mhc launcher: {error}"
+            )));
+        }
+        watch_releases(
+            version_sender,
+            auto_update,
+            crate::native_update::release::available_cached,
+        )
+        .await;
+    });
     if let Some(task) = retention_warning_task {
         forward_retention_warning_notice(task, notice_sender.clone());
     }
