@@ -1,20 +1,12 @@
-use maho_tools::path_utils::{expand_shell_path, home_variable};
-use std::ffi::OsString;
+use maho_tools::path_utils::expand_shell_path;
 use std::path::{Component, Path, PathBuf};
 /// The file a patch header names. Permission checks call this too, so what is checked is what is written.
 ///
 /// SAFETY-DIVERGENCE(senpi gpt-apply-patch/workspace.ts): upstream joins `~/x` to the working directory and leaves
 /// `/c/x` on the current Windows drive; both name the same file here as for the other file tools.
 pub fn resolve_patch_path(cwd: &Path, file_path: &Path) -> PathBuf {
-    resolve_patch_path_with(cwd, file_path, home_variable)
-}
-fn resolve_patch_path_with(
-    cwd: &Path,
-    file_path: &Path,
-    home: impl FnOnce() -> Option<OsString>,
-) -> PathBuf {
     let file_path = match file_path.to_str() {
-        Some(text) => expand_shell_path(text, home),
+        Some(text) => expand_shell_path(text),
         None => file_path.to_path_buf(),
     };
     let path = if file_path.is_absolute() {
@@ -76,22 +68,24 @@ mod tests {
     }
     #[test]
     fn tilde_names_the_home_directory_and_other_characters_stay() {
-        let (project, home) = if cfg!(windows) {
-            (Path::new(r"C:\project"), PathBuf::from(r"C:\Users\me"))
+        let project = Path::new(if cfg!(windows) {
+            r"C:\project"
         } else {
-            (Path::new("/project"), PathBuf::from("/home/me"))
-        };
+            "/project"
+        });
+        let home = expand_shell_path("~");
+        assert!(home.is_absolute());
         for (input, expected) in [
             ("~/notes/x.md", home.join("notes").join("x.md")),
             ("~", home.clone()),
-            ("~/../x", home.parent().unwrap().join("x")),
+            ("~/a/../x", home.join("x")),
             ("~x", project.join("~x")),
             ("./~/x", project.join("~").join("x")),
             ("@x", project.join("@x")),
             ("a\u{3000}b", project.join("a\u{3000}b")),
         ] {
             assert_eq!(
-                resolve_patch_path_with(project, Path::new(input), || Some(home.clone().into())),
+                resolve_patch_path(project, Path::new(input)),
                 expected,
                 "{input}"
             );
