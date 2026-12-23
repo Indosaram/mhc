@@ -211,6 +211,7 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    maho_cli::cli::startup::require_console(maho_cli::cli::startup::command_app_mode(&argv))?;
     if let Some(result) = run_mit_home_entry(&argv) {
         return result;
     }
@@ -899,7 +900,14 @@ fn run() -> Result<(), String> {
             maho_cli::cli::list_models::list_models(&runtime, Some(search))
         ));
     }
-    maho_cli::cli::runtime::require_console(&parsed)?;
+    {
+        use std::io::IsTerminal;
+        maho_cli::cli::startup::require_console(maho_cli::cli::startup::resolve_app_mode(
+            &parsed,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ))?;
+    }
     // First-run setup prompts before the first interactive session on a terminal.
     maho_cli::cli::first_run::first_run_gate(&parsed);
     let runtime = tokio::runtime::Builder::new_current_thread()

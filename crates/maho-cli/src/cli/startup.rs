@@ -24,6 +24,35 @@ pub fn decide(is_tty: bool, has_console: bool, mode: AppMode) -> Result<(), Stri
     }
     Ok(())
 }
+/// [`decide`] for this process. Every way into a terminal UI passes here before it draws.
+pub fn require_console(mode: AppMode) -> Result<(), String> {
+    use std::io::IsTerminal;
+    decide(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        maho_process_env::std_handles::has_console(),
+        mode,
+    )
+}
+/// The mode of the commands that prompt on the terminal outside a session: `mhc config` and `mhc setup` without a
+/// provider. Help, usage errors and every other command count as `Print`.
+pub fn command_app_mode(argv: &[String]) -> AppMode {
+    let prompts = match argv.first().map(String::as_str) {
+        Some("config") => matches!(
+            crate::package_manager_cli::parse_config_command(argv),
+            Ok(Some(options)) if !options.help && options.import_pi.is_none()
+        ),
+        Some("setup") => matches!(
+            maho_onboarding::cli::parse(&argv[1..]),
+            Ok(args) if !args.help && !args.check && args.provider.is_none()
+        ),
+        _ => false,
+    };
+    if prompts {
+        AppMode::Interactive
+    } else {
+        AppMode::Print
+    }
+}
 pub fn resolve_auto_title_sessions(
     mode: AppMode,
     parsed: &Args,

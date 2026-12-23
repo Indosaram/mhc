@@ -89,18 +89,6 @@ pub fn start_usage_polling(agent_dir: &str, report: Arc<dyn Fn(String) + Send + 
     });
 }
 
-/// Fails when the terminal UI would start without a usable console. Called before the first-run prompts, so nothing is
-/// drawn first.
-pub fn require_console(parsed: &Args) -> Result<(), String> {
-    let stdin_tty = std::io::stdin().is_terminal();
-    let stdout_tty = std::io::stdout().is_terminal();
-    startup::decide(
-        stdin_tty && stdout_tty,
-        maho_process_env::std_handles::has_console(),
-        startup::resolve_app_mode(parsed, stdin_tty, stdout_tty),
-    )
-}
-
 pub async fn run(mut parsed: Args) -> Result<(), String> {
     super::setup::register_builtin_apis();
     let stdin_tty = std::io::stdin().is_terminal();
