@@ -40,6 +40,8 @@ struct SessionState {
     warned_size: AtomicBool,
     settles: AtomicU64,
     turn_generation: AtomicU64,
+    /// Signalled after each `turn_generation` step, so an idle timer it outdates ends at once.
+    turn_started: tokio::sync::Notify,
     /// Runs this session launched or reserved, for the completion and health cards.
     tracker: Mutex<crate::cards::CompletionTracker>,
     /// The committed files last read for the projection, with the `HEAD` they were read at.
@@ -47,6 +49,21 @@ struct SessionState {
 }
 
 impl SessionState {
+    /// Counts a new turn and ends the idle timers waiting on an earlier one.
+    fn begin_turn(&self) {
+        self.turn_generation.fetch_add(1, Ordering::Relaxed);
+        self.turn_started.notify_waiters();
+    }
+
+    /// Waits `idle`; whether no turn began since the count was `generation`. A turn that begins
+    /// meanwhile ends the wait.
+    async fn stays_idle(&self, generation: u64, idle: Duration) -> bool {
+        // Created before the count is read, so a turn that begins in between still ends the wait.
+        let turn_started = self.turn_started.notified();
+        self.turn_generation.load(Ordering::Relaxed) == generation
+            && tokio::time::timeout(idle, turn_started).await.is_err()
+    }
+
     /// The store's committed files, read again only when `HEAD` names another commit than at the
     /// last read (a commit's tree never changes).
     fn committed_files(&self) -> Result<Arc<Vec<CommittedFile>>, String> {
@@ -725,6 +742,7 @@ impl Engine {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -853,7 +871,7 @@ impl Engine {
         let store = &state.store;
         let mut additions = TurnAdditions::default();
         if !preview {
-            state.turn_generation.fetch_add(1, Ordering::Relaxed);
+            state.begin_turn();
             if let Some(model) = &ctx.model {
                 let available: Vec<String> = ctx
                     .model_registry
@@ -1064,7 +1082,10 @@ impl Engine {
         let state = Arc::clone(state);
         let session = ctx.session_manager.session_id().to_owned();
         let sessions_dir = ctx.session_manager.get_session_dir();
-        let entries = entries();
+        // PERF-DIVERGENCE(memory-engine.md §8.1): the timer holds the conversation text the dream
+        // journals, not the whole history, and ends when a turn outdates it. Each settle used to
+        // keep a full copy of the history (tool results included) for the whole idle time.
+        let entries = crate::reflection_lane::conversation_entries(&entries());
         let cwd = self.cwd.clone();
         let permissions = self.lane_permissions();
         let sender = self
@@ -1073,8 +1094,10 @@ impl Engine {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(minutes * 60)).await;
-            if state.turn_generation.load(Ordering::Relaxed) != generation {
+            if !state
+                .stays_idle(generation, Duration::from_secs(minutes * 60))
+                .await
+            {
                 return;
             }
             let reserved = crate::reflection_lane::request_dream(
@@ -1938,6 +1961,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -1971,6 +1995,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -1996,6 +2021,35 @@ mod tests {
             serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "We decided to deploy on Fridays."}}),
             serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Noted."}]}}),
         ]
+    }
+
+    /// Given an idle timer that has begun to wait, when a turn begins, then the timer ends and lets
+    /// go of what it holds instead of sleeping out the idle time.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_turn_releases_the_idle_timer_it_outdates() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        let state = SessionState {
+            config: EngineConfig::for_identity(&view, &store.identity),
+            store,
+            reminders: Mutex::default(),
+            reported_omitted: AtomicBool::new(false),
+            warned_size: AtomicBool::new(false),
+            settles: AtomicU64::new(0),
+            turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
+            tracker: Mutex::default(),
+            committed: Mutex::default(),
+        };
+        let idle = Duration::from_secs(1800);
+        let started = tokio::time::Instant::now();
+        let (stayed, ()) = tokio::join!(state.stays_idle(0, idle), async { state.begin_turn() });
+        assert!(!stayed);
+        assert!(!state.stays_idle(0, idle).await, "already outdated");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(state.stays_idle(1, idle).await);
+        assert_eq!(started.elapsed(), idle);
     }
 
     #[test]
@@ -2103,6 +2157,7 @@ mod tests {
             warned_size: AtomicBool::new(true),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         });
@@ -2133,6 +2188,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         };
@@ -2300,6 +2356,7 @@ mod tests {
             warned_size: AtomicBool::new(false),
             settles: AtomicU64::new(0),
             turn_generation: AtomicU64::new(0),
+            turn_started: tokio::sync::Notify::new(),
             tracker: Mutex::default(),
             committed: Mutex::default(),
         })
