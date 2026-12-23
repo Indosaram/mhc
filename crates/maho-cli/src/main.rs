@@ -35,6 +35,15 @@ fn main() {
     }
     // senpi `internal-role.ts`: a process the engine started as a tool child becomes one before anything else runs.
     maho_cli::internal_role::run_internal_role();
+    // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
+    // back. After the internal roles, which pass their standard handles on as they are.
+    if let Err(error) = maho_tool_child::std_handles::make_std_handles_private() {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr(),
+            "Warning: could not keep stdio private from child processes: {error}"
+        );
+    }
     maho_cli::open_file_limit::raise_open_file_limit();
     // The build links rustls with both `ring` and `aws-lc-rs`, so rustls cannot pick a provider on its
     // own and panics on the first TLS handshake that relies on the process default used by reqwest.
@@ -43,8 +52,7 @@ fn main() {
     // senpi `stale-extension-containment.ts`: a retired generation's background task that touches
     // its ctx must not surface as a crash report.
     maho_core::stale_extension_containment::install_stale_extension_panic_containment();
-    // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
-    // back    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
+    // Named "main" so panic reports read exactly as they did on the OS main thread. The OS main
     // thread only waits in `join`, so the process stays effectively single-threaded through the
     // startup environment edits `run()` makes before it starts any other thread.
     let entry = std::thread::Builder::new()
@@ -891,6 +899,7 @@ fn run() -> Result<(), String> {
             maho_cli::cli::list_models::list_models(&runtime, Some(search))
         ));
     }
+    maho_cli::cli::runtime::require_console(&parsed)?;
     // First-run setup prompts before the first interactive session on a terminal.
     maho_cli::cli::first_run::first_run_gate(&parsed);
     let runtime = tokio::runtime::Builder::new_current_thread()

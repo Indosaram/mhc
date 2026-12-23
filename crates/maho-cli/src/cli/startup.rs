@@ -16,6 +16,14 @@ pub fn resolve_app_mode(parsed: &Args, stdin_is_tty: bool, stdout_is_tty: bool) 
         }
     }
 }
+/// Refuses the terminal UI on a terminal without a Windows console: Git Bash's mintty without ConPTY gives pipes that
+/// pass for a terminal, but neither input nor size can be read from them. Every other mode works on such pipes.
+pub fn decide(is_tty: bool, has_console: bool, mode: AppMode) -> Result<(), String> {
+    if mode == AppMode::Interactive && is_tty && !has_console {
+        return Err("This terminal does not give mhc a Windows console. Run mhc in Windows Terminal, use 'winpty mhc', or set MSYS=enable_pcon before starting Git Bash.".to_owned());
+    }
+    Ok(())
+}
 pub fn resolve_auto_title_sessions(
     mode: AppMode,
     parsed: &Args,
