@@ -41,9 +41,7 @@ async fn read_write_baseline_within(
     };
     let mut content = Vec::new();
     Ok(match file.read_to_end(&mut content).await {
-        Ok(_) => WriteBaseline::Present {
-            content: String::from_utf8_lossy(&content).into_owned(),
-        },
+        Ok(_) => WriteBaseline::present(&content),
         Err(_) => WriteBaseline::Unavailable,
     })
 }
@@ -124,7 +122,8 @@ mod tests {
         assert_eq!(
             present.expect("a present file answers"),
             WriteBaseline::Present {
-                content: "before".into()
+                content: "before".into(),
+                encoding: Some(crate::text_encoding::TextEncoding::Utf8),
             }
         );
         assert_eq!(

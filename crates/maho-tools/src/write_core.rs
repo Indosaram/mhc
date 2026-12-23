@@ -12,6 +12,7 @@ use crate::filesystem_policy::{
     FilesystemOperation, FilesystemPolicyChecker, check_filesystem_policy,
 };
 use crate::fs_error_code::{machine_error_fs_code, tool_error_from_machine};
+use crate::text_encoding::{TextEncoding, decode_text};
 use crate::tool_machine::ToolMachine;
 use maho_machine_ops::{OpErrorCode, OpName, PathLockMode, ReadRequest, WriteRequest};
 use serde::{Deserialize, Serialize};
@@ -30,8 +31,27 @@ pub struct WriteToolDetails {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteBaseline {
     Missing,
-    Present { content: String },
+    Present {
+        content: String,
+        /// `None` when the old bytes are no text the tools can decode.
+        encoding: Option<TextEncoding>,
+    },
     Unavailable,
+}
+
+impl WriteBaseline {
+    pub(crate) fn present(bytes: &[u8]) -> Self {
+        match decode_text(bytes) {
+            Ok(decoded) => Self::Present {
+                content: decoded.text.into_owned(),
+                encoding: Some(decoded.encoding),
+            },
+            Err(_) => Self::Present {
+                content: String::from_utf8_lossy(bytes).into_owned(),
+                encoding: None,
+            },
+        }
+    }
 }
 
 pub fn create_write_details(
@@ -44,7 +64,7 @@ pub fn create_write_details(
             operation: "add",
             patch: crate::unified_diff::create_unified_patch("/dev/null", path, "", content, 4),
         }),
-        WriteBaseline::Present { content: old } => {
+        WriteBaseline::Present { content: old, .. } => {
             if old == content {
                 None
             } else {
@@ -169,9 +189,7 @@ fn machine_write_baseline(machine: ToolMachine) -> WriteBaselineReader {
                 )
                 .await
             {
-                Ok(res) => Ok(WriteBaseline::Present {
-                    content: String::from_utf8_lossy(&res.bytes).into_owned(),
-                }),
+                Ok(res) => Ok(WriteBaseline::present(&res.bytes)),
                 // A refused identity file and a filesystem that does not answer both fail the write now instead of
                 // again on the write itself (senpi#6736, senpi#7528).
                 Err(op_err)
@@ -297,11 +315,20 @@ pub fn create_core_write_tool_definition(
                         call.signal.check()?;
                         ops.write_file(&fut_path, &input.content).await?;
                         call.signal.check()?;
+                        let mut message = format!("Successfully wrote to {}", input.path);
+                        if let WriteBaseline::Present {
+                            encoding: Some(encoding),
+                            ..
+                        } = &baseline
+                            && *encoding != TextEncoding::Utf8
+                        {
+                            message.push_str(&format!(
+                                ". The replaced file was {}; the new one is UTF-8.",
+                                encoding.detected_name()
+                            ));
+                        }
                         Ok(ToolResult {
-                            content: vec![ToolContent::text(format!(
-                                "Successfully wrote to {}",
-                                input.path
-                            ))],
+                            content: vec![ToolContent::text(message)],
                             details: create_write_details(&input.path, &input.content, baseline)
                                 .map(serde_json::to_value)
                                 .transpose()?,
