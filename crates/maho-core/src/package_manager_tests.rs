@@ -9,6 +9,8 @@ struct FakeRunner {
     fail: bool,
     latest: Option<String>,
     global_root: Option<String>,
+    /// How `setfattr` and `xattr` fail.
+    attribute_error: Option<fn() -> PackageManagerError>,
 }
 
 impl FakeRunner {
@@ -19,6 +21,11 @@ impl FakeRunner {
             .push(command.clone());
         if self.fail {
             return Err(PackageManagerError::Message("fake failure".into()));
+        }
+        if let Some(error) = self.attribute_error
+            && (command.program == "setfattr" || command.program == "xattr")
+        {
+            return Err(error());
         }
         let args = &command.args;
         if args.first().is_some_and(|arg| arg == "clone") {
@@ -890,6 +897,141 @@ fn npm_wrappers_select_package_manager_specific_peer_flags() {
         for flag in flags {
             assert!(args.iter().any(|arg| arg == flag));
         }
+    }
+}
+
+#[test]
+fn npm_name_ignores_folder_and_windows_extension_in_any_case() {
+    for (command, expected) in [
+        ("C:\\x\\NPM.CMD", "npm"),
+        ("C:/tools/Pnpm.Exe", "pnpm"),
+        ("/usr/local/bin/bun", "bun"),
+        ("npm", "npm"),
+    ] {
+        assert_eq!(
+            DefaultPackageManager::npm_name(&[command.to_owned()]),
+            expected,
+            "{command}"
+        );
+    }
+}
+
+fn install_command(program: &str, path: &Path) -> PackageCommand {
+    PackageCommand {
+        program: program.into(),
+        args: vec!["install".into(), "@scope/demo@^1.2".into()],
+        cwd: None,
+        capture: true,
+        timeout_ms: None,
+        // The spelling Windows uses, which must win over the inherited PATH.
+        env: [("Path".to_owned(), path.to_string_lossy().into_owned())].into(),
+    }
+}
+
+#[test]
+fn package_program_finds_npm_cmd_with_the_commands_own_path_and_directory() {
+    // Given: npm writes an extensionless script next to npm.cmd.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = dir.path().join("bin");
+    put(&bin.join("npm"), "#!/bin/sh");
+    put(&bin.join("npm.cmd"), "@echo off");
+    let mut relative = install_command("bin/npm", Path::new(""));
+    relative.cwd = Some(dir.path().to_string_lossy().into_owned());
+    // When / Then
+    for command in [install_command("npm", &bin), relative] {
+        assert_eq!(
+            PathBuf::from(package_program(&command, true)),
+            bin.join("npm.cmd")
+        );
+        assert_eq!(package_program(&command, false), command.program.as_str());
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn system_runner_runs_npm_cmd_and_keeps_the_version_range() {
+    // Given
+    let bin = tempfile::tempdir().expect("tempdir");
+    put(&bin.path().join("npm"), "#!/bin/sh");
+    put(&bin.path().join("npm.cmd"), "@echo off\r\necho npm %*\r\n");
+    let command = install_command("npm", bin.path());
+    // When
+    let outputs = [
+        SystemPackageProcessRunner.run(command.clone()).await,
+        SystemPackageProcessRunner.run_sync(command),
+    ];
+    // Then
+    for output in outputs {
+        let output = output.expect("npm.cmd runs");
+        assert!(output.starts_with("npm "), "{output}");
+        assert!(output.contains("@scope/demo@^1.2"), "{output}");
+    }
+}
+
+#[tokio::test]
+async fn system_runner_names_a_missing_program() {
+    // Given
+    let empty = tempfile::tempdir().expect("tempdir");
+    let command = install_command("maho-missing-npm", empty.path());
+    // When
+    let errors = [
+        SystemPackageProcessRunner.run(command.clone()).await,
+        SystemPackageProcessRunner.run_sync(command),
+    ];
+    // Then
+    for error in errors {
+        let error = error.expect_err("the program does not exist");
+        assert!(
+            error
+                .to_string()
+                .starts_with("Could not run maho-missing-npm: "),
+            "{error}"
+        );
+        assert!(attributes_unavailable(&error), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn install_warns_about_cloud_sync_only_when_marking_should_have_worked() {
+    let cases: [(fn() -> PackageManagerError, bool); 3] = [
+        (
+            || std::io::Error::from(std::io::ErrorKind::NotFound).into(),
+            false,
+        ),
+        (
+            || {
+                PackageManagerError::Message(
+                    "setfattr failed with exit status: 1: setfattr: npm: Operation not supported"
+                        .into(),
+                )
+            },
+            false,
+        ),
+        (
+            || {
+                PackageManagerError::Message(
+                    "setfattr failed with exit status: 1: setfattr: npm: Permission denied".into(),
+                )
+            },
+            true,
+        ),
+    ];
+    for (attribute_error, warns) in cases {
+        // Given
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut settings = settings(true);
+        let runner = Arc::new(FakeRunner {
+            attribute_error: Some(attribute_error),
+            ..Default::default()
+        });
+        let manager = manager(&dir, &mut settings, runner);
+        // When
+        manager.install("npm:demo", None).await.expect("install");
+        let warnings = manager
+            .exclude_from_cloud_sync(&dir.path().to_string_lossy())
+            .await;
+        // Then: Windows has nothing to mark.
+        assert_eq!(!warnings.is_empty(), warns && cfg!(unix), "{warnings:?}");
     }
 }
 
