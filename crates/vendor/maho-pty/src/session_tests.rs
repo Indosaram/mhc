@@ -100,6 +100,125 @@ fn pty_session_reports_nonexistent_command_error() {
     assert!(result.is_err());
 }
 
+/// A folder path that existed and was deleted, as when a project is removed under a running mhc.
+fn deleted_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("maho-pty-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn pty_session_refuses_a_deleted_cwd() {
+    let cwd = deleted_dir("deleted-cwd");
+
+    let error = PtySession::start(fast_exit_command().cwd(&cwd), |_| {})
+        .err()
+        .expect("a deleted cwd must not start the command");
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Working directory does not exist: {}\nCannot execute bash commands.",
+            cwd.display()
+        )
+    );
+}
+
+/// The folder can vanish after `PtySession::start` checked it, so the spawn itself must fail too
+/// instead of falling back to the home directory.
+#[test]
+fn spawn_does_not_replace_a_missing_cwd_with_home() {
+    let options = fast_exit_command();
+    let mut command = portable_pty::CommandBuilder::new(&options.command);
+    command.args(&options.args);
+    command.env("HOME", std::env::temp_dir());
+    command.env("USERPROFILE", std::env::temp_dir());
+    command.cwd(deleted_dir("spawn-cwd"));
+    let pair = portable_pty::native_pty_system()
+        .openpty(portable_pty::PtySize::default())
+        .unwrap();
+
+    assert!(
+        pair.slave.spawn_command(command).is_err(),
+        "the command ran outside the requested cwd"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_session_runs_in_the_requested_cwd() {
+    let cwd = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("maho-pty-cwd-{}", std::process::id()));
+    std::fs::create_dir_all(&cwd).unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut session = PtySession::start(PtySessionOptions::new("pwd").cwd(&cwd), move |chunk| {
+        seen.lock().unwrap().extend_from_slice(chunk)
+    })
+    .unwrap();
+
+    let exit = session.wait().unwrap();
+    std::fs::remove_dir(&cwd).unwrap();
+
+    assert_eq!(exit.exit_code, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.lock().unwrap()),
+        format!("{}\r\n", cwd.display())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn exact_env_child_sees_only_the_supplied_variables() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut session = PtySession::start(
+        PtySessionOptions::new("/usr/bin/env")
+            .env("MAHO_PTY_EXACT", "yes")
+            .exact_env(),
+        move |chunk| seen.lock().unwrap().extend_from_slice(chunk),
+    )
+    .unwrap();
+
+    assert_eq!(session.wait().unwrap().exit_code, Some(0));
+    // Neither PATH from this process nor a synthesized SHELL reaches the child.
+    assert_eq!(
+        String::from_utf8_lossy(&output.lock().unwrap()),
+        "MAHO_PTY_EXACT=yes\r\n"
+    );
+}
+
+/// `NUMBER_OF_PROCESSORS` is stored in the machine's registry environment on every Windows, so it
+/// comes back through the registry merge unless the environment is exact.
+#[cfg(windows)]
+#[test]
+fn exact_env_child_does_not_get_registry_variables() {
+    let system_root = std::env::var("SystemRoot").unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&output);
+    let mut session = PtySession::start(
+        PtySessionOptions::new(format!("{system_root}\\System32\\cmd.exe"))
+            .arg("/d")
+            .arg("/q")
+            .arg("/c")
+            .arg("set")
+            .env("SystemRoot", &system_root)
+            .env("MAHO_PTY_EXACT", "yes")
+            .exact_env()
+            .timeout(Duration::from_secs(120)),
+        move |chunk| seen.lock().unwrap().extend_from_slice(chunk),
+    )
+    .unwrap();
+
+    assert_eq!(session.wait().unwrap().exit_code, Some(0));
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+    assert!(text.contains("MAHO_PTY_EXACT=yes"), "{text:?}");
+    assert!(!text.contains("NUMBER_OF_PROCESSORS="), "{text:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn pty_session_times_out_hung_command() {

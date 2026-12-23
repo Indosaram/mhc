@@ -498,17 +498,18 @@ impl CommandBuilder {
     pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
 
-        let home = self.get_home_dir()?;
-        let dir: &OsStr = self
-            .cwd
-            .as_ref()
-            .map(|dir| dir.as_os_str())
-            .filter(|dir| std::path::Path::new(dir).is_dir())
-            .unwrap_or(home.as_ref());
-        let shell = self.get_shell();
+        // MAHO-PATCH: an explicit cwd is never replaced by the home directory. If it is missing,
+        // chdir fails and so does the spawn, instead of running the command somewhere else.
+        let dir: OsString = match &self.cwd {
+            Some(dir) => dir.clone(),
+            None => self.get_home_dir()?.into(),
+        };
 
         let mut cmd = if self.is_default_prog() {
+            let shell = self.get_shell();
             let mut cmd = std::process::Command::new(&shell);
+            cmd.env_clear();
+            cmd.env("SHELL", &shell);
 
             // Run the shell as a login shell by prefixing the shell's
             // basename with `-` and setting that as argv0
@@ -516,8 +517,11 @@ impl CommandBuilder {
             cmd.arg0(&format!("-{}", basename));
             cmd
         } else {
-            let resolved = self.search_path(&self.args[0], dir)?;
+            let resolved = self.search_path(&self.args[0], &dir)?;
             let mut cmd = std::process::Command::new(&resolved);
+            // MAHO-PATCH: SHELL is not added here, so a caller that cleared or removed it gets a
+            // child without it. The base environment already carries SHELL for everyone else.
+            cmd.env_clear();
             cmd.arg0(&self.args[0]);
             cmd.args(&self.args[1..]);
             cmd
@@ -525,8 +529,6 @@ impl CommandBuilder {
 
         cmd.current_dir(dir);
 
-        cmd.env_clear();
-        cmd.env("SHELL", shell);
         cmd.envs(self.envs.values().map(
             |EnvEntry {
                  is_from_base_env: _,
@@ -634,11 +636,12 @@ impl CommandBuilder {
     }
 
     pub(crate) fn current_directory(&self) -> Option<Vec<u16>> {
-        let home: Option<&OsStr> = self
-            .get_env("USERPROFILE")
-            .filter(|path| Path::new(path).is_dir());
-        let cwd: Option<&OsStr> = self.cwd.as_deref().filter(|path| Path::new(path).is_dir());
-        let dir: Option<&OsStr> = cwd.or(home);
+        // MAHO-PATCH: an explicit cwd is never replaced by USERPROFILE. If it is missing,
+        // CreateProcessW fails instead of running the command somewhere else.
+        let dir: Option<&OsStr> = self.cwd.as_deref().or_else(|| {
+            self.get_env("USERPROFILE")
+                .filter(|path| Path::new(path).is_dir())
+        });
 
         dir.map(|dir| {
             let mut wide = vec![];
@@ -675,6 +678,10 @@ impl CommandBuilder {
             block.extend(preferred_key.encode_wide());
             block.push(b'=' as u16);
             block.extend(value.encode_wide());
+            block.push(0);
+        }
+        // MAHO-PATCH: CreateProcessW reads up to two NULs, so an empty block needs both.
+        if self.envs.is_empty() {
             block.push(0);
         }
         // and a final terminator for CreateProcessW
