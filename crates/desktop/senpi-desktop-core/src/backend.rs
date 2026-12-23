@@ -102,6 +102,14 @@ pub trait Backend: Send {
         target: &Target,
         caps: &CaptureCaps,
     ) -> CoreResult<(RgbaImage, FrameGeometry)>;
+    /// Finishes whatever the user must approve before input can be sent (the
+    /// Wayland RemoteDesktop dialog). It runs after the gate and before the
+    /// last cancellation check of pointer, text, and chord requests, so an
+    /// approval that arrives after the request expired sends no input.
+    fn prepare_input(&mut self, _target: &Target) -> CoreResult<()> {
+        Ok(())
+    }
+
     fn pointer(
         &mut self,
         target: &Target,

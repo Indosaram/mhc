@@ -10,7 +10,7 @@ use senpi_desktop_core::backend::{Backend, DeliveryMode, PointerEvent};
 use senpi_desktop_core::error::{CoreResult, ErrorCode};
 use senpi_desktop_core::frame::FrameGeometry;
 use senpi_desktop_core::keys::KeyName;
-use senpi_desktop_core::protocol_params::{CaptureParams, PointParams};
+use senpi_desktop_core::protocol_params::{CaptureParams, PointParams, TypeTextParams};
 use senpi_desktop_core::types::{
     CaptureCaps, DesktopCapabilities, DesktopDisplay, DesktopSessionOptions, DesktopWindow, Target,
 };
@@ -189,6 +189,46 @@ async fn a_request_past_its_deadline_fails_timeout() {
         code(session.submit(capture_desktop()).wait().await),
         Some(ErrorCode::Timeout)
     );
+}
+
+#[tokio::test]
+async fn text_longer_than_the_operation_deadline_is_typed_to_the_end() {
+    // Given: a fake that types eight characters per call, 1 ms or more each,
+    // so 5,000 characters take over three times the operation deadline.
+    let timeouts = SessionTimeouts {
+        operation: Duration::from_millis(200),
+        ..SessionTimeouts::default()
+    };
+    let factory = SharedSinkFactory::new(scenario(r#"{"delay_ms": {"type_text": 1}}"#));
+    let sinks = Arc::clone(&factory.sinks);
+    let session =
+        Session::start_supervised(factory, timeouts, live_stop_path()).expect("session starts");
+    session
+        .open(DesktopSessionOptions::default())
+        .wait()
+        .await
+        .expect("opens");
+    // When
+    let typed = session
+        .submit(Op::TypeText(TypeTextParams {
+            target: "101".to_owned(),
+            text: "x".repeat(5_000),
+            opts: None,
+        }))
+        .wait()
+        .await;
+    // Then
+    assert_eq!(typed, Ok(Response::Unit));
+    let sink = sinks.lock().last().cloned().expect("open built a backend");
+    let delivered: usize = sink
+        .ops()
+        .iter()
+        .map(|op| match op {
+            SinkOp::TypeText { text, .. } => text.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(delivered, 5_000);
 }
 
 #[tokio::test]

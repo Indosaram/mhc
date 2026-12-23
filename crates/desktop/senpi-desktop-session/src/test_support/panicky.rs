@@ -42,10 +42,22 @@ impl Watches {
     }
 }
 
+/// Counts `prepare_input` calls: each stands for a consent dialog the user
+/// just answered.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Consents(Arc<AtomicUsize>);
+
+impl Consents {
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 pub(crate) struct PanickyFake {
     pub(crate) inner: FakeBackend,
     pub(crate) panics: Panics,
     pub(crate) watches: Watches,
+    pub(crate) consents: Consents,
 }
 
 impl Backend for PanickyFake {
@@ -78,6 +90,10 @@ impl Backend for PanickyFake {
         caps: &CaptureCaps,
     ) -> CoreResult<(RgbaImage, FrameGeometry)> {
         self.inner.capture(target, caps)
+    }
+    fn prepare_input(&mut self, target: &Target) -> CoreResult<()> {
+        self.consents.0.fetch_add(1, Ordering::SeqCst);
+        self.inner.prepare_input(target)
     }
     fn pointer(
         &mut self,

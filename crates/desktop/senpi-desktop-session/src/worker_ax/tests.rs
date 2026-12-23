@@ -16,6 +16,62 @@ fn overlapping_windows() -> Value {
     json!({"windows": [window("202", 8, 100), window("101", 4242, 100)]})
 }
 
+/// A 2x display with one element around logical (100, 50) and one around
+/// logical (200, 100).
+fn scaled_display() -> Value {
+    let button = |title: &str, x: u32, y: u32| {
+        json!({"role": "button", "native_role": "AXButton", "title": title,
+               "bounds": {"x": x, "y": y, "width": 20, "height": 20}, "actions": ["press"]})
+    };
+    json!({
+        "displays": [{"id": "1", "name": "Retina", "x": 0, "y": 0, "width": 480, "height": 300,
+                      "scale": 2.0, "pixelX": 0, "pixelY": 0, "pixelWidth": 960,
+                      "pixelHeight": 600, "isPrimary": true}],
+        "windows": [{"id": "101", "title": "App", "app": "App", "pid": 7, "x": 0, "y": 0,
+                     "width": 480, "height": 300, "focused": true, "elevated": null}],
+        "ax": {"101": {"role": "window", "native_role": "AXWindow", "title": "App",
+                       "bounds": {"x": 0, "y": 0, "width": 480, "height": 300},
+                       "children": [button("near", 90, 40), button("far", 190, 90)]}}
+    })
+}
+
+/// The title of the element `ax.elementAt` finds at (200, 100) of the desktop.
+fn title_at(harness: &mut Harness, frame_id: Option<String>) -> Result<Option<String>, ErrorCode> {
+    let reply = harness.process(Op::AxElementAt(AxElementAtParams {
+        target: "desktop".into(),
+        x: 200.0,
+        y: 100.0,
+        frame_id,
+    }));
+    match reply {
+        Ok(Response::MaybeNode(node)) => Ok(node.and_then(|node| node.title)),
+        Ok(other) => panic!("unexpected reply: {other:?}"),
+        Err(error) => Err(error.code),
+    }
+}
+
+#[test]
+fn element_at_maps_screenshot_pixels_through_the_named_frame() {
+    // Given: a capture with two pixels per logical point.
+    let mut harness = harness(&scaled_display());
+    let frame = harness.capture("desktop");
+    // When / Then: pixel (200, 100) is the logical point (100, 50); without a
+    // frame the same numbers stay logical.
+    assert_eq!(title_at(&mut harness, Some(frame)), Ok(Some("near".into())));
+    assert_eq!(title_at(&mut harness, None), Ok(Some("far".into())));
+}
+
+#[test]
+fn element_at_refuses_a_frame_that_is_no_longer_the_latest() {
+    let mut harness = harness(&scaled_display());
+    let old = harness.capture("desktop");
+    harness.capture("desktop");
+    assert_eq!(
+        title_at(&mut harness, Some(old)),
+        Err(ErrorCode::InvalidCoordinateFrame)
+    );
+}
+
 fn click(harness: &mut Harness, reference: String) -> Result<Response, ErrorCode> {
     harness
         .process(Op::AxClick(AxClickParams {
@@ -60,6 +116,7 @@ fn ax_click_ignores_unrelated_hit_test_target_provenance() {
         target: "202".into(),
         x: 120.0,
         y: 170.0,
+        frame_id: None,
     })) {
         Ok(Response::MaybeNode(Some(node))) => node.ref_,
         other => panic!("hit test failed: {other:?}"),
