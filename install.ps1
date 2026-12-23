@@ -217,16 +217,24 @@ function Read-Pointer([string]$root) {
     return $null
 }
 
-function Write-Pointer([string]$root, [string]$current, $previous) {
+function Write-PointerFile([string]$path, [string]$current, $previous) {
     $json = if ($previous) { "{`"schemaVersion`":1,`"current`":`"$current`",`"previous`":`"$previous`"}" } else { "{`"schemaVersion`":1,`"current`":`"$current`",`"previous`":null}" }
-    $temporary = Join-Path $work 'current.json.new'
-    [System.IO.File]::WriteAllText($temporary, "$json`n", (New-Object System.Text.UTF8Encoding($false)))
-    $pointerPath = Join-Path $root 'current.json'
+    [System.IO.File]::WriteAllText($path, "$json`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Publish-Pointer([string]$pointerFile, [string]$pointerPath) {
     if (Test-Path -LiteralPath $pointerPath) {
-        Invoke-Retry $pointerPath { [System.IO.File]::Replace($temporary, $pointerPath, [NullString]::Value) }
+        Invoke-Retry $pointerPath { [System.IO.File]::Replace($pointerFile, $pointerPath, [NullString]::Value) }
     } else {
-        Move-Path $temporary $pointerPath
+        Move-Path $pointerFile $pointerPath
     }
+}
+
+# Entries of a flat package in the order they are migrated. mhc.exe and then manifest.json go last: until then they
+# mark the root as flat, so a killed migration can be continued. A rollback uses the reverse order.
+function Get-FlatEntries([string]$directory) {
+    $entries = @(Get-ChildItem -Force -LiteralPath $directory | Where-Object { -not $_.Name.StartsWith('.') -and $_.Name -ne 'versions' -and $_.Name -ne 'current.json' })
+    return @($entries | Sort-Object { @('mhc.exe', 'manifest.json').IndexOf($_.Name.ToLowerInvariant()) })
 }
 
 function Test-SameFile([string]$left, [string]$right) {
@@ -297,8 +305,10 @@ $work = $null
 $oldPointer = $null
 $switching = $false
 $flat = $null
-$launcherNew = $null
+$flatDir = $null
+$pointerSwitching = $false
 $launcherOld = $null
+$launcherCreated = $false
 try {
     # The lock comes before the work directory, so whoever holds it may remove a leftover .install.*.
     try {
@@ -344,6 +354,10 @@ try {
 
     $oldPointer = Read-Pointer $installDir
     $versions = Join-Path $installDir 'versions'
+    $pointerPath = Join-Path $installDir 'current.json'
+    $pointerOld = Join-Path $work 'current.json.old'
+    if ($oldPointer) { Copy-Item -LiteralPath $pointerPath -Destination $pointerOld }
+    $interrupted = $null
 
     # Without a pointer, manifest.json beside mhc.exe marks a flat legacy install. A root that has packages under
     # versions\ but no such manifest only lost its pointer.
@@ -360,6 +374,12 @@ try {
         } elseif (-not (Test-Path -LiteralPath $versions) -or -not (Get-ChildItem -LiteralPath $versions -Directory)) {
             throw "mhc install: $launcher does not belong to an mhc install; use a separate MHC_INSTALL_DIR"
         }
+    } elseif (-not $oldPointer -and (Test-Path -LiteralPath (Join-Path $installDir 'manifest.json')) -and (Test-Path -LiteralPath $versions)) {
+        # A migration killed before its last move left only the manifest behind.
+        $interrupted = Get-ChildItem -LiteralPath $versions -Directory | Where-Object {
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'mhc.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_.FullName 'manifest.json'))
+        } | Select-Object -First 1
+        if ($interrupted) { Move-Path (Join-Path $installDir 'manifest.json') (Join-Path $interrupted.FullName 'manifest.json') }
     }
 
     New-Item -ItemType Directory -Force -Path $versions | Out-Null
@@ -398,6 +418,8 @@ try {
     $previous = $null
     if ($oldPointer) {
         $previous = if ($oldPointer.current -ne $new) { [string]$oldPointer.current } elseif ($oldPointer.previous) { [string]$oldPointer.previous } else { $null }
+    } elseif ($interrupted) {
+        $previous = $interrupted.Name
     }
     $switching = $true
 
@@ -406,8 +428,7 @@ try {
         Write-Host "Migrating the existing flat install ($flat) into versions\$flat..."
         $flatDir = Join-Path $versions $flat
         New-Item -ItemType Directory -Force -Path $flatDir | Out-Null
-        $flatEntries = @(Get-ChildItem -Force -LiteralPath $installDir | Where-Object { -not $_.Name.StartsWith('.') -and $_.Name -ne 'versions' -and $_.Name -ne 'current.json' })
-        foreach ($entry in $flatEntries) { Move-Path $entry.FullName (Join-Path $flatDir $entry.Name) }
+        foreach ($entry in (Get-FlatEntries $installDir)) { Move-Path $entry.FullName (Join-Path $flatDir $entry.Name) }
         $previous = $flat
     }
     if ($previous -eq $new) { $previous = $null }
@@ -415,15 +436,19 @@ try {
     # 3. Switch: pointer first, because either launcher can read it. A running launcher can be renamed but not
     #    replaced or deleted, so the old one moves aside.
     $launcherSource = Join-Path $destination 'mhc-launcher.exe'
-    if (-not (Test-SameFile $launcherSource $launcher)) {
-        $launcherNew = Join-Path $work 'launcher.exe'
-        Copy-Item -LiteralPath $launcherSource -Destination $launcherNew
-    }
-    Write-Pointer $installDir $new $previous
-    if ($launcherNew) {
+    $launcherNew = Join-Path $work 'launcher.exe'
+    $launcherDiffers = -not (Test-SameFile $launcherSource $launcher)
+    if ($launcherDiffers) { Copy-Item -LiteralPath $launcherSource -Destination $launcherNew }
+    $pointerNew = Join-Path $work 'current.json.new'
+    Write-PointerFile $pointerNew $new $previous
+    $pointerSwitching = $true
+    Publish-Pointer $pointerNew $pointerPath
+    if ($launcherDiffers) {
         if (Test-Path -LiteralPath $launcher) {
             $launcherOld = Join-Path $installDir (".mhc.old-" + [System.IO.Path]::GetRandomFileName() + '.exe')
             Move-Path $launcher $launcherOld
+        } else {
+            $launcherCreated = $true
         }
         Move-Path $launcherNew $launcher
     }
@@ -442,22 +467,28 @@ try {
 } finally {
     if ($switching) {
         Restore-Step $launcher {
-            if ($launcherNew -and -not (Test-Path -LiteralPath $launcherNew) -and (Test-Path -LiteralPath $launcher)) {
+            # The file at $launcher is the new one only when the old one stands aside or never existed.
+            $launcherAside = $launcherOld -and (Test-Path -LiteralPath $launcherOld)
+            if (($launcherAside -or $launcherCreated) -and (Test-Path -LiteralPath $launcher)) {
                 Move-Path $launcher (Join-Path $work 'rejected.exe')
             }
-            if ($launcherOld -and (Test-Path -LiteralPath $launcherOld)) { Move-Path $launcherOld $launcher }
+            if ($launcherAside) { Move-Path $launcherOld $launcher }
         }
-        if ($flat) {
+        if ($flatDir -and (Test-Path -LiteralPath $flatDir)) {
             Restore-Step 'the flat install' {
-                foreach ($entry in @(Get-ChildItem -Force -LiteralPath $flatDir)) { Move-Path $entry.FullName (Join-Path $installDir $entry.Name) }
+                $flatEntries = @(Get-FlatEntries $flatDir)
+                [array]::Reverse($flatEntries)
+                foreach ($entry in $flatEntries) { Move-Path $entry.FullName (Join-Path $installDir $entry.Name) }
                 Remove-Item -LiteralPath $flatDir
             }
         }
-        Restore-Step 'current.json' {
-            if ($oldPointer) {
-                Write-Pointer $installDir ([string]$oldPointer.current) $oldPointer.previous
-            } else {
-                Remove-Item -LiteralPath (Join-Path $installDir 'current.json') -Force -ErrorAction SilentlyContinue
+        if ($pointerSwitching) {
+            Restore-Step 'current.json' {
+                if ($oldPointer) {
+                    Publish-Pointer $pointerOld $pointerPath
+                } else {
+                    Remove-Item -LiteralPath $pointerPath -Force -ErrorAction SilentlyContinue
+                }
             }
         }
     }

@@ -448,6 +448,68 @@ async fn a_failed_flat_migration_is_undone() {
     assert_eq!(launcher_version(&fx).await, NEW_VERSION, "the flat payload");
 }
 
+/// A migration killed at either end of its last two moves is completed by the next install.
+#[tokio::test]
+async fn an_interrupted_flat_migration_is_completed() {
+    for payload_moved in [false, true] {
+        let fx = fixture();
+        let work = scratch_dir();
+        copy_tree(&built(work.path(), "old", probe(NEW_VERSION)), &fx.root)
+            .expect("copy flat package");
+        let package = fx.root.join("versions").join(NEW_VERSION);
+        std::fs::create_dir_all(&package).expect("version directory");
+        for entry in std::fs::read_dir(&fx.root).expect("list flat root") {
+            let name = entry.expect("flat entry").file_name();
+            let stays = name == "versions"
+                || name == "manifest.json"
+                || (name == exe("mhc").as_str() && !payload_moved);
+            if !stays {
+                std::fs::rename(fx.root.join(&name), package.join(&name)).expect("move entry");
+            }
+        }
+
+        let new = built(work.path(), "new", probe(NEWER_VERSION));
+        expect_ok(&run(installer(&fx, &new)).await, "continue the migration");
+        assert_migrated(&fx).await;
+    }
+}
+
+async fn assert_migrated(fx: &Fixture) {
+    assert_eq!(
+        pointer(fx),
+        (NEWER_VERSION.to_owned(), Some(NEW_VERSION.to_owned()))
+    );
+    assert_eq!(launcher_version(fx).await, NEWER_VERSION);
+    assert!(!fx.root.join("manifest.json").exists());
+    for name in [
+        exe("mhc"),
+        "manifest.json".to_owned(),
+        "licenses".to_owned(),
+    ] {
+        let path = installed_file(fx, NEW_VERSION, &name);
+        assert!(path.exists(), "missing {}", path.display());
+    }
+}
+
+/// Installs `NEW_VERSION`, then runs `install` with a `NEWER_VERSION` package whose launcher differs and
+/// expects it to fail without touching the first install.
+async fn failed_copy_keeps_the_install(
+    install: impl FnOnce(&Fixture, &Path) -> tokio::process::Command,
+) -> Output {
+    let fx = fixture();
+    let work = scratch_dir();
+    let old = built(work.path(), "old", probe(NEW_VERSION));
+    expect_ok(&run(installer(&fx, &old)).await, "first install");
+    let new = package_with_broken_launcher(work.path(), "new", NEWER_VERSION);
+    let output = run(install(&fx, &new)).await;
+    assert!(!output.status.success(), "{output:?}");
+    assert!(read(&launcher(&fx)) == read(&old.join(exe("mhc-launcher"))));
+    assert_eq!(pointer(&fx), (NEW_VERSION.to_owned(), None));
+    assert_eq!(launcher_version(&fx).await, NEW_VERSION);
+    assert!(leftovers(&fx).is_empty(), "{:?}", leftovers(&fx));
+    output
+}
+
 #[tokio::test]
 async fn a_running_updater_stops_the_installer() {
     let fx = fixture();
@@ -566,6 +628,64 @@ mod unix {
         assert!(versions(&fx).is_empty());
     }
 
+    /// The disk fills up, or the user presses Ctrl+C, while the launcher or its backup is being copied.
+    #[tokio::test]
+    async fn an_unfinished_launcher_copy_keeps_the_old_launcher() {
+        let cp = maho_support::which_safe("cp").expect("cp is not on PATH");
+        for (action, code) in [("exit 1", 1), ("kill -TERM \"$PPID\"; exit 0", 143)] {
+            for file in ["launcher.new", "launcher.old"] {
+                let tools = scratch_dir();
+                write_script(
+                    tools.path(),
+                    "cp",
+                    &format!(
+                        "for target; do :; done\n\
+                         case \"$target\" in */{file}) echo partial >\"$target\"; {action} ;; esac\n\
+                         exec '{}' \"$@\"",
+                        cp.display()
+                    ),
+                );
+                let output = failed_copy_keeps_the_install(|fx, package| {
+                    let mut command = installer(fx, package);
+                    command.env("PATH", path_with(tools.path()));
+                    command
+                })
+                .await;
+                assert_eq!(output.status.code(), Some(code), "{file}: {output:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_killed_flat_migration_is_completed_by_the_next_install() {
+        let mv = maho_support::which_safe("mv").expect("mv is not on PATH");
+        for last_moved in ["licenses", "mhc"] {
+            let fx = fixture();
+            let work = scratch_dir();
+            let old = built(work.path(), "old", probe(NEW_VERSION));
+            copy_tree(&old, &fx.root).expect("copy flat package");
+            let new = built(work.path(), "new", probe(NEWER_VERSION));
+            let tools = work.path().join("tools");
+            // Descriptor 9 holds the update lock; it must be free before the killed installer is reported.
+            write_script(
+                &tools,
+                "mv",
+                &format!(
+                    "'{}' \"$@\" || exit\n\
+                     case \"$1\" in */root/{last_moved}) exec 9>&-; kill -KILL \"$PPID\" ;; esac",
+                    mv.display()
+                ),
+            );
+            let mut command = installer(&fx, &new);
+            command.env("PATH", path_with(&tools));
+            let output = run(command).await;
+            assert_eq!(output.status.code(), None, "{output:?}");
+
+            expect_ok(&run(installer(&fx, &new)).await, "continue the migration");
+            assert_migrated(&fx).await;
+        }
+    }
+
     #[tokio::test]
     async fn the_path_hint_names_the_file_the_shell_reads() {
         let fx = fixture();
@@ -658,6 +778,36 @@ mod windows {
         assert_eq!(pointer(&fx), (NEW_VERSION.to_owned(), None));
         assert_eq!(launcher_version(&fx).await, NEW_VERSION);
         assert!(leftovers(&fx).is_empty(), "{:?}", leftovers(&fx));
+    }
+
+    /// `exit` leaves the script like Ctrl+C does: only its `finally` blocks run.
+    #[tokio::test]
+    async fn an_unfinished_launcher_copy_keeps_the_old_launcher() {
+        for action in ["throw 'disk full'", "exit 130"] {
+            for partial in ["", "[IO.File]::WriteAllText($Destination, 'partial');"] {
+                let script = format!(
+                    "function Copy-Item {{ param($LiteralPath, $Destination, [switch]$Recurse, [switch]$Force) \
+                     if ($Destination -like '*launcher.exe') {{ {partial} {action} }} \
+                     Microsoft.PowerShell.Management\\Copy-Item @PSBoundParameters }}; \
+                     & $env:MHC_TEST_INSTALLER"
+                );
+                failed_copy_keeps_the_install(|fx, package| {
+                    let mut command = tokio::process::Command::new("powershell.exe");
+                    command
+                        .args([
+                            "-NoProfile",
+                            "-NonInteractive",
+                            "-ExecutionPolicy",
+                            "Bypass",
+                        ])
+                        .args(["-Command", &script])
+                        .env("MHC_TEST_INSTALLER", repo_script("install.ps1"));
+                    installer_env(fx, package, &mut command);
+                    command
+                })
+                .await;
+            }
+        }
     }
 
     /// A private key below HKEY_CURRENT_USER, removed when the test ends.

@@ -221,17 +221,18 @@ work=$(mktemp -d "$install_dir/.install.XXXXXX")
 damaged=""       # a damaged package moved out of the way
 switching=0      # 1 while the root is between the old and the new version
 migrating=""     # version of the flat install being moved into versions/
-new_launcher=0   # 1 once the root launcher is being replaced
+new_launcher=""  # "replaced" or "created" once the root launcher is being switched, its backup complete
 
 # Puts the previous launcher, flat install and pointer back.
 rollback() {
-  if [ -e "$work/launcher.old" ]; then
-    mv -f "$work/launcher.old" "$install_dir/mhc"
-  elif [ "$new_launcher" = 1 ]; then
-    rm -f "$install_dir/mhc"
-  fi
+  case "$new_launcher" in
+    replaced) mv -f "$work/launcher.old" "$install_dir/mhc" ;;
+    created) rm -f "$install_dir/mhc" ;;
+  esac
   if [ -n "$migrating" ]; then
-    for entry in "$install_dir/versions/$migrating"/*; do
+    # Reverse order of the migration, so that a kill here can be continued as well.
+    for entry in "$install_dir/versions/$migrating/manifest.json" "$install_dir/versions/$migrating/mhc" \
+      "$install_dir/versions/$migrating"/*; do
       [ -e "$entry" ] || [ -L "$entry" ] || continue
       mv "$entry" "$install_dir/${entry##*/}"
     done
@@ -306,6 +307,14 @@ if [ "$had_pointer" = 0 ] && [ -f "$install_dir/mhc" ] && [ ! -L "$install_dir/m
     for entry in "$install_dir/versions"/*/; do [ ! -d "$entry" ] || packages=1; done
     [ "$packages" = 1 ] || die "$install_dir/mhc does not belong to an mhc install; use a separate MHC_INSTALL_DIR"
   fi
+elif [ "$had_pointer" = 0 ] && [ -f "$install_dir/manifest.json" ]; then
+  # A migration killed before its last move left only the manifest behind.
+  for entry in "$install_dir/versions"/*/; do
+    [ -f "$entry/mhc" ] && [ ! -e "$entry/manifest.json" ] || continue
+    mv "$install_dir/manifest.json" "$entry/manifest.json"
+    old_previous=$(basename "$entry")
+    break
+  done
 fi
 
 mkdir -p "$install_dir/versions"
@@ -336,7 +345,8 @@ previous="$old_previous"
 [ "$had_pointer" = 0 ] || [ "$old_current" = "$new" ] || previous="$old_current"
 switching=1
 
-# 2. Migrate a flat legacy root: every visible top-level entry of the old package moves into versions/<old>.
+# 2. Migrate a flat legacy root: every visible top-level entry of the old package moves into versions/<old>. mhc and
+#    then manifest.json go last: until then they mark the root as flat, so a killed migration can be continued.
 if [ -n "$flat" ]; then
   say "Migrating the existing flat install ($flat) into versions/$flat..."
   mkdir -p "$install_dir/versions/$flat"
@@ -344,9 +354,11 @@ if [ -n "$flat" ]; then
   for entry in "$install_dir"/*; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     name="${entry##*/}"
-    case "$name" in versions | current.json) continue ;; esac
+    case "$name" in versions | current.json | mhc | manifest.json) continue ;; esac
     mv "$entry" "$install_dir/versions/$flat/$name"
   done
+  mv "$install_dir/mhc" "$install_dir/versions/$flat/mhc"
+  mv "$install_dir/manifest.json" "$install_dir/versions/$flat/manifest.json"
   previous="$flat"
 fi
 [ "$previous" != "$new" ] || previous=""
@@ -366,7 +378,7 @@ sync
 # 4. Switch: pointer first, because either launcher can read it. Renames only, so a running launcher keeps its file.
 mv -f "$work/current.json.new" "$install_dir/current.json"
 if [ -e "$work/launcher.new" ]; then
-  new_launcher=1
+  if [ -e "$launcher" ]; then new_launcher=replaced; else new_launcher=created; fi
   mv -f "$work/launcher.new" "$launcher"
 fi
 
