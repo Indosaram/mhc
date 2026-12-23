@@ -169,14 +169,14 @@ fn fake_engine(failing: &'static [&'static str]) -> (EngineLauncher, FakeEngine)
     )
 }
 
-struct Fixture {
-    desktop: NativeDesktop,
+pub(crate) struct Fixture {
+    pub(crate) desktop: NativeDesktop,
     engine: FakeEngine,
     session_dir: tempfile::TempDir,
     _engine_file: tempfile::TempDir,
 }
 
-fn fixture(section: Value, failing: &'static [&'static str]) -> Fixture {
+pub(crate) fn fixture(section: Value, failing: &'static [&'static str]) -> Fixture {
     let engine_file = tempfile::tempdir().expect("tempdir");
     let engine_path = engine_file.path().join(engine_file_name());
     std::fs::write(&engine_path, b"").expect("engine stand-in");
@@ -191,15 +191,20 @@ fn fixture(section: Value, failing: &'static [&'static str]) -> Fixture {
         launcher,
         host_supported: true,
     };
+    let session_dir = tempfile::tempdir().expect("tempdir");
     Fixture {
-        desktop: NativeDesktop::new(config, Path::new("/tmp")),
+        desktop: NativeDesktop::new(
+            config,
+            session_dir.path().join("computer-use"),
+            Path::new("/tmp"),
+        ),
         engine,
-        session_dir: tempfile::tempdir().expect("tempdir"),
+        session_dir,
         _engine_file: engine_file,
     }
 }
 
-fn turn_on(fixture: &mut Fixture) {
+pub(crate) fn turn_on(fixture: &mut Fixture) {
     let reply = fixture
         .desktop
         .command("on", Some(fixture.session_dir.path()));
@@ -304,6 +309,19 @@ fn turning_on_opens_the_engine_session_in_order() {
     assert_eq!(methods, ["engine.hello", "session.open", "stopPath.start"]);
     let open = &requests[1].1;
     assert_eq!(open["display"], json!("all"));
+    // And oversized screenshots go to the private folder, which exists for this user only
+    let artifacts = fixture.session_dir.path().join("computer-use");
+    assert_eq!(open["artifactDir"], json!(artifacts));
+    assert!(artifacts.is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&artifacts)
+            .expect("private folder")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
     let audit = PathBuf::from(open["auditPath"].as_str().expect("audit path"));
     assert!(audit.starts_with(fixture.session_dir.path()));
     assert!(audit.ends_with(AUDIT_FILE_NAME));
@@ -484,8 +502,8 @@ fn a_chord_stop_survives_an_engine_crash() {
 
 #[test]
 fn permission_tiers_split_reads_from_input() {
-    let tiers = |params: Value| -> Vec<String> {
-        computer_permission(&params, true)
+    let tiers_with = |params: Value, native_on: bool| -> Vec<String> {
+        computer_permission(&params, native_on)
             .into_iter()
             .flat_map(|request| {
                 assert_eq!(request.permission, "computer");
@@ -493,12 +511,33 @@ fn permission_tiers_split_reads_from_input() {
             })
             .collect()
     };
+    let tiers = |params: Value| tiers_with(params, true);
     assert_eq!(tiers(json!({"action": "screenshot"})), ["read"]);
     assert_eq!(tiers(json!({"action": "click"})), ["exec"]);
     assert_eq!(tiers(json!({})), ["exec"]);
     assert!(
         computer_permission(&json!({"action": "click", "backend": "browser"}), true).is_empty()
     );
+    // The desktop daemon has the same tiers, named or reached by default, whether or not computer
+    // use is on.
+    for (action, expected) in [
+        ("screenshot", "read"),
+        ("status", "read"),
+        ("sandbox_list", "read"),
+        ("click", "exec"),
+        ("type", "exec"),
+        ("sandbox_start", "exec"),
+        ("sandbox_stop", "exec"),
+    ] {
+        let named = json!({"action": action, "backend": "desktop"});
+        assert_eq!(tiers_with(named.clone(), false), [expected], "{action}");
+        assert_eq!(tiers_with(named, true), [expected], "{action}");
+        assert_eq!(
+            tiers_with(json!({"action": action}), false),
+            [expected],
+            "{action}"
+        );
+    }
     assert_eq!(
         cua_permission(&json!({"action": "wait"}))[0].patterns,
         ["read"]
@@ -679,6 +718,7 @@ fn status_lists_the_paths_tried_when_the_engine_is_missing() {
             launcher,
             host_supported: true,
         },
+        executable_dir.path().join("computer-use"),
         Path::new("/tmp"),
     );
     // When the user runs /computer status
@@ -704,6 +744,7 @@ fn invalid_settings_name_the_offending_keys() {
             launcher,
             host_supported: true,
         },
+        PathBuf::from("/nonexistent/computer-use"),
         Path::new("/tmp"),
     );
     let reply = desktop.command("", None);
@@ -749,7 +790,7 @@ fn settings_defaults_follow_the_spec() {
     let gc_off =
         ComputerSettings::from_section(Some(&json!({"screenshot_gc": {"enabled": false}})));
     assert_eq!(
-        session_open_params(&gc_off, None)["screenshotGc"]["staleMs"],
+        session_open_params(&gc_off, Path::new("/private"), None)["screenshotGc"]["staleMs"],
         json!(u64::MAX)
     );
 }

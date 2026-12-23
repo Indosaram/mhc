@@ -14,6 +14,7 @@
 //!
 //! The user-only rule: `stopPath.resume` is sent only by [`NativeDesktop::command`] for
 //! `/computer resume`; no tool path can resume a latched stop.
+use crate::computer::ensure_private_dir;
 use crate::extension::{Output, clip, number_param, str_param, string_list};
 use base64::Engine as _;
 use maho_ext_api::{AbortSignal, ToolContent, ToolError, ToolPermissionRequest, ToolResult};
@@ -53,10 +54,15 @@ pub const READ_ACTIONS: &[&str] = &[
     "ax_element_at",
     "clipboard_read",
 ];
+/// `desktop` actions that only read; every other action is input (`exec`).
+const DESKTOP_READ_ACTIONS: &[&str] = &["screenshot", "status", "sandbox_list"];
 /// Message of an input action refused because the user stopped computer input.
 pub const USER_STOPPED: &str = "The user stopped computer input. Only the user can lift the stop (with /computer resume); wait for them instead of retrying or working around it.";
 const NOT_ON: &str =
     "Native computer use is not on. Ask the user to run /computer on; tools cannot turn it on.";
+/// Message of a host desktop action of the `desktop` backend refused while computer use is off.
+pub const HOST_DESKTOP_OFF: &str =
+    "The host desktop needs computer use: ask the user to run /computer on, or start a sandbox.";
 const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the desktop engine session stays open. Only the user can lift the stop (with /computer resume); wait for them.";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -185,13 +191,18 @@ impl ComputerSettings {
     }
 }
 
-/// The `session.open` parameters (the engine's `DesktopSessionOptions`) for `settings`.
-pub fn session_open_params(settings: &ComputerSettings, session_dir: Option<&Path>) -> Value {
+/// The `session.open` parameters (the engine's `DesktopSessionOptions`) for `settings`. Screenshots
+/// too large to return inline are saved in `artifact_dir`.
+pub fn session_open_params(
+    settings: &ComputerSettings,
+    artifact_dir: &Path,
+    session_dir: Option<&Path>,
+) -> Value {
     let mut params = json!({
         "display": settings.display,
         "macosCanary": settings.macos_canary,
         "allowHostRelayOnlyStop": settings.allow_host_relay_only_stop,
-        "artifactDir": std::env::temp_dir(),
+        "artifactDir": artifact_dir,
         "screenshotGc": {
             // With collection off nothing is ever stale.
             "staleMs": if settings.screenshot_gc { settings.screenshot_stale_ms } else { u64::MAX },
@@ -688,6 +699,8 @@ impl CommandReply {
 /// Per-session native computer use.
 pub struct NativeDesktop {
     config: ComputerConfig,
+    /// Owner-only folder for screenshots too large to return inline.
+    artifact_dir: PathBuf,
     settings: Result<ComputerSettings, Vec<String>>,
     on: bool,
     engine: Option<EngineClient>,
@@ -702,11 +715,12 @@ pub struct NativeDesktop {
 
 impl NativeDesktop {
     /// Reads the settings once, for the session at `cwd`.
-    pub fn new(config: ComputerConfig, cwd: &Path) -> Self {
+    pub fn new(config: ComputerConfig, artifact_dir: PathBuf, cwd: &Path) -> Self {
         let settings =
             (config.load)(cwd).map(|section| ComputerSettings::from_section(section.as_ref()));
         Self {
             config,
+            artifact_dir,
             settings,
             on: false,
             engine: None,
@@ -894,9 +908,15 @@ impl NativeDesktop {
             EngineLocation::Configured(path) | EngineLocation::BesideExecutable(path) => path,
             EngineLocation::Missing(tried) => return Err(not_found_text(&tried)),
         };
+        ensure_private_dir(&self.artifact_dir)?;
         let io = (self.config.launcher)(&path)?;
         let mut engine = EngineClient::attach(io);
-        if let Err(error) = open_session(&mut engine, &settings, self.session_dir.as_deref()) {
+        if let Err(error) = open_session(
+            &mut engine,
+            &settings,
+            &self.artifact_dir,
+            self.session_dir.as_deref(),
+        ) {
             self.last_exit = engine.shutdown();
             return Err(format!(
                 "The desktop engine did not start: {}",
@@ -1099,6 +1119,19 @@ impl NativeDesktop {
             return Err(USER_STOPPED.into());
         }
         Ok(())
+    }
+
+    /// Refuses an action of the `desktop` backend on the host desktop unless computer use is on and
+    /// not stopped. The engine must run too: it is what listens for the user's stop chord.
+    pub fn host_desktop_guard(&mut self) -> Result<(), String> {
+        if let Some(reason) = self.unavailable() {
+            return Err(reason);
+        }
+        if !self.on {
+            return Err(HOST_DESKTOP_OFF.into());
+        }
+        self.ensure_engine()?;
+        self.input_guard()
     }
 
     /// Runs one `native` backend action of the `computer` tool.
@@ -1394,12 +1427,13 @@ fn stop_reason(status: &Value) -> String {
 fn open_session(
     engine: &mut EngineClient,
     settings: &ComputerSettings,
+    artifact_dir: &Path,
     session_dir: Option<&Path>,
 ) -> Result<(), EngineError> {
     engine.call("engine.hello", json!({}), REQUEST_TIMEOUT)?;
     let opened = engine.call(
         "session.open",
-        session_open_params(settings, session_dir),
+        session_open_params(settings, artifact_dir, session_dir),
         REQUEST_TIMEOUT,
     )?;
     opened
@@ -1750,23 +1784,27 @@ fn engine_action(
     }
 }
 
-/// The `computer` tool's permission requests: tiers apply to the `native` backend only.
+/// The `computer` tool's permission requests: tiers apply to the `native` and `desktop` backends.
+///
+/// Without a `backend` the call can reach the desktop daemon while computer use is off. Whether a
+/// browser tab takes it instead is not known here, so it is asked for as a desktop action.
 pub fn computer_permission(params: &Value, native_on: bool) -> Vec<ToolPermissionRequest> {
     let Some(action) = params.get("action").and_then(Value::as_str) else {
         return tier("exec");
     };
-    let native_tier = if READ_ACTIONS.contains(&action) {
+    let read_actions = match params.get("backend") {
+        Some(Value::String(backend)) if backend == "browser" => return Vec::new(),
+        Some(Value::String(backend)) if backend == "native" => READ_ACTIONS,
+        Some(Value::String(backend)) if backend == "desktop" => DESKTOP_READ_ACTIONS,
+        None if native_on => READ_ACTIONS,
+        None => DESKTOP_READ_ACTIONS,
+        Some(_) => &[],
+    };
+    tier(if read_actions.contains(&action) {
         "read"
     } else {
         "exec"
-    };
-    match params.get("backend") {
-        Some(Value::String(backend)) if backend == "browser" || backend == "desktop" => Vec::new(),
-        Some(Value::String(backend)) if backend == "native" => tier(native_tier),
-        None if native_on => tier(native_tier),
-        None => Vec::new(),
-        Some(_) => tier("exec"),
-    }
+    })
 }
 
 /// The `computer_actions` tool's permission requests.
@@ -1902,4 +1940,4 @@ fn cua_error(code: &str, message: &str, failed_index: Option<usize>) -> ToolResu
 
 #[cfg(test)]
 #[path = "native_desktop_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -56,6 +56,34 @@ fn daemon_starts_answers_and_reports_missing_cua() {
     assert!(daemon.ping().is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn the_daemon_script_lives_in_a_folder_only_this_user_can_use() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("script folder")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    // A new folder, and one left open to others by an earlier version
+    let created = dir.path().join("created");
+    let existing = dir.path().join("existing");
+    std::fs::create_dir(&existing).expect("existing folder");
+    std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o777)).expect("open it");
+    for folder in [&created, &existing] {
+        install_daemon_script(folder).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(mode(folder), 0o700, "{}", folder.display());
+    }
+    // A link planted in its place is refused, even one that already leads to the right script
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&created, &link).expect("link");
+    let error = install_daemon_script(&link).err().unwrap_or_default();
+    assert!(error.contains("not a folder owned by this user"), "{error}");
+}
+
 #[test]
 fn a_missing_interpreter_is_reported() {
     let Ok(dir) = tempfile::tempdir() else { return };
