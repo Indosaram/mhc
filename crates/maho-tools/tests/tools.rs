@@ -479,6 +479,15 @@ async fn local_bash_tracks_backgrounded_process_group_until_killed() {
     assert!(maho_tools::shell::list_tracked_detached_children().is_empty());
 }
 #[test]
+fn an_exited_child_without_survivors_is_not_kept_for_the_shutdown_kill() {
+    // No such process or group: what is left of a child that ended with everything it started.
+    let pid = 2_147_483_001;
+    maho_tools::shell::track_detached_child_pid(pid);
+    maho_tools::shell::note_detached_child_exited(pid);
+    let tracked = maho_tools::shell::list_tracked_detached_children();
+    assert!(tracked.iter().all(|entry| entry.pid != pid), "{tracked:?}");
+}
+#[test]
 fn shell_config_rejects_missing_custom_path_and_classifies_kinds() {
     assert_eq!(
         maho_tools::shell::get_shell_config(Some("/definitely/missing/shell")).unwrap_err(),

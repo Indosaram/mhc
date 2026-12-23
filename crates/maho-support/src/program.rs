@@ -66,14 +66,20 @@ fn has_directory(name: &str, windows: bool) -> bool {
 
 fn search_directories(search: &ProgramSearch<'_>) -> Vec<PathBuf> {
     if search.windows {
-        lookup_ignoring_case("PATH", search.env)
-            .map(|path| split_windows_path(&path.to_string_lossy()))
-            .unwrap_or_default()
+        windows_path_entries(search.env)
     } else {
         (search.env)("PATH")
             .map(|path| std::env::split_paths(&path).collect())
             .unwrap_or_default()
     }
+}
+
+/// The `PATH` entries under Windows rules, on every host: any casing of the name, quotes dropped,
+/// empty and relative entries kept.
+pub fn windows_path_entries(env: &dyn Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    lookup_ignoring_case("PATH", env)
+        .map(|path| split_windows_path(&path.to_string_lossy()))
+        .unwrap_or_default()
 }
 
 /// Splits on `;` outside quotes and drops the quotes, on every host.
