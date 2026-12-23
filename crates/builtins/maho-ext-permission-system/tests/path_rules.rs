@@ -203,6 +203,27 @@ fn a_denied_folder_stays_denied_through_a_link() {
     }
 }
 
+/// The system applies `..` to the folder a link leads to; the write tool folds it in the text before it opens the file.
+#[cfg(unix)]
+#[test]
+fn a_parent_step_after_a_link_is_read_the_way_the_tool_opens_it() {
+    let (_root, project) = project();
+    std::fs::create_dir(project.join("secret/sub")).expect("folder");
+    std::os::unix::fs::symlink("secret/sub", project.join("link")).expect("link");
+    // multiedit has no tool of ours, so both readings count.
+    for (tool, expected) in [
+        ("monitor", Action::Deny),
+        ("multiedit", Action::Deny),
+        ("write", Action::Allow),
+    ] {
+        assert_eq!(
+            with_path(&denied_secret(), &project, tool, "link/../key"),
+            expected,
+            "{tool}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_path_that_cannot_be_resolved_is_refused_only_beside_a_deny_rule() {

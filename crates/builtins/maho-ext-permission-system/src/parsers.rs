@@ -121,6 +121,8 @@ impl TargetResolver {
         }
     }
 }
+/// The files a call opens. Windows folds `..` in the text before it follows a link; elsewhere the system applies it to
+/// the link's target, so it stays in the path here (a tool that folds it first already did so in its resolver).
 fn executed_paths(
     paths: &[String],
     location: (&Path, &Path),
@@ -133,10 +135,13 @@ fn executed_paths(
             .iter()
             .flat_map(|path| {
                 resolver.resolve(path, cwd).into_iter().map(move |opened| {
-                    (
-                        path.clone(),
-                        lexical_resolve(cwd, &expand_home(&opened, home)),
-                    )
+                    let opened = expand_home(&opened, home);
+                    let opened = if cfg!(windows) {
+                        lexical_resolve(cwd, &opened)
+                    } else {
+                        cwd.join(opened)
+                    };
+                    (path.clone(), opened)
                 })
             })
             .collect(),
