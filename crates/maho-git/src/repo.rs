@@ -402,11 +402,12 @@ impl Git {
 
     /// Writes the tree of `HEAD` (or the empty tree on an unborn branch) plus every change in the
     /// work tree, ignored files excepted, through a temporary index; returns the tree id. The real
-    /// index and work tree are not touched.
+    /// index and work tree are not touched. Changes at or below the paths in `leave_out` (relative
+    /// to this directory, with `/`) are not read.
     ///
     /// # Errors
     /// Any git step fails or the temporary index cannot be created.
-    pub fn snapshot_tree(&self, scratch: &Path) -> GitResult<String> {
+    pub fn snapshot_tree(&self, scratch: &Path, leave_out: &[String]) -> GitResult<String> {
         std::fs::create_dir_all(scratch)
             .map_err(|error| GitError::Io(format!("create {}: {error}", scratch.display())))?;
         let index = scratch.join(format!("index-{}-{}", std::process::id(), unique()));
@@ -417,11 +418,39 @@ impl Git {
             } else {
                 temp.run(&["read-tree", "--empty"])?;
             }
-            temp.run(&["add", "-A", "--", "."])?;
+            // By way of stdin: a command line holds only so many paths.
+            let mut pathspec = b".\0".to_vec();
+            for path in self.not_ignored(leave_out)? {
+                pathspec.extend(format!(":(exclude,literal){path}\0").into_bytes());
+            }
+            temp.run_with_input(
+                &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                Some(&pathspec),
+            )?;
             temp.line(&["write-tree"])
         })();
         let _ = std::fs::remove_file(&index);
         result
+    }
+
+    /// `paths` without the ignored ones, which `git add` refuses even in an exclusion.
+    fn not_ignored(&self, paths: &[String]) -> GitResult<Vec<String>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input = paths.join("\0");
+        let ignored =
+            match self.run_with_input(&["check-ignore", "-z", "--stdin"], Some(input.as_bytes())) {
+                Ok(out) => split_nul(&out),
+                // Exit 1: none of them is ignored.
+                Err(GitError::Failed { code: 1, .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            };
+        Ok(paths
+            .iter()
+            .filter(|path| !ignored.contains(path))
+            .cloned()
+            .collect())
     }
 
     /// Tree id of `base` (a tree-ish) with `patch` applied, through a temporary index; tries a

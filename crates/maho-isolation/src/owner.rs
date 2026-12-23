@@ -132,9 +132,6 @@ pub fn clear_stale(root: &Path, include_retained: bool) -> Vec<PathBuf> {
         {
             crate::backend::stop(kind, &owner.source, &merged);
         }
-        if owner.as_ref().is_some_and(|o| o.backend == "worktree") {
-            let _ = maho_git::Git::new(&merged).run(&["worktree", "remove", "--force", "."]);
-        }
         if crate::tree::remove_existing(&path).is_ok() {
             if let Some(owner) = owner.filter(|o| o.backend == "worktree") {
                 let _ = maho_git::Git::new(&owner.source).run(&["worktree", "prune"]);

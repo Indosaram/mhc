@@ -258,12 +258,9 @@ pub fn stop(kind: BackendKind, root: &Path, merged: &Path) {
     if let BackendKind::Cow(cow) = kind {
         let _ = iso::backend(cow).stop(merged);
     }
-    if kind == BackendKind::Worktree {
-        let target = merged.to_string_lossy().into_owned();
-        let _ = Git::new(root).run(&["worktree", "remove", "--force", &target]);
-    }
-    let _ = tree::remove_existing(merged);
-    if kind == BackendKind::Worktree {
+    // Never `git worktree remove`: Git for Windows deletes the files that a junction leads to.
+    let removed = tree::remove_existing(merged).is_ok();
+    if removed && kind == BackendKind::Worktree {
         let _ = Git::new(root).run(&["worktree", "prune"]);
     }
 }

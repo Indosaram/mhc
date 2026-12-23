@@ -55,6 +55,73 @@ fn is_dir_link(link: FileType) -> bool {
     }
 }
 
+/// The junctions under `root`, relative to it with `/`. Git takes a junction for a directory and
+/// would record, as part of the project, the files it leads to. Only Windows has them.
+///
+/// # Errors
+/// A directory or link could not be read.
+pub fn junctions(root: &Path) -> io::Result<Vec<String>> {
+    #[cfg(windows)]
+    {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                let path = entry.path();
+                if kind.is_dir() {
+                    stack.push(path);
+                } else if is_dir_link(kind)
+                    && is_junction(&path)?
+                    && let Ok(rel) = path.strip_prefix(root)
+                {
+                    found.push(rel_string(rel));
+                }
+            }
+        }
+        Ok(found)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        Ok(Vec::new())
+    }
+}
+
+/// Whether the directory link `link` is a junction and not a symlink; std tells no difference.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn is_junction(link: &Path) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FileAttributeTagInfo, GetFileInformationByHandleEx,
+    };
+    /// winnt.h.
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(link)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: `file` is open for the whole call, and `info` is a live, writable struct of the
+    // type and size that this information class fills.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ReparseTag == IO_REPARSE_TAG_MOUNT_POINT)
+}
+
 fn create_symlink(target: &Path, link: &Path, dir: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
