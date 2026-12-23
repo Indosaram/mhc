@@ -19,8 +19,7 @@
     baseline", `captureDeltaPatch` via synthetic trees on a temporary index, `commitToBranch`
     tree = parent + delta) → `src/lifecycle.rs` (adapted: both baseline and result are
     `add -A` snapshot trees, the delta is one tree-to-tree diff);
-  - `packages/coding-agent/src/task/isolation-runner.ts` (failed runs skip capture, patch
-    artifact per task, retain the workspace under a unique `.retained-*` sibling when capture
+  - `packages/coding-agent/src/task/isolation-runner.ts` (patch artifact per task, retain the workspace under a unique `.retained-*` sibling when capture
     fails, `mergeIsolatedChanges` reverse/forward `--check` idempotence, branch cherry-pick with
     the branch kept on failure) → `src/lifecycle.rs`;
   - `packages/coding-agent/src/task/isolation-ownership.ts` (owner marker with pid and process
@@ -37,6 +36,10 @@
   `parseIsolationBackend`/`formatIsolationBackend` and the `ensureIsolation` candidate fallback →
   `src/backend.rs`, `src/settings.rs`. Adapted: no `async_trait`/`diff.rs` (the lifecycle captures
   snapshot trees), `std::sync::Mutex` instead of `parking_lot`.
+- mhc's own, without an upstream original (2026-12-23): a failed or cancelled run keeps its delta as
+  a patch (upstream skips capture), patches are never overwritten, and copied trees with a Cargo
+  target directory get fresh `.rs` times. OmO's public changelog entry for the same feature, which
+  says that it keeps a patch, was seen beforehand; none of its code was used.
 - Not ported: git-dir detaching and submodule handling, nested repositories, AI commit messages, kept-alive
   children, the `worktree` CLI.
 - No SUL source (`crates/omo/**`, in particular `isolation-core`, `senpi-task`, `team-core`; the

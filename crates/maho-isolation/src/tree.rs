@@ -96,7 +96,8 @@ pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copies one path of any kind (file, symlink, directory tree) from `src` to `dst`.
+/// Copies one path (file, symlink, directory tree) from `src` to `dst`. Sockets, fifos and devices
+/// belong to a running process and are left out, as in [`copy_dir_contents`].
 ///
 /// # Errors
 /// Any entry could not be copied.
@@ -113,13 +114,16 @@ pub fn copy_path(src: &Path, dst: &Path) -> io::Result<()> {
         copy_dir_contents(src, dst, &[])?;
         copy_mtime(src, dst);
         Ok(())
-    } else {
+    } else if meta.is_file() {
         copy_file(src, dst)
+    } else {
+        Ok(())
     }
 }
 
 /// Copies the entries of `src` into the existing directory `dst`, recursing; top-level names in
-/// `skip` are left out and symlinks are recreated, never followed.
+/// `skip` are left out and symlinks are recreated, never followed. Sockets, fifos and devices are
+/// left out: opening one fails or blocks.
 ///
 /// # Errors
 /// Any entry could not be copied.
@@ -139,11 +143,59 @@ pub fn copy_dir_contents(src: &Path, dst: &Path, skip: &[&str]) -> io::Result<()
             fs::create_dir_all(&to)?;
             copy_dir_contents(&from, &to, &[])?;
             copy_mtime(&from, &to);
-        } else {
+        } else if kind.is_file() {
             copy_file(&from, &to)?;
         }
     }
     Ok(())
+}
+
+/// Whether `dir` is a Cargo target directory (tagged when Cargo created it) or a profile directory
+/// in one that existed before (it holds the fingerprints).
+fn is_cargo_output(dir: &Path) -> bool {
+    dir.join(".fingerprint").is_dir()
+        || fs::read_to_string(dir.join("CACHEDIR.TAG"))
+            .is_ok_and(|tag| tag.contains("created by cargo"))
+}
+
+/// Makes Cargo rebuild the crates of a tree copied with its `target` directory: gives every `.rs`
+/// file under `root` the current time. Cargo would otherwise take the copied build output as fresh,
+/// although it was compiled with the original's absolute paths (`env!("CARGO_MANIFEST_DIR")`), and a
+/// test run in the copy would read and write the original. Dependencies from a registry stay fresh.
+/// Returns whether anything was touched; a tree without a Cargo target directory is left alone.
+///
+/// # Errors
+/// A directory could not be read or a file's time could not be set.
+pub fn refresh_cargo_sources(root: &Path) -> io::Result<bool> {
+    let mut has_target = false;
+    let mut sources = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if is_cargo_output(&dir) {
+            has_target = true;
+            continue;
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                if entry.file_name() != ".git" {
+                    stack.push(path);
+                }
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                sources.push(path);
+            }
+        }
+    }
+    if !has_target {
+        return Ok(false);
+    }
+    let now = std::time::SystemTime::now();
+    for path in &sources {
+        open_for_times(path)?.set_modified(now)?;
+    }
+    Ok(!sources.is_empty())
 }
 
 /// Size and modification time of one entry of a manifest.
@@ -174,7 +226,7 @@ impl EntryMeta {
     }
 }
 
-/// Relative path (with `/`) → meta of every non-directory entry under `root`.
+/// Relative path (with `/`) → meta of every file and symlink under `root`.
 pub type Manifest = BTreeMap<String, EntryMeta>;
 
 /// Walks `root` (symlinks not followed).
@@ -188,8 +240,12 @@ pub fn manifest(root: &Path) -> io::Result<Manifest> {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if !kind.is_file() && !kind.is_symlink() {
                 continue;
             }
             if let (Some(meta), Ok(rel)) = (EntryMeta::of(&path), path.strip_prefix(root)) {

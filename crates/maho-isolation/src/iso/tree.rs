@@ -99,8 +99,8 @@ pub fn copy_symlink(src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()
 pub trait TreeCopy {
     /// Recreates the symlink `src` at `dst`.
     fn symlink(&self, src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()>;
-    /// Copies any entry that is neither a directory nor a symlink.
-    fn file(&self, src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()>;
+    /// Copies the regular file `src` to `dst`.
+    fn file(&self, src: &Path, dst: &Path) -> IsoResult<()>;
     /// Runs after the directory `dst` has been filled from `src`.
     fn finish_dir(&self, src: &Path, dst: &Path) -> IsoResult<()>;
 }
@@ -108,7 +108,8 @@ pub trait TreeCopy {
 /// Copies the entries of the directory `src` into the existing directory
 /// `dst`, recursing into subdirectories. Top-level entries named in `skip` are
 /// left out; the dispatch uses the directory listing's file types, so
-/// symlinks are never followed.
+/// symlinks are never followed. Sockets, fifos and devices are process-owned
+/// ephemera and are left out.
 pub fn copy_dir_contents(
     src: &Path,
     dst: &Path,
@@ -136,8 +137,8 @@ pub fn copy_dir_contents(
                 .map_err(|err| IsoError::other(format!("create {}: {err}", dst_path.display())))?;
             copy_dir_contents(&src_path, &dst_path, &[], copy)?;
             copy.finish_dir(&src_path, &dst_path)?;
-        } else {
-            copy.file(&src_path, &dst_path, file_type)?;
+        } else if file_type.is_file() {
+            copy.file(&src_path, &dst_path)?;
         }
     }
     Ok(())

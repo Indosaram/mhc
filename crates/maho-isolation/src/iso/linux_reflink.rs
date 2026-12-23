@@ -135,13 +135,7 @@ mod imp {
             Ok(())
         }
 
-        fn file(&self, src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()> {
-            if !file_type.is_file() {
-                return Err(IsoError::other(format!(
-                    "unsupported file type in reflink source: {}",
-                    src.display()
-                )));
-            }
+        fn file(&self, src: &Path, dst: &Path) -> IsoResult<()> {
             clone_file(src, dst)
         }
 

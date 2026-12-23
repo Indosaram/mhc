@@ -41,6 +41,13 @@ fn backend(root: &Path, settings: IsolationSettings) -> TaskIsolation {
     TaskIsolation::with_settings(root, Arc::new(move |_| settings.clone()))
 }
 
+/// Path and text of the patch a note names last.
+fn patch_of(note: &str) -> (String, String) {
+    let path = note.rsplit("Patch: ").next().expect("path").trim();
+    let text = std::fs::read_to_string(path).expect("patch");
+    (path.to_owned(), text)
+}
+
 fn worktrees(dir: &Path) -> usize {
     git(dir, &["worktree", "list", "--porcelain"])
         .lines()
@@ -128,22 +135,36 @@ async fn worktree_mirrors_live_state_and_patch_applies_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn failure_discards_and_no_changes_is_reported() {
+async fn failure_keeps_a_patch_and_no_changes_is_reported() {
     let repo = repo();
     let wt = tempfile::tempdir().expect("wt");
     let iso = backend(wt.path(), IsolationSettings::default());
     let ws = iso.prepare("Fail", repo.path()).await.expect("prepare");
-    std::fs::write(ws.cwd.join("a.txt"), "garbage\n").expect("write");
+    std::fs::write(ws.cwd.join("a.txt"), "half done\n").expect("write");
     let note = iso.finish(&ws, false).await.expect("finish").expect("note");
     assert!(
-        note.contains("did not succeed; its isolated changes were discarded"),
+        note.contains("did not succeed; 1 file changed; not applied"),
         "{note}"
     );
+    let first = patch_of(&note);
+    assert!(first.1.contains("+half done"), "{}", first.1);
     assert_eq!(
         std::fs::read_to_string(repo.path().join("a.txt")).expect("read"),
         "one\ntwo\n"
     );
     assert!(!ws.cwd.exists());
+
+    // The same task resumed: its new patch does not replace the first one.
+    let ws = iso.prepare("Fail", repo.path()).await.expect("prepare");
+    std::fs::write(ws.cwd.join("a.txt"), "second try\n").expect("write");
+    let note = iso.finish(&ws, false).await.expect("finish").expect("note");
+    let second = patch_of(&note);
+    assert!(second.1.contains("+second try"), "{}", second.1);
+    assert_ne!(first.0, second.0);
+    assert_eq!(
+        std::fs::read_to_string(&first.0).expect("first patch"),
+        first.1
+    );
 
     let ws = iso.prepare("Quiet", repo.path()).await.expect("prepare");
     let note = iso.finish(&ws, true).await.expect("finish").expect("note");
@@ -290,6 +311,114 @@ async fn plain_directory_copy_and_write_back() {
         std::fs::read_to_string(src.path().join("keep.txt")).expect("read"),
         "parent edit\n"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_plain_task_keeps_the_copy_only_when_the_patch_is_incomplete() {
+    let src = tempfile::tempdir().expect("src");
+    let wt = tempfile::tempdir().expect("wt");
+    std::fs::write(src.path().join("edit.txt"), "old\n").expect("write");
+    let iso = backend(wt.path(), IsolationSettings::default());
+
+    let ws = iso.prepare("Text", src.path()).await.expect("prepare");
+    std::fs::write(ws.cwd.join("edit.txt"), "new\n").expect("write");
+    let note = iso.finish(&ws, false).await.expect("finish").expect("note");
+    assert!(patch_of(&note).1.contains("-old\n+new"), "{note}");
+    assert!(!note.contains(".retained-"), "{note}");
+
+    let ws = iso.prepare("Binary", src.path()).await.expect("prepare");
+    std::fs::write(ws.cwd.join("made.bin"), b"\0\x01result").expect("write");
+    let note = iso.finish(&ws, false).await.expect("finish").expect("note");
+    let kept = note
+        .rsplit("kept at ")
+        .next()
+        .expect("path")
+        .trim_end_matches('.');
+    assert_eq!(
+        std::fs::read(Path::new(kept).join("made.bin")).expect("kept file"),
+        b"\0\x01result"
+    );
+    assert_eq!(
+        std::fs::read_to_string(src.path().join("edit.txt")).expect("read"),
+        "old\n"
+    );
+    assert!(!src.path().join("made.bin").exists());
+}
+
+/// A copy brings the parent's `target` along; a binary Cargo built there has the parent's path
+/// compiled in and must not be taken as fresh in the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn cargo_rebuilds_a_crate_copied_with_its_target_directory() {
+    fn cargo_run(dir: &Path) -> std::path::PathBuf {
+        let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(dir)
+            .env("CARGO_TARGET_DIR", "target")
+            .env("RUSTC_WRAPPER", "")
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .output()
+            .expect("cargo");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed = String::from_utf8(out.stdout).expect("utf-8");
+        std::fs::canonicalize(printed.trim()).expect("printed directory")
+    }
+    let src = tempfile::tempdir().expect("src");
+    let wt = tempfile::tempdir().expect("wt");
+    std::fs::create_dir(src.path().join("src")).expect("mkdir");
+    std::fs::write(
+        src.path().join("Cargo.toml"),
+        "[package]\nname = \"where-am-i\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .expect("write");
+    let main = "fn main() { println!(\"{}\", env!(\"CARGO_MANIFEST_DIR\")); }\n";
+    std::fs::write(src.path().join("src/main.rs"), main).expect("write");
+    let real = |dir: &Path| std::fs::canonicalize(dir).expect("canonical");
+    assert_eq!(cargo_run(src.path()), real(src.path()));
+
+    let iso = backend(wt.path(), IsolationSettings::default());
+    let ws = iso.prepare("Cargo", src.path()).await.expect("prepare");
+    assert!(ws.cwd.join("target").is_dir());
+    assert_eq!(cargo_run(&ws.cwd), real(&ws.cwd));
+
+    // The refreshed times are neither the child's work nor a change of the parent's.
+    let ws = iso.prepare("Edit", src.path()).await.expect("prepare");
+    let edited = format!("// child\n{main}");
+    std::fs::write(ws.cwd.join("src/main.rs"), &edited).expect("write");
+    let note = iso.finish(&ws, true).await.expect("finish").expect("note");
+    assert!(note.contains("applied 1 changed file "), "{note}");
+    assert_eq!(
+        std::fs::read_to_string(src.path().join("src/main.rs")).expect("read"),
+        edited
+    );
+}
+
+/// A socket cannot be copied and a fifo would block the copy; neither is the task's concern.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sockets_and_fifos_are_left_out_of_a_copy() {
+    let src = tempfile::tempdir().expect("src");
+    let wt = tempfile::tempdir().expect("wt");
+    std::fs::write(src.path().join("a.txt"), "a\n").expect("write");
+    let _listener =
+        std::os::unix::net::UnixListener::bind(src.path().join("live.sock")).expect("bind");
+    let fifo = Command::new("mkfifo")
+        .arg(src.path().join("pipe"))
+        .status()
+        .expect("mkfifo");
+    assert!(fifo.success());
+    let iso = backend(wt.path(), IsolationSettings::default());
+    let ws = iso.prepare("Sock", src.path()).await.expect("prepare");
+    assert!(!ws.cwd.join("live.sock").exists() && !ws.cwd.join("pipe").exists());
+    // A socket the child leaves behind does not stop the write-back either.
+    let _child = std::os::unix::net::UnixListener::bind(ws.cwd.join("child.sock")).expect("bind");
+    std::fs::write(ws.cwd.join("a.txt"), "b\n").expect("write");
+    let note = iso.finish(&ws, true).await.expect("finish").expect("note");
+    assert!(note.contains("applied 1 changed file "), "{note}");
+    assert!(src.path().join("live.sock").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

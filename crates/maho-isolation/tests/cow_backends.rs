@@ -218,6 +218,8 @@ fn btrfs_rejects_a_directory_that_is_not_a_subvolume_root() {
 fn reflink_clone_tree_skips_top_level_entry_and_keeps_symlinks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let lower = lower_tree(dir.path());
+    let _listener =
+        std::os::unix::net::UnixListener::bind(lower.join("nested/live.sock")).expect("bind");
     let merged = dir.path().join("merged");
     let backend = iso::backend(BackendKind::LinuxReflink);
     match backend.clone_tree(&lower, &merged, &[std::ffi::OsStr::new(".git")]) {
@@ -233,6 +235,7 @@ fn reflink_clone_tree_skips_top_level_entry_and_keeps_symlinks() {
         Ok(()) => {}
     }
     assert!(!merged.join(".git").exists());
+    assert!(!merged.join("nested/live.sock").exists());
     assert_eq!(
         std::fs::read_to_string(merged.join("file")).expect("read"),
         "file"

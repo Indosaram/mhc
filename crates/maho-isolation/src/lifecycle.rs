@@ -21,8 +21,13 @@ pub const BRANCH_PREFIX: &str = "mhc/task/";
 pub enum Baseline {
     /// Snapshot tree of the isolation right after it was made, and its `HEAD`.
     Git { tree: String, head: String },
-    /// Manifest of the copy right after it was made.
-    Plain(Manifest),
+    /// Manifests of the copy right after it was made.
+    Plain {
+        /// As copied: what the parent's files looked like (write-back conflict check).
+        source: Manifest,
+        /// As handed to the child, after [`tree::refresh_cargo_sources`] (change detection).
+        copy: Manifest,
+    },
 }
 
 /// A prepared isolation.
@@ -136,7 +141,17 @@ pub fn prepare(
             owner::write_owner(&base, id, &source, used.as_str())
                 .map_err(|e| format!("write owner marker: {e}"))?;
         }
-        let baseline = if is_git {
+        let scan =
+            || tree::manifest(&merged).map_err(|e| format!("scan {}: {e}", merged.display()));
+        let source_manifest = if is_git { None } else { Some(scan()?) };
+        // Everything but a fresh worktree brings the parent's build output along.
+        let refreshed = used != BackendKind::Worktree
+            && tree::refresh_cargo_sources(&merged)
+                .map_err(|e| format!("refresh the Rust sources in {}: {e}", merged.display()))?;
+        let baseline = if let Some(source) = source_manifest {
+            let copy = if refreshed { scan()? } else { source.clone() };
+            Baseline::Plain { source, copy }
+        } else {
             let git = Git::new(&merged);
             let tree = git
                 .snapshot_tree(&base.join("scratch"))
@@ -145,10 +160,6 @@ pub fn prepare(
                 tree,
                 head: git.head().unwrap_or_default(),
             }
-        } else {
-            Baseline::Plain(
-                tree::manifest(&merged).map_err(|e| format!("scan {}: {e}", merged.display()))?,
-            )
         };
         Ok(baseline)
     })();
@@ -265,7 +276,8 @@ fn cleanup(prepared: &Prepared) {
     let _ = tree::remove_existing(&prepared.base);
 }
 
-fn patch_path(prepared: &Prepared) -> PathBuf {
+/// The name of the `attempt`th patch of this task (a resumed task finishes more than once).
+fn patch_path(prepared: &Prepared, attempt: usize) -> PathBuf {
     let segment = prepared
         .base
         .file_name()
@@ -282,15 +294,39 @@ fn patch_path(prepared: &Prepared) -> PathBuf {
             }
         })
         .collect();
-    prepared.patches.join(format!("{segment}-{safe}.patch"))
+    let suffix = if attempt == 1 {
+        String::new()
+    } else {
+        format!("-{attempt}")
+    };
+    prepared
+        .patches
+        .join(format!("{segment}-{safe}{suffix}.patch"))
 }
 
+/// Writes `patch` under a name of its own: the patch of an earlier run may be the only copy of
+/// that run's work.
 fn write_patch(prepared: &Prepared, patch: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
     std::fs::create_dir_all(&prepared.patches)
         .map_err(|e| format!("create {}: {e}", prepared.patches.display()))?;
-    let path = patch_path(prepared);
-    std::fs::write(&path, patch).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(path)
+    let mut attempt = 1;
+    loop {
+        let path = patch_path(prepared, attempt);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(patch)
+                    .map_err(|e| format!("write {}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => return Err(format!("write {}: {e}", path.display())),
+        }
+    }
 }
 
 /// Captures, integrates (or keeps) and cleans up after the child ended; returns the result note.
@@ -302,13 +338,11 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
     }
     note.push_str(": ");
     if !succeeded {
-        cleanup(prepared);
-        note.push_str("the task did not succeed; its isolated changes were discarded.");
-        return note;
+        note.push_str("the task did not succeed; ");
     }
     let outcome = match &prepared.baseline {
-        Baseline::Git { tree, head } => finish_git(prepared, tree, head),
-        Baseline::Plain(manifest) => finish_plain(prepared, manifest),
+        Baseline::Git { tree, head } => finish_git(prepared, tree, head, succeeded),
+        Baseline::Plain { source, copy } => finish_plain(prepared, source, copy, succeeded),
     };
     match outcome {
         Ok((text, keep)) => {
@@ -337,7 +371,16 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
 /// `(note, keep the isolation)`.
 type Outcome = Result<(String, bool), String>;
 
-fn finish_git(prepared: &Prepared, base_tree: &str, head: &str) -> Outcome {
+/// The note for a failed or cancelled task: its changes stay out of the parent, as a patch.
+fn unapplied(files: usize, path: &Path) -> String {
+    format!(
+        "{} changed; not applied. Patch: {}",
+        plural(files, "file", "files"),
+        path.display()
+    )
+}
+
+fn finish_git(prepared: &Prepared, base_tree: &str, head: &str, succeeded: bool) -> Outcome {
     let isolated = Git::new(&prepared.merged);
     let current = isolated
         .snapshot_tree(&prepared.base.join("scratch"))
@@ -353,6 +396,9 @@ fn finish_git(prepared: &Prepared, base_tree: &str, head: &str) -> Outcome {
     }
     let files = count_files(&String::from_utf8_lossy(&patch));
     let path = write_patch(prepared, &patch)?;
+    if !succeeded {
+        return Ok((unapplied(files, &path), false));
+    }
     let parent = Git::new(&prepared.source);
     if prepared.settings.merge == MergeMode::Branch && !head.is_empty() {
         return finish_branch(prepared, &patch, head, files, &path);
@@ -582,8 +628,10 @@ fn text_of(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn plain_patch(prepared: &Prepared, changes: &[Change]) -> String {
+/// The changes as a text diff, and whether it holds all of them (binary files are only named).
+fn plain_patch(prepared: &Prepared, changes: &[Change]) -> (String, bool) {
     let mut out = String::new();
+    let mut complete = true;
     for change in changes {
         let (rel, old, new) = match change {
             Change::Added(rel) => (rel, None, Some(prepared.merged.join(rel))),
@@ -597,6 +645,7 @@ fn plain_patch(prepared: &Prepared, changes: &[Change]) -> String {
         let old_text = old.as_deref().map_or(Some(String::new()), text_of);
         let new_text = new.as_deref().map_or(Some(String::new()), text_of);
         let (Some(old_text), Some(new_text)) = (old_text, new_text) else {
+            complete = false;
             out.push_str(&format!("Binary files a/{rel} and b/{rel} differ\n"));
             continue;
         };
@@ -620,7 +669,7 @@ fn plain_patch(prepared: &Prepared, changes: &[Change]) -> String {
                 .to_string(),
         );
     }
-    out
+    (out, complete)
 }
 
 fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -765,13 +814,27 @@ impl WriteBack {
     }
 }
 
-fn finish_plain(prepared: &Prepared, manifest: &Manifest) -> Outcome {
-    let changes = plain_changes(prepared, manifest)?;
+fn finish_plain(
+    prepared: &Prepared,
+    manifest: &Manifest,
+    copy: &Manifest,
+    succeeded: bool,
+) -> Outcome {
+    let changes = plain_changes(prepared, copy)?;
     if changes.is_empty() {
         return Ok(("no changes.".into(), false));
     }
-    let path = write_patch(prepared, plain_patch(prepared, &changes).as_bytes())?;
+    let (patch, complete) = plain_patch(prepared, &changes);
+    let path = write_patch(prepared, patch.as_bytes())?;
     let files = changes.len();
+    if !succeeded {
+        let text = unapplied(files, &path);
+        return Ok(if complete {
+            (text, false)
+        } else {
+            (format!("{text} (binary files are only named there)."), true)
+        });
+    }
     if !prepared.settings.apply {
         return Ok((
             format!(
@@ -898,7 +961,10 @@ mod tests {
     fn a_failed_write_back_leaves_the_workspace_as_it_was() {
         let (_dir, source, wt) = dirs();
         let prepared = prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
-        let Baseline::Plain(manifest) = &prepared.baseline else {
+        let Baseline::Plain {
+            source: manifest, ..
+        } = &prepared.baseline
+        else {
             panic!("plain baseline");
         };
         std::fs::write(prepared.merged.join("a.txt"), "new\n").expect("write");
