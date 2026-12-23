@@ -16,6 +16,7 @@ maho-tools = { path = "../maho-tools" }
 maho-ai = { path = "../maho-ai" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-machine-ops = { path = "../maho-machine-ops" }
+maho-support = { path = "../maho-support" }
 maho-tool-child = { path = "../maho-tool-child" }
 maho-tui = { path = "../maho-tui" }
 chrono = { workspace = true, features = ["std", "clock"] }
@@ -41,7 +42,7 @@ notify = "=8.2.0"
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 tokio = { workspace = true, features = ["io-util", "io-std", "sync", "rt", "macros", "net", "time", "fs", "signal", "process"] }
 
-# darwin process table, start identity and child listing without a `ps` spawn (safe libproc bindings).
+# darwin process table, zombie state and child listing without a `ps` spawn (safe libproc bindings).
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "=0.14.11"
 

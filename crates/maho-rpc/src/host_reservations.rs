@@ -1,3 +1,4 @@
+use maho_support::process_probe::{self, ProcessProbe};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,88 +32,24 @@ pub fn reservation_file(dir: &Path, session_path: &str) -> PathBuf {
         &format!("{:x}", Sha256::digest(session_path.as_bytes()))[..16]
     ))
 }
-#[cfg(target_os = "linux")]
+/// The start identity of `pid`, read in process on every system (senpi spawns `ps` or PowerShell here). `None` when
+/// the process is gone or its start cannot be read: an unknown identity, never equal to another unknown one.
 pub fn read_process_start_time(pid: u32) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)
-        .map(str::to_owned)
+    observed_start(process_probe::probe(pid))
 }
-/// darwin start identity from libproc `proc_bsdinfo` (arg 1 = zombies too), read in process: the
-/// pinned source spawns `ps -o lstart=`, which is the probe-child shape #1507 removed elsewhere.
-#[cfg(target_os = "macos")]
-pub fn read_process_start_time(pid: u32) -> Option<String> {
-    let info =
-        libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(i32::try_from(pid).ok()?, 1)
-            .ok()?;
-    Some(format!(
-        "{}.{:06}",
-        info.pbi_start_tvsec, info.pbi_start_tvusec
-    ))
-}
-#[cfg(not(unix))]
-pub fn read_process_start_time(pid: u32) -> Option<String> {
-    if pid == std::process::id() {
-        static OWN_START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        Some(OWN_START.get_or_init(|| {
-            std::process::Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command",
-                    &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate.ToFileTimeUtc().ToString()")])
-                .output()
-                .ok()
-                .and_then(|output| {
-                    let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() { Some(s) } else { None }
-                })
-                .unwrap_or_else(|| {
-                    format!("{:?}", std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default().as_millis())
-                })
-        }).clone())
-    } else {
-        std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CreationDate.ToFileTimeUtc().ToString()")])
-            .output()
-            .ok()
-            .and_then(|output| {
-                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty() { Some(s) } else { None }
-            })
+fn observed_start(seen: ProcessProbe) -> Option<String> {
+    match seen {
+        ProcessProbe::Alive { start, .. } => start,
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
     }
 }
-#[cfg(unix)]
+/// Whether `pid` may still run. Only proof of an exit answers `false`, because callers delete or take over what a
+/// dead process owned. Pid 0 in a record names no process.
 pub fn process_is_live(pid: u32) -> bool {
-    let Some(pid) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return false;
-    };
-    match rustix::process::test_kill_process(pid) {
-        Ok(()) => true,
-        Err(error) => error == rustix::io::Errno::PERM,
-    }
+    pid != 0 && may_be_live(&process_probe::probe(pid))
 }
-#[cfg(not(unix))]
-pub fn process_is_live(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    if pid == std::process::id() {
-        return true;
-    }
-    std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}")])
-        .output()
-        .map(|output| {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            stdout.contains(&pid.to_string())
-                && !stdout.contains("No tasks are running")
-                && !stdout.contains("INFO:")
-        })
-        .unwrap_or(false)
+fn may_be_live(seen: &ProcessProbe) -> bool {
+    *seen != ProcessProbe::Dead
 }
 /// Whether `pid` is a process still RUNNING: live, and not an exited-but-unreaped zombie (state Z), which
 /// makes no more writes (senpi `processIsRunning`, senpi#4119). Reads the kernel state in process instead of
@@ -599,9 +536,74 @@ impl Drop for ZombieChild {
         let _ = self.0.wait();
     }
 }
+/// A test child that has exited and was waited for. Keep it while its pid is looked up: on Windows its handle keeps
+/// the pid from being reused.
+#[cfg(test)]
+pub(crate) fn exited_child() -> std::process::Child {
+    // This test program, listing its tests: it ends by itself on every system.
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
+        .arg("--list")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn exiting test child");
+    assert!(child.wait().expect("wait for test child").success());
+    child
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_proven_exit_is_dead_and_an_unread_start_stays_unknown() {
+        let start = Some("7".to_owned());
+        for (seen, live, observed) in [
+            (ProcessProbe::Dead, false, None),
+            (ProcessProbe::Unknown, true, None),
+            (
+                ProcessProbe::Alive {
+                    start: None,
+                    started_ms: None,
+                },
+                true,
+                None,
+            ),
+            (
+                ProcessProbe::Alive {
+                    start: start.clone(),
+                    started_ms: None,
+                },
+                true,
+                start,
+            ),
+        ] {
+            assert_eq!(may_be_live(&seen), live, "{seen:?}");
+            assert_eq!(observed_start(seen), observed);
+        }
+        assert!(!process_is_live(0));
+    }
+    #[test]
+    fn own_claim_is_proven_and_an_exited_owner_is_gone() {
+        let own = std::process::id();
+        let owner = SessionPathOwner {
+            instance_id: "one".into(),
+            host_socket: None,
+            pid: own,
+            process_start_time: read_process_start_time(own),
+            session_path: "/session".into(),
+            attached: Some(true),
+            current: None,
+        };
+        assert!(process_is_live(own));
+        assert_eq!(claim_owner_identity(&owner), ClaimIdentity::Proven);
+        let child = exited_child();
+        assert!(!process_is_live(child.id()));
+        assert_eq!(read_process_start_time(child.id()), None);
+        let exited = SessionPathOwner {
+            pid: child.id(),
+            ..owner
+        };
+        assert_eq!(claim_owner_identity(&exited), ClaimIdentity::Gone);
+    }
     #[test]
     fn bound_reservations_claim_republish_and_release_through_the_reporter() {
         let temp = tempfile::tempdir().unwrap();

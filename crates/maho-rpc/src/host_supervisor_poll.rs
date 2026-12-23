@@ -13,7 +13,8 @@ pub const HOST_WATCH_PPID_BACKUP_INTERVAL_MS: u64 = 5_000;
 pub const HOST_WATCH_IDENTITY_INTERVAL_MS: u64 = 5_000;
 /// Liveness cadence when the recorded supervisor identity is the host's ONLY binding (senpi#3816 review).
 pub const HOST_WATCH_IDENTITY_ONLY_INTERVAL_MS: u64 = 1_000;
-/// How often the recorded start is compared off Linux, where reading it may spawn a probe.
+/// How often the recorded start is compared off Linux. The cadence is senpi's, whose probe there is a child process;
+/// this crate reads it in process.
 pub const HOST_WATCH_SPAWNING_IDENTITY_INTERVAL_MS: u64 = 60_000;
 
 pub use crate::process_start_identity::{RecordedStart, StartComparison, compare_recorded_start};
@@ -43,7 +44,8 @@ pub trait SupervisorProbe: Send {
     fn start(&mut self, pid: u32) -> Option<String>;
 }
 
-/// The real probe: `kill(pid, 0)` and this crate's start-identity reader (ticks on Linux).
+/// The real probe: this crate's in-process liveness and start-identity readers (ticks on Linux). It runs on the host's
+/// event loop every tick, so it must never start a program.
 pub struct OsSupervisorProbe;
 impl SupervisorProbe for OsSupervisorProbe {
     fn alive(&mut self, pid: u32) -> bool {
@@ -170,6 +172,21 @@ mod tests {
             start.elapsed(),
             Duration::from_millis(10_000 + HOST_WATCH_PPID_INTERVAL_MS)
         );
+    }
+    #[test]
+    fn the_os_probe_sees_this_process_with_its_recorded_start_and_an_exited_child_as_dead() {
+        let own = std::process::id();
+        let mut probe = OsSupervisorProbe;
+        assert!(probe.alive(own));
+        let start = probe.start(own).expect("own start");
+        assert_eq!(
+            compare_recorded_start(cfg!(target_os = "linux"), &recorded(&start), Some(&start)),
+            StartComparison::Same
+        );
+        assert_eq!(probe.start(own), Some(start));
+        let child = crate::host_reservations::exited_child();
+        assert!(!probe.alive(child.id()));
+        assert_eq!(probe.start(child.id()), None);
     }
     #[tokio::test(start_paused = true)]
     async fn a_changed_start_fires_only_on_the_identity_tick() {
