@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -34,6 +34,9 @@ pub const MAX_PROJECTED_FILE_BYTES: u64 = 256 * 1024;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long git's output may take to end after git exited. Only a helper that keeps the pipe open
+/// uses it up.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
 const WRITER_LOCK_WAIT: Duration = Duration::from_secs(5);
 const WRITER_LOCK_STEP: Duration = Duration::from_millis(25);
 const SAFE_ID_MAX: usize = 48;
@@ -359,6 +362,7 @@ impl GitOutput {
 }
 
 /// Run git in `dir` with no prompt, no pager and the user's hooks disabled, killed after `timeout`.
+/// The repository is the one `dir` belongs to, whatever repository this process was started for.
 pub fn run_git(
     dir: &Path,
     hooks: &Path,
@@ -366,6 +370,32 @@ pub fn run_git(
     stdin: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<GitOutput, String> {
+    let mut command = git_command(dir, hooks, args);
+    maho_support::clear_repository_env(&mut command);
+    run_to_exit(command, git_label(args), stdin, timeout)
+}
+
+/// [`run_git`] for code that git itself started as a hook: it keeps the repository and index git
+/// exported, because `git commit -a` stages into a temporary index only `GIT_INDEX_FILE` names.
+pub(crate) fn run_git_in_hook(
+    dir: &Path,
+    hooks: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    run_to_exit(
+        git_command(dir, hooks, args),
+        git_label(args),
+        None,
+        timeout,
+    )
+}
+
+fn git_label<'a>(args: &[&'a str]) -> &'a str {
+    args.first().copied().unwrap_or_default()
+}
+
+fn git_command(dir: &Path, hooks: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -376,7 +406,20 @@ pub fn run_git(
         .args(args)
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
+        .env("GIT_PAGER", "cat");
+    command
+}
+
+/// Run `command` (reported as `git <label>`) until it exits or `timeout` passes, feeding it
+/// `stdin`. A helper git leaves behind (fsmonitor, a credential cache) may keep the pipes open, so
+/// after the exit the output gets [`PIPE_GRACE`] to end and unread input is abandoned.
+fn run_to_exit(
+    mut command: Command,
+    label: &str,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    command
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -386,52 +429,78 @@ pub fn run_git(
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
-        .map_err(|error| format!("git {}: {error}", args.first().unwrap_or(&"")))?;
-    let input = stdin.map(<[u8]>::to_vec);
-    let mut child_stdin = child.stdin.take();
-    let writer = std::thread::spawn(move || {
-        if let (Some(pipe), Some(bytes)) = (child_stdin.as_mut(), input) {
+        .map_err(|error| format!("git {label}: {error}"))?;
+    if let (Some(mut pipe), Some(bytes)) = (child.stdin.take(), stdin.map(<[u8]>::to_vec)) {
+        std::thread::spawn(move || {
             let _ignored = pipe.write_all(&bytes);
-        }
-    });
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stdout_pipe.as_mut() {
-            let _ignored = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(pipe) = stderr_pipe.as_mut() {
-            let _ignored = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
+        });
+    }
+    let stdout = PipeReader::start(child.stdout.take());
+    let stderr = PipeReader::start(child.stderr.take());
     let status = match wait_timeout::ChildExt::wait_timeout(&mut child, timeout) {
         Ok(Some(status)) => status,
         Ok(None) => {
             let _ignored = child.kill();
             let _ignored = child.wait();
             return Err(format!(
-                "git {} timed out after {}s",
-                args.first().unwrap_or(&""),
+                "git {label} timed out after {}s",
                 timeout.as_secs()
             ));
         }
         Err(error) => return Err(format!("git: {error}")),
     };
-    let _ignored = writer.join();
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    let deadline = Instant::now() + PIPE_GRACE;
     Ok(GitOutput {
         success: status.success(),
         code: status.code(),
-        stdout,
-        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        stdout: stdout.finish(deadline),
+        stderr: String::from_utf8_lossy(&stderr.finish(deadline)).into_owned(),
     })
+}
+
+/// Reads one output pipe on its own thread, which stops at the first read after the reader is gone.
+struct PipeReader {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    /// Disconnects when the pipe has ended.
+    ended: mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn start(pipe: Option<impl Read + Send + 'static>) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (open, ended) = mpsc::channel();
+        if let Some(mut pipe) = pipe {
+            let target = Arc::downgrade(&bytes);
+            std::thread::spawn(move || {
+                let _open: mpsc::Sender<()> = open;
+                let mut chunk = [0; 16 * 1024];
+                loop {
+                    let count = match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(count) => count,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let Some(bytes) = target.upgrade() else {
+                        break;
+                    };
+                    bytes
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend_from_slice(&chunk[..count]);
+                }
+            });
+        }
+        Self { bytes, ended }
+    }
+
+    /// Everything read once the pipe ended, or by `deadline` when something still holds it open.
+    fn finish(self, deadline: Instant) -> Vec<u8> {
+        let _ended = self
+            .ended
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 /// Whether `path` names memory content (§4.1): the union of the content homes.
@@ -1385,6 +1454,171 @@ mod tests {
             .git_ok(&store.paths.repo, &["rev-list", "--count", "HEAD"])
             .expect("count");
         assert_eq!(again.trim(), "1");
+    }
+
+    /// This test program running only `test`, which takes its child role from the variables the
+    /// caller sets on the command.
+    fn rerun(test: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        command.args(["--exact", test, "--nocapture"]);
+        command
+    }
+
+    /// Seeds a store and commits a note in a child process that inherits `variables` pointing at a
+    /// decoy repository's `.git`; only the store may change.
+    fn commits_only_to_the_store(test: &str, variables: &[(&str, &str)]) {
+        const STORE_ROOT: &str = "MHC_TEST_MEMORY_STORE_ROOT";
+        const NOTE: &str = "notes/a.md";
+        if let Some(root) = std::env::var_os(STORE_ROOT) {
+            let store = MemoryStore::new(Path::new(&root), "proj-12345678");
+            store.open().expect("open");
+            let note = store.paths.repo.join(NOTE);
+            std::fs::create_dir_all(note.parent().expect("parent")).expect("notes");
+            std::fs::write(&note, "---\ndescription: a\n---\nbody\n").expect("note");
+            let _writer = store.writer_lock("test").expect("writer lock");
+            let sha = store
+                .commit_paths(&[NOTE.to_owned()], "add a note")
+                .expect("commit");
+            assert!(sha.is_some());
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir_all(&decoy).expect("decoy");
+        std::fs::write(decoy.join("user.txt"), "user\n").expect("user file");
+        git(&decoy, &["init", "-q"]);
+        git(&decoy, &["add", "user.txt"]);
+        git(
+            &decoy,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "user work",
+            ],
+        );
+        let git_dir = decoy.join(".git");
+        let state = || {
+            let commits = run_git(
+                &decoy,
+                dir.path(),
+                &["rev-list", "--all"],
+                None,
+                GIT_TIMEOUT,
+            )
+            .expect("rev-list");
+            (
+                commits.text(),
+                std::fs::read(git_dir.join("index")).expect("index"),
+                std::fs::read(git_dir.join("config")).expect("config"),
+            )
+        };
+        let before = state();
+
+        let root = dir.path().join("memory");
+        let mut child = rerun(test);
+        child.env(STORE_ROOT, &root).stdin(Stdio::null());
+        for (name, file) in variables {
+            child.env(name, git_dir.join(file));
+        }
+        let output = child.output().expect("child");
+        assert!(output.status.success(), "{output:?}");
+
+        assert_eq!(state(), before);
+        let store = MemoryStore::new(&root, "proj-12345678");
+        let log = store
+            .git_ok(&store.paths.repo, &["log", "--format=%an: %s"])
+            .expect("log");
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                "mhc memory: add a note".to_owned(),
+                format!("mhc memory: {SEED_COMMIT_SUBJECT}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_inherited_git_repository_gets_no_memory_commit() {
+        commits_only_to_the_store(
+            "engine::tests::an_inherited_git_repository_gets_no_memory_commit",
+            &[
+                ("GIT_DIR", ""),
+                ("GIT_INDEX_FILE", "index"),
+                ("GIT_CONFIG", "config"),
+                ("GIT_AUTHOR_NAME", "someone"),
+            ],
+        );
+    }
+
+    /// `git commit -a` exports only its index to the pre-commit hook.
+    #[test]
+    fn an_inherited_index_alone_gets_no_memory_files() {
+        commits_only_to_the_store(
+            "engine::tests::an_inherited_index_alone_gets_no_memory_files",
+            &[("GIT_INDEX_FILE", "index")],
+        );
+    }
+
+    /// A stand-in git exits while a helper it started holds all three pipes until the test lets go.
+    #[test]
+    fn a_helper_that_keeps_the_pipes_does_not_hold_the_call() {
+        use std::net::{TcpListener, TcpStream};
+        const TEST: &str = "engine::tests::a_helper_that_keeps_the_pipes_does_not_hold_the_call";
+        const ROLE: &str = "MHC_TEST_PIPE_ROLE";
+        const RELEASE: &str = "MHC_TEST_PIPE_RELEASE";
+        const READY: &str = "MHC_TEST_PIPE_READY";
+        const LOCALHOST: (&str, u16) = ("127.0.0.1", 0);
+        let payload = "x".repeat(200_000) + "end";
+        let address = |name: &str| std::env::var(name).expect("address");
+        match std::env::var(ROLE).as_deref() {
+            Ok("git") => {
+                let mut stdout = std::io::stdout();
+                stdout.write_all(payload.as_bytes()).expect("payload");
+                stdout.flush().expect("flush");
+                let ready = TcpListener::bind(LOCALHOST).expect("ready");
+                let helper = rerun(TEST)
+                    .env(ROLE, "helper")
+                    .env(READY, ready.local_addr().expect("address").to_string())
+                    .spawn()
+                    .expect("helper");
+                ready.accept().expect("helper is up");
+                drop(helper);
+                std::process::exit(0);
+            }
+            Ok("helper") => {
+                let mut release = TcpStream::connect(address(RELEASE)).expect("release");
+                drop(TcpStream::connect(address(READY)).expect("ready"));
+                // Returns when the test closes its end.
+                let _closed = release.read(&mut [0]);
+                return;
+            }
+            _ => {}
+        }
+
+        let release = TcpListener::bind(LOCALHOST).expect("release");
+        let mut fake = rerun(TEST);
+        fake.env(ROLE, "git")
+            .env(RELEASE, release.local_addr().expect("address").to_string());
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // More input than a pipe holds, and nobody reads it.
+            let input = vec![b'i'; 1 << 20];
+            let _ignored = sender.send(run_to_exit(fake, "fake", Some(&input), GIT_TIMEOUT));
+        });
+        let output = receiver
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the call returns while the helper lives")
+            .expect("fake git");
+        assert!(output.success, "{}", output.stderr);
+        assert!(output.text().contains(&payload), "the output is complete");
+        // The helper connected before the fake exited and lives until this connection closes.
+        release.accept().expect("helper");
     }
 
     #[test]
