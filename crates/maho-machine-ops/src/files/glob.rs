@@ -237,11 +237,13 @@ async fn run_fd_glob(
     }
 
     let mut entries: Vec<GlobEntry> = Vec::new();
+    let mut listed = 0;
     for raw in output.split(|byte| *byte == b'\n') {
         let line = raw.strip_suffix(b"\r").unwrap_or(raw);
         if line.is_empty() {
             continue;
         }
+        listed += 1;
         let path = path_from_line(line).map_err(|err| unreadable_output(&err))?;
         // SAFETY-DIVERGENCE(packages/machine-ops/src/files/local-files.ts): upstream fails the whole glob on an identity
         // file or a hard link to one; here the entry is left out (docs/divergences.md, IDENTITY-SHARED-HOME).
@@ -250,7 +252,8 @@ async fn run_fd_glob(
         }
         entries.push(GlobEntry { path });
     }
-    let truncated = entries.len() >= limit;
+    // fd stopped at `--max-results` lines, the ones left out above included.
+    let truncated = listed >= limit;
     Ok(GlobResult { entries, truncated })
 }
 
@@ -579,7 +582,8 @@ cat "$dir/matches"
             found_paths(&found),
             vec![search.join("plain.txt"), search.join("tail.txt")]
         );
-        assert!(!found.truncated);
+        // fd stopped at its cap, so there may be more matches than the entries that are left.
+        assert!(found.truncated);
     }
 
     /// Linux only: the default macOS filesystem has no such names and fails their lookup.
@@ -603,6 +607,7 @@ cat "$dir/matches"
                 PathBuf::from("z"),
             ]
         );
+        assert!(!found.truncated);
     }
 
     /// A tree with an ignore file, a repository directory, a hidden file and nested sources.
