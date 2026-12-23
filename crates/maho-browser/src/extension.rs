@@ -15,7 +15,7 @@ use crate::computer::{
     SandboxRequest, default_python, install_daemon_script,
 };
 use crate::launch::{self, LaunchFeatures};
-use crate::native_desktop::{self, ComputerConfig, NativeDesktop};
+use crate::native_desktop::{self, CommandReply, ComputerConfig, NativeDesktop, StopHandle};
 use crate::page::{SnapshotOptions, WaitUntil};
 use base64::Engine as _;
 use maho_ext_api::{
@@ -38,7 +38,7 @@ const VALUE_LIMIT: usize = 30_000;
 
 const BROWSER_DESCRIPTION: &str = "Drive a Chromium browser (headless by default) over the DevTools protocol.\n\nTypical loop: `open` a URL, `snapshot` to read the page as an accessibility tree whose interactive elements carry refs like `[ref=e12]`, then act on a ref (or a CSS selector) with `click`, `fill`, `select`, `hover`, `press`, `type` or `scroll`, and `snapshot` again to see the result. Refs come from the latest snapshot; after the page changes, take a new one. Pass `snapshot: true` on an action to get the fresh tree back in the same call.\n\nActions: open (start the browser if needed, open or reuse tab `name`, navigate to `url`), goto, back, forward, reload, snapshot, click, fill (replace a field's value), type (key-by-key into the focused element, or into `target` after focusing it), press (key or chord like `Enter`, `Control+a`), select (pick <select> options by value or label), hover, scroll (`dx`/`dy` pixels, default one screen down), screenshot (viewport, `full_page`, or one `target`; returned as an image and optionally saved to `path`), evaluate (JavaScript expression in the page; promises are awaited; the JSON value is returned), wait (for `target` to be visible, `text` to appear, or `timeout` seconds), tabs (list tabs), close (one tab, or `all: true` to close the browser).\n\nTabs are named (default `main`). JavaScript dialogs are accepted unless `dialogs: \"dismiss\"`. The browser stays open across calls until `close` or the end of the session.";
 
-const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (a Cua sandbox, or the host desktop once the user ran /computer on, through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
+const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (a Cua sandbox, or the host desktop once the user ran /computer on, through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`: pixels of the latest screenshot of the same target, or logical desktop points when there is none yet; element bounds in results are always logical desktop points), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. Input to a `window` is delivered in the background; when an error asks for it, pass `delivery: foreground` to click, double_click, move, drag, scroll, type, key or ax_click, which brings the window to the front for that action. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
 
 /// Host settings for the tools.
 #[derive(Clone, Debug)]
@@ -811,6 +811,13 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         }
         .to_owned()
     });
+    if backend != "native"
+        && params
+            .get("delivery")
+            .is_some_and(|delivery| !delivery.is_null())
+    {
+        return Err("`delivery` works only with backend: \"native\"".into());
+    }
     if backend == "desktop" {
         session.desktop_guard(&action, params, backend_named)?;
     }
@@ -976,11 +983,12 @@ fn computer_schema() -> Value {
             "action": {"type": "string", "enum": ["screenshot", "click", "double_click", "move", "drag", "scroll", "type", "key", "sandbox_start", "sandbox_stop", "sandbox_list", "status", "windows", "displays", "capabilities", "ax_snapshot", "ax_query", "ax_element_at", "clipboard_read", "clipboard_write", "raise_window", "ax_click", "ax_set_value", "close"]},
             "backend": {"type": "string", "enum": ["browser", "native", "desktop"], "description": "default: browser when a browser tab is open, else native when computer use is on, else desktop"},
             "window": {"type": "string", "description": "native: window id (from windows) to target instead of the whole desktop"},
+            "delivery": {"type": "string", "enum": ["background", "foreground"], "description": "native: background (default), or foreground to bring the window to the front for this action"},
             "ref": {"type": "string", "description": "native: accessibility element ref for ax_click/ax_set_value"},
             "value": {"type": "string", "description": "native: text for ax_set_value or clipboard_write"},
             "query": {"type": "object", "description": "native ax_query filter", "properties": {"role": {"type": "string"}, "title": {"type": "string"}, "value": {"type": "string"}, "limit": {"type": "integer"}}},
             "max_depth": {"type": "integer", "description": "native ax_snapshot depth limit"},
-            "timeout": {"type": "number", "description": "native: per-request timeout in seconds"},
+            "timeout": {"type": "number", "description": "native: per-request timeout in seconds (default 60, more for long text; at most 300)"},
             "name": {"type": "string", "description": "browser tab (default 'main')"},
             "x": {"type": "number"},
             "y": {"type": "number"},
@@ -1143,16 +1151,34 @@ fn computer_completions(prefix: &str) -> Vec<AutocompleteItem> {
         .collect()
 }
 
-/// `/computer on|off|status|stop|resume`, on hosts the desktop engine supports.
-fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session>>) {
-    if !session
+/// Runs one `/computer` command given when `stops_seen` stops had been made. `stop` does not wait
+/// for the session, which a running action holds.
+fn run_computer_command(
+    session: &Mutex<Session>,
+    stop: &StopHandle,
+    stops_seen: u64,
+    args: &str,
+    session_dir: Option<&Path>,
+) -> CommandReply {
+    if args.trim() == "stop" {
+        return stop.stop();
+    }
+    session
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .native
-        .host_supported()
-    {
-        return;
-    }
+        .command_after(stops_seen, args, session_dir)
+}
+
+/// `/computer on|off|status|stop|resume`, on hosts the desktop engine supports.
+fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session>>) {
+    let stop = {
+        let session = session.lock().unwrap_or_else(PoisonError::into_inner);
+        if !session.native.host_supported() {
+            return;
+        }
+        session.native.stop_handle()
+    };
     let session = Arc::clone(session);
     api.register_command_with_completions(
         "computer",
@@ -1160,25 +1186,23 @@ fn register_computer_command(api: &mut ExtensionApi, session: &Arc<Mutex<Session
         Some("on|off|status|stop|resume".into()),
         Arc::new(move |args, ctx| {
             let session = Arc::clone(&session);
+            let stop = stop.clone();
+            let stops_seen = stop.stops();
             let args = args.to_owned();
             let session_dir = ctx.session_manager.get_session_dir();
             Box::pin(async move {
                 let job = move || {
-                    session
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .native
-                        .command(&args, session_dir.as_deref())
+                    run_computer_command(&session, &stop, stops_seen, &args, session_dir.as_deref())
                 };
                 let reply = match tokio::runtime::Handle::try_current() {
                     Ok(handle) => handle.spawn_blocking(job).await.unwrap_or_else(|error| {
-                        native_desktop::CommandReply::Warning(format!("/computer failed: {error}"))
+                        CommandReply::Warning(format!("/computer failed: {error}"))
                     }),
                     Err(_) => job(),
                 };
                 let kind = match &reply {
-                    native_desktop::CommandReply::Info(_) => NotificationType::Info,
-                    native_desktop::CommandReply::Warning(_) => NotificationType::Warning,
+                    CommandReply::Info(_) => NotificationType::Info,
+                    CommandReply::Warning(_) => NotificationType::Warning,
                 };
                 ctx.ui.notify(reply.text(), kind);
                 if !ctx.has_ui {
@@ -1432,6 +1456,24 @@ done
         assert_eq!(actions, Some(18));
         let computer = computer_schema();
         assert_eq!(computer.pointer("/required/0"), Some(&json!("action")));
+        assert_eq!(
+            computer.pointer("/properties/delivery/enum"),
+            Some(&json!(["background", "foreground"]))
+        );
+    }
+
+    #[test]
+    fn delivery_is_refused_by_the_other_backends() {
+        let mut session = session();
+        for backend in ["browser", "desktop"] {
+            let refused = run_computer(
+                &mut session,
+                &json!({"action": "click", "x": 1, "y": 1, "backend": backend, "delivery": "foreground"}),
+            )
+            .err()
+            .unwrap_or_default();
+            assert!(refused.contains("`delivery`"), "{backend}: {refused}");
+        }
     }
 
     #[test]
@@ -1492,6 +1534,34 @@ done
         .unwrap_or_default();
         // Then the call is refused and names the setting
         assert!(error.contains("computer.enabled"), "{error}");
+    }
+
+    #[test]
+    fn computer_stop_answers_while_an_action_holds_the_session() {
+        // Given an action that holds the session, and a /computer resume given before the stop
+        let session = native_session(json!({}));
+        let running = session.lock().unwrap_or_else(PoisonError::into_inner);
+        let stop = running.native.stop_handle();
+        let stops_seen = stop.stops();
+        // When the user runs /computer stop
+        let (sender, replies) = std::sync::mpsc::channel();
+        let shared = Arc::clone(&session);
+        let handle = stop.clone();
+        std::thread::spawn(move || {
+            let reply = run_computer_command(&shared, &handle, handle.stops(), " stop ", None);
+            let _ = sender.send(reply);
+        });
+        // Then it answers although the action has not ended
+        let reply = replies
+            .recv_timeout(Duration::from_secs(10))
+            .expect("/computer stop answers during the action");
+        assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
+        // And the older resume, which had to wait for the action, does not lift the newer stop
+        drop(running);
+        let resume = run_computer_command(&session, &stop, stops_seen, "resume", None);
+        assert!(matches!(resume, CommandReply::Warning(_)), "{resume:?}");
+        let resume = run_computer_command(&session, &stop, stop.stops(), "resume", None);
+        assert!(matches!(resume, CommandReply::Info(_)), "{resume:?}");
     }
 
     #[test]

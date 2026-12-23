@@ -51,6 +51,7 @@ fn serve(
     suspended: &AtomicBool,
     failing: &[&str],
 ) {
+    let mut held_click = None;
     for line in BufReader::new(input).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
@@ -94,7 +95,23 @@ fn serve(
         let Some(id) = message.get("id").cloned() else {
             continue;
         };
-        let reply = if failing.contains(&method.as_str()) {
+        if failing.contains(&"hold-click") && method == "click" {
+            // Like a long action: it runs until the stop interrupts it.
+            held_click = Some(id);
+            continue;
+        }
+        let engine_error = |id: &Value, code: &str, message: &str| json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32_000, "message": message, "data": {"code": code}}});
+        if method == "stopPath.stop"
+            && let Some(click) = held_click.take()
+        {
+            let interrupted = engine_error(&click, "Suspended", "input was suspended");
+            if writeln!(output, "{interrupted}").is_err() {
+                break;
+            }
+        }
+        let reply = if failing.contains(&"relay-only") && method == "click" {
+            engine_error(&id, "StopPathUnavailable", "host-relay-not-allowed")
+        } else if failing.contains(&method.as_str()) {
             json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32_002, "message": "input failed"}})
         } else {
             let result = match method.as_str() {
@@ -102,7 +119,22 @@ fn serve(
                     json!({"protocolVersion": "1", "engineVersion": "test", "buildSha": "", "abi": "senpi-desktop/1"})
                 }
                 "session.open" => {
-                    json!({"capabilities": {"backend": "fake"}, "resumeToken": "token-1"})
+                    let capabilities = if failing.contains(&"no-desktop") {
+                        json!({"backend": "unavailable", "capture": false, "input": false})
+                    } else if failing.contains(&"denied-capture") {
+                        json!({"backend": "fake", "capture": false, "input": true, "capturePermission": "denied", "inputPermission": "granted"})
+                    } else {
+                        json!({"backend": "fake"})
+                    };
+                    json!({"capabilities": capabilities, "resumeToken": "token-1"})
+                }
+                "windows" => {
+                    let count = if failing.contains(&"full-window-list") {
+                        WINDOW_LIST_LIMIT
+                    } else {
+                        WINDOW_LIST_LIMIT - 1
+                    };
+                    json!(vec![json!({"id": "w"}); count])
                 }
                 "stopPath.stop" => {
                     suspended.store(true, Ordering::SeqCst);
@@ -155,6 +187,7 @@ fn fake_engine(failing: &'static [&'static str]) -> (EngineLauncher, FakeEngine)
         Ok(EngineIo {
             input: Box::new(host_out),
             output: Box::new(BufReader::new(host_in)),
+            errors: None,
             child: None,
         })
     });
@@ -841,6 +874,28 @@ fn turning_on_and_status_surface_degraded_stop_paths() {
             if text.contains("host-relay") && text.contains("host-relay-not-allowed")),
         "{on:?}"
     );
+    // Only Linux desktops lack a global stop key by design, so only there is the setting named.
+    const SETTING: &str = "computer.allow_host_relay_only_stop";
+    assert_eq!(
+        on.text().contains(SETTING),
+        cfg!(target_os = "linux"),
+        "{on:?}"
+    );
+    let refused = fixture
+        .desktop
+        .run("click", &json!({"x": 1, "y": 1}))
+        .expect_err("input is blocked");
+    assert!(refused.contains("host-relay-not-allowed"), "{refused}");
+    assert_eq!(
+        refused.contains(SETTING),
+        cfg!(target_os = "linux"),
+        "{refused}"
+    );
+    for reason in ["host-relay-not-allowed", "no-global-listener"] {
+        assert!(relay_only_advice(reason, true).is_some_and(|advice| advice.contains(SETTING)));
+        assert_eq!(relay_only_advice(reason, false), None);
+    }
+    assert_eq!(relay_only_advice("heartbeat-stale", true), None);
     let status = fixture.desktop.command("status", None);
     assert!(
         status
@@ -848,4 +903,248 @@ fn turning_on_and_status_surface_degraded_stop_paths() {
             .contains("Stop path: host-relay (host-relay-not-allowed)"),
         "{status:?}"
     );
+}
+
+#[test]
+fn computer_stop_interrupts_the_running_action() {
+    // Given an action that runs until the engine is stopped, and holds the session meanwhile
+    let mut fixture = fixture(json!({}), &["hold-click"]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    let shared = fixture.share();
+    let stop = lock(&shared.desktop).stop_handle();
+    let (clicked, outcome) = mpsc::channel();
+    let desktop = Arc::clone(&shared.desktop);
+    std::thread::spawn(move || {
+        let _ = clicked.send(lock(&desktop).run("click", &json!({"x": 1, "y": 1})));
+    });
+    wait_for(&shared.engine, "click");
+    // When the user runs /computer stop
+    let (replied, replies) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = replied.send(stop.stop());
+    });
+    // Then the stop answers and the action ends as stopped by the user
+    let reply = replies.recv_timeout(WAIT).expect("the stop answers");
+    assert!(matches!(reply, CommandReply::Info(_)), "{reply:?}");
+    let outcome = outcome.recv_timeout(WAIT).expect("the action ends");
+    assert_eq!(outcome.err().as_deref(), Some(USER_STOPPED));
+    // And later input is refused without reaching the engine
+    shared.engine.drain();
+    let refused = lock(&shared.desktop).run("click", &json!({"x": 1, "y": 1}));
+    assert_eq!(refused.err().as_deref(), Some(USER_STOPPED));
+    assert!(!shared.engine.methods().contains(&"click".to_owned()));
+}
+
+#[test]
+fn a_stop_the_engine_does_not_confirm_still_blocks_new_input() {
+    // Given an engine that fails to stop
+    let mut fixture = fixture(json!({}), &["stopPath.stop"]);
+    turn_on(&mut fixture);
+    fixture.engine.drain();
+    // When the user runs /computer stop
+    let reply = fixture.desktop.command("stop", None);
+    // Then the user is warned, and no new input is sent
+    assert!(matches!(reply, CommandReply::Warning(_)), "{reply:?}");
+    let refused = fixture.desktop.run("click", &json!({"x": 1, "y": 1}));
+    assert_eq!(refused.err().as_deref(), Some(USER_STOPPED));
+    assert!(!fixture.engine.methods().contains(&"click".to_owned()));
+}
+
+/// The parameters of the first `method` request the engine received since the last drain.
+fn request_params(fixture: &Fixture, method: &str) -> Value {
+    fixture
+        .engine
+        .drain()
+        .into_iter()
+        .find(|(name, _)| name == method)
+        .map(|(_, params)| params)
+        .unwrap_or_else(|| panic!("the engine never received {method}"))
+}
+
+#[test]
+fn ax_element_at_names_the_latest_screenshot() {
+    let mut fixture = fixture(json!({}), &[]);
+    turn_on(&mut fixture);
+    let point = json!({"x": 200, "y": 100});
+    // Given no screenshot, the point carries no frame
+    fixture
+        .desktop
+        .run("ax_element_at", &point)
+        .expect("element");
+    assert_eq!(
+        request_params(&fixture, "ax.elementAt"),
+        json!({"target": "desktop", "x": 200.0, "y": 100.0})
+    );
+    // After a screenshot, it is a pixel of that frame
+    fixture
+        .desktop
+        .run("screenshot", &json!({}))
+        .expect("screenshot");
+    fixture
+        .desktop
+        .run("ax_element_at", &point)
+        .expect("element");
+    assert_eq!(
+        request_params(&fixture, "ax.elementAt")["frameId"],
+        json!("frame-1")
+    );
+}
+
+#[test]
+fn delivery_reaches_every_input_request() {
+    let mut fixture = fixture(json!({}), &[]);
+    turn_on(&mut fixture);
+    for (action, method, mut params) in [
+        ("click", "click", json!({"x": 1, "y": 1})),
+        ("double_click", "click", json!({"x": 1, "y": 1})),
+        ("move", "moveMouse", json!({"x": 1, "y": 1})),
+        (
+            "drag",
+            "drag",
+            json!({"path": [{"x": 1, "y": 1}, {"x": 2, "y": 2}]}),
+        ),
+        ("scroll", "scroll", json!({"x": 1, "y": 1, "dy": 3})),
+        ("type", "typeText", json!({"text": "a"})),
+        ("key", "keyChord", json!({"keys": "ctrl+s"})),
+        ("ax_click", "ax.click", json!({"ref": "e1"})),
+    ] {
+        fixture.engine.drain();
+        // Without the parameter the engine keeps its default
+        fixture.desktop.run(action, &params).expect(action);
+        let sent = request_params(&fixture, method);
+        assert_eq!(sent["opts"].get("deliveryMode"), None, "{action}");
+        // With it the request carries the mode
+        params["delivery"] = json!("foreground");
+        fixture.desktop.run(action, &params).expect(action);
+        let sent = request_params(&fixture, method);
+        assert_eq!(
+            sent["opts"]["deliveryMode"],
+            json!("foreground"),
+            "{action}"
+        );
+        // And an unknown mode is refused before anything is sent
+        params["delivery"] = json!("sideways");
+        let refused = fixture.desktop.run(action, &params).expect_err(action);
+        assert!(refused.contains("`delivery`"), "{refused}");
+        assert!(!fixture.engine.methods().contains(&method.to_owned()));
+    }
+}
+
+#[test]
+fn the_wait_for_typing_grows_with_the_text() {
+    let typing = |chars: usize| json!({"text": "\u{D55C}".repeat(chars)});
+    assert_eq!(request_timeout("type", &typing(0)), Ok(REQUEST_TIMEOUT));
+    // Characters, not bytes: 60 s and 25 ms for each
+    assert_eq!(
+        request_timeout("type", &typing(5_000)),
+        Ok(Duration::from_secs(185))
+    );
+    assert_eq!(
+        request_timeout("type", &typing(9_600)),
+        Ok(MAX_REQUEST_TIMEOUT)
+    );
+    let refused = request_timeout("type", &typing(9_601)).expect_err("too long");
+    assert!(refused.contains("clipboard_write"), "{refused}");
+    // An explicit timeout stays the limit, and other actions keep the default
+    let mut explicit = typing(9_601);
+    explicit["timeout"] = json!(90);
+    assert_eq!(
+        request_timeout("type", &explicit),
+        Ok(Duration::from_secs(90))
+    );
+    assert_eq!(
+        request_timeout("clipboard_write", &typing(9_601)),
+        Ok(REQUEST_TIMEOUT)
+    );
+}
+
+#[test]
+fn turning_on_gives_the_reason_when_the_engine_has_no_desktop() {
+    // Given an engine whose backend did not start
+    let mut fixture = fixture(json!({}), &["no-desktop", "displays"]);
+    // When the user runs /computer on
+    let reply = fixture.desktop.command("on", None);
+    // Then the engine's own error is the reason, and computer use stays on
+    assert!(
+        matches!(&reply, CommandReply::Warning(text)
+            if text.contains("cannot control this desktop: input failed")),
+        "{reply:?}"
+    );
+    assert!(fixture.desktop.is_on());
+}
+
+#[test]
+fn turning_on_lists_denied_permissions() {
+    let mut fixture = fixture(json!({}), &["denied-capture"]);
+    let reply = fixture.desktop.command("on", None);
+    assert!(
+        matches!(&reply, CommandReply::Warning(text)
+            if text.contains("Permissions denied: screen capture.")),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn a_full_window_list_says_that_it_is_cut() {
+    let cases: [(&'static [&'static str], bool); 2] = [(&["full-window-list"], true), (&[], false)];
+    for (flags, cut) in cases {
+        let mut fixture = fixture(json!({}), flags);
+        turn_on(&mut fixture);
+        let listed = fixture.desktop.run("windows", &json!({})).expect("windows");
+        assert_eq!(
+            listed.text.contains("only the first 48 windows"),
+            cut,
+            "{flags:?}"
+        );
+    }
+}
+
+#[test]
+fn an_engine_that_exits_is_quoted() {
+    // Given a program that rejects `--stdio` on its standard error and exits: this test binary
+    let engine = std::env::current_exe().expect("test binary");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut desktop = NativeDesktop::new(
+        ComputerConfig {
+            load: Arc::new(move |_: &Path| -> Result<Option<Value>, Vec<String>> {
+                Ok(Some(json!({"engine_path": engine})))
+            }),
+            executable_dir: None,
+            launcher: Arc::new(spawn_engine),
+            host_supported: true,
+        },
+        dir.path().join("computer-use"),
+        dir.path(),
+    );
+    // When the user turns computer use on
+    let reply = desktop.command("on", None);
+    // Then the reply quotes the program, and so does the status
+    assert!(
+        matches!(&reply, CommandReply::Warning(text) if text.contains("stdio")),
+        "{reply:?}"
+    );
+    let status = desktop.command("status", None);
+    assert!(status.text().contains("last exit: code "), "{status:?}");
+    assert!(status.text().contains("stdio"), "{status:?}");
+}
+
+#[test]
+fn only_the_end_of_a_long_error_log_is_kept() {
+    // Given more output than is kept, cut inside a character
+    let written = format!("{}the end", "\u{D55C}".repeat(ERROR_LOG_BYTES));
+    let client = EngineClient::attach(EngineIo {
+        input: Box::new(std::io::sink()),
+        output: Box::new(std::io::empty()),
+        errors: Some(Box::new(std::io::Cursor::new(written))),
+        child: None,
+    });
+    // When a request finds the engine gone
+    let error = client
+        .call("displays", json!({}), WAIT)
+        .expect_err("the engine is gone");
+    // Then the message ends with the last of it, in whole characters
+    assert!(error.message.ends_with("the end"), "{}", error.message);
+    assert!(error.message.len() < ERROR_LOG_BYTES + 100);
+    assert!(!error.message.contains(char::REPLACEMENT_CHARACTER));
 }
