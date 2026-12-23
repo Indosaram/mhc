@@ -13,15 +13,23 @@ use zbus::fdo::DBusProxy;
 use zbus::names::BusName;
 use zbus::proxy::{CacheProperties, Defaults};
 
-use crate::bus::BusResult;
+use crate::bus::{BusError, BusResult, CallBudget};
 
-/// Longest wait for one AT-SPI reply before the call reports a failure.
-const CALL_BUDGET: Duration = Duration::from_secs(5);
+impl CallBudget {
+    /// Longest wait for one AT-SPI reply before the call reports a failure.
+    const fn limit(self) -> Duration {
+        match self {
+            Self::Direct => Duration::from_secs(5),
+            Self::Scan => Duration::from_secs(1),
+        }
+    }
+}
 
 pub struct LiveBus {
     rt: Runtime,
     connection: AccessibilityConnection,
     dbus: DBusProxy<'static>,
+    pub(crate) budget: CallBudget,
 }
 
 impl LiveBus {
@@ -34,33 +42,35 @@ impl LiveBus {
             .build()
             .map_err(|err| DesktopError::ax_failed(format!("AT-SPI runtime: {err}")))?;
         let (connection, dbus) = rt
-            .block_on(async { tokio::time::timeout(CALL_BUDGET, open()).await })
+            .block_on(async { tokio::time::timeout(CallBudget::Direct.limit(), open()).await })
             .map_err(|_| DesktopError::ax_failed("AT-SPI connection: the bus did not answer"))?
             .map_err(|err| DesktopError::ax_failed(format!("AT-SPI connection: {err}")))?;
         Ok(Self {
             rt,
             connection,
             dbus,
+            budget: CallBudget::Direct,
         })
     }
 
-    /// Runs one round trip to completion within [`CALL_BUDGET`].
+    /// Runs one round trip to completion within the current budget.
     pub(crate) fn call<T, E: Display>(
         &self,
         what: &str,
         request: impl Future<Output = Result<T, E>>,
     ) -> BusResult<T> {
+        let limit = self.budget.limit();
         // The timer must be created inside the runtime it runs on.
         match self
             .rt
-            .block_on(async { tokio::time::timeout(CALL_BUDGET, request).await })
+            .block_on(async { tokio::time::timeout(limit, request).await })
         {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(format!("AT-SPI {what}: {err}")),
-            Err(_) => Err(format!(
+            Ok(Err(err)) => Err(BusError::Failed(format!("AT-SPI {what}: {err}"))),
+            Err(_) => Err(BusError::NoReply(format!(
                 "AT-SPI {what}: no reply within {} ms",
-                CALL_BUDGET.as_millis()
-            )),
+                limit.as_millis()
+            ))),
         }
     }
 

@@ -4,6 +4,7 @@
 //! outlives the main loop run.
 
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::fmt;
 use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,16 +28,45 @@ const STREAM_PROPERTIES: &CStr = c"media.type=Video media.category=Capture media
 /// How long a connected stream may stay paused before capture reports a timeout.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Why a stream gave no frame; the caller decides from it whether the cast is
+/// still good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrabError {
+    /// The stream connected but sent no frame within [`FIRST_FRAME_TIMEOUT`].
+    Timeout,
+    /// The stream is alive, but its frame cannot be read.
+    Format(String),
+    /// The stream or its node failed or ended.
+    Stream(String),
+    /// The portal's PipeWire remote cannot be reached.
+    Connect(String),
+}
+
+impl fmt::Display for GrabError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => write!(
+                f,
+                "PipeWire produced no frame within {}s (capture timeout)",
+                FIRST_FRAME_TIMEOUT.as_secs()
+            ),
+            Self::Format(message) | Self::Stream(message) | Self::Connect(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
 struct Grab {
     pipewire: &'static PipeWire,
     main_loop: *mut PwMainLoop,
     stream: *mut PwStream,
     format: Option<Negotiated>,
-    result: Option<Result<RgbaImage, String>>,
+    result: Option<Result<RgbaImage, GrabError>>,
 }
 
 impl Grab {
-    fn finish(&mut self, result: Result<RgbaImage, String>) {
+    fn finish(&mut self, result: Result<RgbaImage, GrabError>) {
         if self.result.is_none() {
             self.result = Some(result);
             // SAFETY: `main_loop` is alive for the whole run that invokes callbacks.
@@ -45,8 +75,10 @@ impl Grab {
     }
 
     /// Copies the first mapped buffer; `Ok(false)` waits for another one.
-    fn take_frame(&mut self, buffer: *mut PwBuffer) -> Result<bool, String> {
-        let format = self.format.ok_or("PipeWire sent a frame before a format")?;
+    fn take_frame(&mut self, buffer: *mut PwBuffer) -> Result<bool, GrabError> {
+        let format = self
+            .format
+            .ok_or_else(|| GrabError::Format("PipeWire sent a frame before a format".to_owned()))?;
         // SAFETY: PipeWire returns a valid `pw_buffer` from `dequeue` with a
         // `spa_buffer` whose `datas` array has `n_datas` entries.
         let data = unsafe {
@@ -57,12 +89,14 @@ impl Grab {
             &*(*spa).datas
         };
         if data.data.is_null() || data.chunk.is_null() {
-            return Err("PipeWire frame buffer is not memory-mapped (MAP_BUFFERS)".to_owned());
+            return Err(GrabError::Format(
+                "PipeWire frame buffer is not memory-mapped (MAP_BUFFERS)".to_owned(),
+            ));
         }
         // SAFETY: `chunk` is non-null and valid while the buffer is dequeued.
         let chunk = unsafe { &*data.chunk };
         let stride = usize::try_from(chunk.stride)
-            .map_err(|_| format!("unsupported stride {}", chunk.stride))?;
+            .map_err(|_| GrabError::Format(format!("unsupported stride {}", chunk.stride)))?;
         let maxsize = data.maxsize as usize;
         let offset = (chunk.offset as usize) % maxsize.max(1);
         let size = (chunk.size as usize).min(maxsize.saturating_sub(offset));
@@ -72,7 +106,7 @@ impl Grab {
         // SAFETY: with MAP_BUFFERS `data` maps `maxsize` bytes, and
         // `offset + size <= maxsize` by the clamps above.
         let bytes = unsafe { std::slice::from_raw_parts(data.data.cast::<u8>().add(offset), size) };
-        self.finish(to_rgba(format, bytes, stride));
+        self.finish(to_rgba(format, bytes, stride).map_err(GrabError::Format));
         Ok(true)
     }
 }
@@ -89,7 +123,9 @@ unsafe extern "C" fn on_state(data: *mut c_void, _old: c_int, state: c_int, erro
                 .to_string_lossy()
                 .into_owned()
         };
-        grab.finish(Err(format!("PipeWire stream error: {reason}")));
+        grab.finish(Err(GrabError::Stream(format!(
+            "PipeWire stream error: {reason}"
+        ))));
     }
 }
 
@@ -107,9 +143,9 @@ unsafe extern "C" fn on_param(data: *mut c_void, id: u32, param: *const SpaPod) 
     };
     match parse_format(pod) {
         Some(format) => grab.format = Some(format),
-        None => grab.finish(Err(
-            "PipeWire negotiated a format this capture cannot read".to_owned()
-        )),
+        None => grab.finish(Err(GrabError::Format(
+            "PipeWire negotiated a format this capture cannot read".to_owned(),
+        ))),
     }
 }
 
@@ -121,8 +157,8 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     if buffer.is_null() {
         return;
     }
-    if let Err(message) = grab.take_frame(buffer) {
-        grab.finish(Err(message));
+    if let Err(error) = grab.take_frame(buffer) {
+        grab.finish(Err(error));
     }
     // SAFETY: returns the buffer dequeued above to the same stream.
     unsafe { (grab.pipewire.stream_queue_buffer)(grab.stream, buffer) };
@@ -147,7 +183,7 @@ pub fn grab_frame(
     pipewire: &'static PipeWire,
     node: u32,
     fd: OwnedFd,
-) -> Result<RgbaImage, String> {
+) -> Result<RgbaImage, GrabError> {
     // SAFETY: libpipewire's lifecycle order (loop, context, core, stream;
     // torn down in the opposite order) with each pointer null-checked first.
     // `run_stream` boxes the callback state and hook so their addresses are
@@ -155,16 +191,18 @@ pub fn grab_frame(
     unsafe {
         let main_loop = (pipewire.main_loop_new)(ptr::null());
         if main_loop.is_null() {
-            return Err("pw_main_loop_new failed".to_owned());
+            return Err(GrabError::Connect("pw_main_loop_new failed".to_owned()));
         }
         let context =
             (pipewire.context_new)((pipewire.main_loop_get_loop)(main_loop), ptr::null_mut(), 0);
         let outcome = if context.is_null() {
-            Err("pw_context_new failed".to_owned())
+            Err(GrabError::Connect("pw_context_new failed".to_owned()))
         } else {
             let core = (pipewire.context_connect_fd)(context, fd.into_raw_fd(), ptr::null_mut(), 0);
             let outcome = if core.is_null() {
-                Err("PipeWire refused the portal remote".to_owned())
+                Err(GrabError::Connect(
+                    "PipeWire refused the portal remote".to_owned(),
+                ))
             } else {
                 let outcome = run_stream(pipewire, main_loop, core, node);
                 (pipewire.core_disconnect)(core);
@@ -185,14 +223,14 @@ unsafe fn run_stream(
     main_loop: *mut PwMainLoop,
     core: *mut super::ffi::PwCore,
     node: u32,
-) -> Result<RgbaImage, String> {
+) -> Result<RgbaImage, GrabError> {
     // SAFETY: see `grab_frame`; the stream is destroyed before `grab` and
     // `hook` drop at the end of this function.
     unsafe {
         let properties = (pipewire.properties_new_string)(STREAM_PROPERTIES.as_ptr());
         let stream = (pipewire.stream_new)(core, c"senpi-desktop-capture".as_ptr(), properties);
         if stream.is_null() {
-            return Err("pw_stream_new failed".to_owned());
+            return Err(GrabError::Stream("pw_stream_new failed".to_owned()));
         }
         let mut grab = Box::new(Grab {
             pipewire,
@@ -217,7 +255,9 @@ unsafe fn run_stream(
         );
         if connected < 0 {
             (pipewire.stream_destroy)(stream);
-            return Err(format!("pw_stream_connect failed ({connected})"));
+            return Err(GrabError::Stream(format!(
+                "pw_stream_connect failed ({connected})"
+            )));
         }
         // A stream that connects but stays paused never invokes a callback that quits the loop, so a
         // first-frame watchdog quits it at the deadline instead; the teardown below stays the single
@@ -252,12 +292,11 @@ unsafe fn run_stream(
         drop(hook);
         grab.result.take().unwrap_or_else(|| {
             if timed_out.load(Ordering::SeqCst) {
-                Err(format!(
-                    "PipeWire produced no frame within {}s (capture timeout)",
-                    FIRST_FRAME_TIMEOUT.as_secs()
-                ))
+                Err(GrabError::Timeout)
             } else {
-                Err("PipeWire stream ended before producing a frame".to_owned())
+                Err(GrabError::Stream(
+                    "PipeWire stream ended before producing a frame".to_owned(),
+                ))
             }
         })
     }

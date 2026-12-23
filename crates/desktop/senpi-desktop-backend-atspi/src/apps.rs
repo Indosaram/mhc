@@ -7,7 +7,7 @@ use atspi::{Role, State};
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use senpi_desktop_core::types::DesktopWindow;
 
-use crate::bus::{AtSpiBus, BusResult, Extents, ScreenPoint};
+use crate::bus::{AtSpiBus, BusError, BusResult, CallBudget, Extents, ScreenPoint};
 
 /// Enumeration cap, matching oh-my-pi's window list.
 const MAX_WINDOWS: usize = 48;
@@ -18,54 +18,96 @@ const MAX_FOCUS_DEPTH: u8 = 40;
 /// Depth guard for the walk from an element up to its frame.
 const MAX_OWNER_DEPTH: u8 = 64;
 
-/// Every top-level frame of every registered application, in registry order.
-pub(crate) fn windows<B: AtSpiBus>(bus: &mut B) -> CoreResult<Vec<DesktopWindow>> {
-    let mut windows = Vec::new();
-    for app in bus.applications().map_err(DesktopError::ax_failed)? {
-        let app_name = bus.name(&app).unwrap_or_default();
-        let pid = bus.process_id(&app);
-        for frame in frames(bus, &app).unwrap_or_default() {
-            let Ok(extents) = bus.extents(&frame) else {
-                continue;
-            };
-            if extents.width < MIN_WINDOW_EDGE || extents.height < MIN_WINDOW_EDGE {
-                continue;
-            }
-            let focused = bus.state(&frame).is_ok_and(|states| {
-                states.contains(State::Focused) || states.contains(State::Active)
-            });
-            windows.push(DesktopWindow {
-                id: bus.object_id(&frame),
-                title: bus.name(&frame).unwrap_or_default(),
-                app: app_name.clone(),
-                pid,
-                x: extents.x,
-                y: extents.y,
-                width: extents.width.unsigned_abs(),
-                height: extents.height.unsigned_abs(),
-                focused,
-                elevated: None,
-            });
-            if windows.len() == MAX_WINDOWS {
-                return Ok(windows);
-            }
-        }
-    }
-    Ok(windows)
+/// Runs `scan`, a pass over every application, under the scan budget.
+fn scanning<B: AtSpiBus, T>(bus: &mut B, scan: impl FnOnce(&mut B) -> T) -> T {
+    bus.set_call_budget(CallBudget::Scan);
+    let found = scan(bus);
+    bus.set_call_budget(CallBudget::Direct);
+    found
 }
 
-/// The children of `app` that are frames, dialogs, or windows.
+/// A scan's reading of one reply: an application that did not answer in time
+/// is not asked again (`Err`); any other failure only leaves that value out.
+fn unless_hung<T>(reply: BusResult<T>) -> BusResult<Option<T>> {
+    match reply {
+        Ok(value) => Ok(Some(value)),
+        Err(BusError::Failed(_)) => Ok(None),
+        Err(hung @ BusError::NoReply(_)) => Err(hung),
+    }
+}
+
+fn report_hung(error: &BusError) {
+    eprintln!("senpi-desktop-backend-atspi: an application was left out: {error}");
+}
+
+/// Every top-level frame of every registered application, in registry order.
+/// An application that hangs keeps the frames it already described.
+pub(crate) fn windows<B: AtSpiBus>(bus: &mut B) -> CoreResult<Vec<DesktopWindow>> {
+    let apps = bus.applications().map_err(DesktopError::ax_failed)?;
+    Ok(scanning(bus, |bus| {
+        let mut windows = Vec::new();
+        for app in apps {
+            if let Err(hung) = app_windows(bus, &app, &mut windows) {
+                report_hung(&hung);
+            }
+            if windows.len() == MAX_WINDOWS {
+                break;
+            }
+        }
+        windows
+    }))
+}
+
+/// Appends `app`'s top-level frames to `windows`, up to [`MAX_WINDOWS`].
+fn app_windows<B: AtSpiBus>(
+    bus: &mut B,
+    app: &B::Node,
+    windows: &mut Vec<DesktopWindow>,
+) -> BusResult<()> {
+    let app_name = unless_hung(bus.name(app))?.unwrap_or_default();
+    let pid = bus.process_id(app);
+    for frame in unless_hung(frames(bus, app))?.unwrap_or_default() {
+        let Some(extents) = unless_hung(bus.extents(&frame))? else {
+            continue;
+        };
+        if extents.width < MIN_WINDOW_EDGE || extents.height < MIN_WINDOW_EDGE {
+            continue;
+        }
+        let focused = unless_hung(bus.state(&frame))?.is_some_and(|states| {
+            states.contains(State::Focused) || states.contains(State::Active)
+        });
+        windows.push(DesktopWindow {
+            id: bus.object_id(&frame),
+            title: unless_hung(bus.name(&frame))?.unwrap_or_default(),
+            app: app_name.clone(),
+            pid,
+            x: extents.x,
+            y: extents.y,
+            width: extents.width.unsigned_abs(),
+            height: extents.height.unsigned_abs(),
+            focused,
+            elevated: None,
+        });
+        if windows.len() == MAX_WINDOWS {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The children of `app` that are frames, dialogs, or windows. Children whose
+/// role cannot be read are left out, unless `app` has stopped answering.
 pub(crate) fn frames<B: AtSpiBus>(bus: &mut B, app: &B::Node) -> BusResult<Vec<B::Node>> {
-    let children = bus.children(app)?;
-    Ok(children
-        .into_iter()
-        .filter(|child| {
-            matches!(
-                bus.role(child),
-                Ok(Role::Frame | Role::Dialog | Role::Window)
-            )
-        })
-        .collect())
+    let mut frames = Vec::new();
+    for child in bus.children(app)? {
+        if matches!(
+            unless_hung(bus.role(&child))?,
+            Some(Role::Frame | Role::Dialog | Role::Window)
+        ) {
+            frames.push(child);
+        }
+    }
+    Ok(frames)
 }
 
 /// The application owning `win`: the one whose bus connection belongs to
@@ -81,7 +123,12 @@ fn app_for_window<B: AtSpiBus>(bus: &mut B, win: &DesktopWindow) -> BusResult<B:
             return Ok(app);
         }
     }
-    name_match.ok_or_else(|| format!("application '{}' (pid {:?}) not found", win.app, win.pid))
+    name_match.ok_or_else(|| {
+        BusError::Failed(format!(
+            "application '{}' (pid {:?}) not found",
+            win.app, win.pid
+        ))
+    })
 }
 
 /// Sum of edge differences between a frame's extents and the window's rect.
@@ -107,7 +154,9 @@ pub(crate) fn window_root<B: AtSpiBus>(bus: &mut B, win: &DesktopWindow) -> Core
                     .map_or(u64::MAX, |extents| bounds_distance(extents, win));
                 (Reverse(title_matches), distance)
             })
-            .ok_or_else(|| format!("no frame or dialog found for '{}'", win.title))
+            .ok_or_else(|| {
+                BusError::Failed(format!("no frame or dialog found for '{}'", win.title))
+            })
     };
     pick(bus).map_err(|err| DesktopError::ax_failed(format!("AT-SPI window root: {err}")))
 }
@@ -138,48 +187,89 @@ fn screen_coordinate(value: f64) -> i32 {
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
 }
 
-/// The deepest element under a global point, searched frame by frame.
+/// How likely a frame is the one the user sees at a point it shares with
+/// others, best first. AT-SPI reports no stacking order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OnTop {
+    Active,
+    Focused,
+    Unknown,
+}
+
+/// The deepest element under a global point. Where frames overlap, the active
+/// one is asked, then the focused one, then the first in registry order.
 pub(crate) fn element_at<B: AtSpiBus>(bus: &mut B, x: f64, y: f64) -> CoreResult<Option<B::Node>> {
     let point = ScreenPoint {
         x: screen_coordinate(x),
         y: screen_coordinate(y),
     };
-    for app in bus.applications().map_err(DesktopError::ax_failed)? {
-        for frame in frames(bus, &app).unwrap_or_default() {
-            if !bus.contains(&frame, point).unwrap_or(false) {
-                continue;
+    let apps = bus.applications().map_err(DesktopError::ax_failed)?;
+    let under_point = scanning(bus, |bus| {
+        let mut under_point = Vec::new();
+        for app in apps {
+            match app_frames_at(bus, &app, point) {
+                Ok(frames) => under_point.extend(frames),
+                Err(hung) => report_hung(&hung),
             }
-            let found = bus
-                .accessible_at_point(&frame, point)
-                .map_err(DesktopError::ax_failed)?;
-            return Ok((!bus.is_null(&found)).then_some(found));
         }
+        under_point
+    });
+    let Some((_, frame)) = under_point.into_iter().min_by_key(|&(on_top, _)| on_top) else {
+        return Ok(None);
+    };
+    let found = bus
+        .accessible_at_point(&frame, point)
+        .map_err(DesktopError::ax_failed)?;
+    Ok((!bus.is_null(&found)).then_some(found))
+}
+
+/// `app`'s frames that contain `point`, in its own order.
+fn app_frames_at<B: AtSpiBus>(
+    bus: &mut B,
+    app: &B::Node,
+    point: ScreenPoint,
+) -> BusResult<Vec<(OnTop, B::Node)>> {
+    let mut found = Vec::new();
+    for frame in unless_hung(frames(bus, app))?.unwrap_or_default() {
+        if !unless_hung(bus.contains(&frame, point))?.unwrap_or(false) {
+            continue;
+        }
+        let on_top = match unless_hung(bus.state(&frame))? {
+            Some(states) if states.contains(State::Active) => OnTop::Active,
+            Some(states) if states.contains(State::Focused) => OnTop::Focused,
+            Some(_) | None => OnTop::Unknown,
+        };
+        found.push((on_top, frame));
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// The first element in depth-first order whose state holds `Focused`.
 pub(crate) fn focused_element<B: AtSpiBus>(bus: &mut B) -> CoreResult<Option<B::Node>> {
-    for app in bus.applications().map_err(DesktopError::ax_failed)? {
-        if let Some(found) = find_focused(bus, app, 0) {
+    let apps = bus.applications().map_err(DesktopError::ax_failed)?;
+    Ok(scanning(bus, |bus| {
+        for app in apps {
+            match find_focused(bus, app, 0) {
+                Ok(None) => {}
+                Ok(found) => return found,
+                Err(hung) => report_hung(&hung),
+            }
+        }
+        None
+    }))
+}
+
+fn find_focused<B: AtSpiBus>(bus: &mut B, node: B::Node, depth: u8) -> BusResult<Option<B::Node>> {
+    if depth > MAX_FOCUS_DEPTH {
+        return Ok(None);
+    }
+    if unless_hung(bus.state(&node))?.is_some_and(|states| states.contains(State::Focused)) {
+        return Ok(Some(node));
+    }
+    for child in unless_hung(bus.children(&node))?.unwrap_or_default() {
+        if let Some(found) = find_focused(bus, child, depth + 1)? {
             return Ok(Some(found));
         }
     }
     Ok(None)
-}
-
-fn find_focused<B: AtSpiBus>(bus: &mut B, node: B::Node, depth: u8) -> Option<B::Node> {
-    if depth > MAX_FOCUS_DEPTH {
-        return None;
-    }
-    if bus
-        .state(&node)
-        .is_ok_and(|states| states.contains(State::Focused))
-    {
-        return Some(node);
-    }
-    bus.children(&node)
-        .unwrap_or_default()
-        .into_iter()
-        .find_map(|child| find_focused(bus, child, depth + 1))
 }

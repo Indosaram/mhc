@@ -13,11 +13,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
 use super::fake_eis::{EisConfig, FakeEis};
 use super::portal_ifaces::{GlobalShortcutsPortal, RemoteDesktopPortal};
 use super::screenshot_iface::ScreenshotPortal;
+use super::HANG_GUARD;
 
 const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
 
@@ -26,6 +28,12 @@ const DESKTOP_PATH: &str = "/org/freedesktop/portal/desktop";
 pub enum Reply {
     /// Every request succeeds (`response=0`).
     Grant,
+    /// RemoteDesktop: the dialog stays open until [`FakeBus::approve`].
+    GrantWhenApproved,
+    /// GlobalShortcuts: bound, but no key is assigned (an empty trigger).
+    GrantWithoutKey,
+    /// GlobalShortcuts: `response=0` with an empty shortcut list.
+    GrantNothing,
     /// The user refuses: the decisive request answers `response=1`.
     Deny,
     /// The interface is not implemented (`version` is `InvalidArgs`).
@@ -56,6 +64,8 @@ pub struct Recorded {
     pub bound: Vec<(String, Option<String>)>,
     pub shortcuts_session: Option<String>,
     pub eis: Option<FakeEis>,
+    /// RemoteDesktop dialogs (`Start` requests) shown.
+    pub dialogs: usize,
     /// Every PNG a `Screenshot` request wrote.
     pub shots: Vec<std::path::PathBuf>,
     /// The `interactive` option of the last `Screenshot` request.
@@ -65,6 +75,9 @@ pub struct Recorded {
 pub struct State {
     pub mode: Mutex<Mode>,
     pub recorded: Mutex<Recorded>,
+    /// `GrantWhenApproved`: a dialog is open, and the user approved it.
+    pub dialog_open: Notify,
+    pub approved: Notify,
 }
 
 impl State {
@@ -145,6 +158,8 @@ fn start() -> FakeBus {
             },
         }),
         recorded: Mutex::default(),
+        dialog_open: Notify::new(),
+        approved: Notify::new(),
     });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -189,6 +204,21 @@ fn bus_config(socket: &str) -> String {
 }
 
 impl FakeBus {
+    /// Blocks until a `GrantWhenApproved` dialog is open, bounded by the hang
+    /// guard.
+    pub fn wait_for_dialog(&self) {
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(HANG_GUARD, self.state.dialog_open.notified()).await
+            })
+            .expect("the RemoteDesktop dialog never opened");
+    }
+
+    /// Approves the open `GrantWhenApproved` dialog.
+    pub fn approve(&self) {
+        self.state.approved.notify_one();
+    }
+
     /// Emits `GlobalShortcuts.Activated` for the last bound session.
     pub fn activate(&self, shortcut_id: &str) {
         let session = self
