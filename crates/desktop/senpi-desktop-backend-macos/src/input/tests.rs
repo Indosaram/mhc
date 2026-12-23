@@ -100,14 +100,70 @@ fn pointer_kind_and_button_classify_every_variant() {
 
 #[test]
 fn key_table_covers_named_keys_letters_and_refuses_the_rest() {
-    assert_eq!(keys::key_code(KeyName::Meta), Ok(55));
-    assert_eq!(keys::key_code(KeyName::Enter), Ok(36));
-    assert_eq!(keys::key_code(KeyName::F12), Ok(111));
-    assert_eq!(keys::key_code(KeyName::Char('Q')), Ok(12));
-    assert_eq!(keys::key_code(KeyName::Char('=')), Ok(24));
-    let error = keys::key_code(KeyName::Char('é')).unwrap_err();
+    let us = |key| keys::key_code(key, false, &|_, _| None);
+    assert_eq!(us(KeyName::Meta), Ok(55));
+    assert_eq!(us(KeyName::Enter), Ok(36));
+    assert_eq!(us(KeyName::F12), Ok(111));
+    assert_eq!(us(KeyName::Char('Q')), Ok(12));
+    assert_eq!(us(KeyName::Char('=')), Ok(24));
+    let error = us(KeyName::Char('é')).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidKey);
     assert!(error.message.contains("no macOS virtual keycode"));
+}
+
+/// The keys of the French AZERTY layout that differ from US, and the keypad 1.
+fn azerty(code: u16, _command: bool) -> Option<char> {
+    match code {
+        0 => Some('q'),
+        6 => Some('w'),
+        12 => Some('a'),
+        13 => Some('z'),
+        18 => Some('&'),
+        19 => Some('é'),
+        41 => Some('m'),
+        83 => Some('1'),
+        _ => None,
+    }
+}
+
+#[test]
+fn characters_follow_the_layout_and_fall_back_to_the_us_position() {
+    let code = |character| keys::key_code(KeyName::Char(character), true, &azerty);
+    assert_eq!(code('a'), Ok(12));
+    assert_eq!(code('q'), Ok(0));
+    assert_eq!(code('M'), Ok(41));
+    assert_eq!(code('É'), Ok(19));
+    assert_eq!(code('c'), Ok(8), "not in the layout: US position");
+    assert_eq!(code('1'), Ok(18), "the keypad is not used");
+}
+
+#[test]
+fn a_command_chord_reads_the_command_layer_of_the_layout() {
+    // Russian: the Command layer is Latin, the plain one is Cyrillic with the
+    // full stop on the US slash key.
+    let russian = |code: u16, command: bool| match (code, command) {
+        (8, true) => Some('c'),
+        (8, false) => Some('с'),
+        (47, true) | (44, false) => Some('.'),
+        (44, true) => Some('/'),
+        (47, false) => Some('ю'),
+        _ => None,
+    };
+    let code = |character, command| keys::key_code(KeyName::Char(character), command, &russian);
+    assert_eq!(code('c', true), Ok(8));
+    assert_eq!(code('.', true), Ok(47));
+    assert_eq!(code('.', false), Ok(44));
+    assert_eq!(code('c', false), Ok(8), "Latin letters fall back");
+}
+
+#[test]
+fn a_chord_resolves_every_key_before_the_first_press() {
+    assert_eq!(
+        keys::chord_codes(&[KeyName::Meta, KeyName::Char('a')], &azerty),
+        Ok(vec![(KeyName::Meta, 55), (KeyName::Char('a'), 12)])
+    );
+    let error = keys::chord_codes(&[KeyName::Meta, KeyName::Char('€')], &azerty).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidKey);
 }
 
 #[test]

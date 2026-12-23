@@ -5,10 +5,13 @@ use senpi_desktop_core::backend::Modifiers;
 use senpi_desktop_core::keys::parse_key;
 use senpi_desktop_safety::{Chord, StopPathError};
 
-use crate::input::{key_code, modifier_flags, update_modifier};
+use crate::input::{
+    active_layout, event_source, key_code, modifier_flags, update_modifier, LayoutChar,
+};
 
 /// macOS spelling of the default stop chord (`computer.stopHotkey`).
 pub const DEFAULT_STOP_CHORD: &str = "ctrl+opt+cmd+escape";
+const EVENT_SOURCE_UNAVAILABLE: &str = "event-source-unavailable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Hotkey {
@@ -19,14 +22,23 @@ pub(super) struct Hotkey {
 }
 
 impl Hotkey {
-    /// Maps `chord` to its keycode and modifier mask. Accepts the core key
-    /// names plus the macOS `opt` alias for `option`/`alt`.
+    /// Maps `chord` to its keycode under the layout active now, and its
+    /// modifier mask. Accepts the core key names plus the macOS `opt` alias
+    /// for `option`/`alt`.
     ///
     /// # Errors
     /// [`StopPathError::InvalidChord`] unless the chord is modifiers plus
     /// exactly one key with a macOS keycode: a key-down tap never sees a
-    /// modifier-only chord.
+    /// modifier-only chord. [`StopPathError::Unavailable`] when Quartz gives
+    /// no event source to read the layout with.
     pub(super) fn parse(chord: &Chord) -> Result<Self, StopPathError> {
+        let source = event_source().map_err(|_| StopPathError::Unavailable {
+            reason: EVENT_SOURCE_UNAVAILABLE.to_owned(),
+        })?;
+        Self::parse_with(chord, &active_layout(&source))
+    }
+
+    pub(super) fn parse_with(chord: &Chord, layout: LayoutChar<'_>) -> Result<Self, StopPathError> {
         let invalid = || StopPathError::InvalidChord(chord.to_string());
         let mut modifiers = Modifiers::default();
         let mut trigger = None;
@@ -39,7 +51,8 @@ impl Hotkey {
                 return Err(invalid());
             }
         }
-        let code = key_code(trigger.ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let trigger = trigger.ok_or_else(invalid)?;
+        let code = key_code(trigger, modifiers.meta, layout).map_err(|_| invalid())?;
         Ok(Self {
             keycode: i64::from(code),
             flags: modifier_flags(modifiers).bits(),

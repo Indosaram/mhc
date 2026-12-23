@@ -4,7 +4,9 @@ use std::sync::OnceLock;
 
 use senpi_desktop_core::error::{DesktopError, PermissionDeniedData, TccPermission};
 
-const LAUNCHER: &str = "the app that launched OmO (for a terminal launch, that terminal app)";
+use crate::responsible::ResponsibleProcess;
+
+const LAUNCHER: &str = "the app that launched mhc (for a terminal launch, that terminal app)";
 
 fn settings_url(permission: TccPermission) -> &'static str {
     match permission {
@@ -17,14 +19,34 @@ fn settings_url(permission: TccPermission) -> &'static str {
     }
 }
 
-fn host_app_name() -> String {
-    launcher_name(std::env::var("SENPI_DESKTOP_HOST_APP").ok())
+pub(crate) fn host_app_name() -> String {
+    launcher_name(
+        std::env::var("SENPI_DESKTOP_HOST_APP").ok(),
+        crate::responsible::current,
+    )
 }
 
-fn launcher_name(value: Option<String>) -> String {
+/// The app to name in a refusal: the host's own name for it, else the process
+/// macOS charges for the permission, else a description.
+fn launcher_name(
+    value: Option<String>,
+    responsible: impl FnOnce() -> Option<ResponsibleProcess>,
+) -> String {
     value
         .filter(|app| !app.trim().is_empty())
+        .or_else(|| responsible().as_ref().and_then(listed_name))
         .unwrap_or_else(|| LAUNCHER.to_owned())
+}
+
+/// The name Privacy & Security lists `process` under: its app bundle's, or the
+/// executable's when it is not in one.
+fn listed_name(process: &ResponsibleProcess) -> Option<String> {
+    let executable = &process.executable;
+    let name = executable
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .map_or_else(|| executable.file_name(), |app| app.file_stem())?;
+    Some(name.to_string_lossy().into_owned())
 }
 
 #[derive(Default)]
@@ -105,7 +127,7 @@ fn denial_with_identity(
     app: String,
     opened: bool,
     opened_now: bool,
-    lookup: impl FnOnce() -> Option<crate::responsible::ResponsibleProcess>,
+    lookup: impl FnOnce() -> Option<ResponsibleProcess>,
 ) -> DesktopError {
     let pane = match permission {
         TccPermission::ScreenRecording => "Screen Recording",
@@ -197,12 +219,15 @@ mod tests {
     #[test]
     fn absent_and_empty_host_names_use_the_launcher_phrase() {
         for value in [None, Some(String::new()), Some("  ".to_owned())] {
-            assert_eq!(launcher_name(value), LAUNCHER);
+            assert_eq!(launcher_name(value, || None), LAUNCHER);
         }
-        assert_eq!(launcher_name(Some("QA App".to_owned())), "QA App");
+        assert_eq!(
+            launcher_name(Some("QA App".to_owned()), || panic!("lookup")),
+            "QA App"
+        );
         let error = denial(
             TccPermission::ScreenRecording,
-            launcher_name(None),
+            launcher_name(None, || None),
             true,
             true,
         );

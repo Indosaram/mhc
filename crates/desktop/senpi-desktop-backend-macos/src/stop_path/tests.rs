@@ -8,7 +8,7 @@ use senpi_desktop_safety::{
 
 use super::chord::{Hotkey, DEFAULT_STOP_CHORD};
 use super::tap::{
-    classify, listener_step_is_live, TapAction, EVENT_KEY_DOWN, RUN_LOOP_HANDLED_SOURCE,
+    classify, listener_step, TapAction, TapStep, EVENT_KEY_DOWN, RUN_LOOP_HANDLED_SOURCE,
     RUN_LOOP_TIMED_OUT, TAP_DISABLED_BY_TIMEOUT, TAP_DISABLED_BY_USER_INPUT,
 };
 use super::{CgEventTapListener, Ladder, Shared, Wake};
@@ -23,7 +23,7 @@ const GLOBAL_ONLY: StopPolicy = StopPolicy {
 };
 
 fn hotkey(chord: &str) -> Result<Hotkey, StopPathError> {
-    Hotkey::parse(&Chord::parse(chord).unwrap())
+    Hotkey::parse_with(&Chord::parse(chord).unwrap(), &|_, _| None)
 }
 
 fn shared(chord: &str) -> (Shared, Arc<FakeClock>) {
@@ -116,19 +116,67 @@ fn the_re_arm_ladder_backs_off_from_250_ms_to_4_s_then_parks() {
 }
 
 #[test]
-fn only_an_enabled_tap_on_a_serviced_run_loop_stays_live() {
-    assert!(listener_step_is_live(RUN_LOOP_TIMED_OUT, true));
-    assert!(listener_step_is_live(RUN_LOOP_HANDLED_SOURCE, true));
-    assert!(
-        !listener_step_is_live(RUN_LOOP_TIMED_OUT, false),
-        "disabled tap"
-    );
-    for finished in [0, 1, 2] {
-        assert!(
-            !listener_step_is_live(finished, true),
-            "run loop result {finished}"
-        );
+fn only_an_enabled_tap_on_a_serviced_run_loop_stays_up_and_secure_input_mutes_it() {
+    for serviced in [RUN_LOOP_TIMED_OUT, RUN_LOOP_HANDLED_SOURCE] {
+        assert_eq!(listener_step(serviced, true, false), TapStep::Live);
+        assert_eq!(listener_step(serviced, true, true), TapStep::Muted);
     }
+    for secure_input in [false, true] {
+        assert_eq!(
+            listener_step(RUN_LOOP_TIMED_OUT, false, secure_input),
+            TapStep::Died,
+            "disabled tap"
+        );
+        for finished in [0, 1, 2] {
+            assert_eq!(
+                listener_step(finished, true, secure_input),
+                TapStep::Died,
+                "run loop result {finished}"
+            );
+        }
+    }
+}
+
+#[test]
+fn secure_input_withholds_the_path_without_a_failure_and_lifts_by_itself() {
+    // Given: a live tap
+    let (shared, _clock) = shared(DEFAULT_STOP_CHORD);
+    shared.tap_up(false);
+    assert!(shared.supervisor.input_allowed(&GLOBAL_ONLY));
+
+    // When: secure input stays on for two beats and the host asks for a restart
+    shared.tap_up(true);
+    shared.tap_up(true);
+    shared.request_restart();
+
+    // Then: input is refused, yet the tap counts as started, not as failed
+    let status = shared.supervisor.status();
+    assert!(status.global_withheld && !status.global_live);
+    assert!(!shared.supervisor.input_allowed(&GLOBAL_ONLY));
+    assert_eq!(shared.control.lock().failures, 0);
+    assert!(!shared.control.lock().restart, "the running tap is kept");
+    // The timeout is only a hang guard: a muted tap ends the wait at once.
+    assert!(shared.wait_up(0, Duration::from_secs(30)));
+
+    // When: secure input ends
+    shared.tap_up(false);
+
+    // Then: the path is live again
+    assert!(!shared.supervisor.status().global_withheld);
+    assert!(shared.supervisor.input_allowed(&GLOBAL_ONLY));
+}
+
+#[test]
+fn a_letter_chord_follows_the_active_layout() {
+    let azerty = |code: u16, _command: bool| match code {
+        0 => Some('q'),
+        12 => Some('a'),
+        _ => None,
+    };
+    let chord = Chord::parse("cmd+a").unwrap();
+    let hotkey = Hotkey::parse_with(&chord, &azerty).unwrap();
+    assert!(hotkey.matches_hotkey(12, COMMAND));
+    assert!(!hotkey.matches_hotkey(0, COMMAND));
 }
 
 #[test]
@@ -191,7 +239,7 @@ fn a_failed_tap_refuses_input_and_ends_the_start_wait() {
     assert!(!shared.supervisor.input_allowed(&GLOBAL_ONLY));
     // A failure past the captured count ends the wait at once; the timeout is
     // only a hang guard.
-    assert!(!shared.wait_live(0, Duration::from_secs(30)));
+    assert!(!shared.wait_up(0, Duration::from_secs(30)));
 }
 
 #[test]

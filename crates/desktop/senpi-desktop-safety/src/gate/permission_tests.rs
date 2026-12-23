@@ -93,6 +93,46 @@ fn stale_accepted_relay_still_reports_heartbeat_stale() {
 }
 
 #[test]
+fn withheld_keys_refuse_input_with_their_own_reason_until_they_return() {
+    // Given: a live global listener beside the host relay
+    let clock = Arc::new(FakeClock::new(0));
+    let supervisor = Supervisor::new(clock);
+    supervisor.set_live(StopPathId::HostRelay, true);
+    supervisor.set_live(StopPathId::Global, true);
+    assert_eq!(check(&supervisor, false, true), Ok(()));
+
+    // When: the OS withholds key events from the listener
+    supervisor.set_withheld(StopPathId::Global);
+
+    // Then: input is refused and the refusal names the cause; only the user's
+    // opt-in to the host relay still allows it
+    let refused = check(&supervisor, false, true).unwrap_err();
+    assert_eq!(
+        refused,
+        GateError::StopPathUnavailable {
+            reason: StopPathReason::SecureInputActive
+        }
+    );
+    assert!(refused.to_string().starts_with("secure-input-active: "));
+    assert_eq!(check(&supervisor, true, true), Ok(()));
+    supervisor.set_live(StopPathId::HostRelay, false);
+    assert_eq!(check(&supervisor, true, true), Err(refused));
+
+    // When: the keys return, then the listener dies
+    supervisor.set_live(StopPathId::Global, true);
+    assert_eq!(check(&supervisor, false, true), Ok(()));
+    supervisor.set_live(StopPathId::Global, false);
+
+    // Then: the old cause is not reported again
+    assert_eq!(
+        check(&supervisor, false, true),
+        Err(GateError::StopPathUnavailable {
+            reason: StopPathReason::NoGlobalListener
+        })
+    );
+}
+
+#[test]
 fn unavailable_listener_retains_its_generic_classification() {
     let (supervisor, _) = failed_global(true);
     supervisor.note_global_failure(Some(StopPathFailure::Unavailable));

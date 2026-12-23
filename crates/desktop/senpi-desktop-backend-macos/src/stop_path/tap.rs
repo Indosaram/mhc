@@ -67,12 +67,26 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+/// Whether some process has secure input on (a focused password field, a
+/// terminal's Secure Keyboard Entry): macOS then hands no key event to any
+/// tap, although the tap still counts as enabled.
+fn secure_input_active() -> bool {
+    // SAFETY: [FFI] takes no arguments and returns a Carbon `Boolean` (one
+    // byte) by value.
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
 /// How one tap lifetime ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum TapRun {
     /// No tap came up; nothing was live.
     CreateFailed,
-    /// The tap was live, then died or stayed disabled.
+    /// The tap was up, then died or stayed disabled.
     Died,
     /// The owner dropped the listener.
     Shutdown,
@@ -94,13 +108,33 @@ pub(super) const fn classify(event_type: u32) -> TapAction {
     }
 }
 
-/// A heartbeat step keeps the path live only when the run loop is still
-/// servicing the tap and the tap is enabled.
-pub(super) const fn listener_step_is_live(run_loop_result: i32, tap_enabled: bool) -> bool {
-    matches!(
+/// What one heartbeat step found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TapStep {
+    /// The run loop services an enabled tap that receives key events.
+    Live,
+    /// The tap is healthy, but secure input withholds key events from it.
+    Muted,
+    /// The tap is disabled or the run loop no longer services it.
+    Died,
+}
+
+pub(super) const fn listener_step(
+    run_loop_result: i32,
+    tap_enabled: bool,
+    secure_input: bool,
+) -> TapStep {
+    let serviced = matches!(
         run_loop_result,
         RUN_LOOP_TIMED_OUT | RUN_LOOP_HANDLED_SOURCE
-    ) && tap_enabled
+    );
+    if !serviced || !tap_enabled {
+        TapStep::Died
+    } else if secure_input {
+        TapStep::Muted
+    } else {
+        TapStep::Live
+    }
 }
 
 /// What the callback reaches through `user_info`.
@@ -170,7 +204,7 @@ impl Drop for Registered {
 }
 
 /// Runs one tap until it dies or the owner shuts the listener down; marks
-/// the `Global` path live only while the tap is enabled.
+/// the `Global` path live only while the tap is enabled and sees key events.
 pub(super) fn run(shared: &Shared) -> TapRun {
     let context = TapContext {
         shared,
@@ -218,7 +252,7 @@ pub(super) fn run(shared: &Shared) -> TapRun {
         shared.tap_failed();
         return TapRun::CreateFailed;
     }
-    shared.set_live(true);
+    shared.tap_up(secure_input_active());
     let seconds = Duration::from_millis(HEARTBEAT_INTERVAL_MS).as_secs_f64();
     let exit = loop {
         // SAFETY: [FFI] runs this thread's loop in the default mode, which
@@ -230,13 +264,15 @@ pub(super) fn run(shared: &Shared) -> TapRun {
             break TapRun::Shutdown;
         }
         // SAFETY: [FFI] `tap` is live.
-        let live = listener_step_is_live(result, unsafe { CGEventTapIsEnabled(tap) });
+        let enabled = unsafe { CGEventTapIsEnabled(tap) };
+        let step = listener_step(result, enabled, secure_input_active());
         #[cfg(test)]
-        hooks::record(shared, simulated, live);
-        if !live {
-            break TapRun::Died;
+        hooks::record(shared, simulated, step == TapStep::Live);
+        match step {
+            TapStep::Live => shared.tap_up(false),
+            TapStep::Muted => shared.tap_up(true),
+            TapStep::Died => break TapRun::Died,
         }
-        shared.heartbeat();
     };
     shared.set_live(false);
     exit

@@ -7,6 +7,10 @@
 //! dies or stays disabled marks the path not live (input refused) and is
 //! re-created after 250 ms, 500 ms, 1 s, 2 s, 4 s, then the listener parks
 //! until [`StopPathListener::restart`] resets the ladder.
+//!
+//! While secure input is active the tap stays up but sees no key: the path is
+//! withheld (input refused) without counting as a failure, and goes live again
+//! at the first beat after secure input ends.
 
 mod chord;
 mod tap;
@@ -59,6 +63,8 @@ impl Ladder {
 #[derive(Debug, Default)]
 struct Control {
     live: bool,
+    /// The tap is up but secure input withholds key events; never with `live`.
+    muted: bool,
     /// Taps that failed to come up; lets `start()` stop waiting early.
     failures: u64,
     /// Stops this listener latched.
@@ -112,6 +118,7 @@ impl Shared {
         self.supervisor.set_live(StopPathId::Global, live);
         self.update(|control| {
             control.live = live;
+            control.muted = false;
             #[cfg(test)]
             {
                 control.hooks.went_live += u64::from(live);
@@ -119,10 +126,33 @@ impl Shared {
         });
     }
 
+    /// One beat of an enabled tap: marks the path withheld while `secure_input`
+    /// hides key events, live again when it ends, and otherwise just beats.
+    fn tap_up(&self, secure_input: bool) {
+        let (live, muted) = {
+            let control = self.control.lock();
+            (control.live, control.muted)
+        };
+        if secure_input {
+            if !muted {
+                self.supervisor.set_withheld(StopPathId::Global);
+                self.update(|control| {
+                    control.live = false;
+                    control.muted = true;
+                });
+            }
+        } else if live {
+            self.heartbeat();
+        } else {
+            self.set_live(true);
+        }
+    }
+
     fn tap_failed(&self) {
         self.supervisor.set_live(StopPathId::Global, false);
         self.update(|control| {
             control.live = false;
+            control.muted = false;
             control.failures = control.failures.saturating_add(1);
         });
     }
@@ -142,9 +172,9 @@ impl Shared {
         self.control.lock().shutdown
     }
 
-    /// Resets the ladder of a listener that is not live.
+    /// Resets the ladder of a listener whose tap is not up.
     fn request_restart(&self) {
-        self.update(|control| control.restart = !control.live);
+        self.update(|control| control.restart = !control.live && !control.muted);
     }
 
     /// Parks the thread for `delay` (forever when `None`) or until a
@@ -167,16 +197,18 @@ impl Shared {
         }
     }
 
-    /// Waits until the tap is live, a tap failure beyond `failures` is
-    /// recorded, or `timeout` passes; returns liveness.
-    fn wait_live(&self, failures: u64, timeout: Duration) -> bool {
+    /// Waits until the tap is up (live or muted), a tap failure beyond
+    /// `failures` is recorded, or `timeout` passes; returns whether it is up.
+    fn wait_up(&self, failures: u64, timeout: Duration) -> bool {
         let mut control = self.control.lock();
         self.changed.wait_while_for(
             &mut control,
-            |control| !control.live && control.failures == failures && !control.shutdown,
+            |control| {
+                !control.live && !control.muted && control.failures == failures && !control.shutdown
+            },
             timeout,
         );
-        control.live
+        control.live || control.muted
     }
 }
 
@@ -237,7 +269,7 @@ impl StopPathListener for CgEventTapListener {
             self.shared = Some(Arc::clone(&shared));
             (shared, 0)
         };
-        if shared.wait_live(failures, START_TIMEOUT) {
+        if shared.wait_up(failures, START_TIMEOUT) {
             Ok(())
         } else {
             Err(StopPathError::Unavailable {
