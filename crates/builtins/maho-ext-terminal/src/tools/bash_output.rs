@@ -18,6 +18,10 @@ pub trait BashOutputRuntime {
     fn exit_result(&self) -> Result<Option<PtyExit>, RuntimeError>;
     fn snapshot(&self) -> Result<TerminalScreenSnapshot, RuntimeError>;
     fn read_delta(&self) -> Result<DeltaRead, RuntimeError>;
+    /// Whether the session ended with its terminal still held by a detached process.
+    fn terminal_held(&self) -> bool {
+        false
+    }
 }
 impl BashOutputRuntime for TerminalRuntimeSession {
     fn exited(&self) -> Result<bool, RuntimeError> {
@@ -36,6 +40,9 @@ impl BashOutputRuntime for TerminalRuntimeSession {
     fn read_delta(&self) -> Result<DeltaRead, RuntimeError> {
         TerminalRuntimeSession::read_delta(self)
     }
+    fn terminal_held(&self) -> bool {
+        TerminalRuntimeSession::terminal_held(self)
+    }
 }
 /// bash-output.ts `statusLine`.
 fn status_line(runtime: &impl BashOutputRuntime) -> Result<String, RuntimeError> {
@@ -44,9 +51,14 @@ fn status_line(runtime: &impl BashOutputRuntime) -> Result<String, RuntimeError>
     }
     let exit = runtime.exit_result()?;
     let status = describe_exit(exit.as_ref()).unwrap_or_else(|| "exited".to_owned());
+    let held = if runtime.terminal_held() {
+        "\na detached process still holds the terminal and was not killed"
+    } else {
+        ""
+    };
     Ok(match exit.and_then(|exit| exit.exit_code) {
-        Some(code) => format!("status: {status} exit_code: {code}"),
-        None => format!("status: {status}"),
+        Some(code) => format!("status: {status} exit_code: {code}{held}"),
+        None => format!("status: {status}{held}"),
     })
 }
 /// bash-output.ts `applyFilter`: an invalid pattern leaves the text unfiltered.

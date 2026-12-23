@@ -142,6 +142,31 @@ pub fn test_sh_options(command: &str) -> maho_pty::PtySessionOptions {
         .options
 }
 
+/// A command whose shell exits only after a `setsid` child, which keeps its terminal open, wrote its
+/// pid to `pid_file`.
+#[cfg(all(test, target_os = "linux"))]
+pub fn detached_holder_command(dir: &std::path::Path, pid_file: &std::path::Path) -> String {
+    let ready = dir.join("holder.ready");
+    let (ready, pid_file) = (ready.display(), pid_file.display());
+    format!(
+        "mkfifo '{ready}'; setsid sh -c 'echo holder ready; echo $$ > \"$1\"; echo > \"$2\"; exec sleep 300' sh '{pid_file}' '{ready}' & read -r _ < '{ready}'; exit 0"
+    )
+}
+
+/// Kill the process whose pid `pid_file` names. Fails when it is not running.
+#[cfg(all(test, target_os = "linux"))]
+pub fn kill_recorded_pid(pid_file: &std::path::Path) -> std::io::Result<()> {
+    let pid = std::fs::read_to_string(pid_file)?
+        .trim()
+        .parse()
+        .map_err(std::io::Error::other)?;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid),
+        nix::sys::signal::Signal::SIGKILL,
+    )?;
+    Ok(())
+}
+
 /// Default settings over an environment that also holds a fake secret, `MAHO_FAKE_TOKEN=leaked`.
 #[cfg(test)]
 pub fn test_secret_policy() -> crate::settings::ShellPolicy {

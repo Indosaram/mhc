@@ -127,5 +127,5 @@ fn deliver(
 }
 
 fn closed() -> PtyError {
-    PtyError::new("pty session is closed")
+    PtyError::Closed
 }
