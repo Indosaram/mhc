@@ -72,11 +72,17 @@ fn engine(host: Arc<Host>) -> FormatEngine {
     FormatEngine::new(host, Arc::new(NoLsp))
 }
 
-fn settings(mode: Mode) -> Settings {
+/// Default settings for tests whose fake formatter must finish: macOS scans a new script the first time it runs,
+/// which can take longer than the default timeout.
+fn patient() -> Settings {
     Settings {
-        mode,
+        timeout: Duration::from_secs(60),
         ..Settings::default()
     }
+}
+
+fn settings(mode: Mode) -> Settings {
+    Settings { mode, ..patient() }
 }
 
 fn single_block(report: &FormatReport) -> &str {
@@ -290,7 +296,7 @@ async fn at11_formatted_file_gets_one_block() {
     project.file("go.mod", "module m\n");
     project.file("pkg/m.go", "package m\n");
     let report = engine(project.host())
-        .process(&project.request("write", json!({"path": "pkg/m.go"}), Settings::default()))
+        .process(&project.request("write", json!({"path": "pkg/m.go"}), patient()))
         .await;
     let block = single_block(&report);
     assert!(block.contains("pkg/m.go"), "{block}");
@@ -362,7 +368,7 @@ async fn at16_missing_best_effort_warns_once_per_session() {
     let engine = engine(project.host());
     let mut warnings = Vec::new();
     for (session, file) in [("s1", "m.go"), ("s1", "n.go"), ("s2", "m.go")] {
-        let mut request = project.request("write", json!({"path": file}), Settings::default());
+        let mut request = project.request("write", json!({"path": file}), patient());
         request.session_id = session.to_owned();
         let report = engine.process(&request).await;
         assert!(!report.is_error);
@@ -432,7 +438,7 @@ async fn at18_lsp_path() {
         let host = project.host();
         let engine = FormatEngine::new(Arc::clone(&host), Arc::new(FakeLsp(answer)));
         let report = engine
-            .process(&project.request("write", json!({"path": "m.go"}), Settings::default()))
+            .process(&project.request("write", json!({"path": "m.go"}), patient()))
             .await;
         match token {
             Some(token) => assert!(single_block(&report).contains(token), "{report:?}"),
@@ -501,7 +507,7 @@ async fn bun_case(setup: impl Fn(&Project), bun: &str) -> String {
     project.tool("prettier", ADD_TWO);
     setup(&project);
     let report = engine(project.host())
-        .process(&project.request("write", json!({"path": "a.ts"}), Settings::default()))
+        .process(&project.request("write", json!({"path": "a.ts"}), patient()))
         .await;
     single_block(&report).to_owned()
 }
@@ -592,7 +598,7 @@ async fn given_a_formatter_only_in_node_modules_bin_when_formatting_then_only_a_
         let host = project.host();
         let probe = Arc::new(TrustProbe::default());
         let engine = FormatEngine::new(Arc::clone(&host), probe.clone());
-        let mut request = project.request("write", json!({"path": "m.go"}), Settings::default());
+        let mut request = project.request("write", json!({"path": "m.go"}), patient());
         request.project_trusted = trusted;
         let report = engine.process(&request).await;
         assert_eq!(*probe.0.lock().expect("trust"), vec![trusted]);
@@ -673,7 +679,7 @@ async fn given_several_files_when_formatting_then_one_git_process_checks_them_al
     let host = project.host();
     let paths = json!({"paths": ["a.go", "gen.go", "b.go"]});
     let report = engine(Arc::clone(&host))
-        .process(&project.request("write", paths, Settings::default()))
+        .process(&project.request("write", paths, patient()))
         .await;
     assert_eq!(report.blocks.len(), 2, "{report:?}");
     assert!(report.blocks[0].contains("a.go"), "{report:?}");
@@ -701,7 +707,7 @@ async fn given_a_file_outside_the_repository_when_formatting_then_ignored_files_
     let host = project.host();
     let paths = json!({"paths": ["a.go", "gen.go", outside.to_string_lossy()]});
     let report = engine(Arc::clone(&host))
-        .process(&project.request("write", paths, Settings::default()))
+        .process(&project.request("write", paths, patient()))
         .await;
     assert_eq!(report.blocks.len(), 2, "{report:?}");
     assert!(
@@ -800,7 +806,7 @@ async fn given_a_file_reported_twice_when_formatting_then_its_runs_follow_one_an
     let host = project.host();
     let paths = json!({"paths": ["m.go", "./m.go"]});
     let report = engine(Arc::clone(&host))
-        .process(&project.request("write", paths, Settings::default()))
+        .process(&project.request("write", paths, patient()))
         .await;
     assert_eq!(host.formatter_runs(), 2);
     assert_eq!(report.blocks.len(), 2, "{report:?}");
