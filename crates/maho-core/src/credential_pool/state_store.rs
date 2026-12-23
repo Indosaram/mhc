@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::state_file::{acquire_state_file_lock, write_state_file_atomic};
+use super::state_file::{acquire_state_file_lock, read_state_file, write_state_file_atomic};
 use crate::config::get_agent_dir;
 use crate::lockfile_policy::{CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS};
 
@@ -125,7 +125,7 @@ fn is_valid(document: &CredentialPoolStateDocument) -> bool {
     })
 }
 
-/// An unreadable or invalid document resets to a fresh one instead of failing auth resolution.
+/// An undecodable or invalid document resets to a fresh one instead of failing auth resolution.
 pub fn parse_document(content: &str) -> CredentialPoolStateDocument {
     match serde_json::from_str::<CredentialPoolStateDocument>(content) {
         Ok(document) if is_valid(&document) => document,
@@ -210,14 +210,14 @@ impl CredentialSlotRepository {
         &self.path
     }
 
-    /// Only under the lock: a fresh document must not land on one that another process just wrote.
-    async fn ensure_file(&self) -> Result<(), String> {
-        if Path::new(&self.path).exists() {
-            return Ok(());
-        }
-        write_document(&self.path, &CredentialPoolStateDocument::fresh()).await
+    /// The document's text, or `None` when there is no file. Every other failure is an error: a
+    /// document that cannot be read must not be replaced by a fresh one.
+    fn read_content(&self) -> Result<Option<String>, String> {
+        read_state_file(&self.path).map_err(|error| format!("{}: {error}", self.path))
     }
 
+    /// Runs `mutate` under the lock and writes at most once. A missing file is created even when
+    /// `mutate` changes nothing.
     async fn with_document<T>(
         &self,
         mutate: impl FnOnce(CredentialPoolStateDocument) -> (T, Option<CredentialPoolStateDocument>),
@@ -228,15 +228,22 @@ impl CredentialSlotRepository {
         let guard = acquire_state_file_lock(&self.path, FILE_STORAGE_LOCK_RETRY_BUDGET_MS)
             .await
             .map_err(|error: CredentialStoreBusyError| error.message())?;
-        self.ensure_file().await?;
-        let content = std::fs::read_to_string(&self.path).unwrap_or_default();
-        let document = parse_document(&content);
+        let content = self.read_content()?;
+        let (document, created) = match &content {
+            Some(content) => (parse_document(content), None),
+            None => {
+                let document = CredentialPoolStateDocument::fresh();
+                (document.clone(), Some(document))
+            }
+        };
         let (result, next) = mutate(document);
-        if let Some(next) = next
-            && serialize_document(&next) != content
-        {
-            guard.assert_held()?;
-            write_document(&self.path, &next).await?;
+        if let Some(next) = next.or(created) {
+            let next = serialize_document(&next);
+            if content.as_deref() != Some(next.as_str()) {
+                write_state_file_atomic(&self.path, &next, guard)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(result)
     }
@@ -298,10 +305,8 @@ impl CredentialSlotRepository {
     }
 
     pub async fn clear_provider(&self, provider_id: &str) -> Result<bool, String> {
-        let content = match std::fs::read_to_string(&self.path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.to_string()),
+        let Some(content) = self.read_content()? else {
+            return Ok(false);
         };
         if !parse_document(&content).providers.contains_key(provider_id) {
             return Ok(false);
@@ -349,12 +354,6 @@ impl CredentialSlotRepository {
         })
         .await
     }
-}
-
-async fn write_document(path: &str, document: &CredentialPoolStateDocument) -> Result<(), String> {
-    write_state_file_atomic(path, &serialize_document(document))
-        .await
-        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -471,6 +470,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_document_that_cannot_be_read_is_an_error_not_a_fresh_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(CREDENTIAL_POOL_STATE_FILENAME);
+        // Reading a folder fails on every platform with something other than NotFound.
+        std::fs::create_dir(&path).expect("folder");
+        let repository = CredentialSlotRepository::new(&path.to_string_lossy());
+        let error = repository
+            .list_slots("anthropic", "primary")
+            .await
+            .expect_err("unreadable");
+        assert!(error.contains(CREDENTIAL_POOL_STATE_FILENAME), "{error}");
+        assert!(path.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_document_that_is_not_text_resets_to_a_fresh_one() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(CREDENTIAL_POOL_STATE_FILENAME);
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).expect("write");
+        let repository = CredentialSlotRepository::new(&path.to_string_lossy());
+        assert!(!repository.clear_provider("anthropic").await.expect("clear"));
+        let key = repository.installation_key().await.expect("key");
+        let saved = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(parse_document(&saved).installation_key, key);
+    }
+
+    #[tokio::test]
+    async fn listing_slots_creates_a_missing_document() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(CREDENTIAL_POOL_STATE_FILENAME);
+        let repository = CredentialSlotRepository::new(&path.to_string_lossy());
+        let slots = repository.list_slots("anthropic", "primary").await;
+        assert!(slots.expect("list").is_empty());
+        let saved = std::fs::read_to_string(&path).expect("read");
+        assert!(serde_json::from_str::<CredentialPoolStateDocument>(&saved).is_ok());
+    }
+
+    #[tokio::test]
     async fn clear_provider_removes_every_lane_and_is_idempotent() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path = directory
@@ -482,7 +519,7 @@ mod tests {
         document
             .providers
             .insert("provider".into(), CredentialPoolProvider::default());
-        write_document(&path, &document).await.expect("write");
+        std::fs::write(&path, serialize_document(&document)).expect("write");
         let repository = CredentialSlotRepository::new(&path);
         assert!(repository.clear_provider("provider").await.expect("clear"));
         assert!(

@@ -12,6 +12,8 @@ use std::time::Duration;
 pub enum AtomicStep {
     CreateTemp,
     Write,
+    /// Only on Unix, and only when the result has a given permission.
+    SetMode,
     FsyncFile,
     Rename,
     FsyncDir,
@@ -53,8 +55,9 @@ pub fn write_atomically_with(path: &Path, bytes: &[u8], hook: AtomicHook<'_>) ->
 /// target does not exist yet.
 ///
 /// `mode` is the Unix permission of the result; `None` keeps the permission of the replaced file.
-/// The temp file is readable by its owner only until the content is complete. Windows ignores
-/// `mode`.
+/// The temp file is readable by its owner only until the content is complete. A mount that refuses
+/// chmod (WSL drives, some FUSE and network mounts) keeps that permission, and the save succeeds.
+/// Windows ignores `mode`.
 pub fn replace_file(path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     replace_file_with(path, bytes, mode, &|_| Ok(()))
 }
@@ -69,8 +72,9 @@ pub fn replace_file_with(
     let target = resolve_replace_target(path)?;
     let mode = mode.or_else(|| current_mode(&target));
     replace_through_temp(&target, bytes, mode, hook).map_err(|error| {
-        // The caller names `path`; behind a link the file that failed is another one.
-        if std::fs::read_link(path).is_ok() {
+        // The caller names `path`; behind a link the file that failed is another one. A sharing
+        // violation stays as it is, because callers recognise it by its OS code.
+        if !is_sharing_violation(&error) && std::fs::read_link(path).is_ok() {
             io::Error::new(error.kind(), format!("{}: {error}", target.display()))
         } else {
             error
@@ -155,16 +159,19 @@ fn write_temp_and_rename(
     #[cfg(unix)]
     if let Some(mode) = mode {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        tolerate_refusal(
+            hook(AtomicStep::SetMode)
+                .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode))),
+        )?;
     }
     #[cfg(not(unix))]
     let _ = mode;
-    tolerate_fsync(hook(AtomicStep::FsyncFile).and_then(|()| file.sync_all()))?;
+    tolerate_refusal(hook(AtomicStep::FsyncFile).and_then(|()| file.sync_all()))?;
     drop(file);
     hook(AtomicStep::Rename)?;
     rename_over(temp, path)?;
     #[cfg(not(windows))]
-    tolerate_fsync(hook(AtomicStep::FsyncDir).and_then(|()| sync_dir(parent_dir(path))))?;
+    tolerate_refusal(hook(AtomicStep::FsyncDir).and_then(|()| sync_dir(parent_dir(path))))?;
     Ok(())
 }
 
@@ -221,8 +228,8 @@ pub fn rename_over_with(
     rename()
 }
 
-/// Some filesystems cannot fsync; those failure kinds are not fatal.
-fn tolerate_fsync(result: io::Result<()>) -> io::Result<()> {
+/// Some filesystems cannot fsync or chmod; those failure kinds are not fatal.
+fn tolerate_refusal(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(error)
             if matches!(
@@ -243,7 +250,7 @@ pub fn write_exclusive(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file: File = OpenOptions::new().write(true).create_new(true).open(path)?;
     let result = file
         .write_all(bytes)
-        .and_then(|()| tolerate_fsync(file.sync_all()));
+        .and_then(|()| tolerate_refusal(file.sync_all()));
     if result.is_err() {
         drop(file);
         let _ = std::fs::remove_file(path);
