@@ -57,9 +57,9 @@ struct PolicySlot {
 }
 type PolicyState = Arc<Mutex<PolicySlot>>;
 fn home_dir() -> Result<String, ExtensionFailure> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|error| ExtensionFailure::new(error.to_string()))
+    maho_support::home_dir()
+        .map(|home| home.to_string_lossy().into_owned())
+        .ok_or_else(|| ExtensionFailure::new("the home directory is unknown"))
 }
 fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, PolicySlot> {
     state
