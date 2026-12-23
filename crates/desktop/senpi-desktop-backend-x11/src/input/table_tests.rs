@@ -178,7 +178,7 @@ fn a_chord_keeps_its_latin_key_while_another_layout_is_active() {
 
 #[test]
 fn a_code_point_without_a_keysym_is_invalid() {
-    for ch in ['\u{fdd0}', '\u{1}'] {
+    for ch in ['\u{fdd0}', '\u{1}', '\0'] {
         assert_eq!(
             layout(0).text_key(ch).unwrap_err().code,
             ErrorCode::InvalidKey

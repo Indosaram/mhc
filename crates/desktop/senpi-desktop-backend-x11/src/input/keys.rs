@@ -195,7 +195,7 @@ impl Layout {
     }
 
     /// The keysym of a key at `level` (0 plain, 1 Shift, 2 `AltGr`, 3 both) in
-    /// the active group, where the core map tells.
+    /// the active group, where the core map tells; `None` for an empty column.
     ///
     /// The core map holds two groups of two levels, then the other two levels
     /// of the first group. Where later levels and groups start depends on the
@@ -218,6 +218,7 @@ impl Layout {
             .get(level)
             .and_then(|&column| row.get(column))
             .copied()
+            .filter(|&keysym| keysym != Keysym::NoSymbol.raw())
     }
 
     /// `code` with the modifiers of `level` before it; `None` when the

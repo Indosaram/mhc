@@ -205,6 +205,16 @@ fn without_a_spare_keycode_nothing_is_typed() {
 }
 
 #[test]
+fn a_nul_character_is_refused_before_any_key_is_sent() {
+    let mut input = input();
+
+    let error = type_text(&mut input, "a\0b").unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::InvalidKey);
+    assert!(input.server.calls().is_empty());
+}
+
+#[test]
 fn background_keys_carry_the_active_group_and_the_altgr_bit() {
     let mut input = input();
     let target = Target::Window(XTERM.to_string());
