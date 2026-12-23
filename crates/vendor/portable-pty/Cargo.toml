@@ -9,9 +9,14 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-# Vendored from crates.io portable-pty 0.9.0 (wezterm, MIT) for one patch: src/unix.rs
-# close_random_fds no longer allocates between fork and exec (see the MAHO-PATCH comment there).
-# Everything else is byte-identical to the published crate. Wired in through [patch.crates-io].
+# Vendored from crates.io portable-pty 0.9.0 (wezterm, MIT) with local patches, wired in through
+# [patch.crates-io]. This crate is outside the workspace; tests for the patches live in maho-pty.
+# - src/unix.rs: close_random_fds no longer allocates between fork and exec.
+# - src/cmdbuilder.rs: an explicit cwd is never replaced by the home directory, SHELL is not added
+#   to an environment the caller cleared, and an empty Windows environment block is terminated.
+#   Windows program lookup also handles PATHEXT, relative paths and batch files.
+# - src/win/psuedocon.rs: ConPTY comes from kernel32 only; conpty.dll is never sideloaded.
+# - src/win/mod.rs: process termination and the exit waiter check and own their handles.
 
 [package]
 edition = "2018"

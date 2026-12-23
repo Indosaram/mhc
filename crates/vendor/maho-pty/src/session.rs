@@ -47,6 +47,9 @@ pub struct PtySessionOptions {
     /// Variables the child must not inherit from this process (an `undefined` entry in the
     /// upstream env record); a later `env` for the same key sets it again.
     pub env_remove: Vec<String>,
+    /// Give the child only `env`, with nothing inherited from this process or, on Windows, from
+    /// the registry.
+    pub exact_env: bool,
     pub cols: u16,
     pub rows: u16,
     pub timeout: Option<Duration>,
@@ -60,6 +63,7 @@ impl PtySessionOptions {
             cwd: None,
             env: Vec::new(),
             env_remove: Vec::new(),
+            exact_env: false,
             cols: 80,
             rows: 24,
             timeout: None,
@@ -88,6 +92,12 @@ impl PtySessionOptions {
         let key = key.into();
         self.env.retain(|(name, _)| name != &key);
         self.env_remove.push(key);
+        self
+    }
+
+    /// Start the child from an empty environment, so it sees only what `env` sets.
+    pub fn exact_env(mut self) -> Self {
+        self.exact_env = true;
         self
     }
 
@@ -134,6 +144,12 @@ impl PtySession {
         opts: PtySessionOptions,
         mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
     ) -> PtyResult<Self> {
+        if let Some(cwd) = opts.cwd.as_ref().filter(|cwd| !cwd.is_dir()) {
+            return Err(PtyError::new(format!(
+                "Working directory does not exist: {}\nCannot execute bash commands.",
+                cwd.display()
+            )));
+        }
         let pty_system = portable_pty::native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -148,6 +164,9 @@ impl PtySession {
         command.args(&opts.args);
         if let Some(cwd) = &opts.cwd {
             command.cwd(cwd);
+        }
+        if opts.exact_env {
+            command.env_clear();
         }
         for (key, value) in &opts.env {
             command.env(key, value);
