@@ -90,11 +90,13 @@ pub fn collect_files(branch: &[Value]) -> Vec<FileEntry> {
 }
 
 use maho_ext_api::*;
+use maho_support::program::{ProgramSearch, spawn_program};
 use maho_tui::{
     components::{
         select_list::{SelectItem, SelectList, SelectListLayoutOptions, SelectListTheme},
         text::Text,
     },
+    terminal_text::sanitize_terminal_label,
     tui::Component,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -214,31 +216,44 @@ impl Component for FilePicker {
         self.help.invalidate();
     }
 }
+/// The program and arguments that show `path` in VS Code, or `None` for a path that must not reach cmd.exe.
+///
+/// `code` is a batch script on Windows, so it is started by its full path: `Command` then quotes
+/// the path for cmd.exe, and a `code.cmd` in the working directory is not picked up.
+pub fn open_command(path: &str, search: &ProgramSearch<'_>) -> Option<(String, Vec<String>)> {
+    if search.windows && crate::diff::windows_unsafe_cmd_path(path) {
+        return None;
+    }
+    let program = spawn_program("code", search).to_string_lossy().into_owned();
+    let args = if search.windows {
+        vec![path.into()]
+    } else {
+        vec!["-g".into(), path.into()]
+    };
+    Some((program, args))
+}
 pub(crate) async fn open_code(
     sender: &ExtensionApi,
     ctx: &ExtensionContext,
     path: &str,
 ) -> Result<(), ExtensionFailure> {
-    let (command, args) = if cfg!(windows) {
-        if crate::diff::windows_unsafe_cmd_path(path) {
-            ctx.ui.notify(&format!("Refusing to open {path}: path contains Windows cmd metacharacters (& | < > ^ % or newline)."),NotificationType::Error);
-            return Ok(());
-        }
-        (
-            "cmd",
-            vec![
-                "/d".into(),
-                "/s".into(),
-                "/c".into(),
-                crate::diff::windows_code_command_line(path),
-            ],
-        )
-    } else {
-        ("code", vec!["-g".into(), path.into()])
+    let command = open_command(
+        path,
+        &ProgramSearch {
+            env: &|name| std::env::var_os(name),
+            cwd: &ctx.cwd,
+            windows: cfg!(windows),
+        },
+    );
+    // A file name may hold escape sequences.
+    let path = sanitize_terminal_label(path);
+    let Some((program, args)) = command else {
+        ctx.ui.notify(&format!("Refusing to open {path}: path contains Windows cmd metacharacters (& | < > ^ % or newline)."),NotificationType::Error);
+        return Ok(());
     };
     let result = sender
         .exec(
-            command,
+            &program,
             &args,
             ExecOptions {
                 cwd: Some(ctx.cwd.clone()),
@@ -260,7 +275,7 @@ pub(crate) async fn open_code(
             NotificationType::Error,
         );
     }
-    if let Some(warning) = successful_open_stderr_warning(path, result.code, &result.stderr) {
+    if let Some(warning) = successful_open_stderr_warning(&path, result.code, &result.stderr) {
         ctx.ui.notify(&warning, NotificationType::Warning);
     }
     Ok(())

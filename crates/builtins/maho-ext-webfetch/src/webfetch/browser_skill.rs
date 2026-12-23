@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -274,10 +273,8 @@ struct DaemonReply {
 
 #[derive(Clone, Debug)]
 enum DaemonError {
-    #[cfg_attr(not(unix), allow(dead_code))]
     Timeout(String),
     Unreachable(String),
-    #[cfg_attr(not(unix), allow(dead_code))]
     Aborted,
 }
 
@@ -315,7 +312,69 @@ fn make_call_id(method: &str) -> String {
 }
 
 #[cfg(unix)]
-async fn call_daemon_unix(
+async fn connect_daemon(sock_path: &str) -> std::io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(sock_path).await
+}
+
+/// Waits without a limit while the pipe is busy; the caller's timeout ends the wait.
+#[cfg(windows)]
+async fn connect_daemon(
+    sock_path: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    // Every instance of the pipe is serving a client; the daemon creates the next one shortly.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(sock_path) {
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Sends one request line and reads the one reply line.
+async fn exchange(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    payload: &str,
+    method: &str,
+) -> Result<DaemonReply, DaemonError> {
+    let unreachable = |error: std::io::Error| DaemonError::Unreachable(error.to_string());
+    let mut stream = BufReader::new(stream);
+    stream
+        .write_all(payload.as_bytes())
+        .await
+        .map_err(unreachable)?;
+    stream.flush().await.map_err(unreachable)?;
+
+    let mut line = String::new();
+    let read_bytes = stream.read_line(&mut line).await.map_err(unreachable)?;
+    if read_bytes == 0 || !line.ends_with('\n') {
+        return Err(DaemonError::Unreachable(format!(
+            "{method}: connection closed without a reply"
+        )));
+    }
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|_| DaemonError::Unreachable(format!("{method}: reply is not JSON")))?;
+    let frame = parsed.as_object();
+    let reply_id = frame
+        .and_then(|obj| obj.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let result = frame.and_then(|obj| obj.get("result")).cloned();
+    let error = frame
+        .and_then(|obj| obj.get("error"))
+        .and_then(Value::as_object)
+        .cloned();
+    Ok(DaemonReply {
+        id: reply_id,
+        result,
+        error,
+    })
+}
+
+async fn call_daemon(
     sock_path: &str,
     id: &str,
     method: &str,
@@ -328,48 +387,10 @@ async fn call_daemon_unix(
         json!({ "id": id, "method": method, "params": params })
     );
     let io_future = async {
-        let stream = tokio::net::UnixStream::connect(sock_path)
+        let stream = connect_daemon(sock_path)
             .await
             .map_err(|error| DaemonError::Unreachable(error.to_string()))?;
-        let (read_half, mut write_half) = stream.into_split();
-        write_half
-            .write_all(payload.as_bytes())
-            .await
-            .map_err(|error| DaemonError::Unreachable(error.to_string()))?;
-        write_half
-            .flush()
-            .await
-            .map_err(|error| DaemonError::Unreachable(error.to_string()))?;
-
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-        let read_bytes = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|error| DaemonError::Unreachable(error.to_string()))?;
-        if read_bytes == 0 || !line.ends_with('\n') {
-            return Err(DaemonError::Unreachable(format!(
-                "{method}: connection closed without a reply"
-            )));
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        let parsed: Value = serde_json::from_str(trimmed)
-            .map_err(|_| DaemonError::Unreachable(format!("{method}: reply is not JSON")))?;
-        let frame = parsed.as_object();
-        let reply_id = frame
-            .and_then(|obj| obj.get("id"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let result = frame.and_then(|obj| obj.get("result")).cloned();
-        let error = frame
-            .and_then(|obj| obj.get("error"))
-            .and_then(Value::as_object)
-            .cloned();
-        Ok(DaemonReply {
-            id: reply_id,
-            result,
-            error,
-        })
+        exchange(stream, &payload, method).await
     };
 
     let duration = Duration::from_millis(timeout_ms.max(1));
@@ -394,31 +415,6 @@ async fn call_daemon_unix(
             result = io_future => result,
         },
     }
-}
-
-#[cfg(not(unix))]
-async fn call_daemon_unix(
-    _sock_path: &str,
-    _id: &str,
-    _method: &str,
-    _params: Value,
-    _timeout_ms: u64,
-    _signal: Option<&AbortSignal>,
-) -> Result<DaemonReply, DaemonError> {
-    Err(DaemonError::Unreachable(
-        "daemon IPC is only supported on Unix sockets".into(),
-    ))
-}
-
-async fn call_daemon(
-    sock_path: &str,
-    id: &str,
-    method: &str,
-    params: Value,
-    timeout_ms: u64,
-    signal: Option<&AbortSignal>,
-) -> Result<DaemonReply, DaemonError> {
-    call_daemon_unix(sock_path, id, method, params, timeout_ms, signal).await
 }
 
 fn protocol_parts(version: Option<&Value>) -> Option<(u64, u64)> {
