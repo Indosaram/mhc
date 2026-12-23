@@ -131,8 +131,15 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
 
 /// [`rename_over`] for async callers: its retries block, so it runs off the async threads.
 pub(crate) async fn rename_over_async(from: &Path, to: &Path) -> std::io::Result<()> {
+    run_rename(rename_over, from, to).await
+}
+
+/// How a move renames; a test puts a second file system or a lock here.
+pub(crate) type RenameFn = fn(&Path, &Path) -> std::io::Result<()>;
+
+pub(crate) async fn run_rename(rename: RenameFn, from: &Path, to: &Path) -> std::io::Result<()> {
     let (from, to) = (from.to_owned(), to.to_owned());
-    tokio::task::spawn_blocking(move || rename_over(&from, &to))
+    tokio::task::spawn_blocking(move || rename(&from, &to))
         .await
         .map_err(std::io::Error::other)?
 }
