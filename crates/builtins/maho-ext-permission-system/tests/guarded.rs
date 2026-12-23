@@ -5,6 +5,7 @@ use maho_ext_permission_system::{
     events::PermissionEventEmitter,
     external_dir::{extract_external_paths, is_credential_path},
     non_interactive::handle_no_ui,
+    parsers::{ShellKind, create_builtin_parser_registry_in},
     types::*,
 };
 use std::path::Path;
@@ -150,8 +151,7 @@ fn headless_cli_override_allows_external_access() {
 fn read_of_auth_json_with_cwd_equal_to_agent_dir_is_refused_headlessly_through_the_registry() {
     let agent = tempfile::tempdir().expect("agent dir");
     let home = Path::new("/home/u");
-    let registry =
-        maho_ext_permission_system::parsers::create_builtin_parser_registry_in(agent.path());
+    let registry = create_builtin_parser_registry_in(agent.path(), ShellKind::Bash);
     let requests = registry.parse(
         "read",
         &serde_json::json!({ "path": "auth.json" }),
@@ -181,8 +181,7 @@ fn read_of_auth_json_with_cwd_equal_to_agent_dir_is_refused_headlessly_through_t
     assert_eq!(outcome.reply, Reply::Reject);
     // The same file is not a credential under a different session agent dir.
     let other = tempfile::tempdir().expect("other dir");
-    let registry =
-        maho_ext_permission_system::parsers::create_builtin_parser_registry_in(other.path());
+    let registry = create_builtin_parser_registry_in(other.path(), ShellKind::Bash);
     assert!(
         registry
             .parse(
@@ -206,4 +205,65 @@ fn shell_detection_limits_are_documented_best_effort() {
         extract_external_paths("cat /etc/passwd", cwd, home),
         vec!["/etc/passwd"]
     );
+}
+
+#[test]
+fn a_credential_file_is_protected_under_its_other_names() {
+    let root = tempfile::tempdir().expect("root");
+    let agent = root.path().join("agent");
+    let project = root.path().join("project");
+    std::fs::create_dir(&agent).expect("agent");
+    std::fs::create_dir(&project).expect("project");
+    std::fs::write(agent.join("auth.json"), "{}").expect("auth");
+    std::fs::write(agent.join("settings.json"), "{}").expect("settings");
+    std::fs::hard_link(agent.join("auth.json"), project.join("notes.txt")).expect("hard link");
+    let home = Path::new("/home/u");
+    let protected = |path: &str| is_credential_path(path, &project, home, &agent);
+    assert!(protected("notes.txt"));
+    assert!(!protected("../agent/settings.json"));
+    // Another case is the same file only where the volume says so.
+    assert_eq!(
+        protected("../agent/AUTH.JSON"),
+        agent.join("AUTH.JSON").exists()
+    );
+    // The bare name in a command is looked at in any case too.
+    let requests = create_builtin_parser_registry_in(&agent, ShellKind::Bash).parse(
+        "bash",
+        &serde_json::json!({ "command": "cat AUTH.JSON" }),
+        (&agent, home),
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .any(|request| request.permission == "credential_file"),
+        agent.join("AUTH.JSON").exists()
+    );
+}
+
+/// The lock file does not exist yet, so only its name can be compared.
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn a_missing_credential_file_is_protected_in_another_case() {
+    let agent = tempfile::tempdir().expect("agent");
+    let home = Path::new("/home/u");
+    assert!(is_credential_path(
+        "AUTH.JSON.LOCK",
+        agent.path(),
+        home,
+        agent.path()
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_credential_file_is_protected_behind_a_windows_name_ending() {
+    let agent = tempfile::tempdir().expect("agent");
+    std::fs::write(agent.path().join("auth.json"), "{}").expect("auth");
+    let home = Path::new(r"C:\Users\u");
+    for name in ["auth.json.", "auth.json ", "auth.json::$DATA"] {
+        assert!(
+            is_credential_path(name, agent.path(), home, agent.path()),
+            "{name:?}"
+        );
+    }
 }

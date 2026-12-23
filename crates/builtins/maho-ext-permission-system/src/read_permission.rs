@@ -6,6 +6,7 @@ use crate::{
         to_parent_directory_pattern_from,
     },
     parsers::{PermissionRequest, resolve_read_path},
+    path_identity::ExecutedPaths,
 };
 use std::path::{Path, PathBuf};
 
@@ -62,7 +63,14 @@ pub fn parse_read_permission(
     let target = resolve_without_open(Path::new(&read_path))
         .to_string_lossy()
         .into_owned();
+    let executed = |pattern: &str| {
+        Some(ExecutedPaths {
+            cwd: cwd.to_owned(),
+            opened: vec![(pattern.to_owned(), PathBuf::from(&read_path))],
+        })
+    };
     let request = PermissionRequest {
+        executed: executed(file_path),
         permission: "read".into(),
         patterns: vec![file_path.to_owned()],
         always: vec![file_path.to_owned()],
@@ -74,6 +82,7 @@ pub fn parse_read_permission(
     {
         // The service still evaluates denial rules; only an ask result is auto-approved.
         return vec![PermissionRequest {
+            executed: executed(&read_path),
             patterns: vec![read_path.clone()],
             always: vec![read_path.clone()],
             auto_approve_ask: true,
@@ -96,6 +105,7 @@ pub fn parse_read_permission(
             original_paths: (file_path != external).then(|| vec![file_path.to_owned()]),
             auto_approve_ask: false,
             wider_always: None,
+            executed: None,
         },
     ]
 }

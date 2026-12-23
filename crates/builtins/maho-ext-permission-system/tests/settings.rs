@@ -112,6 +112,19 @@ fn auto_preset_loads_as_blanket_ask() {
     assert_eq!(evaluate("read", "README.md", &[&rules]).action, Action::Ask);
 }
 #[test]
+fn a_cli_rule_expands_the_home_directory_like_a_settings_rule() {
+    let cli = vec![Rule {
+        permission: "read".into(),
+        pattern: "~/secret/*".into(),
+        action: Action::Deny,
+    }];
+    let config = resolve(json!({}), json!({}), &cli, true);
+    assert_eq!(
+        decide(&config, "read", "/home/user/secret/key"),
+        Action::Deny
+    );
+}
+#[test]
 fn cli_overrides() {
     let root = tempfile::tempdir().expect("dir");
     let cli = vec![Rule {
