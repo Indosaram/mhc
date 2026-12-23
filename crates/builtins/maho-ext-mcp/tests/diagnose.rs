@@ -60,11 +60,16 @@ async fn diagnose_wrapped_server(connected: &str) -> String {
     let port = listener.local_addr().unwrap().port();
     let root = tempfile::tempdir().unwrap();
     let mut config = config();
+    // The script is a literal: Bun installed as `node` drops the arguments after `-e`.
+    let server = serde_json::to_string(&format!(
+        "require('node:net').connect({port},'127.0.0.1',()=>{{{connected}}});"
+    ))
+    .unwrap();
     config.args = Some(vec![
         "-e".into(),
-        "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'inherit'});"
-            .into(),
-        format!("require('node:net').connect({port},'127.0.0.1',()=>{{{connected}}});"),
+        format!(
+            "require('node:child_process').spawn(process.execPath,['-e',{server}],{{stdio:'inherit'}});"
+        ),
     ]);
     let logger = Arc::new(Mutex::new(
         McpLogger::new("wrapped", root.path(), None).unwrap(),
