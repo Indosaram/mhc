@@ -137,9 +137,83 @@ pub fn safe_reg_exp(pattern: &str) -> Option<fancy_regex::Regex> {
 
 #[cfg(test)]
 pub fn test_sh_options(command: &str) -> maho_pty::PtySessionOptions {
-    crate::tools::spawn::command_options(command, None, None)
-        .unwrap()
-        .0
+    crate::tools::spawn::command_options(command, None, &crate::settings::ShellPolicy::default())
+        .expect("test shell")
+        .options
+}
+
+/// Default settings over an environment that also holds a fake secret, `MAHO_FAKE_TOKEN=leaked`.
+#[cfg(test)]
+pub fn test_secret_policy() -> crate::settings::ShellPolicy {
+    crate::settings::ShellPolicy {
+        shell_env: std::sync::Arc::new(|| {
+            let mut env = maho_core::utils::shell::get_shell_env();
+            env.insert("MAHO_FAKE_TOKEN".to_owned(), "leaked".to_owned());
+            env
+        }),
+        ..Default::default()
+    }
+}
+
+/// A project that commands are confined to, next to a folder they must not write to.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub struct TestSandbox {
+    _root: tempfile::TempDir,
+    pub project: std::path::PathBuf,
+    outside: std::path::PathBuf,
+    pub policy: crate::settings::ShellPolicy,
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl TestSandbox {
+    /// `None` where the sandbox tool is missing, except on CI, as in maho-tools' `tests/sandbox.rs`.
+    pub fn new() -> Option<Self> {
+        let tool = if cfg!(target_os = "linux") {
+            "bwrap"
+        } else {
+            "/usr/bin/sandbox-exec"
+        };
+        if maho_tools::bash_sandbox::find_in_path(tool).is_none() {
+            assert!(
+                std::env::var("MHC_REQUIRE_SANDBOX_TEST").as_deref() != Ok("1"),
+                "{tool} is required for sandbox tests (MHC_REQUIRE_SANDBOX_TEST=1)"
+            );
+            return None;
+        }
+        // Not under /tmp: bwrap replaces it, so the outside folder would vanish, not refuse.
+        let base =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../target/test-tmp");
+        std::fs::create_dir_all(&base).expect("test base");
+        let root = tempfile::tempdir_in(&base).expect("test root");
+        let path = std::fs::canonicalize(root.path()).expect("canonical root");
+        let (project, outside) = (path.join("project"), path.join("outside"));
+        std::fs::create_dir(&project).expect("project");
+        std::fs::create_dir(&outside).expect("outside");
+        Some(Self {
+            _root: root,
+            project,
+            outside,
+            policy: crate::settings::ShellPolicy {
+                sandbox: maho_tools::bash_sandbox::BashSandboxMode::Required,
+                agent_dir: Some(path.join("agent")),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Writes one file into the project and one outside it.
+    pub fn command(&self) -> String {
+        format!(
+            "echo x > inside; echo x > '{}/probe'",
+            self.outside.display()
+        )
+    }
+
+    /// Checks what [`command`](Self::command) could write, and makes the project ready for the next.
+    pub fn assert_confined(&self) {
+        std::fs::remove_file(self.project.join("inside")).expect("a write in the project works");
+        assert!(!self.outside.join("probe").exists());
+    }
 }
 
 #[cfg(test)]

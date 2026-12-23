@@ -89,9 +89,13 @@ pub struct TerminalChildLaunch {
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
 }
-/// Shared terminal configuration the tool context reads live: resolved settings and the explicit shell path.
-pub type TerminalConfiguration =
-    Arc<Mutex<(crate::settings::ResolvedTerminalSettings, Option<String>)>>;
+/// Shared terminal configuration the tool context reads live: resolved settings and how commands start.
+pub type TerminalConfiguration = Arc<
+    Mutex<(
+        crate::settings::ResolvedTerminalSettings,
+        crate::settings::ShellPolicy,
+    )>,
+>;
 /// Shared dependencies handed to the child-placed tool jobs (`tools/context.ts` `TerminalToolContext`, the fields the
 /// placement reads): the live configuration, the session cwd, the environment resolver, and the background hooks.
 #[derive(Clone)]
@@ -136,7 +140,7 @@ impl TerminalToolContext {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
     }
-    pub fn shell_path(&self) -> Option<String> {
+    pub fn policy(&self) -> crate::settings::ShellPolicy {
         self.configuration
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

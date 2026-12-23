@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 /// Environment variable that names the bash to use, before any lookup.
 pub const GIT_BASH_PATH_ENV: &str = "SENPI_GIT_BASH_PATH";
 
+/// Variables an MSYS2 login shell (`bash -l`) needs to stay in the directory it is started in and to
+/// keep the Windows `PATH`. Git for Windows does both without them. A value already set wins.
+pub const MSYS_LOGIN_SHELL_ENV: [(&str, &str); 2] =
+    [("CHERE_INVOKING", "1"), ("MSYS2_PATH_TYPE", "inherit")];
+
 /// What the Windows lookup reads from the machine. Paths are text, so tests run on every host.
 pub struct WindowsSearch<'a> {
     pub env: &'a dyn Fn(&str) -> Option<OsString>,

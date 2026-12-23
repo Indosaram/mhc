@@ -84,14 +84,14 @@ impl TerminalStateLifecycle {
         manager: &mut crate::manager::TerminalManager,
         registry: &mut crate::monitor_registry::MonitorRegistry,
         now: f64,
-        shell: Option<&str>,
+        policy: &crate::settings::ShellPolicy,
         settings: &crate::settings::ResolvedTerminalSettings,
     ) -> crate::restore::RestoreDigest {
         if self.lease.is_none() {
             return crate::restore::RestoreDigest::default();
         }
         self.writer
-            .restore_configured_live(manager, registry, now, shell, settings)
+            .restore_configured_live(manager, registry, now, policy, settings)
             .await
     }
     /// Reads the persisted manifest with no manager/registry locks held.
@@ -111,14 +111,14 @@ impl TerminalStateLifecycle {
         manager: &mut crate::manager::TerminalManager,
         registry: &mut crate::monitor_registry::MonitorRegistry,
         now: f64,
-        shell: Option<&str>,
+        policy: &crate::settings::ShellPolicy,
         settings: &crate::settings::ResolvedTerminalSettings,
     ) -> crate::restore::RestoreDigest {
         if self.lease.is_none() {
             return crate::restore::RestoreDigest::default();
         }
         self.writer
-            .apply_restore_state(state, manager, registry, now, shell, settings)
+            .apply_restore_state(state, manager, registry, now, policy, settings)
     }
     /// Records the manifest on shutdown. Gated on the lifecycle existing (this generation is the
     /// session's live recorder - acquired, or inherited across a reload), NOT on lease ownership: a

@@ -31,6 +31,15 @@ impl BashSandboxMode {
             _ => Self::Off,
         }
     }
+
+    /// The setting value [`parse`](Self::parse) reads.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Required => "required",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +59,10 @@ fn current_platform() -> Platform {
     }
 }
 
-/// Finds an executable on `PATH`.
+/// The system's own sandbox tool, never one that `PATH` names.
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// Finds an executable on `PATH`; an absolute path is only checked.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -112,30 +124,33 @@ fn profile_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Pure: the shell command that runs `command` under bwrap. All paths must already be canonical.
-pub fn linux_command(
+/// Pure: `argv` (a program and its arguments) run under bwrap. All paths must already be canonical.
+///
+/// `--new-session` keeps the command from typing into the user's terminal. It also takes away its
+/// controlling terminal, so Ctrl+C sent through `bash_input` does not reach a sandboxed command.
+fn linux_argv(
     bwrap: &Path,
-    shell: &Path,
     cwd: &Path,
     private_tmp: &Path,
     writable: &[PathBuf],
-    command: &str,
-) -> String {
-    let (cwd, tmp) = (sh_quote(&path_text(cwd)), sh_quote(&path_text(private_tmp)));
-    let mut text = format!(
-        "{} --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind {tmp} {tmp} --setenv TMPDIR {tmp} --bind {cwd} {cwd}",
-        sh_quote(&path_text(bwrap))
-    );
+    argv: Vec<String>,
+) -> Vec<String> {
+    let (cwd, tmp) = (path_text(cwd), path_text(private_tmp));
+    let mut wrapped = vec![path_text(bwrap)];
+    let mut push = |arguments: &[&str]| {
+        wrapped.extend(arguments.iter().map(|argument| (*argument).to_owned()));
+    };
+    push(&["--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
+    push(&["--proc", "/proc", "--tmpfs", "/tmp"]);
+    push(&["--bind", &tmp, &tmp, "--setenv", "TMPDIR", &tmp]);
+    push(&["--bind", &cwd, &cwd]);
     for path in writable {
-        let path = sh_quote(&path_text(path));
-        text.push_str(&format!(" --bind {path} {path}"));
+        let path = path_text(path);
+        push(&["--bind", &path, &path]);
     }
-    text.push_str(&format!(
-        " --chdir {cwd} --die-with-parent --new-session -- {} -c {}",
-        sh_quote(&path_text(shell)),
-        sh_quote(command)
-    ));
-    text
+    push(&["--chdir", &cwd, "--die-with-parent", "--new-session", "--"]);
+    wrapped.extend(argv);
+    wrapped
 }
 
 /// Pure: the sandbox-exec profile. All paths must already be canonical.
@@ -157,14 +172,90 @@ pub fn macos_profile(cwd: &Path, private_tmp: &Path, writable: &[PathBuf]) -> St
     profile
 }
 
-/// Pure: the shell command that runs `command` under sandbox-exec.
-pub fn macos_command(sandbox_exec: &Path, shell: &Path, profile: &str, command: &str) -> String {
-    format!(
-        "{} -p {} {} -c {}",
-        sh_quote(&path_text(sandbox_exec)),
-        sh_quote(profile),
-        sh_quote(&path_text(shell)),
-        sh_quote(command)
+/// A program and its arguments after sandboxing.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SandboxedArgv {
+    pub argv: Vec<String>,
+    /// `TMPDIR` of the confined command; `None` when it runs unwrapped.
+    pub tmpdir: Option<String>,
+    /// One-line warning when `Auto` fell back to running unwrapped.
+    pub notice: Option<String>,
+}
+
+fn wrap_argv_for(
+    platform: Platform,
+    argv: Vec<String>,
+    cwd: &Path,
+    mode: BashSandboxMode,
+    private_tmp: &Path,
+    writable: &[PathBuf],
+    which: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<SandboxedArgv, ToolError> {
+    let unwrapped = |argv, notice| SandboxedArgv {
+        argv,
+        tmpdir: None,
+        notice,
+    };
+    if mode == BashSandboxMode::Off {
+        return Ok(unwrapped(argv, None));
+    }
+    let (tool, binary) = match platform {
+        Platform::Linux => ("bwrap", which("bwrap")),
+        Platform::MacOs => ("sandbox-exec", which(SANDBOX_EXEC)),
+        Platform::Other => ("sandbox-exec", None),
+    };
+    let Some(binary) = binary else {
+        let reason = if platform == Platform::Other {
+            "OS sandbox is not supported on this platform".to_owned()
+        } else {
+            format!("{tool} was not found")
+        };
+        return if mode == BashSandboxMode::Required {
+            Err(ToolError::Message(format!(
+                "bashSandbox is \"required\" but {tool} is not available on this system"
+            )))
+        } else {
+            Ok(unwrapped(
+                argv,
+                Some(format!("bash sandbox unavailable: {reason}")),
+            ))
+        };
+    };
+    let cwd = canonical(cwd);
+    let tmp = canonical(private_tmp);
+    let writable: Vec<PathBuf> = writable.iter().map(|path| canonical(path)).collect();
+    let argv = if platform == Platform::Linux {
+        linux_argv(&binary, &cwd, &tmp, &writable, argv)
+    } else {
+        let profile = macos_profile(&cwd, &tmp, &writable);
+        let mut wrapped = vec![path_text(&binary), "-p".to_owned(), profile];
+        wrapped.extend(argv);
+        wrapped
+    };
+    Ok(SandboxedArgv {
+        argv,
+        tmpdir: Some(path_text(&tmp)),
+        notice: None,
+    })
+}
+
+/// Confines a program and its arguments, for a caller that starts them without a shell in between.
+pub fn wrap_argv(
+    argv: Vec<String>,
+    cwd: &Path,
+    mode: BashSandboxMode,
+    private_tmp: &Path,
+    writable: &[PathBuf],
+    which: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<SandboxedArgv, ToolError> {
+    wrap_argv_for(
+        current_platform(),
+        argv,
+        cwd,
+        mode,
+        private_tmp,
+        writable,
+        which,
     )
 }
 
@@ -176,42 +267,15 @@ fn wrap_for(
     writable: &[PathBuf],
     which: &dyn Fn(&str) -> Option<PathBuf>,
 ) -> Result<(BashSpawnContext, Option<String>), ToolError> {
-    if mode == BashSandboxMode::Off {
-        return Ok((ctx, None));
-    }
-    let (tool, shell) = match platform {
-        Platform::Linux => ("bwrap", Some(which("bwrap"))),
-        Platform::MacOs => ("sandbox-exec", Some(which("sandbox-exec"))),
-        Platform::Other => ("sandbox-exec", None),
-    };
-    let found = shell.flatten();
-    let Some(binary) = found else {
-        let reason = if platform == Platform::Other {
-            "OS sandbox is not supported on this platform".to_owned()
-        } else {
-            format!("{tool} was not found")
-        };
-        return if mode == BashSandboxMode::Required {
-            Err(ToolError::Message(format!(
-                "bashSandbox is \"required\" but {tool} is not available on this system"
-            )))
-        } else {
-            Ok((ctx, Some(format!("bash sandbox unavailable: {reason}"))))
-        };
-    };
     let shell = which("bash").unwrap_or_else(|| PathBuf::from("/bin/sh"));
-    let cwd = canonical(&ctx.cwd);
-    let tmp = canonical(private_tmp);
-    let writable: Vec<PathBuf> = writable.iter().map(|path| canonical(path)).collect();
-    ctx.command = match platform {
-        Platform::Linux => linux_command(&binary, &shell, &cwd, &tmp, &writable, &ctx.command),
-        _ => {
-            let profile = macos_profile(&cwd, &tmp, &writable);
-            macos_command(&binary, &shell, &profile, &ctx.command)
-        }
-    };
-    ctx.env.insert("TMPDIR".into(), path_text(&tmp));
-    Ok((ctx, None))
+    let argv = vec![path_text(&shell), "-c".to_owned(), ctx.command.clone()];
+    let wrapped = wrap_argv_for(platform, argv, &ctx.cwd, mode, private_tmp, writable, which)?;
+    if let Some(tmpdir) = wrapped.tmpdir {
+        let quoted: Vec<String> = wrapped.argv.iter().map(|arg| sh_quote(arg)).collect();
+        ctx.command = quoted.join(" ");
+        ctx.env.insert("TMPDIR".into(), tmpdir);
+    }
+    Ok((ctx, wrapped.notice))
 }
 
 /// Like [`wrap`] but also returns the one-line warning when `Auto` fell back to running unwrapped.
@@ -250,23 +314,22 @@ mod tests {
         }
     }
     fn found(name: &str) -> Option<PathBuf> {
-        Some(PathBuf::from(format!("/usr/bin/{name}")))
+        Some(Path::new("/usr/bin").join(name))
     }
 
     #[test]
     fn sandbox_linux_arguments_are_exact() {
-        let text = linux_command(
+        let argv = linux_argv(
             Path::new("/usr/bin/bwrap"),
-            Path::new("/bin/bash"),
             Path::new("/work/proj"),
             Path::new("/a/tmp/bash-s1"),
             &[PathBuf::from("/a/sessions"), PathBuf::from("/a/cache")],
-            "echo 'hi'",
+            vec!["/opt/my bash".into(), "-c".into(), "echo 'hi'".into()],
         );
-        assert_eq!(
-            text,
-            "'/usr/bin/bwrap' --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind '/a/tmp/bash-s1' '/a/tmp/bash-s1' --setenv TMPDIR '/a/tmp/bash-s1' --bind '/work/proj' '/work/proj' --bind '/a/sessions' '/a/sessions' --bind '/a/cache' '/a/cache' --chdir '/work/proj' --die-with-parent --new-session -- '/bin/bash' -c 'echo '\\''hi'\\'''"
-        );
+        let options = "/usr/bin/bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /tmp --bind /a/tmp/bash-s1 /a/tmp/bash-s1 --setenv TMPDIR /a/tmp/bash-s1 --bind /work/proj /work/proj --bind /a/sessions /a/sessions --bind /a/cache /a/cache --chdir /work/proj --die-with-parent --new-session --";
+        let mut expected: Vec<&str> = options.split(' ').collect();
+        expected.extend(["/opt/my bash", "-c", "echo 'hi'"]);
+        assert_eq!(argv, expected);
     }
 
     #[test]
@@ -280,13 +343,18 @@ mod tests {
             profile,
             "(version 1)(allow default)(deny file-write*)(allow file-write* (subpath \"/work/my \\\"proj\\\"\") (subpath \"/a/sessions\") (subpath \"/a/tmp/bash-s1\") (literal \"/dev/null\") (literal \"/dev/tty\"))"
         );
-        let text = macos_command(
-            Path::new("/usr/bin/sandbox-exec"),
-            Path::new("/bin/bash"),
-            "(p)",
-            "ls",
-        );
-        assert_eq!(text, "'/usr/bin/sandbox-exec' -p '(p)' '/bin/bash' -c 'ls'");
+        let wrapped = wrap_argv_for(
+            Platform::MacOs,
+            vec!["/bin/zsh".into(), "-c".into(), "ls".into()],
+            Path::new("/work/proj"),
+            BashSandboxMode::Required,
+            Path::new("/a/tmp/bash-s1"),
+            &[],
+            &found,
+        )
+        .expect("test");
+        assert_eq!(wrapped.argv[..2], ["/usr/bin/sandbox-exec", "-p"]);
+        assert_eq!(wrapped.argv[3..], ["/bin/zsh", "-c", "ls"]);
     }
 
     #[test]
@@ -359,7 +427,10 @@ mod tests {
             &found,
         )
         .expect("test");
-        assert!(out.command.starts_with("'/usr/bin/bwrap' --ro-bind / / "));
+        assert!(
+            out.command
+                .starts_with("'/usr/bin/bwrap' '--ro-bind' '/' '/' ")
+        );
         assert_eq!(out.env.get("TMPDIR").map(String::as_str), Some("/t/p"));
         let (out, _) = wrap_for(
             Platform::MacOs,
@@ -372,7 +443,7 @@ mod tests {
         .expect("test");
         assert!(
             out.command
-                .starts_with("'/usr/bin/sandbox-exec' -p '(version 1)")
+                .starts_with("'/usr/bin/sandbox-exec' '-p' '(version 1)")
         );
     }
 

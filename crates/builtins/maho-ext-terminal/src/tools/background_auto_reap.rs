@@ -313,7 +313,10 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn test_ctx() -> TerminalToolContext {
-        let config = Arc::new(Mutex::new((TERMINAL_SETTINGS_DEFAULTS, None)));
+        let config = Arc::new(Mutex::new((
+            TERMINAL_SETTINGS_DEFAULTS,
+            crate::settings::ShellPolicy::default(),
+        )));
         TerminalToolContext::new(config, Arc::new(BTreeMap::new))
     }
 

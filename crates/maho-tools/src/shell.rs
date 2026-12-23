@@ -2,6 +2,7 @@
 //! `packages/coding-agent/src/utils/shell.ts`. It lives in maho-tools because the core shell
 //! tools, hooks, terminal tools and the CLI shutdown paths must share one registry.
 
+use base64::Engine;
 use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash, find_system_windows_bash};
 use std::{
     collections::BTreeMap,
@@ -26,7 +27,7 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::GIT_BASH_PATH_ENV;
+pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();
@@ -70,6 +71,25 @@ fn get_bash_shell_config(shell: &str) -> ShellConfig {
             kind: Some(ShellKind::Bash),
         }
     }
+}
+
+/// What a `command_transport: "stdin"` shell on a terminal is sent to run `command`.
+///
+/// DIVERGENCE(terminal/tools/spawn.ts): upstream writes the command itself. A terminal has no end of
+/// input, so that shell waits for the next command forever. This text makes the shell replace itself
+/// with the command: the session ends with the command's status, and what is written later is the
+/// command's own input. The base64 lines are short because a terminal cuts a line at 4096 bytes.
+pub fn stdin_launch_script(command: &str) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(command);
+    let mut script = "exec bash -c \"$(base64 -d <<'MHC_COMMAND'\n".to_owned();
+    for (index, character) in encoded.chars().enumerate() {
+        if index > 0 && index % 76 == 0 {
+            script.push('\n');
+        }
+        script.push(character);
+    }
+    script.push_str("\nMHC_COMMAND\n)\"\n");
+    script
 }
 
 /// `getShellConfigForPath`: cmd.exe uses `/c`, PowerShell `-NoProfile -Command`, bash/sh `-c`

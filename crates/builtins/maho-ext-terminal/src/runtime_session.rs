@@ -1,6 +1,6 @@
 use crate::pipe_fallback::{PipeFallbackSession, should_use_pipe_fallback};
 use crate::shared::MAX_SESSION_OUTPUT_CHARS;
-use maho_pty::{PtyExit, PtySession, PtySessionOptions};
+use maho_pty::{PtyError, PtyExit, PtyResult, PtySession, PtySessionOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -386,6 +386,39 @@ impl TerminalSessionBackend {
     }
 }
 
+type ExitWaiter = std::thread::JoinHandle<PtyResult<PtyExit>>;
+
+/// Start the command in a PTY, or on plain pipes when `force_pipe` asks for that or the system has no
+/// PTY to give (a container without `/dev/pts`). Any other failure is the command's own and is not
+/// tried a second time.
+///
+/// DIVERGENCE(pty/src/session.ts): upstream has no command execution at all without a PTY.
+fn open_backend<C>(
+    options: PtySessionOptions,
+    on_chunk: C,
+    force_pipe: bool,
+    open_pty: impl FnOnce(PtySessionOptions, C) -> PtyResult<PtySession>,
+) -> PtyResult<(TerminalSessionBackend, ExitWaiter)>
+where
+    C: FnMut(&[u8]) + Clone + Send + 'static,
+{
+    if !force_pipe {
+        match open_pty(options.clone(), on_chunk.clone()) {
+            Ok(mut session) => {
+                let waiter = session.wait_in_background()?;
+                return Ok((TerminalSessionBackend::Native(session), waiter));
+            }
+            Err(PtyError::Unavailable(reason)) => maho_ext_api::diagnostic(&format!(
+                "no pseudo terminal available, running the command on pipes: {reason}"
+            )),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut session = PipeFallbackSession::start(&options, on_chunk)?;
+    let waiter = session.wait_in_background()?;
+    Ok((TerminalSessionBackend::PipeFallback(session), waiter))
+}
+
 type DisposeListener = Box<dyn FnOnce() + Send>;
 
 pub struct TerminalRuntimeSession {
@@ -469,16 +502,12 @@ impl TerminalRuntimeSession {
                 );
             }
         };
-        let (session, waiter) =
-            if should_use_pipe_fallback(std::env::var("SENPI_PTY_FORCE_PIPE").ok().as_deref()) {
-                let mut session = PipeFallbackSession::start(&options, on_chunk)?;
-                let waiter = session.wait_in_background()?;
-                (TerminalSessionBackend::PipeFallback(session), waiter)
-            } else {
-                let mut session = PtySession::start(options, on_chunk)?;
-                let waiter = session.wait_in_background()?;
-                (TerminalSessionBackend::Native(session), waiter)
-            };
+        let (session, waiter) = open_backend(
+            options,
+            on_chunk,
+            should_use_pipe_fallback(std::env::var("SENPI_PTY_FORCE_PIPE").ok().as_deref()),
+            PtySession::start,
+        )?;
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64() * 1000.0);
@@ -873,6 +902,42 @@ mod tests {
         KillTreeOptions, OWNER_START_TOLERANCE_MS, OwnerProbes, OwnerVerdict, ReapAction,
         ReapResult, Signal, confirm_owner, reap_before_respawn,
     };
+    #[test]
+    fn only_a_missing_pty_moves_the_command_to_pipes() {
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = output.clone();
+        let on_chunk = move |chunk: &[u8]| sink.lock().unwrap().extend_from_slice(chunk);
+        let (backend, waiter) = open_backend(
+            crate::shared::test_sh_options("printf still-runs"),
+            on_chunk.clone(),
+            false,
+            |_, _| Err(PtyError::Unavailable("no pty".to_owned())),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(matches!(backend, TerminalSessionBackend::PipeFallback(_)));
+        assert_eq!(waiter.join().unwrap().unwrap().exit_code, Some(0));
+        assert_eq!(*output.lock().unwrap(), b"still-runs");
+
+        // The pipes could start this command: its success would prove a second attempt.
+        let refused = open_backend(
+            crate::shared::test_sh_options("printf again"),
+            on_chunk,
+            false,
+            |_, _| Err(PtyError::Failed("cannot start".to_owned())),
+        );
+        assert_eq!(
+            refused.err(),
+            Some(PtyError::Failed("cannot start".to_owned()))
+        );
+        assert_eq!(*output.lock().unwrap(), b"still-runs");
+        let missing = open_backend(
+            PtySessionOptions::new("/nonexistent/maho-program"),
+            |_: &[u8]| {},
+            false,
+            PtySession::start,
+        );
+        assert!(matches!(missing.err(), Some(PtyError::Failed(_))));
+    }
     #[tokio::test]
     async fn poisoned_exit_settles_both_notification_surfaces_once() {
         let mut runtime =

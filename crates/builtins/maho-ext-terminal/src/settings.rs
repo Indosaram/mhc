@@ -1,4 +1,56 @@
+use maho_tools::bash::ShellEnvProvider;
+use maho_tools::bash_sandbox::BashSandboxMode;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// How every command the model starts is launched: bash, background bash, monitors, restored
+/// monitors and the tool child all take the shell, the environment and the sandbox from here.
+#[derive(Clone)]
+pub struct ShellPolicy {
+    /// `shellPath`: the shell to use instead of the detected one.
+    pub shell_path: Option<String>,
+    /// SAFETY-DIVERGENCE(terminal/tools/spawn.ts): variables with secret-looking names are removed
+    /// except these (`bashEnvPassthrough`, `SD-2`); `None` keeps all (`bashEnvScrub: false`).
+    pub env_passthrough: Option<Vec<String>>,
+    /// SAFETY-DIVERGENCE(terminal/tools/spawn.ts): opt-in write confinement (`bashSandbox`, `SD-10`).
+    pub sandbox: BashSandboxMode,
+    /// Holds the sandbox's private temp dir and the agent directories it keeps writable.
+    pub agent_dir: Option<PathBuf>,
+    /// Names the sandbox's private temp dir.
+    pub session_id: String,
+    /// Set once the user was told that `bashSandbox: "auto"` found no sandbox.
+    pub sandbox_warned: Arc<AtomicBool>,
+    /// The environment commands start from, before scrubbing.
+    pub shell_env: ShellEnvProvider,
+    /// Finds the sandbox tool.
+    pub find_tool: Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
+}
+
+impl Default for ShellPolicy {
+    fn default() -> Self {
+        Self {
+            shell_path: None,
+            env_passthrough: Some(Vec::new()),
+            sandbox: BashSandboxMode::Off,
+            agent_dir: None,
+            session_id: "default".to_owned(),
+            sandbox_warned: Arc::default(),
+            shell_env: Arc::new(maho_core::utils::shell::get_shell_env),
+            find_tool: Arc::new(maho_tools::bash_sandbox::find_in_path),
+        }
+    }
+}
+
+impl ShellPolicy {
+    pub fn scrub(&self, env: &mut BTreeMap<String, String>) {
+        if let Some(passthrough) = &self.env_passthrough {
+            maho_tools::env_scrub::scrub_secrets(env, passthrough);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeoutAction {
@@ -198,7 +250,7 @@ pub fn load_terminal_settings(
 
 pub fn load_session_settings(
     ctx: &maho_ext_api::types::ExtensionContext,
-) -> Result<(ResolvedTerminalSettings, Option<String>), maho_ext_api::types::ExtensionFailure> {
+) -> Result<(ResolvedTerminalSettings, ShellPolicy), maho_ext_api::types::ExtensionFailure> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map_err(|error| maho_ext_api::types::ExtensionFailure::new(error.to_string()))?;
@@ -209,8 +261,23 @@ pub fn load_session_settings(
         ctx.is_project_trusted(),
     );
     let terminal = load_manager_terminal_settings(&settings);
-    let shell = settings.get_shell_path();
-    Ok((terminal, shell))
+    let policy = load_shell_policy(&settings, &ctx.agent_dir, ctx.session_manager.session_id());
+    Ok((terminal, policy))
+}
+
+pub fn load_shell_policy(
+    settings: &maho_core::settings_manager::SettingsManager,
+    agent_dir: &Path,
+    session_id: &str,
+) -> ShellPolicy {
+    ShellPolicy {
+        shell_path: settings.get_shell_path(),
+        env_passthrough: settings.get_bash_env_scrub_passthrough(),
+        sandbox: settings.get_bash_sandbox(),
+        agent_dir: Some(agent_dir.to_path_buf()),
+        session_id: session_id.to_owned(),
+        ..Default::default()
+    }
 }
 
 /// Read `reducedMotion` from merged settings layers (`project` overrides `global`); defaults to `false`.
@@ -275,6 +342,33 @@ mod tests {
         const {
             assert!(!TERMINAL_SETTINGS_DEFAULTS.redact_secrets_in_output);
         }
+    }
+
+    #[test]
+    fn shell_policy_scrubs_by_default_and_reads_the_bash_settings() {
+        use maho_core::settings_manager::SettingsManager;
+        let policy = |value: Value| {
+            let settings =
+                SettingsManager::in_memory(value.as_object().cloned().unwrap_or_default(), true);
+            load_shell_policy(&settings, Path::new("/agent"), "session")
+        };
+        let defaults = policy(json!({}));
+        assert_eq!(defaults.env_passthrough, Some(Vec::new()));
+        assert_eq!(defaults.sandbox, BashSandboxMode::Off);
+        assert_eq!(defaults.agent_dir.as_deref(), Some(Path::new("/agent")));
+        assert_eq!(defaults.session_id, "session");
+        let configured = policy(json!({
+            "shellPath": "/bin/zsh",
+            "bashEnvPassthrough": ["GH_TOKEN"],
+            "bashSandbox": "required",
+        }));
+        assert_eq!(configured.shell_path.as_deref(), Some("/bin/zsh"));
+        assert_eq!(
+            configured.env_passthrough,
+            Some(vec!["GH_TOKEN".to_owned()])
+        );
+        assert_eq!(configured.sandbox, BashSandboxMode::Required);
+        assert_eq!(policy(json!({"bashEnvScrub": false})).env_passthrough, None);
     }
 
     #[test]

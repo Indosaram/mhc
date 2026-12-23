@@ -12,21 +12,23 @@ use std::time::Duration;
 pub type PtyResult<T> = Result<T, PtyError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PtyError {
-    message: String,
+pub enum PtyError {
+    /// The system gave no pseudo terminal, so the command was not started.
+    Unavailable(String),
+    Failed(String),
 }
 
 impl PtyError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
+        Self::Failed(message.into())
     }
 }
 
 impl Display for PtyError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        self.message.fmt(formatter)
+        match self {
+            Self::Unavailable(message) | Self::Failed(message) => message.fmt(formatter),
+        }
     }
 }
 
@@ -101,6 +103,17 @@ impl PtySessionOptions {
         self
     }
 
+    /// Refuse a `cwd` that is not a directory; without a `cwd` there is nothing to check.
+    pub fn check_cwd(&self) -> PtyResult<()> {
+        match self.cwd.as_ref().filter(|cwd| !cwd.is_dir()) {
+            Some(cwd) => Err(PtyError::new(format!(
+                "Working directory does not exist: {}\nCannot execute bash commands.",
+                cwd.display()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     pub fn size(mut self, cols: u16, rows: u16) -> Self {
         self.cols = cols;
         self.rows = rows;
@@ -144,12 +157,7 @@ impl PtySession {
         opts: PtySessionOptions,
         mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
     ) -> PtyResult<Self> {
-        if let Some(cwd) = opts.cwd.as_ref().filter(|cwd| !cwd.is_dir()) {
-            return Err(PtyError::new(format!(
-                "Working directory does not exist: {}\nCannot execute bash commands.",
-                cwd.display()
-            )));
-        }
+        opts.check_cwd()?;
         let pty_system = portable_pty::native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -158,7 +166,7 @@ impl PtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|error| PtyError::new(error.to_string()))?;
+            .map_err(|error| PtyError::Unavailable(error.to_string()))?;
 
         let mut command = CommandBuilder::new(&opts.command);
         command.args(&opts.args);
