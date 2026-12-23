@@ -1246,8 +1246,10 @@ fn merge_edits(m: &Machine, files: &[(&str, &str)], git: &dyn Fn(&[&str])) {
     m.store
         .git_ok(repo, &["checkout", "-q", "-b", "reflection"])
         .expect("checkout");
-    let files: Vec<(&str, Option<&str>)> =
-        files.iter().map(|(path, text)| (*path, Some(*text))).collect();
+    let files: Vec<(&str, Option<&str>)> = files
+        .iter()
+        .map(|(path, text)| (*path, Some(*text)))
+        .collect();
     m.commit(&files);
     m.store
         .git_ok(repo, &["checkout", "-q", main.trim()])
@@ -1271,7 +1273,11 @@ fn a_checkout_with_other_line_endings_is_no_edit() {
     // By a git that does not carry mhc's settings, so the files on disk get CRLF.
     merge_edits(
         &b.0,
-        &[(PLAN, &note("merged")), (FACTS, &note("- b")), (gone, &note("old"))],
+        &[
+            (PLAN, &note("merged")),
+            (FACTS, &note("- b")),
+            (gone, &note("old")),
+        ],
         &|args| {
             let done = std::process::Command::new("git")
                 .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -1329,11 +1335,10 @@ fn a_merge_writes_the_stored_bytes_whatever_the_users_git_is_set_to() {
     assert_eq!(on_disk("notes/w.md"), windows);
     // The next session pins the setting for other gits as well.
     b.0.store.open().expect("open");
-    let set = b
-        .0
-        .store
-        .git_ok(&repo, &["config", "--local", "core.autocrlf"])
-        .expect("config");
+    let set =
+        b.0.store
+            .git_ok(&repo, &["config", "--local", "core.autocrlf"])
+            .expect("config");
     assert_eq!(set.trim(), "false");
 }
 
@@ -1362,7 +1367,7 @@ fn a_path_that_cannot_be_written_is_refused_alone() {
     }
     let b = machine("box-b");
     // A file where the row needs a directory.
-    std::fs::write(b.store.paths.repo.join("notes/taken"), "x").expect("write");
+    write_atomic(&b.store.paths.repo.join("notes/taken"), b"x").expect("write");
     let rows = ["notes/taken/x.md", "notes/fine.md"]
         .map(|key| file_row(key, Some(&note("x")), None, "mac-a", 1000));
 

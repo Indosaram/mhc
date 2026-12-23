@@ -795,10 +795,9 @@ impl MemoryStore {
         ))
     }
 
-    /// Give files that differ from `HEAD` only by line endings their committed text back: a git
-    /// with `core.autocrlf=true` checked them out, nobody edited them. The caller holds the writer
-    /// lock.
-    pub(crate) fn restore_line_endings(&self) -> Result<(), String> {
+    /// The files that differ from `HEAD` only by line endings, with their committed text.
+    pub(crate) fn line_ending_changes(&self) -> Result<Vec<(PathBuf, String)>, String> {
+        let mut changes = Vec::new();
         for file in self.committed_files()? {
             let Some(committed) = file.content else {
                 continue;
@@ -808,8 +807,18 @@ impl MemoryStore {
                 continue;
             };
             if text != committed && text.replace("\r\n", "\n") == committed.replace("\r\n", "\n") {
-                write_atomic(&target, committed.as_bytes())?;
+                changes.push((target, committed));
             }
+        }
+        Ok(changes)
+    }
+
+    /// Give files that differ from `HEAD` only by line endings their committed text back: a git
+    /// with `core.autocrlf=true` checked them out, nobody edited them. The caller holds the writer
+    /// lock.
+    pub(crate) fn restore_line_endings(&self) -> Result<(), String> {
+        for (target, committed) in self.line_ending_changes()? {
+            write_atomic(&target, committed.as_bytes())?;
         }
         Ok(())
     }
