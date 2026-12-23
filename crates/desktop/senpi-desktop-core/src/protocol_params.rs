@@ -98,13 +98,17 @@ pub struct AxQueryParams {
     pub query: AxQuery,
 }
 
-/// `ax.elementAt`: hit-test at global logical desktop coordinates.
+/// `ax.elementAt`: hit-test at one point. With `frameId` the point is a pixel
+/// of that capture of `target`; without it, global logical desktop coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AxElementAtParams {
     pub target: String,
     pub x: f64,
     pub y: f64,
+    /// When present it must name the target's latest capture frame, otherwise
+    /// the call fails `InvalidCoordinateFrame`.
+    pub frame_id: Option<String>,
 }
 
 /// An `eN` ref from `ax.snapshot` / `ax.query`.

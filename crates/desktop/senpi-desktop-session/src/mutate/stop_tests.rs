@@ -11,7 +11,10 @@ use senpi_desktop_backend_fake::SinkOp;
 use senpi_desktop_core::backend::DeliveryMode;
 use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
 use senpi_desktop_core::keys::parse_keys;
-use senpi_desktop_core::protocol_params::{KeyChordParams, TypeTextParams};
+use senpi_desktop_core::protocol_params::{
+    AxClickParams, AxPerformParams, AxRefParams, AxSetValueParams, ClipboardText, KeyChordParams,
+    RaiseWindowParams, TypeTextParams,
+};
 use senpi_desktop_core::types::Target;
 use senpi_desktop_safety::{
     FakeClock, GateError, MutatingAction, StopPathId, StopPathReason, StopSource, Supervisor,
@@ -22,7 +25,7 @@ use serde_json::json;
 use super::{Mutation, INPUT_TRANSACTION};
 use crate::request::{Op, Response};
 use crate::test_support::{
-    delivery, foreground_click_mutation, harness, op_names, two_windows, Harness,
+    click_window, delivery, foreground_click_mutation, harness, op_names, two_windows, Harness,
 };
 use crate::worker::Worker;
 
@@ -254,4 +257,100 @@ fn cancellation_after_capture_sends_no_input_and_restores_once() {
         );
         assert_eq!(op_names(&harness), expected, "{mode}");
     }
+}
+
+#[test]
+fn consent_that_outlives_the_request_sends_no_input() {
+    // Given: the waiter gives up while the consent dialog is open.
+    let mut harness = harness(&json!({}));
+    let frame = harness.capture("101");
+    let text = || {
+        Op::TypeText(TypeTextParams {
+            target: "101".to_owned(),
+            text: "ok".to_owned(),
+            opts: None,
+        })
+    };
+    for op in [
+        click_window(&frame, None),
+        text(),
+        chord_op(&["enter"], "background"),
+    ] {
+        let consents = harness.consents.clone();
+        let answered = consents.count();
+        let gave_up = || consents.count() > answered;
+        // When
+        let reply = harness.worker.process(op, &gave_up);
+        // Then
+        assert_eq!(reply.map_err(|error| error.code), Err(ErrorCode::Cancelled));
+        assert_eq!(consents.count(), answered + 1);
+    }
+    let sent = |harness: &Harness| {
+        op_names(harness)
+            .into_iter()
+            .filter(|name| matches!(*name, "pointer" | "type" | "key"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sent(&harness), Vec::<&str>::new());
+    // The next request, whose waiter stays, is delivered.
+    assert_eq!(harness.process(text()), Ok(Response::Unit));
+    assert_eq!(sent(&harness), ["type"]);
+}
+
+#[test]
+fn requests_without_input_and_refused_requests_never_ask_for_consent() {
+    // Given
+    let mut harness = harness(&json!({}));
+    let reference = harness.focused_ref();
+    let without_input = [
+        Op::AxPerform(AxPerformParams {
+            ref_: reference.clone(),
+            action: "focus".to_owned(),
+        }),
+        Op::AxSetValue(AxSetValueParams {
+            ref_: reference.clone(),
+            value: "text".to_owned(),
+        }),
+        Op::AxFocus(AxRefParams {
+            ref_: reference.clone(),
+        }),
+        Op::AxClick(AxClickParams {
+            ref_: reference,
+            opts: None,
+        }),
+        Op::ClipboardWrite(ClipboardText {
+            text: "text".to_owned(),
+        }),
+        Op::RaiseWindow(RaiseWindowParams {
+            window_id: "101".to_owned(),
+        }),
+    ];
+    // When / Then
+    for op in without_input {
+        let name = format!("{op:?}");
+        assert_eq!(harness.process(op), Ok(Response::Unit), "{name}");
+    }
+    // A request the gate refuses must not open a dialog either.
+    harness.supervisor.trigger_stop(StopSource::Api);
+    let refused = harness.process(chord_op(&["enter"], "background"));
+    assert_eq!(
+        refused.map_err(|error| error.code),
+        Err(ErrorCode::Suspended)
+    );
+    assert_eq!(harness.consents.count(), 0);
+}
+
+#[test]
+fn a_locked_session_is_reported_as_locked_and_receives_nothing() {
+    // Given
+    let mut harness = harness(&json!({"capabilities": {"screenLocked": true}}));
+    // When
+    let reply = harness.process(chord_op(&["enter"], "background"));
+    // Then
+    assert_eq!(
+        reply.map_err(|error| error.code),
+        Err(ErrorCode::ScreenLocked)
+    );
+    assert_eq!(harness.sink.ops(), Vec::new());
+    assert_eq!(harness.consents.count(), 0);
 }

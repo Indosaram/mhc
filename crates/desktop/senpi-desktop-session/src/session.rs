@@ -106,12 +106,16 @@ impl Session {
     /// Re-creates the backend for `options.display` and opens the session.
     /// The reply is [`Response::Capabilities`].
     pub fn open(&self, options: DesktopSessionOptions) -> Pending {
-        self.enqueue(|reply| Message::Open { options, reply })
+        self.enqueue(self.timeouts.operation, |reply| Message::Open {
+            options,
+            reply,
+        })
     }
 
-    /// Enqueues `op` behind every earlier request.
+    /// Enqueues `op` behind every earlier request. Its deadline grows with the
+    /// text it types.
     pub fn submit(&self, op: Op) -> Pending {
-        self.enqueue(|reply| Message::Op { op, reply })
+        self.enqueue(self.timeouts.for_op(&op), |reply| Message::Op { op, reply })
     }
 
     /// Re-arms a failed receipt canary on the session thread (best-effort when
@@ -136,14 +140,14 @@ impl Session {
         }
     }
 
-    fn enqueue(&self, message: impl FnOnce(Reply) -> Message) -> Pending {
+    fn enqueue(&self, budget: Duration, message: impl FnOnce(Reply) -> Message) -> Pending {
         let queue = self.queue.lock();
         let Some(queue) = queue.as_ref() else {
             return Pending::ready(Err(DesktopError::closed()));
         };
         let (reply, replied) = flume::bounded(1);
         match queue.send(message(reply)) {
-            Ok(()) => Pending::new(PendingKind::Reply(replied), self.timeouts.operation),
+            Ok(()) => Pending::new(PendingKind::Reply(replied), budget),
             Err(_) => Pending::ready(Err(DesktopError::internal(format!(
                 "{THREAD_NAME} stopped unexpectedly"
             )))),

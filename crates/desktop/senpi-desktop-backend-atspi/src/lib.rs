@@ -13,6 +13,7 @@ mod live;
 mod owner;
 mod permission;
 mod props;
+mod session_lock;
 mod text;
 
 use senpi_desktop_core::ax::{AxBackend, AxHandle, AxOwner, AxProps};
@@ -22,6 +23,7 @@ use senpi_desktop_core::types::DesktopWindow;
 pub use bus::{AtSpiBus, BusResult, Extents, ScreenPoint};
 pub use connection::LiveBus;
 pub use permission::AxPermission;
+pub use session_lock::SessionLock;
 
 pub const BACKEND_NAME: &str = env!("CARGO_PKG_NAME");
 
