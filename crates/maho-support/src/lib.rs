@@ -2,7 +2,8 @@
 //!
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
 //! process-wide log hook, program lookup and directory links, the home directory, the environment
-//! and text files as strict UTF-8, plus a few string helpers.
+//! and text files as strict UTF-8, process identity, a clean git environment, plus a few string
+//! helpers.
 
 #[cfg(feature = "download")]
 pub mod archive;
@@ -11,10 +12,12 @@ pub mod dir_link;
 #[cfg(feature = "download")]
 pub mod download;
 pub mod env;
+pub mod git_env;
 pub mod home;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
+pub mod process_probe;
 pub mod program;
 pub mod text;
 
@@ -24,6 +27,7 @@ pub use atomic::{
 };
 pub use dir_link::{create_dir_link, remove_dir_link};
 pub use env::{utf8_env, utf8_vars};
+pub use git_env::clear_repository_env;
 pub use home::{account_home, home_dir, home_dir_from};
 pub use jsonc::{JsoncError, JsoncParse, parse_jsonc, parse_jsonc_lenient, read_jsonc_file};
 pub use misc::{
