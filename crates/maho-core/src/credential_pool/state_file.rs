@@ -4,13 +4,11 @@
 //! lockfile policy (`acquire_lock_async`), which already queues and retries within the budget.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use maho_support::{is_sharing_violation, replace_file};
 
 use crate::lockfile_policy::{CredentialStoreBusyError, LockGuard, acquire_lock_async};
-
-/// Delays between retries of a replace that Windows refused transiently (antivirus, the indexer, a
-/// lock-free reader holding the file open for a moment).
-const RENAME_RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
 
 /// Waits for the file lock within `budget_ms`, then fails naming the lock and the wait.
 pub async fn acquire_state_file_lock(
@@ -47,73 +45,32 @@ impl std::fmt::Display for StateFileWriteError {
 
 impl std::error::Error for StateFileWriteError {}
 
-fn is_transient_rename_error(error: &std::io::Error) -> bool {
-    // EPERM, EBUSY, EACCES: Rust maps EPERM and EACCES to PermissionDenied and EBUSY to ResourceBusy.
-    matches!(
-        error.kind(),
-        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
-    )
-}
-
-/// Renames over the target, retrying a transiently refused replace; a refusal that outlasts the retries
-/// reads as a busy store.
-async fn replace_file(temporary: &Path, path: &str) -> Result<(), StateFileWriteError> {
-    let started = Instant::now();
-    let delays = RENAME_RETRY_DELAYS_MS
-        .iter()
-        .map(Some)
-        .chain(std::iter::once(None));
-    for delay_ms in delays {
-        match std::fs::rename(temporary, path) {
-            Ok(()) => return Ok(()),
-            Err(error) if !is_transient_rename_error(&error) => {
-                return Err(StateFileWriteError::Io(error));
-            }
-            Err(error) => match delay_ms {
-                None => {
-                    let waited = started.elapsed().as_millis() as u64;
-                    let busy = CredentialStoreBusyError::new(format!("{path}: {error}"), waited);
-                    return Err(StateFileWriteError::Busy(busy));
-                }
-                Some(delay_ms) => tokio::time::sleep(Duration::from_millis(*delay_ms)).await,
-            },
-        }
-    }
-    Ok(())
-}
-
 /// Stages the document beside the file and renames it over the target, so a reader that takes no lock
-/// always sees one complete document. Writers stay serialized by the lock the caller holds, so the
-/// pid-suffixed temp cannot collide.
+/// always sees one complete document. New files are owner-only (0o600); an existing file keeps its
+/// mode, and a symlink stays a link. A replace that Windows refuses transiently (antivirus, the
+/// indexer, a lock-free reader) is retried; a refusal that outlasts the retries reads as a busy store.
 pub async fn write_state_file_atomic(path: &str, content: &str) -> Result<(), StateFileWriteError> {
-    let temporary = format!("{path}.{}.tmp", std::process::id());
-    let temporary = Path::new(&temporary);
-    let result = async {
-        std::fs::write(temporary, content).map_err(StateFileWriteError::Io)?;
-        set_mode(temporary, path).map_err(StateFileWriteError::Io)?;
-        replace_file(temporary, path).await
-    }
-    .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
-    }
-    result
-}
-
-/// New files are owner-only (0o600); an existing file keeps its mode.
-#[cfg(unix)]
-fn set_mode(temporary: &Path, path: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.permissions().mode() & 0o777,
-        Err(_) => 0o600,
-    };
-    std::fs::set_permissions(temporary, std::fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_temporary: &Path, _path: &str) -> std::io::Result<()> {
-    Ok(())
+    let started = Instant::now();
+    let target = path.to_owned();
+    let content = content.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let target = Path::new(&target);
+        let mode = (!target.exists()).then_some(0o600);
+        replace_file(target, content.as_bytes(), mode)
+    })
+    .await
+    .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+    .map_err(|error| {
+        if is_sharing_violation(&error) {
+            let waited = started.elapsed().as_millis() as u64;
+            StateFileWriteError::Busy(CredentialStoreBusyError::new(
+                format!("{path}: {error}"),
+                waited,
+            ))
+        } else {
+            StateFileWriteError::Io(error)
+        }
+    })
 }
 
 #[cfg(test)]

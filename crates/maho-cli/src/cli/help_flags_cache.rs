@@ -146,7 +146,7 @@ pub fn write_help_flags_cache(
         options
             .open(&temporary)?
             .write_all(serde_json::to_string(&json!({"version":1,"scopes":scopes}))?.as_bytes())?;
-        if let Err(error) = fs::rename(&temporary, path) {
+        if let Err(error) = maho_support::rename_over(&temporary, &path) {
             let _ = fs::remove_file(temporary);
             return Err(error);
         }

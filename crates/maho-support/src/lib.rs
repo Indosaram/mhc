@@ -20,7 +20,8 @@ pub mod text;
 
 pub use atomic::{
     AtomicStep, is_sharing_violation, rename_over, rename_over_with, replace_file,
-    replace_file_with, unique_temp_path, write_atomically, write_atomically_with, write_exclusive,
+    replace_file_with, resolve_replace_target, unique_temp_path, write_atomically,
+    write_atomically_with, write_exclusive,
 };
 pub use dir_link::{create_dir_link, remove_dir_link};
 pub use env::{utf8_env, utf8_vars};

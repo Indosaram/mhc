@@ -1,6 +1,7 @@
 //! Crash-safe file replacement.
 
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,14 +22,19 @@ pub type AtomicHook<'a> = &'a dyn Fn(AtomicStep) -> io::Result<()>;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A temp path next to `path`, unique per process and call: `<name>.<pid>.<counter>.tmp`.
+/// A temp path next to `path`, unique per call: `<name>.<pid>.<counter>.<random>.tmp`. The random part
+/// keeps a file left by a crash out of the way when a later process gets the same pid (containers).
 pub fn unique_temp_path(path: &Path) -> PathBuf {
     let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
-    path.with_file_name(format!("{name}.{}.{counter}.tmp", std::process::id()))
+    let random = RandomState::new().build_hasher().finish();
+    path.with_file_name(format!(
+        "{name}.{}.{counter}.{random:016x}.tmp",
+        std::process::id()
+    ))
 }
 
 /// Replaces `path` with `bytes` so that the target holds either the old or the new content,
@@ -62,11 +68,18 @@ pub fn replace_file_with(
 ) -> io::Result<()> {
     let target = resolve_replace_target(path)?;
     let mode = mode.or_else(|| current_mode(&target));
-    replace_through_temp(&target, bytes, mode, hook)
+    replace_through_temp(&target, bytes, mode, hook).map_err(|error| {
+        // The caller names `path`; behind a link the file that failed is another one.
+        if std::fs::read_link(path).is_ok() {
+            io::Error::new(error.kind(), format!("{}: {error}", target.display()))
+        } else {
+            error
+        }
+    })
 }
 
 /// The file behind `path`: the end of its symlinks, whether or not that file exists.
-fn resolve_replace_target(path: &Path) -> io::Result<PathBuf> {
+pub fn resolve_replace_target(path: &Path) -> io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         resolved => return resolved,

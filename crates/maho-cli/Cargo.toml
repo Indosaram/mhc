@@ -13,6 +13,7 @@ maho-ai = { path = "../maho-ai" }
 maho-agent = { path = "../maho-agent" }
 maho-core = { path = "../maho-core" }
 maho-process-env = { path = "../maho-process-env" }
+maho-support = { path = "../maho-support" }
 maho-tui = { path = "../maho-tui" }
 maho-tools = { path = "../maho-tools" }
 maho-machine-ops = { path = "../maho-machine-ops" }
