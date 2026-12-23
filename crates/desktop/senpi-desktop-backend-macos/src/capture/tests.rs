@@ -18,13 +18,9 @@ const DEADLINE: Duration = Duration::from_secs(60);
 fn permission_error_names_host_app_pane_and_relaunch() {
     let error = super::permission_denied();
     println!("{}", error.message);
-    let app = std::env::var("SENPI_DESKTOP_HOST_APP")
-        .ok()
-        .filter(|app| !app.trim().is_empty())
-        .unwrap_or_else(|| {
-            "the app that launched OmO (for a terminal launch, that terminal app)".to_owned()
-        });
+    let app = crate::backend::permissions::host_app_name();
     assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(error.message.contains(&format!("turn on \"{app}\"")));
     let data = error.permission.expect("structured permission payload");
     assert_eq!(data.app, app);
     assert_eq!(data.permission, TccPermission::ScreenRecording);

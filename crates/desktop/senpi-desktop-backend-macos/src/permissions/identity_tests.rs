@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::responsible::ResponsibleProcess;
 
 fn error_for(identity: Option<ResponsibleProcess>) -> DesktopError {
     denial_with_identity(
@@ -11,6 +10,30 @@ fn error_for(identity: Option<ResponsibleProcess>) -> DesktopError {
         true,
         || identity,
     )
+}
+
+#[test]
+fn without_a_host_name_the_responsible_process_is_named() {
+    for (executable, name) in [
+        (
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+            "Terminal",
+        ),
+        (
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+            "Visual Studio Code",
+        ),
+        ("/usr/libexec/sshd-keygen-wrapper", "sshd-keygen-wrapper"),
+    ] {
+        let responsible = || {
+            Some(ResponsibleProcess {
+                pid: 42,
+                executable: PathBuf::from(executable),
+                bundle_id: None,
+            })
+        };
+        assert_eq!(launcher_name(None, responsible), name);
+    }
 }
 
 #[test]

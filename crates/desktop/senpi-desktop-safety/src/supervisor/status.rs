@@ -33,6 +33,7 @@ impl Supervisor {
             heartbeat_fresh,
             stop_path,
             stopped_by,
+            global_withheld: global.withheld,
             global_failure: *self.global_failure.lock(),
         }
     }
