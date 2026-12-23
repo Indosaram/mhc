@@ -394,29 +394,32 @@ mod tests {
             .to_owned()
     }
 
-    /// Every file of the store as a git with `core.autocrlf=true` checks it out.
-    fn convert_line_endings(store: &MemoryStore) {
-        for (path, text) in store.working_files() {
-            std::fs::write(store.paths.repo.join(path), text.replace('\n', "\r\n")).expect("write");
-        }
-    }
-
     #[tokio::test]
     async fn a_patch_on_a_converted_checkout_commits_its_own_line_only() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
-        convert_line_endings(&store);
-        let patch = "*** Begin Patch\n*** Update File: system/human.md\n@@\n ## Explicit\n+Works at night.\n*** End Patch";
+        let path = "notes/x.md";
+        let target = store.paths.repo.join(path);
+        let note = "---\ndescription: x\n---\none\ntwo\n";
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(&target, note).expect("write");
+        store
+            .commit_paths(&[path.to_owned()], "x")
+            .expect("commit");
+        std::fs::write(&target, note.replace('\n', "\r\n")).expect("write");
+        let patch =
+            "*** Begin Patch\n*** Update File: notes/x.md\n@@\n one\n+and a half\n*** End Patch";
 
         apply_patch(&store, patch, None).await.expect("apply");
 
         let changed = store
             .git_ok(&store.paths.repo, &["diff", "--numstat", "HEAD~1", "HEAD"])
             .expect("diff");
-        assert_eq!(changed.trim(), "1\t0\tsystem/human.md");
-        let on_disk =
-            std::fs::read_to_string(store.paths.repo.join("system/human.md")).expect("read");
-        assert!(!on_disk.contains('\r'));
+        assert_eq!(changed.trim(), "1\t0\tnotes/x.md");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read"),
+            note.replace("one\n", "one\nand a half\n")
+        );
     }
 
     #[tokio::test]
