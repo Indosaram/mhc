@@ -96,7 +96,7 @@ pub fn require_console(parsed: &Args) -> Result<(), String> {
     let stdout_tty = std::io::stdout().is_terminal();
     startup::decide(
         stdin_tty && stdout_tty,
-        maho_tool_child::std_handles::has_console(),
+        maho_process_env::std_handles::has_console(),
         startup::resolve_app_mode(parsed, stdin_tty, stdout_tty),
     )
 }

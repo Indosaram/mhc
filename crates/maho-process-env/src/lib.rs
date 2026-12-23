@@ -5,6 +5,9 @@
 //! process environment, so an in-memory overlay cannot reproduce that. Edition 2024 makes
 //! `std::env::set_var` unsafe and the workspace forbids unsafe code; this edition-2021 crate keeps
 //! the calls safe. The caller must apply updates only while the process is single-threaded.
+//!
+//! `std_handles` is the other piece of process state set at startup. It lives here because the launcher
+//! needs it too and must not link the heavier crates.
 
 use std::collections::HashMap;
 
@@ -24,3 +27,4 @@ pub fn apply(current: &HashMap<String, String>, next: &HashMap<String, String>) 
 }
 
 pub mod env_scrub;
+pub mod std_handles;
