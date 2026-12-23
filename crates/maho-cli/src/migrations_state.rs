@@ -137,7 +137,7 @@ fn write_state(
             &temporary,
             format!("{}\n", serde_json::to_string_pretty(&state)?),
         )?;
-        fs::rename(&temporary, &target)
+        maho_support::rename_over(&temporary, &target)
     })();
     if let Err(error) = result {
         eprintln!(

@@ -1,11 +1,15 @@
 //! The few values the tool child imports from senpi `../socket-transport.ts` and `../socket-ownership.ts`,
 //! copied from maho-rpc (`socket_transport.rs`, `socket_ownership.rs`) so this crate does not depend on it.
+//! The secret file itself is written only here: maho-rpc re-exports these functions.
 //! Only `MAX_SOCKET_PATH_BYTES` is taken from socket-ownership.
 
 /// `MAX_SOCKET_PATH_BYTES` (socket-ownership.ts).
 pub const MAX_SOCKET_PATH_BYTES: usize = 103;
 
-use std::{io, path::Path};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const SOCKET_SECRET_BYTES: usize = 32;
@@ -104,40 +108,85 @@ pub fn read_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> 
         )
     })
 }
-pub fn create_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+/// A fresh secret in an owner-only file beside `path`, to be moved to `path`.
+fn stage_socket_secret(path: &Path) -> io::Result<(PathBuf, [u8; SOCKET_SECRET_BYTES])> {
     let mut secret = [0; SOCKET_SECRET_BYTES];
     getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let staging = maho_support::unique_temp_path(path);
+    let mut file = crate::owner_only::create_owner_only_file(&staging)?;
+    let written = file.write_all(&secret).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
     }
-    let mut file = options.open(path)?;
-    std::io::Write::write_all(&mut file, &secret)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    Ok((staging, secret))
+}
+/// Moves a staged secret into place and makes the new name durable.
+fn finish_socket_secret(
+    path: &Path,
+    staging: &Path,
+    publish: fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Err(error) = publish(staging, path) {
+        let _ = std::fs::remove_file(staging);
+        return Err(error);
     }
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(path.parent().unwrap_or_else(|| Path::new("."))) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+/// An existing valid secret. On Windows one from a version that left it with the folder's permissions
+/// is restricted to its owner.
+fn read_own_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
+    let secret = read_socket_secret(path)?;
+    #[cfg(windows)]
+    crate::owner_only::restrict_to_owner(path)?;
     Ok(secret)
 }
-pub fn ensure_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
-    match read_socket_secret(path) {
-        Ok(secret) => Ok(secret),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
-            ) =>
+/// Creates (without replacing an existing valid secret) a 32-byte RPC socket secret (senpi#4199).
+/// Concurrent creators all return the secret of the one that published first.
+pub fn create_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
+    if let Some(parent) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
         {
-            create_socket_secret(path)
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
         }
+        builder.create(parent)?;
+    }
+    if read_socket_secret(path).is_ok() {
+        return read_own_socket_secret(path);
+    }
+    let (staging, secret) = stage_socket_secret(path)?;
+    match finish_socket_secret(path, &staging, crate::owner_only::publish_new) {
+        Ok(()) => Ok(secret),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => read_socket_secret(path)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "RPC socket secret is invalid and was not replaced: {}",
+                        path.display()
+                    ),
+                )
+            }),
         Err(error) => Err(error),
+    }
+}
+pub fn ensure_socket_secret(path: &Path) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
+    match read_own_socket_secret(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => create_socket_secret(path),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let (staging, secret) = stage_socket_secret(path)?;
+            finish_socket_secret(path, &staging, maho_support::rename_over)?;
+            Ok(secret)
+        }
+        result => result,
     }
 }
 pub async fn authenticate_socket(
@@ -214,6 +263,43 @@ mod tests {
                 0o600
             );
         }
+    }
+    #[test]
+    fn a_second_creator_returns_the_published_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rpc.secret");
+        let secret = create_socket_secret(&path).unwrap();
+        assert_eq!(create_socket_secret(&path).unwrap(), secret);
+        assert_eq!(read_socket_secret(&path).unwrap(), secret);
+        std::fs::write(&path, [0]).unwrap();
+        assert_eq!(
+            create_socket_secret(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), [0]);
+        // No staged file is left behind.
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_secret_is_only_for_the_current_user() {
+        use crate::owner_only::dacl_summary;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("rpc.secret");
+        create_socket_secret(&path).unwrap();
+        assert_eq!(dacl_summary(&path), (1, true));
+        // A secret from an older version has the permissions of its folder.
+        std::fs::write(&path, [0]).unwrap();
+        ensure_socket_secret(&path).unwrap();
+        assert_eq!(dacl_summary(&path), (1, true));
+        let old = temp.path().join("old.secret");
+        std::fs::write(&old, [7; SOCKET_SECRET_BYTES]).unwrap();
+        assert_ne!(dacl_summary(&old), (1, true));
+        assert_eq!(
+            ensure_socket_secret(&old).unwrap(),
+            [7; SOCKET_SECRET_BYTES]
+        );
+        assert_eq!(dacl_summary(&old), (1, true));
     }
     #[tokio::test]
     async fn handshake_leaves_protocol_bytes_unconsumed() {

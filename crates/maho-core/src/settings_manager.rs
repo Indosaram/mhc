@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use maho_support::{AtomicStep, decode_text, replace_file_with};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -544,6 +545,26 @@ impl SettingsStorage for FileSettingsStorage {
     }
 }
 
+/// The text of a settings file, or `None` when there is no file. Every other failure is an error: a
+/// file taken for a missing one would be replaced by the next write.
+fn read_settings_file(path: &str) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("Cannot read settings file {path}: {error}")),
+    };
+    decode_text(&bytes)
+        .map(Some)
+        .map_err(|error| format!("Cannot read settings file {path}: {error}"))
+}
+
 fn with_path_lock(
     path: &str,
     update: &mut dyn FnMut(Option<&str>) -> Option<String>,
@@ -555,7 +576,7 @@ fn with_path_lock(
 
     // Read without the lock: writers publish atomically via temp+rename below, so a reader can
     // never observe partial content, and read-only callers skip lock acquisition entirely.
-    let current = std::fs::read_to_string(path).ok();
+    let current = read_settings_file(path)?;
     let mut next = update(current.as_deref());
     if next.is_none() {
         return Ok(());
@@ -566,7 +587,7 @@ fn with_path_lock(
     }
     let mut guard = acquire_lock_sync(path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
         .map_err(|error: CredentialStoreBusyError| error.message())?;
-    let under_lock = std::fs::read_to_string(path).ok();
+    let under_lock = read_settings_file(path)?;
     if under_lock != current {
         // Lost a write race: re-merge against the winner's content under the lock.
         next = update(under_lock.as_deref());
@@ -581,20 +602,16 @@ fn with_path_lock(
             record_self_write(path, &next);
             return Ok(());
         }
-        let temp_path = format!("{path}.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4());
-        std::fs::write(&temp_path, &next).map_err(|error| {
-            let _ = std::fs::remove_file(&temp_path);
-            format!("Failed to write settings {path}: {error}")
-        })?;
-        guard.assert_held().map_err(|error| {
-            let _ = std::fs::remove_file(&temp_path);
-            format!("Failed to write settings {path}: lock lost before publishing ({error})")
-        })?;
-        record_self_write(path, &next);
-        std::fs::rename(&temp_path, path).map_err(|error| {
-            let _ = std::fs::remove_file(&temp_path);
-            format!("Failed to write settings {path}: {error}")
-        })?;
+        replace_file_with(Path::new(path), next.as_bytes(), None, &|step| {
+            if step == AtomicStep::Rename {
+                guard.assert_held().map_err(|error| {
+                    std::io::Error::other(format!("lock lost before publishing ({error})"))
+                })?;
+                record_self_write(path, &next);
+            }
+            Ok(())
+        })
+        .map_err(|error| format!("Failed to write settings {path}: {error}"))?;
     }
     Ok(())
 }
@@ -2905,6 +2922,83 @@ mod tests {
         hasher.update(b"{\"a\":1}\n");
         assert!(was_self_write(&path, &hex::encode(hasher.finalize())));
         reset_self_write_tracker_for_tests();
+    }
+
+    fn agent_with_settings(tmp: &tempfile::TempDir, settings: &[u8]) -> String {
+        let agent = tmp.path().join("agent");
+        std::fs::create_dir_all(&agent).expect("mkdir");
+        std::fs::write(agent.join("settings.json"), settings).expect("write");
+        agent.to_string_lossy().into_owned()
+    }
+
+    fn string_setting(key: &str, value: &str) -> Settings {
+        Settings::from_iter([(key.to_owned(), Value::from(value))])
+    }
+
+    #[test]
+    fn a_settings_file_that_is_not_text_is_reported_and_never_replaced() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let damaged = b"{\"theme\":\"\xff\"}";
+        let agent = agent_with_settings(&tmp, damaged);
+        let path = format!("{agent}/settings.json");
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        assert_eq!(manager.errors().len(), 1);
+        manager
+            .set(SettingsScope::Global, &string_setting("theme", "light"))
+            .expect_err("nothing is written over a file that cannot be read");
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+
+        let storage = FileSettingsStorage::new(&agent, &agent, &agent);
+        let error = storage
+            .with_lock(SettingsScope::Global, &mut |_| Some("{}\n".to_owned()))
+            .expect_err("unreadable");
+        assert!(
+            error.starts_with("Cannot read settings file ") && error.contains("not UTF-8 text"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+    }
+
+    /// Windows PowerShell 5.1 writes UTF-16 with a byte order mark.
+    #[test]
+    fn a_utf16_settings_file_is_read_and_saved_as_utf8() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let utf16: Vec<u8> = "\u{feff}{\"theme\":\"dark\"}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let agent = agent_with_settings(&tmp, &utf16);
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        assert_eq!(manager.get_string("theme").as_deref(), Some("dark"));
+        manager
+            .set(SettingsScope::Global, &string_setting("editor", "vi"))
+            .expect("set");
+        let saved = std::fs::read_to_string(format!("{agent}/settings.json")).expect("UTF-8");
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).expect("json"),
+            serde_json::json!({"theme": "dark", "editor": "vi"})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_stays_a_link_and_its_target_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let agent = agent_with_settings(&tmp, b"{}");
+        let link = format!("{agent}/settings.json");
+        let target = tmp.path().join("dotfiles.json");
+        std::fs::rename(&link, &target).expect("move");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let mut manager = SettingsManager::create(&agent, &agent, &agent, true);
+        manager
+            .set(SettingsScope::Global, &string_setting("theme", "dark"))
+            .expect("set");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        let saved = std::fs::read_to_string(&target).expect("read");
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).expect("json"),
+            serde_json::json!({"theme": "dark"})
+        );
     }
 
     #[test]

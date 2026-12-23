@@ -22,6 +22,9 @@ use maho_ai::compat::extension_oauth_types::{
 };
 use maho_ai::utils::abort::{AbortController, AbortSignal};
 
+use maho_support::decode_text;
+
+use crate::auth_store_load_error::AuthStoreLoadError;
 use crate::config::get_agent_dir;
 use crate::lockfile_policy::{
     CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS, FILE_STORAGE_SYNC_LOCK_BUDGET_MS,
@@ -341,37 +344,37 @@ fn repair_managed_sentinel_slots(provider_id: &str, credential: &Value) -> Optio
 }
 
 /// A write stages a fresh 0o600 file and renames it over the store, so the credential file is never
-/// briefly world-readable and never half-written. On Windows the staging file is created with a
+/// briefly world-readable and never half-written; a wider mode of an existing file is kept, and a
+/// symlink stays a link to the replaced file. On Windows the staging file is created with a
 /// protected owner-only DACL, so there is no exposure window either.
 // SAFETY-DIVERGENCE(senpi packages/coding-agent/src/core/auth-storage.ts): upstream chmods 0o600 and
-// has no Windows ACL handling; mhc creates auth.json with a protected owner-only DACL on Windows.
+// has no Windows ACL handling; mhc creates auth.json with a protected owner-only DACL on Windows,
+// and only a drive without file permissions keeps the file open to others, with a warning.
 pub fn write_auth_file(path: &str, content: &str) -> Result<(), String> {
-    let temporary = format!("{path}.{}.tmp", std::process::id());
-    #[cfg(windows)]
-    let staged = owner_acl::create_owner_only_file(&temporary, content.as_bytes());
-    #[cfg(not(windows))]
-    let staged = std::fs::write(&temporary, content).map_err(|error| error.to_string());
-    if let Err(error) = staged {
+    replace_auth_file(Path::new(path), content.as_bytes()).map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn replace_auth_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    let mode = (!path.exists()).then_some(AUTH_FILE_MODE);
+    maho_support::replace_file(path, content, mode)
+}
+
+#[cfg(windows)]
+fn replace_auth_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = maho_support::resolve_replace_target(path)?;
+    let temporary = maho_support::unique_temp_path(&target);
+    let result = maho_tool_child::owner_only::create_owner_only_file(&temporary)
+        .and_then(|mut file| {
+            file.write_all(content)?;
+            file.sync_all()
+        })
+        .and_then(|()| maho_support::rename_over(&temporary, &target));
+    if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error);
     }
-    if let Err(error) = set_mode(&temporary, AUTH_FILE_MODE) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    #[cfg(unix)]
-    if Path::new(path).exists()
-        && let Ok(metadata) = std::fs::metadata(path)
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o777;
-        let _ = set_mode(&temporary, mode);
-    }
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
-    }
-    Ok(())
+    result
 }
 
 /// Unix applies `mode` best-effort. Windows ignores the mode bits and always makes a file
@@ -389,7 +392,8 @@ fn set_mode(path: &str, mode: u32) -> Result<(), String> {
         if Path::new(path).is_dir() {
             return Ok(());
         }
-        owner_acl::restrict_to_owner(path)
+        maho_tool_child::owner_only::restrict_to_owner(Path::new(path))
+            .map_err(|error| error.to_string())
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -398,251 +402,17 @@ fn set_mode(path: &str, mode: u32) -> Result<(), String> {
     }
 }
 
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod owner_acl {
-    //! Owner-only DACL for auth.json on Windows: one allow ACE for the current user SID, with
-    //! inheritance blocked (protected DACL), mirroring Unix 0600.
-    // SAFETY (module-wide): every `unsafe` block is one Win32 call (or a read of its out-parameters)
-    // whose pointers come from live local buffers that outlive the call.
-
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    use std::ptr::{null, null_mut};
-
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
-    use windows_sys::Win32::Security::{
-        ACL, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
-        InitializeAcl, InitializeSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION,
-        SECURITY_ATTRIBUTES, SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY,
-        TOKEN_USER, TokenUser,
+/// The document at `path`, or `None` when there is no file. Every other failure is an error: a store
+/// taken for a missing one would be replaced by the next write, with every credential in it.
+fn read_auth_file(path: &str) -> Result<Option<String>, AuthStoreLoadError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(AuthStoreLoadError::unreadable(error)),
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    const ACL_REVISION: u32 = 2;
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-    const SE_DACL_PROTECTED: u16 = 0x1000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-
-    /// The current user's SID, kept inside the TOKEN_USER buffer that owns it.
-    pub(super) struct UserSid {
-        buffer: Vec<u64>,
-    }
-
-    impl UserSid {
-        pub(super) fn current() -> Result<Self, String> {
-            let mut token: HANDLE = null_mut();
-            // SAFETY: GetCurrentProcess is a pseudo-handle; `token` is a valid out-pointer.
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-                return Err(last_error("OpenProcessToken"));
-            }
-            let result = Self::from_token(token);
-            // SAFETY: `token` was opened above and is closed exactly once.
-            unsafe { CloseHandle(token) };
-            result
-        }
-
-        fn from_token(token: HANDLE) -> Result<Self, String> {
-            let mut length = 0u32;
-            // SAFETY: a null buffer with length 0 asks only for the required size.
-            unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut length) };
-            if length == 0 {
-                return Err(last_error("GetTokenInformation(size)"));
-            }
-            let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
-            // SAFETY: `buffer` holds at least `length` bytes and is 8-byte aligned.
-            let ok = unsafe {
-                GetTokenInformation(
-                    token,
-                    TokenUser,
-                    buffer.as_mut_ptr().cast::<c_void>(),
-                    length,
-                    &mut length,
-                )
-            };
-            if ok == 0 {
-                return Err(last_error("GetTokenInformation"));
-            }
-            Ok(Self { buffer })
-        }
-
-        pub(super) fn sid(&self) -> *mut c_void {
-            // SAFETY: the buffer was filled with a TOKEN_USER by GetTokenInformation.
-            unsafe { (*self.buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid }
-        }
-    }
-
-    /// An ACL with one full-control allow ACE for the user, plus a protected descriptor holding it.
-    struct OwnerDescriptor {
-        _sid: UserSid,
-        acl: Vec<u32>,
-        descriptor: Vec<u64>,
-    }
-
-    impl OwnerDescriptor {
-        fn new() -> Result<Self, String> {
-            let sid = UserSid::current()?;
-            let mut acl = vec![0u32; 64];
-            let mut descriptor = vec![0u64; 8];
-            let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
-            let descriptor_ptr = descriptor.as_mut_ptr().cast::<c_void>();
-            // SAFETY: `acl` (256 bytes) fits one ACE for any SID (max 68 bytes); `descriptor`
-            // (64 bytes) exceeds SECURITY_DESCRIPTOR_MIN_LENGTH; `sid` is valid for the whole block.
-            let ok = unsafe {
-                GetLengthSid(sid.sid()) as usize <= 68
-                    && InitializeAcl(acl_ptr, 256, ACL_REVISION) != 0
-                    && AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid.sid()) != 0
-                    && InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION)
-                        != 0
-                    && SetSecurityDescriptorDacl(descriptor_ptr, 1, acl_ptr, 0) != 0
-                    && SetSecurityDescriptorControl(
-                        descriptor_ptr,
-                        SE_DACL_PROTECTED,
-                        SE_DACL_PROTECTED,
-                    ) != 0
-            };
-            if !ok {
-                return Err(last_error("building the owner-only security descriptor"));
-            }
-            Ok(Self {
-                _sid: sid,
-                acl,
-                descriptor,
-            })
-        }
-    }
-
-    fn last_error(call: &str) -> String {
-        // SAFETY: GetLastError has no preconditions.
-        format!("{call} failed with Win32 error {}", unsafe {
-            GetLastError()
-        })
-    }
-
-    fn wide(path: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(path)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    /// Creates `path` (must not exist) with the owner-only descriptor applied at creation, then
-    /// writes `content`; no byte lands in a file with a wider ACL.
-    pub(super) fn create_owner_only_file(path: &str, content: &[u8]) -> Result<(), String> {
-        use std::io::Write;
-        let _ = std::fs::remove_file(path);
-        let owner = OwnerDescriptor::new()?;
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: owner.descriptor.as_ptr().cast_mut().cast::<c_void>(),
-            bInheritHandle: 0,
-        };
-        let name = wide(path);
-        // SAFETY: `name` is NUL-terminated; `attributes` and its descriptor outlive the call.
-        let handle = unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                GENERIC_WRITE,
-                0,
-                &attributes,
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(last_error("CreateFileW"));
-        }
-        // SAFETY: `handle` is a freshly created, valid, exclusively owned file handle.
-        let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
-        file.write_all(content).map_err(|error| error.to_string())
-    }
-
-    /// Replaces the DACL of `path` with the protected owner-only one.
-    pub(super) fn restrict_to_owner(path: &str) -> Result<(), String> {
-        let owner = OwnerDescriptor::new()?;
-        let name = wide(path);
-        // SAFETY: `name` is NUL-terminated; the ACL buffer is a valid initialized ACL.
-        let status = unsafe {
-            SetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                owner.acl.as_ptr().cast::<ACL>(),
-                null(),
-            )
-        };
-        if status != 0 {
-            return Err(format!(
-                "SetNamedSecurityInfoW failed with Win32 error {status}"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Test helper: `(ace_count, first_ace_is_current_user)` of the file's DACL.
-    #[cfg(test)]
-    pub(super) fn dacl_summary(path: &str) -> (u32, bool) {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
-        use windows_sys::Win32::Security::{
-            ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION, AclSizeInformation, EqualSid, GetAce,
-            GetAclInformation,
-        };
-        let user = UserSid::current().expect("current user sid");
-        let name = wide(path);
-        let mut acl: *mut ACL = null_mut();
-        let mut descriptor: *mut c_void = null_mut();
-        // SAFETY: out-pointers are valid locals; `descriptor` is freed below after the last use of `acl`.
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                name.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        assert_eq!(status, 0, "GetNamedSecurityInfoW");
-        let mut info = ACL_SIZE_INFORMATION {
-            AceCount: 0,
-            AclBytesInUse: 0,
-            AclBytesFree: 0,
-        };
-        // SAFETY: `acl` is a valid ACL returned above; `info` is the matching out-structure.
-        let ok = unsafe {
-            GetAclInformation(
-                acl,
-                (&mut info as *mut ACL_SIZE_INFORMATION).cast::<c_void>(),
-                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
-                AclSizeInformation,
-            )
-        };
-        assert_ne!(ok, 0, "GetAclInformation");
-        let mut first_is_user = false;
-        if info.AceCount > 0 {
-            let mut ace: *mut c_void = null_mut();
-            // SAFETY: index 0 < AceCount; `ace` points into `acl`, and SidStart begins the ACE's SID.
-            unsafe {
-                assert_ne!(GetAce(acl, 0, &mut ace), 0, "GetAce");
-                let sid = std::ptr::addr_of_mut!((*ace.cast::<ACCESS_ALLOWED_ACE>()).SidStart);
-                first_is_user = EqualSid(sid.cast::<c_void>(), user.sid()) != 0;
-            }
-        }
-        // SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is freed once.
-        unsafe { LocalFree(descriptor) };
-        (info.AceCount, first_is_user)
-    }
+    decode_text(&bytes)
+        .map(Some)
+        .map_err(AuthStoreLoadError::unreadable)
 }
 
 pub struct FileAuthStorageBackend {
@@ -670,8 +440,12 @@ impl FileAuthStorageBackend {
         Ok(())
     }
 
+    /// Only under the lock: the empty store must not land on one that another process just wrote.
     fn ensure_file_exists(&self) -> Result<(), String> {
-        if !Path::new(&self.auth_path).exists() {
+        let exists = Path::new(&self.auth_path)
+            .try_exists()
+            .map_err(|error| AuthStoreLoadError::unreadable(error).message())?;
+        if !exists {
             write_auth_file(&self.auth_path, "{}")?;
         } else {
             // An auth.json that predates owner-only handling (or was loosened) is tightened on open.
@@ -686,10 +460,10 @@ impl FileAuthStorageBackend {
         action: impl FnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
     ) -> Result<T, String> {
         self.ensure_parent_dir()?;
-        self.ensure_file_exists()?;
         let mut guard = acquire_lock_sync(&self.auth_path, FILE_STORAGE_SYNC_LOCK_BUDGET_MS)
             .map_err(|error: CredentialStoreBusyError| error.message())?;
-        let current = std::fs::read_to_string(&self.auth_path).ok();
+        self.ensure_file_exists()?;
+        let current = read_auth_file(&self.auth_path).map_err(|error| error.message())?;
         let (result, next) = action(current.as_deref())?;
         guard.assert_held()?;
         if let Some(next) = next
@@ -705,11 +479,11 @@ impl FileAuthStorageBackend {
         action: impl AsyncFnOnce(Option<&str>) -> Result<(T, Option<String>), String>,
     ) -> Result<T, String> {
         self.ensure_parent_dir()?;
-        self.ensure_file_exists()?;
         let mut guard = acquire_lock_async(&self.auth_path, FILE_STORAGE_LOCK_RETRY_BUDGET_MS)
             .await
             .map_err(|error: CredentialStoreBusyError| error.message())?;
-        let current = std::fs::read_to_string(&self.auth_path).ok();
+        self.ensure_file_exists()?;
+        let current = read_auth_file(&self.auth_path).map_err(|error| error.message())?;
         let (result, next) = action(current.as_deref()).await?;
         guard.assert_held()?;
         if let Some(next) = next {
@@ -775,11 +549,11 @@ impl InMemoryAuthStorageBackend {
 
 /// One-off synchronous read of a stored credential, without resolving configured key values.
 pub fn read_stored_credential(provider_id: &str, auth_path: &str) -> Option<Value> {
-    let content = std::fs::read_to_string(normalize_path(
+    let content = read_auth_file(&normalize_path(
         auth_path,
         &crate::paths::PathInputOptions::default(),
     ))
-    .ok()?;
+    .ok()??;
     let data = crate::auth_store_load_error::parse_auth_document(&content).ok()?;
     read_by_provider_id(&data, provider_id)
 }
@@ -918,8 +692,10 @@ pub struct ReadOnlyAuthStorage {
 impl ReadOnlyAuthStorage {
     pub fn new(auth_path: &str) -> Result<Self, String> {
         let auth_path = normalize_path(auth_path, &crate::paths::PathInputOptions::default());
-        let content = std::fs::read_to_string(&auth_path)
+        let bytes = std::fs::read(&auth_path)
             .map_err(|error| format!("Failed to read auth.json: {error}"))?;
+        let content =
+            decode_text(&bytes).map_err(|error| format!("Failed to read auth.json: {error}"))?;
         let data = parse_auth_json(&content)?;
         let (data, _) = repair_poisoned_pool_slots(&data);
         Ok(Self { auth_path, data })
@@ -1151,9 +927,9 @@ impl AuthStorage {
             return;
         };
         let timeout = std::time::Duration::from_millis(FILE_STORAGE_SYNC_LOCK_BUDGET_MS);
-        let Ok(Ok(Ok(content))) = tokio::time::timeout(
+        let Ok(Ok(Ok(Some(content)))) = tokio::time::timeout(
             timeout,
-            tokio::task::spawn_blocking(move || std::fs::read_to_string(&auth_path)),
+            tokio::task::spawn_blocking(move || read_auth_file(&auth_path)),
         )
         .await
         else {
@@ -1353,7 +1129,6 @@ impl AuthStorage {
             AuthStorageBackend::File(backend) => {
                 let mut acquire_and_read = || -> Result<(AuthStorageData, bool, bool), String> {
                     backend.ensure_parent_dir()?;
-                    backend.ensure_file_exists()?;
                     let mut guard = match acquire_lock_sync(
                         &backend.auth_path,
                         FILE_STORAGE_SYNC_LOCK_BUDGET_MS,
@@ -1364,10 +1139,14 @@ impl AuthStorage {
                             return Err(busy.message());
                         }
                     };
-                    let current = std::fs::read_to_string(&backend.auth_path)
-                        .map_err(|error| format!("Failed to read auth.json: {error}"))?;
-                    let doc = match crate::auth_store_load_error::parse_auth_document(&current) {
-                        Ok(doc) => doc,
+                    backend.ensure_file_exists()?;
+                    let loaded = read_auth_file(&backend.auth_path).and_then(|current| {
+                        let current = current.unwrap_or_else(|| "{}".to_owned());
+                        crate::auth_store_load_error::parse_auth_document(&current)
+                            .map(|doc| (current, doc))
+                    });
+                    let (current, doc) = match loaded {
+                        Ok(loaded) => loaded,
                         Err(load_err) => {
                             let msg = load_err.message();
                             parse_load_error = Some(load_err);
@@ -2053,8 +1832,7 @@ pub fn backup_auth_file(auth_path: Option<&str>, content: Option<&str>) -> Optio
         backup_path = format!("{auth_path}.backup-{stamp}-{attempt}");
         attempt += 1;
     }
-    std::fs::write(&backup_path, content).ok()?;
-    set_mode(&backup_path, AUTH_FILE_MODE).ok()?;
+    write_auth_file(&backup_path, content).ok()?;
     Some(backup_path)
 }
 
@@ -2062,6 +1840,8 @@ pub fn backup_auth_file(auth_path: Option<&str>, content: Option<&str>) -> Optio
 mod tests {
     use super::*;
     use maho_ai::auth::types::OAuthCredential;
+    #[cfg(windows)]
+    use maho_tool_child::owner_only::dacl_summary;
     use serde_json::json;
 
     fn api_key(key: &str) -> Value {
@@ -2583,6 +2363,65 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read auth"), invalid);
     }
 
+    #[tokio::test]
+    async fn a_store_that_is_not_text_is_never_replaced_by_a_login() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let damaged = b"{\"openai\":{\"type\":\"api_key\",\"key\":\"\xff\"}}";
+        std::fs::write(&path, damaged).expect("write");
+        let storage = AuthStorage::create(&path);
+        let error = storage
+            .set("anthropic", Some(api_key("new")))
+            .expect_err("refused");
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+
+        let error = FileAuthStorageBackend::new(&path)
+            .with_lock_async(async |_current| Ok(((), Some("{}".to_owned()))))
+            .await
+            .expect_err("refused");
+        assert!(error.contains("could not be read"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), damaged);
+    }
+
+    #[test]
+    fn a_utf16_store_keeps_its_credentials_when_another_is_added() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let utf16: Vec<u8> = "\u{feff}{\"openai\":{\"type\":\"api_key\",\"key\":\"old\"}}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, utf16).expect("write");
+        let storage = AuthStorage::create(&path);
+        assert_eq!(storage.get("openai"), Some(api_key("old")));
+        storage.set("anthropic", Some(api_key("new"))).expect("set");
+        let saved = std::fs::read_to_string(&path).expect("UTF-8");
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).expect("json"),
+            json!({"openai": api_key("old"), "anthropic": api_key("new")})
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_store_stays_a_link_and_its_target_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("dotfiles.json");
+        std::fs::write(&target, "{}").expect("write");
+        let link = tmp.path().join("auth.json");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        AuthStorage::create(&link.to_string_lossy())
+            .set("openai", Some(api_key("k")))
+            .expect("set");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        let saved = std::fs::read_to_string(&target).expect("read");
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).expect("json"),
+            json!({"openai": api_key("k")})
+        );
+    }
+
     // senpi `parseStorageContent` reads with `parseAuthDocument`: an entry the read-only validator would refuse
     // does not fail the mutable store or hide its other credentials.
     #[test]
@@ -2908,9 +2747,9 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
         write_auth_file(&path, "{}").expect("write");
-        assert_eq!(owner_acl::dacl_summary(&path), (1, true));
+        assert_eq!(dacl_summary(Path::new(&path)), (1, true));
         write_auth_file(&path, "{\"a\":1}").expect("rewrite");
-        assert_eq!(owner_acl::dacl_summary(&path), (1, true));
+        assert_eq!(dacl_summary(Path::new(&path)), (1, true));
     }
 
     #[test]
@@ -2925,12 +2764,12 @@ mod tests {
             .expect("icacls");
         assert!(grant.status.success(), "icacls grant Users read");
         assert!(
-            owner_acl::dacl_summary(&path).0 > 1,
+            dacl_summary(Path::new(&path)).0 > 1,
             "file starts permissive"
         );
         FileAuthStorageBackend::new(&path)
             .with_lock(|_| Ok(((), None)))
             .expect("open");
-        assert_eq!(owner_acl::dacl_summary(&path), (1, true));
+        assert_eq!(dacl_summary(Path::new(&path)), (1, true));
     }
 }

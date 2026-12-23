@@ -357,15 +357,22 @@ fn is_stale(dir: &Path) -> bool {
         .is_some_and(|age| age.as_millis() as u64 > FILE_STORAGE_LOCK_STALE_MS)
 }
 
-fn try_acquire(dir: &Path) -> std::io::Result<()> {
-    match std::fs::create_dir(dir) {
+fn create_lock_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
+}
+
+fn try_acquire(
+    dir: &Path,
+    mut create_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match create_dir(dir) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if is_stale(dir) {
                 reclaim_stale_lock(dir)?;
                 // Another process may have taken the lock between the reclaim and this create; that is
                 // contention like any other, so it must map to WouldBlock and keep the caller retrying.
-                return match std::fs::create_dir(dir) {
+                return match create_dir(dir) {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(
                         std::io::Error::new(std::io::ErrorKind::WouldBlock, "ELOCKED"),
@@ -452,30 +459,70 @@ pub fn acquire_lock_sync(
     acquire_host_lock_sync(path, budget_ms)
 }
 
+/// Waits between the attempts to take one lock, within the caller's budget.
+struct LockWait<'a> {
+    path: &'a str,
+    budget_ms: u64,
+    started: Instant,
+    delay_ms: u64,
+    /// Whether an error is a Windows refusal that ends by itself: a lock directory whose deletion
+    /// is still pending cannot be created again yet.
+    transient: fn(&std::io::Error) -> bool,
+}
+
+impl<'a> LockWait<'a> {
+    fn new(path: &'a str, budget_ms: u64, transient: fn(&std::io::Error) -> bool) -> Self {
+        Self {
+            path,
+            budget_ms,
+            started: Instant::now(),
+            delay_ms: FILE_STORAGE_LOCK_RETRY_MIN_DELAY_MS,
+            transient,
+        }
+    }
+
+    /// The wait before the next attempt, or the final error once waiting cannot help. A transient
+    /// refusal has the same code as a real permission problem, so at the end of the budget it is
+    /// reported with its cause instead of as a busy store.
+    fn next_delay(&mut self, error: std::io::Error) -> Result<Duration, CredentialStoreBusyError> {
+        let held = error.kind() == std::io::ErrorKind::WouldBlock;
+        let waited = self.started.elapsed().as_millis() as u64;
+        if !held && (waited >= self.budget_ms || !(self.transient)(&error)) {
+            return Err(CredentialStoreBusyError::unavailable(self.path, error));
+        }
+        if waited >= self.budget_ms {
+            return Err(CredentialStoreBusyError::new(self.path, waited));
+        }
+        let delay = self.delay_ms.min(self.budget_ms - waited).max(1);
+        self.delay_ms = (self.delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
+        Ok(Duration::from_millis(delay))
+    }
+}
+
 pub fn acquire_host_lock_sync(
     path: &str,
     budget_ms: u64,
 ) -> Result<LockGuard, CredentialStoreBusyError> {
-    let dir = lock_dir(path);
+    acquire_host_lock_with(
+        LockWait::new(path, budget_ms, maho_support::is_sharing_violation),
+        create_lock_dir,
+        std::thread::sleep,
+    )
+}
+
+fn acquire_host_lock_with(
+    mut wait: LockWait<'_>,
+    mut create_dir: impl FnMut(&Path) -> std::io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<LockGuard, CredentialStoreBusyError> {
+    let dir = lock_dir(wait.path);
     if let Some(parent) = dir.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let started = Instant::now();
-    let mut delay_ms = FILE_STORAGE_LOCK_RETRY_MIN_DELAY_MS;
     loop {
-        match try_acquire(&dir) {
-            Ok(()) => return guard_for_created_dir(path, dir),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let waited = started.elapsed().as_millis() as u64;
-                if waited >= budget_ms {
-                    return Err(CredentialStoreBusyError::new(path, waited));
-                }
-                std::thread::sleep(Duration::from_millis(
-                    delay_ms.min(budget_ms.saturating_sub(waited)).max(1),
-                ));
-                delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
-            }
-            Err(error) => return Err(CredentialStoreBusyError::unavailable(path, error)),
+        match try_acquire(&dir, &mut create_dir) {
+            Ok(()) => return guard_for_created_dir(wait.path, dir),
+            Err(error) => sleep(wait.next_delay(error)?),
         }
     }
 }
@@ -495,23 +542,11 @@ pub async fn acquire_lock_async(
     if let Some(parent) = dir.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let started = Instant::now();
-    let mut delay_ms = FILE_STORAGE_LOCK_RETRY_MIN_DELAY_MS;
+    let mut wait = LockWait::new(path, budget_ms, maho_support::is_sharing_violation);
     loop {
-        match try_acquire(&dir) {
+        match try_acquire(&dir, create_lock_dir) {
             Ok(()) => return guard_for_created_dir(path, dir),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                let waited = started.elapsed().as_millis() as u64;
-                if waited >= budget_ms {
-                    return Err(CredentialStoreBusyError::new(path, waited));
-                }
-                tokio::time::sleep(Duration::from_millis(
-                    delay_ms.min(budget_ms.saturating_sub(waited)).max(1),
-                ))
-                .await;
-                delay_ms = (delay_ms * 2).min(FILE_STORAGE_LOCK_RETRY_MAX_DELAY_MS);
-            }
-            Err(error) => return Err(CredentialStoreBusyError::unavailable(path, error)),
+            Err(error) => tokio::time::sleep(wait.next_delay(error)?).await,
         }
     }
 }
@@ -633,6 +668,47 @@ mod tests {
             assert!(!error.message().contains("is busy"), "{}", error.message());
             assert!(error.message().contains(&path), "{}", error.message());
         }
+    }
+
+    fn delete_pending(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(5)
+    }
+
+    #[test]
+    fn a_lock_directory_that_is_still_being_deleted_is_waited_for() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let mut refusals = 2;
+        let mut waits = 0;
+        let guard = acquire_host_lock_with(
+            LockWait::new(&path, 60_000, delete_pending),
+            |dir| {
+                if refusals > 0 {
+                    refusals -= 1;
+                    return Err(std::io::Error::from_raw_os_error(5));
+                }
+                create_lock_dir(dir)
+            },
+            |_| waits += 1,
+        )
+        .expect("lock");
+        assert!(guard.path().exists());
+        assert_eq!(waits, 2);
+    }
+
+    #[test]
+    fn a_refusal_that_outlasts_the_budget_keeps_its_cause() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("auth.json").to_string_lossy().into_owned();
+        let error = acquire_host_lock_with(
+            LockWait::new(&path, 0, delete_pending),
+            |_| Err(std::io::Error::from_raw_os_error(5)),
+            |_| panic!("the budget is used up"),
+        )
+        .expect_err("refused");
+        let cause = std::io::Error::from_raw_os_error(5).to_string();
+        assert_eq!(error.cause.as_deref(), Some(cause.as_str()));
+        assert!(!error.message().contains("is busy"), "{}", error.message());
     }
 
     /// A directory where the owner token belongs makes the token write fail the way a full disk does.

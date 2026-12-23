@@ -1,5 +1,5 @@
 //! senpi `tool-child/exclusive-secret.ts`.
-use std::{fs::OpenOptions, io, io::Write, path::Path};
+use std::{fs::File, io, io::Write, path::Path};
 
 use crate::rpc_socket::SOCKET_SECRET_BYTES;
 
@@ -29,27 +29,36 @@ pub(crate) fn file_identity(_metadata: &std::fs::Metadata) -> FileIdentity {
     FileIdentity { dev: 0, ino: 0 }
 }
 
+#[cfg(unix)]
+fn create_exclusive(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_exclusive(path: &Path) -> io::Result<File> {
+    crate::owner_only::create_owner_only_file(path)
+}
+
 /// Writes a fresh 0600 secret as a NEW file at `path`. `O_EXCL` with `O_NOFOLLOW` means nothing that already sits at that
 /// name - a file, or a symlink to one - is ever followed, truncated or reused: the open fails with EEXIST (or ELOOP)
 /// instead. Nothing is removed here: `on_created` names the created file as soon as it exists, so the caller can withdraw
 /// it (through a root it has proven again) whatever fails afterwards. The one gap is an `fstat` that fails right after the
-/// create: that file is still empty, and it is left where it is.
+/// create: that file is still empty, and it is left where it is. On Windows the file has the owner-only DACL.
 pub async fn write_exclusive_secret(
     path: &Path,
     on_created: &mut (dyn FnMut(FileIdentity) + Send),
 ) -> io::Result<[u8; SOCKET_SECRET_BYTES]> {
     let mut secret = [0u8; SOCKET_SECRET_BYTES];
     getrandom::fill(&mut secret).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(O_NOFOLLOW).mode(0o600);
-    }
     #[cfg(test)]
     crate::socket_root::test_window::before_secret_create(path)?;
-    let mut file = options.open(path)?;
+    let mut file = create_exclusive(path)?;
     #[cfg(test)]
     crate::socket_root::test_window::record_secret(path);
     let metadata = file.metadata()?;
@@ -105,5 +114,20 @@ mod tests {
         std::fs::write(&plain, "old").expect("write");
         assert!(write_exclusive_secret(&plain, &mut |_| {}).await.is_err());
         assert_eq!(std::fs::read_to_string(&plain).expect("read"), "old");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_new_secret_is_only_for_the_current_user() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("plain-0.secret");
+        write_exclusive_secret(&path, &mut |_| {})
+            .await
+            .expect("secret");
+        assert_eq!(crate::owner_only::dacl_summary(&path), (1, true));
     }
 }

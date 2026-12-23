@@ -588,6 +588,37 @@ fn rename_over_waits_out_windows_sharing_violations() {
     assert_eq!(content, "new");
 }
 
+/// The first wait closes the reader, so the second attempt succeeds without any real delay.
+#[cfg(windows)]
+#[test]
+fn rename_over_waits_for_a_reader_that_blocks_the_replacement() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let (from, target) = (dir.path().join("new"), dir.path().join("target"));
+    std::fs::write(&from, "new").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    let mut reader = Some(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&target)
+            .unwrap(),
+    );
+    let mut waits = 0;
+    rename_over_with(
+        true,
+        || std::fs::rename(&from, &target),
+        |_| {
+            waits += 1;
+            drop(reader.take());
+        },
+    )
+    .unwrap();
+    assert_eq!(waits, 1);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+}
+
 #[test]
 fn rename_over_returns_other_errors_at_once() {
     for (windows, code) in [(true, 2), (false, 5), (false, 32)] {
@@ -658,6 +689,14 @@ fn replace_file_keeps_links_and_creates_a_missing_link_target() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(error.to_string().contains("missing/real"), "{error}");
     assert!(is_symlink(&path("broken")));
+    // A failed write behind a link names the file that failed, not the link.
+    let error = replace_file_with(&path("link"), b"x", None, &|step| match step {
+        AtomicStep::Rename => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        _ => Ok(()),
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("dotfiles/real"), "{error}");
 }
 
 #[cfg(unix)]

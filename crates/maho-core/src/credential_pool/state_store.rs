@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::state_file::acquire_state_file_lock;
+use super::state_file::{acquire_state_file_lock, write_state_file_atomic};
 use crate::config::get_agent_dir;
 use crate::lockfile_policy::{CredentialStoreBusyError, FILE_STORAGE_LOCK_RETRY_BUDGET_MS};
 
@@ -210,24 +210,25 @@ impl CredentialSlotRepository {
         &self.path
     }
 
-    fn ensure_file(&self) -> Result<(), String> {
+    /// Only under the lock: a fresh document must not land on one that another process just wrote.
+    async fn ensure_file(&self) -> Result<(), String> {
         if Path::new(&self.path).exists() {
             return Ok(());
         }
-        if let Some(parent) = Path::new(&self.path).parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        write_document(&self.path, &CredentialPoolStateDocument::fresh())
+        write_document(&self.path, &CredentialPoolStateDocument::fresh()).await
     }
 
     async fn with_document<T>(
         &self,
         mutate: impl FnOnce(CredentialPoolStateDocument) -> (T, Option<CredentialPoolStateDocument>),
     ) -> Result<T, String> {
-        self.ensure_file()?;
+        if let Some(parent) = Path::new(&self.path).parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
         let guard = acquire_state_file_lock(&self.path, FILE_STORAGE_LOCK_RETRY_BUDGET_MS)
             .await
             .map_err(|error: CredentialStoreBusyError| error.message())?;
+        self.ensure_file().await?;
         let content = std::fs::read_to_string(&self.path).unwrap_or_default();
         let document = parse_document(&content);
         let (result, next) = mutate(document);
@@ -235,7 +236,7 @@ impl CredentialSlotRepository {
             && serialize_document(&next) != content
         {
             guard.assert_held()?;
-            write_document(&self.path, &next)?;
+            write_document(&self.path, &next).await?;
         }
         Ok(result)
     }
@@ -350,21 +351,10 @@ impl CredentialSlotRepository {
     }
 }
 
-fn write_document(path: &str, document: &CredentialPoolStateDocument) -> Result<(), String> {
-    let serialized = serialize_document(document);
-    std::fs::write(path, serialized).map_err(|error| error.to_string())?;
-    set_file_mode_600(path);
-    Ok(())
-}
-
-fn set_file_mode_600(path: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+async fn write_document(path: &str, document: &CredentialPoolStateDocument) -> Result<(), String> {
+    write_state_file_atomic(path, &serialize_document(document))
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -462,6 +452,24 @@ mod tests {
         assert_eq!(repository.installation_key().await.expect("key"), key);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_document_stays_a_link_and_its_target_changes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target = tmp.path().join("shared.json");
+        let link = tmp.path().join(CREDENTIAL_POOL_STATE_FILENAME);
+        std::fs::write(&target, "").expect("write");
+        // A reader that opened the document before the write keeps the complete old one.
+        let reader = std::fs::File::open(&target).expect("open");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let repository = CredentialSlotRepository::new(&link.to_string_lossy());
+        let key = repository.installation_key().await.expect("key");
+        assert_eq!(std::fs::read_link(&link).expect("still a link"), target);
+        let saved = std::fs::read_to_string(&target).expect("read");
+        assert_eq!(parse_document(&saved).installation_key, key);
+        assert_eq!(reader.metadata().expect("old file").len(), 0);
+    }
+
     #[tokio::test]
     async fn clear_provider_removes_every_lane_and_is_idempotent() {
         let directory = tempfile::tempdir().expect("tempdir");
@@ -474,7 +482,7 @@ mod tests {
         document
             .providers
             .insert("provider".into(), CredentialPoolProvider::default());
-        write_document(&path, &document).expect("write");
+        write_document(&path, &document).await.expect("write");
         let repository = CredentialSlotRepository::new(&path);
         assert!(repository.clear_provider("provider").await.expect("clear"));
         assert!(

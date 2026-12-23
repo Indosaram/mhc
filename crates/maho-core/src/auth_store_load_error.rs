@@ -28,6 +28,14 @@ pub struct AuthStoreLoadError {
 }
 
 impl AuthStoreLoadError {
+    /// `cause` must not carry the file's path or contents.
+    pub fn unreadable(cause: impl fmt::Display) -> Self {
+        Self {
+            kind: AuthStoreLoadErrorKind::Unreadable,
+            reason: Cow::Owned(format!("the file could not be read ({cause})")),
+        }
+    }
+
     /// senpi `AuthStoreUnreadableError` message.
     pub fn message(&self) -> String {
         format!(
@@ -95,15 +103,12 @@ pub fn describe_auth_store_load_failure(
             reason,
         });
     }
-    let reason = match errno_code {
-        Some(code) if !code.is_empty() => {
-            Cow::Owned(format!("the file could not be read ({code})"))
-        }
-        _ => Cow::Borrowed("the file could not be read"),
-    };
-    Some(AuthStoreLoadError {
-        kind: AuthStoreLoadErrorKind::Unreadable,
-        reason,
+    Some(match errno_code {
+        Some(code) if !code.is_empty() => AuthStoreLoadError::unreadable(code),
+        _ => AuthStoreLoadError {
+            kind: AuthStoreLoadErrorKind::Unreadable,
+            reason: Cow::Borrowed("the file could not be read"),
+        },
     })
 }
 
