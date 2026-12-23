@@ -112,150 +112,160 @@ pub fn restore_file_in(
     registry.adopt_fire_window(&monitor.monitor_id, &monitor.fire_window);
     outcome
 }
-pub fn file_checkpoint(path: &std::path::Path) -> std::io::Result<TerminalManifestCheckpoint> {
-    file_checkpoint_with_identity(path, None)
+/// What one look at a watched file saw.
+#[derive(Debug)]
+pub(crate) struct FileObservation {
+    pub checkpoint: TerminalManifestCheckpoint,
+    /// The file was written while it was hashed, so the checkpoint mixes two states. Only reported off
+    /// Unix; upstream takes such a digest as it is on Unix.
+    pub writing: bool,
 }
-pub fn file_checkpoint_with_identity(
+/// What a watch starts from. A file being written is accepted: its next check sees the difference.
+pub fn file_checkpoint(path: &std::path::Path) -> std::io::Result<TerminalManifestCheckpoint> {
+    file_checkpoint_with_identity(path, None).map(|observation| observation.checkpoint)
+}
+pub(crate) fn file_checkpoint_with_identity(
     path: &std::path::Path,
     identity: Option<(f64, f64)>,
-) -> std::io::Result<TerminalManifestCheckpoint> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let absent = || TerminalManifestCheckpoint {
-            dev: 0.0,
-            ino: 0.0,
-            size: 0.0,
-            mtime_ms: 0.0,
-            digest: String::new(),
-            present: false,
-        };
-        let initial = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(absent()),
-            Err(error) => return Err(error),
-        };
-        if initial.file_type().is_symlink() {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target is a symbolic link: {}",
-                path.display()
-            )));
+) -> std::io::Result<FileObservation> {
+    checkpoint_with_hook(path, identity, || {})
+}
+/// `after_digest` runs between the hash and the last identity check (tests).
+fn checkpoint_with_hook(
+    path: &std::path::Path,
+    identity: Option<(f64, f64)>,
+    after_digest: impl FnOnce(),
+) -> std::io::Result<FileObservation> {
+    let initial = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileObservation {
+                checkpoint: TerminalManifestCheckpoint {
+                    dev: 0.0,
+                    ino: 0.0,
+                    size: 0.0,
+                    mtime_ms: 0.0,
+                    digest: String::new(),
+                    present: false,
+                },
+                writing: false,
+            });
         }
-        if !initial.is_file() {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target is not a regular file: {}",
-                path.display()
-            )));
-        }
-        let mut handle = std::fs::File::open(path)?;
-        let opened = handle.metadata()?;
-        if identity
-            .is_some_and(|(dev, ino)| opened.dev() as f64 != dev || opened.ino() as f64 != ino)
-            && opened.nlink() > 1
-        {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target identity changed: {}",
-                path.display()
-            )));
-        }
-        let rebound = std::fs::symlink_metadata(path)?;
-        if !opened.is_file()
-            || rebound.file_type().is_symlink()
-            || rebound.dev() != opened.dev()
-            || rebound.ino() != opened.ino()
-        {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target identity changed: {}",
-                path.display()
-            )));
-        }
-        let digest = crate::monitor_file_digest::digest_file_handle(&mut handle)?;
-        let after = std::fs::symlink_metadata(path)?;
-        if after.file_type().is_symlink()
-            || after.dev() != opened.dev()
-            || after.ino() != opened.ino()
-        {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target identity changed: {}",
-                path.display()
-            )));
-        }
-        Ok(TerminalManifestCheckpoint {
-            dev: opened.dev() as f64,
-            ino: opened.ino() as f64,
+        Err(error) => return Err(error),
+    };
+    if initial.file_type().is_symlink() {
+        return Err(std::io::Error::other(format!(
+            "Cannot watch file: target is a symbolic link: {}",
+            path.display()
+        )));
+    }
+    if !initial.is_file() {
+        return Err(std::io::Error::other(format!(
+            "Cannot watch file: target is not a regular file: {}",
+            path.display()
+        )));
+    }
+    let mut handle = std::fs::File::open(path)?;
+    let opened = handle.metadata()?;
+    let (dev, ino) = target::numbers(&opened);
+    if identity.is_some_and(|expected| expected != (dev, ino)) && target::links(&opened) > 1 {
+        return Err(identity_changed(path));
+    }
+    prove_same_target(path, &handle, &opened)?;
+    let digest = crate::monitor_file_digest::digest_file_handle(&mut handle)?;
+    after_digest();
+    let after = prove_same_target(path, &handle, &opened)?;
+    Ok(FileObservation {
+        checkpoint: TerminalManifestCheckpoint {
+            dev,
+            ino,
             size: opened.len() as f64,
-            mtime_ms: opened.mtime() as f64 * 1000.0 + opened.mtime_nsec() as f64 / 1_000_000.0,
+            mtime_ms: target::mtime_ms(&opened)?,
             digest,
             present: true,
-        })
-    }
-    #[cfg(not(unix))]
+        },
+        writing: cfg!(not(unix))
+            && (after.len() != opened.len() || after.modified()? != opened.modified()?),
+    })
+}
+fn identity_changed(path: &std::path::Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "Cannot watch file: target identity changed: {}",
+        path.display()
+    ))
+}
+/// Fails unless `path` still names the opened regular file; returns what it looks like now.
+fn prove_same_target(
+    path: &std::path::Path,
+    handle: &std::fs::File,
+    opened: &std::fs::Metadata,
+) -> std::io::Result<std::fs::Metadata> {
+    let current = std::fs::symlink_metadata(path)?;
+    if !opened.is_file()
+        || current.file_type().is_symlink()
+        || !target::is_same(path, handle, opened, &current)?
     {
-        let absent = || TerminalManifestCheckpoint {
-            dev: 0.0,
-            ino: 0.0,
-            size: 0.0,
-            mtime_ms: 0.0,
-            digest: String::new(),
-            present: false,
-        };
-        let initial = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(absent()),
-            Err(error) => return Err(error),
-        };
-        if initial.file_type().is_symlink() {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target is a symbolic link: {}",
-                path.display()
-            )));
-        }
-        if !initial.is_file() {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target is not a regular file: {}",
-                path.display()
-            )));
-        }
-        let mut handle = std::fs::File::open(path)?;
-        let opened = handle.metadata()?;
-        let modified = opened
+        return Err(identity_changed(path));
+    }
+    Ok(current)
+}
+#[cfg(unix)]
+mod target {
+    use std::fs::{File, Metadata};
+    use std::os::unix::fs::MetadataExt;
+    use std::{io, path::Path};
+
+    pub fn numbers(metadata: &Metadata) -> (f64, f64) {
+        (metadata.dev() as f64, metadata.ino() as f64)
+    }
+    pub fn links(metadata: &Metadata) -> u64 {
+        metadata.nlink()
+    }
+    pub fn mtime_ms(metadata: &Metadata) -> io::Result<f64> {
+        Ok(metadata.mtime() as f64 * 1000.0 + metadata.mtime_nsec() as f64 / 1_000_000.0)
+    }
+    /// Compares metadata only: opening the path again could block if it became a pipe.
+    pub fn is_same(
+        _path: &Path,
+        _handle: &File,
+        opened: &Metadata,
+        current: &Metadata,
+    ) -> io::Result<bool> {
+        Ok(current.dev() == opened.dev() && current.ino() == opened.ino())
+    }
+}
+#[cfg(not(unix))]
+mod target {
+    use maho_core::session_file_identity::{capture_file_identity, same_file};
+    use std::fs::{File, Metadata};
+    use std::{io, path::Path};
+
+    /// Always 0, so a saved identity never differs and changes surface through size, mtime and
+    /// digest: the checkpoint's f64 cannot hold a 64-bit file index.
+    pub fn numbers(_metadata: &Metadata) -> (f64, f64) {
+        (0.0, 0.0)
+    }
+    pub fn links(_metadata: &Metadata) -> u64 {
+        1
+    }
+    pub fn mtime_ms(metadata: &Metadata) -> io::Result<f64> {
+        Ok(metadata
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs_f64()
-            * 1000.0;
-        let rebound = std::fs::symlink_metadata(path)?;
-        if !opened.is_file()
-            || rebound.file_type().is_symlink()
-            || rebound.len() != opened.len()
-            || rebound.modified()? != opened.modified()?
-        {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target identity changed: {}",
-                path.display()
-            )));
-        }
-        let digest = crate::monitor_file_digest::digest_file_handle(&mut handle)?;
-        let after = std::fs::symlink_metadata(path)?;
-        if after.file_type().is_symlink()
-            || after.len() != opened.len()
-            || after.modified()? != opened.modified()?
-        {
-            return Err(std::io::Error::other(format!(
-                "Cannot watch file: target identity changed: {}",
-                path.display()
-            )));
-        }
-        let _ = identity;
-        // No portable dev/ino: report 0 so identity never differs and changes surface through size, mtime and digest.
-        Ok(TerminalManifestCheckpoint {
-            dev: 0.0,
-            ino: 0.0,
-            size: opened.len() as f64,
-            mtime_ms: modified,
-            digest,
-            present: true,
-        })
+            * 1000.0)
+    }
+    /// Size and time also change under a writer, so the files behind the two handles are compared.
+    pub fn is_same(
+        path: &Path,
+        handle: &File,
+        _opened: &Metadata,
+        _current: &Metadata,
+    ) -> io::Result<bool> {
+        let reopened = File::open(path)?;
+        Ok(capture_file_identity(handle, &path.to_string_lossy())
+            .is_some_and(|identity| same_file(&reopened, &identity)))
     }
 }
 #[cfg(all(test, unix))]
@@ -390,6 +400,47 @@ mod filesystem_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_append_while_hashing_is_not_an_identity_change() -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        std::fs::write(&path, b"first")?;
+        let observation = checkpoint_with_hook(&path, None, || {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("open for append")
+                .write_all(b" second")
+                .expect("append");
+        })?;
+        assert!(observation.checkpoint.present);
+        assert_eq!(observation.checkpoint.size, 5.0);
+        assert_eq!(observation.writing, cfg!(not(unix)));
+        let settled = file_checkpoint_with_identity(&path, None)?;
+        assert!(!settled.writing);
+        assert_eq!(settled.checkpoint.size, 12.0);
+        Ok(())
+    }
+    /// The replacement has the same size, so only the file's identity can tell.
+    #[test]
+    fn a_replacement_while_hashing_is_an_identity_change() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("log");
+        std::fs::write(&path, b"first")?;
+        let error = checkpoint_with_hook(&path, None, || {
+            let next = dir.path().join("next");
+            std::fs::write(&next, b"other").expect("write the replacement");
+            std::fs::rename(&path, dir.path().join("old")).expect("move the target away");
+            std::fs::rename(&next, &path).expect("move the replacement in");
+        })
+        .expect_err("a replaced target");
+        assert!(
+            error.to_string().contains("target identity changed"),
+            "{error}"
+        );
+        Ok(())
+    }
     #[test]
     fn detached_change_precedence_and_digest_only_modification() {
         let saved = TerminalManifestCheckpoint {
