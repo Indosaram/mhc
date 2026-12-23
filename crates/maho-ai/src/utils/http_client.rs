@@ -107,13 +107,15 @@ mod inner {
 
         const SAFETY_BOUND: Duration = Duration::from_secs(30);
 
-        fn private_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+        /// The name must differ between CAs of one test: a client that trusts another CA of the same name
+        /// reports a bad signature instead of an unknown issuer.
+        fn private_ca(name: &str) -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
             let mut params =
                 rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA parameters");
             params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             params
                 .distinguished_name
-                .push(rcgen::DnType::CommonName, "mhc fixture CA");
+                .push(rcgen::DnType::CommonName, name);
             let key = rcgen::KeyPair::generate().expect("CA key");
             rcgen::CertifiedIssuer::self_signed(params, key).expect("CA certificate")
         }
@@ -176,7 +178,7 @@ mod inner {
             assert_eq!(root_store(Vec::new()).len(), bundled);
             let certs = vec![
                 CertificateDer::from(b"not a certificate".to_vec()),
-                private_ca().der().clone(),
+                private_ca("mhc server CA").der().clone(),
             ];
             assert_eq!(root_store(certs).len(), bundled + 1);
         }
@@ -193,7 +195,7 @@ mod inner {
 
         #[tokio::test]
         async fn a_private_ca_in_the_store_is_trusted_over_http2() {
-            let ca = private_ca();
+            let ca = private_ca("mhc server CA");
             let trusted = vec![ca.der().clone()];
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -212,8 +214,8 @@ mod inner {
                 .await
                 .expect("loopback listener");
             let address = listener.local_addr().expect("loopback address");
-            let server = tokio::spawn(serve_one(listener, private_ca()));
-            let error = get(address, vec![private_ca().der().clone()])
+            let server = tokio::spawn(serve_one(listener, private_ca("mhc server CA")));
+            let error = get(address, vec![private_ca("mhc other CA").der().clone()])
                 .await
                 .expect_err("untrusted request");
             assert!(error.is_connect(), "{error:?}");
