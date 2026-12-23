@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use senpi_desktop_safety::{Chord, FakeClock, StopPathError, StopPathListener, Supervisor};
 
-use super::global_shortcuts::Control;
+use super::global_shortcuts::{Control, UNASSIGNED};
 use super::{GlobalShortcutsListener, STOP_SHORTCUT_ID, UNAVAILABLE};
 use crate::test_support::fake_eis::EisConfig;
 use crate::test_support::fake_portal::{fake_bus, FakeBus, Mode, Reply, Shot};
@@ -124,6 +124,29 @@ fn a_denied_binding_leaves_the_global_path_down_with_the_portal_reason() {
     assert_eq!(reason, Some(UNAVAILABLE));
     assert_eq!(UNAVAILABLE, "portal-global-shortcuts-unavailable");
     assert!(!listener.is_live() && !supervisor.status().global_live);
+}
+
+#[test]
+fn a_binding_without_a_key_leaves_the_global_path_down() {
+    for reply in [Reply::GrantWithoutKey, Reply::GrantNothing] {
+        let _env = env_lock();
+        let bus = portal(reply);
+        let supervisor = supervisor();
+        let mut listener = GlobalShortcutsListener::new();
+
+        let started = start(&mut listener, &supervisor);
+
+        assert_eq!(bus.state.recorded().bound.len(), 1, "{reply:?}");
+        assert_eq!(
+            started.as_ref().map_err(StopPathError::reason).err(),
+            Some(UNASSIGNED),
+            "{reply:?}"
+        );
+        assert!(
+            !listener.is_live() && !supervisor.status().global_live,
+            "{reply:?}"
+        );
+    }
 }
 
 #[test]

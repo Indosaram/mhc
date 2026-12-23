@@ -26,8 +26,9 @@ use senpi_desktop_core::types::DesktopDisplay;
 use tokio::runtime::Runtime;
 
 use super::layout::{monitor_size, EisRegion};
-use screencast::Cast;
+use screencast::{Cast, MonitorStream};
 pub(super) use selection::select_capture;
+use stream::GrabError;
 pub use window::crop_window;
 
 pub const DISPLAY_PREFIX: &str = "wayland-screencast-";
@@ -83,31 +84,53 @@ impl ScreenCast {
             })?;
             self.cast = Some(cast);
         }
-        match self.cast.as_ref().map(|cast| grab_all(pipewire, cast)) {
+        let grabbed = self.cast.as_ref().map(|cast| {
+            grab_all(&cast.monitors, |monitor| {
+                let fd = cast
+                    .remote()
+                    .map_err(|error| GrabError::Connect(format!("PipeWire remote fd: {error}")))?;
+                stream::grab_frame(pipewire, monitor.node, fd)
+            })
+        });
+        match grabbed {
             Some(Ok(frames)) => Ok(composite(&frames, eis)),
-            Some(Err(message)) => {
-                // A failed grab usually means the cast ended; the next capture starts a new one.
-                self.cast = None;
-                Err(CastError::Failed(message))
+            Some(Err(error)) => {
+                if !keeps_cast(&error) {
+                    self.cast = None;
+                }
+                Err(CastError::Failed(error.to_string()))
             }
             None => Err(CastError::Failed("ScreenCast session missing".to_owned())),
         }
     }
 }
 
+/// One frame per monitor. A monitor that sends none in time is asked once more
+/// on the same cast, so `Timeout` comes back only for two in a row.
 fn grab_all(
-    pipewire: &'static lib::PipeWire,
-    cast: &Cast,
-) -> Result<Vec<(screencast::MonitorStream, RgbaImage)>, String> {
-    cast.monitors
+    monitors: &[MonitorStream],
+    mut grab: impl FnMut(&MonitorStream) -> Result<RgbaImage, GrabError>,
+) -> Result<Vec<(MonitorStream, RgbaImage)>, GrabError> {
+    monitors
         .iter()
         .map(|monitor| {
-            let fd = cast
-                .remote()
-                .map_err(|error| format!("PipeWire remote fd: {error}"))?;
-            stream::grab_frame(pipewire, monitor.node, fd).map(|image| (*monitor, image))
+            let grabbed = match grab(monitor) {
+                Err(GrabError::Timeout) => grab(monitor),
+                grabbed => grabbed,
+            };
+            grabbed.map(|image| (*monitor, image))
         })
         .collect()
+}
+
+/// Whether the cast outlives a failure of [`grab_all`]. Dropping it makes the
+/// next capture ask the user to share the screen again, so only a cast that is
+/// dead, or silent twice in a row, is dropped.
+const fn keeps_cast(error: &GrabError) -> bool {
+    match error {
+        GrabError::Format(_) => true,
+        GrabError::Timeout | GrabError::Stream(_) | GrabError::Connect(_) => false,
+    }
 }
 
 /// Monitors sit at their logical positions; pixels scale by frame / logical
@@ -116,7 +139,7 @@ fn grab_all(
 /// libei region at its position, else unknown (the pixel size stands in so
 /// the image can still be shown).
 fn logical_size(
-    monitor: &screencast::MonitorStream,
+    monitor: &MonitorStream,
     image: &RgbaImage,
     eis: Option<&[EisRegion]>,
 ) -> ((u32, u32), Geometry) {
@@ -135,10 +158,11 @@ fn logical_size(
     }
 }
 
-fn composite(
-    frames: &[(screencast::MonitorStream, RgbaImage)],
-    eis: Option<&[EisRegion]>,
-) -> Composite {
+/// Displays keep the compositor's global logical coordinates, which pointer
+/// input and AT-SPI windows use; only their pixel offsets start at the
+/// composite's corner. All offsets use the largest scale of any monitor: with
+/// each monitor's own, a 1x tile right of a 2x one would land inside it.
+fn composite(frames: &[(MonitorStream, RgbaImage)], eis: Option<&[EisRegion]>) -> Composite {
     let mut geometry = Geometry::Reported;
     let min_x = frames
         .iter()
@@ -150,34 +174,49 @@ fn composite(
         .map(|(monitor, _)| monitor.position.1)
         .min()
         .unwrap_or(0);
+    let sizes: Vec<((u32, u32), Geometry)> = frames
+        .iter()
+        .map(|(monitor, image)| logical_size(monitor, image, eis))
+        .collect();
+    let layout_scale = frames
+        .iter()
+        .zip(&sizes)
+        .flat_map(|((_, image), &((logical_w, logical_h), _))| {
+            [
+                f64::from(image.width()) / f64::from(logical_w),
+                f64::from(image.height()) / f64::from(logical_h),
+            ]
+        })
+        .fold(0.0, f64::max);
     let displays: Vec<DesktopDisplay> = frames
         .iter()
+        .zip(sizes)
         .enumerate()
-        .map(|(index, (monitor, image))| {
-            let ((logical_w, logical_h), source) = logical_size(monitor, image, eis);
-            geometry = match (geometry, source) {
-                (Geometry::Unknown, _) | (_, Geometry::Unknown) => Geometry::Unknown,
-                (Geometry::FromEis, _) | (_, Geometry::FromEis) => Geometry::FromEis,
-                (Geometry::Reported, Geometry::Reported) => Geometry::Reported,
-            };
-            let scale = f64::from(image.width()) / f64::from(logical_w);
-            let x = monitor.position.0 - min_x;
-            let y = monitor.position.1 - min_y;
-            DesktopDisplay {
-                id: format!("{DISPLAY_PREFIX}{index}"),
-                name: format!("Wayland monitor {index}"),
-                x,
-                y,
-                width: logical_w,
-                height: logical_h,
-                scale,
-                pixel_x: scaled(x, scale),
-                pixel_y: scaled(y, scale),
-                pixel_width: image.width(),
-                pixel_height: image.height(),
-                is_primary: index == 0,
-            }
-        })
+        .map(
+            |(index, ((monitor, image), ((logical_w, logical_h), source)))| {
+                geometry = match (geometry, source) {
+                    (Geometry::Unknown, _) | (_, Geometry::Unknown) => Geometry::Unknown,
+                    (Geometry::FromEis, _) | (_, Geometry::FromEis) => Geometry::FromEis,
+                    (Geometry::Reported, Geometry::Reported) => Geometry::Reported,
+                };
+                let scale = f64::from(image.width()) / f64::from(logical_w);
+                let (x, y) = monitor.position;
+                DesktopDisplay {
+                    id: format!("{DISPLAY_PREFIX}{index}"),
+                    name: format!("Wayland monitor {index}"),
+                    x,
+                    y,
+                    width: logical_w,
+                    height: logical_h,
+                    scale,
+                    pixel_x: scaled(x.saturating_sub(min_x), layout_scale),
+                    pixel_y: scaled(y.saturating_sub(min_y), layout_scale),
+                    pixel_width: image.width(),
+                    pixel_height: image.height(),
+                    is_primary: index == 0,
+                }
+            },
+        )
         .collect();
     let width = displays
         .iter()

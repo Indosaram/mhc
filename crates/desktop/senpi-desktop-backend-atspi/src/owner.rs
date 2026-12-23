@@ -123,8 +123,15 @@ fn geometry_winner<'w>(
     }
 }
 
+/// Whether a top-level frame at (`x`, `y`) most likely did not report where it
+/// is: a toolkit that does not know answers the origin (GTK4, and most others
+/// on Wayland).
+pub const fn origin_unreported(x: i32, y: i32) -> bool {
+    x == 0 && y == 0
+}
+
 /// Extents that locate a frame on screen: non-empty and not collapsed to
-/// the origin, where GTK4 on X11 reports every frame (cua refuses them too).
-fn trusted(extents: Extents) -> bool {
-    extents.width > 0 && extents.height > 0 && (extents.x, extents.y) != (0, 0)
+/// the origin (cua refuses them too).
+const fn trusted(extents: Extents) -> bool {
+    extents.width > 0 && extents.height > 0 && !origin_unreported(extents.x, extents.y)
 }

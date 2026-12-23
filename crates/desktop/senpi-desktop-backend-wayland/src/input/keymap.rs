@@ -50,6 +50,24 @@ pub fn char_stroke(layout: Option<&KeyboardLayout>, character: char) -> CoreResu
     )))
 }
 
+/// The strokes of a whole text, or a refusal of all of it when the layout
+/// lacks one character: half a text is worse than none, and libei cannot
+/// install a keymap that has the character.
+pub fn text_strokes(layout: Option<&KeyboardLayout>, text: &str) -> CoreResult<Vec<KeyStroke>> {
+    text.chars()
+        .map(|character| {
+            char_stroke(layout, character).map_err(|error| {
+                DesktopError::input_failed(format!(
+                    "the active keyboard layout cannot type {character:?}; nothing was typed. Use \
+                     ax_set_value on the field, or clipboard_write followed by the paste shortcut \
+                     ({})",
+                    error.message
+                ))
+            })
+        })
+        .collect()
+}
+
 /// The stroke for one chord key: characters through the keymap, named keys
 /// through the fixed evdev table.
 pub fn key_stroke(layout: Option<&KeyboardLayout>, key: KeyName) -> CoreResult<KeyStroke> {
@@ -164,6 +182,7 @@ fn evdev_char(character: char) -> Option<(u32, bool)> {
 mod tests {
     use super::*;
 
+    const FR: &str = include_str!("../../testdata/fr.xkb");
     const US_FR: &str = include_str!("../../testdata/us-fr.xkb");
 
     #[test]
@@ -184,6 +203,30 @@ mod tests {
             error.map(|error| error.message),
             Some("libei cannot type character 'é' in active XKB group 0".to_owned())
         );
+    }
+
+    #[test]
+    fn a_text_with_one_missing_character_is_refused_whole_with_a_way_out() {
+        let layout = KeyboardLayout::compile(FR).expect("French fixture must compile");
+        assert_eq!(
+            text_strokes(Some(&layout), "aé").map(|strokes| strokes.len()),
+            Ok(2)
+        );
+
+        let error = text_strokes(Some(&layout), "a\u{D55C}").expect_err("no Hangul on fr");
+
+        assert_eq!(
+            error.code,
+            senpi_desktop_core::error::ErrorCode::InputFailed
+        );
+        for part in [
+            "cannot type '\u{D55C}'",
+            "nothing was typed",
+            "ax_set_value",
+            "clipboard_write",
+        ] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
     }
 
     #[test]

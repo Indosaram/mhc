@@ -1,12 +1,13 @@
 //! In-memory `AtSpiBus`: a registry of numbered nodes (0 is the null ref),
 //! with a log of every mutating call so tests assert what reached the bus.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use atspi::{Interface, InterfaceSet, Role, State, StateSet};
 use senpi_desktop_core::ax::AxHandle;
 
-use crate::bus::{AtSpiBus, BusResult, Extents, ScreenPoint};
+use crate::bus::{AtSpiBus, BusError, BusResult, CallBudget, Extents, ScreenPoint};
 
 #[derive(Debug, Clone)]
 pub(crate) struct FakeNode {
@@ -68,6 +69,15 @@ pub(crate) struct FakeBus {
     pub(crate) pids: HashMap<u64, u32>,
     pub(crate) registry_down: bool,
     pub(crate) calls: Vec<String>,
+    /// Nodes whose application never answers.
+    pub(crate) hung: HashSet<u64>,
+    /// The budget each unanswered call waited out, in order.
+    pub(crate) waited: RefCell<Vec<CallBudget>>,
+    pub(crate) budget: CallBudget,
+}
+
+fn failed(message: &str) -> BusError {
+    BusError::Failed(message.to_string())
 }
 
 impl FakeBus {
@@ -83,18 +93,26 @@ impl FakeBus {
     }
 
     fn get(&self, node: u64) -> BusResult<&FakeNode> {
+        if self.hung.contains(&node) {
+            self.waited.borrow_mut().push(self.budget);
+            return Err(BusError::NoReply(format!("AT-SPI: object {node} hangs")));
+        }
         self.nodes
             .get(&node)
-            .ok_or_else(|| format!("AT-SPI: object {node} is gone"))
+            .ok_or_else(|| failed(&format!("AT-SPI: object {node} is gone")))
     }
 }
 
 impl AtSpiBus for FakeBus {
     type Node = u64;
 
+    fn set_call_budget(&mut self, budget: CallBudget) {
+        self.budget = budget;
+    }
+
     fn applications(&mut self) -> BusResult<Vec<u64>> {
         if self.registry_down {
-            return Err("AT-SPI applications: registry is not answering".to_string());
+            return Err(failed("AT-SPI applications: registry is not answering"));
         }
         Ok(self.applications.clone())
     }
@@ -127,14 +145,14 @@ impl AtSpiBus for FakeBus {
         self.get(*node)?
             .role_name
             .clone()
-            .ok_or_else(|| "no role name".to_string())
+            .ok_or_else(|| failed("no role name"))
     }
 
     fn localized_role_name(&mut self, node: &u64) -> BusResult<String> {
         self.get(*node)?
             .localized_role_name
             .clone()
-            .ok_or_else(|| "no localized role name".to_string())
+            .ok_or_else(|| failed("no localized role name"))
     }
 
     fn state(&mut self, node: &u64) -> BusResult<StateSet> {
@@ -154,7 +172,7 @@ impl AtSpiBus for FakeBus {
     }
 
     fn child_count(&mut self, node: &u64) -> BusResult<i32> {
-        i32::try_from(self.get(*node)?.children.len()).map_err(|err| err.to_string())
+        i32::try_from(self.get(*node)?.children.len()).map_err(|err| failed(&err.to_string()))
     }
 
     fn parent(&mut self, node: &u64) -> BusResult<u64> {
@@ -164,7 +182,7 @@ impl AtSpiBus for FakeBus {
     fn extents(&mut self, node: &u64) -> BusResult<Extents> {
         self.get(*node)?
             .extents
-            .ok_or_else(|| "no Component".to_string())
+            .ok_or_else(|| failed("no Component"))
     }
 
     fn contains(&mut self, node: &u64, point: ScreenPoint) -> BusResult<bool> {
@@ -193,7 +211,7 @@ impl AtSpiBus for FakeBus {
     }
 
     fn text(&mut self, node: &u64, max_chars: i32) -> BusResult<String> {
-        let limit = usize::try_from(max_chars).map_err(|err| err.to_string())?;
+        let limit = usize::try_from(max_chars).map_err(|err| failed(&err.to_string()))?;
         Ok(self.get(*node)?.text.chars().take(limit).collect())
     }
 

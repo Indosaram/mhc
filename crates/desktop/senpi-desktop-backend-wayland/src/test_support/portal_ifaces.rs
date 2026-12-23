@@ -101,7 +101,11 @@ impl RemoteDesktopPortal {
     fn present(&self) -> fdo::Result<()> {
         match self.reply() {
             Reply::Absent => Err(absent("org.freedesktop.portal.RemoteDesktop")),
-            Reply::Grant | Reply::Deny => Ok(()),
+            Reply::Grant
+            | Reply::GrantWhenApproved
+            | Reply::GrantWithoutKey
+            | Reply::GrantNothing
+            | Reply::Deny => Ok(()),
         }
     }
 }
@@ -150,9 +154,19 @@ impl RemoteDesktopPortal {
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<OwnedObjectPath> {
         self.present()?;
-        let answer = match self.reply() {
-            Reply::Grant => (0, HashMap::from([("devices", Value::from(3_u32))])),
-            Reply::Deny | Reply::Absent => (1, HashMap::new()),
+        let reply = self.reply();
+        self.0.recorded().dialogs += 1;
+        if reply == Reply::GrantWhenApproved {
+            self.0.dialog_open.notify_one();
+            self.0.approved.notified().await;
+        }
+        let answer = match reply {
+            Reply::Grant | Reply::GrantWhenApproved => {
+                (0, HashMap::from([("devices", Value::from(3_u32))]))
+            }
+            Reply::GrantWithoutKey | Reply::GrantNothing | Reply::Deny | Reply::Absent => {
+                (1, HashMap::new())
+            }
         };
         respond(connection, &header, &options, answer).await
     }
@@ -186,7 +200,11 @@ impl GlobalShortcutsPortal {
     fn present(&self) -> fdo::Result<()> {
         match self.reply() {
             Reply::Absent => Err(absent("org.freedesktop.portal.GlobalShortcuts")),
-            Reply::Grant | Reply::Deny => Ok(()),
+            Reply::Grant
+            | Reply::GrantWhenApproved
+            | Reply::GrantWithoutKey
+            | Reply::GrantNothing
+            | Reply::Deny => Ok(()),
         }
     }
 }
@@ -223,6 +241,7 @@ impl GlobalShortcutsPortal {
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<OwnedObjectPath> {
         self.present()?;
+        let reply = self.reply();
         let mut bound = Vec::new();
         for (id, info) in &shortcuts {
             let trigger = info
@@ -230,18 +249,23 @@ impl GlobalShortcutsPortal {
                 .and_then(|value| value.downcast_ref::<&str>().ok())
                 .map(str::to_owned);
             self.0.recorded().bound.push((id.clone(), trigger.clone()));
+            let assigned = trigger.filter(|_| reply != Reply::GrantWithoutKey);
             let info = HashMap::from([
                 ("description", Value::from("stop")),
                 (
                     "trigger_description",
-                    Value::from(trigger.unwrap_or_default()),
+                    Value::from(assigned.unwrap_or_default()),
                 ),
             ]);
-            bound.push((id.clone(), info));
+            if reply != Reply::GrantNothing {
+                bound.push((id.clone(), info));
+            }
         }
-        let answer = match self.reply() {
-            Reply::Grant => (0, HashMap::from([("shortcuts", Value::from(bound))])),
-            Reply::Deny | Reply::Absent => (1, HashMap::new()),
+        let answer = match reply {
+            Reply::Grant | Reply::GrantWithoutKey | Reply::GrantNothing => {
+                (0, HashMap::from([("shortcuts", Value::from(bound))]))
+            }
+            Reply::GrantWhenApproved | Reply::Deny | Reply::Absent => (1, HashMap::new()),
         };
         respond(connection, &header, &options, answer).await
     }

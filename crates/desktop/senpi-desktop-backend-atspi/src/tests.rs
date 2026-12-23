@@ -1,12 +1,12 @@
 //! Unit tests over the in-memory proxy shim (`FakeBus`): every decision the
 //! backend takes above the D-Bus round trips, without an accessibility bus.
 
-use atspi::Role;
+use atspi::{Role, State};
 use senpi_desktop_core::ax::{snapshot, AxBackend, AxBounds, AxHandle, AxRegistry};
 use senpi_desktop_core::error::ErrorCode;
 use senpi_desktop_core::types::{AxSnapshotOptions, DesktopWindow};
 
-use crate::bus::Extents;
+use crate::bus::{CallBudget, Extents};
 use crate::fake::{editor, node, FakeBus, FakeNode, EDITOR_RECT};
 use crate::{AtSpiAx, AxPermission};
 
@@ -202,6 +202,84 @@ fn element_at_asks_the_frame_containing_the_rounded_point() {
     assert_eq!(found.downcast_native::<u64>(), Some(&12));
     assert_eq!(ax.bus.calls, ["hit 10 @41,50"]);
     assert!(ax.element_at(5000.0, 5000.0).unwrap().is_none());
+}
+
+/// The editor (frame 10, holding 12 at the point) and, over it, a dialog of a
+/// later application (frame 20, holding 21) with `states`.
+fn covered_editor(states: &[State]) -> FakeBus {
+    let mut bus = editor();
+    bus.nodes.get_mut(&10).expect("the editor's frame").hit = Some(12);
+    bus.add(2, 0, FakeNode::new(Role::Application, "dialogs"));
+    let mut dialog = FakeNode::frame("Open", EDITOR_RECT);
+    dialog.hit = Some(21);
+    for &state in states {
+        dialog.state.insert(state);
+    }
+    bus.add(20, 2, dialog);
+    bus.add(21, 20, FakeNode::new(Role::Button, "Open"));
+    bus
+}
+
+#[test]
+fn element_at_prefers_the_active_then_the_focused_frame_over_registry_order() {
+    let hit = |bus: FakeBus| {
+        let mut ax = AtSpiAx::with_bus(bus);
+        let found = ax.element_at(40.0, 50.0).unwrap().unwrap();
+        found.downcast_native::<u64>().copied()
+    };
+    assert_eq!(hit(covered_editor(&[State::Active])), Some(21));
+    assert_eq!(hit(covered_editor(&[State::Focused])), Some(21));
+    assert_eq!(hit(covered_editor(&[])), Some(12));
+
+    let mut both = covered_editor(&[State::Focused]);
+    both.nodes.get_mut(&10).unwrap().state.insert(State::Active);
+    assert_eq!(hit(both), Some(12), "active wins over focused");
+}
+
+/// A hung application (id 2, frame 20) registered before the editor.
+fn beside_a_hung_app() -> AtSpiAx<FakeBus> {
+    let mut bus = editor();
+    bus.nodes.get_mut(&10).expect("the editor's frame").hit = Some(12);
+    bus.add(2, 0, FakeNode::new(Role::Application, "hung"));
+    bus.add(20, 2, FakeNode::frame("Hung", EDITOR_RECT));
+    bus.applications.reverse();
+    bus.hung.extend([2, 20]);
+    AtSpiAx::with_bus(bus)
+}
+
+#[test]
+fn a_hung_app_is_asked_once_per_scan_and_the_others_are_still_found() {
+    let one_short_wait = [CallBudget::Scan];
+
+    let mut ax = beside_a_hung_app();
+    let windows = ax.windows().unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].app, "gedit");
+    assert_eq!(*ax.bus.waited.borrow(), one_short_wait);
+
+    let mut ax = beside_a_hung_app();
+    let hit = ax.element_at(40.0, 50.0).unwrap().unwrap();
+    assert_eq!(hit.downcast_native::<u64>(), Some(&12));
+    assert_eq!(*ax.bus.waited.borrow(), one_short_wait);
+
+    let mut ax = beside_a_hung_app();
+    let focused = ax.focused_element().unwrap().unwrap();
+    assert_eq!(focused.downcast_native::<u64>(), Some(&12));
+    assert_eq!(*ax.bus.waited.borrow(), one_short_wait);
+}
+
+#[test]
+fn a_call_on_one_element_after_a_scan_has_the_full_budget_again() {
+    let mut ax = beside_a_hung_app();
+    ax.windows().unwrap();
+
+    let refused = ax.focus(&node(20)).unwrap_err();
+
+    assert_eq!(refused.code, ErrorCode::AxFailed);
+    assert_eq!(
+        *ax.bus.waited.borrow(),
+        [CallBudget::Scan, CallBudget::Direct]
+    );
 }
 
 #[test]

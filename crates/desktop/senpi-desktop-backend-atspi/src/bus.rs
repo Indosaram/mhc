@@ -2,10 +2,46 @@
 //! `LiveBus` answers over D-Bus; the unit tests answer from an in-memory tree,
 //! so every decision above this seam runs without an accessibility bus.
 
+use std::fmt;
+
 use atspi::{InterfaceSet, Role, StateSet};
 
 /// A failed round trip, already worded for an `AxFailed` message.
-pub type BusResult<T> = Result<T, String>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusError {
+    /// The application did not answer within the call budget.
+    NoReply(String),
+    Failed(String),
+}
+
+impl fmt::Display for BusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoReply(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<BusError> for String {
+    fn from(error: BusError) -> Self {
+        match error {
+            BusError::NoReply(message) | BusError::Failed(message) => message,
+        }
+    }
+}
+
+pub type BusResult<T> = Result<T, BusError>;
+
+/// How long one round trip may take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallBudget {
+    /// A call on the element a request names.
+    #[default]
+    Direct,
+    /// A call of a scan over every application, where one that hangs must not
+    /// hold up the others.
+    Scan,
+}
 
 /// Component extents in global screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +62,9 @@ pub struct ScreenPoint {
 pub trait AtSpiBus {
     /// One accessible object as the bus addresses it.
     type Node: Clone + 'static;
+
+    /// Bounds every later round trip by `budget`.
+    fn set_call_budget(&mut self, budget: CallBudget);
 
     /// The registry root's children: one node per registered application.
     fn applications(&mut self) -> BusResult<Vec<Self::Node>>;

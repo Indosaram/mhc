@@ -9,6 +9,10 @@ use crate::budget::{plan_screenshot, Budget, Delivery};
 use crate::request::Response;
 use crate::worker::Worker;
 
+/// Wayland offers no picture of a single window, so its backend crops the
+/// screen's.
+const CUT_FROM_SCREEN: &str = "cut from the screen; windows on top of it are visible";
+
 impl Worker {
     pub(crate) fn capture(&mut self, params: &CaptureParams) -> CoreResult<Response> {
         let target = Target::parse(&params.target);
@@ -24,7 +28,7 @@ impl Worker {
         let (image, mut geometry) = self.backend()?.capture(&target, budget.caps())?;
         let screenshot = plan_screenshot(image, &mut geometry, &budget)?;
         let frame_id = self.frames.record(&target, geometry);
-        self.refresh_capabilities();
+        let capabilities = self.refresh_capabilities();
         let scale = screenshot.scale();
         let mode = screenshot.delivery.mode();
         let (data, mime_type, artifact_path, note) = match screenshot.delivery {
@@ -33,6 +37,13 @@ impl Worker {
                 (Some(base64(&jpeg)), "image/jpeg", None, Some(note))
             }
             Delivery::ArtifactOnly { path, note } => (None, "image/png", Some(path), Some(note)),
+        };
+        let cut_from_screen =
+            matches!(target, Target::Window(_)) && capabilities.backend == "wayland";
+        let note = match (note, cut_from_screen) {
+            (Some(note), true) => Some(format!("{note}; {CUT_FROM_SCREEN}")),
+            (None, true) => Some(CUT_FROM_SCREEN.to_owned()),
+            (note, false) => note,
         };
         Ok(Response::Capture(CaptureResult {
             mode,
@@ -76,7 +87,32 @@ fn sextet(group: u32, shift: u32) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::base64;
+    use senpi_desktop_core::protocol_params::CaptureParams;
+    use serde_json::json;
+
+    use super::{base64, CUT_FROM_SCREEN};
+    use crate::request::{Op, Response};
+    use crate::test_support::harness;
+
+    #[test]
+    fn only_a_wayland_window_capture_says_it_was_cut_from_the_screen() {
+        for (backend, target, expected) in [
+            ("wayland", "101", Some(CUT_FROM_SCREEN)),
+            ("wayland", "desktop", None),
+            ("x11", "101", None),
+        ] {
+            let mut harness = harness(&json!({"capabilities": {"backend": backend}}));
+            let params = CaptureParams {
+                target: target.to_owned(),
+                caps: None,
+            };
+            let note = match harness.process(Op::Capture(params)) {
+                Ok(Response::Capture(capture)) => capture.note,
+                other => panic!("capture of {target} failed: {other:?}"),
+            };
+            assert_eq!(note.as_deref(), expected, "{backend} {target}");
+        }
+    }
 
     #[test]
     fn base64_matches_the_rfc_4648_vectors() {
