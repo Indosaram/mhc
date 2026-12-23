@@ -8,6 +8,8 @@
 # Runs, in order, on the checkout as it stands (staged, unstaged and untracked files included):
 #   cargo fmt --all --check
 #   cargo clippy --workspace --all-targets -- -D warnings
+#   cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu -- -D warnings
+#       (prints "windows-clippy: skipped" instead when that rustup target or mingw gcc is missing)
 #   cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown -- -D warnings
 #       (prints "wasm32-clippy: skipped" instead when that rustup target is not installed)
 #   cargo nextest run --workspace   (unless --fast)
@@ -76,7 +78,16 @@ run_step() {
 
 run_step "fmt" cargo fmt --all --check
 run_step "clippy" cargo clippy --workspace --all-targets --message-format short -- -D warnings
-if rustup target list --installed 2>/dev/null | grep -qx 'wasm32-unknown-unknown'; then
+# Captured once: piping rustup into `grep -q` can fail under pipefail when grep exits first.
+rustup_targets=$(rustup target list --installed 2>/dev/null || true)
+if ! grep -qx 'x86_64-pc-windows-gnu' <<<"$rustup_targets"; then
+  echo "windows-clippy: skipped (rustup target add x86_64-pc-windows-gnu)"
+elif ! command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+  echo "windows-clippy: skipped (x86_64-w64-mingw32-gcc not found; install mingw-w64)"
+else
+  run_step "windows-clippy" cargo clippy --workspace --all-targets --locked --target x86_64-pc-windows-gnu --message-format short -- -D warnings
+fi
+if grep -qx 'wasm32-unknown-unknown' <<<"$rustup_targets"; then
   run_step "wasm32-clippy" cargo clippy -p mhc-fx-wasm --target wasm32-unknown-unknown --message-format short -- -D warnings
 else
   echo "wasm32-clippy: skipped (rustup target add wasm32-unknown-unknown)"
