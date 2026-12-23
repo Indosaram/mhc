@@ -1192,8 +1192,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     let temp = path.with_extension(format!("tmp-{}", crate::random_ids::random_id()));
     std::fs::write(&temp, bytes)
-        .and_then(|()| std::fs::rename(&temp, path))
-        .map_err(|error| format!("{}: {error}", path.display()))
+        .and_then(|()| maho_support::rename_over(&temp, path))
+        .map_err(|error| {
+            let _ignored = std::fs::remove_file(&temp);
+            format!("{}: {error}", path.display())
+        })
 }
 
 /// Restore files to the bytes they had (or their absence).
@@ -1409,6 +1412,19 @@ mod tests {
         ] {
             assert!(!is_content_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn an_atomic_write_that_fails_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("state.json");
+        write_atomic(&path, b"one").expect("written");
+        write_atomic(&path, b"two").expect("replaced");
+        assert_eq!(std::fs::read(&path).expect("content"), b"two");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        write_atomic(&folder, b"x").expect_err("a folder is in the way");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 2);
     }
 
     #[test]

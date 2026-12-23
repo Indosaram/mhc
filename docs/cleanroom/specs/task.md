@@ -19,7 +19,8 @@ to a normal mhc run, and lets a background child outlive the parent process.
 - Root: `task.state_dir` when set (relative to the session cwd), else
   `<agent dir>/tasks/<parent session id>` (session id characters outside `[A-Za-z0-9_-]` become `_`).
 - Per task `<id>`: `<id>.json` (record), `<id>.md` (final answer of the last run),
-  `<id>.log` (stderr of the last run), `<id>.prompt.md` (agent prompt + category `prompt_append`).
+  `<id>.log` (stderr of the last run), `<id>.prompt.md` (agent prompt + category `prompt_append`),
+  `<id>.input.md` (user message of the last run).
 - `sessions/`: the children's session files (`--session-dir`).
 - Record fields: id, agent, description (first line of the task, ≤120 chars), status
   (`queued|running|completed|failed|cancelled|interrupted`), model, thinking, model_source,
@@ -27,26 +28,28 @@ to a normal mhc run, and lets a background child outlive the parent process.
   runs, started/finished timestamps (ms), changed_files, hook_notes, tools, exclude_tools, isolated.
 - Writes are atomic (temp file + rename).
 - An active record (`queued`/`running`) not owned by a run in this process, whose pid is absent or
-  dead, is reported as `interrupted` (its owner process ended). It can be resumed.
+  dead, or names a later process (its start token differs), is reported as `interrupted` (its owner process ended). It can be resumed.
 
 ## 3. Child command
 
 `<current exe> -p --mode text --session-dir <root>/sessions --session-id <session id> --name <id>
 [--model <provider/id>] [--thinking <level>] [--append-system-prompt <root>/<id>.prompt.md]
-[--tools a,b] [--exclude-tools x,y] [--permission-preset <preset>] [--permission <rules>] -- <prompt>`
+[--tools a,b] [--exclude-tools x,y] [--permission-preset <preset>] [--permission <rules>]`
 
 - `--permission-preset` and `--permission` carry the spawning session's own values of those flags
   (CLI, launch profile or a later `set_permission_preset`), read when each run starts, so a
   child never runs with more access than its parent. The child has no UI, so a call its preset
   would ask about is denied.
-- cwd = the task cwd (or the isolated workspace's cwd); stdin = null; stdout → `<id>.md`;
+- cwd = the task cwd (or the isolated workspace's cwd); stdin = `<id>.input.md`, which holds the prompt; stdout → `<id>.md`;
   stderr → `<id>.log`; environment inherited plus `MHC_TASK_DEPTH=<parent depth + 1>` and
   `MHC_TASK_ID=<id>`. The child is not killed when the parent process exits.
 - First run prompt: `# Context\n<context>\n\n# Task\n<task>` when a shared context is given, else
   the task text. A resume reuses the same session id with the follow-up text (default: "Continue
   the task where you stopped and finish it. Reply with the final result.").
 - Exit 0 → `completed`; other exit or spawn failure → `failed` (with the error); cancellation →
-  `cancelled` (the child is killed).
+  `cancelled`: on Unix the child gets a terminate signal, on Windows its whole process tree is ended;
+  a child still running after 5 s is killed. Until it ended the record stays active with the activity
+  `stopping`.
 
 ## 4. Depth
 
