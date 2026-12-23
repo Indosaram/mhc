@@ -178,7 +178,10 @@ async fn write_record(
                 } else {
                     None
                 }
-            } else if tokio::fs::rename(&temp, path).await.is_ok() {
+            } else if crate::session_file_replace::rename_over_async(&temp, path)
+                .await
+                .is_ok()
+            {
                 Some(record)
             } else {
                 None

@@ -1,6 +1,7 @@
 //! Process probes backed by the live host process, for a session that runs scheduled-prompt passes
-//! itself (the CLI's `NativeProbes` lives in the CLI crate; this one serves builtin extensions).
+//! itself and for the CLI's `schedule` command.
 use super::{Result, ScheduleError, runner_lease::*, store::RunnerIdentity};
+use maho_support::process_probe::{ProcessProbe, probe};
 use std::sync::Arc;
 
 pub type NowFn = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -60,76 +61,108 @@ impl ProcessProbes for NativeProbes {
         let boot = self.boot;
         tokio::task::spawn_blocking(move || read_process_start_ms(pid, boot))
             .await
-            .map_err(|error| ScheduleError::Invalid(error.to_string()))?
+            .map_err(|error| ScheduleError::Invalid(error.to_string()))
+    }
+    fn boot_id(&self) -> Option<String> {
+        crate::kernel_process_identity::linux_boot_id()
     }
 }
 impl crate::session_holder_records::SessionHolderProbes for NativeProbes {}
-pub(crate) fn read_process_start_ms(pid: u32, boot: u64) -> Result<Option<u64>> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let ticks = stat
-            .rsplit_once(") ")
-            .and_then(|(_, fields)| fields.split_whitespace().nth(19))
-            .and_then(|value| value.parse::<u64>().ok());
-        let hz = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
-            .map_err(|error| ScheduleError::Invalid(error.to_string()))?
-            .and_then(|hz| u64::try_from(hz).ok())
-            .filter(|hz| *hz > 0)
-            .ok_or_else(|| ScheduleError::Invalid("cannot read clock ticks".into()))?;
-        Ok(ticks.map(|ticks| boot + ticks * 1000 / hz))
+/// When `pid` started, in milliseconds since the Unix epoch; `None` when the system does not say. On
+/// Linux it is counted from `boot`, so it fits the boot instant the caller compares with.
+pub(crate) fn read_process_start_ms(pid: u32, boot: u64) -> Option<u64> {
+    started_at_ms(probe(pid), boot)
+}
+
+#[cfg(target_os = "linux")]
+fn started_at_ms(probed: ProcessProbe, boot: u64) -> Option<u64> {
+    let ProcessProbe::Alive {
+        start: Some(ticks), ..
+    } = probed
+    else {
+        return None;
+    };
+    let per_second = nix::unistd::sysconf(nix::unistd::SysconfVar::CLK_TCK)
+        .ok()
+        .flatten()
+        .and_then(|per_second| u64::try_from(per_second).ok())?;
+    let since_boot = ticks
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1000)?
+        .checked_div(per_second)?;
+    boot.checked_add(since_boot)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn started_at_ms(probed: ProcessProbe, _boot: u64) -> Option<u64> {
+    match probed {
+        ProcessProbe::Alive { started_ms, .. } => started_ms,
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = boot;
-        let run = |program: &str, args: &[&str]| -> Option<String> {
-            let output = std::process::Command::new(program)
-                .args(args)
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .output()
-                .ok()?;
-            output
-                .status
-                .success()
-                .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-        };
-        let Some(text) = run("ps", &["-o", "lstart=", "-p", &pid.to_string()]) else {
-            return Ok(None);
-        };
-        Ok(run("date", &["-j", "-f", "%a %b %e %T %Y", &text, "+%s"])
-            .and_then(|seconds| seconds.parse::<u64>().ok())
-            .map(|seconds| seconds * 1000))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probes() -> NativeProbes {
+        NativeProbes::new(Arc::new(|| 0)).expect("own identity")
     }
-    #[cfg(windows)]
-    {
-        let _ = boot;
-        let script = format!(
-            "[DateTimeOffset](Get-Process -Id {pid} -ErrorAction Stop).StartTime | ForEach-Object {{$_.ToUnixTimeMilliseconds()}}"
+
+    #[test]
+    fn the_own_process_is_alive_with_the_start_its_records_hold() {
+        let probes = probes();
+        let own = probes.own_identity();
+        assert!(probes.pid_alive(own.pid).expect("alive"));
+        let read = read_process_start_ms(own.pid, probes.boot_at_ms()).expect("start");
+        assert!(
+            same_process_start(own.process_started_at_ms, read),
+            "{} and {read}",
+            own.process_started_at_ms
         );
-        let output = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()?;
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
-            .flatten())
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        let _ = (pid, boot);
-        Ok(None)
+
+    #[tokio::test]
+    async fn an_exited_and_waited_child_is_dead_and_has_no_start() {
+        // This test program, listing its tests: a child that ends by itself on every system.
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .arg("--list")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("child");
+        assert!(child.wait().expect("exit").success());
+        let probes = probes();
+        assert!(!probes.pid_alive(child.id()).expect("dead"));
+        assert_eq!(
+            probes.process_start_ms(child.id()).await.expect("start"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_probe_without_an_answer_tells_no_start() {
+        for probed in [
+            ProcessProbe::Unknown,
+            ProcessProbe::Dead,
+            ProcessProbe::Alive {
+                start: None,
+                started_ms: None,
+            },
+        ] {
+            assert_eq!(started_at_ms(probed.clone(), 1_000), None, "{probed:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_start_is_counted_from_the_given_boot() {
+        let probed = || ProcessProbe::Alive {
+            start: Some("0".into()),
+            started_ms: Some(77),
+        };
+        assert_eq!(started_at_ms(probed(), 5_000), Some(5_000));
+        assert_eq!(started_at_ms(probed(), 9_000), Some(9_000));
     }
 }

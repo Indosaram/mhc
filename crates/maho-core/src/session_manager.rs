@@ -26,6 +26,7 @@ pub type ReplayEntryVisitor<'v> = dyn FnMut(&Value, &dyn Fn(&Value) -> Value) + 
 const SESSION_READ_BUFFER_SIZE: usize = 1024 * 1024;
 const SESSION_HEADER_READ_BUFFER_SIZE: usize = 4096;
 const MAX_SESSION_HEADER_SCAN_BYTES: usize = 1024 * 1024;
+use crate::session_discovery::CwdFilter;
 use crate::session_resident_store::LOST_RESIDENT_TEXT;
 
 #[derive(Debug, Clone, Default)]
@@ -692,17 +693,41 @@ pub fn get_default_session_dir_path(cwd: &str, agent_dir: &str) -> String {
     let options = PathInputOptions::default();
     let resolved_cwd = resolve_path(cwd, cwd, &options);
     let resolved_agent_dir = resolve_path(agent_dir, agent_dir, &options);
-    let safe_path = format!(
-        "--{}--",
-        resolved_cwd
-            .trim_start_matches(['/', '\\'])
-            .replace(['/', '\\', ':'], "-")
-    );
     Path::new(&resolved_agent_dir)
         .join("sessions")
-        .join(safe_path)
+        .join(session_dir_name(&resolved_cwd))
         .to_string_lossy()
         .into_owned()
+}
+
+/// Most file systems take 255 bytes for one name.
+const MAX_SESSION_DIR_NAME_BYTES: usize = 200;
+
+/// senpi's folder name for a cwd. senpi cannot create a name over the file system's limit; mhc shortens
+/// an over-long one and tells such cwds apart by a hash.
+fn session_dir_name(resolved_cwd: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let folded = resolved_cwd
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    let name = format!("--{folded}--");
+    if name.len() <= MAX_SESSION_DIR_NAME_BYTES {
+        return name;
+    }
+    let digest = hex::encode(Sha256::digest(resolved_cwd.as_bytes()));
+    let hash = &digest[..16];
+    let room = MAX_SESSION_DIR_NAME_BYTES - "---".len() - hash.len() - "--".len();
+    let prefix = &folded[..folded.floor_char_boundary(room)];
+    format!("--{prefix}-{hash}--")
+}
+
+/// Which sessions in `dir` belong to `cwd`, given that `dir` is its session folder.
+pub fn session_dir_cwd_filter(cwd: &str, dir: &str) -> CwdFilter {
+    if dir == get_default_session_dir_path(cwd, &get_agent_dir()) {
+        CwdFilter::own_dir(cwd)
+    } else {
+        CwdFilter::shared_dir(cwd)
+    }
 }
 
 pub fn get_default_session_dir(cwd: &str) -> String {
@@ -711,8 +736,19 @@ pub fn get_default_session_dir(cwd: &str) -> String {
 
 pub fn get_default_session_dir_with(cwd: &str, agent_dir: &str) -> String {
     let session_dir = get_default_session_dir_path(cwd, agent_dir);
-    let _ = std::fs::create_dir_all(&session_dir);
+    create_session_dir(&session_dir);
     session_dir
+}
+
+/// A folder that cannot be created is reported here, with its path and the reason: later reads and
+/// writes only find it missing.
+fn create_session_dir(dir: &str) {
+    static REPORTED: std::sync::Once = std::sync::Once::new();
+    if let Err(error) = std::fs::create_dir_all(dir) {
+        let message = format!("cannot create session directory {dir}: {error}");
+        crate::hidden_stdout_log::append_debug_note(&message);
+        REPORTED.call_once(|| eprintln!("{message}"));
+    }
 }
 
 pub fn load_entries_from_file(file_path: &str) -> Vec<Value> {
@@ -855,9 +891,9 @@ fn header_candidate(line: &str) -> Option<Option<Value>> {
     Some(Some(entry))
 }
 
-pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<String> {
+pub fn find_most_recent_session(session_dir: &str, cwd: Option<&CwdFilter>) -> Option<String> {
     let resolved_session_dir = normalize_path(session_dir, &PathInputOptions::default());
-    let resolved_cwd = cwd.map(|cwd| resolve_path(cwd, cwd, &PathInputOptions::default()));
+    let filter = cwd.map(CwdFilter::matcher);
     let entries = std::fs::read_dir(&resolved_session_dir).ok()?;
     let mut candidates: Vec<(std::time::SystemTime, String)> = Vec::new();
     for entry in entries.flatten() {
@@ -877,13 +913,9 @@ pub fn find_most_recent_session(session_dir: &str, cwd: Option<&str>) -> Option<
         let Some(Some(header)) = header_candidate_file(&path_string) else {
             continue;
         };
-        if let Some(resolved_cwd) = &resolved_cwd {
-            let header_cwd = header.get("cwd").and_then(Value::as_str);
-            let matches = header_cwd
-                .filter(|cwd| !cwd.is_empty())
-                .map(|cwd| resolve_path(cwd, cwd, &PathInputOptions::default()) == *resolved_cwd)
-                .unwrap_or(false);
-            if !matches {
+        if let Some(filter) = &filter {
+            let recorded = header.get("cwd").and_then(Value::as_str);
+            if !filter.accepts(recorded.unwrap_or_default()) {
                 continue;
             }
         }
@@ -1287,7 +1319,7 @@ impl SessionManager {
             history_reductions: crate::session_history_reduce::HistoryReductions::new(),
         };
         if persist && !manager.session_dir.is_empty() {
-            let _ = std::fs::create_dir_all(&manager.session_dir);
+            create_session_dir(&manager.session_dir);
         }
         if persist {
             crate::session_write_reservation::register_session_writer(&manager.writer_owner());
@@ -1543,7 +1575,9 @@ impl SessionManager {
         let dir = session_dir
             .map(|session_dir| normalize_path(session_dir, &PathInputOptions::default()))
             .unwrap_or_else(|| get_default_session_dir(&resolved_target_cwd));
-        let _ = std::fs::create_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            format!("Cannot fork: cannot create session directory {dir}: {error}")
+        })?;
         if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
             assert_valid_session_id(id);
         }
@@ -1674,8 +1708,9 @@ impl SessionManager {
         Ok(manager)
     }
 
-    /// senpi `continueRecent`: the cwd filter applies only to a custom session dir, and a resumed
-    /// session keeps the launch cwd; set_session_file settles its final line like every append-open path (senpi#4295).
+    /// senpi `continueRecent`: only a session of `cwd` is continued (senpi filters a custom session dir
+    /// only; mhc also the default one, which another cwd can share). A resumed session keeps the launch cwd;
+    /// set_session_file settles its final line like every append-open path (senpi#4295).
     pub fn continue_recent(cwd: &str, session_dir: Option<&str>) -> Result<Self, String> {
         match Self::recent_session_file(cwd, session_dir) {
             Some(path) => Self::continue_recent_file(cwd, session_dir, &path),
@@ -1711,9 +1746,7 @@ impl SessionManager {
             Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
             None => get_default_session_dir(cwd),
         };
-        let filter_cwd =
-            session_dir.is_some() && dir != get_default_session_dir_path(cwd, &get_agent_dir());
-        find_most_recent_session(&dir, filter_cwd.then_some(cwd))
+        find_most_recent_session(&dir, Some(&session_dir_cwd_filter(cwd, &dir)))
     }
 
     pub fn in_memory(
@@ -4825,9 +4858,9 @@ impl SessionManager {
 }
 
 impl SessionManager {
-    /// senpi `SessionManager.list(cwd, sessionDir)`: one project's sessions, newest first. A custom
-    /// session dir that is not this cwd's default dir is filtered to sessions started in `cwd`;
-    /// published partial rows are filtered the same way.
+    /// senpi `SessionManager.list(cwd, sessionDir)`: one project's sessions, newest first,
+    /// filtered to sessions started in `cwd`; published partial rows are filtered the same way.
+    /// Registered shared stores are added unless a custom session dir is given.
     pub fn list(
         cwd: &str,
         session_dir: Option<&str>,
@@ -4837,14 +4870,10 @@ impl SessionManager {
         let dir = session_dir
             .map(|dir| normalize_path(dir, &options))
             .unwrap_or_else(|| get_default_session_dir(cwd));
-        let filter_cwd =
-            session_dir.is_some() && dir != get_default_session_dir_path(cwd, &get_agent_dir());
-        let resolved_cwd = resolve_path(cwd, cwd, &options);
-        let include = |session: &crate::session_discovery::SessionInfo| {
-            !filter_cwd
-                || (!session.cwd.is_empty()
-                    && resolve_path(&session.cwd, &session.cwd, &options) == resolved_cwd)
-        };
+        let filter = session_dir_cwd_filter(cwd, &dir);
+        let own_cwd = filter.matcher();
+        let include =
+            |session: &crate::session_discovery::SessionInfo| own_cwd.accepts(&session.cwd);
         let mut forward =
             |loaded: usize,
              total: usize,
@@ -4862,14 +4891,14 @@ impl SessionManager {
                 .into_iter()
                 .filter(|session| include(session))
                 .collect();
-        if !filter_cwd {
+        if filter.is_own_dir() {
             let listed: std::collections::HashSet<String> = sessions
                 .iter()
                 .flat_map(|s| [s.path.clone(), s.id.clone()])
                 .collect();
             let shared = crate::shared_session_stores::list_shared_store_sessions(None, |s| {
                 !s.cwd.is_empty()
-                    && resolve_path(&s.cwd, &s.cwd, &options) == resolved_cwd
+                    && own_cwd.accepts(&s.cwd)
                     && !listed.contains(&s.path)
                     && !listed.contains(&s.id)
             });
@@ -7270,6 +7299,88 @@ mod tests {
         );
     }
 
+    fn saved_session(cwd: &str, dir: &str) -> String {
+        let mut manager = SessionManager::create(cwd, Some(dir), None);
+        manager.append_message(json!({ "role": "user", "content": "hi", "timestamp": 1 }));
+        manager.append_message(json!({ "role": "assistant", "content": [{"type": "text", "text": "hello"}], "stopReason": "stop", "timestamp": 2 }));
+        manager.session_file().expect("session file").to_owned()
+    }
+
+    #[test]
+    fn two_cwds_that_share_a_folder_name_each_see_only_their_own_sessions() {
+        let agent = tempfile::tempdir().expect("tempdir");
+        let agent = agent.path().to_string_lossy().into_owned();
+        let (dashed, nested) = ("/a/b-c", "/a/b/c");
+        let dir = get_default_session_dir_with(dashed, &agent);
+        assert_eq!(dir, get_default_session_dir_with(nested, &agent));
+        let ours = saved_session(dashed, &dir);
+        let recent = |cwd: &str| find_most_recent_session(&dir, Some(&CwdFilter::own_dir(cwd)));
+        assert_eq!(recent(nested), None);
+        let theirs = saved_session(nested, &dir);
+        assert_eq!(recent(dashed), Some(ours.clone()));
+        assert_eq!(recent(nested), Some(theirs.clone()));
+        for (cwd, path) in [(dashed, ours), (nested, theirs)] {
+            let listed = SessionManager::list(cwd, Some(&dir), None);
+            assert_eq!(
+                listed.into_iter().map(|row| row.path).collect::<Vec<_>>(),
+                [path]
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_folder_of_a_cwd_is_filtered_as_its_own() {
+        let own = get_default_session_dir_path("/a/b-c", &get_agent_dir());
+        assert_eq!(
+            session_dir_cwd_filter("/a/b-c", &own),
+            CwdFilter::own_dir("/a/b-c")
+        );
+        assert_eq!(
+            session_dir_cwd_filter("/a/b-c", "/elsewhere"),
+            CwdFilter::shared_dir("/a/b-c")
+        );
+    }
+
+    #[test]
+    fn a_session_with_a_very_long_cwd_is_saved_and_opens_again() {
+        let agent = tempfile::tempdir().expect("tempdir");
+        let agent = agent.path().to_string_lossy().into_owned();
+        let mut dirs = Vec::new();
+        for cwd in [
+            format!("/work/{}", "x".repeat(300)),
+            format!("/work/{}y", "x".repeat(300)),
+            // Two bytes per letter, at both offsets, so one cut falls inside a letter.
+            format!("/work/{}", "é".repeat(150)),
+            format!("/works/{}", "é".repeat(150)),
+        ] {
+            let dir = get_default_session_dir_with(&cwd, &agent);
+            let name = Path::new(&dir).file_name().expect("name").len();
+            assert!((190..=MAX_SESSION_DIR_NAME_BYTES).contains(&name), "{name}");
+            assert!(Path::new(&dir).is_dir(), "{dir}");
+            let saved = saved_session(&cwd, &dir);
+            let found = find_most_recent_session(&dir, Some(&CwdFilter::own_dir(&cwd)));
+            assert_eq!(found.as_deref(), Some(saved.as_str()));
+            let opened = SessionManager::open(&saved, Some(&dir), None, None).expect("open");
+            assert_eq!(opened.get_entry_count(), 2);
+            dirs.push(dir);
+        }
+        dirs.sort();
+        dirs.dedup();
+        assert_eq!(dirs.len(), 4, "each cwd has its own folder");
+    }
+
+    #[test]
+    fn a_folder_name_is_shortened_only_above_the_limit() {
+        let at_limit = format!("/{}", "x".repeat(MAX_SESSION_DIR_NAME_BYTES - 4));
+        assert_eq!(
+            session_dir_name(&at_limit),
+            format!("--{}--", &at_limit[1..])
+        );
+        let above = session_dir_name(&format!("{at_limit}x"));
+        assert_eq!(above.len(), MAX_SESSION_DIR_NAME_BYTES);
+        assert!(!above.contains(&at_limit[1..]));
+    }
+
     #[test]
     fn find_most_recent_session_filters_by_cwd_and_picks_the_newest() {
         use std::time::{Duration, SystemTime};
@@ -7300,7 +7411,7 @@ mod tests {
         write_at(&newer, "new", &dir, Duration::from_secs(20));
         write_at(&other, "other", "/somewhere/else", Duration::from_secs(30));
         assert_eq!(
-            find_most_recent_session(&dir, Some(&dir)).as_deref(),
+            find_most_recent_session(&dir, Some(&CwdFilter::shared_dir(&dir))).as_deref(),
             Some(newer.to_string_lossy().as_ref())
         );
         assert_eq!(
@@ -7308,7 +7419,8 @@ mod tests {
             Some(other.to_string_lossy().as_ref())
         );
         assert_eq!(
-            find_most_recent_session(&dir, Some("/somewhere/else")).as_deref(),
+            find_most_recent_session(&dir, Some(&CwdFilter::shared_dir("/somewhere/else")))
+                .as_deref(),
             Some(other.to_string_lossy().as_ref())
         );
     }

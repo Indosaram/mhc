@@ -8,7 +8,7 @@ mod schedule_watch;
 use maho_core::schedule::{
     Result, occurrences::cancel_scheduled_job, runner_lease::*, store::*, types::iso_time,
 };
-use schedule_watch::{NativeProbes, RunOptions, run_passes, write_line};
+use schedule_watch::{RunOptions, native_probes, run_passes, write_line};
 use std::{io::Write, path::Path};
 
 fn usage() -> String {
@@ -191,7 +191,7 @@ pub async fn run_schedule_command(args: &[String]) -> std::result::Result<i32, S
     let dir = schedule_dir(Path::new(&maho_core::config::get_agent_dir()));
     let result: Result<i32> = async {
         match command {
-            Command::List(json) => list(&dir, json, &NativeProbes::new().await?).await,
+            Command::List(json) => list(&dir, json, &native_probes()?).await,
             Command::Cancel(id) => {
                 let Some(result) = cancel_scheduled_job(&dir, &id, None)? else {
                     writeln!(std::io::stderr().lock(), "No scheduled prompt {id}.")?;
@@ -202,7 +202,7 @@ pub async fn run_schedule_command(args: &[String]) -> std::result::Result<i32, S
                 Ok(0)
             },
             Command::Run(options) => {
-                let native = NativeProbes::new().await?;
+                let native = native_probes()?;
                 let probes = maho_rpc::session_held::HostGenerationProbes::from_process_env(&native);
                 run_passes(&dir, options, &probes).await
             }

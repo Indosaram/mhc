@@ -338,7 +338,7 @@ where
         }
         return Err(error);
     }
-    tokio::fs::rename(&temp_path, target).await?;
+    crate::session_file_replace::rename_over_async(&temp_path, target).await?;
     if target != source {
         match tokio::fs::remove_file(source).await {
             Ok(()) => {}
@@ -459,9 +459,11 @@ where
 {
     let source = tokio::fs::canonicalize(source_path)
         .await
+        .map(crate::paths::strip_verbatim_prefix)
         .unwrap_or_else(|_| source_path.to_path_buf());
     let cwd = tokio::fs::canonicalize(target_cwd)
         .await
+        .map(crate::paths::strip_verbatim_prefix)
         .unwrap_or_else(|_| target_cwd.to_path_buf());
     let default_dir = crate::session_manager::get_default_session_dir(&cwd.to_string_lossy());
     let target_dir = session_dir
@@ -786,6 +788,39 @@ mod tests {
         ) -> bool {
             self.ended
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_rebound_session_holds_no_verbatim_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_file = dir.path().join("s.jsonl");
+        std::fs::write(
+            &session_file,
+            "{\"type\":\"session\",\"id\":\"s1\",\"cwd\":\"/old\"}\n",
+        )
+        .expect("write");
+        let target_cwd = dir.path().join("new");
+        std::fs::create_dir_all(&target_cwd).expect("target cwd");
+        let moved = rebind_session_file(
+            &session_file,
+            &target_cwd,
+            Some(&dir.path().join("sessions")),
+            None,
+            &Probes {
+                ended: false,
+                boot_at_ms: 0,
+            },
+        )
+        .await
+        .expect("rebind");
+        assert!(!moved.to_string_lossy().starts_with(r"\\?\"), "{moved:?}");
+        let text = std::fs::read_to_string(&moved).expect("read");
+        let header: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("header")).expect("json");
+        let cwd = header["cwd"].as_str().expect("cwd");
+        assert!(!cwd.starts_with(r"\\?\"), "{cwd}");
+        assert!(cwd.ends_with("new"), "{cwd}");
     }
 
     #[tokio::test]

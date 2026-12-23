@@ -209,7 +209,7 @@ pub async fn write_hatch_marker(path: &Path, written: HatchMarker) -> std::io::R
         file.write_all(&payload).await?;
         file.sync_all().await?;
         drop(file);
-        tokio::fs::rename(&temp, &marker_path).await
+        crate::session_file_replace::rename_over_async(&temp, &marker_path).await
     }
     .await;
     if let Err(err) = write_res {

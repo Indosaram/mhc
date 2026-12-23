@@ -31,29 +31,25 @@ pub async fn read_kernel_process_identity(pid: u32) -> Option<KernelProcessIdent
     None
 }
 
-async fn read_linux_boot_id() -> Option<String> {
-    let raw = tokio::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .await
-        .ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+/// The id Linux gave the running boot; `None` on other systems. Read once: it cannot change while we run.
+pub(crate) fn linux_boot_id() -> Option<String> {
+    LINUX_BOOT_ID
+        .get_or_init(|| {
+            if !cfg!(target_os = "linux") {
+                return None;
+            }
+            let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .clone()
 }
 
 async fn linux_identity(pid: u32) -> Option<KernelProcessIdentity> {
     let stat = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
         .await
         .ok()?;
-    let boot_id = if let Some(cached) = LINUX_BOOT_ID.get() {
-        cached.clone()
-    } else {
-        let read = read_linux_boot_id().await;
-        let _ = LINUX_BOOT_ID.set(read.clone());
-        read
-    }?;
+    let boot_id = linux_boot_id()?;
     parse_linux_stat(&stat, &boot_id)
 }
 

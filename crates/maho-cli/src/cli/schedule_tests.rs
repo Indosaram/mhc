@@ -205,7 +205,7 @@ async fn native_session_holder_defers_default_delivery_until_manager_disposes() 
         },
         10,
     )?;
-    let probes = NativeProbes::new().await?;
+    let probes = native_probes()?;
     let delivery = ProcessDelivery {
         exec: None,
         executable: std::env::current_exe()?,
@@ -490,7 +490,7 @@ async fn real_exec_hook_receives_json_after_lock_registration() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let output = dir.path().join("event.json");
     let job = create(dir.path(), "a", None)?;
-    let native = NativeProbes::new().await?;
+    let native = native_probes()?;
     let delivery = ProcessDelivery {
         exec: Some(format!("cat > '{}'", output.display())),
         executable: std::env::current_exe()?,

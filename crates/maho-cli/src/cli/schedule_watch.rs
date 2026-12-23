@@ -2,7 +2,9 @@ use super::{
     schedule_delivery::ProcessDelivery,
     schedule_runner::{RunDueOptions, RunDueResult, run_due_jobs},
 };
-use maho_core::schedule::{Result, ScheduleError, runner_lease::*, store::*};
+use maho_core::schedule::{
+    Result, ScheduleError, native_probes::NativeProbes, runner_lease::*, store::*,
+};
 use notify::Watcher;
 use std::{
     collections::HashMap,
@@ -30,179 +32,9 @@ pub fn now_ms() -> u64 {
             u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
         })
 }
-pub struct NativeProbes {
-    owner: RunnerIdentity,
-    boot: u64,
-}
-impl NativeProbes {
-    pub async fn new() -> Result<Self> {
-        let pid = std::process::id();
-        let start = read_process_start_ms(pid).await?.ok_or_else(|| {
-            ScheduleError::Invalid("could not determine runner process start identity".into())
-        })?;
-        let boot = boot_at_ms().await?;
-        Ok(Self {
-            owner: RunnerIdentity {
-                pid,
-                process_started_at_ms: start / 1000 * 1000,
-            },
-            boot,
-        })
-    }
-}
-#[async_trait::async_trait]
-impl ProcessProbes for NativeProbes {
-    fn own_identity(&self) -> RunnerIdentity {
-        self.owner.clone()
-    }
-    fn boot_at_ms(&self) -> u64 {
-        self.boot
-    }
-    fn now(&self) -> u64 {
-        now_ms()
-    }
-    fn pid_alive(&self, pid: u32) -> Result<bool> {
-        is_alive(pid, false)
-    }
-    fn delivery_group_alive(&self, pid: u32) -> Result<bool> {
-        is_alive(pid, cfg!(unix))
-    }
-    async fn process_start_ms(&self, pid: u32) -> Result<Option<u64>> {
-        read_process_start_ms(pid).await
-    }
-}
-impl maho_core::session_holder_records::SessionHolderProbes for NativeProbes {}
-fn is_alive(pid: u32, group: bool) -> Result<bool> {
-    #[cfg(unix)]
-    {
-        use nix::{sys::signal::kill, unistd::Pid};
-        let pid = i32::try_from(pid).map_err(|error| ScheduleError::Invalid(error.to_string()))?;
-        match kill(Pid::from_raw(if group { -pid } else { pid }), None) {
-            Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
-            Err(nix::errno::Errno::ESRCH) => Ok(false),
-            Err(error) => Err(ScheduleError::Invalid(error.to_string())),
-        }
-    }
-    #[cfg(windows)]
-    {
-        let _ = group;
-        Ok(maho_rpc::host_reservations::process_is_live(pid))
-    }
-}
-#[cfg(windows)]
-async fn probe_command(command: &str, args: &[String]) -> Result<Option<String>> {
-    let mut command = tokio::process::Command::new(command);
-    command
-        .args(args)
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(5), command.output())
-        .await
-        .map_err(|error| ScheduleError::Invalid(error.to_string()))??;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    Ok(Some(String::from_utf8_lossy(&output.stdout).trim().into()))
-}
-pub async fn read_process_start_ms(pid: u32) -> Result<Option<u64>> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = match tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await {
-            Ok(stat) => stat,
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound
-                    || error.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let Some((_, fields)) = stat.rsplit_once(") ") else {
-            return Ok(None);
-        };
-        let Some(ticks) = fields
-            .split_whitespace()
-            .nth(19)
-            .and_then(|value| value.parse::<u64>().ok())
-        else {
-            return Ok(None);
-        };
-        Ok(Some(linux_boot_ms().await? + ticks * 10))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // In process via libproc (arg 1 = zombies too, like `ps`): a `ps` spawn fails with EPERM
-        // inside the macOS sandbox. Second precision, matching the holder identity maho-core writes.
-        let Ok(pid) = i32::try_from(pid) else {
-            return Ok(None);
-        };
-        Ok(
-            libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(pid, 1)
-                .ok()
-                .and_then(|info| info.pbi_start_tvsec.checked_mul(1000)),
-        )
-    }
-    #[cfg(windows)]
-    {
-        let script = format!(
-            "[DateTimeOffset](Get-Process -Id {pid} -ErrorAction Stop).StartTime | ForEach-Object {{$_.ToUnixTimeMilliseconds()}}"
-        );
-        Ok(probe_command(
-            "powershell",
-            &[
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                script,
-            ],
-        )
-        .await?
-        .and_then(|text| text.parse().ok()))
-    }
-}
-#[cfg(target_os = "linux")]
-async fn linux_boot_ms() -> Result<u64> {
-    // PERF-DIVERGENCE(senpi): upstream re-reads /proc/stat for every pid probe; boot time is constant while we run, so we read it once and cache it. Same value.
-    static BOOT_MS: tokio::sync::OnceCell<u64> = tokio::sync::OnceCell::const_new();
-    BOOT_MS.get_or_try_init(read_linux_boot_ms).await.copied()
-}
-#[cfg(target_os = "linux")]
-async fn read_linux_boot_ms() -> Result<u64> {
-    let stat = tokio::fs::read_to_string("/proc/stat").await?;
-    stat.lines()
-        .find_map(|line| {
-            line.strip_prefix("btime ")
-                .and_then(|value| value.parse::<u64>().ok())
-        })
-        .map(|seconds| seconds * 1000)
-        .ok_or_else(|| ScheduleError::Invalid("/proc/stat has no boot instant".into()))
-}
-async fn boot_at_ms() -> Result<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        linux_boot_ms().await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        maho_core::schedule::runner_lease::darwin_boot_at_ms().map_err(ScheduleError::Invalid)
-    }
-    #[cfg(windows)]
-    {
-        let script = "[DateTimeOffset](Get-CimInstance Win32_OperatingSystem).LastBootUpTime | ForEach-Object {$_.ToUnixTimeMilliseconds()}";
-        probe_command(
-            "powershell",
-            &[
-                "-NoProfile".into(),
-                "-NonInteractive".into(),
-                "-Command".into(),
-                script.into(),
-            ],
-        )
-        .await?
-        .and_then(|text| text.parse().ok())
-        .ok_or_else(|| ScheduleError::Invalid("cannot read boot instant".into()))
-    }
+/// The process probes of this process, timed by the wall clock.
+pub fn native_probes() -> Result<NativeProbes> {
+    NativeProbes::new(std::sync::Arc::new(now_ms))
 }
 #[derive(Default)]
 struct Reporter {

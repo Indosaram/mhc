@@ -274,7 +274,10 @@ async fn moved_here_session_to_continue_in(
             _ => Some(path),
         },
     )?;
-    match crate::session_manager::find_most_recent_session(own_dir, None) {
+    match crate::session_manager::find_most_recent_session(
+        own_dir,
+        Some(&crate::session_discovery::CwdFilter::own_dir(cwd)),
+    ) {
         Some(own) if mtime_ms(&newest) <= mtime_ms(&own) => None,
         _ => Some(newest),
     }

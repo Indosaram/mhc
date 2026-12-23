@@ -1354,7 +1354,9 @@ pub fn find_local_session_by_exact_id(
     cwd: &str,
     session_dir: Option<&str>,
 ) -> Option<String> {
-    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
+    use maho_core::session_discovery::{
+        CwdFilter, SessionLookupScope, find_session_by_id_in_scopes,
+    };
     let options = maho_core::paths::PathInputOptions::default();
     let scopes = match session_dir {
         Some(dir) => vec![SessionLookupScope {
@@ -1367,7 +1369,7 @@ pub fn find_local_session_by_exact_id(
                 dir: std::path::PathBuf::from(maho_core::session_manager::get_default_session_dir(
                     cwd,
                 )),
-                filter_cwd: None,
+                filter_cwd: Some(CwdFilter::own_dir(cwd)),
                 is_shared: false,
             }];
             scopes.extend(
@@ -1375,7 +1377,7 @@ pub fn find_local_session_by_exact_id(
                     .into_iter()
                     .map(|dir| SessionLookupScope {
                         dir: std::path::PathBuf::from(dir),
-                        filter_cwd: Some(cwd.to_owned()),
+                        filter_cwd: Some(CwdFilter::shared_dir(cwd)),
                         is_shared: true,
                     }),
             );
@@ -1392,7 +1394,9 @@ pub fn resolve_session_path(
     cwd: &str,
     session_dir: Option<&str>,
 ) -> ResolvedSession {
-    use maho_core::session_discovery::{SessionLookupScope, find_session_by_id_in_scopes};
+    use maho_core::session_discovery::{
+        CwdFilter, SessionLookupScope, find_session_by_id_in_scopes,
+    };
     if session_arg.contains('/') || session_arg.contains('\\') || session_arg.ends_with(".jsonl") {
         return ResolvedSession::Path(maho_core::paths::resolve_path(
             session_arg,
@@ -1404,20 +1408,20 @@ pub fn resolve_session_path(
     let local_dir = session_dir
         .map(|dir| maho_core::paths::normalize_path(dir, &options))
         .unwrap_or_else(|| maho_core::session_manager::get_default_session_dir(cwd));
-    let filter_cwd = session_dir.is_some()
-        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
+    let filter = maho_core::session_manager::session_dir_cwd_filter(cwd, &local_dir);
+    let in_own_dir = filter.is_own_dir();
     let mut local_scopes = vec![SessionLookupScope {
         dir: std::path::PathBuf::from(&local_dir),
-        filter_cwd: filter_cwd.then(|| cwd.to_owned()),
+        filter_cwd: Some(filter),
         is_shared: false,
     }];
-    if !filter_cwd {
+    if in_own_dir {
         local_scopes.extend(
             maho_core::shared_session_stores::shared_session_store_dirs(None)
                 .into_iter()
                 .map(|dir| SessionLookupScope {
                     dir: std::path::PathBuf::from(dir),
-                    filter_cwd: Some(cwd.to_owned()),
+                    filter_cwd: Some(CwdFilter::shared_dir(cwd)),
                     is_shared: true,
                 }),
         );
@@ -1669,8 +1673,7 @@ pub fn fork_session(
     {
         return Err(format!("Session already exists with id '{id}'"));
     }
-    let filter_cwd = session_dir.is_some()
-        && local_dir != maho_core::session_manager::get_default_session_dir(cwd);
+    let filter = maho_core::session_manager::session_dir_cwd_filter(cwd, &local_dir);
     let resolved;
     let source_path = if source_path.contains('/')
         || source_path.contains('\\')
@@ -1687,7 +1690,7 @@ pub fn fork_session(
             std::slice::from_ref(&local_dir_path),
             source_path,
             false,
-            filter_cwd.then_some(cwd),
+            Some(&filter),
         )
         .or_else(|| {
             let mut global_dirs = vec![local_dir_path.clone()];

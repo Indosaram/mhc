@@ -105,7 +105,7 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let temp = parent.join(format!(".schedule-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         private_file(&temp)?.write_all(contents.as_bytes())?;
-        fs::rename(&temp, path)?;
+        maho_support::rename_over(&temp, path)?;
         Ok(())
     })();
     if result.is_err() {

@@ -129,6 +129,14 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     }
 }
 
+/// [`rename_over`] for async callers: its retries block, so it runs off the async threads.
+pub(crate) async fn rename_over_async(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (from, to) = (from.to_owned(), to.to_owned());
+    tokio::task::spawn_blocking(move || rename_over(&from, &to))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
 /// Replaces `file_path` with `chunks` atomically. `capture` receives the written descriptor's identity
 /// before it closes (senpi#4272); it is delivered only once the replacement is in place.
 pub fn replace_file_atomically(
@@ -245,6 +253,18 @@ mod tests {
             std::fs::metadata(&real).expect("stat").permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[tokio::test]
+    async fn the_async_rename_replaces_the_target_and_reports_a_missing_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (from, to) = (dir.path().join("new"), dir.path().join("old"));
+        std::fs::write(&from, "new").expect("write");
+        std::fs::write(&to, "old").expect("write");
+        rename_over_async(&from, &to).await.expect("rename");
+        assert_eq!(std::fs::read_to_string(&to).expect("read"), "new");
+        let error = rename_over_async(&from, &to).await.expect_err("no source");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
     }
 
     #[test]
