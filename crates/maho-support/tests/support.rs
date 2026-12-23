@@ -724,6 +724,29 @@ fn replace_file_is_private_from_creation_and_sets_the_final_mode() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn replace_file_saves_when_the_mount_refuses_chmod() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("file");
+    std::fs::write(&target, "old").unwrap();
+    let replace = |kind: io::ErrorKind| {
+        replace_file_with(&target, b"new", Some(0o644), &|step| match step {
+            AtomicStep::SetMode => Err(io::Error::from(kind)),
+            _ => Ok(()),
+        })
+    };
+    // Any other failure still keeps the old file.
+    assert!(replace(io::ErrorKind::NotFound).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    replace(io::ErrorKind::PermissionDenied).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "the file keeps its private creation mode");
+    assert!(temp_leftovers(dir.path()).is_empty());
+}
+
 type Vars = &'static [(&'static str, &'static str)];
 
 #[test]
