@@ -526,11 +526,8 @@ mod tests {
         let (server, store) = server(dir.path());
         let path = "system/human.md";
         let committed = store.committed_text(path).expect("seed");
-        std::fs::write(
-            store.paths.repo.join(path),
-            committed.replace('\n', "\r\n"),
-        )
-        .expect("write");
+        std::fs::write(store.paths.repo.join(path), committed.replace('\n', "\r\n"))
+            .expect("write");
 
         let result = call(
             &server,

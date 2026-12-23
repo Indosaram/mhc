@@ -704,8 +704,7 @@ impl MemoryStore {
                 pinned = false;
             }
         }
-        if pinned
-            && let Ok(bytes) = std::fs::read(&config) {
+        if pinned && let Ok(bytes) = std::fs::read(&config) {
             prepared_repos().insert(self.paths.repo.clone(), bytes);
         }
         Ok(())
@@ -1794,11 +1793,8 @@ mod tests {
             .expect("commit");
         for path in ["notes/a.md", HUMAN] {
             let committed = store.committed_text(path).expect("committed");
-            std::fs::write(
-                store.paths.repo.join(path),
-                committed.replace('\n', "\r\n"),
-            )
-            .expect("write");
+            std::fs::write(store.paths.repo.join(path), committed.replace('\n', "\r\n"))
+                .expect("write");
         }
         let committed = store.committed_text(HUMAN).expect("committed");
         (store, committed)

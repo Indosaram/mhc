@@ -411,10 +411,7 @@ mod tests {
         apply_patch(&store, patch, None).await.expect("apply");
 
         let changed = store
-            .git_ok(
-                &store.paths.repo,
-                &["diff", "--numstat", "HEAD~1", "HEAD"],
-            )
+            .git_ok(&store.paths.repo, &["diff", "--numstat", "HEAD~1", "HEAD"])
             .expect("diff");
         assert_eq!(changed.trim(), "1\t0\tsystem/human.md");
         let on_disk =
