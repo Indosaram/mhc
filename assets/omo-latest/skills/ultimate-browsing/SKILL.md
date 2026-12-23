@@ -118,17 +118,18 @@ When a page needs the user's account — any logged-in page, blocked host or not
 
 ### Cookie login (cross-platform)
 
-`scripts/extract_cookies.py` reads cookies from a local Chromium-family or Firefox-family browser and optionally injects them into the running CDP session. It resolves browser profile paths and decrypts cookie values per-OS (macOS Keychain, Linux libsecret, Windows DPAPI):
+`scripts/extract_cookies.py` reads cookies from a local Chromium-family or Firefox-family browser and optionally injects them into the running CDP session. It resolves browser profile paths and decrypts cookie values per-OS (macOS Keychain, Linux libsecret, Windows DPAPI). It needs Python 3.11+ and `cryptography`, which `uv` supplies below; on Linux add `--with secretstorage` to read the keyring:
 
 ```bash
 # Extract cookies to a file:
-mkdir -p ~/.local/state/omo-cookies
-python3 -B scripts/extract_cookies.py --browser chrome --domain youtube.com --output ~/.local/state/omo-cookies/youtube.cookies.json
+uv run --python 3.12 --with cryptography python -B scripts/extract_cookies.py --browser chrome --domain youtube.com --output "$HOME/.local/state/omo-cookies/youtube.cookies.json"
 # Extract and inject into the running CDP session:
-python3 -B scripts/extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
+uv run --python 3.12 --with cryptography python -B scripts/extract_cookies.py --browser chrome --domain youtube.com --inject --cdp 9242
 ```
 
-Cookie export files are written with owner-only `0600` permissions. Do not place live auth cookies in shared temp directories or commit them to a repo. Cookie injection sends values to CDP over stdin rather than argv. Cookies apply on next navigation — reload after injecting. Google services use fingerprint-bound tokens that may not transfer across browser profiles. Limits in [references/chrome-stealth.md](references/chrome-stealth.md).
+Cookies that cannot be decrypted are skipped and counted, never exported garbled; the script exits 1 when none could be read. On Windows, current Chrome protects most cookies with app-bound encryption, so expect them to be skipped: use Tier 2b with the signed-in browser instead. Firefox cookies are not encrypted and work. If the script says the database cannot be read, close the browser and try again.
+
+On Linux and macOS, cookie export files are written with owner-only `0600` permissions; on Windows the folder's access rules apply. Do not place live auth cookies in shared temp directories or commit them to a repo. Cookie injection sends values to CDP over stdin rather than argv. Cookies apply on next navigation — reload after injecting. Google services use fingerprint-bound tokens that may not transfer across browser profiles. Limits in [references/chrome-stealth.md](references/chrome-stealth.md).
 
 ## Reference docs
 
