@@ -231,7 +231,7 @@ fn page_operations_send_the_expected_cdp_commands() {
 #[test]
 fn tools_drive_the_browser_and_its_viewport() {
     let ran = with_fake(|log, executable| {
-        let mut settings = BrowserExtension::from_env();
+        let mut settings = BrowserExtension::from_env(log.with_file_name("computer-use"));
         settings.launch.executable = Some(executable);
         settings.cdp_url = None;
         let mut session = Session::new(settings, Path::new("/tmp"));
