@@ -297,9 +297,9 @@ fn find_on_windows(name: &str, env: &[(&str, &str)], cwd: &Path) -> Option<PathB
 }
 
 fn dir_with_files(files: &[&str]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("create program fixture directory");
     for file in files {
-        std::fs::write(dir.path().join(file), "fixture").unwrap();
+        std::fs::write(dir.path().join(file), "fixture").expect("write program fixture");
     }
     dir
 }
