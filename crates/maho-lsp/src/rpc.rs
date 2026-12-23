@@ -1,4 +1,5 @@
 //! Content-Length framed JSON-RPC 2.0 over an async byte stream (LSP base protocol).
+use crate::client::{path_to_uri, uri_to_path};
 use crate::types::Diagnostic;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -99,6 +100,24 @@ pub enum RequestError {
     Timeout,
 }
 
+/// The key diagnostics for `uri` are stored under. Servers may encode a file URI differently from
+/// [`path_to_uri`] (`%5Bid%5D.tsx`, `c%3A`), so file URIs are rebuilt from the path they name; on
+/// Windows the drive letter is lowercased too. Other URIs are kept.
+fn diagnostics_key(uri: &str, windows: bool) -> String {
+    const DRIVE: usize = "file:///".len();
+    if !uri.starts_with("file:") {
+        return uri.to_owned();
+    }
+    let mut key = path_to_uri(&uri_to_path(uri));
+    if windows
+        && key.as_bytes().get(DRIVE + 1) == Some(&b':')
+        && let Some(drive) = key.get_mut(DRIVE..=DRIVE)
+    {
+        drive.make_ascii_lowercase();
+    }
+    key
+}
+
 type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcFailure>>>>>;
 
 /// Diagnostics a server published for one URI.
@@ -111,7 +130,7 @@ struct Published {
 }
 
 /// A live JSON-RPC peer. Server-initiated requests get the minimal client answers; published
-/// diagnostics are stored per URI.
+/// diagnostics are stored per document.
 pub struct Connection {
     outgoing: mpsc::UnboundedSender<Vec<u8>>,
     pending: Pending,
@@ -119,6 +138,7 @@ pub struct Connection {
     closed: Arc<AtomicBool>,
     shutdown: Arc<tokio::sync::Notify>,
     closed_signal: Arc<tokio::sync::Notify>,
+    /// By [`diagnostics_key`].
     diagnostics: Arc<Mutex<HashMap<String, Published>>>,
     /// Sequence number of the latest `publishDiagnostics`; bumped after it is stored.
     published: Arc<watch::Sender<u64>>,
@@ -274,7 +294,7 @@ impl Connection {
     /// Last diagnostics the server published for `uri`.
     pub fn stored_diagnostics(&self, uri: &str) -> Vec<Diagnostic> {
         lock(&self.diagnostics)
-            .get(uri)
+            .get(&diagnostics_key(uri, cfg!(windows)))
             .map(|published| published.items.clone())
             .unwrap_or_default()
     }
@@ -294,11 +314,12 @@ impl Connection {
         min_version: i64,
         timeout: Duration,
     ) {
+        let key = diagnostics_key(uri, cfg!(windows));
         // Subscribed before the first check, so a publish between check and park is not missed.
         let mut changes = self.published.subscribe();
         let arrived = async {
             loop {
-                let fresh = lock(&self.diagnostics).get(uri).is_some_and(|published| {
+                let fresh = lock(&self.diagnostics).get(&key).is_some_and(|published| {
                     published.seq > after
                         && published
                             .version
@@ -371,7 +392,7 @@ fn dispatch(
             let version = params.get("version").and_then(Value::as_i64);
             let seq = *published.borrow() + 1;
             lock(diagnostics).insert(
-                uri.to_owned(),
+                diagnostics_key(uri, cfg!(windows)),
                 Published {
                     seq,
                     version,
@@ -474,6 +495,45 @@ mod tests {
         assert_eq!(answer["id"], "s1");
         assert_eq!(answer["result"], json!([{"validate":{"enable":true}}, {}]));
         assert_eq!(connection.stored_diagnostics("file:///a").len(), 1);
+    }
+
+    // M-67: only the encoding and the case of the drive letter are folded.
+    #[test]
+    fn diagnostics_key_folds_encoding_and_drive_letter() {
+        let key = diagnostics_key("file:///C:/App/x.ts", true);
+        assert_eq!(key, "file:///c:/App/x.ts");
+        assert_eq!(diagnostics_key("file:///c%3A/App/x.ts", true), key);
+        assert_ne!(diagnostics_key("file:///c:/app/x.ts", true), key);
+        assert_eq!(
+            diagnostics_key("file:///C:/App/x.ts", false),
+            "file:///C:/App/x.ts"
+        );
+        for other in ["untitled:Untitled-1", "jdt://contents/a%5B.class"] {
+            assert_eq!(diagnostics_key(other, true), other);
+        }
+    }
+
+    // M-67: a server may percent-encode what `path_to_uri` does not.
+    #[tokio::test]
+    async fn given_a_server_that_encodes_brackets_when_waiting_then_its_diagnostics_are_found() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ours = path_to_uri(&dir.path().join("[id].tsx"));
+        let theirs = ours.replace('[', "%5B").replace(']', "%5D");
+        assert_ne!(ours, theirs);
+        let (client_side, mut server_side) = tokio::io::duplex(1 << 16);
+        let (read, write) = tokio::io::split(client_side);
+        let connection = Connection::start(read, write);
+        let publish = json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":theirs,"diagnostics":[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"message":"m","severity":1}]}});
+        write_frame(&mut server_side, publish.to_string().as_bytes())
+            .await
+            .expect("publish");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            connection.wait_for_diagnostics(&ours, 0, 1, Duration::from_secs(600)),
+        )
+        .await
+        .expect("the publish ends the wait");
+        assert_eq!(connection.stored_diagnostics(&ours).len(), 1);
     }
 
     #[tokio::test]

@@ -13,6 +13,7 @@ extension = ["dep:maho-ext-api"]
 
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api", optional = true }
+maho-support = { path = "../maho-support" }
 futures.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -22,6 +23,10 @@ tokio = { workspace = true, features = ["rt", "macros", "process", "io-util", "t
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+# windows_job.rs: the job that holds a server's process tree.
+maho-tool-child = { path = "../maho-tool-child" }
 
 [dev-dependencies]
 tempfile.workspace = true
