@@ -1,6 +1,8 @@
 use maho_support::*;
 use serde_json::json;
+use std::ffi::OsString;
 use std::io;
+use std::path::{Path, PathBuf};
 
 #[test]
 fn jsonc_comments_and_trailing_commas_parse() {
@@ -270,6 +272,249 @@ fn which_safe_rejects_and_finds() {
     for bad in ["", ".", "a/b", "a\\b", "..x", "C:tool"] {
         assert_eq!(which_safe_in(bad, &search), None, "{bad}");
     }
+}
+
+/// [`ProgramSearch`] with Windows rules on any host and an environment of exactly `env`.
+fn with_windows_search<T>(
+    env: &[(&str, &str)],
+    cwd: &Path,
+    run: impl FnOnce(&ProgramSearch<'_>) -> T,
+) -> T {
+    run(&ProgramSearch {
+        env: &|variable: &str| {
+            env.iter()
+                .find(|(name, _)| *name == variable)
+                .map(|(_, value)| OsString::from(value))
+        },
+        cwd,
+        windows: true,
+    })
+}
+
+fn find_on_windows(name: &str, env: &[(&str, &str)], cwd: &Path) -> Option<PathBuf> {
+    with_windows_search(env, cwd, |search| find_program(name, search))
+}
+
+fn dir_with_files(files: &[&str]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for file in files {
+        std::fs::write(dir.path().join(file), "fixture").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn windows_program_prefers_cmd_over_extensionless_script() {
+    let bin = dir_with_files(&["npx", "npx.cmd", "npx.ps1"]);
+    let path = bin.path().to_str().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let expected = bin.path().join("npx.cmd");
+    let env = [("PATH", path)];
+    assert_eq!(
+        find_on_windows("npx", &env, cwd.path()),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        find_on_windows("npx.cmd", &env, cwd.path()),
+        Some(expected.clone())
+    );
+    assert_eq!(
+        with_windows_search(&env, cwd.path(), |search| spawn_program("npx", search)),
+        expected.into_os_string()
+    );
+}
+
+#[test]
+fn windows_program_ignores_ps1_and_extensionless_files() {
+    let bin = dir_with_files(&["npx.ps1", "tool"]);
+    let env = [
+        ("PATH", bin.path().to_str().unwrap()),
+        ("PATHEXT", ".PS1;.CMD"),
+    ];
+    for name in ["npx", "npx.ps1", "tool", ""] {
+        assert_eq!(find_on_windows(name, &env, bin.path()), None, "{name}");
+        assert_eq!(
+            with_windows_search(&env, bin.path(), |search| spawn_program(name, search)),
+            OsString::from(name)
+        );
+    }
+}
+
+#[test]
+fn windows_program_follows_pathext_order_within_each_directory() {
+    let first = dir_with_files(&["tool.cmd", "tool.exe", "tool.js"]);
+    let second = dir_with_files(&["tool.com", "other.exe"]);
+    let path = format!("{};{}", first.path().display(), second.path().display());
+    let cwd = tempfile::tempdir().unwrap();
+    let find = |name: &str, pathext: &str| {
+        find_on_windows(name, &[("PATH", &path), ("PATHEXT", pathext)], cwd.path())
+    };
+    let cmd = Some(first.path().join("tool.cmd"));
+    let exe = Some(first.path().join("tool.exe"));
+    assert_eq!(find("tool", ".CMD;.EXE"), cmd);
+    assert_eq!(find("tool", ".EXE;.CMD"), exe);
+    // .js needs a file association, which starting a process does not use.
+    assert_eq!(find("tool", ".JS;.CMD"), cmd);
+    // Nothing usable in PATHEXT: the default order, and the first directory still wins.
+    assert_eq!(find("tool", ""), exe);
+    assert_eq!(find("other", ""), Some(second.path().join("other.exe")));
+}
+
+#[test]
+fn windows_program_reads_path_and_pathext_in_any_case() {
+    let bin = dir_with_files(&["tool.cmd", "tool.exe"]);
+    let path = bin.path().to_str().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    for (path_name, pathext_name) in [
+        ("Path", "PathExt"),
+        ("path", "pathext"),
+        ("pATh", "PATHext"),
+    ] {
+        assert_eq!(
+            find_on_windows(
+                "tool",
+                &[(path_name, path), (pathext_name, ".CMD;.EXE")],
+                cwd.path()
+            ),
+            Some(bin.path().join("tool.cmd")),
+            "{path_name} {pathext_name}"
+        );
+    }
+}
+
+#[test]
+fn windows_program_accepts_quoted_and_skips_empty_path_entries() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("a;b");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("tool.cmd"), "fixture").unwrap();
+    // Only an empty entry could lead to this file.
+    std::fs::write(root.path().join("planted.cmd"), "fixture").unwrap();
+    let path = format!(";\"\";\"{}\";", bin.display());
+    let env = [("PATH", path.as_str())];
+    assert_eq!(
+        find_on_windows("tool", &env, root.path()),
+        Some(bin.join("tool.cmd"))
+    );
+    assert_eq!(find_on_windows("planted", &env, root.path()), None);
+}
+
+#[test]
+fn windows_program_with_separator_resolves_against_cwd() {
+    let cwd = tempfile::tempdir().unwrap();
+    let bin = cwd.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("tool"), "fixture").unwrap();
+    std::fs::write(bin.join("tool.cmd"), "fixture").unwrap();
+    let expected = Some(bin.join("tool.cmd"));
+    assert_eq!(find_on_windows("./bin/tool", &[], cwd.path()), expected);
+    assert_eq!(find_on_windows("bin/tool.cmd", &[], cwd.path()), expected);
+    let absolute = bin.join("tool");
+    assert_eq!(
+        find_on_windows(absolute.to_str().unwrap(), &[], Path::new("")),
+        expected
+    );
+    assert_eq!(find_on_windows("tool", &[], &bin), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_program_name_is_spawned_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir_with_files(&["tool", "plain", "plain.cmd"]);
+    let tool = bin.path().join("tool");
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let search = ProgramSearch {
+        env: &|variable: &str| (variable == "PATH").then(|| bin.path().into()),
+        cwd: bin.path(),
+        windows: false,
+    };
+    assert_eq!(find_program("tool", &search), Some(tool.clone()));
+    assert_eq!(find_program("./tool", &search), Some(tool));
+    assert_eq!(find_program("plain", &search), None);
+    assert_eq!(spawn_program("tool", &search), OsString::from("tool"));
+    assert_eq!(spawn_program("./tool", &search), OsString::from("./tool"));
+}
+
+/// Started by the wrapper of [`windows_cmd_program_receives_arguments_unchanged`]; without
+/// forwarded arguments it prints nothing of interest.
+#[cfg(windows)]
+#[test]
+fn print_forwarded_arguments() {
+    println!();
+    for argument in std::env::args()
+        .skip_while(|arg| arg != "--nocapture")
+        .skip(1)
+    {
+        println!("argument: {argument}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_cmd_program_receives_arguments_unchanged() {
+    let bin = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bin.path().join("forward.cmd"),
+        format!(
+            "@\"{}\" --exact print_forwarded_arguments --nocapture %*\r\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    let program = with_windows_search(
+        &[("Path", bin.path().to_str().unwrap())],
+        bin.path(),
+        |search| spawn_program("forward", search),
+    );
+    let arguments = ["a b", "100%", "x&y", "\"q\""];
+    let output = std::process::Command::new(program)
+        .args(arguments)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let received: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix("argument: "))
+        .collect();
+    assert_eq!(received, arguments, "{output:?}");
+}
+
+#[test]
+fn dir_link_reaches_the_target_and_its_removal_keeps_the_contents() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("file"), "kept").unwrap();
+    let link = root.path().join("link");
+    // A relative target counts from the directory of the link.
+    for link_target in [target.as_path(), Path::new("target")] {
+        create_dir_link(link_target, &link).unwrap();
+        assert!(is_symlink(&link));
+        let stored = std::fs::read_link(&link).unwrap();
+        assert_eq!(root.path().join(stored), target);
+        assert_eq!(std::fs::read_to_string(link.join("file")).unwrap(), "kept");
+        assert_eq!(
+            create_dir_link(link_target, &link).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        remove_dir_link(&link).unwrap();
+        assert!(!is_symlink(&link));
+        assert_eq!(
+            std::fs::read_to_string(target.join("file")).unwrap(),
+            "kept"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn dir_link_refuses_a_network_target_and_leaves_nothing_behind() {
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    let error = create_dir_link(Path::new(r"\\server\share\folder"), &link).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(!link.exists());
 }
 
 #[test]
