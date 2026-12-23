@@ -3839,6 +3839,31 @@ mod alt_screen_viewport {
     }
 
     #[test]
+    fn accelerates_the_viewport_during_a_fast_wheel_gesture_in_auto_mode() {
+        let mut alt = Alt::new(20, 4);
+        let view = scroll_view(
+            text(&numbered(50)),
+            ScrollViewFollow::None,
+            true,
+            ScrollViewScrollbar::Hidden,
+        );
+        alt.tui.set_layout_root(Some(view.clone()));
+        alt.tui.set_wheel_scroll_auto();
+        alt.start();
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 100, &mut alt.terminal);
+        assert_eq!(view.borrow().scroll_top(), 1);
+        alt.tui
+            .handle_mouse_input("\x1b[<65;1;1M", 120, &mut alt.terminal);
+        // Only a macOS session over SSH pins wheel steps to one line; anywhere else it accelerates.
+        let pinned = cfg!(target_os = "macos")
+            && ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some());
+        assert_eq!(view.borrow().scroll_top(), if pinned { 2 } else { 6 });
+    }
+
+    #[test]
     fn reveals_an_auto_scrollbar_when_the_pointer_enters_its_hidden_track() {
         let mut alt = Alt::new(10, 5);
         let view = ScrollView::new(

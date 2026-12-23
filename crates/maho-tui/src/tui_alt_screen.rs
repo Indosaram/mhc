@@ -1611,7 +1611,7 @@ impl TuiAltScreen {
             return false;
         }
         if let Some(wheel) = parse_wheel_event(data) {
-            let wheel_delta = wheel.direction * self.get_wheel_scroll_lines(wheel.button);
+            let wheel_delta = wheel.direction * self.get_wheel_scroll_lines(wheel.button, now_ms);
             let event = self.create_mouse_event(
                 TuiMouseEventType::Wheel,
                 wheel.button,
@@ -1642,7 +1642,7 @@ impl TuiAltScreen {
                 self.base.handle_terminal_input(data, false);
                 return true;
             }
-            self.route_wheel(wheel);
+            self.route_wheel(wheel, wheel_delta);
             return true;
         }
         let Some(raw) = parse_sgr_mouse_event(data) else {
@@ -1661,9 +1661,12 @@ impl TuiAltScreen {
         self.wheel_scroll_accelerator.lines = None;
     }
 
-    /// senpi's `getWheelScrollLines`: SGR button bit 3 (value 8) is the Alt modifier.
-    fn get_wheel_scroll_lines(&mut self, button: i64) -> i64 {
-        let lines = self.wheel_scroll_accelerator.next(button & 3, self.now_ms);
+    /// senpi's `getWheelScrollLines`: SGR button bit 3 (value 8) is the Alt modifier. Advances the
+    /// accelerator, so call it once per wheel event, with that event's time: `self.now_ms` is the
+    /// last `tick`, which the host runs after input.
+    fn get_wheel_scroll_lines(&mut self, button: i64, now_ms: i64) -> i64 {
+        let now_ms = u64::try_from(now_ms).unwrap_or(0);
+        let lines = self.wheel_scroll_accelerator.next(button & 3, now_ms);
         if (button & 8) != 0 {
             lines * ALT_WHEEL_SCROLL_MULTIPLIER
         } else {
@@ -1812,8 +1815,8 @@ impl TuiAltScreen {
         self.mouse_press_moved = false;
     }
 
-    fn route_wheel(&mut self, wheel: WheelEvent) {
-        let mut remaining = wheel.direction * self.get_wheel_scroll_lines(wheel.button);
+    fn route_wheel(&mut self, wheel: WheelEvent, wheel_delta: i64) {
+        let mut remaining = wheel_delta;
         let scroll_views = self
             .current_layout
             .as_ref()
