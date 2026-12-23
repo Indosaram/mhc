@@ -9,6 +9,7 @@
 //! - [`ComputerSettings`]: the `computer` section of `omo.jsonc`, with its defaults.
 //! - [`EngineClient`]: request/response over the child's stdin/stdout; notifications update the
 //!   stop state.
+//! - [`StopHandle`]: `/computer stop`, which works while an action holds the session.
 //! - [`NativeDesktop`]: the per-session state behind `/computer`, the `native` backend of the
 //!   `computer` tool and the `computer_actions` tool.
 //!
@@ -21,7 +22,7 @@ use maho_ext_api::{AbortSignal, ToolContent, ToolError, ToolPermissionRequest, T
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,8 +66,21 @@ pub const HOST_DESKTOP_OFF: &str =
     "The host desktop needs computer use: ask the user to run /computer on, or start a sandbox.";
 const CLOSE_WHILE_STOPPED: &str = "The user stopped computer input, so the desktop engine session stays open. Only the user can lift the stop (with /computer resume); wait for them.";
 
+const STOPPED_AGAIN: &str = "Computer input was stopped again after this /computer resume, so it stays stopped. Run /computer resume once more to allow it.";
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest wait for one request, whatever the `timeout` or the length of the text to type.
+const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+/// What each character of a `type` action adds to the wait; the engine allows the same.
+const TYPE_TEXT_PER_CHAR: Duration = Duration::from_millis(25);
+/// Wait for the engine to close, and for the stop requests it answers at once.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How much of the end of the engine's standard error is kept for error messages.
+const ERROR_LOG_BYTES: usize = 8 * 1024;
+/// Wait for the rest of an exited engine's standard error (a child of it can keep it open).
+const ERROR_LOG_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most windows an engine lists.
+const WINDOW_LIST_LIMIT: usize = 48;
 /// Matches the engine's `HEARTBEAT_INTERVAL_MS` so `host-relay` stays inside the 2 s freshness window.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 /// JSON-RPC code of the engine's `Suspended` error (`-32000 - ordinal 15`).
@@ -277,6 +291,8 @@ fn not_found_text(tried: &[PathBuf]) -> String {
 pub struct EngineIo {
     pub input: Box<dyn Write + Send>,
     pub output: Box<dyn BufRead + Send>,
+    /// The engine's standard error, quoted when it exits on its own.
+    pub errors: Option<Box<dyn Read + Send>>,
     pub child: Option<Child>,
 }
 
@@ -294,7 +310,7 @@ pub fn spawn_engine(path: &Path) -> Result<EngineIo, String> {
         .arg("--stdio")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("cannot start {}: {error}", path.display()))?;
     let input = child
@@ -308,6 +324,10 @@ pub fn spawn_engine(path: &Path) -> Result<EngineIo, String> {
     Ok(EngineIo {
         input: Box::new(input),
         output: Box::new(BufReader::new(output)),
+        errors: child
+            .stderr
+            .take()
+            .map(|errors| Box::new(errors) as Box<dyn Read + Send>),
         child: Some(child),
     })
 }
@@ -362,10 +382,6 @@ impl EngineError {
         }
     }
 
-    fn gone() -> Self {
-        Self::message("the desktop engine exited")
-    }
-
     fn from_rpc(error: &Value) -> Self {
         Self {
             code: error.get("code").and_then(Value::as_i64),
@@ -384,6 +400,10 @@ impl EngineError {
     fn is_suspended(&self) -> bool {
         self.code == Some(SUSPENDED_CODE) || self.engine_code.as_deref() == Some("Suspended")
     }
+
+    fn is_stop_path_unavailable(&self) -> bool {
+        self.engine_code.as_deref() == Some("StopPathUnavailable")
+    }
 }
 
 type Reply = Result<Value, EngineError>;
@@ -401,10 +421,90 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A JSON-RPC client over one engine's stdio.
-pub struct EngineClient {
+/// The end of what an engine wrote to its standard error.
+#[derive(Default)]
+struct ErrorLog {
+    tail: Vec<u8>,
+    ended: bool,
+}
+
+/// The request half of an engine connection, shared by everything that talks to one engine.
+#[derive(Clone)]
+struct EngineLink {
     input: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     inbox: Arc<Mutex<Inbox>>,
+    errors: Arc<(Mutex<ErrorLog>, Condvar)>,
+}
+
+impl EngineLink {
+    /// Sends one request and waits for its reply.
+    fn call(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+        let (id, receiver) = {
+            let mut inbox = lock(&self.inbox);
+            if inbox.closed {
+                drop(inbox);
+                return Err(self.gone());
+            }
+            inbox.next_id += 1;
+            let id = inbox.next_id;
+            let (sender, receiver) = mpsc::channel();
+            inbox.pending.insert(id, sender);
+            (id, receiver)
+        };
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if let Err(error) = write_line_to(&self.input, &request) {
+            lock(&self.inbox).pending.remove(&id);
+            return Err(EngineError::message(self.with_errors(format!(
+                "cannot write to the desktop engine: {error}"
+            ))));
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(reply) => reply,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                lock(&self.inbox).pending.remove(&id);
+                let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
+                let _ = write_line_to(&self.input, &cancel);
+                Err(EngineError::message(format!(
+                    "{method} timed out after {:.0}s",
+                    timeout.as_secs_f64()
+                )))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.gone()),
+        }
+    }
+
+    fn gone(&self) -> EngineError {
+        EngineError::message(self.with_errors("the desktop engine exited".into()))
+    }
+
+    /// `message` followed by the end of what an engine that is gone wrote to its standard error.
+    fn with_errors(&self, message: String) -> String {
+        let (log, ended) = &*self.errors;
+        let (log, _) = ended
+            .wait_timeout_while(lock(log), ERROR_LOG_TIMEOUT, |log| !log.ended)
+            .unwrap_or_else(PoisonError::into_inner);
+        let tail = String::from_utf8_lossy(&log.tail);
+        // The cut can fall inside a character.
+        let tail = tail.trim_start_matches(char::REPLACEMENT_CHARACTER).trim();
+        if tail.is_empty() {
+            message
+        } else {
+            format!("{message}: {tail}")
+        }
+    }
+
+    fn set_stop(&self, status: Value) {
+        lock(&self.inbox).stop = Some(status);
+    }
+
+    fn exited(&self) -> bool {
+        lock(&self.inbox).closed
+    }
+}
+
+/// A JSON-RPC client over one engine's stdio.
+pub struct EngineClient {
+    link: EngineLink,
     child: Option<Child>,
     reader: Option<JoinHandle<()>>,
     heartbeat_stop: Arc<(Mutex<bool>, Condvar)>,
@@ -417,8 +517,12 @@ pub struct EngineClient {
 
 impl EngineClient {
     pub fn attach(io: EngineIo) -> Self {
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
-        let reader_inbox = Arc::clone(&inbox);
+        let link = EngineLink {
+            input: Arc::new(Mutex::new(Some(io.input))),
+            inbox: Arc::default(),
+            errors: Arc::default(),
+        };
+        let reader_inbox = Arc::clone(&link.inbox);
         let output = io.output;
         let (ended_sender, output_ended) = mpsc::channel::<()>();
         let reader = std::thread::Builder::new()
@@ -428,9 +532,19 @@ impl EngineClient {
                 drop(ended_sender);
             })
             .ok();
+        // Not joined at the end: a child of the engine can keep the pipe open after it.
+        let collecting = io.errors.is_some_and(|errors| {
+            let log = Arc::clone(&link.errors);
+            std::thread::Builder::new()
+                .name("computer-engine-stderr".into())
+                .spawn(move || collect_errors(errors, &log))
+                .is_ok()
+        });
+        if !collecting {
+            lock(&link.errors.0).ended = true;
+        }
         Self {
-            input: Arc::new(Mutex::new(Some(io.input))),
-            inbox,
+            link,
             child: io.child,
             reader,
             heartbeat_stop: Arc::new((Mutex::new(false), Condvar::new())),
@@ -451,12 +565,11 @@ impl EngineClient {
         if self.heartbeat.is_some() {
             return;
         }
-        let input = Arc::clone(&self.input);
-        let inbox = Arc::clone(&self.inbox);
+        let link = self.link.clone();
         let stop = Arc::clone(&self.heartbeat_stop);
         self.heartbeat = std::thread::Builder::new()
             .name("computer-engine-heartbeat".into())
-            .spawn(move || heartbeat_loop(&input, &inbox, &stop, interval))
+            .spawn(move || heartbeat_loop(&link.input, &link.inbox, &stop, interval))
             .ok();
     }
 
@@ -470,67 +583,44 @@ impl EngineClient {
     }
 
     /// Sends one request and waits for its reply.
-    pub fn call(&mut self, method: &str, params: Value, timeout: Duration) -> Reply {
-        let (id, receiver) = {
-            let mut inbox = lock(&self.inbox);
-            if inbox.closed {
-                return Err(EngineError::gone());
-            }
-            inbox.next_id += 1;
-            let id = inbox.next_id;
-            let (sender, receiver) = mpsc::channel();
-            inbox.pending.insert(id, sender);
-            (id, receiver)
-        };
-        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = write_line_to(&self.input, &request) {
-            lock(&self.inbox).pending.remove(&id);
-            return Err(EngineError::message(format!(
-                "cannot write to the desktop engine: {error}"
-            )));
-        }
-        match receiver.recv_timeout(timeout) {
-            Ok(reply) => reply,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                lock(&self.inbox).pending.remove(&id);
-                let cancel = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}});
-                let _ = write_line_to(&self.input, &cancel);
-                Err(EngineError::message(format!(
-                    "{method} timed out after {:.0}s",
-                    timeout.as_secs_f64()
-                )))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::gone()),
-        }
+    pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Reply {
+        self.link.call(method, params, timeout)
     }
 
     fn set_stop(&self, status: Value) {
-        lock(&self.inbox).stop = Some(status);
+        self.link.set_stop(status);
     }
 
     /// Latest stop status the engine reported.
     pub fn stop_status(&self) -> Option<Value> {
-        lock(&self.inbox).stop.clone()
+        lock(&self.link.inbox).stop.clone()
     }
 
     /// Whether the engine's output has ended.
     pub fn exited(&self) -> bool {
-        lock(&self.inbox).closed
+        self.link.exited()
     }
 
-    /// Closes the session, ends the engine and reports how it exited.
+    /// Closes the session, ends the engine and reports how it exited, with the end of its standard
+    /// error when it did not close by itself.
     pub fn shutdown(mut self) -> Option<String> {
         self.stop_heartbeat();
-        if !self.exited() {
-            let _ = self.call("session.close", json!({}), CLOSE_TIMEOUT);
-        }
-        self.finish()
+        let failed = self.exited()
+            || self
+                .call("session.close", json!({}), CLOSE_TIMEOUT)
+                .is_err();
+        let exit = self.finish()?;
+        Some(if failed {
+            self.link.with_errors(exit)
+        } else {
+            exit
+        })
     }
 
     fn finish(&mut self) -> Option<String> {
         self.stop_heartbeat();
         // End of input makes a stdio engine exit.
-        lock(&self.input).take();
+        lock(&self.link.input).take();
         let exit = self.child.take().map(|child| {
             let ended = self.reader.is_some() && output_ends(&self.output_ended);
             reap(child, ended)
@@ -546,6 +636,27 @@ impl Drop for EngineClient {
     fn drop(&mut self) {
         self.finish();
     }
+}
+
+/// Keeps the last [`ERROR_LOG_BYTES`] of the engine's standard error until it ends.
+fn collect_errors(mut errors: Box<dyn Read + Send>, log: &(Mutex<ErrorLog>, Condvar)) {
+    let (log, ended) = log;
+    let mut chunk = [0; 1024];
+    loop {
+        match errors.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let mut log = lock(log);
+                log.tail.extend_from_slice(&chunk[..read]);
+                let excess = log.tail.len().saturating_sub(ERROR_LOG_BYTES);
+                log.tail.drain(..excess);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    lock(log).ended = true;
+    ended.notify_all();
 }
 
 fn write_line_to(
@@ -696,6 +807,92 @@ impl CommandReply {
     }
 }
 
+#[derive(Default)]
+struct StopState {
+    /// A latched stop mhc remembers across `/computer off`/`on` until the user resumes.
+    reason: Option<String>,
+    /// How many times the user ran `/computer stop`.
+    stops: u64,
+    /// The running engine.
+    engine: Option<EngineLink>,
+}
+
+/// The user's stop, usable while an action holds the session: `/computer stop` has to interrupt
+/// that action, not wait for it.
+#[derive(Clone)]
+pub struct StopHandle {
+    /// Why this session has no computer use, when it has none.
+    unavailable: Option<String>,
+    state: Arc<Mutex<StopState>>,
+}
+
+impl StopHandle {
+    /// `/computer stop`: blocks new input, then has the engine interrupt what it is doing.
+    pub fn stop(&self) -> CommandReply {
+        if let Some(reason) = &self.unavailable {
+            return CommandReply::Warning(reason.clone());
+        }
+        let engine = {
+            let mut state = lock(&self.state);
+            state.stops += 1;
+            state
+                .reason
+                .get_or_insert_with(|| "stopped with /computer stop".into());
+            state.engine.clone()
+        };
+        if let Some(engine) = engine {
+            match engine.call("stopPath.stop", json!({"source": "api"}), CLOSE_TIMEOUT) {
+                Ok(status) => engine.set_stop(status),
+                // Nothing runs in an engine that is gone.
+                Err(_) if engine.exited() => {}
+                Err(error) => {
+                    return CommandReply::Warning(format!(
+                        "New computer input is blocked, but the desktop engine did not confirm the stop ({}), so an action that is already running may still finish.",
+                        error.message
+                    ));
+                }
+            }
+        }
+        CommandReply::Info(
+            "Computer input is stopped. The agent cannot lift the stop; run /computer resume when you want to allow input again.".into(),
+        )
+    }
+
+    /// How many times the user ran `/computer stop` so far.
+    pub fn stops(&self) -> u64 {
+        lock(&self.state).stops
+    }
+
+    fn reason(&self) -> Option<String> {
+        lock(&self.state).reason.clone()
+    }
+
+    fn latch(&self, reason: String) {
+        lock(&self.state).reason.get_or_insert(reason);
+    }
+
+    /// Lifts the stop unless the user stopped again since `stops_seen`. Returns whether it did.
+    fn lift(&self, stops_seen: u64) -> bool {
+        let mut state = lock(&self.state);
+        if state.stops != stops_seen {
+            return false;
+        }
+        state.reason = None;
+        true
+    }
+
+    /// Makes `engine` the one to stop. Returns whether a stop is latched already.
+    fn attach(&self, engine: EngineLink) -> bool {
+        let mut state = lock(&self.state);
+        state.engine = Some(engine);
+        state.reason.is_some()
+    }
+
+    fn detach(&self) {
+        lock(&self.state).engine = None;
+    }
+}
+
 /// Per-session native computer use.
 pub struct NativeDesktop {
     config: ComputerConfig,
@@ -706,8 +903,7 @@ pub struct NativeDesktop {
     engine: Option<EngineClient>,
     session_dir: Option<PathBuf>,
     last_exit: Option<String>,
-    /// A latched stop mhc remembers across `/computer off`/`on` until the user resumes.
-    user_stop: Option<String>,
+    stop: StopHandle,
     /// Latest capture frame per target, so pointer coordinates are screenshot pixels.
     frames: HashMap<String, String>,
     active: Arc<AtomicBool>,
@@ -718,6 +914,10 @@ impl NativeDesktop {
     pub fn new(config: ComputerConfig, artifact_dir: PathBuf, cwd: &Path) -> Self {
         let settings =
             (config.load)(cwd).map(|section| ComputerSettings::from_section(section.as_ref()));
+        let stop = StopHandle {
+            unavailable: unavailable(config.host_supported, &settings),
+            state: Arc::default(),
+        };
         Self {
             config,
             artifact_dir,
@@ -726,7 +926,7 @@ impl NativeDesktop {
             engine: None,
             session_dir: None,
             last_exit: None,
-            user_stop: None,
+            stop,
             frames: HashMap::new(),
             active: Arc::new(AtomicBool::new(false)),
         }
@@ -756,29 +956,33 @@ impl NativeDesktop {
         Arc::clone(&self.active)
     }
 
+    /// The handle behind `/computer stop`; it does not need this session's lock.
+    pub fn stop_handle(&self) -> StopHandle {
+        self.stop.clone()
+    }
+
     fn set_on(&mut self, on: bool) {
         self.on = on;
         self.active.store(on, Ordering::SeqCst);
     }
 
     fn unavailable(&self) -> Option<String> {
-        if !self.config.host_supported {
-            return Some("Computer use is not supported on this operating system (Linux, macOS and Windows only).".into());
-        }
-        match &self.settings {
-            Err(paths) => Some(format!(
-                "Computer use is unavailable because its settings are invalid: {}. Fix them in omo.jsonc and start a new session.",
-                paths.join(", ")
-            )),
-            Ok(settings) if !settings.enabled => Some(
-                "Computer use is turned off by computer.enabled = false. Set computer.enabled to true in omo.jsonc and start a new session.".into(),
-            ),
-            Ok(_) => None,
-        }
+        self.stop.unavailable.clone()
     }
 
     /// Runs `/computer <args>`. `session_dir` receives the audit file.
     pub fn command(&mut self, args: &str, session_dir: Option<&Path>) -> CommandReply {
+        self.command_after(self.stop.stops(), args, session_dir)
+    }
+
+    /// [`Self::command`] for a command the user gave when `stops_seen` stops had been made. It may
+    /// have waited for a running action since, and a stop from that time outranks its `resume`.
+    pub fn command_after(
+        &mut self,
+        stops_seen: u64,
+        args: &str,
+        session_dir: Option<&Path>,
+    ) -> CommandReply {
         let word = args.trim();
         let word = if word.is_empty() { "status" } else { word };
         if !SUBCOMMANDS.contains(&word) {
@@ -793,8 +997,8 @@ impl NativeDesktop {
         match word {
             "on" => self.turn_on(),
             "off" => self.turn_off(),
-            "stop" => self.stop_input(),
-            "resume" => self.resume_input(),
+            "stop" => self.stop.stop(),
+            "resume" => self.resume_input(stops_seen),
             _ => self.status(),
         }
     }
@@ -811,80 +1015,139 @@ impl NativeDesktop {
             return CommandReply::Warning(error);
         }
         self.set_on(true);
-        let backend = self
-            .engine
-            .as_ref()
-            .and_then(|engine| engine.capabilities.get("backend"))
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_owned();
-        let stop_status = self.engine.as_ref().and_then(EngineClient::stop_status);
-        let stop_kind = stop_status
-            .as_ref()
-            .and_then(|status| status.get("stopPath"))
-            .and_then(Value::as_str);
-        let stop_detail = stop_status.as_ref().and_then(optional_reason);
-        let stop_degraded = matches!(stop_kind, Some(kind) if kind != "global")
-            || (stop_detail.is_some() && !stop_status.as_ref().is_some_and(is_suspended));
-        let mut text = format!(
-            "Computer use is on (engine backend: {backend}). Press {} at any moment to stop computer input; only you can lift the stop, with /computer resume.",
-            self.chord()
-        );
-        if stop_degraded {
-            let kind = stop_kind.unwrap_or("none");
-            match stop_detail {
-                Some(reason) => text.push_str(&format!(
-                    "\nWarning: stop path is {kind} ({reason}); the global stop chord is not active."
-                )),
-                None => text.push_str(&format!(
-                    "\nWarning: stop path is {kind}; the global stop chord is not active."
-                )),
-            }
+        let (mut text, mut degraded) = match self.powerless_reason() {
+            Some(reason) => (
+                format!(
+                    "Computer use is on, but the desktop engine cannot control this desktop: {reason}\nOnce this is fixed, run /computer off and then /computer on."
+                ),
+                true,
+            ),
+            None => self.ready_text(),
+        };
+        let denied = self.denied_permissions();
+        if !denied.is_empty() {
+            degraded = true;
+            text.push_str(&format!("\nPermissions denied: {}.", denied.join(", ")));
         }
-        if let Some(reason) = &self.user_stop {
+        if let Some(reason) = self.stop.reason() {
             text.push_str(&format!(
                 "\nInput is still stopped ({reason}); run /computer resume to allow it."
             ));
         }
-        if stop_degraded {
+        if degraded {
             CommandReply::Warning(text)
         } else {
             CommandReply::Info(text)
         }
     }
 
+    /// Why the running engine can neither see nor control the desktop; `None` when it can.
+    fn powerless_reason(&self) -> Option<String> {
+        let engine = self.engine.as_ref()?;
+        let backend = engine.capabilities.get("backend").and_then(Value::as_str);
+        let lacks =
+            |key: &str| engine.capabilities.get(key).and_then(Value::as_bool) == Some(false);
+        if backend != Some("unavailable") && !(lacks("capture") && lacks("input")) {
+            return None;
+        }
+        // The capabilities carry no reason; a request to a backend that did not start does.
+        Some(match engine.call("displays", json!({}), REQUEST_TIMEOUT) {
+            Err(error) => error.message,
+            Ok(_) => "it can neither capture the screen nor send input.".into(),
+        })
+    }
+
+    fn denied_permissions(&self) -> Vec<&'static str> {
+        [
+            ("capturePermission", "screen capture"),
+            ("inputPermission", "input"),
+            ("axPermission", "accessibility"),
+        ]
+        .into_iter()
+        .filter(|(key, _)| {
+            self.engine
+                .as_ref()
+                .and_then(|engine| engine.capabilities.get(key))
+                .and_then(Value::as_str)
+                == Some("denied")
+        })
+        .map(|(_, name)| name)
+        .collect()
+    }
+
+    /// The `/computer on` reply for a working engine, and whether its stop path is degraded.
+    fn ready_text(&self) -> (String, bool) {
+        let backend = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.capabilities.get("backend"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let status = self.engine.as_ref().and_then(EngineClient::stop_status);
+        let kind = status
+            .as_ref()
+            .and_then(|status| status.get("stopPath"))
+            .and_then(Value::as_str);
+        let detail = status.as_ref().and_then(optional_reason);
+        let degraded = matches!(kind, Some(kind) if kind != "global")
+            || (detail.is_some() && !status.as_ref().is_some_and(is_suspended));
+        let how = if degraded {
+            "Run /computer stop".to_owned()
+        } else {
+            format!("Press {}", self.chord())
+        };
+        let mut text = format!(
+            "Computer use is on (engine backend: {backend}). {how} at any moment to stop computer input; only you can lift the stop, with /computer resume."
+        );
+        if degraded {
+            let detail_text = detail
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            text.push_str(&format!(
+                "\nWarning: stop path is {}{detail_text}; the global stop chord is not active.",
+                kind.unwrap_or("none")
+            ));
+            if let Some(advice) =
+                detail.and_then(|reason| relay_only_advice(reason, cfg!(target_os = "linux")))
+            {
+                text.push(' ');
+                text.push_str(advice);
+            }
+        }
+        (text, degraded)
+    }
+
     fn turn_off(&mut self) -> CommandReply {
         self.close_engine();
         self.set_on(false);
         let mut text = "Computer use is off.".to_owned();
-        if self.user_stop.is_some() {
+        if self.stop.reason().is_some() {
             text.push_str(" The input stop stays in place until you run /computer resume.");
         }
         CommandReply::Info(text)
     }
 
     /// Whether a stop is latched. A stop the engine reports (now, or earlier in a notification)
-    /// is copied into `user_stop` so it outlives the engine; when the engine cannot answer, the
+    /// is copied into the stop handle so it outlives the engine; when the engine cannot answer, the
     /// last status it reported decides.
     fn stop_latched(&mut self) -> bool {
-        if let Some(engine) = self.engine.as_mut() {
+        if let Some(engine) = self.engine.as_ref() {
             if !engine.exited()
                 && let Ok(status) = engine.call("stopPath.status", json!({}), CLOSE_TIMEOUT)
             {
                 engine.set_stop(status);
             }
-            if self.user_stop.is_none()
-                && let Some(status) = engine.stop_status().filter(is_suspended)
-            {
-                self.user_stop = Some(stop_reason(&status));
+            if let Some(status) = engine.stop_status().filter(is_suspended) {
+                self.stop.latch(stop_reason(&status));
             }
         }
-        self.user_stop.is_some()
+        self.stop.reason().is_some()
     }
 
-    /// Ends the engine session, first carrying a stop it latched over into `user_stop`.
+    /// Ends the engine session, first carrying a stop it latched over into the stop handle.
     fn close_engine(&mut self) {
         self.stop_latched();
+        self.stop.detach();
         if let Some(engine) = self.engine.take() {
             self.last_exit = engine.shutdown().or(self.last_exit.take());
         }
@@ -923,7 +1186,7 @@ impl NativeDesktop {
                 error.message
             ));
         }
-        if self.user_stop.is_some() {
+        if self.stop.attach(engine.link.clone()) {
             // Re-latch the stop the user has not lifted yet.
             if let Ok(status) =
                 engine.call("stopPath.stop", json!({"source": "api"}), REQUEST_TIMEOUT)
@@ -1008,12 +1271,11 @@ impl NativeDesktop {
             self.chord()
         ));
         if let Some(status) = &status
-            && status.get("suspended").and_then(Value::as_bool) == Some(true)
-            && self.user_stop.is_none()
+            && is_suspended(status)
         {
-            self.user_stop = Some(stop_reason(status));
+            self.stop.latch(stop_reason(status));
         }
-        match &self.user_stop {
+        match self.stop.reason() {
             Some(reason) => lines.push(format!(
                 "Input: stopped ({reason}); run /computer resume to allow it"
             )),
@@ -1057,33 +1319,17 @@ impl NativeDesktop {
         }
     }
 
-    fn stop_input(&mut self) -> CommandReply {
-        if let Some(engine) = self.engine.as_mut().filter(|engine| !engine.exited()) {
-            match engine.call("stopPath.stop", json!({"source": "api"}), REQUEST_TIMEOUT) {
-                Ok(status) => engine.set_stop(status),
-                Err(error) => {
-                    return CommandReply::Warning(format!(
-                        "Could not stop computer input: {}",
-                        error.message
-                    ));
-                }
-            }
-        }
-        self.user_stop
-            .get_or_insert_with(|| "stopped with /computer stop".into());
-        CommandReply::Info(
-            "Computer input is stopped. The agent cannot lift the stop; run /computer resume when you want to allow input again.".into(),
-        )
-    }
-
-    fn resume_input(&mut self) -> CommandReply {
+    fn resume_input(&mut self, stops_seen: u64) -> CommandReply {
         let engine_latched = self
             .engine
             .as_ref()
             .and_then(EngineClient::stop_status)
-            .is_some_and(|status| status.get("suspended").and_then(Value::as_bool) == Some(true));
-        if self.user_stop.is_none() && !engine_latched {
+            .is_some_and(|status| is_suspended(&status));
+        if self.stop.reason().is_none() && !engine_latched {
             return CommandReply::Info("Nothing to resume: computer input is not stopped.".into());
+        }
+        if self.stop.stops() != stops_seen {
+            return CommandReply::Warning(STOPPED_AGAIN.into());
         }
         if let Some(engine) = self.engine.as_mut().filter(|engine| !engine.exited()) {
             let token = engine.resume_token.clone();
@@ -1097,13 +1343,16 @@ impl NativeDesktop {
                 }
             }
         }
-        self.user_stop = None;
-        CommandReply::Info("Computer input is resumed.".into())
+        if self.stop.lift(stops_seen) {
+            CommandReply::Info("Computer input is resumed.".into())
+        } else {
+            CommandReply::Warning(STOPPED_AGAIN.into())
+        }
     }
 
     /// Refuses input while a stop is latched (asks the engine for its current state).
     fn input_guard(&mut self) -> Result<(), String> {
-        if self.user_stop.is_some() {
+        if self.stop.reason().is_some() {
             return Err(USER_STOPPED.into());
         }
         let engine = self
@@ -1114,8 +1363,8 @@ impl NativeDesktop {
             .call("stopPath.status", json!({}), REQUEST_TIMEOUT)
             .map_err(|error| error.message)?;
         engine.set_stop(status.clone());
-        if status.get("suspended").and_then(Value::as_bool) == Some(true) {
-            self.user_stop = Some(stop_reason(&status));
+        if is_suspended(&status) {
+            self.stop.latch(stop_reason(&status));
             return Err(USER_STOPPED.into());
         }
         Ok(())
@@ -1151,16 +1400,12 @@ impl NativeDesktop {
                 "Closed the desktop engine session. Computer use stays on; the next native action starts a new session.",
             ));
         }
+        let timeout = request_timeout(action, params)?;
         self.ensure_engine()?;
         if !READ_ACTIONS.contains(&action) {
             self.input_guard()?;
         }
         let target = str_param(params, "window").unwrap_or_else(|| "desktop".to_owned());
-        let timeout = number_param(params, "timeout")
-            .filter(|seconds| *seconds > 0.0)
-            .map_or(REQUEST_TIMEOUT, |seconds| {
-                Duration::from_secs_f64(seconds.min(300.0))
-            });
         let frames = &mut self.frames;
         let engine = self
             .engine
@@ -1170,10 +1415,13 @@ impl NativeDesktop {
         match outcome {
             Ok(output) => Ok(output),
             Err(error) if error.is_suspended() => {
-                self.user_stop
-                    .get_or_insert_with(|| "stopped by the user".into());
+                self.stop.latch("stopped by the user".into());
                 Err(USER_STOPPED.into())
             }
+            Err(error) if error.is_stop_path_unavailable() => Err(blocked_input_text(
+                &error.message,
+                cfg!(target_os = "linux"),
+            )),
             Err(error) => Err(error.message),
         }
     }
@@ -1187,16 +1435,15 @@ impl NativeDesktop {
         if !self.on {
             return Err(NOT_ON.into());
         }
-        if self.user_stop.is_none()
-            && let Some(status) = self
-                .engine
-                .as_ref()
-                .and_then(EngineClient::stop_status)
-                .filter(is_suspended)
+        if let Some(status) = self
+            .engine
+            .as_ref()
+            .and_then(EngineClient::stop_status)
+            .filter(is_suspended)
         {
-            self.user_stop = Some(stop_reason(&status));
+            self.stop.latch(stop_reason(&status));
         }
-        if self.user_stop.is_some() {
+        if self.stop.reason().is_some() {
             return Err(USER_STOPPED.into());
         }
         Ok(())
@@ -1282,6 +1529,66 @@ impl NativeDesktop {
         self.close_engine();
         self.set_on(false);
     }
+}
+
+/// Why a session with these settings has no computer use, when it has none.
+fn unavailable(
+    host_supported: bool,
+    settings: &Result<ComputerSettings, Vec<String>>,
+) -> Option<String> {
+    if !host_supported {
+        return Some("Computer use is not supported on this operating system (Linux, macOS and Windows only).".into());
+    }
+    match settings {
+        Err(paths) => Some(format!(
+            "Computer use is unavailable because its settings are invalid: {}. Fix them in omo.jsonc and start a new session.",
+            paths.join(", ")
+        )),
+        Ok(settings) if !settings.enabled => Some(
+            "Computer use is turned off by computer.enabled = false. Set computer.enabled to true in omo.jsonc and start a new session.".into(),
+        ),
+        Ok(_) => None,
+    }
+}
+
+/// What to do on Linux when input is blocked because no global stop key exists.
+fn relay_only_advice(reason: &str, linux: bool) -> Option<&'static str> {
+    (linux && matches!(reason, "host-relay-not-allowed" | "no-global-listener")).then_some(
+        "This desktop gave mhc no global stop key (GNOME before 48 has no portal for one), so only /computer stop could stop input, and input stays blocked. To accept that, set computer.allow_host_relay_only_stop to true in omo.jsonc and start a new session.",
+    )
+}
+
+/// The error of an input action the engine refused because no stop path is usable.
+fn blocked_input_text(reason: &str, linux: bool) -> String {
+    let mut text =
+        format!("Computer input is blocked because the user could not stop it ({reason}).");
+    if let Some(advice) = relay_only_advice(reason, linux) {
+        text.push(' ');
+        text.push_str(advice);
+        text.push_str(" That is the user's decision: ask them instead of changing the setting.");
+    }
+    text
+}
+
+/// How long to wait for `action`: its `timeout`, or a default that grows with the text to type.
+fn request_timeout(action: &str, params: &Value) -> Result<Duration, String> {
+    if let Some(seconds) = number_param(params, "timeout").filter(|seconds| *seconds > 0.0) {
+        return Ok(Duration::from_secs_f64(
+            seconds.min(MAX_REQUEST_TIMEOUT.as_secs_f64()),
+        ));
+    }
+    let chars = match params.get("text").and_then(Value::as_str) {
+        Some(text) if action == "type" => text.chars().count(),
+        _ => 0,
+    };
+    let typing = TYPE_TEXT_PER_CHAR.saturating_mul(u32::try_from(chars).unwrap_or(u32::MAX));
+    let timeout = REQUEST_TIMEOUT.saturating_add(typing);
+    if timeout > MAX_REQUEST_TIMEOUT {
+        return Err(format!(
+            "text is too long to type ({chars} characters); use ax_set_value or clipboard_write"
+        ));
+    }
+    Ok(timeout)
 }
 
 /// Runs `job` on the desktop inside `shared` on a blocking thread, holding the lock only for it.
@@ -1497,8 +1804,29 @@ fn pointer_params(
     Value::Object(fields)
 }
 
-fn pointer_opts(params: &Value, count: Option<u64>) -> Value {
+/// The checked `delivery` parameter: whether input may bring its window to the front.
+fn delivery_param(params: &Value) -> Result<Option<&str>, EngineError> {
+    match params.get("delivery") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(mode)) if matches!(mode.as_str(), "background" | "foreground") => {
+            Ok(Some(mode))
+        }
+        Some(other) => Err(EngineError::message(format!(
+            "`delivery` must be \"background\" or \"foreground\", not {other}"
+        ))),
+    }
+}
+
+/// Request options that hold only the delivery mode.
+fn delivery_opts(delivery: Option<&str>) -> Value {
+    delivery.map_or_else(|| json!({}), |mode| json!({"deliveryMode": mode}))
+}
+
+fn pointer_opts(params: &Value, count: Option<u64>, delivery: Option<&str>) -> Value {
     let mut opts = Map::new();
+    if let Some(mode) = delivery {
+        opts.insert("deliveryMode".into(), json!(mode));
+    }
     if let Some(button) = str_param(params, "button") {
         opts.insert("button".into(), json!(button));
     }
@@ -1521,6 +1849,7 @@ fn engine_action(
     timeout: Duration,
 ) -> Result<Output, EngineError> {
     let done = |text: String| -> Result<Output, EngineError> { Ok(text_output(text)) };
+    let delivery = delivery_param(params)?;
     match action {
         "screenshot" => {
             let shot = engine.call("capture", json!({"target": target}), timeout)?;
@@ -1581,7 +1910,7 @@ fn engine_action(
             let mut fields = Map::new();
             fields.insert("x".into(), json!(x));
             fields.insert("y".into(), json!(y));
-            fields.insert("opts".into(), pointer_opts(params, Some(count)));
+            fields.insert("opts".into(), pointer_opts(params, Some(count), delivery));
             engine.call("click", pointer_params(target, frames, fields), timeout)?;
             done(format!(
                 "Clicked x{count} at ({x:.0}, {y:.0}) on {target} (native)"
@@ -1592,6 +1921,7 @@ fn engine_action(
             let mut fields = Map::new();
             fields.insert("x".into(), json!(x));
             fields.insert("y".into(), json!(y));
+            fields.insert("opts".into(), delivery_opts(delivery));
             engine.call("moveMouse", pointer_params(target, frames, fields), timeout)?;
             done(format!("Moved to ({x:.0}, {y:.0}) on {target} (native)"))
         }
@@ -1617,7 +1947,7 @@ fn engine_action(
             let points = path.len();
             let mut fields = Map::new();
             fields.insert("path".into(), Value::Array(path));
-            fields.insert("opts".into(), pointer_opts(params, None));
+            fields.insert("opts".into(), pointer_opts(params, None, delivery));
             engine.call("drag", pointer_params(target, frames, fields), timeout)?;
             done(format!(
                 "Dragged through {points} points on {target} (native)"
@@ -1632,6 +1962,7 @@ fn engine_action(
             fields.insert("y".into(), json!(y));
             fields.insert("dx".into(), json!(dx));
             fields.insert("dy".into(), json!(dy));
+            fields.insert("opts".into(), delivery_opts(delivery));
             engine.call("scroll", pointer_params(target, frames, fields), timeout)?;
             done(format!(
                 "Scrolled ({dx:.0}, {dy:.0}) at ({x:.0}, {y:.0}) on {target} (native)"
@@ -1639,7 +1970,11 @@ fn engine_action(
         }
         "type" => {
             let text = require_str(params, "text", action)?;
-            engine.call("typeText", json!({"target": target, "text": text}), timeout)?;
+            engine.call(
+                "typeText",
+                json!({"target": target, "text": text, "opts": delivery_opts(delivery)}),
+                timeout,
+            )?;
             done(format!(
                 "Typed {} chars on {target} (native)",
                 text.chars().count()
@@ -1666,15 +2001,26 @@ fn engine_action(
                 return Err(EngineError::message("`key` needs `keys`"));
             }
             for keys in &chords {
-                engine.call("keyChord", json!({"target": target, "keys": keys}), timeout)?;
+                engine.call(
+                    "keyChord",
+                    json!({"target": target, "keys": keys, "opts": delivery_opts(delivery)}),
+                    timeout,
+                )?;
             }
             let shown: Vec<String> = chords.iter().map(|keys| keys.join("+")).collect();
             done(format!("Pressed {} on {target} (native)", shown.join(", ")))
         }
-        "windows" => Ok(json_output(
-            "Windows",
-            engine.call("windows", json!({}), timeout)?,
-        )),
+        "windows" => {
+            let windows = engine.call("windows", json!({}), timeout)?;
+            let full = windows.as_array().map(Vec::len) == Some(WINDOW_LIST_LIMIT);
+            let mut output = json_output("Windows", windows);
+            if full {
+                output.text.push_str(&format!(
+                    "\n(only the first {WINDOW_LIST_LIMIT} windows are listed)"
+                ));
+            }
+            Ok(output)
+        }
         "displays" => Ok(json_output(
             "Displays",
             engine.call("displays", json!({}), timeout)?,
@@ -1719,11 +2065,14 @@ fn engine_action(
         }
         "ax_element_at" => {
             let (x, y) = require_point(params)?;
+            let mut fields = Map::new();
+            fields.insert("x".into(), json!(x));
+            fields.insert("y".into(), json!(y));
             Ok(json_output(
                 "Element",
                 engine.call(
                     "ax.elementAt",
-                    json!({"target": target, "x": x, "y": y}),
+                    pointer_params(target, frames, fields),
                     timeout,
                 )?,
             ))
@@ -1753,8 +2102,14 @@ fn engine_action(
                 .ok_or_else(|| EngineError::message("`clipboard_write` needs `value` (or `text`)"))?
                 .to_owned();
             engine.call("clipboard.write", json!({"text": text}), timeout)?;
+            // X11 and Wayland drop a selection with the process that owns it.
+            let lifetime = if cfg!(target_os = "linux") {
+                "; it is available until computer use is turned off"
+            } else {
+                ""
+            };
             done(format!(
-                "Wrote {} chars to the clipboard",
+                "Wrote {} chars to the clipboard{lifetime}",
                 text.chars().count()
             ))
         }
@@ -1765,7 +2120,11 @@ fn engine_action(
         }
         "ax_click" => {
             let reference = require_str(params, "ref", action)?;
-            engine.call("ax.click", json!({"ref": reference}), timeout)?;
+            engine.call(
+                "ax.click",
+                json!({"ref": reference, "opts": delivery_opts(delivery)}),
+                timeout,
+            )?;
             done(format!("Clicked element {reference}"))
         }
         "ax_set_value" => {
