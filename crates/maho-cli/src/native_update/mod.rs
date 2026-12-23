@@ -9,17 +9,26 @@ pub mod release;
 mod retention;
 pub mod signature;
 
-/// Startup auto-update to `release` in the background. `Ok(None)` means this build cannot update itself
-/// unattended (not a versioned release install, or no release key to verify with) or another updater
-/// is running, so the user is pointed at `mhc update` instead.
-pub async fn auto_update(release: &release::Release) -> Result<Option<install::Installed>, String> {
+pub enum AutoUpdate {
+    Installed(install::Installed),
+    /// This build cannot update itself unattended (not a versioned release install, or no release key
+    /// to verify with), so the user is pointed at `mhc update` instead.
+    Unsupported,
+    /// Another updater holds the install root.
+    Busy,
+}
+
+/// Auto-update to `release` in the background.
+pub async fn auto_update(release: &release::Release) -> Result<AutoUpdate, String> {
     if signature::RELEASE_PUBKEY.is_none() {
-        return Ok(None);
+        return Ok(AutoUpdate::Unsupported);
     }
     let Ok(layout) = layout::Layout::current() else {
-        return Ok(None);
+        return Ok(AutoUpdate::Unsupported);
     };
-    install::install_unattended(&layout.root, release).await
+    Ok(install::install_unattended(&layout.root, release)
+        .await?
+        .map_or(AutoUpdate::Busy, AutoUpdate::Installed))
 }
 
 pub async fn update(allow_unsigned: bool) -> Result<(), String> {
