@@ -93,6 +93,7 @@ mod imp {
         IsoError, IsoResult, cow,
         tree::{self, TreeCopy},
     };
+    use crate::tree::{Roots, remove_existing};
 
     pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
         clone_tree(lower, merged, &[])
@@ -100,12 +101,18 @@ mod imp {
 
     pub fn clone_tree(lower: &Path, merged: &Path, skip: &[&std::ffi::OsStr]) -> IsoResult<()> {
         let lower = tree::canonical_existing_dir(lower, "reflink source", IsoError::other)?;
-        tree::prepare_destination(merged, "reflink clone", tree::remove_existing)?;
+        tree::prepare_destination(merged, "reflink clone", remove_existing)?;
         let result = (|| {
             fs::create_dir(merged)
                 .map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
-            tree::copy_dir_contents(&lower, merged, skip, &Reflink)?;
-            Reflink.finish_dir(&lower, merged)
+            let copy = Reflink {
+                roots: Roots {
+                    from: &lower,
+                    to: merged,
+                },
+            };
+            tree::copy_dir_contents(&lower, merged, skip, &copy)?;
+            copy.finish_dir(&lower, merged)
         })();
         if result.is_err() {
             let _ = fs::remove_dir_all(merged);
@@ -124,11 +131,13 @@ mod imp {
         }
     }
 
-    struct Reflink;
+    struct Reflink<'a> {
+        roots: Roots<'a>,
+    }
 
-    impl TreeCopy for Reflink {
+    impl TreeCopy for Reflink<'_> {
         fn symlink(&self, src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()> {
-            tree::copy_symlink(src, dst, file_type)?;
+            tree::copy_symlink(src, dst, file_type, self.roots)?;
             if let Ok(meta) = fs::symlink_metadata(src) {
                 let _ = set_times_nofollow(dst, &meta);
             }

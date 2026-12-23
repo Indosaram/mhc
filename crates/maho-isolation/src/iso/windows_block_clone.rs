@@ -94,6 +94,7 @@ mod imp {
         IsoError, IsoResult, cow,
         tree::{self, TreeCopy},
     };
+    use crate::tree::{Roots, remove_existing};
 
     pub fn start(lower: &Path, merged: &Path) -> IsoResult<()> {
         clone_tree(lower, merged, &[])
@@ -105,8 +106,14 @@ mod imp {
         let result = (|| {
             fs::create_dir_all(merged)
                 .map_err(|err| IsoError::other(format!("create {}: {err}", merged.display())))?;
-            tree::copy_dir_contents(&lower, merged, skip, &BlockClone)?;
-            BlockClone.finish_dir(&lower, merged)
+            let copy = BlockClone {
+                roots: Roots {
+                    from: &lower,
+                    to: merged,
+                },
+            };
+            tree::copy_dir_contents(&lower, merged, skip, &copy)?;
+            copy.finish_dir(&lower, merged)
         })();
         if result.is_err() {
             let _ = remove_path(merged);
@@ -145,7 +152,7 @@ mod imp {
             fs::remove_dir(path)
         } else {
             clear_readonly(path, meta);
-            fs::remove_file(path)
+            remove_existing(path)
         }
     }
 
@@ -168,11 +175,13 @@ mod imp {
         }
     }
 
-    struct BlockClone;
+    struct BlockClone<'a> {
+        roots: Roots<'a>,
+    }
 
-    impl TreeCopy for BlockClone {
+    impl TreeCopy for BlockClone<'_> {
         fn symlink(&self, src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()> {
-            tree::copy_symlink(src, dst, file_type)?;
+            tree::copy_symlink(src, dst, file_type, self.roots)?;
             copy_path_metadata_best_effort(src, dst);
             Ok(())
         }

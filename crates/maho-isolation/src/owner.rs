@@ -1,6 +1,7 @@
 //! Ownership of isolation directories and cleanup of stale ones. Port of the MIT oh-my-pi
 //! `task/isolation-ownership.ts` (owner marker with pid and process start token, liveness check);
 //! the stale sweep follows its `worktree clear` rule (live owners are never touched).
+use maho_support::process_probe::{ProcessProbe, probe};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -23,19 +24,13 @@ pub struct Owner {
     pub start_token: Option<String>,
 }
 
-/// An identifier of when `pid` started (Linux: field 22 of `/proc/<pid>/stat`), so a recycled pid
-/// is not mistaken for the owner.
+/// An identifier of when `pid` started, so a recycled pid is not mistaken for the owner; `None`
+/// when no such process runs or the system does not tell.
 pub fn process_start_token(pid: u32) -> Option<String> {
-    start_token(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-fn start_token(stat: &str) -> Option<String> {
-    let (_, after) = stat.rsplit_once(") ")?;
-    after
-        .split(' ')
-        .nth(19)
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
+    match probe(pid) {
+        ProcessProbe::Alive { start, .. } => start,
+        ProcessProbe::Dead | ProcessProbe::Unknown => None,
+    }
 }
 
 /// Writes the marker for this process.
@@ -74,34 +69,21 @@ pub fn read_owner(base: &Path) -> Option<Owner> {
     serde_json::from_slice(&std::fs::read(base.join(OWNER_FILE)).ok()?).ok()
 }
 
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None) {
-        Ok(()) | Err(nix::errno::Errno::EPERM) => true,
-        Err(_) => false,
-    }
-}
-
-/// No signal 0 off Unix: the workspace's `tasklist` probe (an unknown pid is reported dead).
-#[cfg(not(unix))]
-fn pid_alive(pid: u32) -> bool {
-    maho_tool_child::group_ownership::process_is_live(pid)
-}
-
 /// Whether the marker in `base` names a process that is still running (unknown = alive).
 pub fn has_live_owner(base: &Path) -> bool {
     let Some(owner) = read_owner(base) else {
         return false;
     };
-    if owner.pid == 0 || !pid_alive(owner.pid) {
+    if owner.pid == 0 {
         return false;
     }
-    match (&owner.start_token, process_start_token(owner.pid)) {
-        (Some(recorded), Some(current)) => *recorded == current,
-        _ => true,
+    match probe(owner.pid) {
+        ProcessProbe::Dead => false,
+        ProcessProbe::Alive {
+            start: Some(current),
+            ..
+        } => owner.start_token.is_none_or(|recorded| recorded == current),
+        ProcessProbe::Alive { start: None, .. } | ProcessProbe::Unknown => true,
     }
 }
 
@@ -167,19 +149,34 @@ pub fn clear_stale(root: &Path, include_retained: bool) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// The pid alone does not make an owner: a leftover whose pid went to another process is swept,
+    /// one whose recorded start is this process's is not, and neither is one without a start.
     #[test]
-    fn a_malformed_stat_has_no_start_token() {
-        let fields = (3..=22)
-            .map(|n| n.to_string())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert_eq!(
-            start_token(&format!("7 (a) b) {fields}")).as_deref(),
-            Some("22")
-        );
-        for stat in ["", "123 (cmd)", "123 (cmd) ", "123 (cmd)\u{e9}"] {
-            assert_eq!(start_token(stat), None, "{stat:?}");
-        }
+    fn a_marker_of_an_earlier_process_with_the_same_pid_is_stale() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let slot = |name: &str, token: Option<&str>| {
+            let base = root.path().join(name);
+            std::fs::create_dir_all(&base).expect("mkdir");
+            let owner = Owner {
+                pid: std::process::id(),
+                id: name.into(),
+                source: root.path().to_path_buf(),
+                backend: "copy".into(),
+                start_token: token.map(str::to_owned),
+            };
+            std::fs::write(
+                base.join(OWNER_FILE),
+                serde_json::to_vec(&owner).expect("json"),
+            )
+            .expect("write");
+            base
+        };
+        let own = process_start_token(std::process::id()).expect("this system tells the start");
+        let live = slot("tlive", Some(&own));
+        let untold = slot("tuntold", None);
+        let reused = slot("treused", Some(&format!("{own}0")));
+        assert_eq!(clear_stale(root.path(), true), vec![reused]);
+        assert!(live.exists() && untold.exists());
     }
 
     #[test]
@@ -192,6 +189,7 @@ mod tests {
             std::fs::create_dir_all(dir.join("m")).expect("mkdir");
         }
         write_owner(&live, "a", root.path(), "copy").expect("owner");
+        assert!(read_owner(&live).is_some_and(|owner| owner.start_token.is_some()));
         assert!(has_live_owner(&live));
         let dead_owner = Owner {
             pid: u32::MAX - 7,

@@ -278,22 +278,34 @@ impl Git {
         self.text(&args)
     }
 
-    /// Bytes of `git diff --binary --full-index <from> <to>` between two trees or commits.
+    /// Bytes of `git diff <args>` as a patch that [`Self::apply`] takes, whatever the user's
+    /// `diff.*` settings and attributes say.
+    ///
+    /// # Errors
+    /// See [`Self::run`].
+    pub fn diff_patch(&self, args: &[&str]) -> GitResult<Vec<u8>> {
+        let mut full = vec![
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "-U3",
+            "--binary",
+            "--full-index",
+        ];
+        full.extend_from_slice(args);
+        self.run(&full)
+    }
+
+    /// [`Self::diff_patch`] between two trees or commits.
     ///
     /// # Errors
     /// See [`Self::run`].
     pub fn diff_trees(&self, from: &str, to: &str) -> GitResult<Vec<u8>> {
-        self.run(&[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--binary",
-            "--full-index",
-            from,
-            to,
-        ])
+        self.diff_patch(&[from, to])
     }
 
     /// Paths with staged (`cached`) or unstaged changes.

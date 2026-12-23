@@ -6,7 +6,7 @@
 //! unavailable, as upstream `ensureIsolation` walks its candidates.
 use crate::iso::{self, IsoError};
 use crate::settings::BackendChoice;
-use crate::tree;
+use crate::tree::{self, Roots};
 use maho_git::{ApplyOptions, Git};
 use std::path::Path;
 
@@ -222,7 +222,7 @@ fn seed_dirty_state(root: &Path, merged: &Path) -> Result<(), String> {
     let source = Git::new(root);
     let target = Git::new(merged);
     let staged = source
-        .run(&["diff", "--binary", "--no-color", "--cached"])
+        .diff_patch(&["--cached"])
         .map_err(|e| e.to_string())?;
     if !staged.is_empty() {
         target
@@ -235,16 +235,18 @@ fn seed_dirty_state(root: &Path, merged: &Path) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
     }
-    let unstaged = source
-        .run(&["diff", "--binary", "--no-color"])
-        .map_err(|e| e.to_string())?;
+    let unstaged = source.diff_patch(&[]).map_err(|e| e.to_string())?;
     if !unstaged.is_empty() {
         target
             .apply(&unstaged, ApplyOptions::default())
             .map_err(|e| e.to_string())?;
     }
+    let roots = Roots {
+        from: root,
+        to: merged,
+    };
     for rel in source.untracked().map_err(|e| e.to_string())? {
-        tree::copy_path(&root.join(&rel), &merged.join(&rel))
+        tree::copy_path(&root.join(&rel), &merged.join(&rel), roots)
             .map_err(|e| format!("copy {rel}: {e}"))?;
     }
     Ok(())

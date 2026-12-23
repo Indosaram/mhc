@@ -7,7 +7,7 @@
 use crate::backend::{self, BackendKind};
 use crate::owner;
 use crate::settings::{IsolationSettings, MergeMode};
-use crate::tree::{self, EntryMeta, Manifest};
+use crate::tree::{self, EntryMeta, Manifest, Roots};
 use maho_git::{ApplyOptions, Git};
 use std::path::{Path, PathBuf};
 
@@ -254,7 +254,15 @@ fn retain(prepared: &Prepared) -> PathBuf {
 /// Copies a view that cannot be moved to `new_merged` and releases the view. The new marker says
 /// `copy`: a later sweep must not treat the plain directory as a mount or a dataset.
 fn copy_out(prepared: &Prepared, target: &Path, new_merged: &Path) -> bool {
-    let copied = tree::copy_path(&prepared.merged, new_merged).and_then(|()| {
+    let copied = tree::copy_path(
+        &prepared.merged,
+        new_merged,
+        Roots {
+            from: &prepared.merged,
+            to: new_merged,
+        },
+    )
+    .and_then(|()| {
         owner::write_owner(
             target,
             &prepared.id,
@@ -672,12 +680,13 @@ fn plain_patch(prepared: &Prepared, changes: &[Change]) -> (String, bool) {
     (out, complete)
 }
 
-fn install_entry(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn install_entry(src: &Path, dst: &Path, roots: Roots<'_>) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if std::fs::symlink_metadata(src)?.is_symlink() {
-        return tree::copy_symlink(src, dst);
+    let file_type = std::fs::symlink_metadata(src)?.file_type();
+    if file_type.is_symlink() {
+        return tree::copy_symlink(src, dst, file_type, roots);
     }
     let mut source = open_regular(src)?;
     let meta = source.metadata()?;
@@ -724,6 +733,10 @@ impl WriteBack {
         manifest: &Manifest,
         changes: &[Change],
     ) -> Result<(), String> {
+        let roots = Roots {
+            from: &prepared.merged,
+            to: &prepared.source,
+        };
         for change in changes {
             let (Change::Added(rel) | Change::Modified(rel)) = change else {
                 continue;
@@ -737,7 +750,7 @@ impl WriteBack {
                 .unwrap_or(&prepared.source);
             let staged = self.sibling(dir);
             self.staged.push((staged.clone(), target));
-            install_entry(&prepared.merged.join(rel), &staged)
+            install_entry(&prepared.merged.join(rel), &staged, roots)
                 .map_err(|e| format!("write {rel}: {e}"))?;
         }
         for change in changes {
@@ -809,7 +822,7 @@ impl WriteBack {
 
     fn discard_originals(self) {
         for (_, aside) in self.originals {
-            let _ = std::fs::remove_file(aside);
+            let _ = tree::remove_existing(&aside);
         }
     }
 }
@@ -914,7 +927,6 @@ mod tests {
         names
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_slot_in_use_by_another_live_process_is_left_alone() {
         let (_dir, source, wt) = dirs();
@@ -923,21 +935,68 @@ mod tests {
         let marker = first.base.join(owner::OWNER_FILE);
         let mut value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&marker).expect("marker")).expect("json");
-        // The test's own parent outlives it.
-        let parent = std::os::unix::process::parent_id();
-        value["pid"] = parent.into();
-        value["startToken"] = owner::process_start_token(parent).into();
+        // Runs until its input is closed.
+        let mut other = std::process::Command::new("git")
+            .args(["hash-object", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("git");
+        let pid = other.id();
+        value["pid"] = pid.into();
+        value["startToken"] = owner::process_start_token(pid)
+            .expect("this system tells the start")
+            .into();
         std::fs::write(&marker, value.to_string()).expect("write");
 
         let error = prepare(&wt, "T", &source, &settings).expect_err("in use");
-        assert!(error.contains(&format!("process {parent}")), "{error}");
+        assert!(error.contains(&format!("process {pid}")), "{error}");
         assert!(first.merged.join("a.txt").exists());
 
-        // The same slot is taken over once its owner is gone.
+        // The same slot is taken over when the process with that pid is not its owner.
         value["startToken"] = "another process had this pid".into();
         std::fs::write(&marker, value.to_string()).expect("write");
-        let supported = owner::process_start_token(parent).is_some();
-        assert_eq!(prepare(&wt, "T", &source, &settings).is_ok(), supported);
+        prepare(&wt, "T", &source, &settings).expect("taken over");
+        drop(other.stdin.take());
+        assert!(other.wait().expect("wait").success());
+    }
+
+    /// Windows without the right to make symlinks: the copy holds a file where the parent has a
+    /// link. The child's version of that file must not replace the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_copied_for_a_link_is_not_written_back_over_the_link() {
+        let (_dir, source, wt) = dirs();
+        let link = source.join("link.txt");
+        std::os::unix::fs::symlink("a.txt", &link).expect("symlink");
+        let prepare_with_file = |id: &str| {
+            let mut prepared =
+                prepare(&wt, id, &source, &IsolationSettings::default()).expect("prepare");
+            let copied = prepared.merged.join("link.txt");
+            std::fs::remove_file(&copied).expect("rm");
+            std::fs::write(&copied, "a\n").expect("write");
+            let manifest = tree::manifest(&prepared.merged).expect("scan");
+            prepared.baseline = Baseline::Plain {
+                source: manifest.clone(),
+                copy: manifest,
+            };
+            (prepared, copied)
+        };
+        let (untouched, _) = prepare_with_file("Untouched");
+        assert!(finish(&untouched, true).ends_with("no changes."));
+
+        let (edited, copied) = prepare_with_file("Edited");
+        std::fs::write(&copied, "child's version\n").expect("write");
+        let note = finish(&edited, true);
+        assert!(note.contains("changed meanwhile (link.txt)"), "{note}");
+        assert_eq!(
+            std::fs::read_link(&link).expect("still a link"),
+            Path::new("a.txt")
+        );
+        assert_eq!(
+            std::fs::read_to_string(source.join("a.txt")).expect("read"),
+            "a\n"
+        );
     }
 
     #[test]
