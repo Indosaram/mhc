@@ -195,11 +195,10 @@ pub(crate) fn resolve_in_home(path: &Path, home: &Path) -> PathBuf {
 }
 
 pub(crate) fn resolve(path: &str) -> String {
-    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
-    home.map_or_else(
+    maho_support::home_dir().map_or_else(
         || path.to_owned(),
         |home| {
-            resolve_in_home(Path::new(path), Path::new(&home))
+            resolve_in_home(Path::new(path), &home)
                 .to_string_lossy()
                 .into_owned()
         },

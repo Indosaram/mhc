@@ -1,7 +1,8 @@
 //! Small helpers shared by the MIT harness crates (clean-room rewrite, see `PROVENANCE.md`).
 //!
 //! Phase 1 surface: JSONC parsing, atomic and exclusive writes, path containment, a
-//! process-wide log hook, program lookup and directory links, plus a few string helpers.
+//! process-wide log hook, program lookup and directory links, the home directory, the environment
+//! and text files as strict UTF-8, plus a few string helpers.
 
 #[cfg(feature = "download")]
 pub mod archive;
@@ -9,15 +10,21 @@ pub mod atomic;
 pub mod dir_link;
 #[cfg(feature = "download")]
 pub mod download;
+pub mod env;
+pub mod home;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;
 pub mod program;
+pub mod text;
 
 pub use atomic::{
-    AtomicStep, unique_temp_path, write_atomically, write_atomically_with, write_exclusive,
+    AtomicStep, is_sharing_violation, rename_over, rename_over_with, replace_file,
+    replace_file_with, unique_temp_path, write_atomically, write_atomically_with, write_exclusive,
 };
 pub use dir_link::{create_dir_link, remove_dir_link};
+pub use env::{utf8_env, utf8_vars};
+pub use home::{account_home, home_dir, home_dir_from};
 pub use jsonc::{JsoncError, JsoncParse, parse_jsonc, parse_jsonc_lenient, read_jsonc_file};
 pub use misc::{
     LogSink, escape_for_double_quotes, extract_semver, find_free_port, format_duration, log,
@@ -28,3 +35,4 @@ pub use paths::{
     normalize_lexically, resolve_symlink,
 };
 pub use program::{ProgramSearch, find_program, spawn_program};
+pub use text::{NotText, decode_text};

@@ -141,7 +141,7 @@ pub fn select_session(
             None,
             Some(false),
             None,
-            std::env::var("HOME").ok(),
+            Some(maho_core::config::home_dir()),
         )));
         let component: Rc<RefCell<dyn Component>> = selector.clone();
         screen.base_mut().add_child(component.clone());

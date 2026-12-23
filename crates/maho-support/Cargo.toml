@@ -1,6 +1,6 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, program lookup, directory links) and, behind the download feature, bounded program downloads and archive extraction."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, program lookup, directory links, home directory, text decoding) and, behind the download feature, bounded program downloads and archive extraction."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -17,6 +17,10 @@ sha2 = { workspace = true, optional = true }
 zip = { version = "=9.2.2", default-features = false, features = ["deflate"], optional = true }
 tar = { version = "=0.4.46", optional = true }
 flate2 = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# home.rs: the account's home from the password database.
+nix = { version = "=0.28.0", features = ["user"] }
 
 [target.'cfg(windows)'.dependencies]
 # dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT).

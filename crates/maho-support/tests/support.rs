@@ -3,6 +3,7 @@ use serde_json::json;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[test]
 fn jsonc_comments_and_trailing_commas_parse() {
@@ -553,4 +554,213 @@ fn small_helpers() {
     assert_eq!(extract_semver("   "), None);
     assert_eq!(escape_for_double_quotes("a$b\"c;d"), "a\\$b\\\"c\\;d");
     assert!(find_free_port(20000, None).is_ok());
+}
+
+/// Runs [`rename_over_with`] from `new` to `target` while `codes` are returned first. Gives the
+/// result, the waits and what `target` holds afterwards.
+fn rename_with_codes(windows: bool, codes: &[i32]) -> (io::Result<()>, Vec<Duration>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let (from, target) = (dir.path().join("new"), dir.path().join("target"));
+    std::fs::write(&from, "new").unwrap();
+    std::fs::write(&target, "old").unwrap();
+    let mut codes = codes.iter();
+    let mut waits = Vec::new();
+    let result = rename_over_with(
+        windows,
+        || {
+            assert!(target.exists(), "the target is never deleted first");
+            match codes.next() {
+                Some(code) => Err(io::Error::from_raw_os_error(*code)),
+                None => std::fs::rename(&from, &target),
+            }
+        },
+        |wait| waits.push(wait),
+    );
+    (result, waits, std::fs::read_to_string(&target).unwrap())
+}
+
+#[test]
+fn rename_over_waits_out_windows_sharing_violations() {
+    let (result, waits, content) = rename_with_codes(true, &[32, 33, 5]);
+    result.unwrap();
+    assert_eq!(waits.len(), 3);
+    assert_eq!(content, "new");
+}
+
+#[test]
+fn rename_over_returns_other_errors_at_once() {
+    for (windows, code) in [(true, 2), (false, 5), (false, 32)] {
+        let (result, waits, content) = rename_with_codes(windows, &[code]);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+        assert!(waits.is_empty());
+        assert_eq!(content, "old");
+    }
+}
+
+#[test]
+fn rename_over_gives_up_with_the_last_error_and_the_old_target() {
+    let mut codes = [32; 100];
+    let attempts = rename_with_codes(true, &codes).1.len() + 1;
+    codes[attempts - 1] = 5;
+    let (result, waits, content) = rename_with_codes(true, &codes);
+    assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+    assert!(waits.iter().sum::<Duration>() <= Duration::from_secs(1));
+    assert_eq!(content, "old");
+}
+
+#[test]
+fn replace_file_replaces_and_creates() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("file");
+    for bytes in ["first", "second"] {
+        replace_file(&target, bytes.as_bytes(), None).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), bytes);
+    }
+    assert!(temp_leftovers(dir.path()).is_empty());
+}
+
+#[test]
+fn replace_file_failure_removes_temp_and_keeps_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("file");
+    std::fs::write(&target, "old").unwrap();
+    let error = replace_file_with(&target, b"new", Some(0o600), &|step| match step {
+        AtomicStep::Rename => Err(io::Error::from_raw_os_error(2)),
+        _ => Ok(()),
+    })
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(2));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "old");
+    assert!(temp_leftovers(dir.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_file_keeps_links_and_creates_a_missing_link_target() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    std::fs::create_dir(path("dotfiles")).unwrap();
+    symlink("dotfiles/real", path("inner")).unwrap();
+    symlink("inner", path("link")).unwrap();
+    // The first write finds no target, the second replaces it.
+    for bytes in ["first", "second"] {
+        replace_file(&path("link"), bytes.as_bytes(), None).unwrap();
+        assert!(is_symlink(&path("link")) && is_symlink(&path("inner")));
+        assert_eq!(
+            std::fs::read_to_string(path("dotfiles/real")).unwrap(),
+            bytes
+        );
+    }
+    symlink("missing/real", path("broken")).unwrap();
+    let error = replace_file(&path("broken"), b"x", None).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("missing/real"), "{error}");
+    assert!(is_symlink(&path("broken")));
+}
+
+#[cfg(unix)]
+#[test]
+fn replace_file_is_private_from_creation_and_sets_the_final_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("file");
+    std::fs::write(&target, "old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    // No mode keeps the one of the file; a given mode wins.
+    for (wanted, expected) in [(None, 0o640), (Some(0o600), 0o600), (Some(0o644), 0o644)] {
+        let created = std::cell::Cell::new(None);
+        replace_file_with(&target, b"new", wanted, &|step| {
+            if step == AtomicStep::Write {
+                let temps = temp_leftovers(dir.path());
+                created.set(Some(mode(&dir.path().join(&temps[0]))));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(created.get(), Some(0o600));
+        assert_eq!(mode(&target), expected);
+    }
+}
+
+type Vars = &'static [(&'static str, &'static str)];
+
+#[test]
+fn home_dir_order() {
+    let table: [(Vars, Option<&str>, Option<&str>); 6] = [
+        (
+            &[("HOME", "/h"), ("USERPROFILE", "/u")],
+            Some("/a"),
+            Some("/h"),
+        ),
+        (
+            &[("HOME", ""), ("USERPROFILE", "/u")],
+            Some("/a"),
+            Some("/u"),
+        ),
+        (&[("USERPROFILE", "/u")], None, Some("/u")),
+        (&[("HOME", ""), ("USERPROFILE", "")], Some("/a"), Some("/a")),
+        (&[], Some("/a"), Some("/a")),
+        (&[("HOME", "")], None, None),
+    ];
+    for (vars, account, expected) in table {
+        let home = home_dir_from(
+            |name| {
+                let (_, value) = vars.iter().find(|(key, _)| *key == name)?;
+                Some(OsString::from(value))
+            },
+            || account.map(PathBuf::from),
+        );
+        assert_eq!(home.as_deref(), expected.map(Path::new), "{vars:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn utf8_vars_skips_pairs_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+    let bad = || OsString::from_vec(vec![0xFF]);
+    let vars = utf8_vars([
+        (OsString::from("GOOD"), OsString::from("한글")),
+        (OsString::from("VALUE"), bad()),
+        (bad(), OsString::from("name")),
+    ]);
+    assert_eq!(vars.len(), 1);
+    assert_eq!(vars["GOOD"], "한글");
+}
+
+#[test]
+fn decode_text_reads_utf8_and_marked_utf16() {
+    let text = "a한😀";
+    let utf16 = |mark: [u8; 2], bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        mark.into_iter()
+            .chain(text.encode_utf16().flat_map(bytes))
+            .collect()
+    };
+    for bytes in [
+        text.as_bytes().to_vec(),
+        ["\u{FEFF}", text].concat().into_bytes(),
+        utf16([0xFF, 0xFE], u16::to_le_bytes),
+        utf16([0xFE, 0xFF], u16::to_be_bytes),
+    ] {
+        assert_eq!(decode_text(&bytes).as_deref(), Ok(text), "{bytes:?}");
+    }
+    assert_eq!(decode_text(b"").as_deref(), Ok(""));
+}
+
+#[test]
+fn decode_text_refuses_damaged_text() {
+    let table: [(&[u8], NotText); 6] = [
+        // CP949 for one Hangul syllable.
+        (b"ab\xC7\xD1", NotText::InvalidUtf8 { offset: 2 }),
+        (b"\xEF\xBB\xBFa\xFF", NotText::InvalidUtf8 { offset: 4 }),
+        (b"\xFF\xFEa", NotText::OddUtf16Length),
+        (b"\xFE\xFF\x00a\x00", NotText::OddUtf16Length),
+        (b"\xFF\xFE\x00\xD8", NotText::LoneSurrogate),
+        (b"\xFE\xFF\xDC\x00\x00a", NotText::LoneSurrogate),
+    ];
+    for (bytes, expected) in table {
+        assert_eq!(decode_text(bytes), Err(expected), "{bytes:?}");
+    }
 }

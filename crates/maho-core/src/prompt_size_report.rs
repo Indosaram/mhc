@@ -51,8 +51,7 @@ pub struct PromptSizeReport {
 }
 fn entry(part: &DynamicSystemPromptPart) -> PromptSizeEntry {
     let mut source = part.source.as_ref().unwrap_or(&part.name).clone();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::PathBuf::from(home);
+    if let Some(home) = maho_support::home_dir() {
         for candidate in [Some(home.clone()), std::fs::canonicalize(home).ok()]
             .into_iter()
             .flatten()
