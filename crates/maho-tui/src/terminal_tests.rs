@@ -922,10 +922,11 @@ fn terminal_logging_raw_mode(writes: &Writes) -> ProcessTerminal {
     terminal_with(io, &Arc::new(ManualClock::default()), None)
 }
 
-/// Starts a terminal, draws `frame`, panics in the owner and returns every write after the frame.
-fn writes_after_a_panic(frame: &str) -> String {
+/// Writes `enter`, starts a terminal, draws `frame` (the renderer's order), panics in the owner and returns every write after the frame.
+fn writes_after_a_panic(enter: &str, frame: &str) -> String {
     let writes: Writes = Rc::default();
     let mut terminal = terminal_logging_raw_mode(&writes);
+    terminal.write(enter);
     terminal.start(Box::new(|_| {}), Box::new(|| {}));
     terminal.write(frame);
     writes.borrow_mut().clear();
@@ -942,7 +943,10 @@ fn writes_after_a_panic(frame: &str) -> String {
 fn a_panic_in_fullscreen_resets_every_mode_and_leaves_the_alternate_screen() {
     with_env(&[], || {
         assert_eq!(
-            writes_after_a_panic("\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[2J\x1b[H\x1b[?25l"),
+            writes_after_a_panic(
+                "\x1b[?1049h\x1b[?7l\x1b[?1000h\x1b[2J\x1b[H\x1b[?25l",
+                "frame"
+            ),
             concat!(
                 "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
                 "\x1b[?2004l\x1b[<u",
@@ -957,7 +961,7 @@ fn a_panic_in_fullscreen_resets_every_mode_and_leaves_the_alternate_screen() {
 fn a_panic_on_the_main_screen_keeps_the_cursor_there_and_drops_the_rest_of_the_frame() {
     with_env(&[("TMUX", Some("/tmp/tmux,1,0"))], || {
         assert_eq!(
-            writes_after_a_panic("\x1b[?2026h\x1b[?7lframe\x1b[?7h\x1b[?2026l"),
+            writes_after_a_panic("", "\x1b[?2026h\x1b[?7lframe\x1b[?7h\x1b[?2026l"),
             concat!(
                 "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2031l",
                 "\x1b[?2004l\x1b[<u\x1b[>4;0m",
@@ -973,8 +977,8 @@ fn a_normal_stop_writes_only_its_own_reset_and_drop_adds_nothing() {
     with_env(&[], || {
         let writes: Writes = Rc::default();
         let mut terminal = terminal_logging_raw_mode(&writes);
-        terminal.start(Box::new(|_| {}), Box::new(|| {}));
         terminal.write("\x1b[?1049h\x1b[?25l");
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
         writes.borrow_mut().clear();
         terminal.stop().expect("stop");
         // The renderer leaves the alternate screen after the terminal stopped.
@@ -1026,6 +1030,7 @@ impl NativePlatformHelper for LoggingConsole {
 /// Logs raw-mode and screen switches into the same list as the console helper's calls.
 struct ConsoleIo {
     log: ConsoleLog,
+    raw: bool,
     leave_raw: Result<(), TerminalError>,
 }
 
@@ -1041,7 +1046,7 @@ impl TerminalIo for ConsoleIo {
         }
     }
     fn is_raw(&self) -> bool {
-        false
+        self.raw
     }
     fn set_raw_mode(&mut self, raw: bool) -> Result<(), TerminalError> {
         self.log
@@ -1059,19 +1064,36 @@ impl TerminalIo for ConsoleIo {
     fn refresh_dimensions(&mut self) {}
 }
 
-fn started_terminal_on_console(
+fn terminal_on_console(
     log: &ConsoleLog,
+    raw: bool,
     leave_raw: Result<(), TerminalError>,
 ) -> ProcessTerminal {
-    let mut terminal = ProcessTerminal::new(ProcessTerminalOptions {
+    ProcessTerminal::new(ProcessTerminalOptions {
         io: Some(Box::new(ConsoleIo {
             log: Arc::clone(log),
+            raw,
             leave_raw,
         })),
         clock: Some(Arc::new(ManualClock::default())),
         native_platform: Some(Arc::new(LoggingConsole(Arc::clone(log)))),
         ..ProcessTerminalOptions::default()
-    });
+    })
+}
+
+fn started_terminal_on_console(
+    log: &ConsoleLog,
+    leave_raw: Result<(), TerminalError>,
+) -> ProcessTerminal {
+    let mut terminal = terminal_on_console(log, false, leave_raw);
+    terminal.start(Box::new(|_| {}), Box::new(|| {}));
+    terminal
+}
+
+/// The fullscreen order: the renderer enters the alternate screen, then the terminal starts.
+fn fullscreen_terminal_on_console(log: &ConsoleLog) -> ProcessTerminal {
+    let mut terminal = terminal_on_console(log, false, Ok(()));
+    terminal.write(ENTER_ALT_SCREEN);
     terminal.start(Box::new(|_| {}), Box::new(|| {}));
     terminal
 }
@@ -1111,32 +1133,31 @@ fn a_failed_raw_mode_switch_does_not_keep_the_other_console_modes() {
     });
 }
 
-/// Without VT output the console prints `?1049l` instead of obeying it. The renderer sends it after
-/// `stop`, on exit and at every editor or suspend hand-off.
+/// Without VT output the console prints `?1049h` and `?1049l` instead of obeying them. The renderer
+/// sends them before `start` and after `stop`, on exit and at every editor or suspend hand-off.
 #[test]
-fn the_console_output_stays_on_until_the_alternate_screen_is_closed() {
+fn the_console_output_is_on_from_before_the_alternate_screen_opens_until_it_is_closed() {
     with_env(&[], || {
         let round_trip = [
             "output on",
+            "alternate screen opened",
             "raw=true",
             "input on",
-            "alternate screen opened",
             "raw=false",
             "input restored",
             "alternate screen closed",
             "output restored",
         ];
         let log = ConsoleLog::default();
-        let mut terminal = started_terminal_on_console(&log, Ok(()));
-        terminal.write(ENTER_ALT_SCREEN);
+        let mut terminal = fullscreen_terminal_on_console(&log);
         terminal.stop().expect("stop");
         terminal.write(&format!("{EXIT_ALT_SCREEN}document"));
         assert_eq!(*log.lock().expect("console log"), round_trip);
 
         // Back from the editor: the output is switched on again, then restored the same way.
         log.lock().expect("console log").clear();
-        terminal.start(Box::new(|_| {}), Box::new(|| {}));
         terminal.write(ENTER_ALT_SCREEN);
+        terminal.start(Box::new(|_| {}), Box::new(|| {}));
         terminal.stop().expect("stop");
         terminal.write(EXIT_ALT_SCREEN);
         drop(terminal);
@@ -1148,8 +1169,7 @@ fn the_console_output_stays_on_until_the_alternate_screen_is_closed() {
 fn a_switch_of_the_running_screen_keeps_the_console_output_on() {
     with_env(&[], || {
         let log = ConsoleLog::default();
-        let mut terminal = started_terminal_on_console(&log, Ok(()));
-        terminal.write(ENTER_ALT_SCREEN);
+        let mut terminal = fullscreen_terminal_on_console(&log);
         terminal.write(EXIT_ALT_SCREEN);
         assert!(
             !log.lock()
@@ -1168,8 +1188,7 @@ fn a_switch_of_the_running_screen_keeps_the_console_output_on() {
 fn a_panic_between_stop_and_the_screen_switch_closes_the_screen_before_the_output_is_restored() {
     with_env(&[], || {
         let log = ConsoleLog::default();
-        let mut terminal = started_terminal_on_console(&log, Ok(()));
-        terminal.write(ENTER_ALT_SCREEN);
+        let mut terminal = fullscreen_terminal_on_console(&log);
         terminal.stop().expect("stop");
         assert!(
             !log.lock()
@@ -1191,6 +1210,33 @@ fn a_panic_between_stop_and_the_screen_switch_closes_the_screen_before_the_outpu
                 "output restored",
             ]
         );
+    });
+}
+
+#[test]
+fn an_owner_that_never_starts_still_closes_the_screen_and_keeps_the_raw_mode_it_found() {
+    with_env(&[], || {
+        for raw in [false, true] {
+            let log = ConsoleLog::default();
+            let mut terminal = terminal_on_console(&log, raw, Ok(()));
+            terminal.write(ENTER_ALT_SCREEN);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _owned = terminal;
+                panic!("failed before start");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                *log.lock().expect("console log"),
+                [
+                    "output on".to_string(),
+                    "alternate screen opened".to_string(),
+                    "alternate screen closed".to_string(),
+                    format!("raw={raw}"),
+                    "input restored".to_string(),
+                    "output restored".to_string(),
+                ]
+            );
+        }
     });
 }
 

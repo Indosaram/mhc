@@ -877,7 +877,7 @@ pub struct ProcessTerminal {
     started: bool,
     /// The renderer's last screen switch was into the alternate screen.
     alt_screen_open: bool,
-    /// `start` switched the console output mode and code page, and they are not back yet.
+    /// The console output mode and code page are switched, and they are not back yet.
     console_output_changed: bool,
     was_raw: bool,
     tmux_exec_file: Option<TmuxExecFile>,
@@ -1359,8 +1359,8 @@ impl ProcessTerminal {
     /// UTF-8 output plus `ENABLE_VIRTUAL_TERMINAL_PROCESSING` before the first write;
     /// [`Self::restore_windows_console_output`] puts the previous state back.
     fn enable_windows_vt_output(&mut self) {
-        // Still on after a stop that left the alternate screen open: enabling again would save the
-        // TUI's own state as the one to restore.
+        // Already on since the alternate screen was entered: enabling again would save the TUI's own
+        // state as the one to restore.
         if self.console_output_changed {
             return;
         }
@@ -1701,9 +1701,20 @@ impl Terminal for ProcessTerminal {
     }
 
     fn write(&mut self, data: &str) {
+        let opens_alt_screen = data
+            .rfind(ALT_SCREEN_SWITCH)
+            .map(|at| data[at..].starts_with(ENTER_ALT_SCREEN));
+        if opens_alt_screen == Some(true) {
+            // The renderer enters the alternate screen before `start`: the console must already obey
+            // the sequence, and an owner that never reaches `start` still needs the mode it had.
+            if !self.started {
+                self.was_raw = self.io.is_raw();
+            }
+            self.enable_windows_vt_output();
+        }
         self.raw_write(data);
-        if let Some(at) = data.rfind(ALT_SCREEN_SWITCH) {
-            self.alt_screen_open = data[at..].starts_with(ENTER_ALT_SCREEN);
+        if let Some(open) = opens_alt_screen {
+            self.alt_screen_open = open;
             self.restore_windows_console_output();
         }
         if !self.write_log_path.is_empty()
