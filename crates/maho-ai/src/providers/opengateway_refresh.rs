@@ -211,7 +211,7 @@ pub fn create_open_gateway_catalog(
         current: Arc::new(Mutex::new(shipped.clone())),
         shipped: Arc::new(shipped),
         shipped_generated_at,
-        client: reqwest::Client::new(),
+        client: crate::utils::http_client::client(),
     }
 }
 

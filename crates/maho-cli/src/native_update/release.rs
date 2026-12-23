@@ -373,7 +373,7 @@ pub async fn latest_from_endpoint(
     let expected_checksum_name = format!("{expected_asset_name}.sha256");
     let expected_signature_name = format!("{expected_asset_name}.minisig");
 
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()

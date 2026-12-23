@@ -14,6 +14,8 @@ pub mod download;
 pub mod env;
 pub mod git_env;
 pub mod home;
+#[cfg(feature = "http")]
+pub mod http;
 pub mod jsonc;
 pub mod misc;
 pub mod paths;

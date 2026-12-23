@@ -23,7 +23,7 @@ pub fn modern_credential_snapshot(
 
 /// Same-origin redirects only (upstream `fetchWithinOrigin`).
 pub fn within_origin_client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    maho_ai::utils::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             let same = attempt
                 .previous()

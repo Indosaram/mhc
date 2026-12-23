@@ -41,7 +41,7 @@ pub fn auth_timeout() -> Duration {
 }
 
 pub async fn validate_api_key(api_base: &str, key: &str) -> Result<(), String> {
-    let response = reqwest::Client::new()
+    let response = maho_ai::utils::http_client::client()
         .get(format!("{}/alpha/whoami", api_base.trim_end_matches('/')))
         .bearer_auth(key)
         .send()

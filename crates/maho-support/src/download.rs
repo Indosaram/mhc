@@ -28,7 +28,7 @@ pub struct Limits {
 /// ends the download with an error instead of holding the caller forever. Non-2xx statuses are
 /// errors.
 pub fn http_fetcher(limits: Limits) -> Fetcher {
-    let client = reqwest::Client::builder()
+    let client = crate::http::client_builder()
         .connect_timeout(limits.connect)
         .read_timeout(limits.idle)
         .timeout(limits.total)

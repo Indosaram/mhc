@@ -102,7 +102,7 @@ async fn fetch_validated_url(
     format: WebfetchFormat,
     reading_body: &std::sync::atomic::AtomicBool,
 ) -> Result<FetchResult, WebfetchError> {
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let mut current = value.to_owned();

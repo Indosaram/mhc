@@ -164,7 +164,7 @@ impl RemoteCatalogProvider {
             self.catalog_base_url,
             encode_component(self.base.id())
         );
-        let client = reqwest::Client::new();
+        let client = maho_ai::utils::http_client::client();
         let mut last_error = String::new();
         for attempt in 0..=REMOTE_CATALOG_MAX_RETRIES {
             signal.throw_if_aborted().map_err(|reason| reason.message)?;

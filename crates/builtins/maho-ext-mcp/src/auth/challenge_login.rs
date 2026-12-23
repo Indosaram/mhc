@@ -76,7 +76,7 @@ impl InteractiveChallengeHandler {
             factory,
             connection,
             opener,
-            client: reqwest::Client::new(),
+            client: maho_ai::utils::http_client::client(),
             port,
         }
     }

@@ -190,7 +190,7 @@ pub struct ImportRepro {
     pub fetch: FetchText,
 }
 pub fn github_fetch() -> FetchText {
-    let client = reqwest::Client::new();
+    let client = maho_ai::utils::http_client::client();
     Arc::new(move |url| {
         let client = client.clone();
         Box::pin(async move {

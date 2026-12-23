@@ -17,7 +17,7 @@ pub async fn download_archive(
     url: &str,
     archive: &Path,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut response = reqwest::Client::new().get(url).send().await?;
+    let mut response = maho_support::http::client().get(url).send().await?;
     if !response.status().is_success() {
         return Err(crate::errors::AstGrepDownloadError::new(format!(
             "HTTP {}: {}",

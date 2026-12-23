@@ -101,7 +101,7 @@ pub(super) async fn token(
             body["service_account_id"] = json!(value);
         }
         let client = options.request.fetch.clone().unwrap_or(
-            reqwest::Client::builder()
+            crate::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|error| error.to_string())?,

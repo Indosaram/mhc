@@ -1327,7 +1327,7 @@ async fn drive(
                 )
                 .as_deref()
                     == Some("1");
-            let mut builder = reqwest::Client::builder().no_proxy();
+            let mut builder = crate::utils::http_client::client_builder().no_proxy();
             if let Some(proxy) = proxy {
                 builder = builder.proxy(
                     reqwest::Proxy::all(proxy.as_str())
@@ -1335,7 +1335,9 @@ async fn drive(
                 );
             }
             if force_http1 {
-                builder = builder.http1_only();
+                builder = builder
+                    .http1_only()
+                    .use_preconfigured_tls(crate::utils::http_client::tls_config(&[b"http/1.1"]));
             }
             builder
                 .build()
