@@ -2,6 +2,7 @@ use crate::definition::ToolError;
 use crate::file_tool_host::normalize_unicode_spaces;
 use crate::fs_error_code::tool_error_from_machine;
 use maho_machine_ops::filesystem_answer;
+use maho_support::home_dir;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
@@ -14,20 +15,15 @@ use unicode_normalization::UnicodeNormalization;
 pub fn expand_path(path: &str, cwd: &Path) -> PathBuf {
     let converted = normalize_unicode_spaces(path);
     if converted != path {
-        let literal = expand_path_with(path, home_variable);
+        let literal = expand_path_with(path, home_dir);
         if std::fs::symlink_metadata(lexical_join(cwd, &literal)).is_ok() {
             return literal;
         }
     }
-    expand_path_with(&converted, home_variable)
+    expand_path_with(&converted, home_dir)
 }
 
-/// The home directory `~` stands for in a path argument.
-pub fn home_variable() -> Option<std::ffi::OsString> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-}
-
-pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+fn expand_path_with(path: &str, home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let expanded = expand_percent_variables(path.strip_prefix('@').unwrap_or(path));
     // Parity with senpi's `normalizePath`: a `/mnt/c/...`, `/cygdrive/c/...` or `/c/...` path pasted
     // from WSL/Git Bash names a Windows drive on Windows, and a `file://` URL is a local path.
@@ -36,12 +32,16 @@ pub fn expand_path_with(path: &str, home: impl FnOnce() -> Option<std::ffi::OsSt
     {
         return local;
     }
-    expand_shell_path(&expanded, home)
+    expand_shell_path_with(&expanded, home)
 }
 
-/// The path a Unix shell spelling names: `~` is `home`, and on Windows `/c/x` and `/tmp/x` are native paths. Every
-/// other character is kept, for a caller whose paths carry no `@`, URL or Unicode space notation.
-pub fn expand_shell_path(path: &str, home: impl FnOnce() -> Option<std::ffi::OsString>) -> PathBuf {
+/// The path a Unix shell spelling names: `~` is the home directory, and on Windows `/c/x` and `/tmp/x` are native
+/// paths. Every other character is kept, for a caller whose paths carry no `@`, URL or Unicode space notation.
+pub fn expand_shell_path(path: &str) -> PathBuf {
+    expand_shell_path_with(path, home_dir)
+}
+
+fn expand_shell_path_with(path: &str, home: impl FnOnce() -> Option<PathBuf>) -> PathBuf {
     let normalized = native_shell_path(path);
     let is_tilde = normalized == "~"
         || normalized.starts_with("~/")
@@ -51,7 +51,7 @@ pub fn expand_shell_path(path: &str, home: impl FnOnce() -> Option<std::ffi::OsS
             .strip_prefix("~/")
             .or_else(|| normalized.strip_prefix("~\\"))
             .unwrap_or("");
-        return PathBuf::from(home).join(rest);
+        return home.join(rest);
     }
     PathBuf::from(normalized.as_ref())
 }
@@ -579,49 +579,40 @@ mod tests {
     }
 
     #[test]
-    fn expand_path_windows_userprofile() {
-        use std::ffi::OsString;
+    fn tilde_is_the_first_home_that_is_not_empty() {
+        use std::{ffi::OsString, path::PathBuf};
 
-        let untouched = super::expand_path_with("~/doc", || None);
-        assert_eq!(untouched, std::path::PathBuf::from("~/doc"));
-
-        let expanded = super::expand_path_with("~/doc", || Some(OsString::from("/fake/profile")));
-        assert_eq!(expanded, std::path::PathBuf::from("/fake/profile/doc"));
-
-        #[cfg(windows)]
-        {
-            let expanded_backslash =
-                super::expand_path_with("~\\doc", || Some(OsString::from(r"C:\Users\test")));
-            assert_eq!(
-                expanded_backslash,
-                std::path::PathBuf::from(r"C:\Users\test\doc")
-            );
+        for (home, profile, expected) in [
+            (Some("/home/me"), Some("/profile"), "/home/me/doc"),
+            (None, Some("/profile"), "/profile/doc"),
+            (Some(""), Some("/profile"), "/profile/doc"),
+            (Some(""), None, "/account/doc"),
+            (None, None, "/account/doc"),
+        ] {
+            let lookup = || {
+                maho_support::home_dir_from(
+                    |name| {
+                        let value = if name == "HOME" { home } else { profile };
+                        value.map(OsString::from)
+                    },
+                    || Some(PathBuf::from("/account")),
+                )
+            };
+            for path in [
+                super::expand_path_with("~/doc", lookup),
+                super::expand_shell_path_with("~/doc", lookup),
+            ] {
+                assert_eq!(path, PathBuf::from(expected), "{home:?} {profile:?}");
+            }
         }
-
-        let mut order = Vec::new();
-        let lookup = |home: Option<&'static str>,
-                      profile: Option<&'static str>,
-                      log: &mut Vec<&'static str>| {
-            home.map(|v| {
-                log.push("HOME");
-                OsString::from(v)
-            })
-            .or_else(|| {
-                log.push("USERPROFILE");
-                profile.map(OsString::from)
-            })
-        };
-
-        let resolved_profile =
-            super::expand_path_with("~/doc", || lookup(None, Some("/profile"), &mut order));
-        assert_eq!(order, vec!["USERPROFILE"]);
-        assert_eq!(resolved_profile, std::path::PathBuf::from("/profile/doc"));
-
-        order.clear();
-        let resolved_home = super::expand_path_with("~/doc", || {
-            lookup(Some("/home"), Some("/profile"), &mut order)
-        });
-        assert_eq!(order, vec!["HOME"]);
-        assert_eq!(resolved_home, std::path::PathBuf::from("/home/doc"));
+        assert_eq!(
+            super::expand_path_with("~/doc", || None),
+            PathBuf::from("~/doc")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            super::expand_path_with("~\\doc", || Some(PathBuf::from(r"C:\Users\test"))),
+            PathBuf::from(r"C:\Users\test\doc")
+        );
     }
 }
