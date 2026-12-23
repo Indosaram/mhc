@@ -22,9 +22,9 @@ async fn edit_bytes_with(
     old: &str,
     new: &str,
 ) -> (Result<ToolResult, ToolError>, Vec<u8>) {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().expect("tempdir");
     let file = temp.path().join("sample.txt");
-    std::fs::write(&file, before).unwrap();
+    std::fs::write(&file, before).expect("write sample");
     let tool = create_edit_tool_definition(temp.path().into(), options);
     let outcome = (tool.execute)(ToolCall {
         id: "edit-bytes",
@@ -34,7 +34,7 @@ async fn edit_bytes_with(
         context: None,
     })
     .await;
-    (outcome, std::fs::read(&file).unwrap())
+    (outcome, std::fs::read(&file).expect("read sample"))
 }
 
 #[test]

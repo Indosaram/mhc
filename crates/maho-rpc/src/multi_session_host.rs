@@ -4865,7 +4865,9 @@ fn route_session_record(
 #[cfg(test)]
 mod handoff_tests {
     use super::*;
-    use crate::session_held::test_support::{plant_foreign_holder, plant_holder_lease};
+    use crate::session_held::test_support::plant_foreign_holder;
+    #[cfg(unix)]
+    use crate::session_held::test_support::plant_holder_lease;
     #[test]
     fn presenter_pipe_paths_are_private_random_pipe_names() {
         let first = presenter_pipe_path();

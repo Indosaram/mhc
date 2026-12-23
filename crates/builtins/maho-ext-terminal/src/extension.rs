@@ -3177,7 +3177,7 @@ mod persistence_tests {
                 &mut manager,
                 &mut monitors,
                 terminal_now_ms(),
-                None,
+                &fixture.context.policy,
                 &fixture.context.settings,
             )
         };

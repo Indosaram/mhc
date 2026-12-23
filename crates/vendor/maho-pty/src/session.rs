@@ -292,7 +292,7 @@ impl PtySession {
             .map(|group| group as u32)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn timeout_armed(&self) -> bool {
         self.timeout.is_some()
     }

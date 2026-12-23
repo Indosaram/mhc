@@ -1,6 +1,6 @@
 //! Port of `packages/coding-agent/test/suite/{kill-guard-bash-input,kill-guard-extension}.test.ts`.
 
-use maho_core::kill_guard::{KILL_GUARD_TAG, active_kill_guard_environment};
+use maho_core::kill_guard::KILL_GUARD_TAG;
 use maho_ext_api::{
     EventBus, EventKind, EventResult, Extension, ExtensionApi, ExtensionContext, ExtensionEvent,
     ExtensionFailure, ExtensionMode, ExtensionRuntime, ExtensionSessionProfile, ExtensionUi,
@@ -10,7 +10,6 @@ use maho_ext_api::{
 };
 use maho_ext_kill_guard::{KillGuardExtension, command_of, plain_submitted_lines};
 use serde_json::json;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -391,7 +390,6 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     }
 
     // Switching off in another session leaves the first session's runtime layer active
-    let agent_shim = h.ctx.agent_dir.join("kill-guard");
     let off = ExtHarness::start(Some(r#"{"terminal":{"killGuard":"off"}}"#), None).await;
     assert_eq!(
         off.call("bash", json!({ "command": REPORTER }))
@@ -409,10 +407,10 @@ async fn kill_guard_extension_blocks_shell_tools_respects_user_off_and_ignores_p
     );
     #[cfg(unix)]
     {
-        let env = active_kill_guard_environment(&BTreeMap::from([(
-            "PATH".into(),
-            "/usr/bin:/bin".into(),
-        )]));
+        let agent_shim = h.ctx.agent_dir.join("kill-guard");
+        let env = maho_core::kill_guard::active_kill_guard_environment(
+            &std::collections::BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        );
         assert!(
             env.get("PATH")
                 .is_some_and(|p| p.contains(agent_shim.to_string_lossy().as_ref())),

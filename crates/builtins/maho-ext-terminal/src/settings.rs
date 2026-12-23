@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// Finds a program by name.
+pub type ToolFinder = Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>;
+
 /// How every command the model starts is launched: bash, background bash, monitors, restored
 /// monitors and the tool child all take the shell, the environment and the sandbox from here.
 #[derive(Clone)]
@@ -29,7 +32,7 @@ pub struct ShellPolicy {
     /// The environment commands start from, before scrubbing.
     pub shell_env: ShellEnvProvider,
     /// Finds the sandbox tool.
-    pub find_tool: Arc<dyn Fn(&str) -> Option<PathBuf> + Send + Sync>,
+    pub find_tool: ToolFinder,
 }
 
 impl Default for ShellPolicy {

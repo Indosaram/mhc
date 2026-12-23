@@ -1334,7 +1334,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let (mut seen, mut output, exit) = {
-            let manager = manager.lock().unwrap();
+            let mut manager = manager.lock().unwrap();
             let runtime = manager.get(&id).unwrap();
             let (seen, output) = runtime.subscribe_output().unwrap();
             (seen, output, runtime.subscribe_exit())

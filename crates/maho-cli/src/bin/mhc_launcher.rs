@@ -288,7 +288,7 @@ mod responsibility {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod launch_tests {
     use super::*;
 

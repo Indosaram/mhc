@@ -469,6 +469,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&outside_file).expect("out"), "keep");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_cannot_smuggle_an_edit_outside_the_roots() {
         let root = tempfile::tempdir().expect("root");
@@ -476,10 +477,7 @@ mod tests {
         let real = outside.path().join("real.txt");
         std::fs::write(&real, "secret").expect("write real");
         let link = root.path().join("link.txt");
-        #[cfg(unix)]
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        #[cfg(not(unix))]
-        return;
         let edit_value = json!({
             "changes": {
                 path_to_uri(&link): [{"range": {"start": {"line":0,"character":0},"end":{"line":0,"character":6}}, "newText": "x"}],

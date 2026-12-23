@@ -824,11 +824,10 @@ pub(crate) mod tests {
         }
         let mut lines = Vec::new();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match events.recv().await.expect("monitor events") {
-                    crate::monitor_registry::MonitorEvent::Line { line, .. } => lines.push(line),
-                    crate::monitor_registry::MonitorEvent::Summary { .. } => break,
-                }
+            while let crate::monitor_registry::MonitorEvent::Line { line, .. } =
+                events.recv().await.expect("monitor events")
+            {
+                lines.push(line);
             }
         })
         .await
