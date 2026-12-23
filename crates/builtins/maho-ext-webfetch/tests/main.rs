@@ -13,3 +13,5 @@ mod native_render;
 mod reader_mode;
 #[path = "signed_in_hosts.rs"]
 mod signed_in_hosts;
+#[path = "socks_proxy.rs"]
+mod socks_proxy;

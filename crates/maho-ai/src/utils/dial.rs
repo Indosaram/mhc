@@ -4,17 +4,17 @@
 use std::error::Error;
 use std::future::{Ready, ready};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use base64::Engine;
 use http::{HeaderValue, Uri};
-use hyper_util::client::legacy::connect::proxy::{SocksV5, Tunnel};
+use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use rustls_pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, lookup_host};
 use tokio_rustls::TlsConnector;
 use tower_service::Service;
@@ -126,34 +126,151 @@ async fn tunnel(proxy: &Url, target: &str) -> Result<BoxedStream, Box<dyn Error 
     if proxy.scheme() == "https" {
         stream = start_tls(stream, proxy, &[]).await?;
     }
-    let connected = Connected(Some(TokioIo::new(stream)));
     let credentials = credentials(proxy);
-    let stream = if is_socks(proxy) {
+    if is_socks(proxy) {
         // `socks5` resolves the name here, `socks5h` leaves it to the proxy.
-        let target = if proxy.scheme() == "socks5" {
+        let destination = socks_destination(target, proxy.scheme() == "socks5").await?;
+        socks_handshake(&mut stream, credentials, &destination).await?;
+        return Ok(stream);
+    }
+    let mut connect = Tunnel::new(Uri::default(), Connected(Some(TokioIo::new(stream))));
+    if let Some((user, password)) = credentials {
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        connect = connect.with_auth(HeaderValue::from_str(&format!("Basic {token}"))?);
+    }
+    Ok(connect.call(target.parse()?).await?.into_inner())
+}
+
+/// `target`, a `host:port`, as RFC 1928 writes an address: its type, the address and the port.
+async fn socks_destination(target: &str, resolve_here: bool) -> io::Result<Vec<u8>> {
+    let address = match target.parse::<SocketAddr>() {
+        Ok(address) => Some(address),
+        Err(_) if resolve_here => Some(
             lookup_host(target)
                 .await?
                 .min_by_key(SocketAddr::is_ipv6)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))?
-                .to_string()
-        } else {
-            target.to_owned()
-        };
-        let mut socks = SocksV5::new(Uri::default(), connected);
-        if let Some((user, password)) = credentials {
-            socks = socks.with_auth(user, password);
-        }
-        socks.call(target.parse()?).await?
-    } else {
-        let mut connect = Tunnel::new(Uri::default(), connected);
-        if let Some((user, password)) = credentials {
-            let token =
-                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
-            connect = connect.with_auth(HeaderValue::from_str(&format!("Basic {token}"))?);
-        }
-        connect.call(target.parse()?).await?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))?,
+        ),
+        Err(_) => None,
     };
-    Ok(stream.into_inner())
+    let mut destination = Vec::new();
+    let port = match address {
+        Some(address) => {
+            match address.ip() {
+                IpAddr::V4(ip) => {
+                    destination.push(1);
+                    destination.extend(ip.octets());
+                }
+                IpAddr::V6(ip) => {
+                    destination.push(4);
+                    destination.extend(ip.octets());
+                }
+            }
+            address.port()
+        }
+        None => {
+            let (host, port) = target.rsplit_once(':').unwrap_or((target, ""));
+            destination.push(3);
+            push_with_length(&mut destination, host)?;
+            port.parse::<u16>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+        }
+    };
+    destination.extend(port.to_be_bytes());
+    Ok(destination)
+}
+
+fn push_with_length(message: &mut Vec<u8>, text: &str) -> io::Result<()> {
+    let length = u8::try_from(text.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SOCKS5 takes at most 255 bytes for a host name, a user name or a password",
+        )
+    })?;
+    message.push(length);
+    message.extend(text.as_bytes());
+    Ok(())
+}
+
+/// RFC 1928, with the login of RFC 1929. hyper-util's `SocksV5` cannot name an IPv6 address: it sends the
+/// bracketed text as a host name.
+async fn socks_handshake(
+    stream: &mut BoxedStream,
+    credentials: Option<(String, String)>,
+    destination: &[u8],
+) -> io::Result<()> {
+    let greeting: &[u8] = if credentials.is_some() {
+        &[5, 2, 0, 2]
+    } else {
+        &[5, 1, 0]
+    };
+    stream.write_all(greeting).await?;
+    let mut choice = [0; 2];
+    stream.read_exact(&mut choice).await?;
+    match (choice, credentials) {
+        ([5, 0], _) => {}
+        ([5, 2], Some((user, password))) => {
+            let mut login = vec![1];
+            push_with_length(&mut login, &user)?;
+            push_with_length(&mut login, &password)?;
+            stream.write_all(&login).await?;
+            let mut answer = [0; 2];
+            stream.read_exact(&mut answer).await?;
+            if answer[1] != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the proxy refused the user name or password",
+                ));
+            }
+        }
+        ([5, _], _) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the proxy asks for a login that the proxy URL does not provide",
+            ));
+        }
+        _ => return Err(not_socks5()),
+    }
+
+    let mut request = vec![5, 1, 0];
+    request.extend(destination);
+    stream.write_all(&request).await?;
+    let mut answer = [0; 4];
+    stream.read_exact(&mut answer).await?;
+    if answer[0] != 5 {
+        return Err(not_socks5());
+    }
+    if answer[1] != 0 {
+        let reason = match answer[1] {
+            2 => "its rules do not allow the connection",
+            3 => "network unreachable",
+            4 => "host unreachable",
+            5 => "connection refused",
+            6 => "time to live expired",
+            8 => "it does not support this type of address",
+            _ => "general failure",
+        };
+        return Err(io::Error::other(format!(
+            "the proxy could not connect: {reason} (SOCKS5 reply {})",
+            answer[1]
+        )));
+    }
+    // The address the proxy connects from, of no use here, precedes the first byte of the target.
+    let length = match answer[3] {
+        1 => 4,
+        3 => usize::from(stream.read_u8().await?),
+        4 => 16,
+        _ => return Err(not_socks5()),
+    };
+    stream.read_exact(&mut vec![0; length + 2]).await?;
+    Ok(())
+}
+
+fn not_socks5() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the proxy did not answer as a SOCKS5 proxy",
+    )
 }
 
 fn credentials(proxy: &Url) -> Option<(String, String)> {
@@ -167,7 +284,7 @@ fn credentials(proxy: &Url) -> Option<(String, String)> {
     ))
 }
 
-/// Hands hyper-util's proxy handshakes the connection to the proxy, which is already open.
+/// Hands hyper-util's CONNECT handshake the connection to the proxy, which is already open.
 struct Connected(Option<TokioIo<BoxedStream>>);
 
 impl Service<Uri> for Connected {
@@ -192,8 +309,8 @@ impl Service<Uri> for Connected {
 mod tests {
     use super::*;
     use crate::utils::connect_proxy::connect_proxy;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
 
     fn env(pairs: &[(&str, String)]) -> ProviderEnv {
         pairs
@@ -318,36 +435,179 @@ mod tests {
         assert_eq!(host("wss://direct.example/"), None);
     }
 
+    /// What a client asked a SOCKS5 proxy for.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Asked {
+        Address(SocketAddr),
+        Name(String, u16),
+    }
+
+    async fn read_text(socket: &mut TcpStream) -> String {
+        let length = socket.read_u8().await.expect("length");
+        let mut text = vec![0; usize::from(length)];
+        socket.read_exact(&mut text).await.expect("text");
+        String::from_utf8(text).expect("UTF-8")
+    }
+
+    /// Serves one connection: answers the request with the code `reply` and, for 0, joins the client to
+    /// `origin` whatever it asked for. Lets in without a login unless `login` names one.
+    async fn socks_proxy(
+        login: Option<(&'static str, &'static str)>,
+        reply: u8,
+        origin: SocketAddr,
+    ) -> (SocketAddr, oneshot::Receiver<Asked>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let address = listener.local_addr().expect("proxy address");
+        let (asked_tx, asked) = oneshot::channel();
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.expect("accept");
+            assert_eq!(client.read_u8().await.expect("version"), 5);
+            let count = client.read_u8().await.expect("method count");
+            let mut methods = vec![0; usize::from(count)];
+            client.read_exact(&mut methods).await.expect("methods");
+            if let Some((user, password)) = login {
+                assert!(methods.contains(&2), "{methods:?}");
+                client.write_all(&[5, 2]).await.expect("ask for a login");
+                assert_eq!(client.read_u8().await.expect("login version"), 1);
+                let given = (read_text(&mut client).await, read_text(&mut client).await);
+                assert_eq!(given, (user.to_owned(), password.to_owned()));
+                client.write_all(&[1, 0]).await.expect("accept login");
+            } else {
+                assert!(methods.contains(&0), "{methods:?}");
+                client.write_all(&[5, 0]).await.expect("choose no login");
+            }
+            let mut request = [0; 4];
+            client.read_exact(&mut request).await.expect("request");
+            assert_eq!(request[..3], [5, 1, 0]);
+            let asked = match request[3] {
+                1 => {
+                    let ip = client.read_u32().await.expect("IPv4 address");
+                    let port = client.read_u16().await.expect("port");
+                    Asked::Address((std::net::Ipv4Addr::from(ip), port).into())
+                }
+                4 => {
+                    let ip = client.read_u128().await.expect("IPv6 address");
+                    let port = client.read_u16().await.expect("port");
+                    Asked::Address((std::net::Ipv6Addr::from(ip), port).into())
+                }
+                3 => {
+                    let name = read_text(&mut client).await;
+                    Asked::Name(name, client.read_u16().await.expect("port"))
+                }
+                other => panic!("address type {other}"),
+            };
+            asked_tx
+                .send(asked)
+                .expect("the test waits for the request");
+            // The bound address is a name here, the only form whose length varies.
+            client
+                .write_all(&[5, reply, 0, 3, 2, b'm', b'e', 0, 0])
+                .await
+                .expect("answer request");
+            if reply == 0 {
+                let mut server = TcpStream::connect(origin).await.expect("reach origin");
+                // Ends when either side goes away, cleanly or not.
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            }
+        });
+        (address, asked)
+    }
+
     #[tokio::test]
     async fn a_socks5h_proxy_gets_the_unresolved_name() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
-        let proxy = listener.local_addr().expect("proxy address");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut greeting = [0; 3];
-            socket.read_exact(&mut greeting).await.expect("greeting");
-            assert_eq!(greeting, [5, 1, 0]);
-            socket.write_all(&[5, 0]).await.expect("choose no login");
-            let mut request = [0; 5];
-            socket.read_exact(&mut request).await.expect("request");
-            assert_eq!(request[..4], [5, 1, 0, 3]);
-            let mut name = vec![0; usize::from(request[4])];
-            socket.read_exact(&mut name).await.expect("host name");
-            let port = socket.read_u16().await.expect("port");
-            socket
-                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-                .await
-                .expect("accept request");
-            answer_ping(&mut socket).await;
-            (String::from_utf8(name).expect("host name is text"), port)
-        });
-        let stream = tunnel(&url(&format!("socks5h://{proxy}")), "origin.invalid:443")
+        let (proxy, asked) = socks_proxy(None, 0, pong_server().await).await;
+        let env = env(&[("ALL_PROXY", format!("socks5h://{proxy}"))]);
+        let stream = connect(&url("http://origin.invalid:8080/"), &[], Some(&env))
             .await
             .expect("tunnel");
         assert_pong(stream).await;
         assert_eq!(
-            server.await.expect("proxy task"),
-            ("origin.invalid".to_owned(), 443)
+            asked.await.expect("request"),
+            Asked::Name("origin.invalid".to_owned(), 8080)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_socks5_proxy_gets_an_ipv6_target_as_an_address() {
+        for scheme in ["socks5", "socks5h"] {
+            let (proxy, asked) = socks_proxy(None, 0, pong_server().await).await;
+            let env = env(&[("ALL_PROXY", format!("{scheme}://{proxy}"))]);
+            let stream = connect(&url("http://[2001:db8::1]:8080/"), &[], Some(&env))
+                .await
+                .expect("tunnel");
+            assert_pong(stream).await;
+            assert_eq!(
+                asked.await.expect("request"),
+                Asked::Address("[2001:db8::1]:8080".parse().expect("address")),
+                "{scheme}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socks5_proxy_gets_the_login_and_the_resolved_address() {
+        let login = Some(("us@er", "pa:ss"));
+        let (proxy, asked) = socks_proxy(login, 0, pong_server().await).await;
+        let proxy = url(&format!("socks5://us%40er:pa%3Ass@{proxy}"));
+        let stream = tunnel(&proxy, "localhost:8080").await.expect("tunnel");
+        assert_pong(stream).await;
+        let Asked::Address(address) = asked.await.expect("request") else {
+            panic!("the name was not resolved");
+        };
+        assert!(address.ip().is_loopback(), "{address}");
+        assert_eq!(address.port(), 8080);
+    }
+
+    #[tokio::test]
+    async fn a_socks_refusal_is_explained() {
+        let (proxy, _asked) = socks_proxy(None, 2, pong_server().await).await;
+        let env = env(&[("ALL_PROXY", format!("socks5h://{proxy}"))]);
+        let error = connect(&url("http://origin.invalid/"), &[], Some(&env))
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "Connection to origin.invalid:80 through the proxy socks5h://{proxy} failed: the proxy could \
+                 not connect: its rules do not allow the connection (SOCKS5 reply 2)"
+            )
+        );
+    }
+
+    /// The clients that reqwest connects have SOCKS too.
+    #[tokio::test]
+    async fn reqwest_goes_through_a_socks_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
+        let origin = listener.local_addr().expect("origin address");
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.expect("request head"));
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong")
+                .await
+                .expect("answer");
+        });
+        let (proxy, asked) = socks_proxy(None, 0, origin).await;
+        let body = crate::utils::http_client::client_builder()
+            .proxy(reqwest::Proxy::all(format!("socks5h://{proxy}")).expect("proxy URL"))
+            .build()
+            .expect("client")
+            .get("http://origin.invalid/")
+            .send()
+            .await
+            .expect("response")
+            .text()
+            .await
+            .expect("body");
+        assert_eq!(body, "pong");
+        assert_eq!(
+            asked.await.expect("request"),
+            Asked::Name("origin.invalid".to_owned(), 80)
         );
     }
 }

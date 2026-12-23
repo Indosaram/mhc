@@ -95,8 +95,15 @@ pub fn format_http_idle_timeout_ms(timeout_ms: u64) -> String {
     format!("{} sec", timeout_ms / 1000)
 }
 
-/// Applies the HTTP proxy to the environment. In a multi-session RPC process the proxy is
-/// process-global, so a conflicting value is an error rather than a silent override.
+/// Whether `env` sets `name` in any case: Unix programs read `http_proxy` as well as `HTTP_PROXY`, and on
+/// Windows they are one variable.
+pub(crate) fn env_has(env: &HashMap<String, String>, name: &str) -> bool {
+    env.keys().any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// Applies the HTTP proxy to the environment, which wins where it names a proxy itself. In a
+/// multi-session RPC process the proxy is process-global, so a conflicting value is an error rather than
+/// a silent override.
 pub fn apply_http_proxy_settings(
     http_proxy: Option<&str>,
     is_multi_session_rpc: bool,
@@ -113,10 +120,14 @@ pub fn apply_http_proxy_settings(
             return Err("Multi-session RPC shares one process-global HTTP proxy; proxy settings must be fixed at process startup.".to_owned());
         }
     }
-    env.entry("HTTP_PROXY".to_owned())
-        .or_insert_with(|| proxy.to_owned());
-    env.entry("HTTPS_PROXY".to_owned())
-        .or_insert_with(|| proxy.to_owned());
+    if env_has(env, "ALL_PROXY") {
+        return Ok(());
+    }
+    for name in ["HTTP_PROXY", "HTTPS_PROXY"] {
+        if !env_has(env, name) {
+            env.insert(name.to_owned(), proxy.to_owned());
+        }
+    }
     Ok(())
 }
 
@@ -194,6 +205,25 @@ mod tests {
             env.get("HTTPS_PROXY").map(String::as_str),
             Some("http://proxy")
         );
+    }
+
+    #[test]
+    fn every_spelling_in_the_environment_wins_over_the_setting() {
+        let mut env = HashMap::from([("https_proxy".to_owned(), "http://mine".to_owned())]);
+        apply_http_proxy_settings(Some("http://proxy"), false, &mut env).expect("apply");
+        assert_eq!(
+            env,
+            HashMap::from([
+                ("https_proxy".to_owned(), "http://mine".to_owned()),
+                ("HTTP_PROXY".to_owned(), "http://proxy".to_owned()),
+            ])
+        );
+        for name in ["ALL_PROXY", "all_proxy"] {
+            let before = HashMap::from([(name.to_owned(), "socks5h://mine".to_owned())]);
+            let mut env = before.clone();
+            apply_http_proxy_settings(Some("http://proxy"), false, &mut env).expect("apply");
+            assert_eq!(env, before);
+        }
     }
 
     #[test]

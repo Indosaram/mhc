@@ -53,7 +53,8 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
-winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
+# "advapi": system_proxy.rs reads the Internet Settings from the registry.
+winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "kernel"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

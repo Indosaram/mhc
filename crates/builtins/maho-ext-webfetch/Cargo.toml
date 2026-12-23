@@ -20,7 +20,7 @@ maho-ext-api = { path = "../../maho-ext-api" }
 maho-tui = { path = "../../maho-tui" }
 maho-interactive = { path = "../../maho-interactive" }
 thiserror = "=2.0.20"
-reqwest = { version = "=0.13.2", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "=0.13.2", default-features = false, features = ["rustls", "socks", "stream"] }
 url = "=2.5.9"
 regex = "=1.12.3"
 getrandom = "=0.4.2"

@@ -280,6 +280,22 @@ fn run() -> Result<(), String> {
     if maho_cli::cli::auth_command::is_auth_command_help(&argv) {
         return output(maho_cli::cli::auth_command::auth_command_help());
     }
+    // senpi main.ts:944-945: the bootstrap (project-untrusted) global `httpProxy` before
+    // package commands and the runtime; still single-threaded here. mhc also applies it before model
+    // discovery and the auth commands, which use the network, and falls back to the system's proxy.
+    {
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let current = maho_core::config::current_env();
+        let next = maho_cli::cli::setup::bootstrap_http_proxy_env(
+            &argv,
+            &cwd.to_string_lossy(),
+            &maho_core::config::get_agent_dir(),
+            &maho_core::config::home_dir(),
+            &current,
+            maho_core::system_proxy::read_system_proxy,
+        )?;
+        maho_process_env::apply(&current, &next);
+    }
     let env = maho_core::config::current_env();
     let grok = maho_cli::cli::grok_neo_gate::is_grok_neo_enabled(&env);
     if maho_cli::cli::models_command::is_models_discover_command(&argv) {
@@ -434,20 +450,6 @@ fn run() -> Result<(), String> {
             if code != 0 { std::process::exit(code); }
             Ok(())
         });
-    }
-    // senpi main.ts:944-945: the bootstrap (project-untrusted) global `httpProxy` before package
-    // commands and the runtime; still single-threaded here.
-    {
-        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let current = maho_core::config::current_env();
-        let next = maho_cli::cli::setup::bootstrap_http_proxy_env(
-            &argv,
-            &cwd.to_string_lossy(),
-            &maho_core::config::get_agent_dir(),
-            &maho_core::config::home_dir(),
-            &current,
-        )?;
-        maho_process_env::apply(&current, &next);
     }
     if let Some(command) = maho_cli::package_manager_cli::parse_package_command(&argv) {
         use maho_cli::package_manager_cli::{
