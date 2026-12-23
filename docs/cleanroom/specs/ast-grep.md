@@ -32,7 +32,10 @@ file disappears. Candidates are tried in this order, and the first one that pass
 1. the environment override `OMO_AST_GREP_SG_PATH` (interface fact; trimmed; empty is ignored);
 2. a managed install under `~/.omo/runtime/ast-grep/<platform>-<arch>/` (on-disk path, interface
    fact);
-3. `ast-grep`, then `sg`, looked up on `PATH` (with `.exe` on Windows);
+3. `ast-grep`, then `sg`, looked up on `PATH` (with `.exe` on Windows). On Windows, then for each
+   `PATH` directory holding npm's `ast-grep.cmd`: `node_modules/@ast-grep/cli/ast-grep.exe` below
+   it, then `ast-grep.exe` in the `@ast-grep/cli-win32-<arch>-msvc` package nested in that one. The
+   `.cmd` is never run, because batch files cannot take arguments with line breaks;
 4. the standard Homebrew bin directories of the platform (interface fact: these are the
    locations Homebrew documents for macOS on Apple silicon and Intel, and for Linuxbrew).
 

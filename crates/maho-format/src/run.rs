@@ -1,5 +1,7 @@
 //! Spec §5: binary lookup, running a formatter command, line counts, and sharing one run per path.
 use crate::detect::FormatterKind;
+use maho_lsp::client::ServerTree;
+use maho_support::{ProgramSearch, find_program};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
@@ -53,25 +55,6 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Executable suffixes tried after the bare name.
-fn suffixes() -> Vec<String> {
-    let mut list = vec![String::new()];
-    if cfg!(windows) {
-        let path_ext = std::env::var("PATHEXT").unwrap_or_default();
-        for ext in path_ext
-            .split(';')
-            .filter(|ext| !ext.is_empty())
-            .map(str::to_ascii_lowercase)
-            .chain([".exe", ".cmd", ".bat"].map(str::to_owned))
-        {
-            if !list.contains(&ext) {
-                list.push(ext);
-            }
-        }
-    }
-    list
-}
-
 impl Host {
     pub fn new(search_path: Option<Vec<PathBuf>>, home: Option<PathBuf>) -> Self {
         Self {
@@ -93,11 +76,7 @@ impl Host {
 
     /// The user's home directory.
     pub fn home_dir(&self) -> Option<PathBuf> {
-        self.home.clone().or_else(|| {
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .filter(|home| !home.is_empty())
-                .map(PathBuf::from)
-        })
+        self.home.clone().or_else(maho_support::home_dir)
     }
 
     /// Project-local tool directories from `cwd` upwards (the LSP installer's bases), then `PATH`.
@@ -109,32 +88,50 @@ impl Host {
         program: &str,
         project_trusted: bool,
     ) -> Option<PathBuf> {
-        let mut directories: Vec<PathBuf> = if project_trusted {
-            cwd.ancestors()
-                .flat_map(maho_lsp::config::additional_path_bases)
-                .collect()
-        } else {
-            Vec::new()
+        let search = ProgramSearch {
+            env: &|name| std::env::var_os(name),
+            cwd,
+            windows: cfg!(windows),
         };
-        match &self.search_path {
-            Some(paths) => directories.extend(paths.iter().cloned()),
-            None => {
-                let path: OsString = std::env::var_os("PATH")
-                    .or_else(|| std::env::var_os("Path"))
-                    .unwrap_or_default();
-                directories.extend(std::env::split_paths(&path));
-            }
-        }
-        let suffixes = suffixes();
-        directories.iter().find_map(|directory| {
-            suffixes
-                .iter()
-                .map(|suffix| directory.join(format!("{program}{suffix}")))
-                .find(|candidate| candidate.is_file())
-        })
+        self.resolve_binary_with(program, project_trusted, &search)
     }
 
-    /// Runs `program args` in `cwd` with all stdio discarded; killed after `timeout`.
+    /// [`Host::resolve_binary`] for `search.cwd` with the lookup rules and environment of
+    /// `search`.
+    pub fn resolve_binary_with(
+        &self,
+        program: &str,
+        project_trusted: bool,
+        search: &ProgramSearch<'_>,
+    ) -> Option<PathBuf> {
+        // `./` makes the shared lookup check one directory instead of `PATH`.
+        let local_name = format!("./{program}");
+        let find_in = |directory: &Path| {
+            let search = ProgramSearch {
+                env: search.env,
+                cwd: directory,
+                windows: search.windows,
+            };
+            find_program(&local_name, &search)
+        };
+        let in_project = || {
+            search
+                .cwd
+                .ancestors()
+                .flat_map(maho_lsp::config::additional_path_bases)
+                .find_map(|directory| find_in(&directory))
+        };
+        project_trusted
+            .then(in_project)
+            .flatten()
+            .or_else(|| match &self.search_path {
+                Some(paths) => paths.iter().find_map(|directory| find_in(directory)),
+                None => find_program(program, search),
+            })
+    }
+
+    /// Runs `program args` in `cwd` with all stdio discarded; killed after `timeout`, together with
+    /// the processes it started (npm programs run behind a `cmd.exe` wrapper on Windows).
     pub async fn run(
         &self,
         program: &Path,
@@ -142,23 +139,24 @@ impl Host {
         cwd: &Path,
         timeout: Duration,
     ) -> Exit {
-        let mut command = command_for(program, args);
+        let mut command = tokio::process::Command::new(program);
         command
+            .args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
         self.processes.fetch_add(1, Ordering::SeqCst);
-        let Ok(mut child) = command.spawn() else {
+        let Ok(mut tree) = ServerTree::spawn(&mut command) else {
             return Exit::Broken;
         };
-        match tokio::time::timeout(timeout, child.wait()).await {
+        match tokio::time::timeout(timeout, tree.child.wait()).await {
             Ok(Ok(status)) if status.success() => Exit::Success,
             Ok(Ok(_)) => Exit::Failure,
             Ok(Err(_)) => Exit::Broken,
             Err(_) => {
-                let _ = child.kill().await;
+                tree.kill();
+                let _ = tree.child.wait().await;
                 Exit::TimedOut
             }
         }
@@ -175,17 +173,17 @@ impl Host {
         input: Vec<u8>,
         timeout: Duration,
     ) -> Option<(i32, Vec<u8>)> {
-        let mut command = command_for(program, args);
+        let mut command = tokio::process::Command::new(program);
         command
+            .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+            .stderr(Stdio::null());
         self.processes.fetch_add(1, Ordering::SeqCst);
-        let mut child = command.spawn().ok()?;
-        let mut stdin = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
+        let mut tree = ServerTree::spawn(&mut command).ok()?;
+        let mut stdin = tree.child.stdin.take()?;
+        let mut stdout = tree.child.stdout.take()?;
         // Feeding stdin from its own task keeps a child that answers before it has read all of it
         // from stalling on a full pipe; closing stdin at the end of the task is the end of input.
         tokio::spawn(async move {
@@ -194,14 +192,15 @@ impl Host {
         let exchange = async {
             let mut output = Vec::new();
             stdout.read_to_end(&mut output).await.ok()?;
-            let status = child.wait().await.ok()?;
+            let status = tree.child.wait().await.ok()?;
             Some((status, output))
         };
         match tokio::time::timeout(timeout, exchange).await {
             Ok(Some((status, output))) => status.code().map(|code| (code, output)),
             Ok(None) => None,
             Err(_) => {
-                let _ = child.kill().await;
+                tree.kill();
+                let _ = tree.child.wait().await;
                 None
             }
         }
@@ -253,31 +252,6 @@ fn restore(file: &Path, before: &[u8]) {
     if std::fs::read(file).ok().as_deref() != Some(before) {
         let _ = std::fs::write(file, before);
     }
-}
-
-#[cfg(windows)]
-fn command_for(program: &Path, args: &[OsString]) -> tokio::process::Command {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let shim = program
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|ext| ext == "cmd" || ext == "bat");
-    let mut command = if shim {
-        let mut command = tokio::process::Command::new("cmd.exe");
-        command.arg("/d").arg("/c").arg(program);
-        command
-    } else {
-        tokio::process::Command::new(program)
-    };
-    command.args(args).creation_flags(CREATE_NO_WINDOW);
-    command
-}
-
-#[cfg(not(windows))]
-fn command_for(program: &Path, args: &[OsString]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(program);
-    command.args(args);
-    command
 }
 
 /// Number of `\n`-separated segments (a trailing newline adds one).
