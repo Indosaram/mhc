@@ -76,28 +76,55 @@ pub fn subscribe_frame(subscription: &Value) -> Value {
 
 /// Upstream `openRpcObserver`. A terminal control socket (`socketNeedsHandshake`) takes the secret
 /// handshake; every other endpoint takes the authenticated public challenge first
-/// (`connectAuthenticatedRpcSocket`, itself an observing read). `key_root` is `RpcKeyOptions.keyRoot`.
-#[cfg(unix)]
+/// (`connectAuthenticatedRpcSocket`, itself an observing read); on Windows both kinds take the secret
+/// handshake of the endpoint's named pipe. `key_root` is `RpcKeyOptions.keyRoot`. An error of kind
+/// `NotFound` or `ConnectionRefused` says that nothing serves the endpoint.
 pub async fn open_rpc_observer(
     socket_path: &str,
     subscription: &Value,
     handlers: RpcObserverHandlers,
     key_root: Option<&std::path::Path>,
-) -> Result<RpcObserver, String> {
+) -> std::io::Result<RpcObserver> {
+    let (stream, secret) = connect_endpoint(socket_path, key_root).await?;
+    Ok(observe_stream(
+        stream,
+        socket_path.to_owned(),
+        subscription,
+        secret,
+        handlers,
+    ))
+}
+
+/// The connection and the handshake secret still to be sent on it.
+#[cfg(windows)]
+async fn connect_endpoint(
+    socket_path: &str,
+    _key_root: Option<&std::path::Path>,
+) -> std::io::Result<(maho_rpc::rpc_client::RpcStream, Option<Vec<u8>>)> {
+    let stream =
+        maho_rpc::rpc_client::connect_windows_pipe(std::path::Path::new(socket_path), None).await?;
+    Ok((stream, None))
+}
+
+/// The connection and the handshake secret still to be sent on it.
+#[cfg(unix)]
+async fn connect_endpoint(
+    socket_path: &str,
+    key_root: Option<&std::path::Path>,
+) -> std::io::Result<(maho_rpc::rpc_client::RpcStream, Option<Vec<u8>>)> {
     use maho_rpc::socket_transport::{
         SOCKET_HANDSHAKE_TIMEOUT_MS, read_socket_secret, resolve_socket_transport_address,
         socket_secret_path,
     };
-    let needs_handshake = maho_rpc::host_endpoints::is_tui_control_socket(socket_path);
-    let (stream, secret) = if needs_handshake {
-        let secret = read_socket_secret(std::path::Path::new(&socket_secret_path(socket_path)?))
-            .map_err(|error| error.to_string())?;
+    use std::io::Error;
+    if maho_rpc::host_endpoints::is_tui_control_socket(socket_path) {
+        let secret_path = socket_secret_path(socket_path).map_err(Error::other)?;
+        let secret = read_socket_secret(std::path::Path::new(&secret_path))?;
         let address =
-            resolve_socket_transport_address(socket_path, "linux", Some(secret.as_slice()))?;
-        let stream = tokio::net::UnixStream::connect(address)
-            .await
-            .map_err(|error| error.to_string())?;
-        (stream, Some(secret.to_vec()))
+            resolve_socket_transport_address(socket_path, "linux", Some(secret.as_slice()))
+                .map_err(Error::other)?;
+        let stream = tokio::net::UnixStream::connect(address).await?;
+        Ok((stream, Some(secret.to_vec())))
     } else {
         // Native divergence: upstream's first frame also carries `origin_host_instance`; the native
         // challenge (as maho-cli's host transport) sends the bare observing `get_protocol_info`.
@@ -108,19 +135,12 @@ pub async fn open_rpc_observer(
             key_root,
         )
         .await
-        .map_err(|error| error.to_string())?;
-        (
-            socket.into_stream().map_err(|error| error.to_string())?,
-            None,
-        )
-    };
-    Ok(observe_stream(
-        stream,
-        socket_path.to_owned(),
-        subscription,
-        secret,
-        handlers,
-    ))
+        .map_err(|error| match error.downcast::<Error>() {
+            Ok(io) => *io,
+            Err(error) => Error::other(error),
+        })?;
+        Ok((socket.into_stream()?, None))
+    }
 }
 
 /// The connected half of `openRpcObserver`: send the (optional) handshake secret and the subscribe
