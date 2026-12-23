@@ -3,7 +3,7 @@
 //! tools, hooks, terminal tools and the CLI shutdown paths must share one registry.
 
 use base64::Engine;
-use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash, find_system_windows_bash};
+use maho_agent::shell_lookup::{configured_bash, find_system_unix_bash};
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -27,7 +27,9 @@ pub struct ShellConfig {
     pub kind: Option<ShellKind>,
 }
 
-pub use maho_agent::shell_lookup::{GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV};
+pub use maho_agent::shell_lookup::{
+    GIT_BASH_PATH_ENV, MSYS_LOGIN_SHELL_ENV, find_system_windows_bash, is_wsl_launcher,
+};
 
 fn is_legacy_wsl_bash_path(path: &str) -> bool {
     let normalized = path.replace('/', "\\").to_lowercase();
@@ -256,7 +258,7 @@ pub fn kill_tracked_detached_children() {
         if let Ok(pid) = u32::try_from(entry.pid) {
             kill_windows_process_tree(
                 pid,
-                &windows_taskkill_candidates(&std::env::vars().collect()),
+                &windows_taskkill_candidates(&maho_support::utf8_env().into_iter().collect()),
             );
         }
     }
@@ -355,7 +357,7 @@ pub fn kill_process_tree(pid: i32) {
     if let Ok(pid) = u32::try_from(pid) {
         kill_windows_process_tree(
             pid,
-            &windows_taskkill_candidates(&std::env::vars().collect()),
+            &windows_taskkill_candidates(&maho_support::utf8_env().into_iter().collect()),
         );
     }
 }

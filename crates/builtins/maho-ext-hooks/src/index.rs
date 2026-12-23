@@ -1,7 +1,7 @@
 use crate::command_runner::{CommandHookRunOptions, run_command_hook};
 use crate::config_loader::{HookConfigLoaderOptions, load_hook_config_sources_async};
 use crate::dispatcher::{
-    HookDispatchDecision, HookDispatchResult, dispatch_hook_event_with_status,
+    HookDispatchDecision, HookDispatchResult, HookDispatchSummary, dispatch_hook_event_with_status,
 };
 use crate::prompt_adapter::*;
 use crate::tool_adapter::*;
@@ -10,7 +10,7 @@ use crate::trust_state_json::empty_hook_trust_state;
 use crate::trust_storage::FileHookStateStorage;
 use crate::types::{HookTrustState, ParsedHookConfig};
 use maho_ext_api::types::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub struct HookRuntimeState {
@@ -254,7 +254,41 @@ async fn dispatch(
     .map_err(|error| ExtensionFailure::new(error.to_string()))?;
     lifecycle_diagnostics.extend(result.diagnostics);
     result.diagnostics = lifecycle_diagnostics;
+    static WARNED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    let session = ctx.session_manager.session_id();
+    for warning in new_missing_bash_warnings(session, &result.summaries, &WARNED) {
+        if ctx.has_ui {
+            ctx.ui.notify(&warning, NotificationType::Warning);
+        } else {
+            maho_ext_api::diagnostic(&warning);
+        }
+    }
     Ok(result)
+}
+/// A warning for each hook that ran in cmd.exe for lack of a bash, once per session and command.
+///
+/// Such a hook can fail to parse and then not block, which looks like permission, so the user is told.
+fn new_missing_bash_warnings(
+    session: &str,
+    summaries: &[HookDispatchSummary],
+    warned: &Mutex<BTreeSet<(String, String)>>,
+) -> Vec<String> {
+    let mut warned = warned
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    summaries
+        .iter()
+        .filter(|summary| summary.run.without_bash)
+        .filter(|summary| warned.insert((session.to_owned(), summary.run.command.clone())))
+        .map(|summary| {
+            format!(
+                "The {} hook \"{}\" ran in cmd.exe because no usable bash was found. If it is written for bash, it can fail there without blocking anything. Install Git for Windows, or give the hook a \"commandWindows\" ({}).",
+                summary.handler.event.as_str(),
+                summary.run.command,
+                summary.handler.source.source_path
+            )
+        })
+        .collect()
 }
 #[derive(Default)]
 struct Pending {
@@ -737,6 +771,53 @@ mod tests {
             defer_macrotask: None,
             compaction_signal: Default::default(),
         }
+    }
+    #[tokio::test]
+    async fn a_hook_that_found_no_bash_is_reported_once_per_session() -> std::io::Result<()> {
+        let mut summaries = Vec::new();
+        for (command, without_bash) in [("exit 0", true), ("exit 1", false)] {
+            let handler = crate::schema::parse_hook_config(
+                &serde_json::json!({"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":command}]}]}}),
+                &crate::types::HookSourceMetadata {
+                    scope: crate::types::HookSourceScope::Project,
+                    source_path: "/repo/hooks.json".to_owned(),
+                    display_order: 0,
+                    discovered_at: crate::types::HookDiscoveryTiming::PreSession,
+                    plugin_root: None,
+                    manifest_path: None,
+                    plugin_env: None,
+                },
+            )
+            .executable_handlers
+            .remove(0);
+            let mut run = run_command_hook(
+                &handler,
+                &serde_json::json!({"event":"PreToolUse"}),
+                CommandHookRunOptions {
+                    cwd: &std::env::temp_dir(),
+                    env_passthrough: &[],
+                    output_policy: None,
+                    signal: None,
+                    source_env: None,
+                },
+            )
+            .await?;
+            run.without_bash = without_bash;
+            summaries.push(HookDispatchSummary {
+                completion_index: 0,
+                diagnostics: Vec::new(),
+                handler,
+                output: Default::default(),
+                run,
+            });
+        }
+        let warned = Mutex::default();
+        let first = new_missing_bash_warnings("one", &summaries, &warned);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("\"exit 0\""), "{first:?}");
+        assert!(new_missing_bash_warnings("one", &summaries, &warned).is_empty());
+        assert_eq!(new_missing_bash_warnings("two", &summaries, &warned), first);
+        Ok(())
     }
     #[test]
     fn typed_ask_user_input_projects_from_shared_payloads() {
