@@ -697,6 +697,23 @@ pub(crate) fn unpacked_entry(entry: &Value) -> Cow<'_, Value> {
     Cow::Owned(entry)
 }
 
+/// `entry` with the packed message fields named in `fields` restored and every other packed value
+/// left as its token; borrowed when none of them is packed.
+pub(crate) fn with_unpacked_fields<'a>(entry: &'a Value, fields: &[&str]) -> Cow<'a, Value> {
+    let mut entry = Cow::Borrowed(entry);
+    for field in fields {
+        let unpacked = entry
+            .get("message")
+            .and_then(|message| message.get(field))
+            .and_then(Value::as_str)
+            .and_then(unpack_json);
+        if let Some(unpacked) = unpacked {
+            entry.to_mut()["message"][*field] = unpacked;
+        }
+    }
+    entry
+}
+
 fn pack_json(value: &mut Value) {
     let filled = match value {
         Value::Array(items) => !items.is_empty(),

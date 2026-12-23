@@ -162,7 +162,7 @@ pub fn collect_cache_misses<'a>(
 }
 
 /// Collects `(timestamp, model, CacheMiss)` tuples by streaming borrowed entries (such as
-/// `SessionManager::visit_history_unmaterialized`), avoiding full history materialization and
+/// `SessionManager::visit_history_fields`), avoiding full history materialization and
 /// cloning.
 pub fn collect_cache_misses_visiting(
     visit: impl FnOnce(&mut dyn FnMut(&Value)),

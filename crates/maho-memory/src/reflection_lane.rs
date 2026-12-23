@@ -291,20 +291,16 @@ pub fn transcript_entries(entries: &[Value]) -> Vec<TranscriptEntry> {
         .collect()
 }
 
-/// The part of `entries` that [`transcript_entries`] reads: the user and assistant text, as entries
-/// that give the same transcript.
-pub(crate) fn conversation_entries(entries: &[Value]) -> Vec<Value> {
-    transcript_entries(entries)
-        .into_iter()
-        .map(|turn| {
-            serde_json::json!({
-                "type": "message",
-                "id": turn.source_message_id,
-                "timestamp": turn.captured_at,
-                "message": {"role": turn.kind, "content": turn.text},
-            })
-        })
-        .collect()
+/// The part of `entry` that [`transcript_entries`] and the facts lane read, its user or assistant
+/// text, as an entry that gives the same turn; `None` when it has none.
+pub(crate) fn conversation_entry(entry: &Value) -> Option<Value> {
+    let turn = transcript_entries(std::slice::from_ref(entry)).pop()?;
+    Some(serde_json::json!({
+        "type": "message",
+        "id": turn.source_message_id,
+        "timestamp": turn.captured_at,
+        "message": {"role": turn.kind, "content": turn.text},
+    }))
 }
 
 fn journal_path(store: &MemoryStore, session: &str) -> PathBuf {
@@ -1979,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn conversation_entries_drop_tool_output_and_give_the_same_transcript() {
+    fn conversation_entries_give_the_same_transcript_without_tool_output() {
         let mut history = entries();
         history[0]["timestamp"] = "2026-01-01T00:00:00.000Z".into();
         history.push(serde_json::json!({"type": "message", "id": "a2", "message": {"role": "assistant", "content": [
@@ -1989,7 +1985,7 @@ mod tests {
         history.push(
             serde_json::json!({"type": "custom", "id": "n1", "customType": "note", "data": {}}),
         );
-        let kept = conversation_entries(&history);
+        let kept: Vec<Value> = history.iter().filter_map(conversation_entry).collect();
         assert_eq!(transcript_entries(&kept), transcript_entries(&history));
         assert_eq!(kept.len(), 3);
     }

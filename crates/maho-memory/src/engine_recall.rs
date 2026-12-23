@@ -3,6 +3,8 @@
 //! Behaviour spec: `docs/cleanroom/specs/memory-engine.md` §6. Queries come from
 //! [`crate::recall_planner`], selection and the never-repeat rule from [`crate::recall_wire`], and the
 //! per-session record of what was shown from [`crate::ledger`].
+use std::cell::Cell;
+
 use serde_json::Value;
 
 use crate::bm25::RecallDocument;
@@ -23,30 +25,38 @@ pub struct RecallInput {
     pub tool_texts: Vec<String>,
 }
 
-/// Read the last user messages and tool-call arguments from session entries, then add `prompt`.
-pub fn recall_input(entries: &[Value], prompt: &str) -> RecallInput {
+/// Read the last user messages and tool-call arguments from the session history, then add `prompt`.
+// PERF-DIVERGENCE(memory-engine.md §6): every prompt copied the whole history for these few texts;
+// this walks it newest first and materializes only messages of a role that still lacks texts.
+pub fn recall_input(session: &dyn maho_ext_api::SessionManager, prompt: &str) -> RecallInput {
+    let (users, tools) = (Cell::new(0), Cell::new(0));
+    // Both newest first.
     let mut user_texts = Vec::new();
     let mut tool_texts = Vec::new();
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) != Some("message") {
-            continue;
-        }
-        let Some(message) = entry.get("message") else {
-            continue;
-        };
+    let wanted = |entry: &Value| {
+        entry.get("type").and_then(Value::as_str) == Some("message")
+            && match entry.pointer("/message/role").and_then(Value::as_str) {
+                Some("user") => users.get() < USER_TEXTS,
+                Some("assistant") => tools.get() < TOOL_TEXTS,
+                _ => false,
+            }
+    };
+    session.for_each_entry_rev_where(&wanted, &mut |entry| {
+        let entry = crate::engine_session::entry_value(entry);
+        let message = &entry["message"];
         match message.get("role").and_then(Value::as_str) {
             Some("user") => {
-                let turns = crate::engine::conversation_turns(std::slice::from_ref(entry));
+                let turns = crate::engine::conversation_turns(std::slice::from_ref(&entry));
                 user_texts.extend(turns.into_iter().map(|turn| turn.text));
             }
             Some("assistant") => {
                 let blocks = message.get("content").and_then(Value::as_array);
-                for block in blocks.into_iter().flatten() {
+                for block in blocks.into_iter().flatten().rev() {
                     if block.get("type").and_then(Value::as_str) != Some("toolCall") {
                         continue;
                     }
                     let arguments = block.get("arguments");
-                    tool_texts.extend(TOOL_ARGUMENTS.iter().filter_map(|key| {
+                    tool_texts.extend(TOOL_ARGUMENTS.iter().rev().filter_map(|key| {
                         arguments
                             .and_then(|args| args.get(*key))
                             .and_then(Value::as_str)
@@ -56,16 +66,24 @@ pub fn recall_input(entries: &[Value], prompt: &str) -> RecallInput {
             }
             _ => {}
         }
-    }
-    let keep_user = user_texts.len().saturating_sub(USER_TEXTS);
-    let keep_tool = tool_texts.len().saturating_sub(TOOL_TEXTS);
-    let mut user_texts = user_texts.split_off(keep_user);
+        users.set(user_texts.len());
+        tools.set(tool_texts.len());
+        if users.get() >= USER_TEXTS && tools.get() >= TOOL_TEXTS {
+            std::ops::ControlFlow::Break(())
+        } else {
+            std::ops::ControlFlow::Continue(())
+        }
+    });
+    user_texts.truncate(USER_TEXTS);
+    user_texts.reverse();
+    tool_texts.truncate(TOOL_TEXTS);
+    tool_texts.reverse();
     if !prompt.trim().is_empty() {
         user_texts.push(prompt.to_owned());
     }
     RecallInput {
         user_texts,
-        tool_texts: tool_texts.split_off(keep_tool),
+        tool_texts,
     }
 }
 
@@ -153,6 +171,7 @@ pub fn recall_notes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_session::ResidentHistory;
 
     fn store(dir: &std::path::Path) -> MemoryStore {
         let store = MemoryStore::new(dir, "proj-12345678");
@@ -185,7 +204,10 @@ mod tests {
             &store,
             "The kubernetes deploy pipeline runs through argocd.",
         );
-        let input = recall_input(&[], "how does the kubernetes deploy pipeline work");
+        let input = recall_input(
+            &ResidentHistory::new(Vec::new()),
+            "how does the kubernetes deploy pipeline work",
+        );
         let first = recall(&store, &input);
         assert!(first.expect("hit").contains("notes/deploy.md"));
         assert_eq!(recall(&store, &input), None);
@@ -207,8 +229,36 @@ mod tests {
             ]}}),
             serde_json::json!({"type": "custom", "id": "3", "customType": "x", "data": {}}),
         ];
-        let input = recall_input(&entries, "and now?");
+        let input = recall_input(&ResidentHistory::new(entries), "and now?");
         assert_eq!(input.user_texts, vec!["first question", "and now?"]);
         assert_eq!(input.tool_texts, vec!["src/deploy.rs"]);
+    }
+
+    #[test]
+    fn recall_keeps_the_newest_texts_in_order_and_reads_no_further_back() {
+        let mut history = Vec::new();
+        for n in 0..30 {
+            history.push(serde_json::json!({"type": "message", "message": {"role": "user", "content": format!("question {n}")}}));
+            history.push(serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [
+                {"type": "toolCall", "name": "grep", "arguments": {"pattern": format!("b{n}"), "path": format!("a{n}")}},
+                {"type": "toolCall", "name": "bash", "arguments": {"command": format!("c{n}")}}
+            ]}}));
+            history.push(serde_json::json!({"type": "message", "message": {"role": "toolResult", "content": "x".repeat(100)}}));
+        }
+        let session = ResidentHistory::new(history);
+        let input = recall_input(&session, "now");
+        let users: Vec<String> = (24..30).map(|n| format!("question {n}")).collect();
+        assert_eq!(input.user_texts[..USER_TEXTS], users);
+        let tools: Vec<String> = (0..30)
+            .flat_map(|n| [format!("a{n}"), format!("b{n}"), format!("c{n}")])
+            .collect();
+        assert_eq!(input.tool_texts, tools[tools.len() - TOOL_TEXTS..]);
+        // Seven assistant messages hold the twenty arguments, six user messages the texts.
+        assert_eq!(
+            session
+                .materialized
+                .load(std::sync::atomic::Ordering::Relaxed),
+            13
+        );
     }
 }
