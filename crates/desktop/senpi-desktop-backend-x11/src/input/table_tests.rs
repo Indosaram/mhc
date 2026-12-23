@@ -6,9 +6,14 @@ use senpi_desktop_core::error::ErrorCode;
 use senpi_desktop_core::keys::KeyName;
 use xkeysym::Keysym;
 
-use super::fake::{keymap, KEY_A, KEY_ALT_L, KEY_ESCAPE, KEY_SHIFT_L};
+use super::fake::{
+    keymap, wide_keymap, KEY_A, KEY_ALT_L, KEY_ESCAPE, KEY_LEVEL3, KEY_Q, KEY_SHIFT_L, SPARE_1,
+    SPARE_2,
+};
 use super::held::{Held, HeldButton, HeldKey, Route};
-use super::keys::{keysym, keysym_variants, modifier_keys, modifiers_mask, Stroke};
+use super::keys::{
+    keysym, keysym_variants, modifier_keys, modifiers_mask, Layout, Stroke, TextKey,
+};
 use super::server::Spot;
 use super::toolkit_filter::{filtering_toolkit, Toolkit};
 
@@ -75,6 +80,131 @@ fn strokes_add_shift_for_shifted_characters_and_carry_modifier_masks() {
             mask: 0
         }]
     );
+}
+
+/// The two-layout keymap with `group` active and `AltGr` on Mod5.
+fn layout(group: u8) -> Layout {
+    Layout {
+        keymap: wide_keymap(),
+        group,
+        modifiers: vec![LEVEL3],
+    }
+}
+
+const SHIFT: Stroke = Stroke {
+    code: KEY_SHIFT_L,
+    mask: 1,
+};
+const LEVEL3: Stroke = Stroke {
+    code: KEY_LEVEL3,
+    mask: 1 << 7,
+};
+const Q: Stroke = Stroke {
+    code: KEY_Q,
+    mask: 0,
+};
+
+#[test]
+fn characters_on_the_altgr_columns_are_typed_with_the_level_three_key() {
+    let layout = layout(0);
+
+    assert_eq!(
+        layout.text_key('@').unwrap(),
+        TextKey::Mapped(vec![LEVEL3, Q])
+    );
+    assert_eq!(
+        layout.text_key('\u{3a9}').unwrap(),
+        TextKey::Mapped(vec![LEVEL3, SHIFT, Q])
+    );
+}
+
+#[test]
+fn a_keyboard_without_a_level_three_key_does_not_use_its_columns() {
+    let layout = Layout {
+        modifiers: Vec::new(),
+        ..layout(0)
+    };
+
+    assert_eq!(
+        layout.text_key('@').unwrap(),
+        TextKey::Missing(Keysym::at.raw())
+    );
+}
+
+#[test]
+fn the_active_group_decides_what_a_key_types() {
+    let short_i = '\u{439}';
+    let cyrillic = layout(1);
+
+    assert_eq!(
+        cyrillic.text_key(short_i).unwrap(),
+        TextKey::Mapped(vec![Q])
+    );
+    assert_eq!(
+        cyrillic.text_key('\u{419}').unwrap(),
+        TextKey::Mapped(vec![SHIFT, Q])
+    );
+    assert_eq!(
+        cyrillic.text_key('q').unwrap(),
+        TextKey::Missing(Keysym::q.raw()),
+        "the Q key types the Cyrillic letter now"
+    );
+    assert_eq!(cyrillic.group_state(), 1 << 13);
+    assert_eq!(
+        layout(0).text_key(short_i).unwrap(),
+        TextKey::Missing(0x0100_0439)
+    );
+}
+
+#[test]
+fn a_group_the_core_map_does_not_describe_is_not_guessed() {
+    let third = layout(2);
+
+    assert_eq!(
+        third.text_key('q').unwrap(),
+        TextKey::Missing(Keysym::q.raw())
+    );
+    assert_eq!(
+        third.text_key('\n').unwrap(),
+        TextKey::Mapped(vec![Stroke { code: 16, mask: 0 }]),
+        "Enter is the same key in every group"
+    );
+}
+
+#[test]
+fn a_chord_keeps_its_latin_key_while_another_layout_is_active() {
+    assert_eq!(layout(1).chord_strokes(KeyName::Char('q')).unwrap(), [Q]);
+}
+
+#[test]
+fn a_code_point_without_a_keysym_is_invalid() {
+    for ch in ['\u{fdd0}', '\u{1}'] {
+        assert_eq!(
+            layout(0).text_key(ch).unwrap_err().code,
+            ErrorCode::InvalidKey
+        );
+    }
+    assert_eq!(
+        wide_keymap()
+            .lookup(Keysym::NoSymbol.raw())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidKey,
+        "an empty keycode does not type NoSymbol"
+    );
+}
+
+#[test]
+fn a_keycode_that_holds_a_modifier_is_not_spare() {
+    let mut layout = layout(0);
+    assert_eq!(layout.spare_codes(), [SPARE_1, SPARE_2]);
+
+    layout.modifiers.push(Stroke {
+        code: SPARE_1,
+        mask: 1 << 1,
+    });
+
+    assert_eq!(layout.spare_codes(), [SPARE_2]);
 }
 
 #[test]

@@ -1,11 +1,16 @@
 //! Key names to X keysyms, and keysyms to the keycodes of the server's core
-//! keyboard map. Shared by input delivery and the XI2 stop chord.
+//! keyboard map. `Keymap` is shared by input delivery and the XI2 stop chord;
+//! `Layout` adds what typing text needs: the active group and the modifiers.
 
 use senpi_desktop_core::backend::Modifiers;
 use senpi_desktop_core::error::{CoreResult, DesktopError};
 use senpi_desktop_core::keys::KeyName;
 use x11rb::protocol::xproto::KeyButMask;
 use xkeysym::Keysym;
+
+/// The keysym of a Unicode character without one of its own is this plus its
+/// code point.
+const UNICODE_KEYSYMS: u32 = 0x0100_0000;
 
 /// One key to press: its keycode and the modifier bit it holds while down
 /// (0 for a non-modifier), which later events of the same chord carry.
@@ -39,10 +44,12 @@ impl Keymap {
     /// # Errors
     /// `InvalidKey` when no keycode produces the keysym.
     pub fn lookup(&self, keysym: u32) -> CoreResult<(u8, bool)> {
+        // An unused column holds `NoSymbol`, which is no key's keysym.
+        let is_symbol = keysym != Keysym::NoSymbol.raw();
         for column in 0..2 {
             if let Some((code, _)) = self
                 .rows()
-                .find(|(_, row)| row.get(column) == Some(&keysym))
+                .find(|(_, row)| is_symbol && row.get(column) == Some(&keysym))
             {
                 return Ok((code, column == 1));
             }
@@ -82,12 +89,160 @@ impl Keymap {
         })
     }
 
+    /// The first keysym of `code`, `None` for a keycode outside the map.
+    pub fn first_keysym(&self, code: u8) -> Option<u32> {
+        self.rows()
+            .find(|(candidate, _)| *candidate == code)
+            .and_then(|(_, row)| row.first().copied())
+    }
+
     fn rows(&self) -> impl Iterator<Item = (u8, &[u32])> {
         let width = usize::from(self.keysyms_per_keycode).max(1);
         self.keysyms
             .chunks_exact(width)
             .zip(self.min_keycode..=u8::MAX)
             .map(|(row, code)| (code, row))
+    }
+}
+
+/// How one character of a text is typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextKey {
+    /// The keyboard layout has it.
+    Mapped(Vec<Stroke>),
+    /// The layout lacks it; a spare keycode must carry this keysym first.
+    Missing(u32),
+}
+
+/// The keyboard map with the state that decides what its keys type now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    pub keymap: Keymap,
+    /// The active layout group, from 0.
+    pub group: u8,
+    /// Every keycode of the server's modifier map with the bit it holds.
+    pub modifiers: Vec<Stroke>,
+}
+
+impl Layout {
+    /// The `state` bits (13 and 14) naming the active group in a key event.
+    pub fn group_state(&self) -> u16 {
+        u16::from(self.group & 3) << 13
+    }
+
+    /// How to type `ch`.
+    ///
+    /// # Errors
+    /// `InvalidKey` for a control character without a key and for a code
+    /// point that is no character: neither has a keysym to put on a key.
+    pub fn text_key(&self, ch: char) -> CoreResult<TextKey> {
+        if let Some(strokes) = self.typed(ch) {
+            return Ok(TextKey::Mapped(strokes));
+        }
+        if ch.is_control() || Keysym::from_char(ch) == Keysym::NoSymbol {
+            return Err(DesktopError::invalid_key(format!(
+                "character U+{:04X} cannot be typed with the keyboard",
+                u32::from(ch)
+            )));
+        }
+        Ok(TextKey::Missing(unicode_keysym(ch)))
+    }
+
+    /// The strokes of a chord key. A character the active group lacks is
+    /// looked up in the first group: shortcuts are bound to its Latin keys.
+    ///
+    /// # Errors
+    /// `InvalidKey` when the key has no keycode.
+    pub fn chord_strokes(&self, key: KeyName) -> CoreResult<Vec<Stroke>> {
+        let typed = match key {
+            KeyName::Char(ch) => self.typed(ch),
+            _ => None,
+        };
+        typed.map_or_else(|| self.keymap.strokes(key), Ok)
+    }
+
+    /// Keycodes that carry no keysym and hold no modifier.
+    pub fn spare_codes(&self) -> Vec<u8> {
+        self.keymap
+            .rows()
+            .filter(|(code, row)| {
+                row.iter().all(|&keysym| keysym == Keysym::NoSymbol.raw())
+                    && !self.modifiers.iter().any(|held| held.code == *code)
+            })
+            .map(|(code, _)| code)
+            .collect()
+    }
+
+    /// The strokes typing `ch` in the active group; the level with the fewest
+    /// modifiers wins.
+    fn typed(&self, ch: char) -> Option<Vec<Stroke>> {
+        let symbol = keysym(KeyName::Char(ch));
+        if symbol == Keysym::NoSymbol.raw() {
+            return None;
+        }
+        // Enter, Tab and the like sit on the same key in every group.
+        if (0xff00..=0xffff).contains(&symbol) {
+            return self.keymap.strokes(KeyName::Char(ch)).ok();
+        }
+        let wanted = [symbol, unicode_keysym(ch)];
+        (0..4).find_map(|level| {
+            let (code, _) = self.keymap.rows().find(|(_, row)| {
+                self.symbol(row, level)
+                    .is_some_and(|symbol| wanted.contains(&symbol))
+            })?;
+            self.level_strokes(code, level)
+        })
+    }
+
+    /// The keysym of a key at `level` (0 plain, 1 Shift, 2 `AltGr`, 3 both) in
+    /// the active group, where the core map tells.
+    ///
+    /// The core map holds two groups of two levels, then the other two levels
+    /// of the first group. Where later levels and groups start depends on the
+    /// widest key of the map, which the core protocol does not report, so
+    /// those are never guessed: their characters go through a spare keycode.
+    fn symbol(&self, row: &[u32], level: usize) -> Option<u32> {
+        // A key without second-group keysyms types its first group there.
+        let second = row
+            .iter()
+            .skip(2)
+            .take(2)
+            .any(|&keysym| keysym != Keysym::NoSymbol.raw());
+        let columns: &[usize] = match self.group {
+            0 => &[0, 1, 4, 5],
+            1 if second => &[2, 3],
+            1 => &[0, 1, 4, 5],
+            _ => &[],
+        };
+        columns
+            .get(level)
+            .and_then(|&column| row.get(column))
+            .copied()
+    }
+
+    /// `code` with the modifiers of `level` before it; `None` when the
+    /// keyboard has no key for one of them.
+    fn level_strokes(&self, code: u8, level: usize) -> Option<Vec<Stroke>> {
+        let mut strokes = Vec::with_capacity(3);
+        if level & 2 != 0 {
+            strokes.push(self.modifiers.iter().copied().find(|held| {
+                self.keymap.first_keysym(held.code) == Some(Keysym::ISO_Level3_Shift.raw())
+            })?);
+        }
+        if level & 1 != 0 {
+            strokes.push(self.keymap.stroke(KeyName::Shift).ok()?);
+        }
+        strokes.push(Stroke { code, mask: 0 });
+        Some(strokes)
+    }
+}
+
+/// The keysym that names `ch` by its code point; Latin-1 characters are their
+/// own keysym.
+fn unicode_keysym(ch: char) -> u32 {
+    match u32::from(ch) {
+        latin @ ..=0xff => latin,
+        code_point => UNICODE_KEYSYMS + code_point,
     }
 }
 
