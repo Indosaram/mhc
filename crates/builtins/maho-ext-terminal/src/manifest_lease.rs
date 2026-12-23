@@ -9,8 +9,8 @@
 //! exactly the bytes that were judged stale, so a fresh lease another waiter just published is
 //! never deleted and two concurrent reclaims cannot both acquire.
 use crate::process_identity::{
-    PROCESS_START_TOLERANCE_MS, own_process_started_at_ms, process_boot_at_ms, same_boot,
-    same_process_start,
+    PROCESS_START_TOLERANCE_MS, own_process_started_at_ms, process_boot_at_ms,
+    read_os_started_at_ms, same_boot, same_process_start,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -292,6 +292,13 @@ fn alive(probes: &mut LeaseProbes<'_>, pid: f64) -> std::io::Result<bool> {
     }
 }
 
+/// Whether the process now wearing a pid started too late to be the one that wrote `recorded`. Only
+/// a later start proves that the pid was reused: older versions on macOS and Windows recorded a
+/// time after their real start, so an earlier one may still be the live writer.
+fn started_after_record(observed: f64, recorded: f64) -> bool {
+    observed > recorded + PROCESS_START_TOLERANCE_MS
+}
+
 /// `reclaimLockState`: a lock is held only by the very process that wrote it.
 pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io::Result<LockState> {
     let Some(raw) = read_text(lock)? else {
@@ -329,9 +336,7 @@ pub fn reclaim_lock_state(lock: &Path, probes: &mut LeaseProbes<'_>) -> std::io:
         return Ok(LockState::Stale(raw));
     }
     match (probes.read_process_start_ms)(holder.pid) {
-        Some(observed)
-            if !same_process_start(Some(holder.process_started_at_ms), Some(observed)) =>
-        {
+        Some(observed) if started_after_record(observed, holder.process_started_at_ms) => {
             Ok(LockState::Stale(raw))
         }
         _ => Ok(LockState::Held(Some(holder))),
@@ -423,9 +428,10 @@ pub fn reclaim_inspected(
 
 /// `classifyLease`: a pid alone is never trusted. Our own pid is `SelfOwned` unless the record
 /// carries a token another live generation of this process holds (a multi-session host holds many
-/// sessions under one pid). A foreign holder is alive only when its pid answers AND its recorded
-/// start instant matches the process now wearing that pid; an unknown start is trusted. A v1
-/// record's `startedAtMs` is when the lease was taken, so its holder started no later than that.
+/// sessions under one pid). A foreign holder is alive when its pid answers, unless the process now
+/// wearing that pid started after the recorded start instant (`started_after_record`); an unknown
+/// start is trusted. A v1 record's `startedAtMs` is when the lease was taken, so its holder started
+/// no later than that.
 pub fn classify_lease(
     existing: &LeaseRecord,
     self_pid: f64,
@@ -448,14 +454,13 @@ pub fn classify_lease(
     let Some(observed) = (probes.read_process_start_ms)(existing.pid) else {
         return Ok(LeaseClassification::LiveForeign);
     };
-    let live = match existing.process_started_at_ms {
-        None => observed <= existing.started_at_ms + PROCESS_START_TOLERANCE_MS,
-        Some(started) => same_process_start(Some(started), Some(observed)),
-    };
-    Ok(if live {
-        LeaseClassification::LiveForeign
-    } else {
+    let recorded = existing
+        .process_started_at_ms
+        .unwrap_or(existing.started_at_ms);
+    Ok(if started_after_record(observed, recorded) {
         LeaseClassification::Reused
+    } else {
+        LeaseClassification::LiveForeign
     })
 }
 
@@ -622,36 +627,21 @@ pub fn release_terminal_lease(path: &Path, pid: f64, token: Option<&str>) -> std
     Ok(())
 }
 
-/// Synchronous `readProcessStartMs`: Linux reads `/proc/<pid>/stat`.
-#[cfg(target_os = "linux")]
-pub fn read_process_start_ms(pid: f64) -> Option<f64> {
-    if !pid.is_finite() || pid <= 0.0 || pid > f64::from(u32::MAX) {
-        return None;
-    }
-    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid as u32)).ok()?;
-    let ticks = stat.rsplit_once(") ")?.1.split_whitespace().nth(19)?;
-    maho_tool_child::group_ownership::process_start_time_ms(ticks)
-}
-/// Elsewhere the start is unknown (`None`), which `classify_lease` trusts as the holder.
-#[cfg(not(target_os = "linux"))]
-pub fn read_process_start_ms(_pid: f64) -> Option<f64> {
-    None
+/// A recorded pid as the system's number; `None` for one that names no process.
+fn system_pid(pid: f64) -> Option<u32> {
+    (1.0..=f64::from(u32::MAX))
+        .contains(&pid)
+        .then_some(pid as u32)
 }
 
-#[cfg(unix)]
-pub fn probe_alive(pid: f64) -> std::io::Result<bool> {
-    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None) {
-        Ok(()) | Err(nix::errno::Errno::EPERM) => Ok(true),
-        Err(nix::errno::Errno::ESRCH) => Ok(false),
-        Err(error) => Err(std::io::Error::from_raw_os_error(error as i32)),
-    }
+/// Synchronous `readProcessStartMs`. `None`, a start the system does not tell, is what
+/// `classify_lease` trusts as the holder.
+pub fn read_process_start_ms(pid: f64) -> Option<f64> {
+    read_os_started_at_ms(system_pid(pid)?)
 }
-#[cfg(windows)]
+
 pub fn probe_alive(pid: f64) -> std::io::Result<bool> {
-    if !pid.is_finite() || pid <= 0.0 || pid > f64::from(u32::MAX) {
-        return Ok(false);
-    }
-    Ok(maho_pty::process_alive(pid as u32))
+    Ok(system_pid(pid).is_some_and(crate::orphan_reaper::is_process_alive))
 }
 
 #[cfg(test)]
@@ -1507,6 +1497,101 @@ mod tests {
                 holder: LeaseRecord::v1(424_242.0, HOLDER_START)
             }
         );
+    }
+
+    #[test]
+    fn only_a_later_observed_start_makes_a_live_pid_a_reused_one() {
+        let v1 = LeaseRecord::v1(12.0, HOLDER_START);
+        // `startedAtMs`, the acquisition instant, plays no part when the start is recorded.
+        let v2 = LeaseRecord {
+            process_started_at_ms: Some(HOLDER_START),
+            ..LeaseRecord::v1(12.0, NOW)
+        };
+        let lock = ReclaimLockHolder {
+            pid: f64::from(u32::MAX),
+            boot_at_ms: process_boot_at_ms(None),
+            process_started_at_ms: HOLDER_START,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("s.lease.lock");
+        let lock_raw = serde_json::to_vec(&lock).unwrap();
+        std::fs::write(&lock_path, &lock_raw).unwrap();
+        for (observed, reused) in [
+            (Some(HOLDER_START + PROCESS_START_TOLERANCE_MS + 1.0), true),
+            (Some(HOLDER_START + PROCESS_START_TOLERANCE_MS), false),
+            (Some(HOLDER_START), false),
+            // A live holder of an older version, which recorded its first use and not its start.
+            (Some(HOLDER_START - 3_600_000.0), false),
+            (None, false),
+        ] {
+            let mut is_process_alive = |_: f64| Ok::<_, std::io::Error>(true);
+            let mut read_process_start_ms = |_: f64| observed;
+            let mut probes = LeaseProbes {
+                is_process_alive: &mut is_process_alive,
+                read_process_start_ms: &mut read_process_start_ms,
+            };
+            let expected = if reused {
+                LeaseClassification::Reused
+            } else {
+                LeaseClassification::LiveForeign
+            };
+            for lease in [&v1, &v2] {
+                assert_eq!(
+                    classify_lease(lease, 13.0, &mut probes).unwrap(),
+                    expected,
+                    "{observed:?} {lease:?}"
+                );
+            }
+            let expected = if reused {
+                LockState::Stale(lock_raw.clone())
+            } else {
+                LockState::Held(Some(lock.clone()))
+            };
+            assert_eq!(
+                reclaim_lock_state(&lock_path, &mut probes).unwrap(),
+                expected,
+                "{observed:?}"
+            );
+        }
+    }
+
+    /// The default probes on a real process, this one, seen as a foreign holder: its start is known
+    /// on every system, so a lease an earlier process left under the pid does not block a restore.
+    #[test]
+    fn the_default_probes_tell_a_reused_pid_from_a_live_holder_on_every_system() {
+        let own_start = own_process_started_at_ms(None);
+        let classify = |recorded: f64| {
+            let record = LeaseRecord {
+                process_started_at_ms: Some(recorded),
+                ..LeaseRecord::v1(own_pid(), recorded)
+            };
+            classify_lease(
+                &record,
+                own_pid() + 1.0,
+                &mut LeaseProbes {
+                    is_process_alive: &mut probe_alive,
+                    read_process_start_ms: &mut read_process_start_ms,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            classify(own_start - 3_600_000.0),
+            LeaseClassification::Reused
+        );
+        assert_eq!(classify(own_start), LeaseClassification::LiveForeign);
+        assert_eq!(
+            classify(own_start + 3_600_000.0),
+            LeaseClassification::LiveForeign
+        );
+    }
+
+    #[test]
+    fn a_recorded_pid_that_names_no_process_is_not_alive() {
+        for pid in [f64::NAN, f64::INFINITY, -1.0, 0.0, 0.5, 4_294_967_296.0] {
+            assert!(!probe_alive(pid).unwrap(), "{pid}");
+            assert_eq!(read_process_start_ms(pid), None, "{pid}");
+        }
     }
 
     #[test]
