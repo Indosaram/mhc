@@ -34,6 +34,31 @@ pub fn stdin_is_regular_file() -> bool {
     }
 }
 
+/// Text for the prompt that came from a file or a pipe, without its byte order mark.
+pub struct DecodedInput {
+    pub text: String,
+    /// The line for stderr when some of the bytes could not be decoded.
+    pub warning: Option<String>,
+}
+
+/// SAFETY-DIVERGENCE(senpi cli/file-processor.ts, utils/piped-stdin.ts): upstream reads every input as lossy
+/// UTF-8; mhc decodes the encodings the file tools know and says when it still had to replace characters.
+pub fn decode_input(bytes: &[u8], source: &str) -> DecodedInput {
+    let (text, warning) = match maho_tools::text_encoding::decode_text(bytes) {
+        Ok(decoded) => (decoded.text, None),
+        Err(_) => (
+            String::from_utf8_lossy(bytes),
+            Some(format!(
+                "Warning: {source} is not UTF-8, UTF-16 or CP949 text; some characters were replaced.\n"
+            )),
+        ),
+    };
+    DecodedInput {
+        text: text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned(),
+        warning,
+    }
+}
+
 /// `trim()` of everything read, `None` when empty, skipped (tty, or silent within the grace window).
 pub async fn read_piped_stdin<R: AsyncRead + Unpin>(
     reader: &mut R,
@@ -67,8 +92,11 @@ pub async fn read_piped_stdin<R: AsyncRead + Unpin>(
         awaiting_first_chunk = false;
         data.extend_from_slice(&chunk[..read]);
     }
-    let text = String::from_utf8_lossy(&data);
-    let trimmed = text.trim();
+    let input = decode_input(&data, "stdin");
+    if let Some(warning) = input.warning {
+        maho_core::output_guard::maho_write_stderr(&warning);
+    }
+    let trimmed = input.text.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
 }
 
@@ -107,6 +135,42 @@ mod tests {
         drop(writer);
         let result = read_piped_stdin(&mut reader, options(true, false)).await;
         assert_eq!(result.ok(), Some(Some("hello".to_owned())));
+    }
+
+    #[test]
+    fn known_encodings_decode_without_a_warning_or_a_byte_order_mark() {
+        let cases: [&[u8]; 4] = [
+            "한글".as_bytes(),
+            "\u{feff}한글".as_bytes(),
+            b"\xff\xfe\x5c\xd5\x00\xae",
+            b"\xc7\xd1\xb1\xdb",
+        ];
+        for bytes in cases {
+            let input = decode_input(bytes, "stdin");
+            assert_eq!(input.text, "한글", "{bytes:x?}");
+            assert_eq!(input.warning, None, "{bytes:x?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_encoding_is_replaced_with_a_warning_that_names_the_source() {
+        let input = decode_input(b"caf\xe9", "notes.txt");
+        assert_eq!(input.text, "caf\u{fffd}");
+        assert!(input.warning.is_some_and(
+            |warning| warning.starts_with("Warning: notes.txt ") && warning.ends_with('\n')
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn utf16_input_split_inside_a_character_is_decoded_and_trimmed() {
+        let (mut writer, mut reader) = tokio::io::duplex(3);
+        let producer =
+            tokio::spawn(
+                async move { writer.write_all(b"\xff\xfe\x5c\xd5\x00\xae\r\0\n\0").await },
+            );
+        let result = read_piped_stdin(&mut reader, options(false, false)).await;
+        assert_eq!(result.ok(), Some(Some("한글".to_owned())));
+        assert!(producer.await.is_ok_and(|written| written.is_ok()));
     }
 
     #[tokio::test(start_paused = true)]

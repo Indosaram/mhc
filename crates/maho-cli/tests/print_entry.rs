@@ -2,18 +2,37 @@ const SAFETY_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[tokio::test]
 async fn real_print_entry_streams_loopback_model_and_exits() {
-    run_print_entry(false, None).await;
+    run_print_entry(false, None, "expanded acceptance fixture").await;
 }
 
 #[tokio::test]
 async fn real_print_entry_suppresses_project_context_when_requested() {
-    run_print_entry(true, None).await;
+    run_print_entry(true, None, "expanded acceptance fixture").await;
 }
 
 /// senpi main.ts `readPipedStdin`: piped stdin is trimmed before it prefixes the first message.
 #[tokio::test]
 async fn real_print_entry_trims_piped_stdin() {
-    run_print_entry(false, Some("piped context\n")).await;
+    run_print_entry(
+        false,
+        Some(b"piped context\n"),
+        "piped context/acceptance fixture",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn real_print_entry_decodes_cp949_stdin_and_warns_about_an_unknown_encoding() {
+    const WARNING: &str = "Warning: stdin is not UTF-8, UTF-16 or CP949 text";
+    let stderr = run_print_entry(
+        false,
+        Some(b"\xc7\xd1\xb1\xdb\r\n"),
+        "한글/acceptance fixture",
+    )
+    .await;
+    assert!(!stderr.contains(WARNING), "{stderr}");
+    let stderr = run_print_entry(false, Some(b"caf\xe9\n"), "caf\u{fffd}/acceptance fixture").await;
+    assert!(stderr.contains(WARNING), "{stderr}");
 }
 
 /// senpi `applyExtensionFlagValues` + `resolveModelScope`: an unregistered `--flag` is a runtime
@@ -228,7 +247,12 @@ pub async fn answer_completion(
     connection.flush().await
 }
 
-async fn run_print_entry(no_context_files: bool, piped_stdin: Option<&str>) {
+/// Runs one print turn whose first user text must be `expected_text`; returns its stderr.
+async fn run_print_entry(
+    no_context_files: bool,
+    piped_stdin: Option<&[u8]>,
+    expected_text: &str,
+) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -316,7 +340,7 @@ async fn run_print_entry(no_context_files: bool, piped_stdin: Option<&str>) {
     if let Some(text) = piped_stdin {
         let mut stdin = child.stdin.take().expect("print stdin");
         stdin
-            .write_all(text.as_bytes())
+            .write_all(text)
             .await
             .expect("print-entry fixture operation");
         drop(stdin);
@@ -382,16 +406,9 @@ async fn run_print_entry(no_context_files: bool, piped_stdin: Option<&str>) {
     let messages = payload["messages"].as_array().expect("print messages");
     assert!(
         messages.iter().any(|message| message["role"] == "user"
-            && message["content"]
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "text"
-                    && part["text"]
-                        == piped_stdin
-                            .map_or_else(
-                                || "expanded acceptance fixture".to_owned(),
-                                |text| format!("{}/acceptance fixture", text.trim())
-                            )
-                            .as_str()))),
+            && message["content"].as_array().is_some_and(|parts| parts
+                .iter()
+                .any(|part| part["type"] == "text" && part["text"] == expected_text))),
         "{payload}"
     );
     assert!(
@@ -429,4 +446,5 @@ async fn run_print_entry(no_context_files: bool, piped_stdin: Option<&str>) {
         !system.contains("CONTEXT_FIXTURE_7f29"),
         "a custom system prompt carries no project context"
     );
+    String::from_utf8_lossy(&output.stderr).into_owned()
 }
