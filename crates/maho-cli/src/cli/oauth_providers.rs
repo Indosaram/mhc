@@ -8,12 +8,14 @@ use maho_ai::auth::types::CredentialStore;
 use maho_core::settings_manager::{SettingsManager, SettingsStorage};
 use maho_ext_api::Extension;
 
+use crate::utils::tools_manager::node_target;
+
 pub const CLAUDE_SDK_ROOT_ENV: &str = "MAHO_CLAUDE_AGENT_SDK_ROOT";
 
 pub const CURSOR_PROVIDER: &str = "cursor-cli-oauth";
 
 pub fn environment_from_process() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    maho_support::utf8_env().into_iter().collect()
 }
 
 fn settings_json(settings: &SettingsManager) -> (serde_json::Value, serde_json::Value) {
@@ -52,16 +54,7 @@ pub fn anthropic_subscription_settings(
 pub fn resolve_claude_executable(
     override_path: Option<&std::path::Path>,
 ) -> std::io::Result<maho_ext_anthropic_subscription::executable::ExecutableResolution> {
-    let platform = if cfg!(windows) {
-        "win32"
-    } else {
-        std::env::consts::OS
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
+    let (platform, arch) = node_target(std::env::consts::OS, std::env::consts::ARCH);
     let path = std::env::var("PATH").ok();
     maho_ext_anthropic_subscription::executable::describe(
         maho_ext_anthropic_subscription::executable::ResolveInput {
@@ -89,8 +82,7 @@ pub fn claude_executable_resolver()
         match resolution.executable {
             Some(executable) => Ok((executable, resolution.source)),
             None => {
-                let platform = if cfg!(windows) { "win32" } else { std::env::consts::OS };
-                let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+                let (platform, arch) = node_target(std::env::consts::OS, std::env::consts::ARCH);
                 let tried = resolution.tried.iter().map(|candidate| format!("  - {candidate}")).collect::<Vec<_>>().join("\n");
                 Err(anyhow::anyhow!(
                     "Claude Code executable not found for {platform}-{arch}. Tried:\n{tried}\nReinstall @anthropic-ai/claude-agent-sdk without --omit=optional, install Claude Code so `claude` is on PATH, or set CLAUDE_CODE_EXECUTABLE to the binary."
@@ -273,5 +265,26 @@ fn builtin_factory(
         source_info: super::default_extensions::builtin_source_info(&path),
         path,
         extension,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::node_target;
+    use maho_ext_anthropic_subscription::executable::candidates;
+
+    #[test]
+    fn bundled_claude_is_looked_up_under_the_node_platform_names() {
+        for (os, arch, expected) in [
+            ("macos", "aarch64", "darwin-arm64/claude"),
+            ("windows", "x86_64", "win32-x64/claude.exe"),
+            ("linux", "x86_64", "linux-x64/claude"),
+        ] {
+            let (platform, arch) = node_target(os, arch);
+            assert_eq!(
+                candidates(platform, arch, false).first(),
+                Some(&format!("@anthropic-ai/claude-agent-sdk-{expected}"))
+            );
+        }
     }
 }

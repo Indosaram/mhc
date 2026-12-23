@@ -53,3 +53,29 @@ fn upstream_directory_candidate_is_skipped() {
         None
     );
 }
+/// Windows names the variable `Path`; `.cmd` programs start only by their full path.
+#[tokio::test]
+async fn windows_tools_on_a_path_of_any_casing_are_not_downloaded_again() {
+    let (directory, bin, _) = fixture();
+    std::fs::write(bin.join("rg.cmd"), "").unwrap();
+    std::fs::write(bin.join("fd.exe"), "").unwrap();
+    let env = std::collections::BTreeMap::from([
+        ("Path".to_owned(), bin.to_string_lossy().into_owned()),
+        ("PathExt".to_owned(), ".EXE;.CMD".to_owned()),
+        ("MAHO_OFFLINE".to_owned(), "1".to_owned()),
+    ]);
+    for (tool, file) in [(Tool::Rg, "rg.cmd"), (Tool::Fd, "fd.exe")] {
+        let mut statuses = Vec::new();
+        let found = ensure_tool_in(
+            tool,
+            &directory.path().join("managed"),
+            &env,
+            "win32",
+            "x64",
+            |status| statuses.push(status.message),
+        )
+        .await;
+        assert_eq!(found, Some(bin.join(file).to_string_lossy().into_owned()));
+        assert!(statuses.is_empty(), "{statuses:?}");
+    }
+}
