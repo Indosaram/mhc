@@ -403,9 +403,7 @@ mod tests {
         let note = "---\ndescription: x\n---\none\ntwo\n";
         std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
         std::fs::write(&target, note).expect("write");
-        store
-            .commit_paths(&[path.to_owned()], "x")
-            .expect("commit");
+        store.commit_paths(&[path.to_owned()], "x").expect("commit");
         std::fs::write(&target, note.replace('\n', "\r\n")).expect("write");
         let patch =
             "*** Begin Patch\n*** Update File: notes/x.md\n@@\n one\n+and a half\n*** End Patch";
