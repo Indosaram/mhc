@@ -17,8 +17,10 @@ use crate::api::transform_messages::{
 };
 use crate::types::{
     AssistantMessage, Context, ImageContent, InputModality, Message, Model, ModelThinkingLevel,
-    ProviderNativeContent, StopReason, Tool, UserContent,
+    ProviderEnv, ProviderNativeContent, StopReason, Tool, UserContent,
 };
+use crate::utils::gcloud::adc_path;
+use crate::utils::provider_env::get_provider_env_value;
 use crate::utils::provider_retry::{
     ProviderErrorStatus, ProviderRequestError, ProviderRetryError, ProviderRetryOptions,
     retry_provider_request,
@@ -1347,23 +1349,38 @@ pub mod google_vertex_adc;
 pub async fn resolve_application_default_credentials(
     http: &reqwest::Client,
     key_filename: Option<&str>,
+    env: Option<&ProviderEnv>,
 ) -> Result<String, GoogleRequestError> {
     if let Some(path) = key_filename.filter(|path| !path.is_empty()) {
-        return access_token_from_credentials_file(http, path).await;
+        return access_token_from_credentials_file(
+            http,
+            path,
+            "credential file specified by the GOOGLE_APPLICATION_CREDENTIALS environment variable",
+        )
+        .await;
     }
-    if let Some(home) = dirs::home_dir() {
-        let well_known = home.join(".config/gcloud/application_default_credentials.json");
-        if well_known.exists() {
-            return access_token_from_credentials_file(http, &well_known.to_string_lossy()).await;
-        }
+    let well_known = adc_path(cfg!(windows), |name| get_provider_env_value(name, env));
+    if let Some(path) = well_known.as_ref().filter(|path| path.exists()) {
+        return access_token_from_credentials_file(
+            http,
+            &path.to_string_lossy(),
+            "gcloud credential file",
+        )
+        .await;
     }
-    match metadata_server_access_token(http).await {
-        Ok(token) => Ok(token),
-        Err(_) => Err(GoogleRequestError::Message(
-            "Could not load the default credentials. Browse to https://cloud.google.com/docs/authentication/getting-started for more information."
-                .into(),
-        )),
-    }
+    metadata_server_access_token(http).await.map_err(|_| {
+        let searched = well_known
+            .map(|path| {
+                format!(
+                    " No file at {}: run `gcloud auth application-default login` or set GOOGLE_APPLICATION_CREDENTIALS.",
+                    path.display()
+                )
+            })
+            .unwrap_or_default();
+        GoogleRequestError::Message(format!(
+            "Could not load the default credentials.{searched} Browse to https://cloud.google.com/docs/authentication/getting-started for more information."
+        ))
+    })
 }
 
 async fn metadata_server_access_token(
@@ -1406,6 +1423,7 @@ static ADC_TOKEN_CACHE: std::sync::LazyLock<
 async fn access_token_from_credentials_file(
     http: &reqwest::Client,
     path: &str,
+    description: &str,
 ) -> Result<String, GoogleRequestError> {
     let now = crate::utils::diagnostics::now_ms();
     if let Some((token, _expires_at)) = ADC_TOKEN_CACHE
@@ -1419,9 +1437,7 @@ async fn access_token_from_credentials_file(
     }
 
     let text = std::fs::read_to_string(path).map_err(|error| {
-        GoogleRequestError::Message(format!(
-            "Unable to read the credential file specified by the GOOGLE_APPLICATION_CREDENTIALS environment variable: {error}"
-        ))
+        GoogleRequestError::Message(format!("Unable to read the {description} {path}: {error}"))
     })?;
     let credentials: Value = serde_json::from_str(&text).map_err(|error| {
         GoogleRequestError::Message(format!(
@@ -1608,6 +1624,46 @@ fn sign_rs256(private_key_pem: &str, message: &[u8]) -> Result<Vec<u8>, GoogleRe
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn default_credentials_errors_name_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let env = ProviderEnv::from([(
+            "CLOUDSDK_CONFIG".to_owned(),
+            dir.path().to_string_lossy().into_owned(),
+        )]);
+        // Nothing listens on port 1: the metadata server of a cloud host is never asked.
+        let http = crate::utils::http_client::client_builder()
+            .proxy(reqwest::Proxy::all("http://127.0.0.1:1").expect("proxy"))
+            .build()
+            .expect("client");
+        let error = async |key: Option<&str>| {
+            resolve_application_default_credentials(&http, key, Some(&env))
+                .await
+                .expect_err("no usable credentials")
+                .to_string()
+        };
+
+        let file = dir.path().join("application_default_credentials.json");
+        let path = file.to_string_lossy().into_owned();
+        let missing = error(None).await;
+        assert!(missing.contains(&path), "{missing}");
+
+        std::fs::write(&file, r#"{"type":"other"}"#).expect("write");
+        let unsupported = error(None).await;
+        assert!(
+            unsupported.contains("Unsupported credential type other")
+                && unsupported.contains(&path),
+            "{unsupported}"
+        );
+
+        let explicit = dir.path().join("key.json").to_string_lossy().into_owned();
+        let unreadable = error(Some(&explicit)).await;
+        assert!(
+            unreadable.contains("GOOGLE_APPLICATION_CREDENTIALS") && unreadable.contains(&explicit),
+            "{unreadable}"
+        );
+    }
 
     #[test]
     fn unsigned_current_turn_calls_and_results_are_both_text() {

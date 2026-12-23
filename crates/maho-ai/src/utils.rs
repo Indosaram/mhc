@@ -28,6 +28,7 @@ pub mod empty_response_errors;
 pub mod error_body;
 pub mod estimate;
 pub mod event_stream;
+pub mod gcloud;
 pub mod github_copilot_tool_limit;
 pub mod gzip_request_body;
 pub mod hash;

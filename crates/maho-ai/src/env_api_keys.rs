@@ -5,6 +5,7 @@
 //! Vertex ADC cache exists only to paper over async `node:fs` loading and is not needed here.
 
 use crate::types::ProviderEnv;
+use crate::utils::gcloud::adc_path;
 use crate::utils::provider_env::get_provider_env_value;
 use std::path::Path;
 
@@ -146,13 +147,7 @@ fn has_vertex_adc_credentials(env: Option<&ProviderEnv>, lookup: EnvLookup<'_>) 
     if let Some(path) = lookup("GOOGLE_APPLICATION_CREDENTIALS") {
         return Path::new(&path).exists();
     }
-    dirs::home_dir()
-        .map(|home| {
-            home.join(".config")
-                .join("gcloud")
-                .join("application_default_credentials.json")
-        })
-        .is_some_and(|path| path.exists())
+    adc_path(cfg!(windows), lookup).is_some_and(|path| path.exists())
 }
 
 pub fn get_env_api_key_with(
@@ -388,6 +383,30 @@ mod tests {
             None
         );
         assert_eq!(get_api_key_env_vars("unknown-provider"), None);
+    }
+
+    #[test]
+    fn vertex_finds_the_file_gcloud_writes_on_this_system() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let appdata = home.path().join("AppData").join("Roaming");
+        let map = env(&[
+            ("HOME", &home.path().to_string_lossy()),
+            ("APPDATA", &appdata.to_string_lossy()),
+            ("GOOGLE_CLOUD_PROJECT", "p"),
+            ("GOOGLE_CLOUD_LOCATION", "l"),
+        ]);
+        assert_eq!(api_key("google-vertex", &map), None);
+        let dir = if cfg!(windows) {
+            appdata.join("gcloud")
+        } else {
+            home.path().join(".config").join("gcloud")
+        };
+        std::fs::create_dir_all(&dir).expect("gcloud folder");
+        std::fs::write(dir.join("application_default_credentials.json"), "{}").expect("write");
+        assert_eq!(
+            api_key("google-vertex", &map).as_deref(),
+            Some("<authenticated>")
+        );
     }
 
     #[test]

@@ -572,6 +572,7 @@ async fn drive(
             resolve_application_default_credentials(
                 &http,
                 client.google_auth_key_filename.as_deref(),
+                options.request.env.as_ref(),
             )
             .await?,
         )),
