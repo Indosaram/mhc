@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::char_sink;
-use super::keys::{latin_fallback, Stroke};
+use super::keys::{chord_layout, latin_fallback, Stroke};
 use crate::delivery;
 use crate::integrity::{process_elevated, IntegrityRid};
 
@@ -278,12 +278,13 @@ pub(super) fn foreground() -> Option<Window> {
     Window::from_hwnd(unsafe { GetForegroundWindow() })
 }
 
-/// Refuses desktop keys and text while an elevated window is in front.
+/// Refuses desktop keys and text while `front`, the window in front, is
+/// elevated.
 ///
 /// # Errors
 /// As [`Window::refuse_elevated`].
-pub(super) fn refuse_elevated_foreground(own: IntegrityRid) -> CoreResult<()> {
-    foreground().map_or(Ok(()), |window| window.refuse_elevated(own))
+pub(super) fn refuse_elevated_front(front: Option<Window>, own: IntegrityRid) -> CoreResult<()> {
+    front.map_or(Ok(()), |window| window.refuse_elevated(own))
 }
 
 /// The top-level window under a physical virtual-desktop point, if any.
@@ -317,10 +318,12 @@ pub(super) fn layout_stroke(character: char, receiver: Option<Window>) -> CoreRe
             "{character:?} has no Win32 virtual key"
         )));
     };
-    let thread = receiver.and_then(Window::thread_id).unwrap_or(0);
-    // SAFETY: [FFI] scalar lookups; thread 0 selects the calling thread, and
-    // the layout handle is an opaque value Win32 owns.
-    let scan = unsafe { VkKeyScanExW(*unit, GetKeyboardLayout(thread)) };
+    let layout = chord_layout(receiver.and_then(Window::thread_id), |thread| {
+        // SAFETY: [FFI] a scalar lookup; Win32 validates the thread id.
+        unsafe { GetKeyboardLayout(thread) }
+    });
+    // SAFETY: [FFI] a scalar lookup; the layout is an opaque value Win32 owns.
+    let scan = unsafe { VkKeyScanExW(*unit, layout) };
     Stroke::from_scan(scan)
         .or_else(|| latin_fallback(character).map(Stroke::plain))
         .ok_or_else(|| {

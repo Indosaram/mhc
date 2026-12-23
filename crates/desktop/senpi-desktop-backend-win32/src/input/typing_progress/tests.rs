@@ -3,7 +3,7 @@ use std::cell::Cell;
 use senpi_desktop_core::error::{DesktopError, ErrorCode};
 
 use super::run_text_steps;
-use crate::delivery::{uipi_check, TextUnit};
+use crate::delivery::TextUnit;
 
 #[test]
 fn mixed_newlines_send_one_enter_and_count_consumed_scalars() {
@@ -61,27 +61,6 @@ fn tab_and_enter_are_keys_of_their_own() {
         ]
     );
     assert_eq!(delivered, 6);
-}
-
-#[test]
-fn an_elevated_window_that_comes_to_the_front_ends_the_typing_with_an_error() {
-    let mut sent = Vec::new();
-    let mut delivered = 0;
-    let error = run_text_steps(
-        "abc",
-        &|| Ok(()),
-        |unit| {
-            uipi_check("4242", Some(sent.len() == 1))?;
-            sent.push(unit);
-            Ok(())
-        },
-        &mut || delivered += 1,
-    )
-    .unwrap_err();
-
-    assert_eq!(error.code, ErrorCode::PermissionDenied);
-    assert_eq!(sent, [TextUnit::Char('a')]);
-    assert_eq!(delivered, 1);
 }
 
 #[test]

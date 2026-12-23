@@ -39,12 +39,13 @@ impl ChordHook {
 
     /// Installs the hook anew: Win32 silently removes one whose thread once
     /// answered too slowly, and offers no way to ask. The new hook goes in
-    /// before the old one comes out, so no key passes unseen. `false` when
-    /// Win32 refused, and the old hook may be gone.
+    /// before the old one comes out, and a key already waiting for the old one
+    /// is handled in between, so no key passes unseen. `false` when Win32 refused, and the old hook may be gone.
     pub(super) fn renew(&mut self) -> bool {
         let Some(hook) = set_hook() else {
             return false;
         };
+        hotkey::peek_queue();
         unhook(std::mem::replace(&mut self.0, hook));
         true
     }

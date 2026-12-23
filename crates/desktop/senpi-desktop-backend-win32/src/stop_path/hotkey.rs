@@ -49,13 +49,19 @@ pub(super) enum Run {
 /// `PeekMessageW` creates it) and publishes the thread id, so a wake the
 /// owner posts afterwards always lands.
 pub(super) fn create_queue(shared: &Shared) {
+    peek_queue();
+    // SAFETY: [FFI] no arguments.
+    let thread_id = unsafe { GetCurrentThreadId() };
+    shared.update(|control| control.thread_id = Some(thread_id));
+}
+
+/// Looks at this thread's queue without removing a message, which also runs
+/// the hook calls waiting for this thread.
+pub(super) fn peek_queue() {
     let mut message = MSG::default();
     // SAFETY: [FFI] `message` is a valid out slot; a null window selects this
     // thread's messages, and PM_NOREMOVE leaves the queue untouched.
     unsafe { PeekMessageW(&raw mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
-    // SAFETY: [FFI] no arguments.
-    let thread_id = unsafe { GetCurrentThreadId() };
-    shared.update(|control| control.thread_id = Some(thread_id));
 }
 
 /// Wakes the listener thread's wait. A refused post means the thread has

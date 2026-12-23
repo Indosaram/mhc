@@ -12,7 +12,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::held::{HeldKey, Route};
 use super::native::Window;
+use super::typing::desktop_unit;
+use super::typing_progress::run_text_steps;
 use super::{keys, messages, Win32Input};
+use crate::delivery::TextUnit;
 use crate::integrity::{self, IntegrityRid};
 use crate::stop_path::chord;
 
@@ -64,6 +67,31 @@ fn a_window_above_the_engines_integrity_level_is_refused() {
     let error = below.unwrap_err();
     assert_eq!(error.code, ErrorCode::PermissionDenied);
     assert!(error.message.contains(&probe.id()), "{}", error.message);
+}
+
+#[test]
+fn an_elevated_window_that_comes_to_the_front_ends_desktop_typing_with_an_error() {
+    // Given: a window above the engine's level takes the front after one unit
+    let probe = ProbeWindow::new("SenpiDesktopTypingProbe");
+    let elevated = Window::from_hwnd(probe.hwnd);
+    let mut sent = Vec::new();
+    // When
+    let error = run_text_steps(
+        "abc",
+        &|| Ok(()),
+        |unit| {
+            let front = if sent.is_empty() { None } else { elevated };
+            desktop_unit(front, IntegrityRid(0), unit, |unit| {
+                sent.push(unit);
+                Ok(())
+            })
+        },
+        &mut || {},
+    )
+    .unwrap_err();
+    // Then
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert_eq!(sent, [TextUnit::Char('a')]);
 }
 
 #[test]

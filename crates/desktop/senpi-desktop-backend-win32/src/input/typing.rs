@@ -7,6 +7,7 @@ use senpi_desktop_core::error::CoreResult;
 use senpi_desktop_core::types::Target;
 
 use super::dispatch::Win32Input;
+use super::native::Window;
 use super::typing_progress::run_text_steps;
 use super::{background, native, system};
 use crate::delivery::{text_units, TextUnit};
@@ -21,7 +22,7 @@ impl Win32Input {
     ) -> CoreResult<()> {
         match (target, mode) {
             (Target::Desktop, _) => {
-                text_units(text).try_for_each(|unit| desktop_unit(self.integrity, unit))
+                self.type_text_interruptible(target, text, mode, &|| Ok(()), &mut || {})
             }
             (Target::Window(id), DeliveryMode::Foreground) => {
                 self.with_foreground(id, |_, target| {
@@ -70,15 +71,24 @@ impl Win32Input {
             (Target::Desktop, _) => run_text_steps(
                 text,
                 check_stop,
-                |unit| desktop_unit(self.integrity, unit),
+                |unit| {
+                    desktop_unit(native::foreground(), self.integrity, unit, |unit| {
+                        system::text_unit(unit, None)
+                    })
+                },
                 delivered,
             ),
         }
     }
 }
 
-/// Types `unit` into whichever window is in front, unless that is elevated.
-fn desktop_unit(own: IntegrityRid, unit: TextUnit) -> CoreResult<()> {
-    native::refuse_elevated_foreground(own)?;
-    system::text_unit(unit, None)
+/// Hands `unit` to `send` unless `front`, the window in front, is elevated.
+pub(super) fn desktop_unit(
+    front: Option<Window>,
+    own: IntegrityRid,
+    unit: TextUnit,
+    send: impl FnOnce(TextUnit) -> CoreResult<()>,
+) -> CoreResult<()> {
+    native::refuse_elevated_front(front, own)?;
+    send(unit)
 }

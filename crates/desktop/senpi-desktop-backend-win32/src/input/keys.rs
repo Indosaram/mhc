@@ -3,6 +3,8 @@
 //! bits of a posted key message. No Windows imports, so the table is tested
 //! on every host; the Windows tests pin each code to `windows-sys`.
 
+use std::ffi::c_void;
+
 use senpi_desktop_core::backend::Modifiers;
 use senpi_desktop_core::keys::KeyName;
 
@@ -94,6 +96,17 @@ pub const fn named_virtual_key(key: KeyName) -> Option<u16> {
         KeyName::Char(_) => return None,
     };
     Some(vk)
+}
+
+/// The keyboard layout a chord to `thread` is looked up on. `layout_of` is
+/// `GetKeyboardLayout`: it returns null for a thread whose layout Win32 does
+/// not know, as is reported of console windows, and takes 0 for the calling
+/// thread, whose layout is the fallback.
+pub fn chord_layout(thread: Option<u32>, layout_of: impl Fn(u32) -> *mut c_void) -> *mut c_void {
+    thread
+        .map(&layout_of)
+        .filter(|layout| !layout.is_null())
+        .unwrap_or_else(|| layout_of(0))
 }
 
 /// The virtual key of an ASCII letter or digit, which is its uppercase ASCII

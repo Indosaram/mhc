@@ -10,9 +10,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use super::events::text_unit_events;
 use super::held::{Held, HeldButton, HeldKey, Route};
 use super::keys::{
-    chord_virtual_keys, key_message, latin_fallback, modifier_virtual_keys, named_virtual_key,
-    Stroke, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
-    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    chord_layout, chord_virtual_keys, key_message, latin_fallback, modifier_virtual_keys,
+    named_virtual_key, Stroke, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F1, VK_LWIN, VK_MENU,
+    VK_RETURN, VK_SHIFT, VK_TAB, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use super::messages::{
     absolute_coordinate, button_messages, modifier_flags, packed_point, scroll_steps, wheel_wparam,
@@ -61,6 +61,21 @@ fn letters_and_digits_keep_their_own_key_on_layouts_without_them() {
     for character in [';', '/', ' ', '\u{441}', '\u{ff}'] {
         assert_eq!(latin_fallback(character), None, "{character:?}");
     }
+}
+
+#[test]
+fn a_thread_without_a_known_layout_uses_the_layout_of_the_calling_thread() {
+    let own = std::ptr::without_provenance_mut(0x040c);
+    let theirs = std::ptr::without_provenance_mut(0x0419);
+    let layout_of = |thread: u32| match thread {
+        0 => own,
+        7 => theirs,
+        _ => std::ptr::null_mut(),
+    };
+
+    assert_eq!(chord_layout(Some(7), layout_of), theirs);
+    assert_eq!(chord_layout(Some(8), layout_of), own);
+    assert_eq!(chord_layout(None, layout_of), own);
 }
 
 /// The (virtual key, scan code, flags) of every event typing `text` sends.

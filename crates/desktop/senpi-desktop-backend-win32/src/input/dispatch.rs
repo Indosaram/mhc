@@ -113,7 +113,7 @@ impl Win32Input {
         let vks = chord_virtual_keys(&strokes);
         match (target, mode) {
             (Target::Desktop, _) => {
-                native::refuse_elevated_foreground(self.integrity)?;
+                native::refuse_elevated_front(native::foreground(), self.integrity)?;
                 self.holding(Via::Enigo, &vks, |_| Ok(()))
             }
             (Target::Window(id), DeliveryMode::Foreground) => self
