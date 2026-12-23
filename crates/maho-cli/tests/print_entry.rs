@@ -181,8 +181,14 @@ async fn real_print_entry_persists_its_session_with_no_shell_on_path() {
 
 /// Answers ONE chat-completions request with a fixed streamed reply.
 async fn serve_one_completion(listener: &tokio::net::TcpListener) -> std::io::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut connection, _) = listener.accept().await?;
+    answer_completion(&mut connection).await
+}
+
+pub async fn answer_completion(
+    connection: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut request = Vec::new();
     let mut chunk = [0; 4096];
     loop {

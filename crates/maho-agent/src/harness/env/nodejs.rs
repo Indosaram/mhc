@@ -21,6 +21,9 @@ use super::super::types::{
     Shell, ShellExecOptions, ShellExecResult, TextLine, TextLineReader,
 };
 use super::super::utils::output_capture::{OutputCapture, OutputCaptureHandlers};
+use crate::shell_lookup::{
+    configured_bash, find_system_unix_bash, find_system_windows_bash, shell_behind_git_launcher,
+};
 
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 const MAX_TIMEOUT_SECONDS: f64 = MAX_TIMEOUT_MS as f64 / 1000.0;
@@ -399,34 +402,6 @@ pub(super) fn run_command_bounded(
     })
 }
 
-/// The bash a `where`/`which` lookup found; a failed lookup is not kept, so it is retried.
-static BASH_ON_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-/// PERF-DIVERGENCE(packages/agent/src/harness/env/nodejs.ts): upstream runs `which bash` (`where
-/// bash.exe` on Windows) for every command when `/bin/bash` is absent; this port remembers the
-/// first path it found for the rest of the process, while that path still exists.
-fn find_bash_on_path() -> Option<String> {
-    if let Some(path) = BASH_ON_PATH.get().filter(|path| path_exists(path)) {
-        return Some(path.clone());
-    }
-    #[cfg(windows)]
-    let (command, args) = ("where", ["bash.exe"]);
-    #[cfg(not(windows))]
-    let (command, args) = ("which", ["bash"]);
-    let result = run_command_bounded(command, &args, Duration::from_secs(5), 16 * 1024 * 1024)?;
-    if !result.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let first_match = stdout.lines().next()?.trim().to_string();
-    if first_match.is_empty() || !path_exists(&first_match) {
-        None
-    } else {
-        let _ = BASH_ON_PATH.set(first_match.clone());
-        Some(first_match)
-    }
-}
-
 /// `getShellConfig(customShellPath)`.
 pub(crate) fn get_shell_config(
     custom_shell_path: Option<&str>,
@@ -440,47 +415,29 @@ pub(crate) fn get_shell_config(
             format!("Custom shell path not found: {custom}"),
         ));
     }
+    if let Some(configured) = configured_bash(&|name| std::env::var_os(name), &path_exists) {
+        return match configured {
+            Ok(bash) => ok(get_bash_shell_config(&bash)),
+            Err(message) => err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                message,
+            )),
+        };
+    }
     if cfg!(windows) {
-        let program_files = std::env::var("ProgramFiles").ok();
-        let program_files_x86 = std::env::var("ProgramFiles(x86)").ok();
-        let mut candidates: Vec<String> = Vec::new();
-        if let Some(program_files) = program_files {
-            // Use the shell itself rather than Git's bin/bash.exe launcher. The
-            // launcher may exit before the shell, losing the live tree root
-            // needed to terminate descendants holding stdout/stderr open.
-            candidates.push(format!("{program_files}\\Git\\usr\\bin\\bash.exe"));
-            candidates.push(format!("{program_files}\\Git\\bin\\bash.exe"));
-        }
-        if let Some(program_files_x86) = program_files_x86 {
-            candidates.push(format!("{program_files_x86}\\Git\\usr\\bin\\bash.exe"));
-            candidates.push(format!("{program_files_x86}\\Git\\bin\\bash.exe"));
-        }
-        for candidate in &candidates {
-            if path_exists(candidate) {
-                return ok(get_bash_shell_config(candidate));
-            }
-        }
-        if let Some(bash_on_path) = find_bash_on_path() {
-            return ok(get_bash_shell_config(&bash_on_path));
-        }
-        let searched = candidates
-            .iter()
-            .map(|path| format!("  {path}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return err(ExecutionError::new(
-            ExecutionErrorCode::ShellUnavailable,
-            format!(
-                "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{searched}"
-            ),
-        ));
+        return match find_system_windows_bash().shell("Configure an explicit shellPath") {
+            Ok(bash) => ok(get_bash_shell_config(&shell_behind_git_launcher(
+                bash,
+                &path_exists,
+            ))),
+            Err(message) => err(ExecutionError::new(
+                ExecutionErrorCode::ShellUnavailable,
+                message,
+            )),
+        };
     }
-
-    if path_exists("/bin/bash") {
-        return ok(get_bash_shell_config("/bin/bash"));
-    }
-    if let Some(bash_on_path) = find_bash_on_path() {
-        return ok(get_bash_shell_config(&bash_on_path));
+    if let Some(bash) = find_system_unix_bash() {
+        return ok(get_bash_shell_config(&bash));
     }
     ok(ShellConfig {
         shell: "sh".to_string(),

@@ -4,6 +4,7 @@ const APP_SHELL: &str = r#"<!doctype html><html><head><title>Board</title>
 <script type="module" src="/assets/index.js"></script></head>
 <body><noscript>You need to enable JavaScript to run this app.</noscript><div id="root"></div></body></html>"#;
 
+#[cfg(unix)]
 const RENDERED: &str = r#"<!doctype html><html><head><title>Board</title><script>window.__TOKEN__="secret-token-123"</script></head><body><div id="root">
 <main><h1>Team board</h1><p>Three cards are waiting for review, and the release column is empty this week.</p>
 <p>Drag a card to the done column once its pull request has merged and the release notes are written.</p></main>

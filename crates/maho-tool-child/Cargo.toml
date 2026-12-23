@@ -10,6 +10,7 @@ license = "MIT"
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
 maho-process-env = { path = "../maho-process-env" }
+maho-support = { path = "../maho-support" }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
@@ -34,13 +35,13 @@ tikv-jemalloc-sys = "=0.7.1"
 tikv-jemallocator = { version = "=0.7.0", features = ["background_threads"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_Console", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 
-# Mirrors the workspace lints with unsafe_code = "deny": windows_job.rs / windows_breakaway.rs call Win32 Job Object APIs.
+# Mirrors the workspace lints with unsafe_code = "deny": windows_job.rs / windows_breakaway.rs call Win32 Job Object APIs, owner_only.rs the Win32 security APIs (owner-only DACL).
 [lints.rust]
 unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

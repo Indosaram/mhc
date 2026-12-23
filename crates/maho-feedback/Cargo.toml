@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 maho-ext-api = { path = "../maho-ext-api" }
 maho-config = { path = "../maho-config" }
+maho-support = { path = "../maho-support", features = ["http"] }
 serde_json.workspace = true
 jiff.workspace = true
 regex.workspace = true

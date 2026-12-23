@@ -265,8 +265,33 @@ fn parse_ready(value: &Value) -> Option<DaemonReady> {
     })
 }
 
-/// Writes the vendored daemon to `dir` (content-addressed, so concurrent sessions share it).
+/// Creates `dir` for this user only (mode 0700 on Unix, also when it already exists). One that is a
+/// link or belongs to someone else is refused: its owner could swap the daemon script, or plant a
+/// module Python would import from beside it.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    let refused = |reason: String| {
+        format!(
+            "cannot use {} as the private computer use folder: {reason}",
+            dir.display()
+        )
+    };
+    std::fs::create_dir_all(dir).map_err(|error| refused(error.to_string()))?;
+    // Before the mode is set: that would follow a link and change the folder it leads to.
+    let metadata = std::fs::symlink_metadata(dir).map_err(|error| refused(error.to_string()))?;
+    if metadata.is_symlink() {
+        return Err(refused("it is a link".into()));
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .map_err(|error| refused(error.to_string()))?;
+    maho_ext_api::private_dir::create_private_dir(dir)
+        .ok_or_else(|| refused("it is not a folder owned by this user".into()))
+}
+
+/// Writes the vendored daemon to the private folder `dir` (content-addressed, so concurrent
+/// sessions share it).
 pub fn install_daemon_script(dir: &Path) -> Result<PathBuf, String> {
+    ensure_private_dir(dir)?;
     let digest = DESKTOP_DAEMON
         .bytes()
         .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -276,7 +301,6 @@ pub fn install_daemon_script(dir: &Path) -> Result<PathBuf, String> {
     if std::fs::read_to_string(&path).is_ok_and(|existing| existing == DESKTOP_DAEMON) {
         return Ok(path);
     }
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let staging = dir.join(format!("{}.{}.tmp", path.display(), std::process::id()));
     std::fs::write(&staging, DESKTOP_DAEMON)
         .and_then(|()| std::fs::rename(&staging, &path))

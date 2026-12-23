@@ -32,6 +32,8 @@ pub fn select_session(
 ) -> Result<Option<String>, String> {
     use maho_interactive::tui_renderer::{InteractiveTuiOptions, TuiMode, create_interactive_tui};
     use maho_tui::{terminal::Terminal, tui::Component};
+    // `--resume` opens the picker in print mode too.
+    super::startup::require_console(maho_core::project_trust::AppMode::Interactive)?;
     let theme = super::startup_ui::resolve_startup_theme(
         settings.get_string("theme").as_deref(),
         std::env::var("COLORFGBG").ok().as_deref(),
@@ -141,7 +143,7 @@ pub fn select_session(
             None,
             Some(false),
             None,
-            std::env::var("HOME").ok(),
+            Some(maho_core::config::home_dir()),
         )));
         let component: Rc<RefCell<dyn Component>> = selector.clone();
         screen.base_mut().add_child(component.clone());

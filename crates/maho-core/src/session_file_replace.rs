@@ -9,6 +9,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
+use maho_support::{rename_over, resolve_replace_target};
+
 use crate::session_file_identity::{FileIdentity, capture_and_close_file_identity};
 
 /// Receives the identity of the descriptor that wrote the replacement, before it closed.
@@ -22,20 +24,13 @@ struct ReplaceTarget {
 
 /// A symlinked session file keeps its link: the replacement lands on the file it points at.
 fn resolve_target(file_path: &Path) -> std::io::Result<ReplaceTarget> {
-    match std::fs::canonicalize(file_path) {
-        Ok(path) => {
-            let metadata = std::fs::metadata(&path)?;
-            Ok(ReplaceTarget {
-                mode: mode_of(&metadata),
-                path,
-            })
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(ReplaceTarget {
-            path: file_path.to_owned(),
-            mode: None,
-        }),
-        Err(error) => Err(error),
-    }
+    let path = resolve_replace_target(file_path)?;
+    let mode = match std::fs::metadata(&path) {
+        Ok(metadata) => mode_of(&metadata),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(ReplaceTarget { path, mode })
 }
 
 #[cfg(unix)]
@@ -113,35 +108,6 @@ fn write_durably(
     })();
     finish(file, path, capture);
     result
-}
-
-/// Replace `to` with `from`.
-///
-/// `std::fs::rename` maps to `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on Windows, where the call
-/// fails while any other process still has the destination open without `FILE_SHARE_DELETE`
-/// (editors, antivirus, `tail`) or while a previous delete of it is still pending. Those are
-/// transient: retry briefly instead of failing the whole session rewrite. The destination is never
-/// deleted first, because a failed rename after a delete would leave no file at all.
-fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    let attempts = if cfg!(windows) { 5 } else { 1 };
-    let mut attempt = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                attempt += 1;
-                let retryable = cfg!(windows)
-                    && matches!(
-                        error.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::WouldBlock
-                    );
-                if !retryable || attempt >= attempts {
-                    return Err(error);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10 * attempt));
-            }
-        }
-    }
 }
 
 /// Directory fsync is not a supported operation everywhere; the rename itself already happened.

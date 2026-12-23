@@ -25,6 +25,15 @@ param(
 # Native exit codes are invisible to $ErrorActionPreference, and cargo writes
 # ordinary progress to stderr, so Stop would abort on the first progress line.
 $ErrorActionPreference = "Continue"
+
+# Either variable replaces the target rustflags in .cargo/config.toml, even when empty, and
+# the executables would then need the VC++ runtime.
+foreach ($name in "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS") {
+    if (Test-Path "Env:$name") {
+        throw "$name is set. Unset it: it replaces the static C runtime flags in .cargo/config.toml."
+    }
+}
+
 $Version = $Version -replace '^v', ''
 $exe = ".exe"
 

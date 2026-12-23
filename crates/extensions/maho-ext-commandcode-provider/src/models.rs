@@ -113,7 +113,7 @@ pub async fn fetch_models(
         return Err("The operation was aborted".into());
     }
     let work = async {
-        let client = reqwest::Client::new();
+        let client = maho_ai::utils::http_client::client();
         let response = client
             .get(url)
             .header(reqwest::header::ACCEPT, "application/json")

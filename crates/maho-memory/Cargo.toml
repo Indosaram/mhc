@@ -9,6 +9,8 @@ autotests = false
 
 [dependencies]
 maho-config = { path = "../maho-config" }
+# Clears the git variables a store must not inherit.
+maho-support = { path = "../maho-support" }
 maho-ext-api = { path = "../maho-ext-api" }
 maho-ext-host = { path = "../maho-ext-host" }
 maho-apply-patch = { path = "../maho-apply-patch" }

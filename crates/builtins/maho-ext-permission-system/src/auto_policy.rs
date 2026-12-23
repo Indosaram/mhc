@@ -634,6 +634,7 @@ mod tests {
         assert!(decide(patch("*** Add File: src/added.ts")).await);
         assert!(!decide(patch("*** Add File: x\u{2028}/../../outside/target.txt")).await);
         assert!(!decide(patch("*** Add File: .env")).await);
+        assert!(!decide(patch("*** Add File: ~/outside.txt")).await);
         assert!(!decide(json!({"input":"not a patch"})).await);
     }
 
@@ -802,6 +803,30 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn judges_a_name_with_its_own_unicode_space_as_the_file_the_tool_would_open() {
+        let fixture = fixture();
+        let outside = fixture.scratch.join("outside-secret.txt");
+        let linked = fixture.project.join("src/note\u{3000}1.txt");
+        symlink(&outside, &linked).expect("link");
+        assert_eq!(
+            resolve_to_cwd("src/note\u{3000}1.txt", &fixture.project),
+            linked
+        );
+        for (tool, permission) in [("write", "edit"), ("edit", "edit"), ("read", "read")] {
+            assert!(
+                !approves(
+                    &fixture.project,
+                    tool,
+                    json!({"path":"src/note\u{3000}1.txt","content":"x"}),
+                    permission
+                )
+                .await,
+                "{tool}"
+            );
+        }
     }
 
     #[tokio::test]

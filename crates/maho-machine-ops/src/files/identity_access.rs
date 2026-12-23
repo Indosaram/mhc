@@ -48,10 +48,19 @@ fn unique(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-fn names() -> Vec<PathBuf> {
-    let home = env_dir("HOME")
+fn home() -> PathBuf {
+    env_dir("HOME")
         .or_else(|| env_dir("USERPROFILE"))
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// `~/.omo`: it holds an identity file among the settings, skills, plans and worktrees every session works with.
+pub(crate) fn shared_home() -> PathBuf {
+    resolve(&home().join(".omo"))
+}
+
+fn names() -> Vec<PathBuf> {
+    let home = home();
     let mut names = vec![
         home.join(".omo/device-identity.json"),
         home.join(".omo/device-service/device-identity.json"),
@@ -166,9 +175,17 @@ async fn protected_names(
     Ok(out)
 }
 
-/// Every protected identity file and its existing rotation siblings, for a search engine that walks on its own.
+/// Every protected identity file and its existing rotation siblings, for a search engine that walks on its own: each as
+/// written and by its canonical directory, the spelling a walk meets when the home is reached through a link.
 pub async fn identity_files_for_native_search() -> Result<Vec<PathBuf>, MachineOpError> {
-    protected_names(Path::new(""), true).await
+    let mut files = protected_names(Path::new(""), true).await?;
+    for index in 0..files.len() {
+        if let (Some(dir), Some(name)) = (files[index].parent(), files[index].file_name()) {
+            let canonical = canonicalize_filesystem_path(dir).await?.join(name);
+            files.push(canonical);
+        }
+    }
+    Ok(unique(files))
 }
 
 async fn metadata(path: &Path) -> Result<Option<std::fs::Metadata>, MachineOpError> {
@@ -200,6 +217,14 @@ async fn is_same_object(
     }
 }
 
+/// Whether `path` and `other` name one existing file: other spellings of one name, or links to it.
+pub async fn is_same_file(path: &Path, other: &Path) -> Result<bool, MachineOpError> {
+    match metadata(path).await? {
+        Some(info) => is_same_object(path, &info, other).await,
+        None => Ok(false),
+    }
+}
+
 fn refused(name: &Path) -> MachineOpError {
     MachineOpError::new(
         OpErrorCode::PolicyDenied,
@@ -212,23 +237,38 @@ pub async fn check_identity_access(
     path: &Path,
     opened: Option<&std::fs::Metadata>,
 ) -> Result<(), MachineOpError> {
-    let canonical = canonicalize_filesystem_path(path).await?;
+    check_canonical_identity(&canonicalize_filesystem_path(path).await?, opened).await
+}
+
+/// Whether `canonical`, an entry met while enumerating a directory, is a protected identity file, by any of its names.
+pub(crate) async fn is_identity(canonical: &Path) -> Result<bool, MachineOpError> {
+    match check_canonical_identity(canonical, None).await {
+        Ok(()) => Ok(false),
+        Err(error) if error.code == OpErrorCode::PolicyDenied => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+async fn check_canonical_identity(
+    canonical: &Path,
+    opened: Option<&std::fs::Metadata>,
+) -> Result<(), MachineOpError> {
     let looked_up;
     let info = match opened {
         Some(info) => Some(info),
         None => {
-            looked_up = metadata(&canonical).await?;
+            looked_up = metadata(canonical).await?;
             looked_up.as_ref()
         }
     };
-    for name in protected_names(&canonical, info.is_some()).await? {
+    for name in protected_names(canonical, info.is_some()).await? {
         if resolve(&name) == canonical
             || (info.is_none() && canonicalize_filesystem_path(&name).await? == canonical)
         {
             return Err(refused(&name));
         }
         if let Some(info) = info
-            && is_same_object(&canonical, info, &name).await?
+            && is_same_object(canonical, info, &name).await?
         {
             return Err(refused(&name));
         }

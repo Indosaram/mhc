@@ -15,6 +15,7 @@ maho-ext-api = { path = "../../maho-ext-api" }
 maho-core = { path = "../../maho-core" }
 maho-apply-patch = { path = "../../maho-apply-patch" }
 maho-ext-imagegen = { path = "../maho-ext-imagegen" }
+maho-support = { path = "../../maho-support" }
 maho-tools = { path = "../../maho-tools" }
 unicode-normalization = "=0.1.25"
 regex.workspace = true
@@ -24,6 +25,8 @@ sha2.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 maho-ext-host = { path = "../../maho-ext-host" }
+# path_rules checks that the monitor tool opens the file the rules decided on.
+maho-ext-terminal = { path = "../maho-ext-terminal" }
 maho-ai = { path = "../../maho-ai" }
 maho-agent = { path = "../../maho-agent" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }

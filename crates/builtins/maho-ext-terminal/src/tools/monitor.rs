@@ -5,8 +5,10 @@ use crate::{
         CommandMonitor, MonitorFireWindow, MonitorRegistry, MonitorSnapshotEntry,
         allocate_monitor_id,
     },
+    settings::ShellPolicy,
     shared::*,
 };
+use maho_tools::path_utils::expand_path;
 use serde_json::{Value, json};
 
 pub const DEFAULT_MONITOR_TIMEOUT_MS: u64 = 300_000;
@@ -25,7 +27,7 @@ pub fn execute_monitor(
         input,
         cwd,
         approved_parent,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
     )
 }
@@ -63,7 +65,7 @@ pub fn execute_configured_monitor(
     input: &Value,
     cwd: &std::path::Path,
     approved_parent: Option<&std::path::Path>,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
 ) -> TerminalToolResult {
     execute_configured_monitor_in(
@@ -72,7 +74,7 @@ pub fn execute_configured_monitor(
         input,
         cwd,
         approved_parent,
-        shell,
+        policy,
         settings,
         None,
     )
@@ -87,7 +89,7 @@ pub fn execute_configured_monitor_in(
     input: &Value,
     cwd: &std::path::Path,
     approved_parent: Option<&std::path::Path>,
-    shell: Option<&str>,
+    policy: &ShellPolicy,
     settings: &crate::settings::ResolvedTerminalSettings,
     terminal_dir: Option<&std::path::Path>,
 ) -> TerminalToolResult {
@@ -202,14 +204,14 @@ pub fn execute_configured_monitor_in(
         let registration = if persistent {
             registry.register_persistent_file_with_identity(
                 description,
-                &cwd.join(path),
+                &cwd.join(expand_path(path, cwd)),
                 event,
                 approved_parent,
             )
         } else {
             registry.register_file_with_identity(
                 description,
-                &cwd.join(path),
+                &cwd.join(expand_path(path, cwd)),
                 event,
                 timeout,
                 None,
@@ -255,11 +257,13 @@ pub fn execute_configured_monitor_in(
         .expect("epoch")
         .as_secs_f64()
         * 1000.0;
-    let (mut options, stdin) = match super::spawn::command_options(command, Some(cwd), shell) {
-        Ok(options) => options,
+    let launch = match super::spawn::command_options(command, Some(cwd), policy) {
+        Ok(launch) => launch,
         Err(error) => return error_result(error.to_string()),
     };
-    options = options.size(settings.default_cols as u16, settings.default_rows as u16);
+    let mut options = launch
+        .options
+        .size(settings.default_cols as u16, settings.default_rows as u16);
     if !persistent {
         options = options.timeout(std::time::Duration::from_millis(timeout));
     }
@@ -277,11 +281,11 @@ pub fn execute_configured_monitor_in(
             Err(error) => return error_result(error.to_string()),
         }
     }
-    let id = match manager.create(command, options) {
+    let id = match manager.create_with_id_command(command, &launch.shell, options) {
         Ok(id) => id,
         Err(error) => return error_result(error.to_string()),
     };
-    if let Some(stdin) = &stdin
+    if let Some(stdin) = &launch.stdin
         && let Err(error) = manager
             .get(&id)
             .expect("created runtime")
@@ -393,7 +397,7 @@ pub async fn create_file_monitor(
         registry,
         crate::file_monitor_source::FileRegistrationRequest {
             description: description.to_owned(),
-            path: std::path::PathBuf::from(path),
+            path: expand_path(path, cwd),
             cwd: cwd.to_path_buf(),
             event,
             approved_parent: approved_parent.map(std::path::Path::to_path_buf),
@@ -476,7 +480,10 @@ pub fn monitor_registration(
     } else {
         MonitorSpec::File {
             description,
-            path: input.get("path").and_then(Value::as_str)?.to_owned(),
+            // A restored watch opens this as it is written.
+            path: expand_path(input.get("path").and_then(Value::as_str)?, cwd)
+                .to_string_lossy()
+                .into_owned(),
             event: if input.get("event").and_then(Value::as_str) == Some("modify") {
                 FileEvent::Modify
             } else {
@@ -526,7 +533,7 @@ pub async fn execute_monitor_recorded(
             input,
             cwd,
             approved_parent,
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
     };
@@ -545,7 +552,7 @@ pub async fn execute_monitor_recorded(
         input,
         cwd,
         approved_parent,
-        None,
+        &ShellPolicy::default(),
         &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
     );
     let now = std::time::SystemTime::now()
@@ -593,7 +600,7 @@ pub(crate) mod tests {
             &json!({"description":"approved","path":"watch","event":"modify"}),
             dir.path(),
             Some(&approved),
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
         assert!(
@@ -609,7 +616,7 @@ pub(crate) mod tests {
             &json!({"description":"retarget","path":"watch","event":"modify"}),
             dir.path(),
             Some(other.path()),
-            None,
+            &ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
         assert_eq!(
@@ -791,6 +798,77 @@ pub(crate) mod tests {
         registry.dispose();
         manager.teardown().unwrap();
     }
+    /// Runs one command watch to its end; returns its lines, or the refusal.
+    async fn watch_to_end(
+        policy: &ShellPolicy,
+        cwd: &std::path::Path,
+        command: &str,
+    ) -> Result<Vec<String>, String> {
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let mut registry = MonitorRegistry::new(move |event| {
+            sender.send(event).expect("event receiver");
+        });
+        let mut manager = TerminalManager::default();
+        let result = execute_configured_monitor(
+            &mut manager,
+            &mut registry,
+            &json!({"description":"policy","command":command}),
+            cwd,
+            None,
+            policy,
+            &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
+        );
+        if result.is_error == Some(true) {
+            assert!(manager.list().is_empty());
+            return Err(result.content[0].text.clone());
+        }
+        let mut lines = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let crate::monitor_registry::MonitorEvent::Line { line, .. } =
+                events.recv().await.expect("monitor events")
+            {
+                lines.push(line);
+            }
+        })
+        .await
+        .expect("the watch ends");
+        registry.dispose();
+        manager.teardown().expect("teardown");
+        Ok(lines)
+    }
+    #[tokio::test]
+    async fn a_monitor_gets_an_inherited_secret_only_through_the_passthrough() {
+        let mut policy = crate::shared::test_secret_policy();
+        for (passthrough, expected) in [
+            (vec![], "[]"),
+            (vec!["MAHO_FAKE_TOKEN".to_owned()], "[leaked]"),
+        ] {
+            policy.env_passthrough = Some(passthrough);
+            let command = "printf '[%s]\\n' \"$MAHO_FAKE_TOKEN\"";
+            let lines = watch_to_end(&policy, &std::env::temp_dir(), command)
+                .await
+                .unwrap();
+            assert_eq!(lines, [expected]);
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_sandboxed_monitor_writes_only_in_the_project() {
+        let Some(mut sandbox) = crate::shared::TestSandbox::new() else {
+            return;
+        };
+        watch_to_end(&sandbox.policy, &sandbox.project, &sandbox.command())
+            .await
+            .unwrap();
+        sandbox.assert_confined();
+
+        sandbox.policy.find_tool = std::sync::Arc::new(|_| None);
+        let refused = watch_to_end(&sandbox.policy, &sandbox.project, "echo x > ran")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("bashSandbox is \"required\" but "));
+        assert!(!sandbox.project.join("ran").exists());
+    }
     #[tokio::test]
     async fn configured_monitor_geometry_reaches_real_shell() {
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
@@ -805,10 +883,13 @@ pub(crate) mod tests {
         let default_shell = maho_tools::shell::get_shell_config(None)
             .ok()
             .map(|s| s.shell);
-        let shell = if cfg!(windows) {
-            default_shell.as_deref()
-        } else {
-            Some("/bin/bash")
+        let policy = ShellPolicy {
+            shell_path: if cfg!(windows) {
+                default_shell
+            } else {
+                Some("/bin/bash".to_owned())
+            },
+            ..Default::default()
         };
         let result = execute_configured_monitor(
             &mut manager,
@@ -816,7 +897,7 @@ pub(crate) mod tests {
             &json!({"description":"geometry","command":"stty size","filter":"^33 91$"}),
             &tmp,
             None,
-            shell,
+            &policy,
             &settings,
         );
         assert!(result.is_error.is_none());
@@ -843,7 +924,7 @@ pub(crate) mod tests {
                 &json!({"description":"env","command":"printf 'env:%s:%s\\n' \"$SENPI_MONITOR_ID\" \"$SENPI_MONITOR_STATE_DIR\"","filter":"^env:","persistent":persistent}),
                 &tmp,
                 None,
-                None,
+                &ShellPolicy::default(),
                 &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
                 Some(terminal_dir.path()),
             );

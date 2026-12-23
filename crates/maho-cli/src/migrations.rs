@@ -204,15 +204,10 @@ pub fn migrate_auth_to_auth_json(agent: &Path) -> std::io::Result<Vec<String>> {
     }
     // Archive OAuth last: its entries take precedence over same-provider API keys.
     if let Some(value) = cleaned_settings {
-        let mut staged = tempfile::NamedTempFile::new_in(agent)?;
-        serde_json::to_writer_pretty(&mut staged, &value)?;
-        staged
-            .as_file()
-            .set_permissions(fs::metadata(&settings)?.permissions())?;
-        staged.persist(&settings)?;
+        maho_support::replace_file(&settings, &serde_json::to_vec_pretty(&value)?, None)?;
     }
     if archive_oauth {
-        fs::rename(oauth, agent.join("oauth.json.migrated"))?;
+        maho_support::rename_over(&oauth, &agent.join("oauth.json.migrated"))?;
     }
     fs::remove_file(pending)?;
     Ok(providers)

@@ -53,7 +53,7 @@ pub fn devin_provider() -> Result<Arc<dyn Provider>, crate::models::ModelsError>
     Ok(Arc::new(DevinProvider {
         provider,
         models: Arc::new(RwLock::new(seed)),
-        client: reqwest::Client::new(),
+        client: crate::utils::http_client::client(),
     }))
 }
 

@@ -278,7 +278,9 @@ pub fn compose_prompt(context: Option<&str>, task: &str) -> String {
 }
 
 async fn git_status(cwd: &Path) -> Option<BTreeSet<String>> {
-    let output = tokio::process::Command::new("git")
+    let mut command = tokio::process::Command::new("git");
+    maho_support::clear_repository_env(command.as_std_mut());
+    let output = command
         .args(["status", "--porcelain", "--untracked-files=all"])
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -2355,6 +2357,43 @@ mod tests {
             !stored.contains("\"quiet\"") && !stored.contains("\"group\""),
             "{stored}"
         );
+    }
+
+    /// Runs `git_status` in a child process that inherits `GIT_DIR` of an unrelated repository.
+    #[tokio::test]
+    async fn git_status_reads_the_task_folder_not_an_inherited_repository() {
+        const FOLDER: &str = "MHC_TEST_TASK_FOLDER";
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            assert_eq!(
+                git_status(Path::new(&folder)).await,
+                Some(BTreeSet::from(["?? new.txt".to_owned()]))
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        for name in ["own", "decoy"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir(&folder).expect("folder");
+            let init = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&folder)
+                .status()
+                .expect("git");
+            assert!(init.success());
+        }
+        std::fs::write(dir.path().join("own/new.txt"), "x").expect("file");
+        let child = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args([
+                "--exact",
+                "manager::tests::git_status_reads_the_task_folder_not_an_inherited_repository",
+                "--nocapture",
+            ])
+            .env(FOLDER, dir.path().join("own"))
+            .env("GIT_DIR", dir.path().join("decoy/.git"))
+            .env("GIT_WORK_TREE", dir.path().join("decoy"))
+            .output()
+            .expect("child");
+        assert!(child.status.success(), "{child:?}");
     }
 
     #[test]

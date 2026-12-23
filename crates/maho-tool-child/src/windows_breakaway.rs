@@ -345,6 +345,8 @@ mod real {
             let startup_ptr: *const STARTUPINFOW = match handle_list.as_mut() {
                 Some(list) => {
                     extended.StartupInfo = startup;
+                    // With EXTENDED_STARTUPINFO_PRESENT Windows refuses the size of the plain struct (error 87).
+                    extended.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
                     extended.lpAttributeList = list.list();
                     create_flags |= EXTENDED_STARTUPINFO_PRESENT;
                     ptr::from_ref(&extended).cast()

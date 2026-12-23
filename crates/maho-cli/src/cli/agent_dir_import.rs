@@ -82,11 +82,11 @@ pub fn run_import_omo_command(args: &[String]) -> Result<i32, String> {
 }
 
 fn default_source() -> Result<PathBuf, String> {
-    ["HOME", "USERPROFILE"]
-        .iter()
-        .find_map(|key| std::env::var_os(key).filter(|value| !value.is_empty()))
-        .map(|home| PathBuf::from(home).join(".omo").join("agent"))
-        .ok_or_else(|| "mhc import-omo: neither HOME nor USERPROFILE is set".to_owned())
+    maho_core::config::home_dir_in(&maho_core::config::current_env())
+        .map(|home| home.join(".omo").join("agent"))
+        .ok_or_else(|| {
+            "mhc import-omo: cannot find your home directory; use --from <dir>".to_owned()
+        })
 }
 
 fn same_directory(left: &Path, right: &Path) -> bool {

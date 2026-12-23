@@ -1,18 +1,28 @@
-use crate::accounts::{AccountSlot, assert_valid_account_name};
+use crate::{
+    accounts::{AccountSlot, assert_valid_account_name},
+    claude_cli_account_dir::{
+        MakeLink, is_missing_symlink_right, link_dir, symlink_dir, symlink_file,
+    },
+};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 const LEGACY: &str = "claude-sdk-oauth-accounts";
 const CANONICAL: &str = "anthropic-subscription-accounts";
-fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
+fn copy_tree(
+    source: &Path,
+    target: &Path,
+    symlink_dir: MakeLink,
+    symlink_file: MakeLink,
+) -> std::io::Result<()> {
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let destination = target.join(entry.file_name());
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            copy_tree(&entry.path(), &destination)?;
+            copy_tree(&entry.path(), &destination, symlink_dir, symlink_file)?;
         } else if kind.is_symlink() {
             let link = fs::read_link(entry.path())?;
             let link = if link.is_absolute() {
@@ -20,14 +30,15 @@ fn copy_tree(source: &Path, target: &Path) -> std::io::Result<()> {
             } else {
                 source.join(link)
             };
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(link, &destination)?;
-            #[cfg(windows)]
-            {
-                if entry.path().is_dir() {
-                    std::os::windows::fs::symlink_dir(link, &destination)?;
-                } else {
-                    std::os::windows::fs::symlink_file(link, &destination)?;
+            if entry.path().is_dir() {
+                link_dir(&link, &destination, symlink_dir)?;
+            } else {
+                match symlink_file(&link, &destination) {
+                    // Junctions only reach directories, so the file itself is copied.
+                    Err(error) if is_missing_symlink_right(&error) => {
+                        fs::copy(entry.path(), &destination)?;
+                    }
+                    result => result?,
                 }
             }
         } else {
@@ -56,7 +67,7 @@ pub fn resolve_accounts_directory(agent_dir: &Path, now_ms: u64) -> PathBuf {
         Ok(()) => return target,
         Err(error) => error,
     };
-    match copy_tree(&legacy, &target) {
+    match copy_tree(&legacy, &target, symlink_dir, symlink_file) {
         Ok(()) => {
             if let Err(error) = fs::remove_dir_all(&legacy) {
                 maho_ext_api::diagnostic(&format!(
@@ -122,7 +133,7 @@ mod tests {
         fs::write(source.join("state"), b"unchanged").expect("state");
         std::os::unix::fs::symlink("state", source.join("file-link")).expect("file link");
         std::os::unix::fs::symlink(".", source.join("directory-link")).expect("directory link");
-        copy_tree(&source, &target).expect("copy");
+        copy_tree(&source, &target, symlink_dir, symlink_file).expect("copy");
         assert!(
             fs::symlink_metadata(target.join("file-link"))
                 .expect("metadata")
@@ -140,6 +151,36 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read(target.join("state")).expect("state"), b"unchanged");
+    }
+    #[test]
+    fn copy_fallback_without_the_symlink_right_links_folders_and_copies_files() {
+        fn refuse(_target: &Path, _path: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(1314))
+        }
+        let directory = tempfile::tempdir().expect("directory");
+        let shared = directory.path().join("shared");
+        let source = directory.path().join("source");
+        let target = directory.path().join("target");
+        fs::create_dir(&shared).expect("shared");
+        fs::write(shared.join("keep"), b"shared").expect("keep");
+        fs::create_dir(&source).expect("source");
+        maho_support::create_dir_link(&shared, &source.join("folder")).expect("folder link");
+        // An unprivileged Windows user cannot create the file link this case starts from.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(shared.join("keep"), source.join("file")).expect("file link");
+        copy_tree(&source, &target, refuse, refuse).expect("copy without the symlink right");
+        fs::remove_dir_all(&source).expect("remove source");
+        assert!(maho_support::is_symlink(&target.join("folder")));
+        assert_eq!(
+            fs::canonicalize(target.join("folder")).expect("linked folder"),
+            fs::canonicalize(&shared).expect("shared folder")
+        );
+        #[cfg(unix)]
+        {
+            assert!(!maho_support::is_symlink(&target.join("file")));
+            assert_eq!(fs::read(target.join("file")).expect("file"), b"shared");
+        }
+        assert_eq!(fs::read(shared.join("keep")).expect("keep"), b"shared");
     }
     #[test]
     fn migration_preserves_bytes_and_canonical_wins_without_merging() {

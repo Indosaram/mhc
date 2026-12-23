@@ -12,21 +12,23 @@ use std::time::Duration;
 pub type PtyResult<T> = Result<T, PtyError>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PtyError {
-    message: String,
+pub enum PtyError {
+    /// The system gave no pseudo terminal, so the command was not started.
+    Unavailable(String),
+    Failed(String),
 }
 
 impl PtyError {
     pub(crate) fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
+        Self::Failed(message.into())
     }
 }
 
 impl Display for PtyError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        self.message.fmt(formatter)
+        match self {
+            Self::Unavailable(message) | Self::Failed(message) => message.fmt(formatter),
+        }
     }
 }
 
@@ -47,6 +49,9 @@ pub struct PtySessionOptions {
     /// Variables the child must not inherit from this process (an `undefined` entry in the
     /// upstream env record); a later `env` for the same key sets it again.
     pub env_remove: Vec<String>,
+    /// Give the child only `env`, with nothing inherited from this process or, on Windows, from
+    /// the registry.
+    pub exact_env: bool,
     pub cols: u16,
     pub rows: u16,
     pub timeout: Option<Duration>,
@@ -60,6 +65,7 @@ impl PtySessionOptions {
             cwd: None,
             env: Vec::new(),
             env_remove: Vec::new(),
+            exact_env: false,
             cols: 80,
             rows: 24,
             timeout: None,
@@ -89,6 +95,23 @@ impl PtySessionOptions {
         self.env.retain(|(name, _)| name != &key);
         self.env_remove.push(key);
         self
+    }
+
+    /// Start the child from an empty environment, so it sees only what `env` sets.
+    pub fn exact_env(mut self) -> Self {
+        self.exact_env = true;
+        self
+    }
+
+    /// Refuse a `cwd` that is not a directory; without a `cwd` there is nothing to check.
+    pub fn check_cwd(&self) -> PtyResult<()> {
+        match self.cwd.as_ref().filter(|cwd| !cwd.is_dir()) {
+            Some(cwd) => Err(PtyError::new(format!(
+                "Working directory does not exist: {}\nCannot execute bash commands.",
+                cwd.display()
+            ))),
+            None => Ok(()),
+        }
     }
 
     pub fn size(mut self, cols: u16, rows: u16) -> Self {
@@ -134,6 +157,7 @@ impl PtySession {
         opts: PtySessionOptions,
         mut on_chunk: impl FnMut(&[u8]) + Send + 'static,
     ) -> PtyResult<Self> {
+        opts.check_cwd()?;
         let pty_system = portable_pty::native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -142,12 +166,15 @@ impl PtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|error| PtyError::new(error.to_string()))?;
+            .map_err(|error| PtyError::Unavailable(error.to_string()))?;
 
         let mut command = CommandBuilder::new(&opts.command);
         command.args(&opts.args);
         if let Some(cwd) = &opts.cwd {
             command.cwd(cwd);
+        }
+        if opts.exact_env {
+            command.env_clear();
         }
         for (key, value) in &opts.env {
             command.env(key, value);
@@ -265,7 +292,7 @@ impl PtySession {
             .map(|group| group as u32)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn timeout_armed(&self) -> bool {
         self.timeout.is_some()
     }

@@ -61,15 +61,11 @@ pub fn create_mcp_transport_spec(
                     format!("MCP server {server} stdio command is required"),
                 )
             })?;
-        let mut merged = env
-            .map(crate::stdio_env::filter_host_env)
-            .unwrap_or_default();
-        merged.extend(config.env.clone().unwrap_or_default());
         return Ok(McpTransportSpec::Stdio {
             command: command.clone(),
             args: config.args.clone().unwrap_or_default(),
             cwd: config.cwd.clone(),
-            env: merged,
+            env: crate::stdio_env::server_env(env, config.env.as_ref(), cfg!(windows)),
         });
     }
     let url = config
@@ -166,13 +162,7 @@ impl McpTransportConnection {
     pub async fn resolve_before_start(&self) -> Result<McpTransportSpec, McpError> {
         if let Some(resolve) = &self.resolve_project_policy {
             let current = resolve().await?;
-            let mut spec =
-                create_mcp_transport_spec(&self.server_name, &current.config, Some(&current.env))?;
-            if let McpTransportSpec::Stdio { env, .. } = &mut spec {
-                *env = crate::stdio_env::filter_host_env(&current.env);
-                env.extend(current.config.env.unwrap_or_default());
-            }
-            Ok(spec)
+            create_mcp_transport_spec(&self.server_name, &current.config, Some(&current.env))
         } else {
             Ok(self.spec.clone())
         }

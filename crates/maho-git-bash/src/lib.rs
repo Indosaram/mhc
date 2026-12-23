@@ -6,7 +6,7 @@
 //! newline-delimited JSON-RPC on stdin/stdout ([`protocol`]). On every other platform it exits at
 //! once without serving. [`extension`] declares the server on the MCP client of the agent.
 //!
-//! Everything that touches the machine (platform, environment, file probes, `where bash`, the
+//! Everything that touches the machine (platform, environment, working directory, file probes, the
 //! command runner) goes through the [`Host`] trait so the behaviour can be tested on any host.
 
 pub mod extension;

@@ -163,7 +163,7 @@ fn try_write(path: &Path, cache: &UsageCacheFile) -> std::io::Result<()> {
     temporary.push(format!(".{}.tmp", std::process::id()));
     let temporary = std::path::PathBuf::from(temporary);
     write_private(&temporary, to_value(cache).to_string().as_bytes())?;
-    std::fs::rename(&temporary, path)
+    maho_support::rename_over(&temporary, path)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {

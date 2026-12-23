@@ -93,7 +93,7 @@ pub fn register_search_tool(
     registry: Option<std::sync::Arc<dyn NativeModelRegistry>>,
 ) -> Result<(), maho_ext_api::ExtensionFailure> {
     let tool = std::sync::Arc::new(tokio::sync::Mutex::new(WebSearchTool::default()));
-    let client = reqwest::Client::new();
+    let client = maho_ai::utils::http_client::client();
     api.register_tool_with_extension_context(definition(), std::sync::Arc::new(move |_, params, signal, update, context| {
         let tool = std::sync::Arc::clone(&tool);
         let loaded = config.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();

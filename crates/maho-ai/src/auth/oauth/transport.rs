@@ -67,7 +67,7 @@ pub struct ReqwestTransport {
 impl Default for ReqwestTransport {
     fn default() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: crate::utils::http_client::client(),
         }
     }
 }

@@ -3,6 +3,7 @@ use crate::{
     definition::{ToolDefinition, ToolError, ToolFuture},
     machine::ToolMachine,
 };
+use maho_agent::shell_lookup::find_on_system_windows_path;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,47 +18,6 @@ pub const POWERSHELL_ARGS: [&str; 5] = [
     "Bypass",
     "-Command",
 ];
-/// `where`/`which` costs a process launch per call, and the answer cannot change while this
-/// process runs, so one probe per executable name is memoized.
-fn find_executable_on_path(executable: &'static str) -> Option<String> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<&'static str, Option<String>>>,
-    > = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(executable)
-    {
-        return cached.clone();
-    }
-    let found = probe_executable(executable);
-    cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(executable, found.clone());
-    found
-}
-
-fn probe_executable(executable: &str) -> Option<String> {
-    let output = std::process::Command::new("where")
-        .arg(executable)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let first = text
-        .trim()
-        .lines()
-        .next()?
-        .trim_end_matches('\r')
-        .to_owned();
-    (!first.is_empty() && Path::new(&first).exists()).then_some(first)
-}
 
 /// senpi utils/shell.ts `getPowerShellConfig`: Windows only, preferring PowerShell 7 (`pwsh.exe`).
 pub async fn get_powershell_config() -> Result<(String, Vec<String>), ToolError> {
@@ -66,8 +26,8 @@ pub async fn get_powershell_config() -> Result<(String, Vec<String>), ToolError>
             "The powershell tool is only available on Windows.".into(),
         ));
     }
-    let shell = find_executable_on_path("pwsh.exe")
-        .or_else(|| find_executable_on_path("powershell.exe"))
+    let shell = find_on_system_windows_path("pwsh.exe")
+        .or_else(|| find_on_system_windows_path("powershell.exe"))
         .ok_or_else(|| ToolError::Message("No PowerShell executable found. Install PowerShell or add powershell.exe/pwsh.exe to PATH.".into()))?;
     Ok((
         shell,

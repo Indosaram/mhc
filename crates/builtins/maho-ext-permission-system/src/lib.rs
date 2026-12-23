@@ -20,6 +20,7 @@ pub mod external_spellings;
 pub mod internal_tools;
 pub mod non_interactive;
 pub mod parsers;
+pub mod path_identity;
 pub mod preset_registry;
 pub mod prompt;
 pub mod read_permission;
@@ -56,14 +57,24 @@ struct PolicySlot {
 }
 type PolicyState = Arc<Mutex<PolicySlot>>;
 fn home_dir() -> Result<String, ExtensionFailure> {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|error| ExtensionFailure::new(error.to_string()))
+    maho_support::home_dir()
+        .map(|home| home.to_string_lossy().into_owned())
+        .ok_or_else(|| ExtensionFailure::new("the home directory is unknown"))
 }
 fn lock_state(state: &PolicyState) -> std::sync::MutexGuard<'_, PolicySlot> {
     state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// The kind of shell the terminal tools start for `shell_path`, by the lookup they use themselves.
+fn session_shell_kind(shell_path: Option<&str>) -> parsers::ShellKind {
+    maho_tools::shell::get_shell_config(shell_path)
+        .map_or_else(
+            // The configured shell is missing now but may exist when a command runs.
+            |_| shell_path.map(maho_tools::shell::resolve_shell_kind),
+            |config| config.kind,
+        )
+        .unwrap_or(parsers::ShellKind::Bash)
 }
 /// senpi's refusal while the rules failed to load.
 fn setup_failed(reason: &str) -> String {
@@ -163,6 +174,7 @@ async fn authorize_tool_call(
         let ask = service::AskOptions {
             auto_approve_ask: parsed.auto_approve_ask,
             rule_aliases: parsed.rule_aliases,
+            executed: parsed.executed,
         };
         let (future, pending, preset_bound) = {
             let mut guard = lock_state(state);
@@ -276,7 +288,7 @@ impl Extension for PermissionSystem {
             Box::pin(async move{
                 let home=home_dir()?;
                 // senpi#8324: the rules' settings manager reads the project file whatever was decided, so an untrusted project can still narrow; only the session's own decision lets it widen.
-                let manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
+                let mut manager=maho_core::settings_manager::SettingsManager::create(&ctx.cwd.to_string_lossy(),&ctx.agent_dir.to_string_lossy(),&home,true);
                 let project_trusted=ctx.is_project_trusted();
                 let flag=match runtime.get_flag(maho_ext_api::PERMISSION_RULES_FLAG){Some(FlagValue::String(value))=>cli::parse_permission_flag_entries(&value),_=>cli::PermissionFlag::default()};
                 // SAFETY-DIVERGENCE(permission-system/index.ts): upstream applies the well-formed `--permission` entries and drops the rest unseen; mhc reports each dropped entry with its reason, as a warning notice or a diagnostic line.
@@ -301,7 +313,10 @@ impl Extension for PermissionSystem {
                 let approved=storage::load_approved(&ctx.agent_dir,&ctx.cwd);
                 let initial_approved=approved.len();let actions=runtime.session_actions()?;let active=actions.get_active_tools()?;
                 let disabled=config::disabled_narrowed(&active,&rules,&narrow_only);actions.set_active_tools(active.into_iter().filter(|name|!disabled.contains(name)).collect())?;
-                let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir);
+                // The terminal tools take `shellPath` from a project only when it is trusted.
+                manager.set_project_trusted(project_trusted);
+                let shell = session_shell_kind(manager.get_shell_path().as_deref());
+                let mut registry = parsers::create_builtin_parser_registry_in(&ctx.agent_dir, shell);
                 let rt = runtime.clone();
                 registry.set_definition_resolver(Arc::new(move |name: &str| rt.live_tool_definition(name)));
                 *lock_state(&state)=PolicySlot{policy:Some(SessionPolicy{service:service::PermissionService::new(rules.clone(),approved,events::PermissionEventEmitter{bus}).with_store_paths(&ctx.agent_dir,&ctx.cwd).with_narrow_only(narrow_only),registry,preset_bound,initial_approved}),setup_error:None};

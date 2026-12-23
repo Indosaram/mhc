@@ -3,9 +3,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use maho_tools::definition::ToolResult;
-use maho_tools::edit_diff::{
-    Edit, apply_edits_to_normalized_content, generate_diff_string, normalize_to_lf,
-};
+use maho_tools::edit_diff::Edit;
+use maho_tools::edit_preview::preview_edits;
 use maho_tools::path_utils::resolve_to_cwd;
 use maho_tui::components::box_::Box as TuiBox;
 use maho_tui::components::spacer::Spacer;
@@ -96,21 +95,16 @@ fn get_renderable_preview_input(args: Option<&Value>) -> Option<RenderablePrevie
 
 fn compute_preview(input: &RenderablePreviewInput, cwd: &str) -> EditPreview {
     let absolute_path = resolve_to_cwd(&input.path, std::path::Path::new(cwd));
-    let Ok(raw) = std::fs::read_to_string(&absolute_path) else {
+    let Ok(bytes) = std::fs::read(&absolute_path) else {
         return EditPreview::Error {
             error: format!("Could not edit file: {}.", input.path),
         };
     };
-    let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let normalized = normalize_to_lf(content);
-    match apply_edits_to_normalized_content(&normalized, &input.edits, &input.path) {
-        Ok(applied) => {
-            let diff = generate_diff_string(&applied.base_content, &applied.new_content, 4);
-            EditPreview::Diff {
-                diff: diff.diff,
-                first_changed_line: diff.first_changed_line,
-            }
-        }
+    match preview_edits(&input.path, &bytes, &input.edits) {
+        Ok(diff) => EditPreview::Diff {
+            diff: diff.diff,
+            first_changed_line: diff.first_changed_line,
+        },
         Err(error) => EditPreview::Error {
             error: error.to_string(),
         },
@@ -322,5 +316,32 @@ impl ToolRenderers for EditRenderers {
             component.add_child(Rc::new(RefCell::new(Text::with_padding(output, 1, 0))));
         }
         Some(Rc::new(RefCell::new(component)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_of_a_cp949_file_shows_its_text() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            directory.path().join("f.txt"),
+            b"\xc7\xd1\xb1\xdb\r\nabc\r\n",
+        )
+        .expect("write");
+        let input = RenderablePreviewInput {
+            path: "f.txt".into(),
+            edits: vec![Edit {
+                old_text: "abc".into(),
+                new_text: "가".into(),
+            }],
+        };
+        let preview = compute_preview(&input, &directory.path().to_string_lossy());
+        assert!(
+            matches!(&preview, EditPreview::Diff { diff, .. } if diff == " 1 한글\n-2 abc\n+2 가"),
+            "{preview:?}"
+        );
     }
 }

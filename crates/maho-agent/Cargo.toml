@@ -25,6 +25,7 @@ ignore = "=0.4.33"
 serde_yaml = "=0.9.34"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+maho-support = { path = "../maho-support" }
 reqwest = { workspace = true, features = ["json", "rustls-tls", "stream"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util", "process"] }
 tree-sitter = "=0.25.10"

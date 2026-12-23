@@ -1,14 +1,15 @@
 //! Locating Git Bash's `bash.exe` on Windows (spec §4).
 
 use crate::host::Host;
+use maho_agent::shell_lookup::{BashSource, WindowsSearch, find_windows_bash};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 
 /// Path override users already set; when non-blank it is the only candidate.
 pub const PATH_ENV: &str = "OMO_CODEX_GIT_BASH_PATH";
 /// Neutral alias of [`PATH_ENV`], checked first.
 pub const ALIAS_PATH_ENV: &str = "MHC_GIT_BASH_PATH";
 pub const PROGRAM_FILES_BASH: &str = r"C:\Program Files\Git\bin\bash.exe";
-pub const PROGRAM_FILES_X86_BASH: &str = r"C:\Program Files (x86)\Git\bin\bash.exe";
 pub const WINGET_INSTALL: &str = "winget install --id Git.Git -e --source winget";
 
 /// Where a `bash.exe` was found.
@@ -17,6 +18,8 @@ pub enum Source {
     Env,
     ProgramFiles,
     ProgramFilesX86,
+    PerUser,
+    Scoop,
     Path,
     NotRequired,
 }
@@ -27,6 +30,8 @@ impl Source {
             Self::Env => "env",
             Self::ProgramFiles => "program-files",
             Self::ProgramFilesX86 => "program-files-x86",
+            Self::PerUser => "per-user",
+            Self::Scoop => "scoop",
             Self::Path => "path",
             Self::NotRequired => "not-required",
         }
@@ -99,13 +104,6 @@ fn ends_in_bash_exe(path: &str) -> bool {
     path.to_ascii_lowercase().ends_with("bash.exe")
 }
 
-/// WSL launchers that `where bash` may list ahead of Git Bash.
-fn is_wsl_launcher(path: &str) -> bool {
-    let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    normalized.contains("\\windows\\system32\\")
-        || normalized.contains("\\microsoft\\windowsapps\\")
-}
-
 fn non_blank(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_owned())
@@ -121,12 +119,10 @@ pub fn resolve(host: &impl Host) -> Resolution {
             checked_paths: Vec::new(),
         };
     }
-    let mut checked_paths = Vec::new();
-
     let override_path =
         non_blank(host.env_var(ALIAS_PATH_ENV)).or_else(|| non_blank(host.env_var(PATH_ENV)));
     if let Some(path) = override_path {
-        checked_paths.push(path.clone());
+        let checked_paths = vec![path.clone()];
         return if ends_in_bash_exe(&path) && host.file_exists(&path) {
             Resolution::Found {
                 path: Some(path),
@@ -138,38 +134,25 @@ pub fn resolve(host: &impl Host) -> Resolution {
         };
     }
 
-    for (path, source) in [
-        (PROGRAM_FILES_BASH, Source::ProgramFiles),
-        (PROGRAM_FILES_X86_BASH, Source::ProgramFilesX86),
-    ] {
-        checked_paths.push(path.to_owned());
-        if host.file_exists(path) {
-            return Resolution::Found {
-                path: Some(path.to_owned()),
-                source,
-                checked_paths,
-            };
-        }
+    let search = find_windows_bash(&WindowsSearch {
+        env: &|name| host.env_var(name).map(OsString::from),
+        cwd: &host.current_dir(),
+        exists: &|path| host.file_exists(path),
+    });
+    match search.found {
+        Some((path, source)) => Resolution::Found {
+            path: Some(path),
+            source: match source {
+                BashSource::ProgramFiles => Source::ProgramFiles,
+                BashSource::ProgramFilesX86 => Source::ProgramFilesX86,
+                BashSource::PerUser => Source::PerUser,
+                BashSource::Scoop => Source::Scoop,
+                BashSource::Path => Source::Path,
+            },
+            checked_paths: search.checked,
+        },
+        None => Resolution::Missing {
+            checked_paths: search.checked,
+        },
     }
-
-    let listed = host.where_bash();
-    for line in listed.lines() {
-        let candidate = line.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        checked_paths.push(candidate.to_owned());
-        if is_wsl_launcher(candidate) {
-            continue;
-        }
-        if ends_in_bash_exe(candidate) && host.file_exists(candidate) {
-            return Resolution::Found {
-                path: Some(candidate.to_owned()),
-                source: Source::Path,
-                checked_paths,
-            };
-        }
-    }
-
-    Resolution::Missing { checked_paths }
 }

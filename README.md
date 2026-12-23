@@ -23,7 +23,7 @@
 | **Mean anonymous memory** *(historical, 2026-10-19)* | 894–931 MB | **70–73 MB (~13x lower)** |
 | **Cgroup `memory.peak` (anon + cache + kernel)** | 1,629–1,668 MB | **158–161 MB (~10x lower)** |
 | **Peak process count / wall time** | 13 processes / 94–107 s | **7 processes / 88–110 s (matching wall time)** |
-| **Default shell env & telemetry** | Full env inherited, telemetry on | **Scrubs `*_KEY` / `*_TOKEN` / `*_SECRET`, telemetry off** |
+| **Default shell env & telemetry** | Full env inherited, telemetry on | **Scrubs `*_API_KEY` / `*_TOKEN` / `*_SECRET`, telemetry off** |
 
 - **~16x lower memory footprint.** On an identical fixed workflow DAG (3 parallel child agents + join), in a historical cgroup v2 measurement (`2026-10-19`), `mhc` peaked at **83–86 MB** of anonymous memory versus **1,356–1,398 MB** on `OmO` in the same wall time. Method, caveats, raw numbers and how to rerun it on the current build: [docs/memory-benchmark.md](docs/memory-benchmark.md).
 - **Standalone native core binary.** No Node, Bun or npm required for core agent operation (the code-execution eval tool needs [Bun](https://bun.sh), and external package installation via `mhc install` uses `npm`).
@@ -40,8 +40,10 @@
 - **GeoIP is never collected.** Even when telemetry is enabled, IP geolocation is permanently suppressed (`$geoip_disable: true`).
 - **People profiling is off by default.** Long-term memory extracts project and primary-user facts, but third-party person profiling (`people/<slug>/`) is disabled unless opted in via `"memory": { "people": { "enabled": true } }` in `~/.omo/omo.jsonc`.
 - **Optional guarded permission preset.** The default preset is `full-access`, as in OmO. Set `"permissionPreset": "guarded"` in `settings.json` (or `--permission-preset guarded`) to let tools operate freely within the project root and mhc-owned directories (`~/.omo/agent`, sessions, memory) while access to external directories, protected credentials (`auth.json`), or system temp roots requires interactive confirmation. In headless mode (`-p`) or subagent tasks, outside-project access is then refused with an override hint.
-- **Secret environment variable scrubbing.** Model-executed shell commands (bash tool and eval kernel) scrub secret-looking environment variables (`*_TOKEN`, `*_KEY`, `*_SECRET`, `*_AUTH`, `DATABASE_URL`, etc.). Set `"bashEnvScrub": false` in `settings.json` to disable scrubbing, or allow specific variables via `"bashEnvPassthrough": ["VAR_NAME"]`.
-- **Optional bash sandbox.** Enable OS-level write confinement for shell commands on Linux (`bwrap`) and macOS (`sandbox-exec`) by setting `"bashSandbox": "auto"` or `"bashSandbox": "required"` (default is `"off"`).
+- **Secret environment variable scrubbing.** Commands the model runs (bash, background sessions, monitors and the eval kernel) do not see secret-looking variables such as `GH_TOKEN`, `*_TOKEN`, `*_API_KEY`, `*_SECRET`, `*_AUTH` or `DATABASE_URL`, so `gh` with only `GH_TOKEN` set is not signed in there. Allow one with `"bashEnvPassthrough": ["GH_TOKEN"]` in `settings.json`, or turn scrubbing off with `"bashEnvScrub": false`. If settings cannot be loaded, bash, background and monitor commands are refused.
+- **Optional bash sandbox.** Enable OS-level write confinement for shell commands on Linux (`bwrap`) and macOS (`sandbox-exec`) by setting `"bashSandbox": "auto"` or `"bashSandbox": "required"` (default is `"off"`). It covers bash, background sessions and monitors, not the eval kernel or `!` commands. Windows has no sandbox, so `"required"` refuses every command there.
+- **Desktop control is opt-in.** The model can act on this machine's desktop only after you run `/computer on` in the session.
+- **Other file encodings.** `read` and `edit` handle UTF-16 (with a byte order mark) and CP949 files and keep their encoding. CP949 is a guess from the bytes, and searching for Korean text inside CP949 files does not work.
 - **Consent-gated impersonating providers.** Providers that present themselves as first-party clients (`anthropic` with OAuth subscription tokens, `anthropic-subscription`, `chatgpt-subscription`, `github-copilot`, `kimi-coding`, `devin`, `cursor`) are blocked until explicit risk consent is recorded via `/login <provider>` interactively or `mhc auth consent <provider>`.
 - **Consent-gated account rotation.** Multi-account failover/rotation across rate limits is disabled by default; only the primary account slot is used until rotation consent is explicitly granted via `mhc auth consent <provider> --rotation`.
 - **Configurable session retention.** Transcripts are kept indefinitely by default. Set `"sessionRetentionDays": N` (1–36500) in `settings.json` to automatically prune idle `*.jsonl` files older than N days at startup. *Note:* OmO does not take mhc's `.jsonl.lock` sidecar lock, so an idle session open only in OmO older than `sessionRetentionDays` could be pruned if retention is enabled.
@@ -78,6 +80,8 @@ Windows x86_64 (PowerShell), installs to `%LOCALAPPDATA%\mhc` and adds it to you
 ```powershell
 irm https://raw.githubusercontent.com/Indosaram/mhc/main/install.ps1 | iex
 ```
+
+Start `mhc` in Windows Terminal or PowerShell. In a Git Bash window use `winpty mhc` (see [Git Bash on Windows](docs/cli.md#git-bash-on-windows)).
 
 ## Updating
 

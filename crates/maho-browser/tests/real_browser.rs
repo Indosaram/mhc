@@ -135,7 +135,7 @@ fn tools_against_a_real_browser_and_cdp_attach() {
     };
     let dir = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
     let url = page_url(dir.path());
-    let mut settings = BrowserExtension::from_env();
+    let mut settings = BrowserExtension::from_env(dir.path().join("computer-use"));
     settings.launch.executable = Some(executable.clone());
     settings.cdp_url = None;
     let mut session = Session::new(settings, dir.path());

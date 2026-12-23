@@ -668,7 +668,7 @@ impl HttpTransport {
             .map_err(|error| error.to_string())?;
         // The connector registers with the runtime that is current when the client is built.
         let _context = runtime.enter();
-        let client = reqwest::Client::builder()
+        let client = maho_support::http::client_builder()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|error| error.to_string())?;

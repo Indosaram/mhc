@@ -10,6 +10,7 @@ license = "MIT"
 maho-ext-api = { path = "../maho-ext-api" }
 maho-config = { path = "../maho-config" }
 maho-lsp = { path = "../maho-lsp", features = ["extension"] }
+maho-tools = { path = "../maho-tools" }
 futures.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

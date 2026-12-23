@@ -577,3 +577,63 @@ async fn an_untrusted_projects_deny_applies_and_its_ignored_allow_is_reported() 
         "the project's bash deny applies"
     );
 }
+
+/// The configured shell decides how a command is read: cmd.exe runs `del` where bash prints it.
+#[tokio::test]
+async fn a_remembered_command_is_asked_again_when_the_shell_is_cmd() {
+    for (shell, approved) in [("bash", true), ("cmd.exe", false), ("pwsh.exe", false)] {
+        let project = tempfile::tempdir().expect("project");
+        let shell_path = project.path().join(shell);
+        std::fs::write(&shell_path, "").expect("shell");
+        let settings_dir = project.path().join(maho_core::config::config_dir_name());
+        std::fs::create_dir_all(&settings_dir).expect("settings dir");
+        std::fs::write(
+            settings_dir.join("settings.json"),
+            json!({ "shellPath": shell_path }).to_string(),
+        )
+        .expect("settings file");
+        let flags = [("permission", "bash=ask,bash:echo *=allow")];
+        let (api, _ui, ctx) = start_with_flags(project.path(), &flags).await;
+        let input = json!({ "command": "echo '& del x &'" });
+        let blocked = block_reason(tool_call(&api, &ctx, "bash", input).await);
+        assert_eq!(blocked.is_none(), approved, "{shell}: {blocked:?}");
+    }
+}
+
+/// The hook passes the opened path on, so the rule holds for a spelling it does not name.
+#[tokio::test]
+async fn a_denied_folder_is_refused_in_another_spelling_through_the_tool_call_hook() {
+    let project = tempfile::tempdir().expect("project");
+    let flags = [("permission", "read:secret/*=deny")];
+    let (api, _ui, ctx) = start_with_flags(project.path(), &flags).await;
+    for (path, refused) in [("./secret/key", true), ("./docs/guide", false)] {
+        let result = tool_call(&api, &ctx, "read", json!({ "path": path })).await;
+        assert_eq!(block_reason(result).is_some(), refused, "{path}");
+    }
+}
+
+/// The terminal tools ignore an untrusted project's `shellPath`, so its commands are still read as bash.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_untrusted_projects_shell_does_not_change_how_a_command_is_read() {
+    let project = tempfile::tempdir().expect("project");
+    let agent = tempfile::tempdir().expect("agent dir");
+    let shell_path = project.path().join("cmd.exe");
+    std::fs::write(&shell_path, "").expect("shell");
+    let settings_dir = project.path().join(maho_core::config::config_dir_name());
+    std::fs::create_dir_all(&settings_dir).expect("settings dir");
+    std::fs::write(
+        settings_dir.join("settings.json"),
+        json!({ "shellPath": shell_path }).to_string(),
+    )
+    .expect("settings file");
+    let ui = Arc::new(TestUi::default());
+    let session = Arc::new(TestSession(project.path().display().to_string()));
+    let mut ctx = context_with_ui(ui.clone(), session, project.path());
+    ctx.agent_dir = agent.path().to_path_buf();
+    ctx.is_project_trusted_fn = Arc::new(|| false);
+    let flags = [("permission", "bash=ask,bash:echo *=allow")];
+    let (api, _ui, ctx) = start_in(ctx, ui, &flags).await;
+    let result = tool_call(&api, &ctx, "bash", json!({ "command": "echo hi" })).await;
+    assert_eq!(block_reason(result), None);
+}

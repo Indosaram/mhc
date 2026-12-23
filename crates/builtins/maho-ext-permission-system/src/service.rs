@@ -1,11 +1,13 @@
 use crate::{
-    config::last_match_narrowed,
-    evaluate::{evaluate_external_spelling, evaluate_patterns},
+    config::{last_match_narrowed, restrictiveness},
+    evaluate::{evaluate_external_spelling, evaluate_opened, evaluate_patterns},
     events::{PermissionEventEmitter, PermissionRepliedEvent},
     external_spellings::{Decision, decide_external_paths},
+    path_identity::{ExecutedPaths, RuleIdentities, canonical_path},
     types::{
         Action, PermissionDecision, PermissionError, Reply, ReplyInput, Request, Rule, Ruleset,
     },
+    wildcard,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -24,6 +26,8 @@ pub struct DecisionOptions {
     pub rule_aliases: Option<Vec<String>>,
     /// Raw inputs, for display only (senpi#4311); never widen a decision.
     pub original_paths: Option<Vec<String>>,
+    /// The files the call opens, matched by identity against the path rules (senpi#4391).
+    pub executed: Option<ExecutedPaths>,
 }
 /// Options for [`PermissionService::ask_with`].
 #[derive(Clone, Debug, Default)]
@@ -31,6 +35,7 @@ pub struct AskOptions {
     /// Only a deny decides; an ask is approved without prompting (unparsed-bash deny-only check).
     pub auto_approve_ask: bool,
     pub rule_aliases: Option<Vec<String>>,
+    pub executed: Option<ExecutedPaths>,
 }
 
 struct PendingEntry {
@@ -102,6 +107,7 @@ impl PermissionService {
                         &[spelling],
                         resolved,
                         (spelling != resolved).then_some(canonical_case),
+                        None,
                     )
                 },
             );
@@ -111,7 +117,67 @@ impl PermissionService {
         } else {
             aliases.iter().map(String::as_str).collect()
         };
-        self.decide_target(permission, &targets, pattern, None)
+        options
+            .executed
+            .as_ref()
+            .and_then(|executed| self.decide_opened(permission, &targets, pattern, executed))
+            .unwrap_or_else(|| self.decide_target(permission, &targets, pattern, None, None))
+    }
+    /// The strictest decision over the files `pattern` opens, each matched by its spelling and by its identity. `None`
+    /// when no rule but `*` can apply or nothing is opened. A path that cannot be resolved is refused while a deny rule
+    /// exists for the permission, since nothing shows that the rule does not mean it.
+    fn decide_opened(
+        &self,
+        permission: &str,
+        targets: &[&str],
+        pattern: &str,
+        executed: &ExecutedPaths,
+    ) -> Option<Decision> {
+        let (mut path_rules, mut denies) = (false, false);
+        for rule in self
+            .static_ruleset
+            .iter()
+            .chain(self.approved.borrow().iter())
+            .filter(|rule| wildcard::matches(permission, &rule.permission))
+        {
+            path_rules |= rule.pattern != "*";
+            denies |= rule.action == Action::Deny;
+        }
+        if !path_rules {
+            return None;
+        }
+        let identities = RuleIdentities::new(&executed.cwd);
+        executed
+            .opened
+            .iter()
+            .filter(|(written, _)| written == pattern)
+            .map(|(_, opened)| match canonical_path(opened) {
+                Ok(target) => self.decide_target(
+                    permission,
+                    targets,
+                    pattern,
+                    None,
+                    Some(&|rule: &Rule| identities.covers(rule, &target)),
+                ),
+                Err(error) if denies => Decision {
+                    action: Action::Deny,
+                    rules: vec![Rule {
+                        permission: permission.into(),
+                        pattern: format!("(path could not be resolved: {error})"),
+                        action: Action::Deny,
+                    }],
+                },
+                Err(_) => {
+                    self.decide_target(permission, targets, pattern, None, Some(&|_: &Rule| false))
+                }
+            })
+            .reduce(|strictest, next| {
+                if restrictiveness(next.action) > restrictiveness(strictest.action) {
+                    next
+                } else {
+                    strictest
+                }
+            })
     }
     /// Last match wins over the static rules; a configured deny is final, otherwise a matching
     /// approval (allow or deny) decides. A spelling that differs from its resolved target keeps its lexical
@@ -122,6 +188,7 @@ impl PermissionService {
         targets: &[&str],
         approved_target: &str,
         ancestry: Option<&dyn Fn(&str) -> String>,
+        covers: Option<&dyn Fn(&Rule) -> bool>,
     ) -> Decision {
         if self.protected_store_path.as_deref().is_some_and(|store| {
             targets
@@ -137,11 +204,15 @@ impl PermissionService {
                 }],
             };
         }
+        let evaluate_with_covers = |targets: &[&str], rules: &[Rule]| match covers {
+            Some(covers) => evaluate_opened(permission, targets, rules, covers),
+            None => evaluate_patterns(permission, targets, &[rules]),
+        };
         let evaluate_target = |rules: &[Rule]| match ancestry {
             Some(canonical_case) => {
                 evaluate_external_spelling(targets, rules, Some(canonical_case))
             }
-            None => evaluate_patterns(permission, targets, &[rules]),
+            None => evaluate_with_covers(targets, rules),
         };
         // An untrusted project's rules only narrow the layers before them (senpi#8333).
         let configured = last_match_narrowed(&self.static_ruleset, &self.narrow_only, &|rules| {
@@ -165,7 +236,7 @@ impl PermissionService {
             };
         let remembered = {
             let approved = self.approved.borrow();
-            let remembered = evaluate_patterns(permission, &approved_targets, &[&approved]);
+            let remembered = evaluate_with_covers(&approved_targets, &approved);
             approved.contains(&remembered).then_some(remembered)
         };
         if let Some(remembered) = remembered {
@@ -199,6 +270,7 @@ impl PermissionService {
         let options = DecisionOptions {
             rule_aliases: ask.rule_aliases,
             original_paths: info.original_paths.clone(),
+            executed: ask.executed,
         };
         let mut denied = Vec::new();
         let mut needs_ask = false;

@@ -1,26 +1,55 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup) and, behind the download feature, bounded program downloads and archive extraction."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, program lookup, directory links, home directory, text decoding, process identity, git environment) and, behind features, HTTPS clients that trust the system certificates, bounded program downloads and archive extraction."
 version.workspace = true
 edition.workspace = true
 publish = false
 license = "MIT"
 
 [features]
+# HTTPS clients that trust the bundled roots and the operating system's certificates.
+http = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:webpki-roots"]
 # Bounded HTTPS downloads, digest checks and archive extraction for on-demand program installs.
-download = ["dep:reqwest", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2"]
+download = ["http", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2"]
 
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
-reqwest = { workspace = true, features = ["rustls-tls"], optional = true }
+# "http2" matches the protocols http.rs offers. Do not enable "rustls-tls-native-roots" in any crate: every
+# client would read the system store again when it is built. Use http.rs instead.
+reqwest = { workspace = true, features = ["http2", "rustls-tls"], optional = true }
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "=0.8.4", optional = true }
+webpki-roots = { version = "=1.0.5", optional = true }
 sha2 = { workspace = true, optional = true }
 zip = { version = "=9.2.2", default-features = false, features = ["deflate"], optional = true }
 tar = { version = "=0.4.46", optional = true }
 flate2 = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# home.rs: the account's home from the password database. process_probe.rs: signal 0 and sysconf.
+nix = { version = "=0.28.0", features = ["feature", "signal", "user"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# process_probe.rs: the start time of a process (proc_pidinfo).
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT). process_probe.rs: Win32_System_Threading.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Threading"] }
+
 [dev-dependencies]
+h2 = "=0.4.19"
+http = "=1.4.0"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
+tokio-rustls = "=0.26.4"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": dir_link.rs calls DeviceIoControl to make
+# a Windows junction, process_probe.rs asks macOS and Windows about a process.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+unwrap_used = "deny"

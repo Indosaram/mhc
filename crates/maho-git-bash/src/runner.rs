@@ -1,6 +1,7 @@
 //! Running one command through `bash.exe -lc` (spec §5.3).
 
 use crate::host::{RunOutput, RunRequest};
+use maho_agent::shell_lookup::MSYS_LOGIN_SHELL_ENV;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -51,6 +52,11 @@ pub async fn run_command(
         .kill_on_drop(true);
     if let Some(workdir) = &request.workdir {
         command.current_dir(workdir);
+    }
+    for (key, value) in MSYS_LOGIN_SHELL_ENV {
+        if std::env::var_os(key).is_none() {
+            command.env(key, value);
+        }
     }
     #[cfg(windows)]
     command.creation_flags(CREATE_NO_WINDOW);

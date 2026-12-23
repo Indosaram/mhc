@@ -21,6 +21,8 @@ pub mod public_entry;
 pub mod read_folders;
 pub mod response_timing;
 pub mod search;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod shell_lookup;
 pub mod step_commit;
 pub mod stream_fn;
 pub mod stream_keepalive;

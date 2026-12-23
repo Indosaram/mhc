@@ -1,4 +1,5 @@
 //! Port of senpi `core/model-discovery.ts`; discovery preserves the user's unlisted models.
+use maho_support::{AtomicStep, replace_file_with};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -135,6 +136,7 @@ fn merge(provider: &mut Value, payload: Value, report: &mut DiscoveryReport) -> 
 }
 
 fn write_with_backup(path: &Path, original: &str, next: &str) -> Result<PathBuf, String> {
+    #[cfg(unix)]
     let permissions = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
     let mut suffix = 0u64;
     let (backup, mut file) = loop {
@@ -163,24 +165,17 @@ fn write_with_backup(path: &Path, original: &str, next: &str) -> Result<PathBuf,
     let result = (|| -> Result<(), String> {
         file.write_all(original.as_bytes())
             .map_err(|e| e.to_string())?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))
-                .map_err(|e| e.to_string())?;
-        temporary
-            .as_file()
-            .set_permissions(permissions)
-            .map_err(|e| e.to_string())?;
-        temporary
-            .write_all(next.as_bytes())
-            .map_err(|e| e.to_string())?;
-        if fs::read_to_string(path).map_err(|e| e.to_string())? != original {
-            return Err(format!(
-                "{} changed during discovery; nothing was written",
-                path.display()
-            ));
-        }
-        temporary.persist(path).map_err(|e| e.to_string())?;
-        Ok(())
+        // Checked right before the rename, so an edit made during discovery is not lost.
+        let unchanged = |step: AtomicStep| -> std::io::Result<()> {
+            if step == AtomicStep::Rename && fs::read_to_string(path)? != original {
+                return Err(std::io::Error::other(format!(
+                    "{} changed during discovery; nothing was written",
+                    path.display()
+                )));
+            }
+            Ok(())
+        };
+        replace_file_with(path, next.as_bytes(), None, &unchanged).map_err(|e| e.to_string())
     })();
     if let Err(error) = result {
         if let Err(cleanup) = fs::remove_file(&backup) {
@@ -301,7 +296,7 @@ pub async fn discover_provider_models(
             );
         }
     }
-    let client = reqwest::Client::builder()
+    let client = maho_ai::utils::http_client::client_builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| e.to_string())?;

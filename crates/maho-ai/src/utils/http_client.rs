@@ -19,14 +19,14 @@ mod inner {
     const MAX_RUNTIMES: usize = 64;
 
     fn build() -> reqwest::Client {
-        reqwest::Client::builder()
+        super::client_builder()
             .tcp_nodelay(true)
             .pool_idle_timeout(Duration::from_secs(90))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .expect("the pool settings are valid")
     }
 
     static CLIENTS: LazyLock<Mutex<HashMap<Id, reqwest::Client>>> =
@@ -71,6 +71,19 @@ mod inner {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use inner::shared_http_client;
+#[cfg(not(target_arch = "wasm32"))]
+pub use maho_support::http::{client, client_builder, tls_config};
+
+/// The browser owns TLS on wasm.
+#[cfg(target_arch = "wasm32")]
+pub fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn client() -> reqwest::Client {
+    reqwest::Client::new()
+}
 
 #[cfg(target_arch = "wasm32")]
 pub fn shared_http_client() -> reqwest::Client {

@@ -1,4 +1,7 @@
-//! Port of `gpt-apply-patch/line-endings.ts` (senpi 903b8336).
+//! Port of `gpt-apply-patch/line-endings.ts` (senpi 903b8336), shared by apply_patch and the edit tool.
+
+use crate::edit_diff::diff_lines;
+use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineEnding {
@@ -28,6 +31,13 @@ pub struct LineReplacement {
     pub start: usize,
     pub old_length: usize,
     pub new_lines: Vec<String>,
+}
+
+/// Consecutive source lines an edit touches and the LF text that takes their place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedLines {
+    pub lines: Range<usize>,
+    pub text: String,
 }
 
 /// `[index in oldLines, index in newLines]` of a context line, which sits on both sides of a chunk.
@@ -153,6 +163,64 @@ impl SourceText {
             })
             .collect()
     }
+
+    /// Applies an edit tool's replacements. A line outside them keeps its bytes. Inside them, a line that did not
+    /// change keeps its ending, a new line takes the ending of the line it replaces, else the file's first one,
+    /// and a missing newline at the end stays missing.
+    pub fn replace_ranges(&self, replaced: &[ReplacedLines]) -> String {
+        let mut output = String::new();
+        let mut cursor = 0;
+        for ReplacedLines { lines, text } in replaced {
+            for line in &self.lines[cursor..lines.start] {
+                push_line(&mut output, line);
+            }
+            self.push_replacement(&mut output, &self.lines[lines.clone()], text);
+            cursor = lines.end;
+        }
+        for line in &self.lines[cursor..] {
+            push_line(&mut output, line);
+        }
+        output
+    }
+
+    fn push_replacement(&self, output: &mut String, source: &[SourceLine], text: &str) {
+        let old: String = source
+            .iter()
+            .flat_map(|line| [line.text.as_str(), line.ending.map_or("", |_| "\n")])
+            .collect();
+        // Within one changed block the removed rows come first; `unpaired` is the first of them no added row took.
+        let mut next = 0;
+        let mut unpaired = 0;
+        for (kind, row) in diff_lines(&old, text) {
+            match kind {
+                ' ' => {
+                    push_line(output, &source[next]);
+                    next += 1;
+                    unpaired = next;
+                }
+                '-' => next += 1,
+                _ => {
+                    let mut ending = None;
+                    if unpaired < next {
+                        ending = source[unpaired].ending;
+                        unpaired += 1;
+                    }
+                    match row.strip_suffix('\n') {
+                        Some(line) => {
+                            output.push_str(line);
+                            output.push_str(ending.unwrap_or(self.preferred_ending).as_str());
+                        }
+                        None => output.push_str(row),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn push_line(output: &mut String, line: &SourceLine) {
+    output.push_str(&line.text);
+    output.push_str(line.ending.map_or("", LineEnding::as_str));
 }
 
 #[cfg(test)]

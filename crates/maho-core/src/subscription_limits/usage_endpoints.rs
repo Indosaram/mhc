@@ -67,7 +67,7 @@ pub type UsageFetch = Arc<dyn Fn(String, Vec<(String, String)>) -> UsageFuture +
 pub fn fetch_usage_json() -> UsageFetch {
     Arc::new(|url, headers| {
         Box::pin(async move {
-            let client = reqwest::Client::builder()
+            let client = maho_ai::utils::http_client::client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(USAGE_TIMEOUT)
                 .build()

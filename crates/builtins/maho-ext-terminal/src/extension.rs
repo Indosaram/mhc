@@ -267,7 +267,7 @@ struct TakeoverContext {
     digests: Digests,
     terminal_dir: std::path::PathBuf,
     encoded: String,
-    shell: Option<String>,
+    policy: crate::settings::ShellPolicy,
     settings: crate::settings::ResolvedTerminalSettings,
     generation: u64,
     /// Upstream `whenRestoreDecided`: the last generation whose restore was decided.
@@ -443,7 +443,7 @@ impl TakeoverContext {
                     &mut manager,
                     &mut monitors,
                     now,
-                    self.shell.as_deref(),
+                    &self.policy,
                     &self.settings,
                 )
             }
@@ -776,7 +776,7 @@ impl TerminalExtension {
         let backgrounds: Backgrounds = Arc::new(Mutex::new(indexmap::IndexMap::new()));
         let configuration = Arc::new(Mutex::new((
             crate::settings::TERMINAL_SETTINGS_DEFAULTS,
-            None::<String>,
+            crate::settings::ShellPolicy::default(),
         )));
         let start_configuration = configuration.clone();
         let configuration_manager = manager.clone();
@@ -810,7 +810,8 @@ impl TerminalExtension {
                         std::sync::atomic::Ordering::SeqCst,
                     );
                     agent_busy.store(false, std::sync::atomic::Ordering::SeqCst);
-                    let loaded = crate::settings::load_session_settings(ctx)?;
+                    let loaded = crate::settings::load_session_settings(ctx);
+                    let load_error = loaded.1.load_error.clone();
                     manager
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -818,7 +819,10 @@ impl TerminalExtension {
                     *configuration.lock().map_err(|_| {
                         ExtensionFailure::new("terminal configuration state poisoned")
                     })? = loaded;
-                    Ok(EventResult::None)
+                    match load_error {
+                        Some(error) => Err(ExtensionFailure::new(error)),
+                        None => Ok(EventResult::None),
+                    }
                 })
             }),
         );
@@ -1245,10 +1249,10 @@ impl TerminalExtension {
                 crate::extension_state::replace_lifecycle(&mut slot,&recorded,Some(lifecycle));
                 return Ok(EventResult::None);
             }
-            let (settings,shell)=configuration.lock().map_err(|_|ExtensionFailure::new("terminal configuration state poisoned"))?.clone();
+            let (settings,policy)=configuration.lock().map_err(|_|ExtensionFailure::new("terminal configuration state poisoned"))?.clone();
             // Upstream `startPersistence`: a new generation gets a fresh digest slot.
             let generation={let mut digests=digests.lock().unwrap_or_else(std::sync::PoisonError::into_inner);digests.generation+=1;digests.slot=crate::restore_digest::create_digest_slot();digests.notify_off=settings.notify==crate::settings::NotifyMode::Off;digests.generation};
-            let context=TakeoverContext {state:state.clone(),recorded,manager:manager.clone(),monitors:monitors.clone(),digests:digests.clone(),terminal_dir:terminal_dir.clone(),encoded:encoded.clone(),shell,settings,generation,decided,keeper_interval_ms:None,restore_grace_ms:None,restore_tasks,grace_stop:{let fresh=Arc::new(tokio::sync::watch::channel(false).0);*grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=fresh.clone();fresh},flush:Some({let digests=digests.clone();let sender=sender.clone();let ctx=ctx.clone();Arc::new(move ||flush_restore_digest(&digests,&sender,&ctx,ctx.model.is_some()))}),ui:Some(ctx.ui.clone())};
+            let context=TakeoverContext {state:state.clone(),recorded,manager:manager.clone(),monitors:monitors.clone(),digests:digests.clone(),terminal_dir:terminal_dir.clone(),encoded:encoded.clone(),policy,settings,generation,decided,keeper_interval_ms:None,restore_grace_ms:None,restore_tasks,grace_stop:{let fresh=Arc::new(tokio::sync::watch::channel(false).0);*grace_stop.lock().unwrap_or_else(std::sync::PoisonError::into_inner)=fresh.clone();fresh},flush:Some({let digests=digests.clone();let sender=sender.clone();let ctx=ctx.clone();Arc::new(move ||flush_restore_digest(&digests,&sender,&ctx,ctx.model.is_some()))}),ui:Some(ctx.ui.clone())};
             // Upstream `startPersistence`: nothing on disk to restore means the lease and the
             // recorder wait for the first durable need (`ensurePersistence`); the restore is
             // decided at once.
@@ -1580,7 +1584,7 @@ impl TerminalExtension {
                 let recorded = bash_recorded.clone();
                 let tool_ctx = bash_tool_context.clone();
                 Box::pin(async move {
-                    let (settings, shell) = bash_configuration
+                    let (settings, policy) = bash_configuration
                         .lock()
                         .map_err(|_| {
                             ToolError::Message("terminal configuration state poisoned".to_owned())
@@ -1591,7 +1595,7 @@ impl TerminalExtension {
                         call,
                         std::env::var("PI_BASH_FOREGROUND_SECONDS").ok().as_deref(),
                         &settings,
-                        shell.as_deref(),
+                        &policy,
                         None,
                         Some(&tool_ctx),
                         None,
@@ -1860,7 +1864,7 @@ impl TerminalExtension {
                         .map(|context| context.cwd().to_path_buf())
                         .unwrap_or(std::env::current_dir()?);
                     let approved_parent = crate::tools::monitor::approved_parent_for(&call)?;
-                    let (settings, shell) = configuration
+                    let (settings, policy) = configuration
                         .lock()
                         .map_err(|_| {
                             ToolError::Message("terminal configuration state poisoned".to_owned())
@@ -1956,7 +1960,7 @@ impl TerminalExtension {
                                 &call.params,
                                 &cwd,
                                 approved_parent.as_deref(),
-                                shell.as_deref(),
+                                &policy,
                                 &settings,
                                 lifecycle
                                     .as_ref()
@@ -3020,7 +3024,7 @@ mod persistence_tests {
             digests,
             terminal_dir: terminal_dir.clone(),
             encoded: encoded.clone(),
-            shell: None,
+            policy: crate::settings::ShellPolicy::default(),
             settings: crate::settings::TERMINAL_SETTINGS_DEFAULTS.clone(),
             generation,
             decided,
@@ -3173,7 +3177,7 @@ mod persistence_tests {
                 &mut manager,
                 &mut monitors,
                 terminal_now_ms(),
-                None,
+                &fixture.context.policy,
                 &fixture.context.settings,
             )
         };

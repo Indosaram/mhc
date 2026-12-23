@@ -15,6 +15,7 @@ use maho_agent::harness::session::types::{Session, SessionMetadata};
 use maho_agent::harness::session::{
     MemoryStorage, MemoryStorageOptions, StorageBackedSession, StorageBackedSessionOptions,
 };
+#[cfg(unix)]
 use maho_agent::harness::skills::load_skills;
 use maho_agent::harness::types::{AgentHarnessTool, FileSystem};
 use maho_agent::harness::utils::read_folders::{

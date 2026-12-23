@@ -79,10 +79,54 @@ fn command_output(command: &PackageCommand, output: std::process::Output) -> Pac
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// The path to spawn for `command`: npm is `npm.cmd` on Windows, which is not found by bare name.
+fn package_program(command: &PackageCommand, windows: bool) -> std::ffi::OsString {
+    let cwd = Path::new(command.cwd.as_deref().unwrap_or("."));
+    // The child starts in `cwd`, where a relative result would no longer point at the file.
+    let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    // Windows variable names ignore case: `Path` in the command's own environment comes before
+    // the inherited `PATH`.
+    let env = |name: &str| {
+        command
+            .env
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.into())
+            .or_else(|| std::env::var_os(name))
+    };
+    maho_support::spawn_program(
+        &command.program,
+        &maho_support::ProgramSearch {
+            env: &env,
+            cwd: &cwd,
+            windows,
+        },
+    )
+}
+
+/// Names the configured program and keeps the error kind, which tells a missing program apart.
+fn run_error(command: &PackageCommand, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        format!("Could not run {}: {error}", command.program),
+    )
+}
+
+/// Whether marking a folder failed only because this system cannot do it: the tool is not
+/// installed or the file system has no extended attributes.
+fn attributes_unavailable(error: &PackageManagerError) -> bool {
+    match error {
+        PackageManagerError::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+        PackageManagerError::Message(message) => {
+            message.to_ascii_lowercase().contains("not supported")
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl PackageProcessRunner for SystemPackageProcessRunner {
     async fn run(&self, command: PackageCommand) -> PackageResult<String> {
-        let mut child = tokio::process::Command::new(&command.program);
+        let mut child = tokio::process::Command::new(package_program(&command, cfg!(windows)));
         child
             .args(&command.args)
             .envs(&command.env)
@@ -110,15 +154,16 @@ impl PackageProcessRunner for SystemPackageProcessRunner {
                         command.program,
                         command.args.join(" ")
                     ))
-                })??
+                })?
         } else {
-            operation.await?
+            operation.await
         };
+        let output = output.map_err(|error| run_error(&command, error))?;
         command_output(&command, output)
     }
 
     fn run_sync(&self, command: PackageCommand) -> PackageResult<String> {
-        let mut child = std::process::Command::new(&command.program);
+        let mut child = std::process::Command::new(package_program(&command, cfg!(windows)));
         child
             .args(&command.args)
             .envs(&command.env)
@@ -126,7 +171,8 @@ impl PackageProcessRunner for SystemPackageProcessRunner {
         if let Some(cwd) = &command.cwd {
             child.current_dir(cwd);
         }
-        command_output(&command, child.output()?)
+        let output = child.output().map_err(|error| run_error(&command, error))?;
+        command_output(&command, output)
     }
 }
 
@@ -800,9 +846,9 @@ impl<'a> DefaultPackageManager<'a> {
             .and_then(|index| command.get(index + 1))
             .or_else(|| command.first());
         let name = command
-            .and_then(|command| Path::new(command).file_name())
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .and_then(|command| command.rsplit(['/', '\\']).next())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         name.strip_suffix(".cmd")
             .or_else(|| name.strip_suffix(".exe"))
             .unwrap_or(&name)
@@ -996,6 +1042,23 @@ impl<'a> DefaultPackageManager<'a> {
     /// worker: `install_npm_specs` is async, so a blocking spawn here would stall the runtime thread.
     async fn ensure_npm_project(&self, root: &str) -> PackageResult<()> {
         ensure_ignore(root)?;
+        for warning in self.exclude_from_cloud_sync(root).await {
+            crate::output_guard::maho_write_stderr(&warning);
+        }
+        let manifest = join_path(root, "package.json");
+        if !Path::new(&manifest).exists() {
+            std::fs::write(
+                manifest,
+                "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Marks `root` as ignored by cloud sync and returns the warnings to print. A system that
+    /// cannot mark folders gives none: the mark matters only to people who sync this folder.
+    async fn exclude_from_cloud_sync(&self, root: &str) -> Vec<String> {
+        let mut warnings = Vec::new();
         let attributes: &[&str] = if cfg!(target_os = "macos") {
             &["com.dropbox.ignored", "com.apple.fileprovider.ignore#P"]
         } else if cfg!(target_os = "linux") {
@@ -1021,20 +1084,18 @@ impl<'a> DefaultPackageManager<'a> {
                     ],
                 )
             };
-            if let Err(error) = self.run(program, args, None, true).await {
-                crate::output_guard::maho_write_stderr(&format!(
+            let mut command = self.command(program, args, None, true);
+            // `attributes_unavailable` reads the untranslated message.
+            command.env.insert("LC_ALL".into(), "C".into());
+            if let Err(error) = self.runner.run(command).await
+                && !attributes_unavailable(&error)
+            {
+                warnings.push(format!(
                     "Could not mark package storage ignored by cloud sync: {error}\n"
                 ));
             }
         }
-        let manifest = join_path(root, "package.json");
-        if !Path::new(&manifest).exists() {
-            std::fs::write(
-                manifest,
-                "{\n  \"name\": \"pi-extensions\",\n  \"private\": true\n}",
-            )?;
-        }
-        Ok(())
+        warnings
     }
 
     fn npm_install_args(&self, specs: Vec<String>, root: &str) -> PackageResult<Vec<String>> {

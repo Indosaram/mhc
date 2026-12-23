@@ -55,7 +55,9 @@ pub async fn write_memory_reports(
             text.push('\n');
             let temporary = dir.join(format!("{stamp}.json.tmp"));
             tokio::fs::write(&temporary, text).await?;
-            tokio::fs::rename(&temporary, &path).await
+            let target = path.clone();
+            tokio::task::spawn_blocking(move || maho_support::rename_over(&temporary, &target))
+                .await?
         }
         .await;
         outcomes.push(match written {

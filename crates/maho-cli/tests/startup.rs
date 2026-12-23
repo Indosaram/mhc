@@ -104,6 +104,271 @@ fn mode_selection_respects_explicit_protocols_and_terminal_state() {
     );
 }
 #[test]
+fn only_the_terminal_ui_is_refused_on_a_terminal_without_a_console() {
+    use AppMode::{Interactive, Json, Print, Rpc};
+    let mut refused = Vec::new();
+    for mode in [Interactive, Print, Json, Rpc] {
+        for (is_tty, has_console) in [(true, true), (true, false), (false, true), (false, false)] {
+            if decide(is_tty, has_console, mode).is_err() {
+                refused.push((is_tty, has_console, mode));
+            }
+        }
+    }
+    assert_eq!(refused, [(true, false, Interactive)]);
+    let message = decide(true, false, Interactive).unwrap_err();
+    for advice in ["Windows Terminal", "winpty mhc"] {
+        assert!(message.contains(advice), "{message}");
+    }
+}
+
+#[test]
+fn commands_that_prompt_on_the_terminal_need_a_console() {
+    let mode = |line: &str| {
+        let argv: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        command_app_mode(&argv)
+    };
+    for line in [
+        "config",
+        "config --local",
+        "config -a",
+        "setup",
+        "setup --force",
+    ] {
+        assert_eq!(mode(line), AppMode::Interactive, "{line}");
+        assert!(decide(true, false, mode(line)).is_err(), "{line}");
+    }
+    for line in [
+        "",
+        "config --help",
+        "config import-pi",
+        "config --unknown",
+        "setup --help",
+        "setup --check",
+        "setup --unknown",
+        "setup --provider anthropic --yes",
+        "install source",
+        "doctor",
+        "hello config",
+    ] {
+        assert_eq!(mode(line), AppMode::Print, "{line}");
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+
+    const BOUND: Duration = Duration::from_secs(120);
+
+    /// Both ends of a pipe with the name mintty gives a terminal, which std's `is_terminal` accepts.
+    fn mintty_pipe(stream: &str) -> (NamedPipeServer, std::fs::File) {
+        let name = format!(
+            r"\\.\pipe\msys-mhc-startup-{}-pty0-{stream}",
+            std::process::id()
+        );
+        let server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)
+            .expect("create the pipe");
+        let client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&name)
+            .expect("open the pipe");
+        assert!(std::io::IsTerminal::is_terminal(&client));
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn mhc_in_mintty_without_conpty_exits_with_advice_and_draws_nothing() {
+        let fx = crate::native_update_support::fixture();
+        let cases: [&[&str]; 4] = [&[], &["config"], &["setup"], &["-p", "--resume"]];
+        for (index, args) in cases.into_iter().enumerate() {
+            let (_keyboard, stdin) = mintty_pipe(&format!("{index}-from-master"));
+            let (mut screen, stdout) = mintty_pipe(&format!("{index}-to-master"));
+            screen.connect().await.expect("connected");
+            let mut command = crate::native_update_support::mhc(
+                &fx,
+                std::path::Path::new(env!("CARGO_BIN_EXE_mhc")),
+            );
+            command.args(args).stdin(stdin).stdout(stdout);
+            let child = command.spawn().expect("start mhc");
+            // It holds this process's copy of the client end, which would keep the pipe open.
+            drop(command);
+            let output = tokio::time::timeout(BOUND, child.wait_with_output())
+                .await
+                .expect("mhc exits in time")
+                .expect("mhc output");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert!(stderr.contains("winpty mhc"), "{args:?}: {stderr}");
+            let mut byte = [0u8; 1];
+            let drawn = tokio::time::timeout(BOUND, screen.read(&mut byte))
+                .await
+                .expect("the pipe ends");
+            assert!(
+                match &drawn {
+                    Ok(count) => *count == 0,
+                    Err(error) => error.kind() == std::io::ErrorKind::BrokenPipe,
+                },
+                "{args:?}: {drawn:?}"
+            );
+        }
+    }
+
+    /// The real launcher runs this test executable as its payload. The payload makes its standard handles private,
+    /// starts a grandchild and ends; the reader of the launcher's output must then see the end. The grandchild echoes on
+    /// a socket until the test closes it, so it is alive for exactly as long as the test wants.
+    #[test]
+    fn a_reader_of_the_launcher_sees_the_end_while_a_grandchild_still_runs() {
+        use crate::native_update_support::{copy_file_cheap, fixture, install_versioned, launcher};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::Command;
+        use std::sync::mpsc;
+        const ROLE: &str = "MAHO_STDIO_PROBE_ROLE";
+        const ADDRESS: &str = "MAHO_STDIO_PROBE_ADDRESS";
+        const EXECUTABLE: &str = "MAHO_STDIO_PROBE_EXECUTABLE";
+        const ARGS: [&str; 3] = [
+            "--exact",
+            "startup::windows::a_reader_of_the_launcher_sees_the_end_while_a_grandchild_still_runs",
+            "--nocapture",
+        ];
+        if let Ok(role) = std::env::var(ROLE) {
+            if role == "payload" {
+                maho_process_env::std_handles::make_std_handles_private()
+                    .expect("private standard handles");
+                // Not the installed copy: the fixture could not delete that one while it runs.
+                let grandchild = Command::new(std::env::var_os(EXECUTABLE).expect("executable"))
+                    .args(ARGS)
+                    .env(ROLE, "grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("start the grandchild");
+                // It outlives this process on purpose; the test ends it.
+                std::mem::forget(grandchild);
+            } else {
+                let address = std::env::var(ADDRESS).expect("address");
+                let mut stream = TcpStream::connect(address).expect("connect");
+                let mut reader = stream.try_clone().expect("second handle");
+                std::io::copy(&mut reader, &mut stream).expect("echo");
+            }
+            return;
+        }
+        let executable = std::env::current_exe().expect("test executable");
+        let fx = fixture();
+        let package = fx.dir.path().join("package");
+        std::fs::create_dir(&package).expect("package directory");
+        copy_file_cheap(&executable, &package.join("mhc.exe")).expect("payload");
+        copy_file_cheap(
+            std::path::Path::new(env!("CARGO_BIN_EXE_mhc-launcher")),
+            &package.join("mhc-launcher.exe"),
+        )
+        .expect("launcher");
+        install_versioned(&fx, "1.0.0", &package, None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address").to_string();
+        let mut started = Command::new(launcher(&fx))
+            .args(ARGS)
+            .env(ROLE, "payload")
+            .env(ADDRESS, address)
+            .env(EXECUTABLE, &executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the launcher");
+        let (connected, connection) = mpsc::channel();
+        std::thread::spawn(move || connected.send(listener.accept()));
+        let (mut grandchild, _) = connection
+            .recv_timeout(BOUND)
+            .expect("the grandchild connects in time")
+            .expect("accept");
+
+        let mut stdout = started.stdout.take().expect("piped stdout");
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            ended.send(stdout.read_to_string(&mut text))
+        });
+        end.recv_timeout(BOUND)
+            .expect("the pipe ends although the grandchild runs")
+            .expect("read stdout");
+        assert!(started.wait().expect("launcher").success());
+
+        grandchild
+            .set_read_timeout(Some(BOUND))
+            .expect("read timeout");
+        grandchild.write_all(b"?").expect("ask the grandchild");
+        let mut answer = [0u8; 1];
+        grandchild
+            .read_exact(&mut answer)
+            .expect("the grandchild still runs");
+        assert_eq!(&answer, b"?");
+    }
+
+    /// The internal roles run before mhc makes its standard handles private, because a detached launch passes them on
+    /// as they are. The middle process joins a job like the tool child's: Windows refuses the breakaway otherwise.
+    /// The shim has no pid descriptor here, so only the detached command's own streams are checked.
+    #[tokio::test]
+    async fn a_detached_tool_child_command_keeps_its_stdio() {
+        use maho_tool_child::{
+            channel::TOOL_CHILD_ROLE_ENV,
+            launch_env_names::LAUNCH_SHIM_COMMAND_LINE_ENV,
+            windows_job::{WindowsJob, load_kernel32_job},
+        };
+        const PROBE: &str = "MAHO_DETACHED_STDIO_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            let job = WindowsJob::create(load_kernel32_job().expect("kernel32")).expect("job");
+            job.assign(std::process::id()).expect("join the job");
+            std::process::Command::new(env!("CARGO_BIN_EXE_mhc"))
+                .env(TOOL_CHILD_ROLE_ENV, "launch-shim")
+                .env(
+                    LAUNCH_SHIM_COMMAND_LINE_ENV,
+                    r#"cmd.exe /d /c "findstr detached& echo detached-err>&2""#,
+                )
+                .status()
+                .expect("run the launch shim");
+            return;
+        }
+        let mut child =
+            tokio::process::Command::new(std::env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "startup::windows::a_detached_tool_child_command_keeps_its_stdio",
+                    "--nocapture",
+                ])
+                .env(PROBE, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .expect("start the probe");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(b"detached-in\r\n")
+            .await
+            .expect("write stdin");
+        drop(stdin);
+        // Both pipes end only when the detached command is done with them.
+        let output = tokio::time::timeout(BOUND, child.wait_with_output())
+            .await
+            .expect("the command ends in time")
+            .expect("probe output");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("detached-in"), "{stdout}\n{stderr}");
+        assert!(stderr.contains("detached-err"), "{stdout}\n{stderr}");
+    }
+}
+
+#[test]
 fn auto_title_preserves_context_and_session_override_precedence() {
     let parsed = Args::default();
     assert!(resolve_auto_title_sessions(

@@ -12,7 +12,7 @@ use nix::{
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, oneshot},
 };
 
@@ -90,19 +90,15 @@ pub fn spawn_cursor_cli(
     if signal.as_ref().is_some_and(AbortSignal::aborted) {
         return Err(TransportError::Aborted);
     }
-    let mut command = tokio::process::Command::new(executable);
+    let prompt = args.prompt.to_owned();
+    let mut command =
+        crate::executable::cursor_agent_command(executable, account_home, environment);
     command
         .args(build_cursor_cli_args(args))
         .current_dir(cwd)
-        .env_clear()
-        .envs(crate::environment::cursor_agent_environment(
-            account_home,
-            environment,
-        ))
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command.spawn().map_err(TransportError::Io)?;
@@ -114,6 +110,9 @@ pub fn spawn_cursor_cli(
     #[cfg(unix)]
     let group =
         i32::try_from(pid).map_err(|error| TransportError::Io(std::io::Error::other(error)))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        TransportError::Io(std::io::Error::other("cursor-agent stdin unavailable"))
+    })?;
     let mut stdout = child.stdout.take().ok_or_else(|| {
         TransportError::Io(std::io::Error::other("cursor-agent stdout unavailable"))
     })?;
@@ -125,6 +124,15 @@ pub fn spawn_cursor_cli(
     let abort = AbortController::new();
     let requested = abort.signal();
     tokio::spawn(async move {
+        // Written while the output is read: cursor-agent may fill its pipes before it reads.
+        let mut send_prompt = Box::pin(async move {
+            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.flush().await?;
+            // The end of the input is what ends the prompt.
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        });
+        let mut prompt_open = true;
         let mut parser = CursorCliStreamParser::new(Default::default());
         let mut error_bytes = Vec::new();
         let mut out = [0u8; 8192];
@@ -157,6 +165,11 @@ pub fn spawn_cursor_cli(
                     { break; }
                 }
                 _ = &mut deadline, if cfg!(unix) && aborted && !escalated => { #[cfg(unix)] { failure=signal_group(group,Signal::SIGKILL).err(); escalated=true; } }
+                sent=&mut send_prompt, if prompt_open => {
+                    prompt_open=false;
+                    // A child that exits without reading its prompt reports why by its own status.
+                    if let Err(error)=sent && error.kind()!=std::io::ErrorKind::BrokenPipe { failure=Some(TransportError::Io(error)); }
+                }
                 read=stdout.read(&mut out), if out_open => {
                     match read { Ok(0)=>out_open=false, Ok(n)=>for event in parser.push(&out[..n]) { if sender.send(Ok(event)).is_err() { break; } },
                         Err(error)=>{ failure=Some(TransportError::Io(error));out_open=false; } }

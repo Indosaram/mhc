@@ -303,7 +303,7 @@ pub fn migrate_models_json_provider_ids(path: &Path, content: &str) -> ModelsJso
         if fs::read_to_string(path).map_err(|e| e.to_string())? != content {
             return Err("the file changed while it was being migrated".into());
         }
-        fs::rename(&temporary, path).map_err(|e| e.to_string())
+        maho_support::rename_over(&temporary, path).map_err(|e| e.to_string())
     })();
     match result {
         Ok(()) => ModelsJsonMigration::Migrated {

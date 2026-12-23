@@ -357,6 +357,48 @@ async fn executor_awaits_async_observer_signal() {
     assert_eq!(execution.await.unwrap().unwrap().output, "output");
 }
 
+#[cfg(unix)]
+#[test]
+fn stdin_launch_script_runs_the_command_and_leaves_it_the_input() {
+    use std::io::Write;
+    let long = "x".repeat(5000);
+    for (command, input, expected, code) in [
+        ("exit 7", "", String::new(), 7),
+        (
+            "printf '%s\\n' \"it's\" '\"$HOME\" `x`'\ncat <<'EOF'\ntwo $words\nEOF",
+            "",
+            "it's\n\"$HOME\" `x`\ntwo $words\n".to_owned(),
+            0,
+        ),
+        (
+            "read -r line; echo \"got $line\"",
+            "typed\n",
+            "got typed\n".to_owned(),
+            0,
+        ),
+        (&*format!("echo {long}"), "", format!("{long}\n"), 0),
+    ] {
+        let script = maho_tools::shell::stdin_launch_script(command);
+        // A terminal cuts longer lines.
+        assert!(script.lines().all(|line| line.len() < 4096));
+        let mut child = std::process::Command::new("bash")
+            .arg("-s")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("bash");
+        let mut stdin = child.stdin.take().expect("stdin");
+        // One write, so nothing depends on when the command starts; `exit 7` may close it early.
+        stdin
+            .write_all(format!("{script}{input}").as_bytes())
+            .expect("write");
+        drop(stdin);
+        let output = child.wait_with_output().expect("exit");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        assert_eq!(output.status.code(), Some(code));
+    }
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn powershell_config_is_windows_only() {

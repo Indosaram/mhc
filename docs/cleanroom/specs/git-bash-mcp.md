@@ -41,15 +41,23 @@ Lookup order; every path examined is appended, in order, to a `checkedPaths` lis
    is set to a non-blank value (trimmed), it is the **only** candidate: found when it ends in
    `bash.exe` (case-insensitive) and exists; otherwise the lookup fails without trying further
    steps.
-2. `C:\Program Files\Git\bin\bash.exe`, source `program-files`.
-3. `C:\Program Files (x86)\Git\bin\bash.exe`, source `program-files-x86`.
-4. Each non-blank line printed by `where bash` (failure of `where` = no lines), source `path`.
-   A candidate whose path (with `/` treated as `\`, case-insensitive) lies under
-   `\windows\system32\` or `\microsoft\windowsapps\` is recorded but skipped (those are WSL
-   launchers, not Git Bash). Otherwise found when it ends in `bash.exe` and exists.
+2. `%ProgramFiles%\Git\bin\bash.exe` (`C:\Program Files` when unset), source `program-files`.
+3. `%ProgramFiles(x86)%\Git\bin\bash.exe` (`C:\Program Files (x86)` when unset), source
+   `program-files-x86`.
+4. `%LOCALAPPDATA%\Programs\Git\bin\bash.exe`, source `per-user`.
+5. `<root>\bin\bash.exe` for each `<root>\cmd\git.exe` or `<root>\bin\git.exe` on `PATH`, source
+   `path`.
+6. `%USERPROFILE%\scoop\apps\git\current\bin\bash.exe`, source `scoop`.
+7. Each existing `bash.exe` in a `PATH` directory, source `path`. One whose path (with `/` treated
+   as `\`, case-insensitive) lies under `\windows\system32\`, `\windows\sysnative\` or
+   `\microsoft\windowsapps\` is recorded but skipped (those are WSL launchers, not Git Bash).
+
+Steps 5 and 7 skip empty and relative `PATH` entries and the working directory itself, so a
+repository cannot supply the shell. No program is started for the lookup.
 
 Source values (interface facts): `env`, `program-files`, `program-files-x86`, `path`, and
-`not-required` (non-Windows hosts: found, no path, empty `checkedPaths`).
+`not-required`; `per-user` and `scoop` are this implementation's own
+(`not-required`: non-Windows hosts, found, no path, empty `checkedPaths`).
 
 On failure the result carries `found: false`, `checkedPaths` and an `installHint` text (own
 wording) that carries these facts: no usable `bash.exe` was found; the install command
@@ -133,7 +141,7 @@ effective default.
 
 ## 8. Acceptance tests (written from this spec)
 
-Use an injectable platform, environment, file-exists probe, `where` output and command runner so
+Use an injectable platform, environment, working directory, file-exists probe and command runner so
 tests run on any host; the runner tests marked (W) need a real Windows host with Git Bash.
 
 1. CLI: `mcp` and no argument serve; `foo` → usage on stderr, exit 2.
@@ -143,7 +151,7 @@ tests run on any host; the runner tests marked (W) need a real Windows host with
    gap does not stop the server; stdin EOF ends it with exit 0.
 4. Lookup: env var valid → source `env`; env var set to a non-existent or non-`bash.exe` path →
    missing, no fallback to Program Files, `checkedPaths` = that one path; Program Files first,
-   then x86; `where` output with a `System32` and a `WindowsApps` entry before a Git one → both
+   then x86; `PATH` with a `System32` and a `WindowsApps` entry before a Git one → both
    recorded in `checkedPaths`, Git one chosen with source `path`.
 5. Missing Git Bash: `installHint` contains the winget command and the env var name;
    `diagnose.status` = `missing-git-bash`; `run` → `isError: true` with that JSON.

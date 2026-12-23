@@ -45,6 +45,8 @@ mod parser_cases;
 mod parser_contract_source;
 #[path = "parsers.rs"]
 mod parsers;
+#[path = "path_rules.rs"]
+mod path_rules;
 #[path = "preset_source.rs"]
 mod preset_source;
 #[path = "prompt_binding.rs"]

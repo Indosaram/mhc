@@ -123,6 +123,19 @@ fn expand_values() {
         assert_eq!(expand(input, "/home/user"), expected);
     }
 }
+#[test]
+fn a_home_rule_written_with_backslashes_is_expanded_on_windows() {
+    let home = r"C:\Users\x";
+    for (input, expected) in [
+        (r"~\secret\*", r"C:\Users\x\secret\*"),
+        (r"$HOME\secret\*", r"C:\Users\x\secret\*"),
+        ("~/secret/*", r"C:\Users\x/secret/*"),
+        ("~other", "~other"),
+    ] {
+        assert_eq!(expand_on(input, home, true), expected);
+    }
+    assert_eq!(expand_on(r"~\secret", "/home/user", false), r"~\secret");
+}
 fn value(value: serde_json::Value) -> PermissionValue {
     serde_json::from_value(value).expect("value")
 }

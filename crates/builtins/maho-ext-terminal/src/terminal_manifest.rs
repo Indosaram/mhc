@@ -323,7 +323,7 @@ impl TerminalManifestWriter {
             manager,
             registry,
             now,
-            None,
+            &crate::settings::ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         )
         .await
@@ -350,7 +350,7 @@ impl TerminalManifestWriter {
         manager: &mut crate::manager::TerminalManager,
         registry: &mut crate::monitor_registry::MonitorRegistry,
         now: f64,
-        shell: Option<&str>,
+        policy: &crate::settings::ShellPolicy,
         settings: &crate::settings::ResolvedTerminalSettings,
     ) -> crate::restore::RestoreDigest {
         let state = self.read_restore_state().await;
@@ -363,7 +363,7 @@ impl TerminalManifestWriter {
                 ..Default::default()
             };
         }
-        self.apply_restore_state(state, manager, registry, now, shell, settings)
+        self.apply_restore_state(state, manager, registry, now, policy, settings)
     }
     pub fn apply_restore_state(
         &mut self,
@@ -371,7 +371,7 @@ impl TerminalManifestWriter {
         manager: &mut crate::manager::TerminalManager,
         registry: &mut crate::monitor_registry::MonitorRegistry,
         now: f64,
-        shell: Option<&str>,
+        policy: &crate::settings::ShellPolicy,
         settings: &crate::settings::ResolvedTerminalSettings,
     ) -> crate::restore::RestoreDigest {
         use crate::restore::{RestoreDigest, RestoreOutcome};
@@ -440,7 +440,7 @@ impl TerminalManifestWriter {
                         crate::durable_command::restore_configured_command_in_with_deps(
                             &monitor,
                             manager,
-                            shell,
+                            policy,
                             settings,
                             &restore_environment,
                             &crate::durable_command::RestartableCommandDeps::default(),
@@ -465,7 +465,7 @@ impl TerminalManifestWriter {
                         crate::durable_command::restore_configured_command_in_with_deps(
                             &monitor,
                             manager,
-                            shell,
+                            policy,
                             settings,
                             &restore_environment,
                             &crate::durable_command::RestartableCommandDeps::default(),
@@ -1040,7 +1040,10 @@ mod tests {
                 &mut manager,
                 &mut registry,
                 2.0,
-                Some("/bin/bash"),
+                &crate::settings::ShellPolicy {
+                    shell_path: Some("/bin/bash".to_owned()),
+                    ..Default::default()
+                },
                 &settings
             )
             .await
@@ -1108,7 +1111,7 @@ mod tests {
             &mut manager,
             &mut registry,
             40.0,
-            None,
+            &crate::settings::ShellPolicy::default(),
             &crate::settings::TERMINAL_SETTINGS_DEFAULTS,
         );
         assert_eq!((digest.restored, digest.lost), (1, 0));
@@ -1194,9 +1197,10 @@ mod orphan_tests {
         monitor_id: &str,
     ) -> crate::process_identity::ChildProcessIdentity {
         let command = format!("printf {READY}; while true; do read line; done");
-        let options = crate::tools::spawn::command_options(&command, Some(dir), None)
+        let policy = crate::settings::ShellPolicy::default();
+        let options = crate::tools::spawn::command_options(&command, Some(dir), &policy)
             .expect("fixture command options")
-            .0
+            .options
             .env(crate::shared::MONITOR_ENV_ID, monitor_id);
         let id = manager
             .create(&command, options)

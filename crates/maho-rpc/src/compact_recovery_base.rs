@@ -366,11 +366,8 @@ pub async fn open_base_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compact_recovery_bytes::produce_page;
-    use maho_core::session_file_identity::capture_file_identity;
-    use maho_core::session_transcript_journal::capture_transcript_base;
-    use std::fs::File;
 
+    #[cfg(unix)]
     fn ok_valid() -> Result<(), RecoveryBytesError> {
         Ok(())
     }
@@ -378,6 +375,11 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn opens_and_streams_base_rows_and_detects_truncation_or_replacement() {
+        use crate::compact_recovery_bytes::produce_page;
+        use maho_core::session_file_identity::capture_file_identity;
+        use maho_core::session_transcript_journal::capture_transcript_base;
+        use std::fs::File;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("session.jsonl");
         let entries = vec![

@@ -1,10 +1,47 @@
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+use std::collections::BTreeMap;
+#[cfg(all(unix, not(target_os = "linux")))]
 use std::collections::BTreeSet;
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use tokio::process::Command;
 
-#[cfg(unix)]
+/// `root` and its descendants, parents first, from one scan of `/proc`; minimal images have no `pgrep`.
+#[cfg(target_os = "linux")]
+pub async fn collect_process_tree(root: u32) -> Vec<u32> {
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // A process that exited since the listing has no stat file any more.
+        if let Ok(stat) = std::fs::read(entry.path().join("stat"))
+            && let Some(parent) = parent_pid(&stat)
+        {
+            children.entry(parent).or_default().push(pid);
+        }
+    }
+    let mut tree = vec![root];
+    let mut index = 0;
+    while index < tree.len() {
+        tree.extend(children.remove(&tree[index]).unwrap_or_default());
+        index += 1;
+    }
+    tree
+}
+
+/// The parent in a `/proc/<pid>/stat` line, whose process name may be any bytes.
+#[cfg(target_os = "linux")]
+fn parent_pid(stat: &[u8]) -> Option<u32> {
+    maho_core::kernel_process_identity::parse_linux_stat(&String::from_utf8_lossy(stat), "")
+        .map(|identity| identity.ppid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub async fn collect_process_tree(root: u32) -> Vec<u32> {
     let mut seen = BTreeSet::new();
     let mut queue = vec![root];
@@ -186,5 +223,57 @@ pub async fn reap_process_tree(root: u32, term_wait: Duration, kill_wait: Durati
         }
         kill_pids(&known, "-KILL").await;
         wait_for_dead(&known, kill_wait).await;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    #[test]
+    fn parent_pid_is_read_after_the_last_parenthesis_of_the_name() {
+        let fields = "S 41 7 7 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
+        assert_eq!(
+            parent_pid(format!("42 (a) (b) {fields}").as_bytes()),
+            Some(41)
+        );
+        let mut not_utf8 = b"42 (\xff) R 9) ".to_vec();
+        not_utf8.extend_from_slice(fields.as_bytes());
+        assert_eq!(parent_pid(&not_utf8), Some(41));
+        assert_eq!(parent_pid(b"42 (truncated"), None);
+    }
+
+    #[tokio::test]
+    async fn proc_scan_finds_grandchildren_and_the_reap_ends_them() {
+        let mut root = tokio::process::Command::new("sh")
+            .args(["-c", "sh -c 'sleep 1000 & echo $!; wait' & wait"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = root.id().unwrap();
+        let mut stdout = BufReader::new(root.stdout.take().unwrap());
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+
+        let tree = collect_process_tree(pid).await;
+        assert_eq!(tree.len(), 3, "{tree:?}");
+        assert_eq!(tree.first(), Some(&pid));
+        assert_eq!(tree.last(), Some(&grandchild));
+
+        let wait = Duration::from_secs(1);
+        let ((), status) = tokio::join!(reap_process_tree(pid, wait, wait), root.wait());
+        status.unwrap();
+        // The pipe closes only when every process of the tree is gone.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

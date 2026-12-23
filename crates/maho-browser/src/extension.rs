@@ -11,8 +11,8 @@
 //! each operation is a discrete action, with `evaluate` for arbitrary page JavaScript.
 use crate::browser::{Browser, DEFAULT_TAB, LaunchOptions, TransportKind};
 use crate::computer::{
-    ComputerBackend, DAEMON_STARTUP_TIMEOUT, DesktopDaemon, PageComputer, Point, SandboxRequest,
-    default_python, install_daemon_script,
+    ComputerBackend, DAEMON_STARTUP_TIMEOUT, DesktopDaemon, DesktopTarget, PageComputer, Point,
+    SandboxRequest, default_python, install_daemon_script,
 };
 use crate::launch::{self, LaunchFeatures};
 use crate::native_desktop::{self, ComputerConfig, NativeDesktop};
@@ -38,7 +38,7 @@ const VALUE_LIMIT: usize = 30_000;
 
 const BROWSER_DESCRIPTION: &str = "Drive a Chromium browser (headless by default) over the DevTools protocol.\n\nTypical loop: `open` a URL, `snapshot` to read the page as an accessibility tree whose interactive elements carry refs like `[ref=e12]`, then act on a ref (or a CSS selector) with `click`, `fill`, `select`, `hover`, `press`, `type` or `scroll`, and `snapshot` again to see the result. Refs come from the latest snapshot; after the page changes, take a new one. Pass `snapshot: true` on an action to get the fresh tree back in the same call.\n\nActions: open (start the browser if needed, open or reuse tab `name`, navigate to `url`), goto, back, forward, reload, snapshot, click, fill (replace a field's value), type (key-by-key into the focused element, or into `target` after focusing it), press (key or chord like `Enter`, `Control+a`), select (pick <select> options by value or label), hover, scroll (`dx`/`dy` pixels, default one screen down), screenshot (viewport, `full_page`, or one `target`; returned as an image and optionally saved to `path`), evaluate (JavaScript expression in the page; promises are awaited; the JSON value is returned), wait (for `target` to be visible, `text` to appear, or `timeout` seconds), tabs (list tabs), close (one tab, or `all: true` to close the browser).\n\nTabs are named (default `main`). JavaScript dialogs are accepted unless `dialogs: \"dismiss\"`. The browser stays open across calls until `close` or the end of the session.";
 
-const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (the host desktop or a Cua sandbox through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
+const COMPUTER_DESCRIPTION: &str = "Coordinate-level control of a screen: take a screenshot, then click, move, drag, scroll, type or press keys at pixel positions read from it.\n\nBackends: `browser` (the viewport of a browser tab opened with the browser tool; coordinates are CSS pixels of the screenshot), `native` (this machine's desktop through mhc's bundled desktop engine; only after the user runs /computer on) and `desktop` (a Cua sandbox, or the host desktop once the user ran /computer on, through a Python daemon; needs Python 3.12/3.13 with `pip install cua`). The default is `browser` when a browser tab is open, else `native` when computer use is on, else `desktop`.\n\nActions: screenshot, click (`button`, `clicks` 1-3, `modifiers` held during the click), double_click, move, drag (`path` of at least two points), scroll (`dx`/`dy` at `x`,`y`), type (`text`), key (`keys`: a chord like `ctrl+s` or a list of chords), and for the desktop backend sandbox_start (`mode` local|cloud, `os`, `runtime`, `kind`, `version`, `region`; cloud reads CUA_API_KEY), sandbox_stop, sandbox_list, status.\n\nThe native backend also has: windows, displays, capabilities, status (stop state), ax_snapshot (`max_depth`), ax_query (`query`: {role, title, value, limit}), ax_element_at (`x`,`y`), clipboard_read, clipboard_write (`value`), raise_window (`window`), ax_click (`ref`), ax_set_value (`ref`, `value`) and close (ends the engine session; computer use stays on). Pass `window` (an id from `windows`) to target one window instead of the whole desktop; coordinates are pixels of the latest screenshot of the same target. If the user stopped computer input, input actions fail until the user resumes; tools cannot resume it. Prefer the browser tool's refs for web pages; use this when the page or app has no usable accessibility tree (canvas, custom widgets, native apps).";
 
 /// Host settings for the tools.
 #[derive(Clone, Debug)]
@@ -48,7 +48,7 @@ pub struct BrowserExtension {
     pub cdp_url: Option<String>,
     /// Python for the desktop daemon.
     pub python: String,
-    /// Where the desktop daemon script is written.
+    /// Owner-only folder for the desktop daemon script and oversized desktop screenshots.
     pub daemon_dir: PathBuf,
     /// Native computer use on the bundled desktop engine.
     pub computer: ComputerConfig,
@@ -70,8 +70,9 @@ fn falsy(value: &str) -> bool {
 impl BrowserExtension {
     /// Settings from the environment: `$MAHO_BROWSER_PATH` (and the other executable variables),
     /// `$MAHO_BROWSER_HEADLESS` (default on), `$MAHO_BROWSER_CDP_URL`, `$MAHO_BROWSER_TRANSPORT`
-    /// (`pipe` | `port`), `$MAHO_COMPUTER_PYTHON`.
-    pub fn from_env() -> Self {
+    /// (`pipe` | `port`), `$MAHO_COMPUTER_PYTHON`. The host names `daemon_dir`: there is no default,
+    /// because a shared temporary folder would let another user replace the daemon script.
+    pub fn from_env(daemon_dir: PathBuf) -> Self {
         let mut launch = LaunchOptions {
             // Only an explicit variable is resolved here; the system lookup and the Chrome for
             // Testing download happen lazily in `Browser::launch`.
@@ -92,7 +93,7 @@ impl BrowserExtension {
             launch,
             cdp_url: env_var("MAHO_BROWSER_CDP_URL"),
             python: default_python(&env_var),
-            daemon_dir: std::env::temp_dir().join("maho-computer"),
+            daemon_dir,
             computer: ComputerConfig::default(),
         }
     }
@@ -110,7 +111,7 @@ pub struct Session {
 impl Session {
     pub fn new(settings: BrowserExtension, cwd: &Path) -> Self {
         Self {
-            native: NativeDesktop::new(settings.computer.clone(), cwd),
+            native: NativeDesktop::new(settings.computer.clone(), settings.daemon_dir.clone(), cwd),
             settings,
             cwd: cwd.to_path_buf(),
             browser: None,
@@ -182,6 +183,32 @@ impl Session {
         self.browser
             .as_mut()
             .ok_or_else(|| "browser unavailable".into())
+    }
+
+    /// Refuses a `desktop` backend action that would touch the host desktop while computer use is off
+    /// or stopped. Sandboxes are exempt, and so is asking the daemon for its status by name.
+    fn desktop_guard(
+        &mut self,
+        action: &str,
+        params: &Value,
+        backend_named: bool,
+    ) -> Result<(), String> {
+        let sandboxed = match action {
+            "sandbox_start" | "sandbox_stop" | "sandbox_list" => true,
+            "status" if backend_named => true,
+            _ => {
+                str_param(params, "sandbox").is_some()
+                    || self
+                        .desktop
+                        .as_ref()
+                        .is_some_and(|daemon| daemon.target != DesktopTarget::Localhost)
+            }
+        };
+        if sandboxed {
+            Ok(())
+        } else {
+            self.native.host_desktop_guard()
+        }
     }
 
     fn desktop_or_start(&mut self) -> Result<&mut DesktopDaemon, String> {
@@ -772,7 +799,9 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         .browser
         .as_mut()
         .is_some_and(|browser| browser.tab(&name).is_some());
-    let backend = str_param(params, "backend").unwrap_or_else(|| {
+    let named = str_param(params, "backend");
+    let backend_named = named.is_some();
+    let backend = named.unwrap_or_else(|| {
         if has_tab {
             "browser"
         } else if session.native.is_on() {
@@ -782,6 +811,9 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         }
         .to_owned()
     });
+    if backend == "desktop" {
+        session.desktop_guard(&action, params, backend_named)?;
+    }
     match (backend.as_str(), action.as_str()) {
         ("native", _) => session.native.run(&action, params),
         ("browser", "status" | "sandbox_start" | "sandbox_stop" | "sandbox_list") => Err(format!(
@@ -849,8 +881,8 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
             let name = match str_param(params, "sandbox") {
                 Some(name) => name,
                 None => match &daemon.target {
-                    crate::computer::DesktopTarget::Sandbox(name) => name.clone(),
-                    crate::computer::DesktopTarget::Localhost => {
+                    DesktopTarget::Sandbox(name) => name.clone(),
+                    DesktopTarget::Localhost => {
                         return Err("`sandbox_stop` needs `sandbox`".into());
                     }
                 },
@@ -882,7 +914,7 @@ pub fn run_computer(session: &mut Session, params: &Value) -> Result<Output, Str
         ("desktop", _) => {
             let daemon = session.desktop_or_start()?;
             if let Some(sandbox) = str_param(params, "sandbox") {
-                daemon.target = crate::computer::DesktopTarget::Sandbox(sandbox);
+                daemon.target = DesktopTarget::Sandbox(sandbox);
             }
             computer_actions(daemon, &action, params)
         }
@@ -1268,6 +1300,119 @@ mod tests {
         assert!(
             run_computer(&mut session, &json!({"action": "click", "backend": "moon"})).is_err()
         );
+    }
+
+    #[test]
+    fn the_host_desktop_is_refused_until_computer_use_is_on() {
+        // Given computer use is off, no browser tab is open and no daemon ran
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut settings = session().settings;
+        settings.computer.host_supported = true;
+        settings.python = "/nonexistent/python3".into();
+        settings.daemon_dir = dir.path().join("computer-use");
+        let daemon_dir = settings.daemon_dir.clone();
+        let mut session = Session::new(settings, dir.path());
+        // When the agent acts on the host desktop, by name or by default
+        for params in [
+            json!({"action": "click", "x": 1, "y": 2, "backend": "desktop"}),
+            json!({"action": "screenshot", "backend": "desktop"}),
+            json!({"action": "type", "text": "a"}),
+            json!({"action": "status"}),
+        ] {
+            let refused = run_computer(&mut session, &params).err();
+            // Then it is refused before the daemon script is written or Python starts
+            assert_eq!(
+                refused.as_deref(),
+                Some(native_desktop::HOST_DESKTOP_OFF),
+                "{params}"
+            );
+        }
+        assert!(!daemon_dir.exists());
+        // And sandbox actions, and the daemon's status by name, still get as far as Python
+        for params in [
+            json!({"action": "sandbox_start"}),
+            json!({"action": "sandbox_list"}),
+            json!({"action": "status", "backend": "desktop"}),
+            json!({"action": "click", "x": 1, "y": 2, "backend": "desktop", "sandbox": "sb"}),
+        ] {
+            let error = run_computer(&mut session, &params)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                error.contains("cannot start the desktop daemon"),
+                "{params}: {error}"
+            );
+        }
+    }
+
+    /// Answers every request like a working daemon and logs it beside the script. Run as
+    /// `sh -u SCRIPT`, the way the real one is run by Python.
+    #[cfg(unix)]
+    const FAKE_DAEMON: &str = r#"
+printf '%s\n' '{"type":"ready","version":"fake","cuaAvailable":true}'
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$0.log"
+  id=${line#*'"id":'}
+  printf '{"id":%s,"result":{"name":"sb"}}\n' "${id%%,*}"
+  case $line in *'"method":"shutdown"'*) exit 0 ;; esac
+done
+"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn host_desktop_actions_reach_the_daemon_only_while_computer_use_is_on() {
+        // Given a running daemon and computer use turned on by the user
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("daemon.sh");
+        std::fs::write(&script, FAKE_DAEMON).expect("fake daemon");
+        let log = dir.path().join("daemon.sh.log");
+        let clicks = || -> Vec<Value> {
+            std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|request| request["method"] == "click")
+                .map(|request| request["params"]["target_kind"].clone())
+                .collect()
+        };
+        let mut native = native_desktop::tests::fixture(json!({}), &[]);
+        native_desktop::tests::turn_on(&mut native);
+        let mut session = session();
+        session.native = native.desktop;
+        session.desktop = Some(
+            DesktopDaemon::start("sh", &script, DAEMON_STARTUP_TIMEOUT)
+                .unwrap_or_else(|error| panic!("{error}")),
+        );
+        let click = json!({"action": "click", "x": 1, "y": 2, "backend": "desktop"});
+        // When the agent clicks on the host desktop
+        let clicked = run_computer(&mut session, &click).map(|output| output.text);
+        // Then the daemon receives the click
+        assert_eq!(clicked, Ok("left click x1 at (1, 2) on desktop".into()));
+        assert_eq!(clicks(), [json!("localhost")]);
+
+        // When the user stops computer input, then turns computer use off
+        session.native.command("stop", None);
+        let stopped = run_computer(&mut session, &click).err();
+        session.native.command("off", None);
+        let off = run_computer(&mut session, &click).err();
+        // Then both clicks are refused and never sent
+        assert_eq!(stopped.as_deref(), Some(native_desktop::USER_STOPPED));
+        assert_eq!(off.as_deref(), Some(native_desktop::HOST_DESKTOP_OFF));
+        assert_eq!(clicks().len(), 1);
+
+        // When a sandbox becomes the target while computer use is off
+        run_computer(&mut session, &json!({"action": "sandbox_start"})).expect("sandbox");
+        let sandboxed = run_computer(&mut session, &click).map(|output| output.text);
+        // Then the click goes to the sandbox, and the host is refused again once it is stopped
+        assert_eq!(
+            sandboxed,
+            Ok("left click x1 at (1, 2) on sandbox sb".into())
+        );
+        assert_eq!(clicks(), [json!("localhost"), json!("sandbox")]);
+        run_computer(&mut session, &json!({"action": "sandbox_stop"})).expect("sandbox stop");
+        let host = run_computer(&mut session, &click).err();
+        assert_eq!(host.as_deref(), Some(native_desktop::HOST_DESKTOP_OFF));
+        assert_eq!(clicks().len(), 2);
     }
 
     #[test]

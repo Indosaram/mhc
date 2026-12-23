@@ -715,7 +715,7 @@ fn session_history_rejects_bad_parameters_and_lists_a_fixture_scan() {
 
 #[test]
 fn digest_files_are_private_and_old_scan_dirs_are_removed() {
-    use maho_onboarding::tour::scan::{KEPT_SCAN_DIRS, digests_path, write_digests};
+    use maho_onboarding::tour::scan::{KEPT_SCAN_DIRS, write_digests};
     let state = tempfile::tempdir().expect("tmp");
     let home = tempfile::tempdir().expect("tmp");
     two_sessions(home.path());
@@ -742,6 +742,7 @@ fn digest_files_are_private_and_old_scan_dirs_are_removed() {
     // and the digests file is readable by its owner only
     #[cfg(unix)]
     {
+        use maho_onboarding::tour::scan::digests_path;
         use std::os::unix::fs::PermissionsExt as _;
         let latest = digests_path(state.path(), &format!("scan-{:02}", total - 1));
         let mode = std::fs::metadata(latest)

@@ -1,5 +1,7 @@
 //! Exact and fuzzy disjoint replacements, and theme-free diff computation.
 use crate::definition::ToolError;
+use crate::line_endings::{ReplacedLines, SourceText};
+use crate::text_encoding::decode_text;
 use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
@@ -13,6 +15,8 @@ pub struct Edit {
 pub struct AppliedEditsResult {
     pub base_content: String,
     pub new_content: String,
+    /// The lines of `base_content` the edits touch, in file order.
+    pub replaced: Vec<ReplacedLines>,
 }
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,21 +24,8 @@ pub struct EditDiffResult {
     pub diff: String,
     pub first_changed_line: Option<usize>,
 }
-pub fn detect_line_ending(content: &str) -> &'static str {
-    match (content.find("\r\n"), content.find('\n')) {
-        (Some(crlf), Some(lf)) if crlf < lf => "\r\n",
-        _ => "\n",
-    }
-}
 pub fn normalize_to_lf(content: &str) -> String {
     content.replace("\r\n", "\n").replace('\r', "\n")
-}
-pub fn restore_line_endings(content: &str, ending: &str) -> String {
-    if ending == "\r\n" {
-        content.replace('\n', "\r\n")
-    } else {
-        content.into()
-    }
 }
 pub fn normalize_for_fuzzy_match(content: &str) -> String {
     content
@@ -113,7 +104,7 @@ pub fn apply_replacements_preserving_unchanged_lines(
     original: &str,
     base: &str,
     replacements: &[TextReplacement],
-) -> Result<String, ToolError> {
+) -> Result<(String, Vec<ReplacedLines>), ToolError> {
     let original_lines: Vec<_> = original.split_inclusive('\n').collect();
     let base_lines: Vec<_> = base.split_inclusive('\n').collect();
     if original_lines.len() != base_lines.len() {
@@ -157,19 +148,21 @@ pub fn apply_replacements_preserving_unchanged_lines(
         }
     }
     let mut result = String::new();
+    let mut replaced = Vec::new();
     let mut cursor = 0;
     for (start, end, replacements) in groups {
         result.push_str(&original_lines[cursor..start].concat());
         let offset = spans[start].0;
-        result.push_str(&apply_replacements(
-            &base[offset..spans[end - 1].1],
-            &replacements,
-            offset,
-        ));
+        let text = apply_replacements(&base[offset..spans[end - 1].1], &replacements, offset);
+        result.push_str(&text);
+        replaced.push(ReplacedLines {
+            lines: start..end,
+            text,
+        });
         cursor = end;
     }
     result.push_str(&original_lines[cursor..].concat());
-    Ok(result)
+    Ok((result, replaced))
 }
 pub fn apply_edits_to_normalized_content(
     content: &str,
@@ -246,11 +239,8 @@ pub fn apply_edits_to_normalized_content(
             )));
         }
     }
-    let new_content = if fuzzy {
-        apply_replacements_preserving_unchanged_lines(content, &base, &matched)?
-    } else {
-        apply_replacements(&base, &matched, 0)
-    };
+    let (new_content, replaced) =
+        apply_replacements_preserving_unchanged_lines(content, &base, &matched)?;
     if content == new_content {
         return Err(ToolError::Message(if count == 1 {
             format!(
@@ -263,7 +253,43 @@ pub fn apply_edits_to_normalized_content(
     Ok(AppliedEditsResult {
         base_content: content.into(),
         new_content,
+        replaced,
     })
+}
+
+/// Edits a file's bytes: matches on the decoded text and returns the LF texts for the diff with the new file bytes,
+/// which keep the file's encoding, byte order mark and the ending of every line the edits do not touch.
+///
+/// SAFETY-DIVERGENCE(senpi tools/edit-core.ts): upstream rewrites every line with the file's first ending; mhc keeps
+/// each untouched line's own ending.
+pub(crate) fn edit_file_bytes(
+    path: &str,
+    bytes: &[u8],
+    edits: &[Edit],
+) -> Result<(AppliedEditsResult, Vec<u8>), ToolError> {
+    let decoded = decode_text(bytes).map_err(|error| {
+        ToolError::Message(format!(
+            "Could not edit file: {path}. It is not valid UTF-8 (first invalid byte at offset {}), so editing it would corrupt the text. Convert it to UTF-8 or change it with a script.",
+            error.valid_up_to()
+        ))
+    })?;
+    let (bom, content) = match decoded.text.strip_prefix('\u{feff}') {
+        Some(text) => ("\u{feff}", text),
+        None => ("", decoded.text.as_ref()),
+    };
+    let applied = apply_edits_to_normalized_content(&normalize_to_lf(content), edits, path)?;
+    let text = format!(
+        "{bom}{}",
+        SourceText::parse(content).replace_ranges(&applied.replaced)
+    );
+    let bytes = decoded.encoding.encode(&text).map_err(|character| {
+        ToolError::Message(format!(
+            "Could not edit file: {path}. It is stored as {}, which has no code for '{character}' (U+{:04X}), so nothing was written. Leave that character out or convert the file to UTF-8 first.",
+            decoded.encoding.detected_name(),
+            u32::from(character)
+        ))
+    })?;
+    Ok((applied, bytes))
 }
 
 /// One forward Myers step `d` over `v`; returns true when the end point is reached.
