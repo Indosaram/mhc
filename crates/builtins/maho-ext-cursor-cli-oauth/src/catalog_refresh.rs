@@ -68,6 +68,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Where cursor-agent reads the credential below its home.
+    #[cfg(unix)]
+    const AUTH_FILE: &str = if cfg!(target_os = "macos") {
+        ".cursor/auth.json"
+    } else {
+        ".config/cursor/auth.json"
+    };
     #[tokio::test]
     async fn disabled_and_empty_accounts_never_probe() {
         let directory = tempfile::tempdir().expect("directory");
@@ -218,7 +225,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().expect("directory");
         let executable = directory.path().join("cursor-agent");
-        std::fs::write(&executable,"#!/bin/sh\ncase \"$HOME\" in */accounts/second/home) ;; *) exit 9;; esac\n[ -f \"$HOME/.cursor/auth.json\" ] || exit 8\nprintf 'model-a - Model A\\n'\n").expect("script");
+        std::fs::write(&executable,format!("#!/bin/sh\ncase \"$HOME\" in */accounts/second/home) ;; *) exit 9;; esac\n[ -f \"$HOME/{AUTH_FILE}\" ] || exit 8\nprintf 'model-a - Model A\\n'\n")).expect("script");
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
             .expect("permissions");
         let mut credential = crate::accounts::empty_credential();
