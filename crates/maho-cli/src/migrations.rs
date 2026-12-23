@@ -247,27 +247,15 @@ pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
         else {
             continue;
         };
-        let trimmed = cwd
-            .strip_prefix('/')
-            .or_else(|| cwd.strip_prefix('\\'))
-            .unwrap_or(cwd);
-        let safe: String = trimmed
-            .chars()
-            .map(|c| {
-                if matches!(c, '/' | '\\' | ':') {
-                    '-'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let directory = agent.join("sessions").join(format!("--{safe}--"));
+        let directory = std::path::PathBuf::from(
+            maho_core::session_manager::get_default_session_dir_path(cwd, &agent.to_string_lossy()),
+        );
         let target = directory.join(entry.file_name());
         if target.exists() {
             continue;
         }
         fs::create_dir_all(directory)?;
-        fs::rename(entry.path(), target)?;
+        maho_support::rename_over(&entry.path(), &target)?;
     }
     Ok(())
 }

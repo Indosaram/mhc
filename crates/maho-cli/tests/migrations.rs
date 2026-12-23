@@ -75,6 +75,21 @@ fn malformed_marker_runs_scans_when_schema_is_unknown() {
     );
 }
 #[test]
+fn a_session_with_a_very_long_cwd_moves_to_the_folder_sessions_are_read_from() {
+    let (_root, home, cwd, agent) = fixture();
+    let long = format!("/work/{}", "x".repeat(300));
+    fs::write(
+        agent.join("planted.jsonl"),
+        format!("{{\"type\":\"session\",\"cwd\":\"{long}\"}}\n"),
+    )
+    .expect("write");
+    run_migrations(&cwd, &home, &agent).expect("migrate");
+    let folder =
+        maho_core::session_manager::get_default_session_dir_path(&long, &agent.to_string_lossy());
+    assert!(!agent.join("planted.jsonl").exists());
+    assert!(std::path::Path::new(&folder).join("planted.jsonl").exists());
+}
+#[test]
 fn preserves_existing_files_when_merging_nested_legacy_config() {
     let (_root, home, cwd, agent) = fixture();
     fs::write(agent.join("settings.json"), "{}").expect("write");

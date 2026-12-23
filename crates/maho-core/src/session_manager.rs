@@ -723,7 +723,11 @@ fn session_dir_name(resolved_cwd: &str) -> String {
 
 /// Which sessions in `dir` belong to `cwd`, given that `dir` is its session folder.
 pub fn session_dir_cwd_filter(cwd: &str, dir: &str) -> CwdFilter {
-    if dir == get_default_session_dir_path(cwd, &get_agent_dir()) {
+    session_dir_cwd_filter_with(cwd, dir, &get_agent_dir())
+}
+
+fn session_dir_cwd_filter_with(cwd: &str, dir: &str, agent_dir: &str) -> CwdFilter {
+    if dir == get_default_session_dir_path(cwd, agent_dir) {
         CwdFilter::own_dir(cwd)
     } else {
         CwdFilter::shared_dir(cwd)
@@ -741,14 +745,16 @@ pub fn get_default_session_dir_with(cwd: &str, agent_dir: &str) -> String {
 }
 
 /// A folder that cannot be created is reported here, with its path and the reason: later reads and
-/// writes only find it missing.
+/// writes only find it missing. The debug log takes it, because the terminal UI may own the screen.
 fn create_session_dir(dir: &str) {
-    static REPORTED: std::sync::Once = std::sync::Once::new();
-    if let Err(error) = std::fs::create_dir_all(dir) {
-        let message = format!("cannot create session directory {dir}: {error}");
+    if let Err(message) = try_create_session_dir(dir) {
         crate::hidden_stdout_log::append_debug_note(&message);
-        REPORTED.call_once(|| eprintln!("{message}"));
     }
+}
+
+fn try_create_session_dir(dir: &str) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|error| format!("cannot create session directory {dir}: {error}"))
 }
 
 pub fn load_entries_from_file(file_path: &str) -> Vec<Value> {
@@ -1575,9 +1581,7 @@ impl SessionManager {
         let dir = session_dir
             .map(|session_dir| normalize_path(session_dir, &PathInputOptions::default()))
             .unwrap_or_else(|| get_default_session_dir(&resolved_target_cwd));
-        std::fs::create_dir_all(&dir).map_err(|error| {
-            format!("Cannot fork: cannot create session directory {dir}: {error}")
-        })?;
+        try_create_session_dir(&dir).map_err(|message| format!("Cannot fork: {message}"))?;
         if let Some(id) = options.as_ref().and_then(|options| options.id.as_deref()) {
             assert_valid_session_id(id);
         }
@@ -1742,11 +1746,20 @@ impl SessionManager {
 
     /// The file `continue_recent` would open, found without loading it.
     pub fn recent_session_file(cwd: &str, session_dir: Option<&str>) -> Option<String> {
+        Self::recent_session_file_with(cwd, session_dir, &get_agent_dir())
+    }
+
+    fn recent_session_file_with(
+        cwd: &str,
+        session_dir: Option<&str>,
+        agent_dir: &str,
+    ) -> Option<String> {
         let dir = match session_dir {
             Some(session_dir) => normalize_path(session_dir, &PathInputOptions::default()),
-            None => get_default_session_dir(cwd),
+            None => get_default_session_dir_with(cwd, agent_dir),
         };
-        find_most_recent_session(&dir, Some(&session_dir_cwd_filter(cwd, &dir)))
+        let filter = session_dir_cwd_filter_with(cwd, &dir, agent_dir);
+        find_most_recent_session(&dir, Some(&filter))
     }
 
     pub fn in_memory(
@@ -4864,13 +4877,22 @@ impl SessionManager {
     pub fn list(
         cwd: &str,
         session_dir: Option<&str>,
+        on_progress: Option<crate::session_discovery::SessionListProgress<'_>>,
+    ) -> Vec<crate::session_discovery::SessionInfo> {
+        Self::list_with(cwd, session_dir, &get_agent_dir(), on_progress)
+    }
+
+    fn list_with(
+        cwd: &str,
+        session_dir: Option<&str>,
+        agent_dir: &str,
         mut on_progress: Option<crate::session_discovery::SessionListProgress<'_>>,
     ) -> Vec<crate::session_discovery::SessionInfo> {
         let options = PathInputOptions::default();
         let dir = session_dir
             .map(|dir| normalize_path(dir, &options))
-            .unwrap_or_else(|| get_default_session_dir(cwd));
-        let filter = session_dir_cwd_filter(cwd, &dir);
+            .unwrap_or_else(|| get_default_session_dir_with(cwd, agent_dir));
+        let filter = session_dir_cwd_filter_with(cwd, &dir, agent_dir);
         let own_cwd = filter.matcher();
         let include =
             |session: &crate::session_discovery::SessionInfo| own_cwd.accepts(&session.cwd);
@@ -4896,12 +4918,13 @@ impl SessionManager {
                 .iter()
                 .flat_map(|s| [s.path.clone(), s.id.clone()])
                 .collect();
-            let shared = crate::shared_session_stores::list_shared_store_sessions(None, |s| {
-                !s.cwd.is_empty()
-                    && own_cwd.accepts(&s.cwd)
-                    && !listed.contains(&s.path)
-                    && !listed.contains(&s.id)
-            });
+            let shared =
+                crate::shared_session_stores::list_shared_store_sessions(Some(agent_dir), |s| {
+                    !s.cwd.is_empty()
+                        && own_cwd.accepts(&s.cwd)
+                        && !listed.contains(&s.path)
+                        && !listed.contains(&s.id)
+                });
             sessions.extend(shared);
         }
         sessions.sort_by_key(|session| std::cmp::Reverse(session.modified));
@@ -7314,18 +7337,28 @@ mod tests {
         let dir = get_default_session_dir_with(dashed, &agent);
         assert_eq!(dir, get_default_session_dir_with(nested, &agent));
         let ours = saved_session(dashed, &dir);
-        let recent = |cwd: &str| find_most_recent_session(&dir, Some(&CwdFilter::own_dir(cwd)));
+        let recent = |cwd: &str| SessionManager::recent_session_file_with(cwd, None, &agent);
         assert_eq!(recent(nested), None);
         let theirs = saved_session(nested, &dir);
         assert_eq!(recent(dashed), Some(ours.clone()));
         assert_eq!(recent(nested), Some(theirs.clone()));
         for (cwd, path) in [(dashed, ours), (nested, theirs)] {
-            let listed = SessionManager::list(cwd, Some(&dir), None);
+            let listed = SessionManager::list_with(cwd, None, &agent, None);
             assert_eq!(
                 listed.into_iter().map(|row| row.path).collect::<Vec<_>>(),
                 [path]
             );
         }
+    }
+
+    #[test]
+    fn a_session_folder_that_cannot_be_created_is_named_with_the_reason() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").expect("write");
+        let blocked = file.join("sessions").to_string_lossy().into_owned();
+        let message = try_create_session_dir(&blocked).expect_err("a file is in the way");
+        assert!(message.contains(&format!("{blocked}: ")), "{message}");
     }
 
     #[test]
