@@ -3,8 +3,8 @@
 
 mod common;
 
-use common::{FakeHost, GIT_BASH, parse, server, tool_names};
-use maho_git_bash::lookup::{PATH_ENV, PROGRAM_FILES_X86_BASH, WINGET_INSTALL};
+use common::{FakeHost, GIT_BASH, PROGRAM_FILES_X86_BASH, WORKDIR, parse, server, tool_names};
+use maho_git_bash::lookup::{PATH_ENV, WINGET_INSTALL};
 use maho_git_bash::settings::{FALLBACK_TIMEOUT_MS, default_timeout_ms};
 use maho_git_bash::{RunOutput, Server, ServerOptions, resolve};
 use serde_json::{Value, json};
@@ -122,12 +122,15 @@ fn t4_program_files_before_x86() {
 }
 
 #[test]
-fn t4_where_output_skips_wsl_launchers() {
+fn t4_path_scan_skips_wsl_launchers() {
     let system32 = r"C:\Windows\System32\bash.exe";
     let windows_apps = r"C:\Users\me\AppData\Local/Microsoft/WindowsApps\bash.exe";
     let git = r"D:\PortableGit\bin\bash.exe";
     let host = FakeHost::new("win32")
-        .with_where(&format!("{system32}\r\n\r\n{windows_apps}\r\n{git}\r\n"))
+        .with_env(
+            "PATH",
+            r"C:\Windows\System32;;C:\Users\me\AppData\Local/Microsoft/WindowsApps;D:\PortableGit\bin",
+        )
         .with_file(system32)
         .with_file(windows_apps)
         .with_file(git);
@@ -144,6 +147,35 @@ fn t4_where_output_skips_wsl_launchers() {
             windows_apps,
             git
         ])
+    );
+}
+
+#[test]
+fn t4_per_user_and_scoop_git_are_found() {
+    let per_user = r"C:\Users\me\AppData\Local\Programs\Git\bin\bash.exe";
+    let scoop = r"C:\Users\me\scoop\apps\git\current\bin\bash.exe";
+    for (file, source) in [(per_user, "per-user"), (scoop, "scoop")] {
+        let host = FakeHost::new("win32")
+            .with_env("LOCALAPPDATA", r"C:\Users\me\AppData\Local")
+            .with_env("USERPROFILE", r"C:\Users\me")
+            .with_file(file);
+        let value = resolve(&host).to_json();
+        assert_eq!(value["path"], file);
+        assert_eq!(value["source"], source);
+    }
+}
+
+#[test]
+fn t4_bash_in_the_working_directory_is_ignored() {
+    let host = FakeHost::new("win32")
+        .with_env("PATH", &format!(".;{WORKDIR}"))
+        .with_file(r".\bash.exe")
+        .with_file(&format!(r"{WORKDIR}\bash.exe"));
+    let value = resolve(&host).to_json();
+    assert_eq!(value["found"], false);
+    assert_eq!(
+        value["checkedPaths"],
+        json!([GIT_BASH, PROGRAM_FILES_X86_BASH])
     );
 }
 
