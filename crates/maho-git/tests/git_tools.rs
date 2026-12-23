@@ -157,3 +157,34 @@ fn a_snapshot_leaves_out_the_given_paths_literally() {
         .expect("diff");
     assert_eq!(names, "link\nsub/f.txt\n");
 }
+
+#[test]
+fn a_snapshot_accepts_paths_to_leave_out_inside_a_submodule() {
+    let dir = repo();
+    let dep = dir.path().join("dep");
+    std::fs::create_dir_all(dep.join("link")).expect("mkdir");
+    std::fs::write(dep.join("link/f.txt"), "f\n").expect("write");
+    git(&dep, &["init", "-q"]);
+    let repo = Git::new(dir.path());
+    Git::new(&dep)
+        .run_committing(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "dep",
+        ])
+        .expect("commit");
+    git(dir.path(), &["add", "dep"]);
+    git(dir.path(), &["commit", "-q", "-m", "submodule"]);
+    let scratch = tempfile::tempdir().expect("scratch");
+    let base = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
+    std::fs::create_dir(dir.path().join("link")).expect("mkdir");
+    std::fs::write(dir.path().join("link/f.txt"), "f\n").expect("write");
+    let leave_out = ["dep/link", "link"].map(str::to_owned);
+    let after = repo
+        .snapshot_tree(scratch.path(), &leave_out)
+        .expect("snapshot");
+    assert_eq!(base, after);
+}

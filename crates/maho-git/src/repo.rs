@@ -420,7 +420,7 @@ impl Git {
             }
             // By way of stdin: a command line holds only so many paths.
             let mut pathspec = b".\0".to_vec();
-            for path in self.not_ignored(leave_out)? {
+            for path in temp.addable(leave_out)? {
                 pathspec.extend(format!(":(exclude,literal){path}\0").into_bytes());
             }
             temp.run_with_input(
@@ -433,10 +433,29 @@ impl Git {
         result
     }
 
-    /// `paths` without the ignored ones, which `git add` refuses even in an exclusion.
-    fn not_ignored(&self, paths: &[String]) -> GitResult<Vec<String>> {
+    /// The `paths` (relative to this directory, with `/`) that `git add` would look at: those that
+    /// are neither ignored nor inside a submodule of the index. It refuses the others even in an
+    /// exclusion.
+    ///
+    /// # Errors
+    /// See [`Self::run`].
+    pub fn addable(&self, paths: &[String]) -> GitResult<Vec<String>> {
         if paths.is_empty() {
             return Ok(Vec::new());
+        }
+        let submodules: Vec<String> = split_nul(&self.run(&["ls-files", "--stage", "-z"])?)
+            .into_iter()
+            .filter(|entry| entry.starts_with("160000 "))
+            .filter_map(|entry| Some(format!("{}/", entry.split_once('\t')?.1)))
+            .collect();
+        // `git check-ignore` dies on a path inside a submodule.
+        let paths: Vec<String> = paths
+            .iter()
+            .filter(|path| !submodules.iter().any(|dir| path.starts_with(dir)))
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            return Ok(paths);
         }
         let input = paths.join("\0");
         let ignored =
@@ -447,9 +466,8 @@ impl Git {
                 Err(error) => return Err(error),
             };
         Ok(paths
-            .iter()
+            .into_iter()
             .filter(|path| !ignored.contains(path))
-            .cloned()
             .collect())
     }
 

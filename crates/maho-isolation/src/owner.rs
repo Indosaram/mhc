@@ -1,6 +1,7 @@
 //! Ownership of isolation directories and cleanup of stale ones. Port of the MIT oh-my-pi
 //! `task/isolation-ownership.ts` (owner marker with pid and process start token, liveness check);
 //! the stale sweep follows its `worktree clear` rule (live owners are never touched).
+use crate::backend::BackendKind;
 use maho_support::process_probe::{ProcessProbe, probe};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -87,6 +88,22 @@ pub fn has_live_owner(base: &Path) -> bool {
     }
 }
 
+/// Removes the view at `merged` the way the backend in its marker needs.
+pub(crate) fn release(owner: &Owner, merged: &Path) {
+    let kind = BackendKind::from_label(&owner.backend).unwrap_or(BackendKind::Copy);
+    crate::backend::stop(kind, &owner.source, merged);
+}
+
+/// Removes the isolation directory `base`. The marker goes after the view, so that an interrupted
+/// or failed removal can be taken up again by whoever finds the directory.
+///
+/// # Errors
+/// Something could not be removed; the marker is still there when the view is.
+pub(crate) fn remove_slot(base: &Path) -> std::io::Result<()> {
+    crate::tree::remove_existing(&base.join(crate::MERGED_DIR))?;
+    crate::tree::remove_existing(base)
+}
+
 fn recently_modified(path: &Path) -> bool {
     std::fs::metadata(path)
         .and_then(|meta| meta.modified())
@@ -125,17 +142,10 @@ pub fn clear_stale(root: &Path, include_retained: bool) -> Vec<PathBuf> {
             continue;
         }
         let merged = path.join(crate::MERGED_DIR);
-        // A copy-on-write view may be a mount or a dataset: release it before removing files.
-        if let Some(owner) = owner.as_ref()
-            && let Some(kind @ crate::backend::BackendKind::Cow(_)) =
-                crate::backend::BackendKind::from_label(&owner.backend)
-        {
-            crate::backend::stop(kind, &owner.source, &merged);
+        if let Some(owner) = owner {
+            release(&owner, &merged);
         }
-        if crate::tree::remove_existing(&path).is_ok() {
-            if let Some(owner) = owner.filter(|o| o.backend == "worktree") {
-                let _ = maho_git::Git::new(&owner.source).run(&["worktree", "prune"]);
-            }
+        if remove_slot(&path).is_ok() {
             removed.push(path);
         }
     }

@@ -201,8 +201,12 @@ pub fn start(kind: BackendKind, root: &Path, merged: &Path) -> Result<(), String
                 );
             }
             let target = merged.to_string_lossy().into_owned();
+            // Forced twice: an interrupted cleanup leaves the path registered, an interrupted
+            // `worktree add` leaves it registered and locked. Nothing is at the path any more.
             source
-                .run(&["worktree", "add", "--detach", &target, "HEAD"])
+                .run(&[
+                    "worktree", "add", "--force", "--force", "--detach", &target, "HEAD",
+                ])
                 .map_err(|e| e.to_string())?;
             seed_dirty_state(root, merged)
         }

@@ -123,13 +123,9 @@ pub fn prepare(
             ));
         }
         if let Some(previous) = owner::read_owner(&base) {
-            backend::stop(
-                BackendKind::from_label(&previous.backend).unwrap_or(BackendKind::Copy),
-                &previous.source,
-                &merged,
-            );
+            owner::release(&previous, &merged);
         }
-        tree::remove_existing(&base).map_err(|e| format!("clear {}: {e}", base.display()))?;
+        owner::remove_slot(&base).map_err(|e| format!("clear {}: {e}", base.display()))?;
     }
     std::fs::create_dir_all(&base).map_err(|e| format!("create {}: {e}", base.display()))?;
     let mut kind = requested;
@@ -165,7 +161,7 @@ pub fn prepare(
         Ok(baseline) => baseline,
         Err(error) => {
             backend::stop(kind, &source, &merged);
-            let _ = tree::remove_existing(&base);
+            let _ = owner::remove_slot(&base);
             return Err(error);
         }
     };
@@ -259,7 +255,7 @@ fn retain(prepared: &Prepared) -> PathBuf {
             target.join(owner::OWNER_FILE),
         );
     }
-    let _ = tree::remove_existing(&prepared.base);
+    let _ = owner::remove_slot(&prepared.base);
     new_merged
 }
 
@@ -293,7 +289,7 @@ fn copy_out(prepared: &Prepared, target: &Path, new_merged: &Path) -> bool {
 
 fn cleanup(prepared: &Prepared) {
     backend::stop(prepared.kind, &prepared.source, &prepared.merged);
-    let _ = tree::remove_existing(&prepared.base);
+    let _ = owner::remove_slot(&prepared.base);
 }
 
 /// The name of the `attempt`th patch of this task (a resumed task finishes more than once).
@@ -365,7 +361,13 @@ pub fn finish(prepared: &Prepared, succeeded: bool) -> String {
             tree,
             head,
             junctions,
-        } => finish_git(prepared, tree, head, junctions, succeeded),
+        } => {
+            // First: once the changes are applied, nothing may be reported as a failed capture.
+            removed_links(prepared, junctions).and_then(|links| {
+                let (text, keep) = finish_git(prepared, tree, head, junctions, succeeded)?;
+                Ok((text + &links, keep))
+            })
+        }
         Baseline::Plain { source, copy } => finish_plain(prepared, source, copy, succeeded),
     };
     match outcome {
@@ -402,6 +404,30 @@ fn unapplied(files: usize, path: &Path) -> String {
         plural(files, "file", "files"),
         path.display()
     )
+}
+
+/// The note for junctions that the child deleted: no snapshot holds them, so no patch does either.
+fn removed_links(prepared: &Prepared, junctions: &[String]) -> Result<String, String> {
+    let gone: Vec<String> = junctions
+        .iter()
+        .filter(|rel| {
+            std::fs::symlink_metadata(prepared.merged.join(rel))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect();
+    let gone = Git::new(&prepared.merged)
+        .addable(&gone)
+        .map_err(|e| e.to_string())?;
+    Ok(if gone.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The task also deleted {} ({}), which the workspace still has.",
+            plural(gone.len(), "link", "links"),
+            gone.join(", ")
+        )
+    })
 }
 
 fn finish_git(
@@ -1018,6 +1044,68 @@ mod tests {
         link(&merged);
         rcopy.stop(&merged).expect("stop");
         check(&merged);
+    }
+
+    /// What a cleanup or a `git worktree add` that was killed leaves in the repository does not stop
+    /// the next run of the task.
+    #[test]
+    fn a_worktree_that_is_gone_but_registered_does_not_block_the_task() {
+        let (_dir, source, wt) = repo_dirs();
+        let settings = IsolationSettings::default();
+        for locked in [false, true] {
+            let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+            assert_eq!(first.kind, BackendKind::Worktree);
+            if locked {
+                git(
+                    &source,
+                    &["worktree", "lock", &first.merged.to_string_lossy()],
+                );
+            }
+            tree::remove_existing(&first.base).expect("remove");
+            let again = prepare(&wt, "T", &source, &settings).expect("prepare again");
+            assert!(again.merged.join("a.txt").exists());
+            cleanup(&again);
+            let list = git(&source, &["worktree", "list", "--porcelain"]);
+            assert_eq!(list.matches("worktree ").count(), 1, "{list}");
+        }
+    }
+
+    /// The marker outlives a view that could not be removed, so a sweep can finish the work.
+    #[cfg(windows)]
+    #[test]
+    fn a_cleanup_stopped_by_an_open_file_keeps_the_marker() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, source, wt) = repo_dirs();
+        let settings = IsolationSettings::default();
+        let first = prepare(&wt, "T", &source, &settings).expect("prepare");
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(first.merged.join("a.txt"))
+            .expect("open");
+        cleanup(&first);
+        assert!(owner::read_owner(&first.base).is_some());
+        drop(open);
+        prepare(&wt, "T", &source, &settings).expect("prepare again");
+    }
+
+    #[test]
+    fn a_deleted_replacement_link_is_reported() {
+        let (_dir, source, wt) = repo_dirs();
+        let mut prepared =
+            prepare(&wt, "T", &source, &IsolationSettings::default()).expect("prepare");
+        let Baseline::Git { junctions, .. } = &mut prepared.baseline else {
+            panic!("git baseline");
+        };
+        // The copy had a link here that the child deleted.
+        junctions.push("link".into());
+        let note = finish(&prepared, true);
+        assert!(
+            note.ends_with(
+                "no changes. The task also deleted 1 link (link), which the workspace still has."
+            ),
+            "{note}"
+        );
     }
 
     /// The junction stands for a symlink of the parent. Making that symlink needs the right whose
