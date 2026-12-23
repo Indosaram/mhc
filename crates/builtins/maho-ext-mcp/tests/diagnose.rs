@@ -52,19 +52,19 @@ async fn diagnostic_overflow_kills_the_child_even_when_the_other_stream_stays_op
         assert!(!error.message.contains("timed out"));
     }
 }
-#[tokio::test]
-async fn diagnostic_timeout_ends_the_server_behind_a_wrapper() {
+/// Diagnoses a server that a wrapper starts and returns the message, once the server is gone. The
+/// server connects to the test and then runs `connected`.
+async fn diagnose_wrapped_server(connected: &str) -> String {
     use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let server = format!("require('node:net').connect({port},'127.0.0.1');");
     let root = tempfile::tempdir().unwrap();
     let mut config = config();
     config.args = Some(vec![
         "-e".into(),
-        "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'ignore'});"
+        "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'inherit'});"
             .into(),
-        server,
+        format!("require('node:net').connect({port},'127.0.0.1',()=>{{{connected}}});"),
     ]);
     let logger = Arc::new(Mutex::new(
         McpLogger::new("wrapped", root.path(), None).unwrap(),
@@ -77,17 +77,28 @@ async fn diagnostic_timeout_ends_the_server_behind_a_wrapper() {
         logger,
     )
     .await;
-    assert!(error.message.contains("timed out"), "{}", error.message);
     let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
         .unwrap();
-    // The server never writes or closes: its socket ends (EOF or reset) only when it is killed.
+    // The server never writes to or closes its socket: that ends (EOF or reset) only with the server.
     let mut byte = [0; 1];
     let ended = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
         .await
         .expect("the server outlived its diagnostic run");
     assert!(matches!(ended, Ok(0) | Err(_)));
+    error.message
+}
+#[tokio::test]
+async fn diagnostic_timeout_ends_the_server_behind_a_wrapper() {
+    let message = diagnose_wrapped_server("").await;
+    assert!(message.contains("timed out"), "{message}");
+}
+#[tokio::test]
+async fn diagnostic_overflow_ends_the_server_behind_a_wrapper() {
+    let message = diagnose_wrapped_server("process.stdout.write('x'.repeat(16384))").await;
+    assert!(message.contains(&"x".repeat(2048)), "{message}");
+    assert!(!message.contains("timed out"), "{message}");
 }
 #[tokio::test]
 async fn stderr_diagnostics_are_redacted_and_retained() {

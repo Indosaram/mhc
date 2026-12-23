@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::AsyncReadExt;
+use tokio::{io::AsyncReadExt, process::Child};
 pub const MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS: u64 = 5000;
 const MAX_BYTES: usize = 2048;
 fn meaningful_lines(text: &str) -> Vec<String> {
@@ -97,6 +97,67 @@ pub fn diagnose_captured_mcp_connect_failure(
         Some(connect_error(server, cause, Some(bound(&lines))))
     }
 }
+/// What the rerun printed, or that it timed out; a rerun that does not end by itself is killed.
+async fn diagnostic_output(mut child: Child) -> Option<String> {
+    let mut stdout = child.stdout.take().expect("piped diagnostic stdout");
+    let mut stderr = child.stderr.take().expect("piped diagnostic stderr");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let run = async {
+        let mut stdout_open = true;
+        let mut stderr_open = true;
+        let mut out_chunk = [0; 1024];
+        let mut err_chunk = [0; 1024];
+        while stdout_open || stderr_open {
+            tokio::select! {
+                read=stdout.read(&mut out_chunk),if stdout_open=>{let read=read?;stdout_open=read!=0;out.extend_from_slice(&out_chunk[..read]);},
+                read=stderr.read(&mut err_chunk),if stderr_open=>{let read=read?;stderr_open=read!=0;err.extend_from_slice(&err_chunk[..read]);},
+            }
+            if out.len() > MAX_BYTES * 4 || err.len() > MAX_BYTES * 4 {
+                return Ok(false);
+            }
+        }
+        child.wait().await?;
+        Ok::<_, std::io::Error>(true)
+    };
+    let exited =
+        tokio::time::timeout(Duration::from_millis(MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS), run).await;
+    if !matches!(exited, Ok(Ok(true))) {
+        kill_tree(&mut child).await;
+    }
+    match exited {
+        Err(_) => Some(format!(
+            "diagnostic rerun timed out after {MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS}ms"
+        )),
+        Ok(Err(_)) => None,
+        Ok(Ok(_)) => {
+            let lines = meaningful_lines(&format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&err),
+                String::from_utf8_lossy(&out)
+            ));
+            if lines.is_empty() {
+                None
+            } else {
+                Some(bound(&lines))
+            }
+        }
+    }
+}
+/// Kills `child` and its descendants: behind a wrapper such as npx.cmd the server is a grandchild,
+/// out of the reach of `Child::kill` and `kill_on_drop`.
+async fn kill_tree(child: &mut Child) {
+    let Some(root) = child.id() else {
+        return;
+    };
+    let wait = Duration::from_millis(200);
+    // On Unix a killed root counts as alive until it is waited for, so both run together. The bound
+    // covers a root the reap refuses to kill.
+    let _ = tokio::join!(
+        crate::process_tree::reap_process_tree(root, wait, wait),
+        tokio::time::timeout(Duration::from_secs(1), child.wait()),
+    );
+}
 pub async fn diagnose_mcp_connect_failure(
     server: &str,
     config: &McpServerConfig,
@@ -135,74 +196,16 @@ pub async fn diagnose_mcp_connect_failure(
     )
     .stdin(Stdio::null())
     .spawn();
-    let root = spawned.as_ref().ok().and_then(tokio::process::Child::id);
-    let mut output = Box::pin(async move {
-        let mut child = spawned?;
-        let mut stdout = child.stdout.take().expect("piped diagnostic stdout");
-        let mut stderr = child.stderr.take().expect("piped diagnostic stderr");
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut stdout_open = true;
-        let mut stderr_open = true;
-        let mut out_chunk = [0; 1024];
-        let mut err_chunk = [0; 1024];
-        while stdout_open || stderr_open {
-            tokio::select! {
-                read=stdout.read(&mut out_chunk),if stdout_open=>{let read=read?;stdout_open=read!=0;out.extend_from_slice(&out_chunk[..read]);},
-                read=stderr.read(&mut err_chunk),if stderr_open=>{let read=read?;stderr_open=read!=0;err.extend_from_slice(&err_chunk[..read]);},
-            }
-            if out.len() > MAX_BYTES * 4 || err.len() > MAX_BYTES * 4 {
-                child.kill().await?;
-                break;
-            }
-        }
-        let (stdout, stderr) = (out, err);
-        child.wait().await?;
-        Ok::<_, std::io::Error>((stdout, stderr))
-    });
-    let diagnostic = match tokio::time::timeout(
-        Duration::from_millis(MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS),
-        &mut output,
-    )
-    .await
-    {
-        Err(_) => {
-            // The server is a grandchild behind a wrapper such as npx.cmd, out of kill_on_drop's reach.
-            if let Some(root) = root {
-                let wait = Duration::from_millis(200);
-                tokio::select! {
-                    () = crate::process_tree::reap_process_tree(root, wait, wait) => {}
-                    // Polled so that the killed root is waited for; only the reap ends the select.
-                    () = async {
-                        let _ = output.await;
-                        std::future::pending::<()>().await;
-                    } => {}
-                }
-            }
-            Some(format!(
-                "diagnostic rerun timed out after {MCP_STDIO_DIAGNOSTIC_TIMEOUT_MS}ms"
-            ))
-        }
-        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+    let diagnostic = match spawned {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let cwd = config.cwd.clone().unwrap_or_else(|| {
                 std::env::current_dir()
                     .map_or_else(|_| String::new(), |path| path.display().to_string())
             });
             Some(meaningful_lines(&format!("command not found: {command}\ncwd: {cwd}\nPATH: {}\nInstall the command, add it to PATH, or configure an absolute command path in mcp.json.",merged.get("PATH").map_or_else(Default::default,|path|path.to_string_lossy()))).join("\n"))
         }
-        Ok(Err(_)) => None,
-        Ok(Ok((stdout, stderr))) => {
-            let lines = meaningful_lines(&format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&stderr),
-                String::from_utf8_lossy(&stdout)
-            ));
-            if lines.is_empty() {
-                None
-            } else {
-                Some(bound(&lines))
-            }
-        }
+        Err(_) => None,
+        Ok(child) => diagnostic_output(child).await,
     };
     connect_error(server, cause, diagnostic)
 }
