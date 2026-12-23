@@ -50,8 +50,8 @@ pub fn settle_parent(store: &MemoryStore, now: SystemTime) -> Result<ParentState
     let entries = if store.line_ending_changes()?.is_empty() {
         entries
     } else {
-        let _guard = store.writer_lock("memory-line-endings")?;
-        store.restore_line_endings()?;
+        // Taking the lock undoes them.
+        drop(store.writer_lock("memory-line-endings")?);
         store.status_in(repo, &[])?
     };
     if entries.is_empty() {

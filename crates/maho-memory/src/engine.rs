@@ -555,6 +555,24 @@ fn prepared_repos() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Vec<u8>>
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// A file on disk that differs from `HEAD` only by line endings.
+pub(crate) struct LineEndingChange {
+    target: PathBuf,
+    found: String,
+    committed: String,
+}
+
+impl LineEndingChange {
+    /// Write the committed text back, unless the file was edited since it was found.
+    fn undo(&self) {
+        if std::fs::read_to_string(&self.target).is_ok_and(|text| text == self.found)
+            && let Err(error) = write_atomic(&self.target, self.committed.as_bytes())
+        {
+            warn(&format!("memory line endings: {error}"));
+        }
+    }
+}
+
 /// One identity's store: `repo/` plus its `runtime/` directories.
 #[derive(Clone, Debug)]
 pub struct MemoryStore {
@@ -671,16 +689,23 @@ impl MemoryStore {
                 self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
             }
         }
-        // Also for a git the owner or an agent runs here by hand.
+        // For a git the owner or an agent runs here by hand; mhc's own git carries both settings, so
+        // a store that cannot be pinned now opens all the same and the next open tries again.
+        let mut pinned = true;
         for (key, value) in [("core.autocrlf", "false"), ("core.eol", "lf")] {
             let set = self
                 .git_in(&self.paths.repo, &["config", "--local", "--get", key])
                 .is_ok_and(|output| output.success && output.text().trim() == value);
-            if !set {
-                self.git_ok(&self.paths.repo, &["config", "--local", key, value])?;
+            if !set
+                && let Err(error) =
+                    self.git_ok(&self.paths.repo, &["config", "--local", key, value])
+            {
+                warn(&format!("memory: {key} is not pinned: {error}"));
+                pinned = false;
             }
         }
-        if let Ok(bytes) = std::fs::read(&config) {
+        if pinned
+            && let Ok(bytes) = std::fs::read(&config) {
             prepared_repos().insert(self.paths.repo.clone(), bytes);
         }
         Ok(())
@@ -795,8 +820,8 @@ impl MemoryStore {
         ))
     }
 
-    /// The files that differ from `HEAD` only by line endings, with their committed text.
-    pub(crate) fn line_ending_changes(&self) -> Result<Vec<(PathBuf, String)>, String> {
+    /// The files that differ from `HEAD` only by line endings.
+    pub(crate) fn line_ending_changes(&self) -> Result<Vec<LineEndingChange>, String> {
         let mut changes = Vec::new();
         for file in self.committed_files()? {
             let Some(committed) = file.content else {
@@ -807,20 +832,28 @@ impl MemoryStore {
                 continue;
             };
             if text != committed && text.replace("\r\n", "\n") == committed.replace("\r\n", "\n") {
-                changes.push((target, committed));
+                changes.push(LineEndingChange {
+                    target,
+                    found: text,
+                    committed,
+                });
             }
         }
         Ok(changes)
     }
 
     /// Give files that differ from `HEAD` only by line endings their committed text back: a git
-    /// with `core.autocrlf=true` checked them out, nobody edited them. The caller holds the writer
-    /// lock.
-    pub(crate) fn restore_line_endings(&self) -> Result<(), String> {
-        for (target, committed) in self.line_ending_changes()? {
-            write_atomic(&target, committed.as_bytes())?;
+    /// with `core.autocrlf=true` checked them out, nobody edited them. A file that cannot be
+    /// restored stays as it is and holds nothing else back.
+    fn restore_line_endings(&self) {
+        match self.line_ending_changes() {
+            Ok(changes) => {
+                for change in changes {
+                    change.undo();
+                }
+            }
+            Err(error) => warn(&format!("memory line endings: {error}")),
         }
-        Ok(())
     }
 
     /// Put `paths` back in the index as `HEAD` has them. The caller holds the writer lock.
@@ -959,13 +992,17 @@ impl MemoryStore {
         out
     }
 
-    /// Take the writer lock, waiting up to 5 s for a live holder (§3.3).
+    /// Take the writer lock, waiting up to 5 s for a live holder (§3.3), and undo converted line
+    /// endings: every writer then reads and commits the committed text, so its commit holds its
+    /// own change only.
     pub fn writer_lock(&self, purpose: &str) -> Result<WriterGuard, String> {
-        acquire_lock(
+        let guard = acquire_lock(
             &crate::locks::memory_writer_lock_path(&self.paths.locks),
             purpose,
             WRITER_LOCK_WAIT,
-        )
+        )?;
+        self.restore_line_endings();
+        Ok(guard)
     }
 
     fn push_state_path(&self) -> PathBuf {
@@ -1738,6 +1775,96 @@ mod tests {
             )
             .expect("user.name");
         assert_eq!(name.trim(), "mhc memory");
+    }
+
+    const HUMAN: &str = "system/human.md";
+
+    /// A store whose files on disk got CRLF from another git, and the committed text of [`HUMAN`].
+    fn converted_store(dir: &Path) -> (MemoryStore, String) {
+        let store = MemoryStore::new(dir, "proj-12345678");
+        store.open().expect("open");
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("notes");
+        std::fs::write(
+            store.paths.repo.join("notes/a.md"),
+            "---\ndescription: a\n---\nbody\n",
+        )
+        .expect("note");
+        store
+            .commit_paths(&["notes/a.md".to_owned()], "a")
+            .expect("commit");
+        for path in ["notes/a.md", HUMAN] {
+            let committed = store.committed_text(path).expect("committed");
+            std::fs::write(
+                store.paths.repo.join(path),
+                committed.replace('\n', "\r\n"),
+            )
+            .expect("write");
+        }
+        let committed = store.committed_text(HUMAN).expect("committed");
+        (store, committed)
+    }
+
+    fn on_disk(store: &MemoryStore, path: &str) -> String {
+        std::fs::read_to_string(store.paths.repo.join(path)).expect("read")
+    }
+
+    #[test]
+    fn an_edit_saved_while_line_endings_are_restored_stays() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, committed) = converted_store(dir.path());
+        let changes = store.line_ending_changes().expect("changes");
+        assert_eq!(changes.len(), 2);
+        std::fs::write(store.paths.repo.join("notes/a.md"), "edited\r\n").expect("edit");
+
+        changes.iter().for_each(LineEndingChange::undo);
+
+        assert_eq!(on_disk(&store, "notes/a.md"), "edited\r\n");
+        assert_eq!(on_disk(&store, HUMAN), committed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_line_endings_cannot_be_restored_holds_nothing_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("dir");
+        let (store, committed) = converted_store(dir.path());
+        let notes = store.paths.repo.join("notes");
+        let mode = |bits| {
+            std::fs::set_permissions(&notes, std::fs::Permissions::from_mode(bits)).expect("mode");
+        };
+        mode(0o555);
+
+        let locked = store.writer_lock("test");
+
+        mode(0o755);
+        assert!(locked.is_ok());
+        assert!(on_disk(&store, "notes/a.md").contains("\r\n"));
+        assert_eq!(on_disk(&store, HUMAN), committed);
+    }
+
+    #[test]
+    fn a_store_whose_config_is_locked_opens_and_is_pinned_later() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = MemoryStore::new(dir.path(), "proj-12345678");
+        store.open().expect("open");
+        git(
+            &store.paths.repo,
+            &["config", "--local", "core.autocrlf", "true"],
+        );
+        let lock = store.paths.repo.join(".git/config.lock");
+        std::fs::write(&lock, "").expect("lock");
+        assert_eq!(store.open(), Ok(false));
+
+        std::fs::remove_file(&lock).expect("unlock");
+        store.open().expect("reopen");
+
+        let set = store
+            .git_ok(
+                &store.paths.repo,
+                &["config", "--local", "--get", "core.autocrlf"],
+            )
+            .expect("core.autocrlf");
+        assert_eq!(set.trim(), "false");
     }
 
     #[test]

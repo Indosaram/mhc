@@ -334,8 +334,8 @@ knows to `merged`): their `.sync-conflict-` copies are removed, or overwritten w
 kept beside the file. A copy the owner has written in stays.
 A row counts as synced only when `HEAD` holds it. A path that cannot be written refuses its own rows
 and the others land. mhc runs git with `core.autocrlf=false` and `core.eol=lf` and pins both in the
-repository; a file that differs from `HEAD` only by line endings is no edit, and every export and
-apply gives it its committed bytes back first.
+repository; a file that differs from `HEAD` only by line endings is no edit, and taking the
+writer lock (§3.3) gives it its committed bytes back, unless it was edited meanwhile.
 A replay is harmless, since the store then holds the row and not its parent. Other rows whose
 `origin_machine` is this machine are skipped. When a row's text is written, a copy of the same text
 kept beside the file is removed. A peer hlc more than 5 minutes ahead of this machine's

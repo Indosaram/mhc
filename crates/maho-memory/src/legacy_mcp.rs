@@ -306,6 +306,8 @@ impl LegacyServer {
                 return Err(format!("{command} does not take: {}", unknown.join(", ")));
             }
         }
+        // Before the read: a write between the two would be lost.
+        let writer = store.writer_lock("memory-write-files")?;
         let repo = &store.paths.repo;
         let path_of = |key: &str| required(args, key).map(|raw| relative(repo, raw));
         let changes: Vec<(String, Option<String>)> = match command {
@@ -372,7 +374,8 @@ impl LegacyServer {
                 vec![(path, Some(format!("---\n{header}\n---\n{body}")))]
             }
         };
-        let outcome = write_files(store, &changes, Some(reason))?;
+        let outcome = write_files(store, &writer, &changes, Some(reason))?;
+        drop(writer);
         self.published(store);
         Ok(changed(&outcome))
     }
@@ -515,6 +518,32 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(names, TOOL_NAMES);
+    }
+
+    #[test]
+    fn a_replacement_in_a_converted_file_commits_its_own_line_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (server, store) = server(dir.path());
+        let path = "system/human.md";
+        let committed = store.committed_text(path).expect("seed");
+        let last = committed.lines().last().expect("line");
+        std::fs::write(
+            store.paths.repo.join(path),
+            committed.replace('\n', "\r\n"),
+        )
+        .expect("write");
+
+        let result = call(
+            &server,
+            "memory",
+            json!({"command": "str_replace", "reason": "r", "file_path": path, "old_string": last, "new_string": "Works at night."}),
+        );
+
+        assert!(result.get("isError").is_none(), "{result}");
+        let changed = store
+            .git_ok(&store.paths.repo, &["diff", "--numstat", "HEAD~1", "HEAD"])
+            .expect("diff");
+        assert_eq!(changed.trim(), format!("1\t1\t{path}"));
     }
 
     #[test]

@@ -1248,10 +1248,6 @@ struct Journal {
 /// file then counts as an uncommitted edit, which nothing overwrites or exports.
 fn recover(store: &MemoryStore) -> Result<Vec<String>, String> {
     let path = journal_path(store);
-    // Every comparison below and in the callers may then compare bytes.
-    if let Err(error) = store.restore_line_endings() {
-        crate::engine::warn(&format!("memory sync: line endings: {error}"));
-    }
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(Vec::new());
     };
