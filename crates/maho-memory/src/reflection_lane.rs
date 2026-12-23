@@ -181,6 +181,8 @@ impl ProcessChild {
             }
             None => Command::new(&self.executable),
         };
+        // The child works in its worktree, not in the repository mhc was started for.
+        maho_support::clear_repository_env(&mut command);
         command.args(permissions.args()).args(&launch.args);
         if launch.without_repository_credentials {
             for name in repository_credentials(std::env::vars_os().map(|(name, _)| name)) {
@@ -2051,14 +2053,27 @@ mod tests {
     }
 
     /// omo #16172: a child launched without repository credentials has every credential name
-    /// removed from its environment, inherited or not; any other launch inherits the environment.
+    /// removed from its environment, inherited or not; any other launch inherits them. No launch
+    /// inherits the repository mhc was started for.
     #[test]
     fn a_child_without_repository_credentials_has_them_removed_from_its_environment() {
         let child = ProcessChild {
             executable: PathBuf::from("/bin/mhc"),
             permissions: ChildPermissions::default(),
         };
-        assert!(removed_env(&child.command(&launch_with(None))).is_empty());
+        let removed = removed_env(&child.command(&launch_with(None)));
+        for name in ["GIT_DIR", "GIT_INDEX_FILE"] {
+            assert!(
+                removed.iter().any(|removed| removed == name),
+                "{name}: {removed:?}"
+            );
+        }
+        assert!(
+            !removed
+                .iter()
+                .any(|removed| REPOSITORY_CREDENTIAL_NAMES.contains(&removed.as_str())),
+            "{removed:?}"
+        );
         let launch = ChildLaunch {
             without_repository_credentials: true,
             ..launch_with(None)

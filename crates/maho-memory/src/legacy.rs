@@ -868,11 +868,17 @@ struct Revision {
     text: Option<String>,
 }
 
+/// Git in `dir`, whatever repository this process was started for.
+fn git_at(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    maho_support::clear_repository_env(&mut command);
+    command.arg("-C").arg(dir);
+    command
+}
+
 /// Whether the directory is inside a git work tree, and its top level.
 fn git_toplevel(dir: &Path) -> Result<PathBuf, String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = git_at(dir)
         .arg("rev-parse")
         .arg("--show-toplevel")
         .output()
@@ -919,9 +925,7 @@ fn file_history(path: &Path) -> Result<FileHistory, String> {
         return Ok(FileHistory::default());
     };
     let rel = rel.to_string_lossy().replace('\\', "/");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&top)
+    let out = git_at(&top)
         .arg("log")
         .arg("--reverse")
         .arg(crate::git_log::LOG_FORMAT)
@@ -1014,14 +1018,7 @@ fn single_blob_history(top: &Path, rel: &str, commits: &[crate::git_log::Commit]
             committed_at_millis: when.timestamp_millis(),
             text: None,
         });
-        let Ok(size) = Command::new("git")
-            .arg("-C")
-            .arg(top)
-            .arg("cat-file")
-            .arg("-s")
-            .arg(&spec)
-            .output()
-        else {
+        let Ok(size) = git_at(top).arg("cat-file").arg("-s").arg(&spec).output() else {
             continue;
         };
         let Ok(size) = String::from_utf8_lossy(&size.stdout).trim().parse::<u64>() else {
@@ -1031,13 +1028,7 @@ fn single_blob_history(top: &Path, rel: &str, commits: &[crate::git_log::Commit]
             history.oversized += 1;
             continue;
         }
-        let Ok(blob) = Command::new("git")
-            .arg("-C")
-            .arg(top)
-            .arg("show")
-            .arg(&spec)
-            .output()
-        else {
+        let Ok(blob) = git_at(top).arg("show").arg(&spec).output() else {
             continue;
         };
         if !blob.status.success() {
@@ -1115,9 +1106,7 @@ fn git_batch(top: &Path, mode: &str, specs: &[String]) -> Result<Vec<u8>, String
         input.push_str(spec);
         input.push('\n');
     }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(top)
+    let mut child = git_at(top)
         .arg("cat-file")
         .arg(mode)
         .stdin(Stdio::piped())
@@ -1784,6 +1773,75 @@ mod tests {
             first.get("valid_until").and_then(Value::as_str).is_some(),
             "an earlier revision is closed by its successor: {first}"
         );
+    }
+
+    /// Reads the history in a child process that inherits `GIT_DIR` of an unrelated repository.
+    #[test]
+    fn history_comes_from_the_files_own_repository() {
+        const REPO: &str = "MHC_TEST_LEGACY_REPO";
+        if let Some(repo) = std::env::var_os(REPO) {
+            let repo = PathBuf::from(repo);
+            let texts = |history: FileHistory| -> Vec<Option<String>> {
+                history
+                    .revisions
+                    .into_iter()
+                    .map(|revision| revision.text)
+                    .collect()
+            };
+            let wanted = [Some("first\n".to_owned()), Some("second\n".to_owned())];
+            let batched = file_history(&repo.join("a.md")).expect("history");
+            let commits: Vec<_> = batched
+                .revisions
+                .iter()
+                .map(|revision| revision.sha.clone())
+                .collect();
+            assert_eq!(texts(batched), wanted);
+            let log = git_at(&repo)
+                .args(["log", "--reverse", crate::git_log::LOG_FORMAT])
+                .output()
+                .expect("log");
+            let log = crate::git_log::parse_log(&String::from_utf8_lossy(&log.stdout));
+            assert_eq!(
+                log.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
+                commits.iter().collect::<Vec<_>>()
+            );
+            assert_eq!(texts(single_blob_history(&repo, "a.md", &log)), wanted);
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("dir");
+        let run = |repo: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "core.autocrlf=false"])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        let own = dir.path().join("own");
+        write(&own, "a.md", "first\n");
+        run(&own, &["init", "-q"]);
+        run(&own, &["add", "."]);
+        run(&own, &["commit", "-q", "-m", "first"]);
+        write(&own, "a.md", "second\n");
+        run(&own, &["commit", "-q", "-a", "-m", "second"]);
+        let decoy = dir.path().join("decoy");
+        std::fs::create_dir(&decoy).expect("decoy");
+        run(&decoy, &["init", "-q"]);
+
+        let child = std::process::Command::new(std::env::current_exe().expect("test program"))
+            .args([
+                "--exact",
+                "legacy::tests::history_comes_from_the_files_own_repository",
+                "--nocapture",
+            ])
+            .env(REPO, &own)
+            .env("GIT_DIR", decoy.join(".git"))
+            .output()
+            .expect("child");
+        assert!(child.status.success(), "{child:?}");
     }
 
     #[test]
