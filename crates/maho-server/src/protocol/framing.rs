@@ -13,6 +13,16 @@ enum State {
     Failed,
 }
 
+#[cfg(not(kani))]
+fn oversize_error_message(length: u32, max_frame_length: u32) -> String {
+    format!("Frame length {length} exceeds configured limit of {max_frame_length}")
+}
+
+#[cfg(kani)]
+fn oversize_error_message(_length: u32, _max_frame_length: u32) -> String {
+    String::from("Frame length exceeds configured limit")
+}
+
 pub fn encode_frame(payload: &[u8]) -> Result<Vec<u8>, FrameError> {
     let length = u32::try_from(payload.len())
         .map_err(|_| FrameError("Frame payload exceeds the unsigned 32-bit length limit".into()))?;
@@ -81,10 +91,7 @@ impl FrameDecoder {
                 self.header_length = 0;
                 let length = u32::from_be_bytes(self.header);
                 if length > self.max_frame_length {
-                    return Err(self.fail(format!(
-                        "Frame length {length} exceeds configured limit of {}",
-                        self.max_frame_length
-                    )));
+                    return Err(self.fail(oversize_error_message(length, self.max_frame_length)));
                 }
                 if length == 0 {
                     frames.push(Vec::new());
@@ -116,5 +123,93 @@ impl FrameDecoder {
         }
         self.state = State::Ended;
         Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{FrameDecoder, State, encode_frame};
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_frame_roundtrip_fixed_2() {
+        let payload: [u8; 2] = kani::any();
+
+        let encoded = match encode_frame(&payload) {
+            Ok(frame) => frame,
+            Err(_) => panic!("2-byte payload must encode"),
+        };
+        assert_eq!(encoded.len(), 6);
+        assert_eq!(
+            u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]),
+            2
+        );
+
+        let mut decoder = FrameDecoder::new(4);
+        let frames = match decoder.push(&encoded) {
+            Ok(f) => f,
+            Err(_) => panic!("valid 2-byte frame must decode"),
+        };
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].as_slice(), &payload);
+        assert!(decoder.end().is_ok());
+        assert_eq!(decoder.state, State::Ended);
+        assert!(decoder.push(&[]).is_err());
+        assert!(decoder.end().is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_frame_zero_length_emits_empty() {
+        let max_len: u32 = kani::any();
+        let mut decoder = FrameDecoder::new(max_len);
+        let frames = match decoder.push(&[0, 0, 0, 0]) {
+            Ok(f) => f,
+            Err(_) => panic!("zero-length frame must succeed for any max_frame_length"),
+        };
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].is_empty());
+        assert_eq!(decoder.state, State::Open);
+        assert_eq!(decoder.header_length, 0);
+        assert!(decoder.expected.is_none());
+        assert!(decoder.end().is_ok());
+        assert_eq!(decoder.state, State::Ended);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn proof_frame_truncated_header_fails_closed() {
+        let byte: u8 = kani::any();
+        let mut decoder = FrameDecoder::new(16);
+        let frames = match decoder.push(&[byte]) {
+            Ok(f) => f,
+            Err(_) => panic!("1-byte partial header must not fail during push"),
+        };
+        assert!(frames.is_empty());
+        assert_eq!(decoder.header_length, 1);
+        assert!(decoder.end().is_err());
+        assert_eq!(decoder.state, State::Failed);
+        assert!(decoder.push(&[]).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn proof_frame_oversize_fails_closed() {
+        let declared: u32 = 5;
+        let max_len: u32 = kani::any();
+        kani::assume(max_len < declared);
+
+        let mut decoder = FrameDecoder::new(max_len);
+        let header = declared.to_be_bytes();
+        assert!(decoder.push(&header).is_err());
+        assert_eq!(decoder.state, State::Failed);
+        assert_eq!(decoder.header_length, 0);
+        assert!(decoder.expected.is_none());
+        assert!(decoder.payload.is_empty());
+        // State::Failed is absorbing.
+        assert!(decoder.push(&[]).is_err());
+        assert_eq!(decoder.state, State::Failed);
+        assert!(decoder.end().is_err());
+        assert_eq!(decoder.state, State::Failed);
     }
 }

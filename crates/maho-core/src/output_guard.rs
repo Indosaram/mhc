@@ -240,6 +240,11 @@ pub fn take_over_stderr(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(previous_hook);
     std::panic::set_hook(Box::new(|info| {
+        // This hook replaces the process hook while the TUI owns the terminal, so it keeps the
+        // stale-ctx containment that hook carried.
+        if crate::stale_extension_containment::contain_stale_extension_panic(info) {
+            return;
+        }
         let text = describe_panic(info);
         let reentrant = IN_GUARDED_PANIC_HOOK.with(|active| active.replace(true));
         if reentrant {

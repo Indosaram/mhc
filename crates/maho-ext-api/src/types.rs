@@ -1932,6 +1932,10 @@ pub trait ExtensionContextActions: Send + Sync {
         None
     }
     fn abort(&self, source: Option<AbortSource>);
+    /// A stream rule stops the running turn: a system abort whose message names the rule as its owner.
+    fn interrupt_for_stream_rule(&self, _rule: &str) {
+        self.abort(Some(AbortSource::System));
+    }
     fn has_pending_messages(&self) -> bool;
     /// Person input releases holds; extension-originated messages do not.
     fn has_queued_person_input(&self) -> bool {
@@ -2784,6 +2788,12 @@ impl ExtensionContext {
     }
     pub fn abort(&self, source: Option<AbortSource>) -> Result<(), ExtensionFailure> {
         self.actions()?.abort(source);
+        Ok(())
+    }
+    /// Stops the running turn on behalf of the stream rule `rule`; continue it with
+    /// [`ExtensionApi::continue_interrupted_turn`].
+    pub fn interrupt_for_stream_rule(&self, rule: &str) -> Result<(), ExtensionFailure> {
+        self.actions()?.interrupt_for_stream_rule(rule);
         Ok(())
     }
     pub fn has_queued_person_input(&self) -> Result<bool, ExtensionFailure> {
@@ -4607,6 +4617,17 @@ pub trait ExtensionActions: Send + Sync {
         message: CustomMessage,
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure>;
+    /// Starts the turn that carries on the one a stream rule interrupted. It is that turn's own
+    /// continuation, not an outside update, so a hold the turn already ran under does not keep it.
+    fn continue_interrupted_turn(&self, message: CustomMessage) -> Result<(), ExtensionFailure> {
+        self.send_message(
+            message,
+            SendMessageOptions {
+                trigger_turn: true,
+                deliver_as: None,
+            },
+        )
+    }
     fn send_user_message(
         &self,
         content: UserMessageContent,
@@ -7449,6 +7470,13 @@ impl ExtensionApi {
         options: SendMessageOptions,
     ) -> Result<(), ExtensionFailure> {
         self.runtime.actions()?.send_message(message, options)
+    }
+    /// See [`ExtensionActions::continue_interrupted_turn`].
+    pub fn continue_interrupted_turn(
+        &self,
+        message: CustomMessage,
+    ) -> Result<(), ExtensionFailure> {
+        self.runtime.actions()?.continue_interrupted_turn(message)
     }
     pub fn send_message_with_receipt(
         &self,

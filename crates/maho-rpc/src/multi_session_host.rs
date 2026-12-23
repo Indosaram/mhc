@@ -6615,6 +6615,26 @@ done"#
         assert_eq!(reply["errorData"]["reason"], "host_draining");
     }
     #[tokio::test]
+    async fn an_empty_stdio_host_stays_until_its_peer_leaves() {
+        let env = HashMap::from([(RPC_HOST_EMPTY_EXIT_MS_ENV.to_owned(), "100".to_owned())]);
+        let (peer, input) = tokio::io::duplex(64);
+        let mut host = tokio::spawn(async move { run_stdio_host(idle_core(), input, &env).await });
+        // A host that may exit when empty, with twice the window, tells when the first one's is over.
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let policy = HostIdlePolicy {
+            idle_eviction_ms: f64::INFINITY,
+            empty_exit_ms: 200.,
+        };
+        assert!(idle_core().run_idle_policy(policy, || true, stopped).await);
+        assert!(!host.is_finished(), "the host left its connected peer");
+        drop(peer);
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut host)
+            .await
+            .expect("EOF ends the host")
+            .expect("joined")
+            .expect("clean end");
+    }
+    #[tokio::test]
     async fn the_idle_policy_reports_an_empty_host_once_its_window_elapses() {
         let core = idle_core();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
@@ -6796,7 +6816,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core).await
+                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
             }
             Some(_) => Err(std::io::Error::other(
                 "rpc host sockets are not supported on this platform yet",
@@ -6814,7 +6834,7 @@ async fn run_multi_session_host_inner(
                 {
                     eprintln!("senpi rpc host: readiness observer dropped");
                 }
-                run_stdio_host(core).await
+                run_stdio_host(core, tokio::io::stdin(), &std::env::vars().collect()).await
             }
             Some(path) => run_socket_host(core, path.to_owned(), signals, ready).await,
         }
@@ -6823,28 +6843,28 @@ async fn run_multi_session_host_inner(
 /// The stdio host on every platform: each inbound line becomes its own in-flight command, polled
 /// alongside stdin, so one session's streaming turn never holds back another session's commands,
 /// an abort, or `get_protocol_info`. Only the socket listener is platform-gated.
-async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
+async fn run_stdio_host(
+    core: std::sync::Arc<HostCore>,
+    mut input: impl tokio::io::AsyncRead + Unpin,
+    env: &HashMap<String, String>,
+) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt;
-    let mut input = tokio::io::stdin();
     let mut reader = crate::jsonl::JsonlLineReader::new(crate::jsonl::MAX_RPC_LINE_CHARACTERS)
         .map_err(std::io::Error::other)?;
     let mut chunk = [0u8; 8192];
     let mut commands = Vec::new();
-    // An empty host (no session ever opened, or all closed) must not stay resident forever: the
-    // idle policy evicts idle sessions and ends the host once the empty window elapses (senpi
-    // `runStdioHost`'s `onEmptyExit` + `startHostObservers`).
-    let env: HashMap<String, String> = std::env::vars().collect();
+    // The idle policy only evicts idle sessions here. senpi `runStdioHost` also ends an empty host
+    // (`onEmptyExit`), but its one peer is still connected and may open the next session; the peer
+    // leaving is EOF, which ends the host at once (docs/divergences.md UX-12).
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let observers = core.start_host_observers(stopped.clone());
     let idle_core = core.clone();
-    let policy = resolve_host_idle_policy(&env, None, None);
-    let mut empty_exit =
-        tokio::spawn(async move { idle_core.run_idle_policy(policy, || true, stopped).await });
-    let mut empty_exit_done = false;
+    let policy = resolve_host_idle_policy(env, None, None);
+    let eviction =
+        tokio::spawn(async move { idle_core.run_idle_policy(policy, || false, stopped).await });
     let result = loop {
         let count = tokio::select! {
             result=poll_host_commands(&mut commands),if !commands.is_empty()=>{if let Err(error)=result{break Err(std::io::Error::other(error));}continue;},
-            exit=&mut empty_exit,if !empty_exit_done=>{empty_exit_done=true;if matches!(exit,Ok(true)){break core.default_writer.flush().await.map_err(std::io::Error::other);}continue;},
             count=input.read(&mut chunk)=>count,
         };
         // A failed read loses the peer exactly as EOF does: its sessions end before the error returns.
@@ -6878,7 +6898,7 @@ async fn run_stdio_host(core: std::sync::Arc<HostCore>) -> std::io::Result<()> {
     };
     let _ = stop.send(true);
     observers.abort();
-    empty_exit.abort();
+    eviction.abort();
     result
 }
 /// Stdin reached EOF (or failed), so the peer is gone: every OPEN session is ended (each worker's

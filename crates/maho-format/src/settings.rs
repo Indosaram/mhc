@@ -126,3 +126,75 @@ pub fn language_of(path: &Path) -> String {
         _ => extension,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn mode_parse_and_mode_for_truth_table() {
+        assert_eq!(Mode::parse("off"), Some(Mode::Off));
+        assert_eq!(Mode::parse("best-effort"), Some(Mode::BestEffort));
+        assert_eq!(Mode::parse("required"), Some(Mode::Required));
+        assert_eq!(Mode::parse("OFF"), None);
+        assert_eq!(Mode::parse(""), None);
+
+        for mode in [Mode::Off, Mode::BestEffort, Mode::Required] {
+            let mut s = Settings {
+                mode,
+                ..Default::default()
+            };
+            assert_eq!(s.mode_for("rust"), mode);
+            s.languages.insert("rust".to_owned(), true);
+            assert_eq!(s.mode_for("rust"), mode);
+            s.languages.insert("rust".to_owned(), false);
+            assert_eq!(s.mode_for("rust"), Mode::Off);
+        }
+    }
+
+    #[test]
+    fn from_section_rejects_zero_and_invalid_values_to_defaults() {
+        assert_eq!(Settings::from_section(None), Settings::default());
+        for bad in [
+            json!(null),
+            json!({"mode": "invalid"}),
+            json!({"maxFileBytes": 0}),
+            json!({"max_file_bytes": -5}),
+            json!({"timeoutMs": 0}),
+            json!({"timeout_ms": "3000"}),
+            json!({"languages": {"rs": "yes"}}),
+        ] {
+            assert_eq!(
+                Settings::from_section(Some(&bad)),
+                Settings::default(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_section_accepts_camel_and_snake_case() {
+        let val = json!({
+            "mode": "required",
+            "maxFileBytes": 2048,
+            "timeout_ms": 500,
+            "languages": {"typescript": false, "rust": true}
+        });
+        let s = Settings::from_section(Some(&val));
+        assert_eq!(s.mode, Mode::Required);
+        assert_eq!(s.max_file_bytes, 2048);
+        assert_eq!(s.timeout, Duration::from_millis(500));
+        assert_eq!(s.mode_for("typescript"), Mode::Off);
+        assert_eq!(s.mode_for("rust"), Mode::Required);
+    }
+
+    #[test]
+    fn language_of_maps_known_extensions() {
+        assert_eq!(language_of(Path::new("a.ts")), "typescript");
+        assert_eq!(language_of(Path::new("a.tsx")), "typescript");
+        assert_eq!(language_of(Path::new("a.py")), "python");
+        assert_eq!(language_of(Path::new("a.rs")), "rs");
+        assert_eq!(language_of(Path::new("Makefile")), "");
+    }
+}

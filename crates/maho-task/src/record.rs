@@ -274,9 +274,14 @@ impl StateDir {
     pub fn save(&self, record: &TaskRecord) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.record_path(&record.id);
-        let temp = path.with_extension("json.tmp");
-        std::fs::write(&temp, serde_json::to_vec_pretty(record)?)?;
-        std::fs::rename(temp, path)
+        // One name per write: two processes can save the same task at once.
+        let temp = maho_support::atomic::unique_temp_path(&path);
+        let saved = std::fs::write(&temp, serde_json::to_vec_pretty(record)?)
+            .and_then(|()| std::fs::rename(&temp, &path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+        saved
     }
 
     pub fn load(&self, id: &str) -> Option<TaskRecord> {
@@ -654,6 +659,13 @@ mod tests {
         state.save(&record).expect("save");
         assert_eq!(state.load("A"), Some(record.clone()));
         assert_eq!(state.load_all().len(), 1);
+        // A save that fails keeps the stored record and leaves no temp file.
+        std::fs::create_dir(state.record_path("B")).expect("mkdir");
+        state
+            .save(&sample("B"))
+            .expect_err("a directory is in the way");
+        let names = std::fs::read_dir(dir.path().join("s")).expect("dir");
+        assert_eq!(names.count(), 2);
         assert!(!reconcile(&mut record, true));
         assert!(reconcile(&mut record, false));
         assert_eq!(record.status, TaskStatus::Interrupted);

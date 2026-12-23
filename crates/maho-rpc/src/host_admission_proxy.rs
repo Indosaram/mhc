@@ -128,7 +128,7 @@ pub async fn proxy_with_admission_with_proof<C, I>(
 
 #[cfg(windows)]
 pub(crate) async fn proxy_named_pipe(
-    client: tokio::net::windows::named_pipe::NamedPipeServer,
+    client: impl AsyncRead + AsyncWrite + Send + 'static,
     internal: Option<tokio::net::windows::named_pipe::NamedPipeClient>,
     admission: Arc<HostAdmission>,
 ) {

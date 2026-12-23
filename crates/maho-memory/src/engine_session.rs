@@ -1827,9 +1827,10 @@ pub async fn run_lane_command(
                 executable: executable.clone(),
                 permissions: permissions.clone(),
             }),
-            model: config
-                .text("/facts/model")
-                .or_else(|| crate::reflection_lane::child_model(&store, &config)),
+            models: config.text("/facts/model").map_or_else(
+                || crate::reflection_lane::child_models(&store, &config),
+                |model| vec![model],
+            ),
             work_dir: store.paths.facts.join(crate::random_ids::random_id()),
             cwd: cwd.to_path_buf(),
             memory_root: store.memory_root(),

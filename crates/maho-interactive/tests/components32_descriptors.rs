@@ -140,6 +140,9 @@ fn a_compaction_pause_renders_as_a_muted_status_not_an_error() {
             ),
         ]
     );
+    // So does a stream-rule interruption, whatever its text.
+    let interrupted = aborted_kinds(Some("stream_rule"));
+    assert_eq!(interrupted, paused);
     // Any other abort keeps its error line.
     let stopped = aborted_kinds(None);
     assert!(

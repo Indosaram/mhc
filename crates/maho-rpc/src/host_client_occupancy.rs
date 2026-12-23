@@ -16,6 +16,11 @@ use crate::host_observe_request::{
 };
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const MAX_CLASSIFIED_LINE_BYTES: usize = 64 * 1024;
 const NEWLINE: u8 = b'\n';
@@ -149,14 +154,150 @@ impl<K: Eq + Hash + Clone> ClientOccupancy<K> {
     }
 }
 
+/// What the public proxy last knew about its clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientCounts {
+    pub attached: usize,
+    pub unclassified: usize,
+    /// Rises when a client attaches or leaves unclassified: activity that a later count may no longer show.
+    pub arrivals: u64,
+}
+
+/// The public proxy's clients: every accepted connection takes a [`ClientSeat`], and each change is published.
+pub struct PublicClients {
+    occupancy: Mutex<ClientOccupancy<u64>>,
+    next: AtomicU64,
+    arrivals: Arc<AtomicU64>,
+    counts: tokio::sync::watch::Sender<ClientCounts>,
+}
+
+impl PublicClients {
+    pub fn new(
+        own_instance: Option<String>,
+    ) -> (Arc<Self>, tokio::sync::watch::Receiver<ClientCounts>) {
+        let (counts, receiver) = tokio::sync::watch::channel(ClientCounts::default());
+        let arrivals = Arc::new(AtomicU64::new(0));
+        let attached = arrivals.clone();
+        let occupancy = ClientOccupancy::new(
+            move || {
+                attached.fetch_add(1, Ordering::SeqCst);
+            },
+            own_instance,
+        );
+        let clients = Self {
+            occupancy: Mutex::new(occupancy),
+            next: AtomicU64::new(0),
+            arrivals,
+            counts,
+        };
+        (Arc::new(clients), receiver)
+    }
+
+    pub fn admit(self: &Arc<Self>) -> ClientSeat {
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        let mut occupancy = self.lock();
+        occupancy.admit(id);
+        self.publish(&occupancy);
+        drop(occupancy);
+        ClientSeat {
+            clients: self.clone(),
+            id,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ClientOccupancy<u64>> {
+        self.occupancy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Called with the lock held, so counts are published in the order they came about.
+    fn publish(&self, occupancy: &ClientOccupancy<u64>) {
+        let counts = ClientCounts {
+            attached: occupancy.attached_count(),
+            unclassified: occupancy.unclassified_count(),
+            arrivals: self.arrivals.load(Ordering::SeqCst),
+        };
+        self.counts.send_if_modified(|current| {
+            let changed = *current != counts;
+            *current = counts;
+            changed
+        });
+    }
+}
+
+/// One accepted public client, released on drop.
+pub struct ClientSeat {
+    clients: Arc<PublicClients>,
+    id: u64,
+}
+
+impl ClientSeat {
+    /// Classifies the client by what is read from `stream`; the seat lives as long as the stream.
+    pub fn observe<S>(self, stream: S) -> ObservedClient<S> {
+        ObservedClient { stream, seat: self }
+    }
+}
+
+impl Drop for ClientSeat {
+    fn drop(&mut self) {
+        let mut occupancy = self.clients.lock();
+        if occupancy.release(&self.id) {
+            self.clients.arrivals.fetch_add(1, Ordering::SeqCst);
+        }
+        self.clients.publish(&occupancy);
+    }
+}
+
+/// A client's stream whose reads feed its [`ClientSeat`].
+pub struct ObservedClient<S> {
+    stream: S,
+    seat: ClientSeat,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ObservedClient<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.stream).poll_read(cx, buf);
+        let read = &buf.filled()[before..];
+        if !read.is_empty() {
+            let mut occupancy = self.seat.clients.lock();
+            occupancy.data(&self.seat.id, read);
+            self.seat.clients.publish(&occupancy);
+        }
+        polled
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ObservedClient<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host_lifecycle::{IdleExitDecider, IdleExitDecision};
     use crate::host_observe_request::ORIGIN_HOST_INSTANCE_FIELD;
     use serde_json::{Value, json};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     const OWN: &str = "own-generation";
 

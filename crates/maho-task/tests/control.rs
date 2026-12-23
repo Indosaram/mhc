@@ -75,7 +75,9 @@ impl TaskRunner for FakeRunner {
                         permit.expect("semaphore open").forget();
                         finish()
                     }
-                    () = cancel.cancelled() => RunOutcome { cancelled: true, ..RunOutcome::default() },
+                    () = cancel.cancelled(), if !spec.prompt.contains("deaf") => {
+                        RunOutcome { cancelled: true, ..RunOutcome::default() }
+                    }
                 }
             } else {
                 finish()
@@ -552,6 +554,24 @@ async fn cancel_running_then_noop_cases() {
 
     let missing = control::cancel(&fx.manager, &caller("s1"), "Nope", None).await;
     assert_eq!(missing.kind, "not_found");
+}
+
+/// A run that does not stop within the settle time is reported as still running, not as cancelled.
+#[tokio::test(start_paused = true)]
+async fn cancel_of_a_run_that_does_not_stop_reports_its_real_status() {
+    let mut fx = Fixture::new(0);
+    let record = fx.start("Deaf", "hold, deaf", "s1");
+    fx.next_start().await;
+    let outcome = control::cancel(&fx.manager, &caller("s1"), &record.id, None).await;
+    assert_eq!(outcome.kind, "cancelling", "{outcome:?}");
+    assert_eq!(outcome.details["status"], json!("running"));
+    assert!(outcome.text.contains("still running"), "{}", outcome.text);
+    fx.runner.release();
+    fx.settle(&record.id).await;
+    assert_eq!(
+        fx.manager.get(&record.id).expect("record").status,
+        TaskStatus::Cancelled
+    );
 }
 
 /// Acceptance test 8: a queued task is cancelled before it ever starts.

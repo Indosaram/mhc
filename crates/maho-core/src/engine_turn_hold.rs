@@ -4,8 +4,8 @@
 //! entries `session-hold` (`{op: add|release}`), `session-notice` and `session-notices-consumed`
 //! (the latter two owned by `engine_turn_hold_notices`). Session entries are untyped JSON.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
@@ -150,14 +150,116 @@ pub static ENGINE_TURN_HOLD_HISTORY: crate::session_history_reduce::HistoryReduc
 
 /// A hold shared between a session and an in-flight release: every call locks only for its own duration, so
 /// the release flow can await between calls without keeping the hold locked.
-pub struct SharedEngineTurnHold(pub Arc<std::sync::Mutex<EngineTurnHold>>);
+pub struct SharedEngineTurnHold(pub Arc<HoldCell>);
+
+type HoldEffect = Box<dyn FnOnce() + Send>;
+
+/// What the hold reports to listeners, queued until its lock is released: a listener may read the hold back (the RPC
+/// host answers every pause and resume with a snapshot of the holds), which under the lock would deadlock.
+#[derive(Clone, Default)]
+pub struct HoldEffects(Arc<Mutex<HoldEffectQueue>>);
+
+#[derive(Default)]
+struct HoldEffectQueue {
+    pending: std::collections::VecDeque<HoldEffect>,
+    running: bool,
+}
+
+impl HoldEffects {
+    fn queue(&self) -> MutexGuard<'_, HoldEffectQueue> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn push(&self, effect: impl FnOnce() + Send + 'static) {
+        self.queue().pending.push_back(Box::new(effect));
+    }
+
+    /// Runs the queued effects in order. One caller at a time does; whatever is queued meanwhile, also by the effects
+    /// themselves, is left to it.
+    fn run(&self) {
+        struct Running<'a>(&'a HoldEffects);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.queue().running = false;
+            }
+        }
+        {
+            let mut queue = self.queue();
+            if queue.running || queue.pending.is_empty() {
+                return;
+            }
+            queue.running = true;
+        }
+        // Resets `running` when an effect panics.
+        let unwinding = Running(self);
+        loop {
+            let mut queue = self.queue();
+            let Some(effect) = queue.pending.pop_front() else {
+                // Together with the emptiness check, so nothing queued by another thread is stranded.
+                queue.running = false;
+                drop(queue);
+                std::mem::forget(unwinding);
+                return;
+            };
+            drop(queue);
+            effect();
+        }
+    }
+}
+
+/// The session's hold behind its lock; the effects of a locked section run once the lock is released.
+pub struct HoldCell {
+    hold: Mutex<EngineTurnHold>,
+    effects: HoldEffects,
+}
+
+impl HoldCell {
+    pub fn new(hold: EngineTurnHold, effects: HoldEffects) -> Self {
+        Self {
+            hold: Mutex::new(hold),
+            effects,
+        }
+    }
+
+    pub fn lock(&self) -> HoldGuard<'_> {
+        HoldGuard {
+            hold: self.hold.lock().unwrap_or_else(PoisonError::into_inner),
+            _effects: RunEffectsOnDrop(&self.effects),
+        }
+    }
+}
+
+/// Fields drop in order: first the lock is released, then the effects run.
+pub struct HoldGuard<'a> {
+    hold: MutexGuard<'a, EngineTurnHold>,
+    _effects: RunEffectsOnDrop<'a>,
+}
+
+struct RunEffectsOnDrop<'a>(&'a HoldEffects);
+
+impl Drop for RunEffectsOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.run();
+    }
+}
+
+impl std::ops::Deref for HoldGuard<'_> {
+    type Target = EngineTurnHold;
+
+    fn deref(&self) -> &EngineTurnHold {
+        &self.hold
+    }
+}
+
+impl std::ops::DerefMut for HoldGuard<'_> {
+    fn deref_mut(&mut self) -> &mut EngineTurnHold {
+        &mut self.hold
+    }
+}
 
 impl SharedEngineTurnHold {
     fn with<T>(&self, run: impl FnOnce(&mut EngineTurnHold) -> T) -> T {
-        run(&mut self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        run(&mut self.0.lock())
     }
 }
 
@@ -471,6 +573,24 @@ impl EngineTurnHold {
         self.is_held()
             || (!self.attended && self.release_barrier)
             || (source == "goal" && self.goal_deferred)
+    }
+
+    /// The keys of the holds that pause this session itself: no run fence, no parent's hold.
+    pub fn own_hold_keys(&self) -> BTreeSet<String> {
+        self.records
+            .iter()
+            .filter(|(_, hold)| !matches!(hold.kind, HoldKind::RunFence | HoldKind::InheritedHold))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether nothing but the holds in `keys` keeps a wake back.
+    pub fn held_only_by(&self, keys: &BTreeSet<String>) -> bool {
+        (self.attended || !self.release_barrier)
+            && self
+                .records
+                .iter()
+                .all(|(key, hold)| hold.kind == HoldKind::RunFence || keys.contains(key))
     }
 
     pub fn note(&mut self, source: &str, message: Option<Value>) {

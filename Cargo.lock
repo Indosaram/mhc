@@ -4377,6 +4377,7 @@ version = "0.0.0"
 dependencies = [
  "dirs",
  "globset",
+ "maho-agent",
  "maho-ai",
  "maho-core",
  "maho-ext-api",
@@ -5032,6 +5033,7 @@ dependencies = [
  "maho-lsp",
  "maho-model-select",
  "maho-skills",
+ "maho-support",
  "maho-tui",
  "nix 0.28.0",
  "serde",

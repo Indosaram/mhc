@@ -14,8 +14,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// A claim marker older than this is stale and may be replaced.
 pub const STALE_CLAIM: Duration = Duration::from_secs(5 * 60);
-/// A directory lock older than this is left over by a process that died while holding it.
-const STALE_LOCK: Duration = Duration::from_secs(30);
 /// How long a change waits for the directory lock.
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Longest subject or owner shown in text output.
@@ -227,29 +225,26 @@ fn create_exclusive(path: &Path, contents: &str) -> std::io::Result<bool> {
     }
 }
 
-/// The exclusive directory lock, released on drop.
+/// The exclusive directory lock, released on drop. It is the operating system's lock on `.lock`, so
+/// it also ends with the process that held it and the file itself is never removed: a lock judged
+/// stale by its age could be taken from a slow holder, or from whoever had just replaced it.
 struct DirLock {
-    path: PathBuf,
+    _file: fs::File,
 }
 
 impl DirLock {
     fn acquire(dir: &Path) -> std::io::Result<Self> {
-        let path = dir.join(".lock");
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(".lock"))?;
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
-            match create_exclusive(&path, &std::process::id().to_string()) {
-                Ok(true) => return Ok(Self { path }),
-                Ok(false) => {}
-                // On Windows a lock file the previous holder just removed stays "delete pending"
-                // until its last handle closes, and creating it again in that window fails with
-                // PermissionDenied: the lock is still being released, so wait like for a held one.
-                Err(error)
-                    if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {}
-                Err(error) => return Err(error),
-            }
-            if older_than(&path, STALE_LOCK) {
-                let _ = fs::remove_file(&path);
-                continue;
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(error)) => return Err(error),
             }
             if Instant::now() >= deadline {
                 return Err(std::io::Error::new(
@@ -259,12 +254,6 @@ impl DirLock {
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-    }
-}
-
-impl Drop for DirLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -622,6 +611,23 @@ mod tests {
 
     fn status(list: &Tasklist, id: u64, to: ItemStatus, caller: &str) -> Result<Item, Refusal> {
         list.update(id, to, caller).expect("storage")
+    }
+
+    #[test]
+    fn a_held_lock_is_never_taken_however_old_and_a_leftover_file_does_not_block() {
+        let (_dir, list) = list();
+        list.ensure_dir().expect("dir");
+        let path = list.dir().join(".lock");
+        fs::write(&path, "1").expect("left by an earlier version");
+        let held = DirLock::acquire(list.dir()).expect("a leftover is not a holder");
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open");
+        file.set_modified(SystemTime::UNIX_EPOCH).expect("age");
+        assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+        drop(held);
+        file.try_lock().expect("free once dropped");
     }
 
     /// Acceptance test 10.

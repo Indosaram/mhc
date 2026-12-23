@@ -122,7 +122,9 @@ pub fn agreement_limits(config: &EngineConfig) -> Option<crate::agreements::Agen
 /// `--append-system-prompt`, the transcript through a prompt file, and stdout is the reply.
 pub struct ProcessModel {
     pub child: std::sync::Arc<dyn crate::reflection_lane::ReflectionChild>,
-    pub model: Option<String>,
+    /// The models to try in order; one its provider refuses for now gives way to the next. Empty
+    /// leaves the child its own default.
+    pub models: Vec<String>,
     pub work_dir: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
     /// The memory root, which stays read-only for the child outside `work_dir`.
@@ -152,10 +154,6 @@ impl ProcessModel {
             "--no-context-files".to_owned(),
             "--no-skills".to_owned(),
         ];
-        if let Some(model) = &self.model {
-            args.push("--model".to_owned());
-            args.push(model.clone());
-        }
         args.push("--append-system-prompt".to_owned());
         args.push(instructions.to_string_lossy().into_owned());
         args.push("--".to_owned());
@@ -199,31 +197,50 @@ impl TextModel for ProcessModel {
     fn complete(&self, system: String, user: String) -> ModelFuture {
         let prepared = self.launch(&system, &user);
         let child = std::sync::Arc::clone(&self.child);
+        let mut models = self.models.clone().into_iter();
         Box::pin(async move {
-            let launch = prepared?;
-            let output = launch.output.clone();
-            let log = launch.log.clone();
-            let exit = tokio::task::spawn_blocking(move || child.run(&launch))
-                .await
-                .map_err(|error| error.to_string())?;
-            match exit {
-                crate::reflection_lane::ChildExit::Exited { success: true } => {
-                    std::fs::read_to_string(output).map_err(|error| error.to_string())
+            let prepared = prepared?;
+            let mut model = models.next();
+            loop {
+                let mut launch = prepared.clone();
+                if let Some(model) = &model {
+                    launch
+                        .args
+                        .splice(0..0, ["--model".to_owned(), model.clone()]);
                 }
-                crate::reflection_lane::ChildExit::Exited { success: false } => {
-                    let cause = std::fs::read_to_string(&log).unwrap_or_default();
-                    match cause.lines().rev().find(|line| !line.trim().is_empty()) {
-                        Some(line) => Err(format!(
-                            "the extraction child exited with an error: {}",
-                            line.trim()
-                        )),
-                        None => Err("the extraction child exited with an error".to_owned()),
+                let child = std::sync::Arc::clone(&child);
+                let exit = tokio::task::spawn_blocking(move || child.run(&launch))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let cause = match exit {
+                    crate::reflection_lane::ChildExit::Exited { success: true } => {
+                        return std::fs::read_to_string(&prepared.output)
+                            .map_err(|error| error.to_string());
                     }
+                    crate::reflection_lane::ChildExit::Exited { success: false } => {
+                        crate::reflection_lane::child_error(&prepared.log)
+                    }
+                    crate::reflection_lane::ChildExit::TimedOut => {
+                        return Err("the extraction child timed out".to_owned());
+                    }
+                    crate::reflection_lane::ChildExit::StartFailed(error) => return Err(error),
+                };
+                let Some(cause) = cause else {
+                    return Err("the extraction child exited with an error".to_owned());
+                };
+                if provider_refused(&cause)
+                    && let Some(next) = models.next()
+                {
+                    crate::engine::warn(&format!(
+                        "memory facts: {} is unavailable, trying {next}: {cause}",
+                        model.as_deref().unwrap_or("the default model"),
+                    ));
+                    model = Some(next);
+                    continue;
                 }
-                crate::reflection_lane::ChildExit::TimedOut => {
-                    Err("the extraction child timed out".to_owned())
-                }
-                crate::reflection_lane::ChildExit::StartFailed(error) => Err(error),
+                return Err(format!(
+                    "the extraction child exited with an error: {cause}"
+                ));
             }
         })
     }
@@ -402,6 +419,17 @@ fn blocked(store: &MemoryStore, session: &str, now: &str) -> Option<String> {
     }
 }
 
+/// Whether a model call failed because its provider refuses for now: rate limit, overload, or no
+/// account available.
+pub(crate) fn provider_refused(error: &str) -> bool {
+    const UNAVAILABLE_STATUSES: [&str; 6] = ["429: ", "500: ", "502: ", "503: ", "504: ", "529: "];
+    UNAVAILABLE_STATUSES
+        .iter()
+        .any(|status| error.starts_with(status) || error.contains(&format!(": {status}")))
+        // `maho_ai::utils::provider_retry`: a retry-after longer than the client waits.
+        || (error.contains("Server requested ") && error.contains("s retry delay"))
+}
+
 /// The reason a failed model call is recorded under: a provider that refuses for now (rate limit,
 /// overload, no account available) or a call that never answers is an unavailable model, which
 /// backs off without parking; anything else is a plain failure.
@@ -409,10 +437,7 @@ fn model_failure_reason(error: &str) -> FailureReason {
     if error.starts_with(crate::sandbox::UNAVAILABLE_REASON) {
         return FailureReason::SandboxUnavailable;
     }
-    const UNAVAILABLE_STATUSES: [&str; 6] = ["429: ", "500: ", "502: ", "503: ", "504: ", "529: "];
-    let unavailable = UNAVAILABLE_STATUSES
-        .iter()
-        .any(|status| error.starts_with(status) || error.contains(&format!(": {status}")))
+    let unavailable = provider_refused(error)
         || error.contains("timed out")
         || error.contains("did not answer within");
     if unavailable {
@@ -1097,6 +1122,7 @@ mod tests {
         for error in [
             r#"503: {"message":"no available accounts for this model"}"#,
             "429: rate limited",
+            "Server requested 298s retry delay (max: 60s). every account is rate-limited",
             "the extraction child exited with an error: 503: {\"message\":\"overloaded\"}",
             "the extraction child timed out",
             "the extraction model did not answer within 120s",
@@ -1231,7 +1257,7 @@ mod tests {
             child: std::sync::Arc::new(ReplyChild(
                 "{\"scope\":\"project\",\"text\":\"Builds use zig cc\",\"date\":\"2026-11-03\"}\n",
             )),
-            model: Some("provider/model".to_owned()),
+            models: vec!["provider/model".to_owned()],
             work_dir: dir.path().join("work"),
             cwd: dir.path().to_path_buf(),
             memory_root: store.memory_root(),
@@ -1251,6 +1277,50 @@ mod tests {
                 .expect("prepare"),
             None
         );
+    }
+
+    /// Refuses `acme/a` with a 503 and answers with the model it ran on.
+    struct RefusingChild;
+
+    impl crate::reflection_lane::ReflectionChild for RefusingChild {
+        fn run(
+            &self,
+            launch: &crate::reflection_lane::ChildLaunch,
+        ) -> crate::reflection_lane::ChildExit {
+            assert_eq!(launch.args[0], "--model");
+            let success = launch.args[1] != "acme/a";
+            std::fs::write(&launch.log, "503: no available accounts\n").expect("log");
+            std::fs::write(&launch.output, &launch.args[1]).expect("reply");
+            crate::reflection_lane::ChildExit::Exited { success }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_extraction_model_gives_way_to_the_next() {
+        for (models, expected) in [
+            (vec!["acme/a", "acme/b"], Ok("acme/b".to_owned())),
+            (
+                vec!["acme/a"],
+                Err(
+                    "the extraction child exited with an error: 503: no available accounts"
+                        .to_owned(),
+                ),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let model = ProcessModel {
+                child: std::sync::Arc::new(RefusingChild),
+                models: models.into_iter().map(str::to_owned).collect(),
+                work_dir: dir.path().join("work"),
+                cwd: dir.path().to_path_buf(),
+                memory_root: dir.path().to_path_buf(),
+                sandbox: crate::sandbox::SandboxMode::Off,
+            };
+            assert_eq!(
+                model.complete("system".to_owned(), "user".to_owned()).await,
+                expected
+            );
+        }
     }
 
     struct Capture {

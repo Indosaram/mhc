@@ -876,12 +876,13 @@ pub fn recorded_session_model(store: &MemoryStore) -> Option<String> {
     lane_settings(store).and_then(|value| value.get("model")?.as_str().map(str::to_owned))
 }
 
-/// The model of a lane child (reflection, dream, detached facts): the first model of category
-/// `memory.reflection.category` (default `quick`) with credentials, through the same candidates
-/// as the advisor (configured models first, then the built-in lane), else the recorded session
-/// model. Credentials are those the session recorded; without that record only a model the person
+/// The models a lane child (reflection, dream, detached facts) may run on, in order: the models of
+/// category `memory.reflection.category` (default `quick`) with credentials, through the same
+/// candidates as the advisor (configured models first, then the built-in lane). The recorded
+/// session model stands in only when there is none, so a refused small model never moves the run
+/// onto the session's larger one. Credentials are those the session recorded; without that record only a model the person
 /// configured for the category is trusted, since a built-in lane model may have no login here.
-pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
+pub fn child_models(store: &MemoryStore, config: &EngineConfig) -> Vec<String> {
     let category = config
         .text("/reflection/category")
         .unwrap_or_else(|| "quick".to_owned());
@@ -894,14 +895,34 @@ pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String>
                 .collect()
         })
     });
-    let chosen = match available {
+    let mut models: Vec<String> = match available {
         Some(available) => config
             .category_candidates(&category)
             .into_iter()
-            .find(|candidate| maho_task::models::is_available(&available, candidate)),
-        None => config.category_model(&category),
+            .filter(|candidate| maho_task::models::is_available(&available, candidate))
+            .collect(),
+        None => config.category_model(&category).into_iter().collect(),
     };
-    chosen.or_else(|| recorded_session_model(store))
+    if models.is_empty() {
+        models.extend(recorded_session_model(store));
+    }
+    models
+}
+
+/// The model a lane child starts on: the first of [`child_models`].
+pub fn child_model(store: &MemoryStore, config: &EngineConfig) -> Option<String> {
+    child_models(store, config).into_iter().next()
+}
+
+/// The error a failed child ended with: the last line it wrote to `log`.
+pub(crate) fn child_error(log: &Path) -> Option<String> {
+    let text = std::fs::read(log).ok()?;
+    String::from_utf8_lossy(&text)
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
 }
 
 fn remove_worktree(store: &MemoryStore, worktree: &Path, branch: &str) {
@@ -1137,6 +1158,8 @@ struct Executed {
     files_changed: usize,
     sandboxed: bool,
     detail: Option<String>,
+    /// The provider's error, when it refused the child's model for now; another model may work.
+    refused: Option<String>,
 }
 
 impl Executed {
@@ -1146,6 +1169,7 @@ impl Executed {
             files_changed,
             sandboxed: false,
             detail: None,
+            refused: None,
         }
     }
 }
@@ -1380,9 +1404,14 @@ fn execute(
     };
     match child.run(&launch) {
         ChildExit::Exited { success: true } => {}
-        ChildExit::Exited { success: false } | ChildExit::StartFailed(_) => {
-            return finish(failed(0));
+        ChildExit::Exited { success: false } => {
+            return finish(Executed {
+                refused: child_error(&launch.log)
+                    .filter(|error| crate::facts_lane::provider_refused(error)),
+                ..failed(0)
+            });
         }
+        ChildExit::StartFailed(_) => return finish(failed(0)),
         ChildExit::TimedOut => {
             return finish(Executed::new(ReflectionOutcome::TimedOut, 0));
         }
@@ -1452,6 +1481,7 @@ fn execute(
             (Some(conflict), Some(warning)) => Some(format!("{conflict}; {warning}")),
             (conflict, warning) => conflict.or(warning),
         },
+        refused: None,
     }
 }
 
@@ -1531,8 +1561,24 @@ fn run_one(
         request: fit_to_budget(&run.request),
         ..run.clone()
     };
-    let model = child_model(store, config);
-    let mut executed = execute(store, config, child, run, model.as_deref(), sandbox);
+    let mut models = child_models(store, config).into_iter();
+    let mut model = models.next();
+    // Every attempt starts from a fresh worktree, so a refused model leaves nothing behind.
+    let mut executed = loop {
+        let executed = execute(store, config, child, run, model.as_deref(), sandbox);
+        let Some(error) = &executed.refused else {
+            break executed;
+        };
+        let Some(next) = models.next() else {
+            break executed;
+        };
+        crate::engine::warn(&format!(
+            "memory reflection {}: {} is unavailable, trying {next}: {error}",
+            run.run_id,
+            model.as_deref().unwrap_or("the default model"),
+        ));
+        model = Some(next);
+    };
     let worktree = store.paths.worktrees.join(&run.run_id);
     let branch = run_branch(&run.run_id);
     if executed.outcome == ReflectionOutcome::AwaitingMerge {
@@ -3297,6 +3343,91 @@ mod tests {
         let reports = run_with(&store, &config, &child, false);
         assert_eq!(reports.len(), 1);
         assert!(!take_slot_wait(&store, &config));
+    }
+
+    /// Refuses one model the way a provider without a free account does, after a partial edit.
+    struct Refuses {
+        refused: &'static [&'static str],
+        error: &'static str,
+        tried: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ReflectionChild for Refuses {
+        fn run(&self, launch: &ChildLaunch) -> ChildExit {
+            let model = launch
+                .args
+                .iter()
+                .position(|arg| arg == "--model")
+                .and_then(|index| launch.args.get(index + 1))
+                .expect("a model")
+                .clone();
+            let refused = self.refused.contains(&model.as_str());
+            self.tried.lock().expect("tried").push(model);
+            if refused {
+                std::fs::create_dir_all(launch.worktree.join("notes")).expect("dir");
+                std::fs::write(launch.worktree.join("notes/partial.md"), "partial").expect("edit");
+                std::fs::write(&launch.log, self.error).expect("log");
+                return ChildExit::Exited { success: false };
+            }
+            Writes(vec![("notes/ok.md", "---\ndescription: ok\n---\nKept.\n")]).run(launch)
+        }
+    }
+
+    /// A model its provider refuses for now gives way to the category's next one, whose run is
+    /// recorded; any other failure, or a refusal of every model, fails the run.
+    #[test]
+    fn a_refused_model_gives_way_to_the_next_category_model() {
+        const BUSY: &str = "warning\n503: {\"message\":\"no available accounts\"}\n";
+        for (refused, error, tried, outcome) in [
+            (
+                &["acme/a"][..],
+                BUSY,
+                &["acme/a", "acme/b"][..],
+                ReflectionOutcome::Merged,
+            ),
+            (
+                &["acme/a", "acme/b"][..],
+                BUSY,
+                &["acme/a", "acme/b"][..],
+                ReflectionOutcome::Failed,
+            ),
+            (
+                &["acme/a"][..],
+                "400: bad request\n",
+                &["acme/a"][..],
+                ReflectionOutcome::Failed,
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = store(dir.path());
+            let view =
+                serde_json::json!({"categories": {"quick": {"models": ["acme/a", "acme/b"]}}});
+            let config = EngineConfig::for_identity(&view, &store.identity);
+            let available = ["acme/a", "acme/b", "big/opus"].map(str::to_owned);
+            remember_session_model(&store, Some("big/opus"), &available);
+            request_reflection(
+                &store,
+                &config,
+                "s1",
+                &entries(),
+                None,
+                &RunSelection::default(),
+            )
+            .expect("reserve");
+            let child = Refuses {
+                refused,
+                error,
+                tried: std::sync::Mutex::default(),
+            };
+            let reports = run_with(&store, &config, &child, false);
+            assert_eq!(reports.len(), 1);
+            assert_eq!(reports[0].outcome, outcome);
+            assert_eq!(*child.tried.lock().expect("tried"), tried);
+            let record = newest_record(&store).expect("record");
+            assert_eq!(Some(record.model.as_str()), tried.last().copied());
+            assert!(!store.paths.repo.join("notes/partial.md").exists());
+            assert!(branches(&store).trim().is_empty());
+        }
     }
 
     /// Given no category configuration and a session with credentials for a built-in fast model,

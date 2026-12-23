@@ -39,9 +39,11 @@ result note says so ("fell back").
 
 1. Resolve the root: `git rev-parse --show-toplevel` from `cwd`; outside git, `cwd` itself is the
    root (copy backend only). The child's cwd is the same relative position inside the isolation.
-2. Remove anything at the task's base dir, create it and write the owner marker
+2. Refuse when the base dir's owner marker names another live process. Otherwise remove anything
+   there, create it and write the owner marker
    `.mhc-isolation-owner.json` = `{pid, id, startToken?}` (Linux `/proc/<pid>/stat` field 22) before
-   materialising.
+   materialising. This step and each removal of §5 hold the OS lock on `<base>/.slots.lock`, so a
+   slot cannot change owner between the check and the claim.
 3. Git worktree: `git -C <root> worktree add --detach <m> HEAD`, then mirror the parent's live
    state: staged diff (`--binary --cached`) applied to index and tree, unstaged diff applied to the
    tree, and every untracked, non-ignored path copied (symlinks recreated, mtimes kept). Copy: copy
@@ -73,9 +75,13 @@ result note says so ("fell back").
   the manifest and content differs from the parent; removed = in the manifest, missing in the copy.
   The patch artifact is a unified text diff (binary files listed by name). With `apply: true`, a
   file is written back (or removed) only when the parent's file still matches the manifest entry;
-  otherwise it is reported as a conflict and the isolation is kept.
+  otherwise it is reported as a conflict and the isolation is kept. New contents are written beside
+  their targets and originals are renamed aside before anything is replaced; when a step fails, or
+  an original turns out to have changed since the check, everything is put back and the isolation is
+  kept. This undoes failures, not a crash of mhc itself: that can leave `.mhc-write-back-*` files.
 - When the capture itself fails (cannot write the patch, git error), the isolation is retained:
-  the base dir is renamed to `<base>.retained-<time>-<rand>` and the note names it.
+  the base dir is renamed to `<base>.retained-<time>-<rand>` and the note names it. A view that
+  cannot be renamed (overlay mount, ZFS clone, ProjFS root) is copied there and then released.
 - Otherwise the isolation is removed (`git worktree remove --force` + `worktree prune` for git
   worktrees, then the base dir).
 

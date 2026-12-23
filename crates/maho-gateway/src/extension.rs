@@ -295,6 +295,8 @@ impl State {
                 }
             });
         if let Err(error) = spawned {
+            // Without a poller nothing would ever read the inbox: do not stay listed as reachable.
+            self.stop();
             maho_ext_api::diagnostic(&format!("gateway: cannot start the inbox poller: {error}"));
         }
     }

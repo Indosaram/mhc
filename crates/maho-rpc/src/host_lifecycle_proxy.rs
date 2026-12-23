@@ -5,6 +5,8 @@
 #[cfg(unix)]
 use crate::host_admission::HostAdmission;
 #[cfg(unix)]
+use crate::host_client_occupancy::{ClientSeat, PublicClients};
+#[cfg(unix)]
 use crate::internal_channel::connect_internal_connection;
 #[cfg(unix)]
 use crate::rpc_public_key::RpcPublicEndpoint;
@@ -55,6 +57,7 @@ async fn open_internal(options: &PublicProxyOptions) -> std::io::Result<Option<B
 #[cfg(unix)]
 pub async fn proxy_public_client(
     client: tokio::net::UnixStream,
+    seat: ClientSeat,
     options: PublicProxyOptions,
 ) -> std::io::Result<()> {
     let hop = open_internal(&options).await?;
@@ -66,6 +69,8 @@ pub async fn proxy_public_client(
         )),
         None => Box::new(client),
     };
+    // Classified by the released frames, never by bytes the public filter refused.
+    let client = seat.observe(client);
     crate::host_admission_proxy::proxy_with_admission(client, hop, options.admission.clone()).await;
     Ok(())
 }
@@ -76,7 +81,7 @@ pub async fn run_public_proxy(
     listener: tokio::net::UnixListener,
     options: PublicProxyOptions,
     mut draining: tokio::sync::watch::Receiver<bool>,
-    connections: tokio::sync::watch::Sender<usize>,
+    public_clients: Arc<PublicClients>,
 ) -> std::io::Result<()> {
     let mut clients = tokio::task::JoinSet::new();
     loop {
@@ -86,19 +91,16 @@ pub async fn run_public_proxy(
         tokio::select! {
             biased;
             changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
-            result = clients.join_next(), if !clients.is_empty() => { let _ = result; connections.send_replace(clients.len()); },
+            result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
             accepted = listener.accept() => {
                 let (client, _) = accepted?;
                 if *draining.borrow() { break; }
-                clients.spawn(proxy_public_client(client, options.clone()));
-                connections.send_replace(clients.len());
+                clients.spawn(proxy_public_client(client, public_clients.admit(), options.clone()));
             }
         }
     }
     drop(listener);
-    while clients.join_next().await.is_some() {
-        connections.send_replace(clients.len());
-    }
+    while clients.join_next().await.is_some() {}
     Ok(())
 }
 

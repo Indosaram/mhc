@@ -605,3 +605,42 @@ impl Decoder {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::*;
+
+    #[test]
+    fn overlap_units_boundaries_and_extremes() {
+        assert_eq!(overlap_units(&[], &[1, 2], 10, 4, 8), 0);
+        assert_eq!(overlap_units(&[1, 2], &[], 10, 4, 8), 0);
+        assert_eq!(overlap_units(&[1, 2], &[2, 3], 0, 4, 8), 0);
+        assert_eq!(overlap_units(&[1, 2, 3], &[2, 3, 4], 10, 0, 8), 2);
+        assert_eq!(
+            overlap_units(&[1, 2, 3], &[2, 3, 4], 10, usize::MAX, usize::MAX),
+            2
+        );
+        // scan limits the tail length
+        assert_eq!(overlap_units(&[1, 2, 3, 4], &[1, 2, 3, 4], 2, 4, 8), 0);
+        assert_eq!(overlap_units(&[1, 2, 3, 4], &[3, 4, 5], 2, 4, 8), 2);
+        // max_candidates = 0 stops before matching
+        assert_eq!(overlap_units(&[1, 2, 3], &[2, 3], 10, 4, 0), 0);
+    }
+
+    #[test]
+    fn overlap_units_surrogate_pair_unit_boundary() {
+        // High surrogate 0xD83D, low surrogate 0xDE00
+        let a = [0x0041u16, 0xD83D];
+        let b = [0xD83Du16, 0xDE00];
+        assert_eq!(overlap_units(&a, &b, 4, 2, 4), 1);
+    }
+
+    #[test]
+    fn utf16_slice_splits_surrogate_pair_without_panic() {
+        let emoji = JsString::from("a😀b");
+        let sliced = utf16_slice(&emoji, 2);
+        assert_eq!(sliced.len(), 2);
+        assert_eq!(sliced.units(), vec![0xDE00, b'b' as u16]);
+        assert!(utf16_slice(&emoji, usize::MAX).is_empty());
+    }
+}

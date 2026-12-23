@@ -51,3 +51,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{ABORT_MAX_GRACE_MS, is_abort_grace_in_range};
+    use serde_json::{Number, Value};
+
+    #[kani::proof]
+    fn proof_abort_grace_u64_exact_boundary() {
+        let n: u64 = kani::any();
+        let val = Value::Number(Number::from(n));
+        assert_eq!(is_abort_grace_in_range(&val), n <= ABORT_MAX_GRACE_MS);
+    }
+
+    #[kani::proof]
+    fn proof_abort_grace_i64_negative_rejected() {
+        let n: i64 = kani::any();
+        kani::assume(n < 0);
+        let val = Value::Number(Number::from(n));
+        assert!(!is_abort_grace_in_range(&val));
+    }
+
+    #[kani::proof]
+    fn proof_abort_grace_non_number_scalars_rejected() {
+        let b: bool = kani::any();
+        assert!(!is_abort_grace_in_range(&Value::Bool(b)));
+        assert!(!is_abort_grace_in_range(&Value::Null));
+    }
+}

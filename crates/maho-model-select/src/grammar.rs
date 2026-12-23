@@ -107,8 +107,8 @@ pub fn parse_variant(reference: &str) -> (String, Option<String>) {
     if level.is_some() {
         return (base, level);
     }
-    if let Some(space) = text.rfind(char::is_whitespace) {
-        let (base, token) = (text[..space].trim(), &text[space + 1..]);
+    if let Some((space, ch)) = text.char_indices().rfind(|(_, ch)| ch.is_whitespace()) {
+        let (base, token) = (text[..space].trim(), &text[space + ch.len_utf8()..]);
         if !base.is_empty() && is_word_token(token) {
             return (base.to_owned(), Some(token.to_ascii_lowercase()));
         }
@@ -152,4 +152,21 @@ pub fn provider_of(reference: &str) -> Option<&str> {
         .split_once('/')
         .map(|(provider, _)| provider)
         .filter(|p| !p.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_variant;
+
+    #[test]
+    fn parse_variant_handles_multibyte_whitespace() {
+        assert_eq!(
+            parse_variant("gpt-4\u{00A0}high"),
+            ("gpt-4".to_owned(), Some("high".to_owned()))
+        );
+        assert_eq!(
+            parse_variant("gpt-4\u{3000}high"),
+            ("gpt-4".to_owned(), Some("high".to_owned()))
+        );
+    }
 }

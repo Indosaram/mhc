@@ -10,7 +10,7 @@ use crate::agreements::Agreements;
 use crate::audit::{MemoryAuditOptions, audit_files};
 use crate::engine::{EngineConfig, MemoryStore};
 use crate::failure_backoff::FailureState;
-use crate::lock_acquire::{read_owner, release};
+use crate::lock_acquire::{REMOVAL_GUARD_SUFFIX, read_owner, release};
 use crate::lock_record::LockRecord;
 use crate::stale_holder::{ProcessLiveness, ReflectionLockProbe, SystemReflectionLockProbe};
 
@@ -171,6 +171,11 @@ impl StaleLock {
     }
 }
 
+/// Files next to the lock files that are not locks themselves.
+fn is_lock_helper(name: &str) -> bool {
+    name.contains(".candidate-") || name.ends_with(REMOVAL_GUARD_SUFFIX)
+}
+
 fn stale_locks(store: &MemoryStore) -> Vec<StaleLock> {
     let Ok(listing) = std::fs::read_dir(&store.paths.locks) else {
         return Vec::new();
@@ -178,8 +183,9 @@ fn stale_locks(store: &MemoryStore) -> Vec<StaleLock> {
     let mut stale = Vec::new();
     for entry in listing.flatten() {
         let path = entry.path();
-        let is_candidate = entry.file_name().to_string_lossy().contains(".candidate-");
-        if is_candidate || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if is_lock_helper(&entry.file_name().to_string_lossy())
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
             continue;
         }
         let Ok(Some(Some(record))) = read_owner(&path) else {
@@ -204,7 +210,7 @@ pub fn live_lock_holders(store: &MemoryStore) -> Vec<String> {
     let mut holders = Vec::new();
     for entry in listing.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.contains(".candidate-") || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if is_lock_helper(&name) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let Ok(Some(owner)) = read_owner(&entry.path()) else {

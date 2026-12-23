@@ -363,3 +363,29 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::proof_is_ordered;
+
+    #[kani::proof]
+    fn proof_is_ordered_strict_monotonic_and_requires_ack() {
+        let has_ack: bool = kani::any();
+        let ack_val: u64 = kani::any();
+        let invoke_tick: u64 = kani::any();
+        let ack_tick = if has_ack { Some(ack_val) } else { None };
+
+        let ordered = proof_is_ordered(ack_tick, invoke_tick);
+        if !has_ack {
+            assert!(!ordered);
+        } else {
+            assert_eq!(ordered, ack_val < invoke_tick);
+            if ack_val == invoke_tick {
+                assert!(!ordered);
+            }
+        }
+        if invoke_tick == 0 {
+            assert!(!ordered);
+        }
+    }
+}

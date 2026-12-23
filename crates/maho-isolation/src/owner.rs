@@ -26,8 +26,11 @@ pub struct Owner {
 /// An identifier of when `pid` started (Linux: field 22 of `/proc/<pid>/stat`), so a recycled pid
 /// is not mistaken for the owner.
 pub fn process_start_token(pid: u32) -> Option<String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after = &stat[stat.rfind(')')? + 2..];
+    start_token(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn start_token(stat: &str) -> Option<String> {
+    let (_, after) = stat.rsplit_once(") ")?;
     after
         .split(' ')
         .nth(19)
@@ -48,10 +51,23 @@ pub fn write_owner(base: &Path, id: &str, source: &Path, backend: &str) -> std::
         backend: backend.to_owned(),
         start_token: process_start_token(pid),
     };
-    std::fs::write(
-        base.join(OWNER_FILE),
-        serde_json::to_vec(&owner).unwrap_or_default(),
-    )
+    std::fs::write(base.join(OWNER_FILE), serde_json::to_vec(&owner)?)
+}
+
+/// Holds the isolation root's slot lock until dropped. Checking who owns a slot and then clearing
+/// or claiming it is one step only under this lock: otherwise two processes can both find a dead
+/// owner, and the slower one deletes the directory the faster one just claimed.
+///
+/// # Errors
+/// The lock file could not be opened or locked.
+pub(crate) fn lock_slots(root: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(root.join(".slots.lock"))?;
+    file.lock()?;
+    Ok(file)
 }
 
 pub fn read_owner(base: &Path) -> Option<Owner> {
@@ -113,6 +129,10 @@ pub fn clear_stale(root: &Path, include_retained: bool) -> Vec<PathBuf> {
         if name.contains(".retained-") && !include_retained {
             continue;
         }
+        // One slot at a time, so a sweep of many leftovers does not hold up a starting task.
+        let Ok(_slots) = lock_slots(root) else {
+            return removed;
+        };
         if has_live_owner(&path) {
             continue;
         }
@@ -146,6 +166,21 @@ pub fn clear_stale(root: &Path, include_retained: bool) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_malformed_stat_has_no_start_token() {
+        let fields = (3..=22)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            start_token(&format!("7 (a) b) {fields}")).as_deref(),
+            Some("22")
+        );
+        for stat in ["", "123 (cmd)", "123 (cmd) ", "123 (cmd)\u{e9}"] {
+            assert_eq!(start_token(stat), None, "{stat:?}");
+        }
+    }
 
     #[test]
     fn marker_liveness_and_sweep() {

@@ -43,6 +43,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 # Mirrors the workspace lints with unsafe_code = "deny": windows_job.rs / windows_breakaway.rs call Win32 Job Object APIs.
 [lints.rust]
 unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [lints.clippy]
 unwrap_used = "deny"

@@ -146,6 +146,26 @@ async fn wait_for_policy_idle_exit(
 ) -> Result<(), tokio::sync::watch::error::RecvError> {
     wait_for_idle_exit(policy.effective_idle_exit_ms(), activity).await
 }
+
+/// The idle exit, held while a client has not sent its first line: it may be about to open a session.
+async fn wait_for_unattended_exit(
+    policy: &HostLifecyclePolicy,
+    activity: tokio::sync::watch::Receiver<HostActivity>,
+    mut clients: tokio::sync::watch::Receiver<crate::host_client_occupancy::ClientCounts>,
+) {
+    loop {
+        if wait_for_policy_idle_exit(policy, activity.clone())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        match clients.wait_for(|counts| counts.unclassified == 0).await {
+            Ok(counts) if counts.attached > 0 => {}
+            _ => return,
+        }
+    }
+}
 #[cfg(unix)]
 pub async fn proxy_connection(
     mut client: tokio::net::UnixStream,
@@ -736,10 +756,10 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     // idle decision reads them from one always-on connection to the internal hop.
     let turns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (activity_tx, activity_rx) = tokio::sync::watch::channel(HostActivity::default());
-    let (connections_tx, connections_rx) = tokio::sync::watch::channel(0usize);
+    let (public_clients, client_counts) =
+        crate::host_client_occupancy::PublicClients::new(Some(instance_id.clone()));
     // senpi `SupervisorActivity`: the owner check reads quiescence from the same observer connection and clients the
-    // idle decision does. The public proxy does not classify clients, so every live client is attached here: owner
-    // quiescence still needs zero clients.
+    // idle decision does. The public proxy classifies them: a client that only observes is not occupancy.
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
         crate::host_lifecycle_activity::SupervisorActivity::new(policy.effective_idle_exit_ms()),
     ));
@@ -849,25 +869,32 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     let activity_draining = draining_rx.clone();
     let publisher_activity = activity.clone();
     let publisher_held = on_activity.clone();
+    let publisher_counts = client_counts.clone();
     let publisher = tokio::spawn(async move {
-        let mut connections_rx = connections_rx;
+        let mut client_counts = publisher_counts;
+        let mut arrivals = 0;
         let mut draining_watch = activity_draining.clone();
         loop {
             if *activity_draining.borrow() {
                 return;
             }
-            let connections = *connections_rx.borrow_and_update() as u64;
+            let counts = *client_counts.borrow_and_update();
+            // senpi `refresh` -> `onActivity`: a client that attached, or left unclassified, resets the owner grace
+            // even when it is gone before the next tick; one that only observes does not.
+            if counts.attached + counts.unclassified > 0 || counts.arrivals != arrivals {
+                arrivals = counts.arrivals;
+                publisher_held();
+            }
+            let connections = counts.attached as u64;
             let active_turns = activity_turns.load(std::sync::atomic::Ordering::SeqCst);
             crate::host_lifecycle_activity::lock_activity(&publisher_activity)
-                .set_clients(connections, 0);
+                .set_clients(connections, counts.unclassified as u64);
             activity_tx.send_replace(HostActivity {
                 connections,
                 active_turns,
             });
             tokio::select! {
-                // Every admission publishes a new count: senpi `onAdmit` resets the owner grace even for a client
-                // that is admitted and gone before the next tick.
-                changed=connections_rx.changed()=>{if changed.is_err(){return;}publisher_held();},
+                changed=client_counts.changed()=>{if changed.is_err(){return;}},
                 ()=tokio::time::sleep(std::time::Duration::from_millis(250))=>{},
                 changed=draining_watch.changed()=>{if changed.is_err()||*activity_draining.borrow(){return;}},
             }
@@ -887,7 +914,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             admission: admission.clone(),
         },
         draining_rx.clone(),
-        connections_tx,
+        public_clients,
     );
     #[cfg(windows)]
     let proxy = win32_pipe::run_pipe_proxy(
@@ -900,10 +927,10 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
             admission: admission.clone(),
         },
         draining_rx.clone(),
-        connections_tx,
+        public_clients,
     );
     tokio::pin!(proxy);
-    let idle = wait_for_policy_idle_exit(&policy, activity_rx);
+    let idle = wait_for_unattended_exit(&policy, activity_rx, client_counts);
     tokio::pin!(idle);
     let mut draining = false;
     let mut signal_code: Option<i32> = None;
@@ -931,7 +958,7 @@ pub async fn run_host_supervisor(launch: SupervisorLaunch) -> std::io::Result<()
     loop {
         tokio::select! {
             result=&mut proxy=>{result?;break;},
-            result=&mut idle=>{let _=result;break;},
+            ()=&mut idle=>break,
             status=teardown.child.wait()=>{
                 // Record BEFORE shutting down (senpi `child.once("exit")` -> `noteChildExit`): a
                 // crash leaves evidence in the daemon directory; a clean idle exit writes nothing.
@@ -1615,6 +1642,7 @@ pub mod win32_pipe {
 
     async fn proxy_client(
         mut client: NamedPipeServer,
+        seat: crate::host_client_occupancy::ClientSeat,
         options: PipeProxyOptions,
     ) -> std::io::Result<()> {
         if let Some(secret) = &options.public_secret {
@@ -1630,7 +1658,12 @@ pub mod win32_pipe {
             }
             Some(pipe)
         };
-        crate::host_admission_proxy::proxy_named_pipe(client, internal, options.admission).await;
+        crate::host_admission_proxy::proxy_named_pipe(
+            seat.observe(client),
+            internal,
+            options.admission,
+        )
+        .await;
         Ok(())
     }
     /// `run_socket_proxy` over a named pipe: serves `public_address` until `draining` turns true, keeps every
@@ -1640,7 +1673,7 @@ pub mod win32_pipe {
         public_address: String,
         options: PipeProxyOptions,
         mut draining: tokio::sync::watch::Receiver<bool>,
-        connections: tokio::sync::watch::Sender<usize>,
+        public_clients: Arc<crate::host_client_occupancy::PublicClients>,
     ) -> std::io::Result<()> {
         let mut clients = tokio::task::JoinSet::new();
         loop {
@@ -1650,23 +1683,17 @@ pub mod win32_pipe {
             tokio::select! {
                 biased;
                 changed = draining.changed() => { if changed.is_err() || *draining.borrow() { break; } },
-                result = clients.join_next(), if !clients.is_empty() => {
-                    let _ = result;
-                    connections.send_replace(clients.len());
-                },
+                result = clients.join_next(), if !clients.is_empty() => { let _ = result; },
                 connected = listener.connect() => {
                     connected?;
                     let accepted = std::mem::replace(&mut listener, next_instance(&public_address)?);
                     if *draining.borrow() { break; }
-                    clients.spawn(proxy_client(accepted, options.clone()));
-                    connections.send_replace(clients.len());
+                    clients.spawn(proxy_client(accepted, public_clients.admit(), options.clone()));
                 },
             }
         }
         drop(listener);
-        while clients.join_next().await.is_some() {
-            connections.send_replace(clients.len());
-        }
+        while clients.join_next().await.is_some() {}
         Ok(())
     }
     #[cfg(test)]
@@ -1688,7 +1715,7 @@ pub mod win32_pipe {
             let backend = create_first_instance(&internal).unwrap();
             let listener = create_first_instance(&public).unwrap();
             let (drain, draining) = tokio::sync::watch::channel(false);
-            let (count, _counts) = tokio::sync::watch::channel(0usize);
+            let (public_clients, _counts) = crate::host_client_occupancy::PublicClients::new(None);
             let admission = Arc::new(HostAdmission::new(serde_json::Map::new()));
             let proxy = tokio::spawn(run_pipe_proxy(
                 listener,
@@ -1700,7 +1727,7 @@ pub mod win32_pipe {
                     admission: admission.clone(),
                 },
                 draining,
-                count,
+                public_clients,
             ));
             let scenario = async {
                 let mut refused = connect(&public, std::time::Duration::from_secs(2))

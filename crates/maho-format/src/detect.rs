@@ -226,3 +226,53 @@ pub async fn prettier_or_bun(host: &Host, cwd: &Path, project_trusted: bool) -> 
         FormatterKind::Prettier
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn choose_precedence_matrix() {
+        let all = Markers {
+            biome: true,
+            prettier: true,
+            rustfmt: true,
+            gofmt: true,
+            ruff: true,
+        };
+        assert_eq!(all.choose(Path::new("a.rs")), Some(FormatterKind::Biome));
+        assert_eq!(all.choose(Path::new("a.ts")), Some(FormatterKind::Biome));
+
+        let no_biome = Markers {
+            biome: false,
+            ..all.clone()
+        };
+        assert_eq!(
+            no_biome.choose(Path::new("a.rs")),
+            Some(FormatterKind::Prettier)
+        );
+
+        let lang_only = Markers {
+            biome: false,
+            prettier: false,
+            rustfmt: true,
+            gofmt: true,
+            ruff: true,
+        };
+        assert_eq!(
+            lang_only.choose(Path::new("a.rs")),
+            Some(FormatterKind::Rustfmt)
+        );
+        assert_eq!(
+            lang_only.choose(Path::new("a.go")),
+            Some(FormatterKind::Gofmt)
+        );
+        assert_eq!(
+            lang_only.choose(Path::new("a.py")),
+            Some(FormatterKind::Ruff)
+        );
+        assert_eq!(lang_only.choose(Path::new("a.js")), None);
+        assert_eq!(lang_only.choose(Path::new("no_ext")), None);
+        assert_eq!(Markers::default().choose(Path::new("a.rs")), None);
+    }
+}
