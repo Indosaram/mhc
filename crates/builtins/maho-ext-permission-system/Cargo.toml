@@ -25,6 +25,8 @@ sha2.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 maho-ext-host = { path = "../../maho-ext-host" }
+# path_rules checks that the monitor tool opens the file the rules decided on.
+maho-ext-terminal = { path = "../maho-ext-terminal" }
 maho-ai = { path = "../../maho-ai" }
 maho-agent = { path = "../../maho-agent" }
 maho-test-support = { path = "../../maho-test-support", features = ["sdk"] }

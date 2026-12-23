@@ -224,6 +224,53 @@ fn a_parent_step_after_a_link_is_read_the_way_the_tool_opens_it() {
     }
 }
 
+/// Links named like the home spellings must not lead the tool to another file than the one the rules judged.
+#[cfg(unix)]
+#[tokio::test]
+async fn monitor_opens_the_file_the_rules_decide_on() {
+    use maho_ext_terminal::{
+        manager::TerminalManager, monitor_registry::MonitorRegistry,
+        terminal_manifest_model::FileEvent, tools::monitor::execute_monitor,
+    };
+    let (_root, project) = project();
+    std::fs::create_dir(project.join("secret/sub")).expect("folder");
+    for (target, link) in [("secret", "~"), ("secret", "$HOME"), ("secret/sub", "link")] {
+        std::os::unix::fs::symlink(target, project.join(link)).expect("link");
+    }
+    let mut manager = TerminalManager::default();
+    let mut registry = MonitorRegistry::new(|_| {});
+    for path in [
+        "docs/guide",
+        "@docs/guide",
+        "~/key",
+        "$HOME/key",
+        "link/../key",
+    ] {
+        let input = json!({ "description": "watch", "path": path, "event": "modify" });
+        let location = (project.as_path(), Path::new("/home/u"));
+        let judged = create_builtin_parser_registry()
+            .parse("monitor", &input, location)
+            .into_iter()
+            .find_map(|request| request.executed)
+            .expect("the file the rules decide on");
+        let started = execute_monitor(&mut manager, &mut registry, &input, &project, None);
+        let details = started.details.expect("a started watch");
+        let watched = details["bash_id"].as_str().expect("id");
+        let (expected, _) = registry
+            .register_file("judged", &judged.opened[0].1, FileEvent::Modify, 60_000)
+            .expect("judged watch");
+        let (watched, expected) = (
+            registry.file_checkpoint(watched).expect("checkpoint"),
+            registry.file_checkpoint(&expected).expect("checkpoint"),
+        );
+        assert_eq!(watched, expected, "{path}");
+    }
+    registry.dispose();
+    let decided = |path| with_path(&denied_secret(), &project, "monitor", path);
+    assert_eq!(decided("$HOME/key"), Action::Deny);
+    assert_eq!(decided("~/key"), Action::Allow);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_path_that_cannot_be_resolved_is_refused_only_beside_a_deny_rule() {

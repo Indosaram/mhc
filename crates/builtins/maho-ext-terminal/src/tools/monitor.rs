@@ -8,6 +8,7 @@ use crate::{
     settings::ShellPolicy,
     shared::*,
 };
+use maho_tools::path_utils::expand_path;
 use serde_json::{Value, json};
 
 pub const DEFAULT_MONITOR_TIMEOUT_MS: u64 = 300_000;
@@ -203,14 +204,14 @@ pub fn execute_configured_monitor_in(
         let registration = if persistent {
             registry.register_persistent_file_with_identity(
                 description,
-                &cwd.join(path),
+                &cwd.join(expand_path(path, cwd)),
                 event,
                 approved_parent,
             )
         } else {
             registry.register_file_with_identity(
                 description,
-                &cwd.join(path),
+                &cwd.join(expand_path(path, cwd)),
                 event,
                 timeout,
                 None,
@@ -396,7 +397,7 @@ pub async fn create_file_monitor(
         registry,
         crate::file_monitor_source::FileRegistrationRequest {
             description: description.to_owned(),
-            path: std::path::PathBuf::from(path),
+            path: expand_path(path, cwd),
             cwd: cwd.to_path_buf(),
             event,
             approved_parent: approved_parent.map(std::path::Path::to_path_buf),
@@ -479,7 +480,10 @@ pub fn monitor_registration(
     } else {
         MonitorSpec::File {
             description,
-            path: input.get("path").and_then(Value::as_str)?.to_owned(),
+            // A restored watch opens this as it is written.
+            path: expand_path(input.get("path").and_then(Value::as_str)?, cwd)
+                .to_string_lossy()
+                .into_owned(),
             event: if input.get("event").and_then(Value::as_str) == Some("modify") {
                 FileEvent::Modify
             } else {
