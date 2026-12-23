@@ -21,7 +21,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(2);
 #[derive(Debug, Default)]
 pub(super) struct Control {
     pub(super) live: bool,
-    /// Registration attempts that settled (registered or refused).
+    /// Arming attempts that settled (armed or refused).
     pub(super) attempts: u64,
     /// Why the last attempt was refused.
     pub(super) failure: Option<String>,
@@ -131,7 +131,8 @@ fn run_listener(shared: &Shared) {
     }
 }
 
-/// The `RegisterHotKey` kill switch; one listener thread per instance,
+/// The stop-chord kill switch (`RegisterHotKey`, or a keyboard hook while the
+/// chord is registered elsewhere); one listener thread per instance,
 /// stopped when the instance drops.
 #[derive(Default)]
 pub struct HotkeyListener {

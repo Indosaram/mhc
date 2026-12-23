@@ -12,7 +12,7 @@ use super::dispatch::{to_physical, Via, Win32Input};
 use super::held::{HeldButton, Route};
 use super::keys::modifier_virtual_keys;
 use super::messages::{scroll_steps, WHEEL_DELTA};
-use super::native::Window;
+use super::native::{self, Window};
 use super::system;
 
 impl Win32Input {
@@ -29,7 +29,7 @@ impl Win32Input {
                 count,
                 modifiers,
             } => {
-                system::place_cursor(to_physical(*x, *y)?, target)?;
+                system::place_cursor(self.reachable_point(*x, *y, target)?, target)?;
                 self.holding(
                     Via::SendInput(target),
                     &modifier_virtual_keys(*modifiers),
@@ -51,7 +51,7 @@ impl Win32Input {
                 let Some(&(x, y)) = path.first() else {
                     return Err(DesktopError::input_failed("drag path is empty"));
                 };
-                system::place_cursor(to_physical(x, y)?, target)?;
+                system::place_cursor(self.reachable_point(x, y, target)?, target)?;
                 self.holding(
                     Via::SendInput(target),
                     &modifier_virtual_keys(*modifiers),
@@ -66,7 +66,7 @@ impl Win32Input {
                 )
             }
             PointerEvent::Scroll { x, y, dx, dy } => {
-                system::place_cursor(to_physical(*x, *y)?, target)?;
+                system::place_cursor(self.reachable_point(*x, *y, target)?, target)?;
                 let horizontal = scroll_steps(*dx).saturating_mul(WHEEL_DELTA);
                 let vertical = scroll_steps(*dy).saturating_mul(-WHEEL_DELTA);
                 if horizontal != 0 {
@@ -78,6 +78,18 @@ impl Win32Input {
                 Ok(())
             }
         }
+    }
+
+    /// The physical point of a button press or wheel. Without a `target` that
+    /// was already checked, the window under the point must not be elevated.
+    fn reachable_point(&self, x: f64, y: f64, target: Option<Window>) -> CoreResult<(i32, i32)> {
+        let point = to_physical(x, y)?;
+        if target.is_none() {
+            if let Some(window) = native::root_at(point) {
+                window.refuse_elevated(self.integrity)?;
+            }
+        }
+        Ok(point)
     }
 
     /// One button transition, recorded in the ledger once delivered.

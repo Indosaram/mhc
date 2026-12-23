@@ -139,6 +139,18 @@ fn only_an_elevated_window_is_refused_as_permission_denied() {
 }
 
 #[test]
+fn the_elevated_refusal_names_the_window_and_the_program_to_elevate() {
+    let error = uipi_check("4242", Some(true)).unwrap_err();
+
+    assert!(error.message.contains("window 4242"), "{}", error.message);
+    assert!(
+        error.message.contains("run mhc elevated"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn caption_and_sizing_regions_refuse_posted_drags() {
     assert_eq!(non_client_drag_region(2), Some("caption"));
     assert_eq!(non_client_drag_region(4), Some("size box"));

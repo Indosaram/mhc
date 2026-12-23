@@ -11,8 +11,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse as kbm;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::held::{HeldKey, Route};
+use super::native::Window;
 use super::{keys, messages, Win32Input};
-use crate::integrity;
+use crate::integrity::{self, IntegrityRid};
 use crate::stop_path::chord;
 
 mod probe;
@@ -21,13 +22,15 @@ use probe::ProbeWindow;
 
 #[test]
 fn virtual_keys_and_messages_match_windows_sys() {
-    let pairs: [(u32, u32); 16] = [
+    let pairs: [(u32, u32); 18] = [
         (keys::VK_CONTROL.into(), kbm::VK_CONTROL.into()),
         (keys::VK_MENU.into(), kbm::VK_MENU.into()),
         (keys::VK_SHIFT.into(), kbm::VK_SHIFT.into()),
         (keys::VK_LWIN.into(), kbm::VK_LWIN.into()),
         (keys::VK_ESCAPE.into(), kbm::VK_ESCAPE.into()),
         (keys::VK_DELETE.into(), kbm::VK_DELETE.into()),
+        (keys::VK_RETURN.into(), kbm::VK_RETURN.into()),
+        (keys::VK_TAB.into(), kbm::VK_TAB.into()),
         (keys::VK_F1.into(), kbm::VK_F1.into()),
         (keys::VK_NUMLOCK.into(), kbm::VK_NUMLOCK.into()),
         (keys::WM_KEYDOWN, wm::WM_KEYDOWN),
@@ -46,6 +49,29 @@ fn virtual_keys_and_messages_match_windows_sys() {
 
 fn input() -> Win32Input {
     Win32Input::new(integrity::current_process().unwrap()).unwrap()
+}
+
+#[test]
+fn a_window_above_the_engines_integrity_level_is_refused() {
+    // Given: a window of this process, seen from its own level and from below
+    let probe = ProbeWindow::new("SenpiElevationProbe");
+    let window = Window::from_hwnd(probe.hwnd).unwrap();
+    // When
+    let own = window.refuse_elevated(integrity::current_process().unwrap());
+    let below = window.refuse_elevated(IntegrityRid(0));
+    // Then
+    assert_eq!(own, Ok(()));
+    let error = below.unwrap_err();
+    assert_eq!(error.code, ErrorCode::PermissionDenied);
+    assert!(error.message.contains(&probe.id()), "{}", error.message);
+}
+
+#[test]
+fn background_text_keeps_a_tab_as_a_character() {
+    let window = ProbeWindow::new("SenpiTabProbe");
+    let typed = input().type_text(&Target::Window(window.id()), "\t", DeliveryMode::Background);
+    assert_eq!(typed, Ok(()));
+    assert_eq!(window.drain(), [(wm::WM_CHAR, usize::from(b'\t'))]);
 }
 
 #[test]

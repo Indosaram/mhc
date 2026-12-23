@@ -1,4 +1,4 @@
-//! Live checks of the `RegisterHotKey` kill switch. `#[ignore]`d: they need
+//! Live checks of the stop-chord kill switch. `#[ignore]`d: they need
 //! an interactive window station (the `windows-latest` runner has one). Run
 //! with `--ignored --nocapture`; each prints machine-read `key=value` facts
 //! for the QA evidence.
@@ -9,11 +9,8 @@ use std::time::{Duration, Instant};
 use senpi_desktop_core::backend::{Backend, DeliveryMode};
 use senpi_desktop_core::keys::KeyName;
 use senpi_desktop_core::types::{DisplaySelector, Target};
-use senpi_desktop_safety::{
-    Chord, MonotonicClock, StopPathError, StopPathListener, StopSource, Supervisor,
-};
+use senpi_desktop_safety::{Chord, MonotonicClock, StopPathListener, StopSource, Supervisor};
 
-use super::hotkey::CHORD_TAKEN;
 use super::{HotkeyListener, DEFAULT_STOP_CHORD};
 use crate::input::live_tests::LIVE_INPUT;
 use crate::Win32Backend;
@@ -77,29 +74,43 @@ fn registered_hotkey_latches() {
 
 #[test]
 #[ignore = "live: needs an interactive Windows desktop"]
-fn a_chord_registered_elsewhere_is_not_live_with_chord_taken() {
-    // Given: the chord is already registered by another listener
+fn one_press_stops_two_sessions_that_share_the_chord() {
+    let _input = LIVE_INPUT.lock();
+    // Given: one listener holds the registration, the second one falls back
     let chord = Chord::parse("ctrl+alt+shift+f11").unwrap();
-    let mut holder = HotkeyListener::new();
-    holder.start(&chord, supervisor()).unwrap();
-    let supervisor = supervisor();
-    let mut second = HotkeyListener::new();
+    let sessions = [(); 2].map(|()| {
+        let supervisor = supervisor();
+        let mut listener = HotkeyListener::new();
+        listener.start(&chord, Arc::clone(&supervisor)).unwrap();
+        assert!(listener.is_live() && supervisor.status().global_live);
+        (listener, supervisor)
+    });
 
-    // When
-    let started = second.start(&chord, Arc::clone(&supervisor));
+    // When: the chord is pressed once
+    let mut backend = Win32Backend::new(DisplaySelector::All).unwrap();
+    let sent = Backend::key_chord(
+        &mut backend,
+        &Target::Desktop,
+        &[KeyName::Ctrl, KeyName::Alt, KeyName::Shift, KeyName::F11],
+        DeliveryMode::Background,
+    );
+    assert_eq!(sent, Ok(()));
 
-    // Then
-    println!(
-        "holder_live={} started={started:?} second_live={} global_live={}",
-        holder.is_live(),
-        second.is_live(),
-        supervisor.status().global_live
-    );
-    assert_eq!(
-        started,
-        Err(StopPathError::Unavailable {
-            reason: CHORD_TAKEN.to_owned()
-        })
-    );
-    assert!(!second.is_live() && !supervisor.status().global_live);
+    // Then: both sessions stop
+    for (index, (listener, supervisor)) in sessions.iter().enumerate() {
+        let shared = listener.shared.as_ref().unwrap();
+        let mut control = shared.control.lock();
+        let waited =
+            shared
+                .changed
+                .wait_while_for(&mut control, |control| control.stops == 0, HANG_GUARD);
+        drop(control);
+        let status = supervisor.status();
+        println!(
+            "session={index} suspended={} stopped_by={:?}",
+            status.suspended, status.stopped_by
+        );
+        assert!(!waited.timed_out(), "session {index}: hang guard expired");
+        assert_eq!(status.stopped_by, Some(StopSource::Hotkey));
+    }
 }
