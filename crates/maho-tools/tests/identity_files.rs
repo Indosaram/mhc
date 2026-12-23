@@ -1,10 +1,14 @@
 // senpi#7528: the file tools refuse a protected identity file, including a hard link to it, before they read or
 // overwrite it, and report the refusal itself rather than a wrapped error code.
 use maho_machine_ops::with_device_identity_directory;
-use maho_tools::definition::{AbortSignal, ToolCall, ToolDefinition, ToolError, ToolResult};
+use maho_tools::definition::{
+    AbortSignal, ToolCall, ToolContent, ToolDefinition, ToolError, ToolResult,
+};
 use maho_tools::edit::{EditToolOptions, create_edit_tool_definition};
+use maho_tools::find::{FindToolOptions, create_find_tool_definition};
 use maho_tools::grep::engine::{GrepEngineRequest, GrepMode};
 use maho_tools::grep::{GrepToolOptions, create_grep_tool_definition, rg_engine};
+use maho_tools::ls::{LsToolOptions, create_ls_tool_definition};
 use maho_tools::managed_tools::{ManagedTool, find_on_path, set_managed_tool_resolver};
 use maho_tools::write::{WriteToolOptions, create_write_tool_definition};
 use serde_json::{Value, json};
@@ -297,4 +301,116 @@ async fn the_rg_engine_never_reads_a_candidate_swapped_for_an_identity_link_afte
         ]
     );
     assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
+const SHARED_HOME_PROBE: &str = "MAHO_TOOLS_SHARED_HOME_PROBE";
+
+/// ls, find and both grep engines over `~/.omo` and over a worktree in it. The worktree holds hard links to the identity
+/// files, all of which hold the word the searches look for.
+async fn check_searches_below_the_shared_home(home: &Path) {
+    let omo = home.join(".omo");
+    let worktree = omo.join("agent/wt/x");
+    std::fs::create_dir_all(&worktree).expect("mkdir worktree");
+    for (name, alias) in [
+        ("device-identity.json", "alias.txt"),
+        ("device-identity.pending", "alias-pending.txt"),
+        ("device-identity.json.bak", "alias-bak.txt"),
+    ] {
+        std::fs::write(omo.join(name), "needle in an identity\n").expect("write identity");
+        std::fs::hard_link(omo.join(name), worktree.join(alias)).expect("hard link");
+    }
+    std::fs::write(worktree.join("plain.txt"), "needle\n").expect("write plain");
+    std::fs::write(omo.join("settings.txt"), "needle\n").expect("write settings");
+
+    let ls = create_ls_tool_definition(worktree.clone(), LsToolOptions::default());
+    let find = create_find_tool_definition(worktree.clone(), FindToolOptions::default());
+    let grep = create_grep_tool_definition(worktree.clone(), GrepToolOptions::default());
+    for (dir, expected) in [
+        (&worktree, &["plain.txt"][..]),
+        (&omo, &["plain.txt", "settings.txt"][..]),
+    ] {
+        let path = dir.to_string_lossy().into_owned();
+        for (tool, params) in [
+            (&find, json!({"pattern": "*.*", "path": path})),
+            (&grep, json!({"pattern": "needle", "path": path})),
+        ] {
+            let result = run(tool, params).await.expect("the search answers");
+            let text = serde_json::to_string(&result.content).expect("json");
+            for name in expected {
+                assert!(text.contains(name), "{name}: {text}");
+            }
+            for hidden in ["device-identity", "alias", "in an identity"] {
+                assert!(!text.contains(hidden), "{hidden}: {text}");
+            }
+        }
+
+        let request = GrepEngineRequest {
+            pattern: "needle".into(),
+            cwd: path.clone(),
+            paths: vec![path],
+            mode: Some(GrepMode::Files),
+            ..Default::default()
+        };
+        let searched = rg_engine::search(request, &AbortSignal::default())
+            .await
+            .expect("the rg engine answers");
+        let names: Vec<_> = searched
+            .file_counts
+            .iter()
+            .map(|file| file.path.rsplit('/').next().expect("a file name"))
+            .collect();
+        assert_eq!(names, expected);
+        assert!(searched.warnings.is_empty(), "{:?}", searched.warnings);
+    }
+    for (dir, expected) in [(&worktree, "plain.txt"), (&omo, "agent/\nsettings.txt")] {
+        let result = run(&ls, json!({"path": dir.to_string_lossy()}))
+            .await
+            .expect("ls answers");
+        assert!(
+            matches!(&result.content[0], ToolContent::Text { text, .. } if text.trim_end() == expected),
+            "{:?}",
+            result.content
+        );
+    }
+
+    // Named directly, an identity and a hard link to it are still refused.
+    for name in ["alias.txt", "alias-pending.txt", "alias-bak.txt"] {
+        let error = run(&grep, json!({"pattern": "needle", "path": name}))
+            .await
+            .expect_err("an identity alias is refused");
+        assert!(
+            error.to_string().starts_with("IDENTITY_FILE_REFUSED"),
+            "{error}"
+        );
+    }
+}
+
+/// HOME belongs to the whole process, so the checks run in a child that has its own.
+#[test]
+fn ls_find_and_grep_search_below_the_shared_home_without_the_identity_files() {
+    if let Some(home) = std::env::var_os(SHARED_HOME_PROBE) {
+        tokio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(check_searches_below_the_shared_home(Path::new(&home)));
+        return;
+    }
+    let home = tempfile::tempdir().expect("tempdir");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "identity_files::ls_find_and_grep_search_below_the_shared_home_without_the_identity_files",
+            "--nocapture",
+        ])
+        .env(SHARED_HOME_PROBE, home.path())
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("OMO_DEVICE_SERVICE_STATE_DIR")
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

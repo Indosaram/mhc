@@ -1104,7 +1104,8 @@ async fn files_refuse_a_protected_identity_and_its_aliases() {
 #[tokio::test]
 async fn files_enumeration_skips_a_protected_identity_directory() {
     let f = Fixture::create(false).await;
-    let (service, _identity) = identity_service(&f).await;
+    let (service, identity) = identity_service(&f).await;
+    std::fs::hard_link(&identity, f.root.join("alias.txt")).expect("hard link");
     tokio::fs::write(service.join("notes.txt"), "needle\n")
         .await
         .expect("write notes");
@@ -1134,6 +1135,7 @@ async fn files_enumeration_skips_a_protected_identity_directory() {
         let names: Vec<&str> = listed.entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"plain.txt"), "{names:?}");
         assert!(!names.contains(&"svc"), "{names:?}");
+        assert!(!names.contains(&"alias.txt"), "{names:?}");
 
         assert_identity_refused(
             f.ops
@@ -1176,6 +1178,7 @@ async fn files_enumeration_skips_a_protected_identity_directory() {
                 .collect();
             assert!(paths.contains(&f.root.join("plain.txt")), "{paths:?}");
             assert!(paths.iter().all(|p| !p.starts_with(&service)), "{paths:?}");
+            assert!(!paths.contains(&f.root.join("alias.txt")), "{paths:?}");
         }
     })
     .await;
