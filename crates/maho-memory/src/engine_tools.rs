@@ -405,14 +405,10 @@ mod tests {
     async fn a_patch_on_a_converted_checkout_commits_its_own_line_only() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
-        let committed = store.committed_text("system/human.md").expect("seed");
-        let last = committed.lines().last().expect("line");
         convert_line_endings(&store);
-        let patch = format!(
-            "*** Begin Patch\n*** Update File: system/human.md\n@@\n {last}\n+Works at night.\n*** End Patch"
-        );
+        let patch = "*** Begin Patch\n*** Update File: system/human.md\n@@\n ## Explicit\n+Works at night.\n*** End Patch";
 
-        apply_patch(&store, &patch, None).await.expect("apply");
+        apply_patch(&store, patch, None).await.expect("apply");
 
         let changed = store
             .git_ok(

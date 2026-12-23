@@ -526,7 +526,6 @@ mod tests {
         let (server, store) = server(dir.path());
         let path = "system/human.md";
         let committed = store.committed_text(path).expect("seed");
-        let last = committed.lines().last().expect("line");
         std::fs::write(
             store.paths.repo.join(path),
             committed.replace('\n', "\r\n"),
@@ -536,7 +535,7 @@ mod tests {
         let result = call(
             &server,
             "memory",
-            json!({"command": "str_replace", "reason": "r", "file_path": path, "old_string": last, "new_string": "Works at night."}),
+            json!({"command": "str_replace", "reason": "r", "file_path": path, "old_string": "## Explicit", "new_string": "Works at night."}),
         );
 
         assert!(result.get("isError").is_none(), "{result}");
