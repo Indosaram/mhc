@@ -48,9 +48,10 @@ Delivery (JSON object): `version` (1), `delivery_id` (unique string, `[A-Za-z0-9
 
 ## 3. Liveness
 
-A record is live when its `pid` is a running process (on Linux: `/proc/<pid>` exists; elsewhere
-the record is trusted). Listing removes records whose process is gone. A session removes its own
-record when it shuts down or switches to another session.
+A record is live unless the system reports that no process has its `pid`; this works the same on
+Linux, macOS and Windows. Listing removes records whose process is gone. When the system does not
+answer, the record is kept. A later process that reuses the `pid` keeps the record too. A session
+removes its own record when it shuts down or switches to another session.
 
 ## 4. Targets
 
@@ -125,7 +126,7 @@ delivery id. Exit 1 with a message on a resolution error; exit 2 on bad usage.
 1. Store: endpoint and delivery round-trip; temp files and dotfiles ignored; unparsable files
    ignored; deliveries ordered by `created_at`.
 2. Targets: exact id, case-insensitive name, unique prefix (≥ 4), ambiguity and no-match errors,
-   self-send refused, dead records pruned.
+   self-send refused, dead records pruned, records of unknown liveness kept.
 3. Receive: a delivery becomes one `session_control_delivery` message with the details of §5 and
    the header, steer/follow-up mapping, file removed, duplicate id delivered once, a failed send
    keeps the file.
