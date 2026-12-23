@@ -8,7 +8,8 @@ use std::io;
 /// long-lived one then keeps the caller's pipe open after this process ends. `Stdio::inherit()` still works, because
 /// std gives the child an inheritable duplicate.
 ///
-/// Must not run in the internal roles: `windows_breakaway` passes these handles on as they are.
+/// The launcher and the payload each call it: a payload cannot see the handle its launcher holds. Must not run in the
+/// internal roles: `windows_breakaway` in maho-tool-child passes these handles on as they are.
 pub fn make_std_handles_private() -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -48,7 +49,7 @@ pub fn has_console() -> bool {
 mod win32 {
     use std::io;
     use windows_sys::Win32::Foundation::{
-        HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Console::{GetConsoleMode, GetStdHandle, STD_HANDLE};
 
@@ -81,20 +82,11 @@ mod win32 {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
     use std::os::windows::io::AsRawHandle;
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc;
-    use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-        SetHandleInformation,
+        GetHandleInformation, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE,
     };
-
-    const BOUND: Duration = Duration::from_secs(60);
-    const ROLE: &str = "MAHO_STD_HANDLES_PROBE_ROLE";
-    const ADDRESS: &str = "MAHO_STD_HANDLES_PROBE_ADDRESS";
 
     fn inheritable(handle: HANDLE) -> bool {
         let mut flags = 0;
@@ -123,76 +115,5 @@ mod tests {
     fn a_missing_standard_stream_is_skipped() {
         assert!(win32::present(std::ptr::null_mut()).is_none());
         assert!(win32::present(INVALID_HANDLE_VALUE).is_none());
-    }
-
-    fn probe(role: &str, address: &str) -> Command {
-        let mut command = Command::new(std::env::current_exe().expect("test executable"));
-        command
-            .args([
-                "--exact",
-                "std_handles::tests::a_reader_sees_the_end_while_a_grandchild_still_runs",
-                "--nocapture",
-            ])
-            .env(ROLE, role)
-            .env(ADDRESS, address)
-            .stdin(Stdio::null());
-        command
-    }
-
-    /// The test process reads the output of a middle process that starts a grandchild and ends. The grandchild echoes
-    /// on a socket until the test closes it, so it is alive for exactly as long as the test wants.
-    #[test]
-    fn a_reader_sees_the_end_while_a_grandchild_still_runs() {
-        if let Ok(role) = std::env::var(ROLE) {
-            let address = std::env::var(ADDRESS).expect("address");
-            if role == "middle" {
-                make_std_handles_private().expect("private standard handles");
-                let grandchild = probe("grandchild", &address)
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("start the grandchild");
-                // It outlives this process on purpose; the test ends it.
-                std::mem::forget(grandchild);
-            } else {
-                let mut stream = TcpStream::connect(address).expect("connect");
-                let mut reader = stream.try_clone().expect("second handle");
-                std::io::copy(&mut reader, &mut stream).expect("echo");
-            }
-            return;
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
-        let address = listener.local_addr().expect("address").to_string();
-        let mut middle = probe("middle", &address)
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start the middle process");
-        let (connected, connection) = mpsc::channel();
-        std::thread::spawn(move || connected.send(listener.accept()));
-        let (mut grandchild, _) = connection
-            .recv_timeout(BOUND)
-            .expect("the grandchild connects in time")
-            .expect("accept");
-
-        let mut stdout = middle.stdout.take().expect("piped stdout");
-        let (ended, end) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            ended.send(stdout.read_to_string(&mut text))
-        });
-        end.recv_timeout(BOUND)
-            .expect("the pipe ends although the grandchild runs")
-            .expect("read stdout");
-        assert!(middle.wait().expect("middle process").success());
-
-        grandchild
-            .set_read_timeout(Some(BOUND))
-            .expect("read timeout");
-        grandchild.write_all(b"?").expect("ask the grandchild");
-        let mut answer = [0u8; 1];
-        grandchild
-            .read_exact(&mut answer)
-            .expect("the grandchild still runs");
-        assert_eq!(&answer, b"?");
     }
 }

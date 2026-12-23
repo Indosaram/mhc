@@ -37,7 +37,7 @@ fn main() {
     maho_cli::internal_role::run_internal_role();
     // Before anything can spawn: no descendant may keep this process's stdio pipes open behind its
     // back. After the internal roles, which pass their standard handles on as they are.
-    if let Err(error) = maho_tool_child::std_handles::make_std_handles_private() {
+    if let Err(error) = maho_process_env::std_handles::make_std_handles_private() {
         use std::io::Write;
         let _ = writeln!(
             std::io::stderr(),

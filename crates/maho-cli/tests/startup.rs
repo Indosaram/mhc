@@ -181,6 +181,99 @@ mod windows {
         );
     }
 
+    /// The real launcher runs this test executable as its payload. The payload makes its standard handles private,
+    /// starts a grandchild and ends; the reader of the launcher's output must then see the end. The grandchild echoes on
+    /// a socket until the test closes it, so it is alive for exactly as long as the test wants.
+    #[test]
+    fn a_reader_of_the_launcher_sees_the_end_while_a_grandchild_still_runs() {
+        use crate::native_update_support::{copy_file_cheap, fixture, install_versioned, launcher};
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::process::Command;
+        use std::sync::mpsc;
+        const ROLE: &str = "MAHO_STDIO_PROBE_ROLE";
+        const ADDRESS: &str = "MAHO_STDIO_PROBE_ADDRESS";
+        const EXECUTABLE: &str = "MAHO_STDIO_PROBE_EXECUTABLE";
+        const ARGS: [&str; 3] = [
+            "--exact",
+            "startup::windows::a_reader_of_the_launcher_sees_the_end_while_a_grandchild_still_runs",
+            "--nocapture",
+        ];
+        if let Ok(role) = std::env::var(ROLE) {
+            if role == "payload" {
+                maho_process_env::std_handles::make_std_handles_private()
+                    .expect("private standard handles");
+                // Not the installed copy: the fixture could not delete that one while it runs.
+                let grandchild = Command::new(std::env::var_os(EXECUTABLE).expect("executable"))
+                    .args(ARGS)
+                    .env(ROLE, "grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("start the grandchild");
+                // It outlives this process on purpose; the test ends it.
+                std::mem::forget(grandchild);
+            } else {
+                let address = std::env::var(ADDRESS).expect("address");
+                let mut stream = TcpStream::connect(address).expect("connect");
+                let mut reader = stream.try_clone().expect("second handle");
+                std::io::copy(&mut reader, &mut stream).expect("echo");
+            }
+            return;
+        }
+        let executable = std::env::current_exe().expect("test executable");
+        let fx = fixture();
+        let package = fx.dir.path().join("package");
+        std::fs::create_dir(&package).expect("package directory");
+        copy_file_cheap(&executable, &package.join("mhc.exe")).expect("payload");
+        copy_file_cheap(
+            std::path::Path::new(env!("CARGO_BIN_EXE_mhc-launcher")),
+            &package.join("mhc-launcher.exe"),
+        )
+        .expect("launcher");
+        install_versioned(&fx, "1.0.0", &package, None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
+        let address = listener.local_addr().expect("address").to_string();
+        let mut started = Command::new(launcher(&fx))
+            .args(ARGS)
+            .env(ROLE, "payload")
+            .env(ADDRESS, address)
+            .env(EXECUTABLE, &executable)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the launcher");
+        let (connected, connection) = mpsc::channel();
+        std::thread::spawn(move || connected.send(listener.accept()));
+        let (mut grandchild, _) = connection
+            .recv_timeout(BOUND)
+            .expect("the grandchild connects in time")
+            .expect("accept");
+
+        let mut stdout = started.stdout.take().expect("piped stdout");
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            ended.send(stdout.read_to_string(&mut text))
+        });
+        end.recv_timeout(BOUND)
+            .expect("the pipe ends although the grandchild runs")
+            .expect("read stdout");
+        assert!(started.wait().expect("launcher").success());
+
+        grandchild
+            .set_read_timeout(Some(BOUND))
+            .expect("read timeout");
+        grandchild.write_all(b"?").expect("ask the grandchild");
+        let mut answer = [0u8; 1];
+        grandchild
+            .read_exact(&mut answer)
+            .expect("the grandchild still runs");
+        assert_eq!(&answer, b"?");
+    }
+
     /// The internal roles run before mhc makes its standard handles private, because a detached launch passes them on
     /// as they are. The middle process joins a job like the tool child's: Windows refuses the breakaway otherwise.
     /// The shim has no pid descriptor here, so only the detached command's own streams are checked.
