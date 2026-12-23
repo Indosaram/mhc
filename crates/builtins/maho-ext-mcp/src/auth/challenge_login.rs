@@ -42,11 +42,19 @@ pub fn system_browser_opener() -> BrowserOpener {
         command
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        spawn_reaped(&mut command)
             .map(|_| ())
             .map_err(|error| error.to_string())
     })
+}
+
+/// Spawns `command` and waits for it on its own thread: a dropped `Child` stays a zombie on Unix.
+fn spawn_reaped(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>>> {
+    let mut child = command.spawn()?;
+    Ok(std::thread::spawn(move || child.wait()))
 }
 
 pub struct InteractiveChallengeHandler {
@@ -133,5 +141,26 @@ impl McpAuthChallengeHandler for InteractiveChallengeHandler {
                 .ok_or_else(|| auth_error("MCP connection is gone"))?;
             connection.renew().await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_opener_that_exits_is_waited_for_and_a_missing_one_is_an_error() {
+        let (shell, flag) = if cfg!(windows) {
+            ("cmd", "/c")
+        } else {
+            ("sh", "-c")
+        };
+        let waiter =
+            spawn_reaped(std::process::Command::new(shell).args([flag, "exit 7"])).unwrap();
+        assert_eq!(waiter.join().unwrap().unwrap().code(), Some(7));
+
+        let root = tempfile::tempdir().unwrap();
+        let missing = spawn_reaped(&mut std::process::Command::new(root.path().join("opener")));
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
     }
 }

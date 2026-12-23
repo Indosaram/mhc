@@ -53,6 +53,43 @@ async fn diagnostic_overflow_kills_the_child_even_when_the_other_stream_stays_op
     }
 }
 #[tokio::test]
+async fn diagnostic_timeout_ends_the_server_behind_a_wrapper() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = format!("require('node:net').connect({port},'127.0.0.1');");
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.args = Some(vec![
+        "-e".into(),
+        "require('node:child_process').spawn(process.execPath,['-e',process.argv[1]],{stdio:'ignore'});"
+            .into(),
+        server,
+    ]);
+    let logger = Arc::new(Mutex::new(
+        McpLogger::new("wrapped", root.path(), None).unwrap(),
+    ));
+    let error = maho_ext_mcp::diagnose::diagnose_mcp_connect_failure(
+        "wrapped",
+        &config,
+        None,
+        &McpError::new(McpErrorKind::Connect, "failed"),
+        logger,
+    )
+    .await;
+    assert!(error.message.contains("timed out"), "{}", error.message);
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // The server never writes or closes: its socket ends (EOF or reset) only when it is killed.
+    let mut byte = [0; 1];
+    let ended = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut byte))
+        .await
+        .expect("the server outlived its diagnostic run");
+    assert!(matches!(ended, Ok(0) | Err(_)));
+}
+#[tokio::test]
 async fn stderr_diagnostics_are_redacted_and_retained() {
     let root = tempfile::tempdir().unwrap();
     let mut config = config();

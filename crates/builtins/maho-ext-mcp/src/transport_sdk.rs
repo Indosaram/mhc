@@ -7,6 +7,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -279,6 +281,50 @@ fn failure(server: &str, kind: McpErrorKind, message: impl Into<String>, phase: 
     error.phase = Some(phase.into());
     error
 }
+/// What to spawn for a server's `command`, given the environment and directory the server gets.
+///
+/// `Command` alone finds only `.exe` files by name on Windows, so `npx` needs its `npx.cmd` path.
+pub fn stdio_program(
+    command: &str,
+    cwd: Option<&str>,
+    env: &BTreeMap<String, OsString>,
+    windows: bool,
+) -> OsString {
+    let cwd = Path::new(cwd.unwrap_or("."));
+    // The server starts in `cwd`, where a relative result would no longer point at the file.
+    let cwd = std::path::absolute(cwd).unwrap_or_else(|_| PathBuf::from(cwd));
+    maho_support::program::spawn_program(
+        command,
+        &maho_support::program::ProgramSearch {
+            env: &|name| env.get(name).cloned(),
+            cwd: &cwd,
+            windows,
+        },
+    )
+}
+/// The spawn shared by the transport and the diagnostic rerun; the caller picks stdin.
+pub(crate) fn stdio_command(
+    command: &str,
+    args: &[String],
+    cwd: Option<&str>,
+    env: &BTreeMap<String, OsString>,
+) -> Command {
+    let mut process = Command::new(stdio_program(command, cwd, env, cfg!(windows)));
+    process
+        .args(args)
+        .env_clear()
+        .envs(env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(cwd) = cwd {
+        process.current_dir(cwd);
+    }
+    // senpi#3965: an MCP server command can be a console-subsystem exe on Windows; never flash its own console window.
+    #[cfg(windows)]
+    process.creation_flags(0x0800_0000);
+    process
+}
 impl McpClient {
     pub async fn materialize_stdio(
         server: &str,
@@ -307,40 +353,9 @@ impl McpClient {
                 "create",
             ));
         };
-        let mut process = Command::new(command);
-        process.args(args).env_clear();
-        if !project_policy {
-            for key in [
-                "HOME",
-                "LOGNAME",
-                "PATH",
-                "SHELL",
-                "TERM",
-                "USER",
-                "USERPROFILE",
-                "SystemRoot",
-                "ComSpec",
-                "PATHEXT",
-                "TEMP",
-                "TMP",
-                "USERNAME",
-            ] {
-                if let Some(value) = std::env::var_os(key)
-                    && !value.to_string_lossy().starts_with("()")
-                {
-                    process.env(key, value);
-                }
-            }
-        }
-        process
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if let Some(cwd) = cwd {
-            process.current_dir(cwd);
-        }
+        let env = crate::stdio_env::spawn_env(env, !project_policy);
+        let mut process = stdio_command(command, args, cwd.as_deref(), &env);
+        process.stdin(Stdio::piped());
         let mut child = process
             .spawn()
             .map_err(|e| failure(server, McpErrorKind::Connect, e.to_string(), "create"))?;

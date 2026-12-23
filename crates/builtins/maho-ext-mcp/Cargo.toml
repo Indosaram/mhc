@@ -21,6 +21,7 @@ maho-ext-tool-search = { path = "../maho-ext-tool-search" }
 maho-ai = { path = "../../maho-ai" }
 maho-agent = { path = "../../maho-agent" }
 maho-core = { path = "../../maho-core" }
+maho-support = { path = "../../maho-support" }
 serde_path_to_error = "=0.1.20"
 tempfile = "=3.27.0"
 getrandom = "=0.4.2"
