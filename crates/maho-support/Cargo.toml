@@ -1,6 +1,6 @@
 [package]
 name = "maho-support"
-description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, PATH lookup) and, behind the download feature, bounded program downloads and archive extraction."
+description = "Small shared helpers (JSONC, atomic writes, path containment, logging hook, program lookup, directory links) and, behind the download feature, bounded program downloads and archive extraction."
 version.workspace = true
 edition.workspace = true
 publish = false
@@ -18,9 +18,19 @@ zip = { version = "=9.2.2", default-features = false, features = ["deflate"], op
 tar = { version = "=0.4.46", optional = true }
 flate2 = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# dir_link.rs: junctions (FSCTL_SET_REPARSE_POINT).
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "time"] }
 
-[lints]
-workspace = true
+# Mirrors the workspace lints with unsafe_code = "deny": dir_link.rs calls DeviceIoControl to make
+# a Windows junction.
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[lints.clippy]
+unwrap_used = "deny"

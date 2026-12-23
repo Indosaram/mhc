@@ -1,6 +1,8 @@
 //! Process-wide log hook, PATH lookup and small string helpers.
 
+use crate::program::{ProgramSearch, find_program};
 use serde_json::Value;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -29,36 +31,34 @@ pub fn log(message: &str, data: Option<&Value>) {
 
 /// Looks `name` up on `PATH` after rejecting anything that is not a plain program name.
 pub fn which_safe(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").or_else(|| std::env::var_os("Path"))?;
-    which_safe_in(name, &path.to_string_lossy())
+    find_plain_program(name, &process_env)
 }
 
 /// [`which_safe`] against an explicit search path string.
 pub fn which_safe_in(name: &str, search_path: &str) -> Option<PathBuf> {
+    find_plain_program(name, &|variable: &str| {
+        if variable.eq_ignore_ascii_case("PATH") {
+            Some(search_path.into())
+        } else {
+            process_env(variable)
+        }
+    })
+}
+
+fn process_env(variable: &str) -> Option<OsString> {
+    std::env::var_os(variable)
+}
+
+fn find_plain_program(name: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if !is_plain_program_name(name) {
         return None;
     }
-    let separator = if cfg!(windows) { ';' } else { ':' };
-    let has_extension = Path::new(name).extension().is_some();
-    for entry in search_path
-        .split(separator)
-        .filter(|entry| !entry.is_empty())
-    {
-        let dir = Path::new(entry);
-        let mut candidates = vec![dir.join(name)];
-        if cfg!(windows) && !has_extension {
-            for ext in [".exe", ".cmd", ".bat", ".com"] {
-                candidates.push(dir.join(format!("{name}{ext}")));
-            }
-        }
-        if let Some(found) = candidates
-            .into_iter()
-            .find(|candidate| is_executable_file(candidate))
-        {
-            return Some(found);
-        }
-    }
-    None
+    let search = ProgramSearch {
+        env,
+        cwd: Path::new(""),
+        windows: cfg!(windows),
+    };
+    find_program(name, &search)
 }
 
 fn is_plain_program_name(name: &str) -> bool {
@@ -67,24 +67,6 @@ fn is_plain_program_name(name: &str) -> bool {
     }
     let bytes = name.as_bytes();
     !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
 }
 
 /// Concatenation keeping the first occurrence of each string.
