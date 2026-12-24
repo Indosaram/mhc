@@ -1037,7 +1037,7 @@ mod tests {
             .await
             .unwrap();
         let (url, instructions) = events.recv().await.unwrap();
-        assert!(instructions.contains("Another sign-in"));
+        assert!(instructions.contains("taken by another program or reserved by the system"));
         assert_eq!(redirect_uri(&url), REDIRECT_URI);
         assert_eq!(credential.get_extra_str("accountId"), Some("acct"));
         let requests = transport.requests();
