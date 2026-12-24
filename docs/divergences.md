@@ -125,6 +125,7 @@ with the real paths it touched.
 | FIND-NO-FD | `crates/maho-machine-ops/src/files/glob.rs` | `find` fails with "fd is not available and could not be downloaded" | `find` walks the tree itself, honouring `.gitignore` and `.ignore` and skipping `.git`; `.fdignore` is not read | Install `fd` to use it |
 | MINTTY-REFUSE | `crates/maho-cli/src/cli/startup.rs` | There is no such check | On Windows the terminal UI is refused with advice when stdin or stdout is a mintty pipe and not a console; `mhc config`, `mhc setup` without `--provider` and the `--resume` picker too. `install` and `remove` treat the project as untrusted instead of asking. Print, JSON and RPC modes work | `winpty mhc`, `MSYS=enable_pcon`, or another terminal |
 | WIN-STDIO-PRIVATE | `crates/maho-process-env/src/std_handles.rs`, `crates/maho-cli/src/main.rs`, `crates/maho-cli/src/bin/mhc_launcher.rs` | Child processes can inherit the standard handles | mhc and its launcher make their standard handles non-inheritable at startup, so a background process does not hold the caller's pipe open | N/A |
+| TOOL-PIN | `crates/maho-cli/src/utils/tools_manager.rs` | A missing `fd` or `rg` is downloaded from the latest GitHub release and installed without a checksum | One pinned release of each is downloaded, and an archive whose SHA-256 is not the recorded one is not installed | Install `fd` or `rg` yourself; one on `PATH` is used as it is |
 
 ## Further reading
 - [docs/parity.md](parity.md) — Upstream parity tracking and verification
