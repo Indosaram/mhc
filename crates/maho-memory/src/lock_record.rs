@@ -8,6 +8,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// What `process_start` holds when the system did not tell when the holder started.
+pub const UNAVAILABLE_PROCESS_START: &str = "unavailable";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockRecord {
     pub pid: u32,
@@ -22,6 +25,11 @@ pub struct LockRecord {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_activity_lock: Option<bool>,
+    /// The holder keeps the operating system's lock on the file next to the lock file
+    /// ([`crate::lock_acquire::HOLDER_SUFFIX`]) for as long as it holds this lock. Not the same as
+    /// `git_activity_lock`, which records that such locks exist, not that one is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_lock: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -70,6 +78,10 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
         Some(_) => return None,
     };
 
+    let literal_true = |field: &str| {
+        matches!(object.get(field), Some(serde_json::Value::Bool(true))).then_some(true)
+    };
+
     Some(LockRecord {
         pid,
         process_start,
@@ -78,11 +90,8 @@ pub fn parse_lock_record(content: &str) -> Option<LockRecord> {
         created_at,
         purpose,
         run_id,
-        git_activity_lock: matches!(
-            object.get("git_activity_lock"),
-            Some(serde_json::Value::Bool(true))
-        )
-        .then_some(true),
+        git_activity_lock: literal_true("git_activity_lock"),
+        holder_lock: literal_true("holder_lock"),
     })
 }
 
@@ -117,13 +126,15 @@ pub fn create_lock_record(
         pid,
         process_start: host
             .process_start(pid)
-            .unwrap_or_else(|| "unavailable".to_owned()),
+            .unwrap_or_else(|| UNAVAILABLE_PROCESS_START.to_owned()),
         hostname: host.hostname(),
         nonce: host.nonce(),
         created_at: host.now(),
         purpose: purpose.to_owned(),
         run_id: options.run_id,
         git_activity_lock: host.os_file_lock_available().then_some(true),
+        // Set by the acquisition, which alone knows whether it holds the lock.
+        holder_lock: None,
     })
 }
 
@@ -189,6 +200,7 @@ mod tests {
             purpose: "reflection-scheduler".to_owned(),
             run_id: Some("run-abc".to_owned()),
             git_activity_lock: Some(true),
+            holder_lock: Some(true),
         };
         let parsed =
             parse_lock_record(&serde_json::to_string(&original).expect("json")).expect("record");
@@ -208,6 +220,27 @@ mod tests {
         let record = parse_lock_record(json).expect("record");
         assert_eq!(record.run_id, None);
         assert_eq!(record.git_activity_lock, None);
+        assert_eq!(record.holder_lock, None);
+    }
+
+    #[test]
+    fn holder_lock_is_true_only_when_literally_true() {
+        for (value, expected) in [
+            ("true", Some(true)),
+            ("false", None),
+            ("\"true\"", None),
+            ("1", None),
+        ] {
+            let json = valid_json().replace(
+                "\"git_activity_lock\": true",
+                &format!("\"git_activity_lock\": true, \"holder_lock\": {value}"),
+            );
+            assert_eq!(
+                parse_lock_record(&json).expect("record").holder_lock,
+                expected,
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -419,5 +452,6 @@ mod tests {
         let json = serde_json::to_string(&record).expect("json");
         assert!(!json.contains("run_id"));
         assert!(!json.contains("git_activity_lock"));
+        assert!(!json.contains("holder_lock"));
     }
 }

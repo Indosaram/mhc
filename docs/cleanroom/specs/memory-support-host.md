@@ -24,24 +24,19 @@ The upstream implementation called `gethostname(2)` first. This crate forbids `u
 needs it, so the kernel's procfs entry is the primary source instead: it is the same value the syscall
 returns on Linux, read without unsafe. The fallback order below it is unchanged.
 
-## `unknown` is a wildcard, deliberately
+## `unknown` is not a wildcard
 
-`same_machine_for(recorded, current)` returns true when `recorded == current` **or** `recorded == "unknown"`.
-
-`unknown` is what builds wrote before the OS name was consulted. A record carrying it *might* be ours.
-Treating it as foreign would make every such owner permanently unreclaimable — a store no one can ever lock
-again. The wildcard under-claims safety, and the liveness check that runs before reclaim covers that gap.
+A record from `unknown` can come from any machine that did not tell its name, such as an older version on
+a Mac that shares the store with a Linux container. Its pid means nothing here, so it counts as this host
+only when this host is `unknown` too. Elsewhere the lock is kept and the message says when to delete it.
 
 ## Process start tokens
 
-`process_start(pid)` returns `proc-start:<field 22 of /proc/<pid>/stat>`, i.e. clock ticks since boot.
+`process_start(pid)` returns the start token of `maho_support::process_probe` behind the scheme of this
+system (`proc-start:`, `darwin-start:`, `windows-start:`; see `memory-lock-liveness.md`).
 
 This distinguishes a live process from a later process that reused its pid. `None` means *cannot prove*, and
 a record stores `unavailable` — which a caller must read as "do not reclaim", never as "gone".
-
-Field 2 of `stat` is the executable name in parentheses and may contain spaces **and** parentheses, so the
-line is split after its last `) ` rather than tokenized from the start. Getting this wrong shifts every
-field after it and yields a start token for the wrong position in the file.
 
 ## `SystemLockHost`
 
@@ -50,7 +45,7 @@ hostname. Before this module the MIT crate had the trait and test fakes only —
 so nothing could create a real lock record. `SystemLockHost` is that implementation:
 
 - `process_id` — `std::process::id()`
-- `process_start` — the procfs token above
+- `process_start` — the token above
 - `hostname` — [`hostname`]
 - `nonce` — `random_ids::random_uuid()`
 - `now` — UTC ISO-8601 with milliseconds and `Z`

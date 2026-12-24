@@ -173,9 +173,9 @@ pub use kibitzer::{DeliveryVia, Kibitzer, Nudge, ToolResultGate};
 pub use ledger::{LedgerFile, SessionLedger, Surfaced, content_hash, sanitize_session_filename};
 pub use legacy::{ImportOptions, ImportReport};
 pub use lock_acquire::{
-    AcquireError, Freshness, INCOMPLETE_LOCK_GRACE_MS, Liveness, LocalHost, LockContention,
-    WithLockError, freshness, is_held, open_lock_handle, publish, read_owner, release, try_acquire,
-    with_lock,
+    AcquireError, Freshness, HeldLock, HolderLock, INCOMPLETE_LOCK_GRACE_MS, Liveness, LocalHost,
+    LockContention, WithLockError, freshness, is_held, open_lock_handle, publish, read_owner,
+    release, try_acquire, with_lock,
 };
 pub use lock_record::{
     CreateLockRecordOptions, LockHost, LockRecord, LockRecordError, create_lock_record,

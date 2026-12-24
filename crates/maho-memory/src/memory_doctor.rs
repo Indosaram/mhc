@@ -8,11 +8,10 @@ use serde_json::{Value, json};
 
 use crate::agreements::Agreements;
 use crate::audit::{MemoryAuditOptions, audit_files};
-use crate::engine::{EngineConfig, MemoryStore};
+use crate::engine::{EngineConfig, MemoryStore, lock_state};
 use crate::failure_backoff::FailureState;
-use crate::lock_acquire::{REMOVAL_GUARD_SUFFIX, read_owner, release};
+use crate::lock_acquire::{Freshness, HOLDER_SUFFIX, LockState, REMOVAL_GUARD_SUFFIX, release};
 use crate::lock_record::LockRecord;
-use crate::stale_holder::{ProcessLiveness, ReflectionLockProbe, SystemReflectionLockProbe};
 
 /// The argument grammar, quoted in every usage error.
 pub const USAGE: &str = "Usage: /memory doctor [--json] [--fix [--dry-run]]";
@@ -157,7 +156,7 @@ pub fn parse_options(raw: &str) -> Result<Options, String> {
     Ok(options)
 }
 
-/// A lock file whose owner is a dead process on this host.
+/// A lock file whose owner is proven dead.
 struct StaleLock {
     path: PathBuf,
     record: LockRecord,
@@ -173,7 +172,9 @@ impl StaleLock {
 
 /// Files next to the lock files that are not locks themselves.
 fn is_lock_helper(name: &str) -> bool {
-    name.contains(".candidate-") || name.ends_with(REMOVAL_GUARD_SUFFIX)
+    name.contains(".candidate-")
+        || name.ends_with(REMOVAL_GUARD_SUFFIX)
+        || name.ends_with(HOLDER_SUFFIX)
 }
 
 fn stale_locks(store: &MemoryStore) -> Vec<StaleLock> {
@@ -188,11 +189,10 @@ fn stale_locks(store: &MemoryStore) -> Vec<StaleLock> {
         {
             continue;
         }
-        let Ok(Some(Some(record))) = read_owner(&path) else {
-            continue;
-        };
-        if crate::host_identity::same_machine(&record.hostname)
-            && SystemReflectionLockProbe.pid_liveness(record.pid) == ProcessLiveness::Dead
+        if let Ok(Some(LockState {
+            owner: Some(record),
+            freshness: Freshness::ProvenDead,
+        })) = lock_state(&path)
         {
             stale.push(StaleLock { path, record });
         }
@@ -213,21 +213,16 @@ pub fn live_lock_holders(store: &MemoryStore) -> Vec<String> {
         if is_lock_helper(&name) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
-        let Ok(Some(owner)) = read_owner(&entry.path()) else {
+        let Ok(Some(state)) = lock_state(&entry.path()) else {
             continue;
         };
-        let Some(record) = owner else {
-            holders.push(format!("{name} (being written)"));
+        if state.freshness == Freshness::ProvenDead {
             continue;
-        };
-        let same_host = crate::host_identity::same_machine(&record.hostname);
-        if !same_host || SystemReflectionLockProbe.pid_liveness(record.pid) != ProcessLiveness::Dead
-        {
-            holders.push(format!(
-                "{name} (pid {} on {})",
-                record.pid, record.hostname
-            ));
         }
+        holders.push(match state.owner {
+            Some(record) => format!("{name} (pid {} on {})", record.pid, record.hostname),
+            None => format!("{name} (being written)"),
+        });
     }
     holders.sort();
     holders
@@ -853,6 +848,7 @@ mod tests {
             purpose: "test".to_owned(),
             run_id: None,
             git_activity_lock: None,
+            holder_lock: None,
         };
         std::fs::write(
             &lock,
@@ -884,9 +880,45 @@ mod tests {
     fn a_lock_held_by_this_live_process_is_not_stale() {
         let dir = tempfile::tempdir().expect("dir");
         let store = store(dir.path());
-        let _held = store.writer_lock("test").expect("lock");
+        let held = store.writer_lock("test").expect("lock");
         assert!(stale_locks(&store).is_empty());
         assert_eq!(live_lock_holders(&store).len(), 1);
+        drop(held);
+        assert!(
+            live_lock_holders(&store).is_empty(),
+            "the files a released lock leaves are no locks"
+        );
+    }
+
+    #[test]
+    fn a_lock_from_another_host_is_stale_only_when_its_holder_is_proven_gone() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let lock = crate::locks::memory_writer_lock_path(&store.paths.locks);
+        let mut record = LockRecord {
+            pid: 1,
+            process_start: "proc-start:1".to_owned(),
+            hostname: "container-1".to_owned(),
+            nonce: "nonce-1".to_owned(),
+            created_at: crate::engine::now_iso(),
+            purpose: "test".to_owned(),
+            run_id: None,
+            git_activity_lock: None,
+            holder_lock: None,
+        };
+        let write = |record: &LockRecord| {
+            std::fs::write(&lock, serde_json::to_string(record).expect("record"))
+                .expect("lock file");
+        };
+        write(&record);
+        assert!(stale_locks(&store).is_empty());
+        assert_eq!(live_lock_holders(&store).len(), 1);
+
+        record.holder_lock = Some(true);
+        write(&record);
+        assert!(live_lock_holders(&store).is_empty());
+        let done = apply_fixes(&store, &EngineConfig::default(), false);
+        assert!(!lock.exists(), "{done:?}");
     }
 
     #[test]

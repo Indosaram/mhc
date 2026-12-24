@@ -11,7 +11,15 @@
 
 use std::path::{Path, PathBuf};
 
+use maho_support::process_probe::{ProcessProbe, probe};
 use serde_json::{Map, Value};
+
+use crate::lock_record::UNAVAILABLE_PROCESS_START;
+
+/// How much later than a record its pid's process must have started to prove that the pid was
+/// reused, when the record holds no start identity. Both times come from the wall clock, which can
+/// step by hours (a wrong zone, a clock set after boot), so only a whole day counts as proof.
+const REUSED_PID_SLACK_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReflectionLockVerdict {
@@ -46,6 +54,10 @@ pub trait ReflectionLockProbe {
     fn hostname(&self) -> String;
     fn pid_liveness(&self, pid: u32) -> ProcessLiveness;
     fn process_start_identity(&self, pid: u32) -> Result<Option<String>, String>;
+    /// When the process started, in milliseconds since the Unix epoch; `None` when that is not known.
+    fn process_started_ms(&self, _pid: u32) -> Option<u64> {
+        None
+    }
 }
 
 pub struct SystemReflectionLockProbe;
@@ -60,44 +72,10 @@ impl ReflectionLockProbe for SystemReflectionLockProbe {
     }
 
     fn pid_liveness(&self, pid: u32) -> ProcessLiveness {
-        if pid == 0 {
-            return ProcessLiveness::Unknown;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            // A zombie still has /proc/<pid> and still answers `kill -0`, so the two agree here.
-            if Path::new(&format!("/proc/{pid}")).exists() {
-                ProcessLiveness::Alive
-            } else {
-                ProcessLiveness::Dead
-            }
-        }
-        // A signal-0 send performs only an existence/permission check; no signal is delivered.
-        // `nix` wraps the syscall safely, so this crate keeps `unsafe_code = "forbid"`.
-        #[cfg(all(unix, not(target_os = "linux")))]
-        {
-            let Ok(raw) = i32::try_from(pid) else {
-                return ProcessLiveness::Unknown;
-            };
-            match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None) {
-                Ok(()) => ProcessLiveness::Alive,
-                Err(nix::errno::Errno::ESRCH) => ProcessLiveness::Dead,
-                // The process exists but belongs to another user.
-                Err(nix::errno::Errno::EPERM) => ProcessLiveness::Alive,
-                Err(_) => ProcessLiveness::Unknown,
-            }
-        }
-        #[cfg(windows)]
-        {
-            match windows_process_liveness(pid) {
-                Some(true) => ProcessLiveness::Alive,
-                Some(false) => ProcessLiveness::Dead,
-                None => ProcessLiveness::Unknown,
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            ProcessLiveness::Unknown
+        match probe(pid) {
+            ProcessProbe::Alive { .. } => ProcessLiveness::Alive,
+            ProcessProbe::Dead => ProcessLiveness::Dead,
+            ProcessProbe::Unknown => ProcessLiveness::Unknown,
         }
     }
 
@@ -105,32 +83,12 @@ impl ReflectionLockProbe for SystemReflectionLockProbe {
         use crate::lock_record::LockHost;
         Ok(crate::host_identity::SystemLockHost.process_start(pid))
     }
-}
 
-/// `OpenProcess` + `WaitForSingleObject`: `Some(true)` while the process runs, `Some(false)` once it
-/// has exited or never existed, `None` when access is denied (an elevated process we can see but not
-/// signal) or the wait itself fails. `winsafe` wraps both calls safely, so this crate keeps
-/// `unsafe_code = "forbid"`.
-#[cfg(windows)]
-fn windows_process_liveness(pid: u32) -> Option<bool> {
-    use winsafe::{HPROCESS, co};
-
-    let process = match HPROCESS::OpenProcess(
-        co::PROCESS::QUERY_LIMITED_INFORMATION | co::PROCESS::SYNCHRONIZE,
-        false,
-        pid,
-    ) {
-        Ok(process) => process,
-        // Access denied means the process exists but is not ours to inspect.
-        Err(co::ERROR::ACCESS_DENIED) => return Some(true),
-        // A pid that never existed (or the idle process) is rejected as an invalid parameter.
-        Err(co::ERROR::INVALID_PARAMETER) => return Some(false),
-        Err(_) => return None,
-    };
-    match process.WaitForSingleObject(Some(0)) {
-        Ok(co::WAIT::OBJECT_0) => Some(false),
-        Ok(co::WAIT::TIMEOUT) => Some(true),
-        _ => None,
+    fn process_started_ms(&self, pid: u32) -> Option<u64> {
+        match probe(pid) {
+            ProcessProbe::Alive { started_ms, .. } => started_ms,
+            ProcessProbe::Dead | ProcessProbe::Unknown => None,
+        }
     }
 }
 
@@ -231,33 +189,48 @@ fn identity_scheme(identity: &str) -> Option<&str> {
     }
 }
 
-/// A live pid counts as gone when its recorded start identity proves the pid was reused. An unreadable
+/// Whether the process a record names is still that process.
+///
+/// A live pid counts as gone when the recorded start identity proves the pid was reused. An unreadable
 /// or incomparable start keeps it live: a reused pid is the only thing that may override a live probe.
-fn launcher_liveness(
-    pid: f64,
+/// Older versions recorded no identity on macOS and Windows; there, a process that started long after
+/// `recorded_at` (RFC 3339) is the proof.
+pub(crate) fn recorded_process_liveness(
+    pid: u32,
     recorded_start: Option<&str>,
+    recorded_at: Option<&str>,
     probe: &dyn ReflectionLockProbe,
 ) -> ProcessLiveness {
-    let Some(pid_value) = pid_u32(pid) else {
-        return ProcessLiveness::Unknown;
-    };
-    let liveness = probe.pid_liveness(pid_value);
+    let liveness = probe.pid_liveness(pid);
     if liveness != ProcessLiveness::Alive {
         return liveness;
     }
-    let Some(recorded) = recorded_start else {
-        return liveness;
+    let reused = match recorded_start.filter(|start| *start != UNAVAILABLE_PROCESS_START) {
+        Some(recorded) => probe
+            .process_start_identity(pid)
+            .unwrap_or(None)
+            .is_some_and(|actual| {
+                identity_scheme(recorded).is_some()
+                    && identity_scheme(recorded) == identity_scheme(&actual)
+                    && recorded != actual
+            }),
+        None => started_long_after(probe.process_started_ms(pid), recorded_at),
     };
-    let actual = probe.process_start_identity(pid_value).unwrap_or(None);
-    match actual {
-        Some(actual)
-            if identity_scheme(recorded).is_some()
-                && identity_scheme(recorded) == identity_scheme(&actual)
-                && recorded != actual =>
-        {
-            ProcessLiveness::Dead
+    if reused {
+        ProcessLiveness::Dead
+    } else {
+        ProcessLiveness::Alive
+    }
+}
+
+fn started_long_after(started_ms: Option<u64>, recorded_at: Option<&str>) -> bool {
+    let started = started_ms.and_then(|ms| i64::try_from(ms).ok());
+    let recorded = recorded_at.and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+    match (started, recorded) {
+        (Some(started), Some(recorded)) => {
+            started > recorded.timestamp_millis() + REUSED_PID_SLACK_MS
         }
-        _ => ProcessLiveness::Alive,
+        _ => false,
     }
 }
 
@@ -318,10 +291,15 @@ pub fn classify_reflection_launcher(
             format!("it is owned by host {launcher_hostname}, which cannot be checked from here"),
         );
     }
-    let recorded_start = fields
-        .and_then(|fields| fields.get("launcherProcessStart"))
-        .and_then(Value::as_str);
-    match launcher_liveness(launcher_pid, recorded_start, probe) {
+    let text = |name: &str| {
+        fields
+            .and_then(|fields| fields.get(name))
+            .and_then(Value::as_str)
+    };
+    let liveness = pid_u32(launcher_pid).map_or(ProcessLiveness::Unknown, |pid| {
+        recorded_process_liveness(pid, text("launcherProcessStart"), text("reservedAt"), probe)
+    });
+    match liveness {
         ProcessLiveness::Alive => LauncherVerdict::Live { run_id },
         ProcessLiveness::Unknown => stuck(
             &run_id,
@@ -410,6 +388,7 @@ mod tests {
         hostname: String,
         alive: Vec<u32>,
         starts: BTreeMap<u32, String>,
+        started_ms: BTreeMap<u32, u64>,
         start_error: bool,
     }
 
@@ -463,6 +442,10 @@ mod tests {
                 return Err("probe failed".to_owned());
             }
             Ok(self.starts.get(&pid).cloned())
+        }
+
+        fn process_started_ms(&self, pid: u32) -> Option<u64> {
+            self.started_ms.get(&pid).copied()
         }
     }
 
@@ -756,15 +739,10 @@ mod tests {
         let identity = SystemReflectionLockProbe
             .process_start_identity(std::process::id())
             .unwrap();
-        #[cfg(target_os = "linux")]
         assert!(
-            identity
-                .as_deref()
-                .is_some_and(|value| value.starts_with("proc-start:")),
+            identity.as_deref().and_then(identity_scheme).is_some(),
             "a live pid must yield a start identity, got {identity:?}"
         );
-        #[cfg(not(target_os = "linux"))]
-        assert!(identity.is_none());
     }
 
     #[test]
@@ -776,33 +754,96 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_pid_is_dead_when_the_recorded_start_differs() {
-        let recorded = "proc-start:111";
+    fn a_live_pid_is_the_recorded_process_unless_its_start_differs_in_the_same_scheme() {
+        let pid = std::process::id();
         let actual = SystemReflectionLockProbe
-            .process_start_identity(std::process::id())
-            .unwrap();
-        #[cfg(target_os = "linux")]
-        {
-            let actual = actual.expect("a live pid has a start identity");
-            assert_ne!(actual, recorded);
-            let liveness = launcher_liveness(
-                f64::from(std::process::id()),
-                Some(recorded),
-                &SystemReflectionLockProbe,
-            );
-            assert_eq!(liveness, ProcessLiveness::Dead);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = actual;
+            .process_start_identity(pid)
+            .expect("probe")
+            .expect("a live pid has a start identity");
+        let scheme = identity_scheme(&actual).expect("scheme");
+        for (recorded, expected) in [
+            (actual.clone(), ProcessLiveness::Alive),
+            (format!("{scheme}:earlier"), ProcessLiveness::Dead),
+            ("another-scheme:earlier".to_owned(), ProcessLiveness::Alive),
+            ("no scheme".to_owned(), ProcessLiveness::Alive),
+        ] {
             assert_eq!(
-                launcher_liveness(
-                    f64::from(std::process::id()),
-                    Some(recorded),
-                    &SystemReflectionLockProbe
-                ),
-                ProcessLiveness::Alive
+                recorded_process_liveness(pid, Some(&recorded), None, &SystemReflectionLockProbe),
+                expected,
+                "{recorded}"
             );
         }
+    }
+
+    #[test]
+    fn a_record_without_a_start_is_reused_only_by_a_process_that_started_a_day_later() {
+        const RECORDED_AT: &str = "2026-01-01T00:00:00.000Z";
+        const RECORDED_MS: u64 = 1_767_225_600_000;
+        const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+        let judge = |started_ms: Option<u64>, start: Option<&str>, at: Option<&str>| {
+            let mut probe = Fake::on_this_host();
+            probe.alive = vec![42];
+            if let Some(started) = started_ms {
+                probe.started_ms.insert(42, started);
+            }
+            recorded_process_liveness(42, start, at, &probe)
+        };
+        for start in [Some("unavailable"), None] {
+            for (started_ms, at, expected) in [
+                (
+                    Some(RECORDED_MS + DAY_MS + 1),
+                    Some(RECORDED_AT),
+                    ProcessLiveness::Dead,
+                ),
+                (
+                    Some(RECORDED_MS + DAY_MS),
+                    Some(RECORDED_AT),
+                    ProcessLiveness::Alive,
+                ),
+                (
+                    Some(RECORDED_MS - 1),
+                    Some(RECORDED_AT),
+                    ProcessLiveness::Alive,
+                ),
+                (None, Some(RECORDED_AT), ProcessLiveness::Alive),
+                (Some(u64::MAX), Some(RECORDED_AT), ProcessLiveness::Alive),
+                (Some(RECORDED_MS), Some("yesterday"), ProcessLiveness::Alive),
+                (Some(RECORDED_MS), None, ProcessLiveness::Alive),
+            ] {
+                assert_eq!(
+                    judge(started_ms, start, at),
+                    expected,
+                    "{started_ms:?} {start:?} {at:?}"
+                );
+            }
+        }
+        // A recorded identity is the better evidence: the clock rule does not apply next to one.
+        assert_eq!(
+            judge(
+                Some(RECORDED_MS + 2 * DAY_MS),
+                Some("another-scheme:1"),
+                Some(RECORDED_AT)
+            ),
+            ProcessLiveness::Alive
+        );
+    }
+
+    #[test]
+    fn an_old_reservation_whose_pid_was_reused_later_is_dead() {
+        let mut probe = Fake::on_this_host()
+            .with(
+                "active.lock",
+                r#"{"runId":"r1","launcherPid":42,"launcherHostname":"host-a","reservedAt":"2026-01-01T00:00:00.000Z"}"#,
+            )
+            .with("runs/r1/outcome.json", OUTCOME);
+        probe.alive = vec![42];
+        // 2026-01-03T00:00:00Z.
+        probe.started_ms.insert(42, 1_767_398_400_000);
+        assert_eq!(
+            classify_reflection_lock_holder(Path::new("/refl"), &probe),
+            ReflectionLockVerdict::Dead {
+                run_id: "r1".to_owned()
+            }
+        );
     }
 }
