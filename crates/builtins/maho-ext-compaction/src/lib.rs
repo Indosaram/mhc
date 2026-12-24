@@ -571,7 +571,7 @@ impl maho_ext_api::Extension for CompactionExtension {
                             effective.base_url = base_url;
                         }
                         let additional = headers.clone().or(auth.auth.headers).unwrap_or_default();
-                        let Ok(Some(request_headers)) =
+                        let Some(request_headers) =
                             openai_remote_model::create_live_openai_remote_compaction_headers(
                                 &effective,
                                 auth.auth.api_key.as_deref(),

@@ -24,7 +24,7 @@ fn request_headers(api_key: &str) -> BTreeMap<String, String> {
             format!(
                 "{identity} ({} {}; {})",
                 std::env::consts::OS,
-                os_release(),
+                maho_ai::utils::pi_user_agent::os_release(),
                 std::env::consts::ARCH
             ),
         ),
@@ -61,13 +61,6 @@ pub fn with_config_headers(
         merged.remove("chatgpt-account-id");
     }
     merged
-}
-
-/// node `os.release()`: the kernel release where the platform exposes it, else empty.
-fn os_release() -> String {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map(|release| release.trim().to_owned())
-        .unwrap_or_default()
 }
 
 pub fn build_request(

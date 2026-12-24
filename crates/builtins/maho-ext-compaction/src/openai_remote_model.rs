@@ -1,6 +1,10 @@
 use crate::openai_remote_schema::OpenAiRemoteCompactionOrigin;
 use maho_ai::{
-    types::Model, utils::chatgpt_subscription_auth::extract_chatgpt_subscription_account_id,
+    types::Model,
+    utils::{
+        chatgpt_subscription_auth::extract_chatgpt_subscription_account_id,
+        pi_user_agent::os_release,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -221,96 +225,11 @@ pub fn create_openai_remote_compaction_headers(
     }
     Some(headers)
 }
-#[cfg(target_os = "linux")]
-fn kernel_release() -> std::io::Result<String> {
-    std::fs::read_to_string("/proc/sys/kernel/osrelease")
-}
-#[cfg(all(unix, not(target_os = "linux")))]
-fn kernel_release() -> std::io::Result<String> {
-    let output = std::process::Command::new("uname").arg("-r").output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other("uname -r failed"));
-    }
-    let release = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if release.is_empty() {
-        return Err(std::io::Error::other("uname -r returned an empty release"));
-    }
-    Ok(release)
-}
-#[cfg(windows)]
-fn kernel_release() -> std::io::Result<String> {
-    let output = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output()?;
-    if !output.status.success() {
-        return Err(std::io::Error::other("cmd /c ver failed"));
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let in_brackets = text
-        .find('[')
-        .and_then(|open| {
-            text.rfind(']')
-                .filter(|&close| close > open)
-                .map(|close| &text[open + 1..close])
-        })
-        .unwrap_or(&text);
-    let version = in_brackets
-        .split_whitespace()
-        .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
-        .and_then(|v| {
-            let parts: Vec<&str> = v.split('.').take(3).collect();
-            (!parts.is_empty()
-                && parts
-                    .iter()
-                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())))
-            .then(|| parts.join("."))
-        })
-        .unwrap_or_else(|| "10.0.0".to_string());
-    Ok(version)
-}
-#[cfg(not(any(unix, windows)))]
-fn kernel_release() -> std::io::Result<String> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "kernel release lookup is unsupported on this platform",
-    ))
-}
-/// The kernel release is read once per process: every OpenAI remote provider request builds these
-/// headers, and off Linux the lookup spawns a process. The first result, success or failure, is kept.
-fn cached_kernel_release() -> std::io::Result<&'static str> {
-    static RELEASE: std::sync::OnceLock<Result<String, (std::io::ErrorKind, String)>> =
-        std::sync::OnceLock::new();
-    match RELEASE
-        .get_or_init(|| kernel_release().map_err(|error| (error.kind(), error.to_string())))
-    {
-        Ok(release) => Ok(release.as_str()),
-        Err((kind, message)) => Err(std::io::Error::new(*kind, message.clone())),
-    }
-}
 pub fn create_live_openai_remote_compaction_headers(
     model: &Model,
     api_key: Option<&str>,
     additional: &BTreeMap<String, Option<String>>,
     session_id: Option<&str>,
-) -> std::io::Result<Option<BTreeMap<String, String>>> {
-    let release = cached_kernel_release()?;
-    Ok(create_openai_remote_compaction_headers(
-        model,
-        api_key,
-        additional,
-        session_id,
-        release.trim_end(),
-    ))
-}
-#[cfg(test)]
-mod kernel_release_tests {
-    #[test]
-    fn the_cached_release_is_read_once_and_reused() {
-        let first = super::cached_kernel_release().map_err(|error| error.to_string());
-        let second = super::cached_kernel_release().map_err(|error| error.to_string());
-        assert_eq!(first, second);
-        if let (Ok(first), Ok(second)) = (first, second) {
-            assert!(std::ptr::eq(first, second));
-        }
-    }
+) -> Option<BTreeMap<String, String>> {
+    create_openai_remote_compaction_headers(model, api_key, additional, session_id, os_release())
 }

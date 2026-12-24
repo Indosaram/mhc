@@ -517,7 +517,7 @@ impl ChatGptSubscriptionOAuth {
         auth_url.query_pairs_mut().clear().extend_pairs(query);
         interaction.notify(AuthEvent::AuthUrl {
             url: auth_url.to_string(),
-            instructions: Some(if server.is_some() { "A browser window should open. Complete login to finish." } else { "Another sign-in on this computer is holding the login ports, so the browser cannot hand the result back here. After you sign in, copy the address from the browser and paste it below." }.into()),
+            instructions: Some(if server.is_some() { "A browser window should open. Complete login to finish." } else { "The login ports of this computer are taken by another program or reserved by the system, so the browser cannot hand the result back here. After you sign in, copy the address from the browser and paste it below." }.into()),
         });
         let outcome = async {
             let result = super::callback_server::wait_for_callback_or_manual_input(interaction, server.as_ref(),

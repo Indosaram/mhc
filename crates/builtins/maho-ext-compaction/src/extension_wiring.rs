@@ -654,7 +654,6 @@ pub async fn generate_core_route_compaction(
                         &transformed,
                         Some(session_id),
                     )
-                    .map_err(|error| maho_ext_api::ExtensionFailure::new(error.to_string()))?
                 else {
                     fallback(Some(&model.id), "missing-openai-auth");
                     break 'remote;

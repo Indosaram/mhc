@@ -47,6 +47,7 @@ unicode-segmentation = "=1.13.3"
 url = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+gethostname = { workspace = true }
 h2 = "=0.4.19"
 maho-support = { path = "../maho-support", features = ["http"] }
 percent-encoding.workspace = true

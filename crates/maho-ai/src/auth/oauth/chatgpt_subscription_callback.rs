@@ -4,6 +4,7 @@ use super::callback_server::{
     OAUTH_CANCEL_HEADER, OAuthCallbackServer, OAuthCallbackServerOptions,
     start_oauth_callback_server,
 };
+use super::loopback::port_unavailable;
 use crate::utils::abort::AbortSignal;
 use std::sync::Arc;
 
@@ -56,11 +57,16 @@ pub async fn start_chat_gpt_callback(
             {
                 Ok(server) => return Ok(Some(server)),
                 Err(error) => {
-                    if error
+                    let Some(error) = error
                         .downcast_ref::<std::io::Error>()
-                        .is_none_or(|error| error.kind() != std::io::ErrorKind::AddrInUse)
-                    {
+                        .filter(|error| port_unavailable(error))
+                    else {
                         return Ok(None);
+                    };
+                    if error.kind() != std::io::ErrorKind::AddrInUse {
+                        // Reserved by the system: nobody listens there who could be asked to let go,
+                        // and it stays reserved.
+                        break;
                     }
                     if index == 0 {
                         if attempt == 0 {

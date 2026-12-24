@@ -1,8 +1,10 @@
 //! Port of senpi packages/ai/src/utils/cursor-context-limit.ts together with the in-memory store
 //! it wraps (senpi packages/ai/src/cursor/context-limit-store.ts). The cursor/ module belongs to
 //! todo 13, so the observed-limit map lives here; brand env `SENPI_CODING_AGENT_DIR` and the
-//! `~/.senpi/agent` default become `MAHO_CODING_AGENT_DIR` and `~/.omo/agent` (D-M7).
+//! `~/.senpi/agent` default become `MAHO_CODING_AGENT_DIR` and `~/.omo/agent` (D-M7), resolved by
+//! `utils/agent_dir.rs`.
 
+use crate::utils::agent_dir::agent_dir;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -18,24 +20,12 @@ fn env_var(env: EnvLookup<'_>, key: &str) -> Option<String> {
     }
 }
 
-fn trim_trailing_slash(path: &str) -> &str {
-    path.strip_suffix('/').unwrap_or(path)
-}
-
-pub fn resolve_cursor_context_limit_store_path(env: EnvLookup<'_>) -> String {
+/// The file that keeps the observed limits, or `None` when there is no folder for it.
+pub fn resolve_cursor_context_limit_store_path(env: EnvLookup<'_>) -> Option<PathBuf> {
     if let Some(path) = env_var(env, "CURSOR_CONTEXT_LIMIT_STORE").filter(|p| !p.is_empty()) {
-        return path;
+        return Some(PathBuf::from(path));
     }
-    let agent_dir = env_var(env, "MAHO_CODING_AGENT_DIR")
-        .or_else(|| env_var(env, "CODING_AGENT_DIR"))
-        .unwrap_or_else(|| {
-            let home = env_var(env, "HOME").unwrap_or_else(|| ".".to_owned());
-            format!("{}/.omo/agent", trim_trailing_slash(&home))
-        });
-    format!(
-        "{}/cursor-context-limits.json",
-        trim_trailing_slash(&agent_dir)
-    )
+    agent_dir(|name| env_var(env, name)).map(|dir| dir.join("cursor-context-limits.json"))
 }
 
 struct Store {
@@ -58,10 +48,11 @@ fn store() -> MutexGuard<'static, Store> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// What [`store_path`] returns in a test that set it.
 #[cfg(test)]
-static TEST_STORE_PATH: Mutex<Option<String>> = Mutex::new(None);
+static TEST_STORE_PATH: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
 
-fn store_path() -> String {
+fn store_path() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(path) = TEST_STORE_PATH
         .lock()
@@ -74,7 +65,7 @@ fn store_path() -> String {
 }
 
 fn load() -> Vec<(String, f64)> {
-    let Ok(text) = std::fs::read_to_string(store_path()) else {
+    let Some(Ok(text)) = store_path().map(std::fs::read_to_string) else {
         return Vec::new();
     };
     let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(&text) else {
@@ -104,7 +95,9 @@ fn save(store: &mut Store) {
     if !store.saving_enabled {
         return;
     }
-    let path = PathBuf::from(store_path());
+    let Some(path) = store_path() else {
+        return;
+    };
     let record: Map<String, Value> = store
         .observed
         .iter()
@@ -185,7 +178,7 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("cursor-context-limits.json");
-            *TEST_STORE_PATH.lock().expect("path") = Some(path.display().to_string());
+            *TEST_STORE_PATH.lock().expect("path") = Some(Some(path.clone()));
             reset_cursor_context_limit_store_for_test();
             Self {
                 _dir: dir,
@@ -299,6 +292,16 @@ mod tests {
     }
 
     #[test]
+    fn without_a_folder_the_ceiling_is_kept_in_memory() {
+        let _h = Harness::new();
+        *TEST_STORE_PATH.lock().expect("path") = Some(None);
+
+        record_cursor_context_limit("kimi-k3", Some(200_000.0));
+
+        assert_eq!(get_cursor_context_limit("kimi-k3"), Some(200_000.0));
+    }
+
+    #[test]
     fn resolves_the_store_path_the_way_the_conversation_rotation_store_does() {
         let env = |pairs: &[(&str, &str)]| {
             pairs
@@ -311,25 +314,38 @@ mod tests {
                 "CURSOR_CONTEXT_LIMIT_STORE",
                 "/tmp/explicit.json"
             )]))),
-            "/tmp/explicit.json"
+            Some(PathBuf::from("/tmp/explicit.json"))
         );
         assert_eq!(
             resolve_cursor_context_limit_store_path(Some(&env(&[
                 ("MAHO_CODING_AGENT_DIR", "/tmp/senpi-agent"),
                 ("CODING_AGENT_DIR", "/tmp/x")
             ]))),
-            "/tmp/senpi-agent/cursor-context-limits.json"
+            Some(PathBuf::from("/tmp/senpi-agent/cursor-context-limits.json"))
         );
         assert_eq!(
             resolve_cursor_context_limit_store_path(Some(&env(&[(
                 "CODING_AGENT_DIR",
                 "/tmp/legacy-agent/"
             )]))),
-            "/tmp/legacy-agent/cursor-context-limits.json"
+            Some(PathBuf::from(
+                "/tmp/legacy-agent/cursor-context-limits.json"
+            ))
         );
         assert_eq!(
             resolve_cursor_context_limit_store_path(Some(&env(&[("HOME", "/home/tester")]))),
-            "/home/tester/.omo/agent/cursor-context-limits.json"
+            Some(PathBuf::from(
+                "/home/tester/.omo/agent/cursor-context-limits.json"
+            ))
+        );
+        assert_eq!(
+            resolve_cursor_context_limit_store_path(Some(&env(&[(
+                "USERPROFILE",
+                "/profiles/tester"
+            )]))),
+            Some(PathBuf::from(
+                "/profiles/tester/.omo/agent/cursor-context-limits.json"
+            ))
         );
     }
 

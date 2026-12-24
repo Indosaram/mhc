@@ -6,7 +6,6 @@ fn live_codex_headers_include_the_running_kernel_and_native_architecture() {
     let m = model("chatgpt-subscription", "openai-codex-responses", "");
     let headers =
         create_live_openai_remote_compaction_headers(&m, Some("fixture"), &BTreeMap::new(), None)
-            .unwrap()
             .unwrap();
     #[cfg(unix)]
     let release = {
@@ -16,36 +15,8 @@ fn live_codex_headers_include_the_running_kernel_and_native_architecture() {
             .unwrap();
         String::from_utf8_lossy(&release.stdout).trim().to_owned()
     };
-    #[cfg(windows)]
-    let release = {
-        let release = std::process::Command::new("cmd")
-            .args(["/c", "ver"])
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&release.stdout);
-        let in_brackets = text
-            .find('[')
-            .and_then(|open| {
-                text.rfind(']')
-                    .filter(|&close| close > open)
-                    .map(|close| &text[open + 1..close])
-            })
-            .unwrap_or(&text);
-        in_brackets
-            .split_whitespace()
-            .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
-            .and_then(|v| {
-                let parts: Vec<&str> = v.split('.').take(3).collect();
-                (!parts.is_empty()
-                    && parts
-                        .iter()
-                        .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit())))
-                .then(|| parts.join("."))
-            })
-            .unwrap_or_else(|| "10.0.0".to_string())
-    };
-    #[cfg(not(any(unix, windows)))]
-    let release = String::new();
+    #[cfg(not(unix))]
+    let release = maho_ai::utils::pi_user_agent::os_release();
     let platform = if cfg!(target_os = "macos") {
         "darwin"
     } else if cfg!(target_os = "windows") {
