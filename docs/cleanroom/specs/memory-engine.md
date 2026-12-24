@@ -142,6 +142,8 @@ store by a session that is not recall-only (an unbound session, or a tool call's
   version is read from the adopting store's own objects. When every candidate path merged, the
   ref `refs/mhc-adopted/<16 hex>` is moved to that commit: it is the base of the next adoption and
   keeps its objects reachable, so a reset or recreated source and a lost ledger do not lose it.
+- A source file that is not UTF-8 is never merged as text: its bytes are copied to a path that has
+  nothing, and to a conflict copy beside anything else.
 - A source is skipped when that ref already names its `HEAD`, or, without the ref, when the
   newest ledger entry of the source has that `HEAD` and no skipped paths. A source that cannot be
   fetched is reported and retried on the next run, with no ledger entry.
@@ -305,7 +307,8 @@ locks or the recall banks (`crates/maho-memory/src/sync_port.rs`):
 
 Never synced, in either direction: anything outside the content homes (§4.1), a path with a
 `runtime`, `locks`, `reflection-slots`, `transient-runs` or `recall-wake` segment, `.sync-conflict-`
-copies, files over 256 KiB, and content that looks like a credential. The credential rule is Ferryx
+copies, files over 256 KiB, files that are not UTF-8 text (export lists them under `skipped`
+and says what to do), and content that looks like a credential. The credential rule is Ferryx
 `ferryx-hub` `looks_like_secret`: a PEM block, a secret/token/password/API-key name followed by `=`
 or `:`, a bearer credential, or a token starting with a known key prefix (`sk-`, `ghp_`,
 `github_pat_`, `xox`, `AKIA`, `xapp-`, `sk_live_`, `glpat-`, `AIza`, `eyJ`). Export reports such

@@ -97,7 +97,8 @@ pub fn parse_ls_tree_blobs(stdout: &str) -> Vec<BlobEntry> {
         .collect()
 }
 
-pub fn parse_cat_file_batch(output: &[u8]) -> Result<BTreeMap<String, String>, TreeError> {
+/// The bytes of each blob by object id; whether they are text is for the caller to say.
+pub fn parse_cat_file_batch(output: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, TreeError> {
     let mut blobs = BTreeMap::new();
     let mut offset = 0usize;
     while offset < output.len() {
@@ -138,10 +139,7 @@ pub fn parse_cat_file_batch(output: &[u8]) -> Result<BTreeMap<String, String>, T
             })?;
 
         if kind == "blob" {
-            blobs.insert(
-                oid,
-                String::from_utf8_lossy(&output[offset..end]).into_owned(),
-            );
+            blobs.insert(oid, output[offset..end].to_vec());
         }
         offset = end + 1;
     }
@@ -251,14 +249,21 @@ mod tests {
     #[test]
     fn a_blob_body_is_read_verbatim() {
         let blobs = parse_cat_file_batch(b"aaa blob 5\nhello\n").expect("blobs");
-        assert_eq!(blobs.get("aaa").map(String::as_str), Some("hello"));
+        assert_eq!(
+            blobs
+                .get("aaa")
+                .and_then(|body| std::str::from_utf8(body).ok()),
+            Some("hello")
+        );
     }
 
     #[test]
     fn a_body_containing_a_newline_is_read_by_declared_size() {
         let blobs = parse_cat_file_batch(b"aaa blob 13\none\ntwo\nthree\n").expect("blobs");
         assert_eq!(
-            blobs.get("aaa").map(String::as_str),
+            blobs
+                .get("aaa")
+                .and_then(|body| std::str::from_utf8(body).ok()),
             Some("one\ntwo\nthree")
         );
     }
@@ -266,14 +271,19 @@ mod tests {
     #[test]
     fn a_body_containing_a_nul_byte_is_read_by_declared_size() {
         let blobs = parse_cat_file_batch(b"aaa blob 3\na\0b\n").expect("blobs");
-        assert_eq!(blobs.get("aaa").map(|body| body.as_bytes()[1]), Some(0));
+        assert_eq!(blobs.get("aaa").map(|body| body[1]), Some(0));
     }
 
     #[test]
     fn several_blobs_are_read_in_one_pass() {
         let blobs = parse_cat_file_batch(b"aaa blob 3\none\nbbb blob 3\ntwo\n").expect("blobs");
         assert_eq!(blobs.len(), 2);
-        assert_eq!(blobs.get("bbb").map(String::as_str), Some("two"));
+        assert_eq!(
+            blobs
+                .get("bbb")
+                .and_then(|body| std::str::from_utf8(body).ok()),
+            Some("two")
+        );
     }
 
     #[test]
@@ -286,13 +296,23 @@ mod tests {
     fn a_non_blob_object_is_skipped_but_consumed() {
         let blobs = parse_cat_file_batch(b"aaa tree 3\nabc\nbbb blob 3\nxyz\n").expect("blobs");
         assert_eq!(blobs.len(), 1);
-        assert_eq!(blobs.get("bbb").map(String::as_str), Some("xyz"));
+        assert_eq!(
+            blobs
+                .get("bbb")
+                .and_then(|body| std::str::from_utf8(body).ok()),
+            Some("xyz")
+        );
     }
 
     #[test]
     fn an_empty_body_is_read_as_empty() {
         let blobs = parse_cat_file_batch(b"aaa blob 0\n\n").expect("blobs");
-        assert_eq!(blobs.get("aaa").map(String::as_str), Some(""));
+        assert_eq!(
+            blobs
+                .get("aaa")
+                .and_then(|body| std::str::from_utf8(body).ok()),
+            Some("")
+        );
     }
 
     #[test]
@@ -348,6 +368,11 @@ mod tests {
         record.extend_from_slice("한국어".as_bytes());
         record.push(b'\n');
         let blobs = parse_cat_file_batch(&record).expect("blobs");
-        assert_eq!(blobs.get("aaa").map(String::as_str), Some("한국어"));
+        assert_eq!(
+            blobs
+                .get("aaa")
+                .and_then(|body| std::str::from_utf8(body).ok()),
+            Some("한국어")
+        );
     }
 }

@@ -794,6 +794,7 @@ pub fn export(
         }
         let content = match &file.content {
             None => Current::Oversize,
+            Some(_) if file.damaged => Current::NotText,
             Some(text) if looks_like_secret(text) => Current::Secret,
             Some(text) => Current::Content(text.clone()),
         };
@@ -944,6 +945,7 @@ enum Current {
     Content(String),
     Secret,
     Oversize,
+    NotText,
     Malformed,
     /// Copied by `mhc memory import` from a file of another identity, which syncs on its own.
     Imported,
@@ -984,6 +986,12 @@ fn collect_changes(
             Current::Secret => {
                 out.refused
                     .push(Refusal::new(kind, &key, "looks like a secret"));
+                continue;
+            }
+            Current::NotText => {
+                let reason = "not UTF-8 text; save the file as UTF-8 to sync it";
+                crate::engine::warn(&format!("memory sync: {key} is not sent: {reason}"));
+                out.skipped.push(Refusal::new(kind, &key, reason));
                 continue;
             }
             Current::Oversize => {
@@ -1730,7 +1738,7 @@ fn apply_group(
                                     &row.key,
                                     &date,
                                     &machine_name,
-                                    &row.content,
+                                    row.content.as_bytes(),
                                 )
                             });
                         stage(&path, Some(row.content.clone()))?;

@@ -531,6 +531,15 @@ type Applied = (
     crate::agreements::AgentApplied,
 );
 
+/// `path` was not among the files that were read, so nothing may be there to write over: whatever
+/// is there now could not be read a moment ago.
+fn ensure_absent(repo: &std::path::Path, path: &str) -> Result<(), String> {
+    match crate::engine::read_if_there(&repo.join(path))? {
+        None => Ok(()),
+        Some(_) => Err(format!("{path}: the file was not readable as UTF-8 text")),
+    }
+}
+
 /// Write the records and commit them; the caller already holds the writer lock.
 fn apply_records(
     store: &MemoryStore,
@@ -572,10 +581,12 @@ fn apply_records(
         writes.insert(path.clone(), rendered);
     }
     if people_on && !people_records.is_empty() {
-        let files = store
+        let files: Vec<(String, String)> = store
             .working_files()
             .into_iter()
-            .filter(|(path, _)| path.starts_with("people/"));
+            .filter(|(path, _)| path.starts_with("people/"))
+            .collect();
+        let read: BTreeSet<String> = files.iter().map(|(path, _)| path.clone()).collect();
         let mut book = crate::people_store::book_from_files(files);
         let policy = crate::reflection::DreamPolicy {
             version: 1,
@@ -604,6 +615,9 @@ fn apply_records(
         for (path, content) in book.render_files() {
             let slug = path.split('/').nth(1).unwrap_or_default();
             if touched.contains(slug) {
+                if !read.contains(&path) {
+                    ensure_absent(repo, &path)?;
+                }
                 writes.insert(path, content);
             }
         }
@@ -612,7 +626,9 @@ fn apply_records(
     if let Some((agent_records, limits)) = agreements
         && !agent_records.is_empty()
     {
-        let mut book = read_agreements(store);
+        let mut book = crate::engine::text_if_there(&repo.join(AGREEMENTS_PATH))?
+            .map(|text| crate::agreements::Agreements::parse(&text))
+            .unwrap_or_default();
         if book.description.is_none() {
             book.description = Some(AGREEMENTS_DESCRIPTION.to_owned());
         }
@@ -623,10 +639,6 @@ fn apply_records(
     }
     if writes.is_empty() {
         return Ok((None, applied, dropped, agreement_changes));
-    }
-    // A people or agreements file that could not be read was left out above: do not replace it.
-    for path in writes.keys() {
-        crate::engine::text_if_there(&repo.join(path))?;
     }
     let paths: BTreeSet<String> = writes.keys().cloned().collect();
     let snapshot = snapshot_files(repo, &paths)?;
@@ -1265,6 +1277,15 @@ mod tests {
             let kept = std::fs::read(store.paths.repo.join(path)).expect("read");
             assert_eq!(kept, utf16, "{path}");
         }
+    }
+
+    #[test]
+    fn a_file_that_was_not_read_is_not_written_over() {
+        let dir = tempfile::tempdir().expect("dir");
+        ensure_absent(dir.path(), "people/dana/card.md").expect("nothing there");
+        // It became readable after the read that left it out.
+        write_atomic(&dir.path().join("people/dana/card.md"), b"mine\n").expect("write");
+        ensure_absent(dir.path(), "people/dana/card.md").expect_err("a file is there");
     }
 
     struct ReplyChild(&'static str);

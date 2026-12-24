@@ -605,6 +605,9 @@ pub struct CommittedFile {
     pub bytes: u64,
     /// `None` when the file is over [`MAX_PROJECTED_FILE_BYTES`].
     pub content: Option<String>,
+    /// The file is not UTF-8: `content` has replacement characters where bytes were lost. It can be
+    /// shown or searched, never stored or sent as the note.
+    pub damaged: bool,
 }
 
 /// The paths a write touched, and the git commit that recorded them.
@@ -1021,10 +1024,10 @@ impl MemoryStore {
             .into_iter()
             .map(|blob| {
                 let bytes = sizes.get(&blob.path).copied().unwrap_or(0);
+                let body = contents.get(&blob.oid);
                 CommittedFile {
-                    content: (bytes <= MAX_PROJECTED_FILE_BYTES)
-                        .then(|| contents.get(&blob.oid).cloned())
-                        .flatten(),
+                    content: body.map(|body| String::from_utf8_lossy(body).into_owned()),
+                    damaged: body.is_some_and(|body| std::str::from_utf8(body).is_err()),
                     path: blob.path,
                     bytes,
                 }

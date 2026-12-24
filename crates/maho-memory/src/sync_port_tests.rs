@@ -1858,3 +1858,32 @@ fn sync_records_that_cannot_be_read_are_not_replaced() {
     }
     assert_eq!(b.text("notes/x.md"), None);
 }
+
+#[test]
+fn a_committed_note_that_is_not_utf8_is_never_sent() {
+    if !crate::engine::git_available() {
+        return;
+    }
+    let a = machine("mac-a");
+    let cp949 = b"\xb0\xa1\xb3\xaa\n";
+    let paths = ["notes/cp949.md", "notes/utf16.md"];
+    {
+        let _guard = a.store.writer_lock("test").expect("lock");
+        for (path, bytes) in paths.into_iter().zip([cp949.as_slice(), UTF16]) {
+            write_atomic(&a.store.paths.repo.join(path), bytes).expect("write");
+        }
+        a.store
+            .commit_paths(&paths.map(str::to_owned), "test: other encodings")
+            .expect("commit");
+    }
+    a.commit(&[("notes/fine.md", Some(&note("fine")))]);
+
+    let exported = a.export(None);
+
+    assert_eq!(keys(&exported.rows), ["notes/fine.md"]);
+    for path in paths {
+        let refusal = exported.skipped.iter().find(|refusal| refusal.key == path);
+        let reason = &refusal.expect("a notice").reason;
+        assert!(reason.contains("save the file as UTF-8"), "{reason}");
+    }
+}
