@@ -1,5 +1,6 @@
 pub mod background_age;
 pub mod command_monitor_source;
+pub mod conpty_text;
 pub mod context_lifetime;
 pub mod durable_command;
 pub mod durable_file;
