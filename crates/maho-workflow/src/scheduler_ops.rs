@@ -455,7 +455,8 @@ impl WorkflowScheduler {
     ///
     /// # Errors
     /// `invalid_arguments`, `run_still_active`, `node_not_found`, `node_not_retryable`,
-    /// `invalid_definition` (a new `prompt` that names an undeclared dependency).
+    /// `invalid_definition` (a new `prompt` that names an undeclared dependency), `task_not_stopped`
+    /// (the child of a cancelled node still refuses to stop).
     pub fn retry(
         self: &Arc<Self>,
         caller: &Caller,
@@ -522,6 +523,21 @@ impl WorkflowScheduler {
                 if run.nodes.get(&id).is_some_and(|n| retryable(n.state)) {
                     chosen.insert(id);
                 }
+            }
+            let running: Vec<String> = chosen
+                .iter()
+                .filter(|id| run.nodes.get(*id).is_some_and(|n| self.child_goes_on(n)))
+                .cloned()
+                .collect();
+            if !running.is_empty() {
+                return Err(WorkflowError::new(
+                    "task_not_stopped",
+                    format!(
+                        "the child of these node(s) could not be stopped and still runs: {}",
+                        running.join(", ")
+                    ),
+                )
+                .with_nodes(running));
             }
             if let Some(prompt) = prompt
                 && let Some(id) = node_ids.as_ref().and_then(|ids| ids.first()).cloned()
@@ -670,7 +686,7 @@ impl WorkflowScheduler {
                 .filter(|id| {
                     run.nodes
                         .get(id.as_str())
-                        .is_some_and(|n| n.state.is_active())
+                        .is_some_and(|n| self.child_goes_on(n))
                 })
                 .cloned()
                 .collect();
@@ -727,6 +743,19 @@ impl WorkflowScheduler {
         self.pump(&live);
         let run = lock(&live.run).clone();
         Ok((run, rerun))
+    }
+
+    /// Whether a new attempt of `node` would run beside its old child. A cancelled node keeps its
+    /// task, so its cancel is tried again: only a child that still refuses goes on.
+    fn child_goes_on(&self, node: &NodeRecord) -> bool {
+        match node.state {
+            NodeState::Paused => node.task_id.is_some(),
+            NodeState::Cancelled => node
+                .task_id
+                .as_deref()
+                .is_some_and(|task| self.executor.cancel(task).is_err()),
+            state => state.is_active(),
+        }
     }
 
     /// Stops the child of a paused node. The node keeps the task of a child that could not be

@@ -1056,6 +1056,66 @@ async fn a_child_that_a_pause_could_not_stop_never_runs_beside_the_next_one() {
     assert_ne!(h.next_start().await.task, resumed.1);
 }
 
+/// A run of one node whose child refuses to stop, and that child.
+async fn refusing_run(h: &mut Harness, name: &str) -> (String, String) {
+    let out = h
+        .scheduler
+        .start(&h.caller, def(name, vec![node("a", &[])]))
+        .expect("start");
+    h.exec.refuse_cancel.store(true, Ordering::SeqCst);
+    (out.run.run_id, h.next_start().await.task)
+}
+
+#[tokio::test]
+async fn an_amendment_does_not_start_a_node_beside_a_child_that_goes_on() {
+    let mut h = harness();
+    let mut changed = node("a", &[]);
+    changed.prompt.push_str(" again");
+    for (name, paused) in [("paused", true), ("cancelled", false)] {
+        h.exec.refuse_cancel.store(false, Ordering::SeqCst);
+        let (run, task) = refusing_run(&mut h, name).await;
+        if paused {
+            h.scheduler
+                .user_pause(&h.caller, Some(&run))
+                .expect("pause");
+        } else {
+            h.scheduler
+                .cancel(&h.caller, Some(&run), None)
+                .expect("cancel");
+        }
+        let error = h
+            .scheduler
+            .amend(&h.caller, Some(&run), def(name, vec![changed.clone()]))
+            .expect_err("the child still runs");
+        assert_eq!(error.code, "amend_running_node", "{name}");
+        let kept = h.scheduler.snapshot(&h.caller, Some(&run)).expect("run");
+        assert_eq!(kept.nodes[0].task_id, Some(task), "{name}");
+        h.no_pending_start();
+    }
+}
+
+#[tokio::test]
+async fn a_retry_waits_until_the_cancelled_child_could_be_stopped() {
+    let mut h = harness();
+    let (run, task) = refusing_run(&mut h, "r").await;
+    h.scheduler
+        .cancel(&h.caller, Some(&run), None)
+        .expect("cancel");
+    let error = h
+        .scheduler
+        .retry(&h.caller, Some(&run), None, None)
+        .expect_err("the child still runs");
+    assert_eq!(error.code, "task_not_stopped");
+    h.no_pending_start();
+
+    h.exec.refuse_cancel.store(false, Ordering::SeqCst);
+    h.scheduler
+        .retry(&h.caller, Some(&run), None, None)
+        .expect("retry");
+    assert_ne!(h.next_start().await.task, task);
+    assert_eq!(*lock(&h.exec.cancelled), [task]);
+}
+
 #[tokio::test]
 async fn acceptance_16_ownership_and_unknown_run() {
     let mut h = harness();
