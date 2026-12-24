@@ -363,6 +363,19 @@ impl McpClient {
             .map_err(|e| failure(server, McpErrorKind::Connect, e.to_string(), "create"))?;
         let root_pid = child.id();
         let root_process = root_pid.and_then(maho_support::process_probe::KnownProcess::find);
+        if let (Some(pid), None) = (root_pid, &root_process) {
+            let _ = logger
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .log(
+                    "warning",
+                    &format!(
+                        "The start time of process {pid} could not be read, so the processes it starts are not ended with it"
+                    ),
+                    None,
+                    None,
+                );
+        }
         let input = child.stdin.take().ok_or_else(|| {
             failure(
                 server,
