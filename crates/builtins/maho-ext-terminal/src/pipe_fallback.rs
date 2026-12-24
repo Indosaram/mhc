@@ -37,12 +37,27 @@ pub fn terminate_child_tree(pid: u32, signal: &str) -> PtyResult<&'static str> {
     let pid = nix::unistd::Pid::from_raw(
         i32::try_from(pid).map_err(|error| PtyError::from(std::io::Error::other(error)))?,
     );
-    if killpg(pid, signal).is_ok() {
+    signalled(killpg(pid, signal), || kill(pid, signal))
+        .map_err(|error| PtyError::from(std::io::Error::from(error)))
+}
+
+/// What the signal to the group, or else to the child itself, reached.
+#[cfg(unix)]
+fn signalled(
+    group: nix::Result<()>,
+    direct: impl FnOnce() -> nix::Result<()>,
+) -> nix::Result<&'static str> {
+    use nix::errno::Errno;
+    let Err(refused) = group else {
         return Ok("group");
-    }
-    match kill(pid, signal) {
-        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok("direct"),
-        Err(error) => Err(PtyError::from(std::io::Error::from(error))),
+    };
+    match direct() {
+        Ok(()) => Ok("direct"),
+        // The child is gone, but what it started refuses. macOS also refuses a signal to a group
+        // whose members are all exiting.
+        Err(Errno::ESRCH) if refused == Errno::EPERM && !cfg!(target_os = "macos") => Err(refused),
+        Err(Errno::ESRCH) => Ok("direct"),
+        Err(error) => Err(error),
     }
 }
 
@@ -364,6 +379,29 @@ mod kill_tests {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    /// The shell is gone and a child of another user (sudo) holds the pipes: no test can start one.
+    #[test]
+    fn a_group_that_refuses_is_an_error_after_its_leader_is_gone() {
+        use nix::errno::Errno::{EPERM, ESRCH};
+        let refusal = if cfg!(target_os = "macos") {
+            Ok("direct")
+        } else {
+            Err(EPERM)
+        };
+        for (group, direct, expected) in [
+            (Ok(()), Err(ESRCH), Ok("group")),
+            (Err(ESRCH), Ok(()), Ok("direct")),
+            (Err(ESRCH), Err(ESRCH), Ok("direct")),
+            (Err(EPERM), Err(ESRCH), refusal),
+            (Err(EPERM), Err(EPERM), Err(EPERM)),
+        ] {
+            assert_eq!(
+                signalled(group, || direct),
+                expected,
+                "{group:?} {direct:?}"
+            );
+        }
+    }
     #[test]
     fn forced_flag_values() {
         assert!(should_use_pipe_fallback(Some("1")));
