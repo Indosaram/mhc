@@ -19,6 +19,7 @@ const SYNCHRONIZE: u32 = 0x0010_0000;
 const WAIT_OBJECT_0: u32 = 0;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+const STATUS_PROCESS_IS_TERMINATING: i32 = 0xC000_010A_u32 as i32;
 /// Passes over the process table; each pass adopts children spawned since the previous one. The
 /// cap only bounds a tree that keeps spawning faster than it is terminated.
 const MAX_PASSES: usize = 16;
@@ -59,6 +60,11 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     fn CloseHandle(object: Handle) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetLastNtStatus() -> i32;
 }
 
 /// An open process handle; holding it keeps the pid from being reused while the tree is walked.
@@ -103,7 +109,12 @@ impl Process {
         if unsafe { TerminateProcess(self.handle, 1) } != 0 {
             return Ok(());
         }
-        classify_terminate_error(io::Error::last_os_error(), self.exited())
+        let error = io::Error::last_os_error();
+        // Access denied also names a process that is ending but not gone yet, such as the console host of
+        // a shell that was just killed. Only the status behind that error tells it from a refusal.
+        // SAFETY: the call takes nothing and reads a value of this thread.
+        let ending = unsafe { RtlGetLastNtStatus() } == STATUS_PROCESS_IS_TERMINATING;
+        classify_terminate_error(error, ending || self.exited())
     }
 }
 
@@ -253,6 +264,23 @@ mod tests {
     fn ended(process: &Process) -> bool {
         // SAFETY: `handle` is an open process handle with SYNCHRONIZE access.
         unsafe { WaitForSingleObject(process.handle, 20_000) == WAIT_OBJECT_0 }
+    }
+
+    /// The second call comes while Windows still takes the process apart: that is no refusal.
+    #[test]
+    fn a_process_that_is_ending_does_not_refuse() {
+        for _ in 0..50 {
+            let mut child = Command::new("ping.exe")
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let process = Process::open(child.id()).unwrap().expect("a running child");
+            process.terminate().unwrap();
+            let again = process.terminate();
+            child.wait().unwrap();
+            again.expect("an ending process counts as gone");
+        }
     }
 
     /// The parents of what refused end with the first try, which left the next one nothing to find:
