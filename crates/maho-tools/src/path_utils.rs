@@ -60,42 +60,20 @@ fn expand_shell_path_with(path: &str, home: impl FnOnce() -> Option<PathBuf>) ->
 /// is `%TEMP%\x`; elsewhere the text is already native.
 pub fn native_shell_path(path: &str) -> Cow<'_, str> {
     if cfg!(windows) {
-        Cow::Owned(normalize_windows_shell_path(path, &std::env::temp_dir()))
+        Cow::Owned(windows_shell_path(path, &std::env::temp_dir()))
     } else {
         Cow::Borrowed(path)
     }
 }
 
-/// `normalizeWindowsShellPath`: `/mnt/c/x`, `/cygdrive/d/x` and `/c/x` name `C:\x` / `D:\x`.
+/// [`maho_support::normalize_windows_shell_path`] for a tool argument.
 /// DIVERGENCE: `/tmp` names the user's temporary directory, where Git Bash mounts it.
-fn normalize_windows_shell_path(path: &str, temp_dir: &Path) -> String {
-    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
-        return path.to_owned();
-    }
-    if let Some(temporary) = windows_temp_path(path, temp_dir) {
-        return temporary;
-    }
-    let rest = path.strip_prefix('/').unwrap_or(path);
-    let rest = rest
-        .strip_prefix("mnt/")
-        .or_else(|| rest.strip_prefix("cygdrive/"))
-        .unwrap_or(rest);
-    let Some(drive) = rest.chars().next().filter(|c| c.is_ascii_alphabetic()) else {
-        return path.to_owned();
-    };
-    let suffix = &rest[drive.len_utf8()..];
-    if !suffix.is_empty() && !suffix.starts_with('/') {
-        return path.to_owned();
-    }
-    let suffix = suffix
-        .strip_prefix('/')
-        .unwrap_or(suffix)
-        .replace('/', "\\");
-    if suffix.is_empty() {
-        format!("{}:\\", drive.to_ascii_uppercase())
-    } else {
-        format!("{}:\\{}", drive.to_ascii_uppercase(), suffix)
-    }
+fn windows_shell_path(path: &str, temp_dir: &Path) -> String {
+    // A backslash means that the path is already written for Windows.
+    let temporary = (!path.contains('\\'))
+        .then(|| windows_temp_path(path, temp_dir))
+        .flatten();
+    temporary.unwrap_or_else(|| maho_support::normalize_windows_shell_path(path))
 }
 
 /// `/tmp` and `/tmp/...` below `temp_dir`; any other path is `None`.
@@ -340,8 +318,8 @@ pub fn realpath_without_open_strict(path: &Path) -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_url_to_path, normalize_windows_shell_path, resolve_read_path_async, resolve_to_cwd,
-        windows_file_url_path,
+        file_url_path_text, file_url_to_path, resolve_read_path_async, resolve_to_cwd,
+        windows_file_url_path, windows_shell_path,
     };
     use std::path::Path;
 
@@ -394,14 +372,15 @@ mod tests {
                 ("/tmpfile", "/tmpfile"),
                 ("/var/tmp/x", "/var/tmp/x"),
                 (r"\tmp\x", r"\tmp\x"),
+                (r"/tmp/a\b", r"/tmp/a\b"),
                 (r"C:\tmp\x", r"C:\tmp\x"),
             ] {
-                assert_eq!(normalize_windows_shell_path(input, temp), expected);
+                assert_eq!(windows_shell_path(input, temp), expected);
             }
-            assert_eq!(Path::new(&normalize_windows_shell_path("/tmp", temp)), temp);
+            assert_eq!(Path::new(&windows_shell_path("/tmp", temp)), temp);
             for (decoded, expected) in [
                 ("/tmp/a b", r"C:\Temp\a b"),
-                ("/C:/tmp/x", "C:/tmp/x"),
+                ("/C:/tmp/x", r"C:\tmp\x"),
                 ("/tmpfile", r"\tmpfile"),
             ] {
                 assert_eq!(windows_file_url_path(decoded, temp), expected);
@@ -507,7 +486,7 @@ mod tests {
 
     #[test]
     fn windows_shell_and_file_urls_resolve_to_native_paths() {
-        let native = |path: &str| normalize_windows_shell_path(path, Path::new(r"C:\Temp"));
+        let native = |path: &str| windows_shell_path(path, Path::new(r"C:\Temp"));
         // Git Bash / Cygwin / WSL drive spellings pasted into a tool argument.
         assert_eq!(native("/c/Users/x"), "C:\\Users\\x");
         assert_eq!(native("/mnt/d/tmp"), "D:\\tmp");
