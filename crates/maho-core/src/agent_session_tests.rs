@@ -17702,6 +17702,115 @@ async fn a_failed_overflow_compaction_leaves_the_provider_error_as_the_outcome()
     assert_eq!(last.error_message.as_deref(), Some("prompt is too long"));
 }
 
+fn overflow_failure() -> maho_ai::types::AssistantMessage {
+    maho_ai::providers::faux::faux_assistant_message(
+        "",
+        maho_ai::providers::faux::FauxAssistantMessageOptions {
+            stop_reason: Some(StopReason::Error),
+            error_message: Some("prompt is too long".into()),
+            ..Default::default()
+        },
+    )
+}
+
+/// Steers one notice as the compaction fails, before the turn settles.
+fn steer_notice_when_compaction_fails(session: &AgentSession) -> AgentSessionSubscription {
+    let agent = session.agent.clone();
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    session.subscribe(Arc::new(move |event| {
+        if matches!(event, AgentSessionEvent::CompactionEnd { .. })
+            && !sent.swap(true, Ordering::SeqCst)
+        {
+            agent.steer(
+                session_message_from_value(serde_json::json!({
+                    "role":"custom", "customType":"omo-senpi:wake", "content":"second notice",
+                    "display":false, "timestamp":0,
+                }))
+                .expect("notice"),
+            );
+        }
+    }))
+}
+
+/// A wake turn has no `prompt()` caller to reject: a notice stranded behind its failed compaction
+/// must surface as a `ContinuationError`, and the stored rejection must not outlive the turn.
+#[tokio::test]
+async fn a_wake_turn_reports_a_notice_stranded_by_its_failed_compaction() {
+    let session = retry_session(vec![overflow_failure()], 0);
+    let _notice = steer_notice_when_compaction_fails(&session);
+    let (error_tx, mut errors) = tokio::sync::mpsc::unbounded_channel();
+    let _errors = session.subscribe(Arc::new(move |event| {
+        if let AgentSessionEvent::ContinuationError { error_message } = event {
+            let _ = error_tx.send(error_message.clone());
+        }
+    }));
+    let actions = SessionExtensionActions(Arc::downgrade(&session.inner));
+    let receipt = maho_ext_api::ExtensionActions::send_message_with_receipt(
+        &actions,
+        maho_ext_api::CustomMessage {
+            custom_type: "omo-senpi:wake".to_owned(),
+            content: vec![maho_tools::definition::ToolContent::text("first notice")],
+            display: false,
+            details: None,
+        },
+        maho_ext_api::SendMessageOptions {
+            trigger_turn: true,
+            deliver_as: Some(maho_ext_api::DeliverAs::Steer),
+        },
+    )
+    .expect("accepted wake");
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), errors.recv())
+        .await
+        .expect("the stranded notice is reported")
+        .expect("error sender");
+    assert_eq!(error, RequiredCompactionError.to_string());
+    assert_eq!(receipt.outcome(), Some(Ok(())));
+    assert!(session.agent.has_queued_messages());
+    assert!(!session.agent_run_active.load(Ordering::SeqCst));
+    assert!(
+        session
+            .state()
+            .required_compaction_admission_error
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_rejects_when_its_failed_compaction_strands_a_notice() {
+    let session = retry_session(vec![overflow_failure()], 0);
+    session.with_session_manager_mut(|manager| {
+        manager.append_message(serde_json::json!({"role":"user","content":"task","timestamp":0}));
+        manager.append_message(
+            serde_json::to_value(maho_ai::providers::faux::faux_assistant_message(
+                "answer",
+                Default::default(),
+            ))
+            .expect("assistant"),
+        );
+    });
+    session.rebuild_session_context().expect("context");
+    session
+        .follow_up("next task", None, Default::default())
+        .await
+        .expect("followup");
+    let _notice = steer_notice_when_compaction_fails(&session);
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session.continue_session(),
+    )
+    .await
+    .expect("bounded continuation")
+    .expect_err("the stranded notice rejects the continuation");
+    assert_eq!(error, RequiredCompactionError.to_string());
+    assert!(!session.agent_run_active.load(Ordering::SeqCst));
+    assert!(
+        session
+            .state()
+            .required_compaction_admission_error
+            .is_none()
+    );
+}
+
 /// A completed answer over the threshold keeps its result when the follow-up compaction finds
 /// nothing to compact.
 #[tokio::test]
