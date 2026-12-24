@@ -280,3 +280,76 @@ fn a_copy_in_the_terminal_ui_reaches_the_terminal() {
     let copied = session.copied();
     assert!(copied.contains("Copied task"), "{copied}");
 }
+
+/// Set in the copy of this test binary that stands for a starting mhc: the config value to resolve.
+const CONFIG_VALUE: &str = "MAHO_CONFIG_VALUE_PROBE";
+
+/// Resolves `config` in a process that owns the terminal and does not listen for signals yet.
+fn resolving(home: &Path, config: &str) -> Session {
+    let program = std::env::current_exe().expect("test binary");
+    let mut command = isolated(&program.to_string_lossy(), home);
+    command.env(CONFIG_VALUE, config);
+    command.args(["--exact", "terminal_handoff::config_value_probe"]);
+    command.arg("--nocapture");
+    Session::run(command)
+}
+
+/// Does nothing unless [`resolving`] started it.
+#[test]
+fn config_value_probe() {
+    let Ok(config) = std::env::var(CONFIG_VALUE) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let value = runtime.block_on(maho_core::resolve_config_value::resolve_config_value(
+        &config, None,
+    ));
+    println!("RESOLVED {value:?};");
+}
+
+#[test]
+fn a_config_command_can_ask_for_a_password_on_the_terminal() {
+    let home = tempfile::tempdir().expect("home");
+    let mut session = resolving(
+        home.path(),
+        "!printf 'PASSWORD;' >/dev/tty; read -r word </dev/tty; echo \"got $word\"",
+    );
+    session.until("PASSWORD;");
+    session.send("secret\n");
+    session.until("RESOLVED ");
+    assert_eq!(session.until(";"), "Some(\"got secret\")");
+}
+
+#[test]
+fn ctrl_c_during_startup_ends_the_config_command() {
+    let home = tempfile::tempdir().expect("home");
+    let fifo = home.path().join("alive");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(made.success());
+    let config = format!(
+        "!(echo started; exec sleep 600) >'{}' | cat",
+        fifo.display()
+    );
+    let mut session = resolving(home.path(), &config);
+    let (sender, helper) = channel();
+    std::thread::spawn(move || {
+        let mut file = std::fs::File::open(&fifo).expect("open the FIFO");
+        let mut started = [0; 8];
+        file.read_exact(&mut started).expect("the helper starts");
+        sender.send(()).expect("the test waits for the start");
+        // Only the helper holds the other end, so this ends with it.
+        file.read_to_end(&mut Vec::new()).expect("read to the end");
+        sender.send(()).expect("the test waits for the end");
+    });
+    helper
+        .recv_timeout(OUTPUT_LIMIT)
+        .expect("the helper starts");
+    session.send("\x03");
+    helper.recv_timeout(OUTPUT_LIMIT).expect("the helper ends");
+}

@@ -10,7 +10,7 @@ use std::io;
 
 /// One process, told apart from a later one with the same pid by its start token.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct KnownProcess {
+pub struct KnownProcess {
     pub(crate) pid: u32,
     pub(crate) start: String,
 }
@@ -36,7 +36,7 @@ fn start_order(token: &str) -> Option<(u64, u64)> {
 
 /// Every process below root right now. It must run while root is unreaped: later its pid may name
 /// a stranger. Empty when the system does not tell when root started.
-pub(crate) fn snapshot(root: u32) -> Vec<KnownProcess> {
+pub fn snapshot(root: u32) -> Vec<KnownProcess> {
     descendants_of(root, std::process::id(), &process_parents(), start_token)
 }
 
@@ -73,7 +73,7 @@ fn descendants_of(
 
 /// Signal each process that is still the recorded one, except the members of signalled_group, which
 /// a group signal already reached. Returns the first refusal.
-pub(crate) fn signal_known(
+pub fn signal_known(
     processes: &[KnownProcess],
     signalled_group: Option<i32>,
     signal: i32,

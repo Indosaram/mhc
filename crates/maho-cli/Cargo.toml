@@ -154,11 +154,10 @@ nix = { version = "=0.28.0", features = ["signal", "process", "resource"] }
 tokio = { workspace = true, features = ["time", "macros", "rt", "process", "io-util", "io-std", "fs", "signal", "sync", "net"] }
 
 [target.'cfg(windows)'.dependencies]
-winsafe = { version = "=0.0.29", default-features = false, features = ["psapi"] }
+winsafe = { version = "=0.0.29", default-features = false, features = ["kernel"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
-libproc = "=0.14.11"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # system_certificates.rs counts the reads of the certificate store.

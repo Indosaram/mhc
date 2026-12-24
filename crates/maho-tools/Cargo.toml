@@ -28,6 +28,8 @@ dunce = "=1.0.5"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 [target.'cfg(unix)'.dependencies]
+# shell.rs: the processes below a command that shares the process group of mhc.
+maho-pty = { path = "../vendor/maho-pty" }
 nix = { version = "=0.28.0", features = ["signal", "process", "user", "fs"] }
 
 [dev-dependencies]

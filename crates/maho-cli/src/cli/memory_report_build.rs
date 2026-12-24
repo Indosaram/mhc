@@ -1,10 +1,6 @@
 use maho_core::agent_session::AgentSession;
 use serde_json::{Value, json};
 
-#[cfg(windows)]
-#[path = "memory_report_windows.rs"]
-mod windows;
-
 pub fn build_memory_report(session: &AgentSession, stamp: &str) -> Result<Value, String> {
     let resident = session.with_session_manager(|manager| manager.resident_store_stats());
     let mut report = json!({
@@ -28,34 +24,12 @@ pub fn build_memory_report(session: &AgentSession, stamp: &str) -> Result<Value,
             "metadata": heap.metadata
         });
     }
-    #[cfg(target_os = "linux")]
-    let report = {
-        let mut report = report;
-        let status =
-            std::fs::read_to_string("/proc/self/status").map_err(|error| error.to_string())?;
-        report["main"] = json!({"footprint": linux_footprint(&status)?});
-        report
-    };
-    #[cfg(windows)]
-    {
-        report["main"] = json!({"footprint": windows::read_own_footprint()?});
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let pid = i32::try_from(std::process::id()).map_err(|error| error.to_string())?;
-        report["main"] = json!({"footprint": macos_footprint(
-            libproc::libproc::pid_rusage::pidrusage::<libproc::libproc::pid_rusage::RUsageInfoV2>(pid)
-        )?});
-    }
+    let footprint = maho_core::process_footprint::measure_own_footprint()
+        .ok_or("The memory use of this process could not be read")?;
+    report["main"] = json!({
+        "footprint": {"bytes": footprint.bytes, "measure": footprint.measure.as_str()}
+    });
     Ok(report)
-}
-
-#[cfg(target_os = "macos")]
-fn macos_footprint(
-    usage: Result<libproc::libproc::pid_rusage::RUsageInfoV2, String>,
-) -> Result<Value, String> {
-    let usage = usage?;
-    Ok(json!({"bytes": usage.ri_phys_footprint, "measure": "phys_footprint"}))
 }
 
 fn append_reporter_sections(report: &mut Value, reporters: Vec<maho_ext_api::NamedMemoryReporter>) {
@@ -104,22 +78,6 @@ fn kernel_listing(kernel: maho_codemode::extension::kernel_registry::KernelListi
         row["pid"] = json!(pid);
     }
     row
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn linux_footprint(status: &str) -> Result<Value, String> {
-    for (prefix, measure) in [("RssAnon:", "rss_anon"), ("VmRSS:", "rss")] {
-        if let Some(bytes) = status
-            .lines()
-            .find_map(|line| line.strip_prefix(prefix))
-            .and_then(|value| value.trim().strip_suffix(" kB"))
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .and_then(|kb| kb.checked_mul(1024))
-        {
-            return Ok(json!({"bytes":bytes, "measure":measure}));
-        }
-    }
-    Err("Process status contains neither anonymous resident memory nor RSS".into())
 }
 
 #[cfg(test)]
@@ -194,47 +152,6 @@ mod tests {
         assert_eq!(report["healthy"], json!({"bytes": 0}));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_footprint_uses_physical_bytes_not_resident_size() {
-        // Given
-        let usage = libproc::libproc::pid_rusage::RUsageInfoV2 {
-            ri_phys_footprint: 9_007_199_254_740_993,
-            ri_resident_size: 88_000,
-            ..Default::default()
-        };
-        // When
-        let footprint = macos_footprint(Ok(usage)).expect("footprint");
-        // Then
-        assert_eq!(footprint["bytes"].as_u64(), Some(9_007_199_254_740_993));
-        assert_eq!(footprint["measure"], "phys_footprint");
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_zero_footprint_does_not_fall_back_to_resident_size() {
-        // Given
-        let usage = libproc::libproc::pid_rusage::RUsageInfoV2 {
-            ri_resident_size: 88_000,
-            ..Default::default()
-        };
-        // When
-        let footprint = macos_footprint(Ok(usage)).expect("footprint");
-        // Then
-        assert_eq!(footprint, json!({"bytes": 0, "measure": "phys_footprint"}));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_query_failure_propagates_without_fabricating_measurements() {
-        // Given
-        let usage = Err("pidrusage failed".to_owned());
-        // When
-        let footprint = macos_footprint(usage);
-        // Then
-        assert_eq!(footprint, Err("pidrusage failed".into()));
-    }
-
     #[test]
     fn kernel_listing_preserves_unmeasured_state_and_busy_staleness() {
         // Given
@@ -256,25 +173,5 @@ mod tests {
         assert!(row.get("liveBytes").is_none());
         assert!(row.get("busy").is_none());
         assert!(row.get("pid").is_none());
-    }
-
-    #[test]
-    fn anonymous_resident_memory_takes_precedence_over_rss() {
-        // Given
-        let status = "VmRSS: 900 kB\nRssAnon: 12 kB\n";
-        // When
-        let footprint = linux_footprint(status).expect("footprint");
-        // Then
-        assert_eq!(footprint, json!({"bytes":12288,"measure":"rss_anon"}));
-    }
-
-    #[test]
-    fn absent_anonymous_memory_falls_back_to_labelled_rss() {
-        // Given
-        let status = "VmRSS: 4 kB\n";
-        // When
-        let footprint = linux_footprint(status).expect("footprint");
-        // Then
-        assert_eq!(footprint, json!({"bytes":4096,"measure":"rss"}));
     }
 }

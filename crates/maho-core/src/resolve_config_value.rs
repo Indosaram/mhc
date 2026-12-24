@@ -1,8 +1,7 @@
-//! Port of senpi packages/coding-agent/src/core/resolve-config-value.ts and resolve-config-command.ts.
+//! Port of senpi packages/coding-agent/src/core/resolve-config-value.ts.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use maho_ai::utils::config_reference::{ConfigConcatPart, ConfigReference};
 use maho_ai::utils::config_reference_error::ConfigReferenceError;
@@ -12,11 +11,7 @@ use crate::config_reference_resolver::{
     ConfigReferenceContext, ConfigValue, assert_config_reference_authority,
     resolve_config_reference,
 };
-
-pub const COMMAND_EXECUTION_MAX_ATTEMPTS: usize = 3;
-pub const COMMAND_EXECUTION_BACKOFF_MS: [u64; 2] = [250, 1000];
-pub const COMMAND_TIMEOUT_MS: u64 = 10_000;
-pub const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+use crate::resolve_config_command::run_config_command;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplatePart {
@@ -434,75 +429,6 @@ pub fn clear_config_value_cache() {
     command_cache().lock().expect("config cache lock").clear();
 }
 
-/// Execute a `!command` config value, retrying a transient failure with an awaited backoff.
-pub async fn run_config_command(
-    command_config: &str,
-    env: Option<&HashMap<String, String>>,
-) -> Option<String> {
-    let command = command_config.trim_start_matches('!');
-    for attempt in 0..COMMAND_EXECUTION_MAX_ATTEMPTS {
-        if let Some(value) = execute_command_once(command, env).await {
-            return Some(value);
-        }
-        if let Some(backoff_ms) = COMMAND_EXECUTION_BACKOFF_MS.get(attempt) {
-            tokio::time::sleep(Duration::from_millis(*backoff_ms)).await;
-        }
-    }
-    None
-}
-
-async fn execute_command_once(
-    command: &str,
-    env: Option<&HashMap<String, String>>,
-) -> Option<String> {
-    // Node `execSync(command, { shell: true })`: `/bin/sh -c` on Unix, and on Windows
-    // `cmd.exe /d /s /c "<command>"` passed verbatim (cmd does not understand `\"` escapes).
-    #[cfg(windows)]
-    let mut process = {
-        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| "cmd.exe".to_string());
-        let mut cmd = tokio::process::Command::new(comspec);
-        cmd.args(["/d", "/s", "/c"])
-            .raw_arg(format!("\"{command}\""));
-        cmd
-    };
-    #[cfg(not(windows))]
-    let mut process = {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c").arg(command);
-        cmd
-    };
-    process.stdin(std::process::Stdio::null());
-    process.stdout(std::process::Stdio::piped());
-    process.stderr(std::process::Stdio::null());
-    if let Some(env) = env {
-        for (key, value) in env {
-            process.env(key, value);
-        }
-    }
-    process.env_remove("__PI_INTERNAL_SPAWN");
-    process.kill_on_drop(true);
-    let child = process.spawn().ok()?;
-    match tokio::time::timeout(
-        Duration::from_millis(COMMAND_TIMEOUT_MS),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => {
-            if output.stdout.len() > COMMAND_MAX_OUTPUT_BYTES {
-                return None;
-            }
-            let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if output.status.success() && !text.is_empty() {
-                Some(text)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +576,20 @@ mod tests {
             );
         }
         clear_config_value_cache();
+    }
+
+    #[tokio::test]
+    async fn a_command_reads_the_scoped_environment() {
+        let env = env_map(&[("MAHO_TEST_KEY", "env-value")]);
+        let config = if cfg!(windows) {
+            "!echo %MAHO_TEST_KEY%"
+        } else {
+            "!printenv MAHO_TEST_KEY"
+        };
+        assert_eq!(
+            resolve_config_value(config, Some(&env)).await.as_deref(),
+            Some("env-value")
+        );
     }
 
     #[tokio::test]

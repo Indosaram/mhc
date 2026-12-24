@@ -4,24 +4,56 @@
 //! is asynchronous: an RPC host runs every session on one loop, so a blocking spawn or backoff
 //! freezes every other session.
 
+use std::collections::HashMap;
 use std::process::Stdio;
 use std::time::Duration;
 
+use maho_tools::shell::{kill_process_tree, track_detached_child_pid, untrack_detached_child_pid};
 use tokio::io::AsyncReadExt;
+use tokio::process::Child;
 
 const COMMAND_EXECUTION_MAX_ATTEMPTS: usize = 3;
 const COMMAND_EXECUTION_BACKOFF_MS: [u64; 2] = [250, 1000];
 const COMMAND_TIMEOUT_MS: u64 = 10_000;
 const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandOutcome {
-    /// Separates "the shell ran and produced nothing" from "the shell is missing".
-    pub executed: bool,
-    pub value: Option<String>,
+/// A command and everything it started.
+///
+/// Dropping it before the shell has been waited for ends all of them, as a helper that hangs is
+/// usually a child of the shell. The command stays in the process group of mhc: only there can it
+/// ask for a password on the terminal, and only there does Ctrl+C reach it while mhc does not listen
+/// for signals yet. While it runs it is tracked, so mhc ends it on shutdown. What a finished command
+/// left running is kept.
+struct CommandTree {
+    child: Child,
+    pid: Option<i32>,
 }
 
-async fn run_command_process(command: &str, env: &[(String, String)]) -> CommandOutcome {
+impl CommandTree {
+    fn new(child: Child) -> Self {
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        if let Some(pid) = pid {
+            track_detached_child_pid(pid);
+        }
+        Self { child, pid }
+    }
+}
+
+impl Drop for CommandTree {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return };
+        // The id is there only until the child is reaped, so it cannot name another process.
+        if self.child.id().is_some() {
+            kill_process_tree(pid);
+        }
+        untrack_detached_child_pid(pid);
+    }
+}
+
+async fn execute_command_once(
+    command: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Option<String> {
     // cmd.exe takes the command verbatim; Rust's argv quoting (`\"`) would corrupt inner quotes.
     #[cfg(windows)]
     let mut process = {
@@ -33,7 +65,7 @@ async fn run_command_process(command: &str, env: &[(String, String)]) -> Command
     };
     #[cfg(not(windows))]
     let mut process = {
-        let mut cmd = tokio::process::Command::new("/bin/sh");
+        let mut cmd = tokio::process::Command::new("sh");
         cmd.arg("-c").arg(command);
         cmd
     };
@@ -41,21 +73,13 @@ async fn run_command_process(command: &str, env: &[(String, String)]) -> Command
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null());
-    for (key, value) in env {
-        process.env(key, value);
+    if let Some(env) = env {
+        process.envs(env);
     }
     process.env_remove("__PI_INTERNAL_SPAWN");
-    let mut child = match process.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            return CommandOutcome {
-                executed: error.kind() != std::io::ErrorKind::NotFound,
-                value: None,
-            };
-        }
-    };
-    let mut stdout = child.stdout.take();
-    let read = async {
+    let mut tree = CommandTree::new(process.spawn().ok()?);
+    let mut stdout = tree.child.stdout.take();
+    let finished = async {
         let mut buffer = Vec::new();
         if let Some(stdout) = stdout.as_mut() {
             let mut chunk = vec![0u8; 8192];
@@ -72,48 +96,26 @@ async fn run_command_process(command: &str, env: &[(String, String)]) -> Command
                 }
             }
         }
-        Some(buffer)
+        let succeeded = tree.child.wait().await.is_ok_and(|status| status.success());
+        let text = String::from_utf8_lossy(&buffer).trim().to_owned();
+        Some((succeeded && !text.is_empty()).then_some(text))
     };
 
-    match tokio::time::timeout(Duration::from_millis(COMMAND_TIMEOUT_MS), read).await {
-        Ok(Some(buffer)) => {
-            let status = child.wait().await.ok();
-            let text = String::from_utf8_lossy(&buffer).trim().to_owned();
-            let value =
-                if status.map(|status| status.success()).unwrap_or(false) && !text.is_empty() {
-                    Some(text)
-                } else {
-                    None
-                };
-            CommandOutcome {
-                executed: true,
-                value,
-            }
-        }
-        Ok(None) => {
-            let _ = child.start_kill();
-            CommandOutcome {
-                executed: true,
-                value: None,
-            }
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            CommandOutcome {
-                executed: true,
-                value: None,
-            }
-        }
+    let deadline = Duration::from_millis(COMMAND_TIMEOUT_MS);
+    if let Ok(Some(value)) = tokio::time::timeout(deadline, finished).await {
+        return value;
     }
-}
-
-async fn execute_command_once(command: &str, env: &[(String, String)]) -> Option<String> {
-    run_command_process(command, env).await.value
+    // Ending a process tree on Windows can take seconds.
+    let _panicked = tokio::task::spawn_blocking(move || drop(tree)).await;
+    None
 }
 
 /// Executes a !command config value, retrying a transient failure with an awaited backoff.
-pub async fn run_config_command(command_config: &str, env: &[(String, String)]) -> Option<String> {
-    let command = command_config.strip_prefix('!').unwrap_or(command_config);
+pub(crate) async fn run_config_command(
+    command_config: &str,
+    env: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let command = command_config.trim_start_matches('!');
     for attempt in 0..COMMAND_EXECUTION_MAX_ATTEMPTS {
         if let Some(value) = execute_command_once(command, env).await {
             return Some(value);
@@ -125,42 +127,88 @@ pub async fn run_config_command(command_config: &str, env: &[(String, String)]) 
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::resolve_config_value::resolve_config_value_uncached;
+    use std::io::{BufRead, Read};
+    use tokio::sync::oneshot;
 
-    #[tokio::test]
-    async fn a_command_that_prints_a_value_returns_it() {
-        assert_eq!(
-            run_config_command("!echo token-value", &[])
-                .await
-                .as_deref(),
-            Some("token-value")
+    const BOUND: Duration = Duration::from_secs(20);
+
+    /// A child of the command's shell. It alone holds the write end of a FIFO, so the end of that
+    /// FIFO is the end of the child.
+    struct ShellChild {
+        config: String,
+        started: oneshot::Receiver<()>,
+        ended: oneshot::Receiver<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    fn shell_child(before: &str) -> ShellChild {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("alive");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+        let config = format!(
+            "!{before}(echo started; exec sleep 60) >'{}' & wait",
+            fifo.display()
         );
+        let (send_started, started) = oneshot::channel();
+        let (send_ended, ended) = oneshot::channel();
+        std::thread::spawn(move || {
+            let file = std::fs::File::open(&fifo).expect("open the FIFO");
+            let mut reader = std::io::BufReader::new(file);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read the first line");
+            assert_eq!(line, "started\n");
+            send_started.send(()).expect("the test waits for the start");
+            reader
+                .read_to_end(&mut Vec::new())
+                .expect("read to the end");
+            send_ended.send(()).expect("the test waits for the end");
+        });
+        ShellChild {
+            config,
+            started,
+            ended,
+            _dir: dir,
+        }
+    }
+
+    async fn ends(child: oneshot::Receiver<()>) {
+        tokio::time::timeout(BOUND, child)
+            .await
+            .expect("the child of the shell ends")
+            .expect("the reader reports the end");
     }
 
     #[tokio::test]
-    async fn a_command_that_prints_nothing_returns_none() {
-        let cmd = if cfg!(windows) { "!rem" } else { "!true" };
-        assert_eq!(run_config_command(cmd, &[]).await, None);
+    async fn the_deadline_ends_the_children_of_the_shell() {
+        // The second command has closed its output, so only its exit is waited for.
+        for before in ["", "exec >&-; "] {
+            let child = shell_child(before);
+            let mut run = std::pin::pin!(resolve_config_value_uncached(&child.config, None));
+            tokio::select! {
+                value = &mut run => panic!("the command ended by itself: {value:?}"),
+                started = child.started => started.expect("the child starts"),
+            }
+            // From here the clock jumps to the next timer, so all three attempts time out at once.
+            tokio::time::pause();
+            assert_eq!(run.await, None);
+            tokio::time::resume();
+            ends(child.ended).await;
+        }
     }
 
     #[tokio::test]
-    async fn a_failing_command_returns_none() {
-        assert_eq!(run_config_command("!exit 1", &[]).await, None);
-    }
-
-    #[tokio::test]
-    async fn a_command_reads_the_passed_environment() {
-        let env = vec![("MAHO_TEST_KEY".to_owned(), "env-value".to_owned())];
-        let cmd = if cfg!(windows) {
-            "!echo %MAHO_TEST_KEY%"
-        } else {
-            "!printenv MAHO_TEST_KEY"
-        };
-        assert_eq!(
-            run_config_command(cmd, &env).await.as_deref(),
-            Some("env-value")
-        );
+    async fn a_caller_that_stops_waiting_ends_the_children_of_the_shell() {
+        let child = shell_child("");
+        tokio::select! {
+            value = resolve_config_value_uncached(&child.config, None) => {
+                panic!("the command ended by itself: {value:?}")
+            }
+            started = child.started => started.expect("the child starts"),
+        }
+        ends(child.ended).await;
     }
 }
