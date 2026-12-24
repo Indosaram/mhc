@@ -11,7 +11,7 @@ use crate::config_reference_resolver::{
     ConfigReferenceContext, ConfigValue, assert_config_reference_authority,
     resolve_config_reference,
 };
-use crate::resolve_config_command::run_config_command;
+use crate::resolve_config_command::{command_timeout_report, run_config_command};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplatePart {
@@ -251,7 +251,8 @@ pub async fn resolve_config_value_or_throw(
     match parse_config_value_reference(config) {
         ConfigValueReference::Command(command) => Err(format!(
             "Failed to resolve {description} from shell command: {}",
-            command.trim_start_matches('!')
+            command_timeout_report(&command)
+                .unwrap_or_else(|| command.trim_start_matches('!').to_owned())
         )),
         ConfigValueReference::Template(_) => {
             let missing = get_missing_config_value_env_var_names(config, env);

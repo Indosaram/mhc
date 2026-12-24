@@ -4,8 +4,9 @@
 //! is asynchronous: an RPC host runs every session on one loop, so a blocking spawn or backoff
 //! freezes every other session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use maho_tools::shell::{kill_process_tree, track_detached_child_pid, untrack_detached_child_pid};
@@ -14,8 +15,38 @@ use tokio::process::Child;
 
 const COMMAND_EXECUTION_MAX_ATTEMPTS: usize = 3;
 const COMMAND_EXECUTION_BACKOFF_MS: [u64; 2] = [250, 1000];
-const COMMAND_TIMEOUT_MS: u64 = 10_000;
+/// A command that asks for a password needs time for the answer, and gets only this one attempt.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const COMMAND_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+
+/// The commands that ran into the deadline. None of them is started again in this process: each
+/// start would make the user wait as long, or ask again.
+static TIMED_OUT: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+fn timed_out(command: &str) -> bool {
+    TIMED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(command)
+}
+
+/// Why `command_config` has no value when it ran into the deadline, and what to do about it.
+pub(crate) fn command_timeout_report(command_config: &str) -> Option<String> {
+    let command = command_config.trim_start_matches('!');
+    timed_out(command).then(|| {
+        format!(
+            "{command} (it did not finish within {} s, so it was ended and is not started again. Run it in a terminal to see what it waits for, then start {} again)",
+            COMMAND_TIMEOUT.as_secs(),
+            crate::config::app_command()
+        )
+    })
+}
+
+enum Attempt {
+    Value(String),
+    Failed,
+    TimedOut,
+}
 
 /// A command and everything it started.
 ///
@@ -50,10 +81,7 @@ impl Drop for CommandTree {
     }
 }
 
-async fn execute_command_once(
-    command: &str,
-    env: Option<&HashMap<String, String>>,
-) -> Option<String> {
+async fn execute_command_once(command: &str, env: Option<&HashMap<String, String>>) -> Attempt {
     // cmd.exe takes the command verbatim; Rust's argv quoting (`\"`) would corrupt inner quotes.
     #[cfg(windows)]
     let mut process = {
@@ -77,7 +105,10 @@ async fn execute_command_once(
         process.envs(env);
     }
     process.env_remove("__PI_INTERNAL_SPAWN");
-    let mut tree = CommandTree::new(process.spawn().ok()?);
+    let Ok(child) = process.spawn() else {
+        return Attempt::Failed;
+    };
+    let mut tree = CommandTree::new(child);
     let mut stdout = tree.child.stdout.take();
     let finished = async {
         let mut buffer = Vec::new();
@@ -101,24 +132,38 @@ async fn execute_command_once(
         Some((succeeded && !text.is_empty()).then_some(text))
     };
 
-    let deadline = Duration::from_millis(COMMAND_TIMEOUT_MS);
-    if let Ok(Some(value)) = tokio::time::timeout(deadline, finished).await {
-        return value;
-    }
+    let ended = match tokio::time::timeout(COMMAND_TIMEOUT, finished).await {
+        Ok(Some(value)) => return value.map_or(Attempt::Failed, Attempt::Value),
+        // Too much output.
+        Ok(None) => Attempt::Failed,
+        Err(_) => Attempt::TimedOut,
+    };
     // Ending a process tree on Windows can take seconds.
     let _panicked = tokio::task::spawn_blocking(move || drop(tree)).await;
-    None
+    ended
 }
 
-/// Executes a !command config value, retrying a transient failure with an awaited backoff.
+/// Executes a !command config value, retrying a transient failure with an awaited backoff. The
+/// deadline is final: [`command_timeout_report`] then tells it from other failures.
 pub(crate) async fn run_config_command(
     command_config: &str,
     env: Option<&HashMap<String, String>>,
 ) -> Option<String> {
     let command = command_config.trim_start_matches('!');
+    if timed_out(command) {
+        return None;
+    }
     for attempt in 0..COMMAND_EXECUTION_MAX_ATTEMPTS {
-        if let Some(value) = execute_command_once(command, env).await {
-            return Some(value);
+        match execute_command_once(command, env).await {
+            Attempt::Value(value) => return Some(value),
+            Attempt::Failed => {}
+            Attempt::TimedOut => {
+                TIMED_OUT
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(command.to_owned());
+                return None;
+            }
         }
         if let Some(backoff) = COMMAND_EXECUTION_BACKOFF_MS.get(attempt) {
             tokio::time::sleep(Duration::from_millis(*backoff)).await;
@@ -130,7 +175,9 @@ pub(crate) async fn run_config_command(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::resolve_config_value::resolve_config_value_uncached;
+    use crate::resolve_config_value::{
+        resolve_config_value_or_throw, resolve_config_value_uncached,
+    };
     use std::io::{BufRead, Read};
     use tokio::sync::oneshot;
 
@@ -192,12 +239,40 @@ mod tests {
                 value = &mut run => panic!("the command ended by itself: {value:?}"),
                 started = child.started => started.expect("the child starts"),
             }
-            // From here the clock jumps to the next timer, so all three attempts time out at once.
+            // From here the clock jumps to the next timer, so the command times out at once.
             tokio::time::pause();
             assert_eq!(run.await, None);
             tokio::time::resume();
             ends(child.ended).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_command_that_timed_out_is_reported_and_not_started_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let starts = dir.path().join("starts");
+        let child = shell_child(&format!("echo start >>'{}'; ", starts.display()));
+        let mut run = std::pin::pin!(resolve_config_value_or_throw(
+            &child.config,
+            "API key",
+            None
+        ));
+        tokio::select! {
+            value = &mut run => panic!("the command ended by itself: {value:?}"),
+            started = child.started => started.expect("the child starts"),
+        }
+        tokio::time::pause();
+        let first = run.await.expect_err("the command timed out");
+        tokio::time::resume();
+        ends(child.ended).await;
+        assert!(first.starts_with("Failed to resolve API key from shell command: "));
+        assert!(first.contains("did not finish within 30 s"), "{first}");
+        // The second use neither waits nor starts it, also with an environment of its own.
+        let env = HashMap::from([("UNUSED".to_owned(), "x".to_owned())]);
+        let second = resolve_config_value_or_throw(&child.config, "API key", Some(&env)).await;
+        assert_eq!(second, Err(first));
+        let started = std::fs::read_to_string(&starts).expect("starts");
+        assert_eq!(started, "start\n");
     }
 
     #[tokio::test]

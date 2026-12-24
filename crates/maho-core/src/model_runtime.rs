@@ -187,9 +187,23 @@ impl CredentialStore for AuthStorageCredentialStore {
                 let lookup: Option<std::collections::HashMap<String, String>> = env
                     .as_ref()
                     .map(|env| env.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-                let key =
+                let resolved =
                     crate::resolve_config_value::resolve_config_value(&key, lookup.as_ref()).await;
-                Credential::ApiKey(ApiKeyCredential { key, env, extra })
+                // Without another key the provider would only be reported as not configured.
+                if resolved.is_none()
+                    && maho_ai::env_api_keys::get_env_api_key(provider_id, None).is_none()
+                    && let Some(report) =
+                        crate::resolve_config_command::command_timeout_report(&key)
+                {
+                    anyhow::bail!(
+                        "Failed to resolve the stored API key from shell command: {report}"
+                    );
+                }
+                Credential::ApiKey(ApiKeyCredential {
+                    key: resolved,
+                    env,
+                    extra,
+                })
             }
             other => other,
         }))
@@ -3036,6 +3050,32 @@ mod tests {
             .expect("logout");
         assert!(work.signal.as_ref().is_some_and(AbortSignal::aborted));
         assert!(home.signal.as_ref().is_some_and(|signal| !signal.aborted()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stored_key_command_that_times_out_is_reported() {
+        let command = if cfg!(windows) {
+            "!ping -n 60 127.0.0.1"
+        } else {
+            "!sleep 60"
+        };
+        let credentials = crate::auth_storage::AuthStorage::in_memory(Default::default());
+        credentials
+            .set(
+                "fixture",
+                Some(serde_json::json!({"type": "api_key", "key": command})),
+            )
+            .expect("set");
+        let store = AuthStorageCredentialStore {
+            credentials: Arc::new(credentials),
+            auth_path: None,
+        };
+        // The clock is paused, so it jumps to the deadline.
+        let error = store.read("fixture", None).await.expect_err("no key");
+        assert!(
+            error.to_string().contains("did not finish within 30 s"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
