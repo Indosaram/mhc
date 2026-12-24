@@ -544,12 +544,16 @@ async fn concurrent_shutdowns_coalesce_and_wait_for_the_child() {
     .unwrap();
     connect_mcp_transport(&connection).await.unwrap();
     let pid = connection.get_root_pid().unwrap();
+    let client = connection.client().unwrap();
+    let server = client.root_process.as_ref().unwrap();
+    assert!(server.pid == pid && server.is_running());
     let (first, second) = tokio::join!(
         shutdown_mcp_transport(&connection),
         shutdown_mcp_transport(&connection)
     );
     first.unwrap();
     second.unwrap();
+    assert!(!server.is_running());
     assert!(!maho_ext_mcp::process_tree::is_process_alive(pid));
 }
 #[tokio::test(start_paused = true)]
