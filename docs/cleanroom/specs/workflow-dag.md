@@ -21,9 +21,8 @@ A definition is `{key, name, nodes[]}`:
   `dependsOn?` (array of node ids), `load_skills?` (array of skill names), and a target: exactly
   one of `category` or `subagent_type`; `model?` is accepted only together with `subagent_type`.
 
-Edges carry no data: a node's prompt is dispatched exactly as stored (§3.2), whatever its
-prerequisites produced. A node that needs earlier results reads them from the shared workspace or
-from the persisted result files (§6).
+Edges carry the final outputs of direct dependencies into the prompt a node's child receives; the
+stored prompt is never changed (Delta D4).
 
 ### 1.1 Validation (all errors are reported together; any error rejects the whole definition)
 
@@ -37,6 +36,7 @@ from the persisted result files (§6).
 | `dependency_fanout_exceeded` | one node lists more dependencies than `max_nodes_per_run` |
 | `self_dependency` | a node depends on itself |
 | `unknown_dependency` | a dependency names no node in the definition |
+| `undeclared_dependency_reference` | a prompt's `{{id}}` names a node of the definition that the node does not depend on (Delta D4) |
 | `cycle` | a dependency cycle; the message lists the cycle path, first node repeated at the end |
 
 Target errors (both/neither of `category`/`subagent_type`, `model` with `category`) are reported
@@ -241,6 +241,37 @@ the same fallback root as the `skill` tool.
 Test: with `MAHO_SKILLS_ROOT` set to a relative path, starting a run with `load_skills: ["s"]`
 where `s` exists in the executable-sibling bundled root prepends that skill, and the invalid-
 override notice appears at most once in the process.
+
+### D4. Outputs move along edges (mhc issue #35, 2026-12-24)
+
+An mhc decision, not an upstream one; it replaces the earlier "edges carry no data" rule.
+
+- At every dispatch, `{{id}}` (whitespace around the id is ignored) naming a direct dependency is
+  replaced by that node's stored result, in one pass: inserted text is never scanned.
+- Direct dependencies the prompt does not reference are supplied in a section before the task,
+  between markers drawn for that dispatch, as data and not instructions. Every direct dependency is
+  listed with its result file path.
+- At most 12 KiB of output is inlined per prompt, shared fairly; a cut output names its file.
+  Headings and paths come on top. A prompt the command line cannot hold reaches the child through
+  stdin (`mhc -p ... -`), so its size never stops a node from starting.
+- `{{id}}` naming a node that is not a declared dependency is rejected by `start`, `amend` and a
+  `retry` with a new `prompt`. Any other `{{...}}` text is the author's and stays as written.
+- `start` looks for an identical stored definition before it validates, so a run accepted before
+  this rule stays reusable.
+- A dependency result that cannot be read fails the node with `start_failed`.
+- The run-settled notice and the text of `wait` on a settled run carry each node's output under the
+  same bound and say that `completed` does not prove the task was done.
+
+### D5. Runs wake the session that set them going (mhc issue #1, 2026-12-24)
+
+An mhc decision, not an upstream one.
+
+- `start`, `retry` and `amend` called from a session that can be woken register it for one notice
+  when the run settles. A detached `wait` adds the notices per node; it does not add a second
+  settle notice. A blocking `wait` returns the outputs instead of that notice. `cancel` sends none:
+  the cancelling session has the result.
+- A run counts as awaited while it is driven in this process, neither paused nor held, and has a
+  registered notifier; the count drops only after the notice was handed over (or refused).
 
 ### D3. Mapping
 

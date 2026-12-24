@@ -51,7 +51,7 @@
     "AGENTS.md": {
       "path": "skills/AGENTS.md",
       "source": "packages/omo-senpi/skills/AGENTS.md",
-      "sha256": "f968f83b47bb39c5976b68937f3c049d8509fcf2eaae2b5378b03765ac047b18",
+      "sha256": "801266ed801229fa8d85c12b20a50cfb5050107039f80819b3244c184bb0d436",
       "note": "Pool-root developer doc with mhc-specific routing notes; not a staged skill."
     }
   },
@@ -447,8 +447,8 @@
     "dag-library": [
       {
         "path": "CLEANROOM.md",
-        "bytes": 3146,
-        "sha256": "770253f03dfb5584608c85eb073d42b3c6a2e1e0e8a2aa95d9364a12a3f5ca65",
+        "bytes": 3272,
+        "sha256": "a94cd93fea92774c6be0ca96b1bea67f4003cd46ce05417f4c3b2394ec9e5de0",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/dag-library/CLEANROOM.md"
       },
       {
@@ -459,8 +459,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 8644,
-        "sha256": "85b3499606327244bad55127ec2a0d8b654852c7237600d149e51447eafd3ecc",
+        "bytes": 9557,
+        "sha256": "63d64bb94a24879b11a459a555e93471d848fc71f404ac5be920df8143038693",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/dag-library/SKILL.md"
       },
       {
@@ -2169,8 +2169,8 @@
       },
       {
         "path": "SKILL.md",
-        "bytes": 25904,
-        "sha256": "6f15de96246ada108b8a81b96da057b7adb893807c7759b2aee00091cb3c2c34",
+        "bytes": 25963,
+        "sha256": "45b1dbc701da581fa4a4911e94ffc733bbdd2ae7f3bfb38db8fe97dfb971f675",
         "source": "mhc clean-room (base lazycodex@75b01747 MIT where present): skills/init-deep/SKILL.md"
       },
       {

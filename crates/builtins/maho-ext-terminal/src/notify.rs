@@ -30,8 +30,8 @@ pub enum DeliveryOutcome {
 /// How long a notice may sit unconfirmed before its waiter reports [DeliveryOutcome::Indeterminate].
 ///
 /// This caps how long a notice waits for confirmation; it does not claim a turn settles inside it.
-/// A Steer delivery can stay pending for a whole long turn (`defer_trigger_turn`), so the timeout
-/// is expected to fire during long turns. That is safe because `Indeterminate` commits and is
+/// A Steer delivery stays pending until the running response or tool call ends, so the timeout is
+/// expected to fire during long ones. That is safe because `Indeterminate` commits and is
 /// diagnosed, never retried: a notice that lands late is still delivered exactly once.
 ///
 /// ACCEPTED STALL: the monitor notifier holds at most one wake outstanding until its receipt
@@ -327,7 +327,7 @@ fn settle_notice(
             DeliveryOutcome::Indeterminate => {
                 lock(notified).insert(id.to_owned());
                 Some(format!(
-                    "terminal notification for {id} unconfirmed after {}s: kept as delivered and not resent, since it may still land",
+                    "terminal notification for {id} not yet read by the model after {}s: the session still holds it for the running turn's next request; no turn waits on it and it is not resent",
                     RECEIPT_ABANDON_AFTER.as_secs()
                 ))
             }
@@ -668,6 +668,22 @@ mod tests {
         let lines = lock(&lines).clone();
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("dropped on reload"), "{lines:?}");
+    }
+
+    /// The receipt wait only records an outcome: a notice still held by a long turn does not hold
+    /// back the notice of the next job.
+    #[tokio::test(start_paused = true)]
+    async fn a_pending_receipt_does_not_hold_back_the_next_notice() {
+        let mut notifier = TerminalNotifier::default();
+        let mut sent = Vec::new();
+        for id in ["bash_1", "bash_2"] {
+            notifier.notify_completion(id, Some(NotificationDelivery::Steer), &view(), |_, _| {
+                sent.push(id);
+                Ok(MessageDeliveryReceipt::pending())
+            });
+        }
+        assert_eq!(sent, ["bash_1", "bash_2"]);
+        assert_eq!(lock(&notifier.pending).len(), 2);
     }
 
     /// A caller that retries only on `Failed` must not resend an unconfirmed notice, and the same

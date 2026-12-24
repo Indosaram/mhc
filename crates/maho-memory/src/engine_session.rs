@@ -92,6 +92,8 @@ pub struct Engine {
     view: Value,
     off_reason: Option<String>,
     warned_off: AtomicBool,
+    /// Whether this engine already ran the adoption check for its working directory (§2.5).
+    adoption_checked: AtomicBool,
     sessions: Mutex<HashMap<String, Arc<SessionState>>>,
     role: Arc<SessionRole>,
     save_reminder: crate::save_reminder::SaveReminder,
@@ -198,6 +200,8 @@ fn is_binding_entry(data: &Value) -> bool {
 pub(crate) struct ResidentHistory {
     history: Vec<Value>,
     pub(crate) materialized: std::sync::atomic::AtomicUsize,
+    /// The file the session is saved in; `None` for a `--no-session` run.
+    file: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -206,6 +210,7 @@ impl ResidentHistory {
         Self {
             history,
             materialized: std::sync::atomic::AtomicUsize::new(0),
+            file: None,
         }
     }
 
@@ -249,7 +254,7 @@ impl maho_ext_api::ToolSessionManager for ResidentHistory {
         "s1"
     }
     fn session_file(&self) -> Option<&Path> {
-        None
+        self.file.as_deref()
     }
 }
 
@@ -577,6 +582,7 @@ impl Engine {
             view: view.clone(),
             off_reason,
             warned_off: AtomicBool::new(false),
+            adoption_checked: AtomicBool::new(false),
             sessions: Mutex::default(),
             role: Arc::default(),
             save_reminder: crate::save_reminder::SaveReminder::new(),
@@ -689,6 +695,20 @@ impl Engine {
         self.save_reminder.on_saved(session, turn);
     }
 
+    /// Run the adoption of path-keyed stores (§2.5) for this engine's working directory once:
+    /// its first writable open of the directory's own store.
+    fn adopt_once(&self, store: &MemoryStore) {
+        if self.role.memory_denied() || self.adoption_checked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        crate::adoption::adopt_for_cwd(&self.root, &self.view, &self.cwd, store);
+        if let Err(error) =
+            crate::sync_port::record_bank(store, crate::banks::Scoping::from_env(), &self.cwd)
+        {
+            crate::engine::warn(&format!("memory sync: recording the recall bank: {error}"));
+        }
+    }
+
     pub fn is_on(&self) -> bool {
         self.off_reason.is_none()
     }
@@ -708,6 +728,18 @@ impl Engine {
     /// recall-only session (§4.6).
     pub fn lanes_allowed(&self) -> bool {
         !self.memory_denied()
+    }
+
+    /// Whether `session` belongs to a `--no-session` run: it has no file, or such a run started it
+    /// (its own file is only kept for resuming it).
+    fn unsaved(&self, session: &dyn maho_ext_api::SessionManager) -> bool {
+        session.session_file().is_none() || self.lane_permissions().no_memory_lanes
+    }
+
+    /// Whether a lane may run for `session`: its transcript is open to the lanes and is saved. A
+    /// `--no-session` run leaves nothing behind, so no lane reads it or outlives it.
+    fn lanes_run_for(&self, session: &dyn maho_ext_api::SessionManager) -> bool {
+        self.lanes_allowed() && !self.unsaved(session)
     }
 
     fn warn_off_once(&self, ctx: &ExtensionContext) {
@@ -763,6 +795,9 @@ impl Engine {
             .unwrap_or_else(|| identity_for(&self.view, &self.cwd));
         let store = MemoryStore::new(&self.root, &identity);
         store.open()?;
+        if bound.is_none() {
+            self.adopt_once(&store);
+        }
         let state = Arc::new(SessionState {
             config: EngineConfig::for_identity(&self.view, &identity),
             store,
@@ -1053,8 +1088,8 @@ impl Engine {
         conversation: impl FnOnce() -> crate::facts_lane::Conversation,
     ) -> Option<tokio::task::JoinHandle<FactsOutcome>> {
         // An extraction writes facts and agreements, so a recall-only session never starts one
-        // (`memory-surface.md` §0.4, `session-policy.md` §4.6).
-        if !self.lanes_allowed()
+        // (`memory-surface.md` §0.4, `session-policy.md` §4.6), nor does a `--no-session` run.
+        if !self.lanes_run_for(ctx.session_manager.as_ref())
             || !state.config.flag("/facts/enabled", true)
             || ctx.session_manager.is_child_session()
         {
@@ -1164,7 +1199,7 @@ impl Engine {
 
     /// `agent_settled`: the facts debounce, the reflection step, and the idle-dream timer (§7.1, §8.1);
     /// then the run cards and the footer status (`memory-surface.md` §1, §11). A recall-only session
-    /// runs none of it (`session-policy.md` §4.6).
+    /// runs none of it (`session-policy.md` §4.6); a `--no-session` run only the cards and the status.
     ///
     /// The three steps share one read of the session history, and the reflection step's journal
     /// and scheduler-lock work runs on tokio's blocking pool while the settle awaits it.
@@ -1175,6 +1210,11 @@ impl Engine {
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
             return;
         };
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
+            self.notice_runs(ctx, sender, &state);
+            publish_status(ctx, &state.store);
+            return;
+        }
         // Taken before the reflection await, so a turn started while it runs still cancels the
         // idle dream this settle schedules.
         let generation = state.turn_generation.load(Ordering::Relaxed);
@@ -1252,7 +1292,7 @@ impl Engine {
         else {
             return;
         };
-        if !self.lanes_allowed() {
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
             return;
         }
         if let Some(state) = self.cached(ctx.session_manager.session_id()) {
@@ -1270,7 +1310,7 @@ impl Engine {
         if quit {
             join_pending_handoff();
         }
-        if !self.lanes_allowed() {
+        if !self.lanes_run_for(ctx.session_manager.as_ref()) {
             return;
         }
         let Some(state) = self.cached(ctx.session_manager.session_id()) else {
@@ -1474,6 +1514,9 @@ impl Engine {
         raw: &str,
     ) -> Result<String, String> {
         let mut selection = crate::run_scope::parse(raw, dream)?;
+        if self.unsaved(ctx.session_manager.as_ref()) {
+            return Err("Memory: a session that is not saved starts no memory run.".to_owned());
+        }
         let entries = conversation_of(ctx).entries;
         let state = self
             .session(ctx, Some(sender))
@@ -1643,6 +1686,7 @@ impl Engine {
         let identity = identity_for(&self.view, &self.cwd);
         let store = MemoryStore::new(&self.root, &identity);
         store.open().ok()?;
+        self.adopt_once(&store);
         Some((store, EngineConfig::for_identity(&self.view, &identity)))
     }
 
@@ -1972,6 +2016,49 @@ mod tests {
         }
     }
 
+    /// Given a checkout with an origin and a path-keyed store, when the engine opens the
+    /// directory's store twice, then the adoption check runs on the first open only.
+    #[test]
+    fn the_adoption_check_runs_once_per_engine() {
+        if !git_available() {
+            return;
+        }
+        let root = tempfile::tempdir().expect("root");
+        let work = tempfile::tempdir().expect("work");
+        let checkout = work.path().join("app");
+        std::fs::create_dir_all(&checkout).expect("checkout");
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@example.com:team/app.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&checkout)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        let legacy = crate::engine::derive_identity(&checkout, &crate::engine::FsLayoutProbe);
+        let old = MemoryStore::new(root.path(), &legacy);
+        old.open().expect("open");
+        let view = serde_json::json!({});
+        let mut engine = Engine::new(&checkout, &view);
+        engine.root = root.path().to_path_buf();
+        engine.off_reason = None;
+        let (store, _) = engine.store_for("s1").expect("store");
+        assert_ne!(store.identity, legacy);
+        assert_eq!(crate::adoption::read_ledger(&store).len(), 1);
+        let guard = old.writer_lock("test").expect("lock");
+        crate::engine::write_atomic(&old.paths.repo.join("notes/later.md"), b"later\n")
+            .expect("write");
+        old.commit_paths(&["notes/later.md".to_owned()], "test: later")
+            .expect("commit");
+        drop(guard);
+        let (again, _) = engine.store_for("s2").expect("store");
+        assert_eq!(again.identity, store.identity);
+        assert_eq!(crate::adoption::read_ledger(&again).len(), 1);
+    }
+
     /// Given a cached session, when its identity is read, then the cached store's identity is used
     /// and no session entry is read.
     #[test]
@@ -2169,6 +2256,38 @@ mod tests {
         assert!(open.lanes_allowed());
     }
 
+    /// Issue #36: a `--no-session` run has no session file and starts no lane.
+    #[test]
+    fn only_a_saved_session_runs_the_lanes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let view = serde_json::json!({});
+        let engine = Engine::new(dir.path(), &view);
+        let mut session = ResidentHistory::new(Vec::new());
+        assert!(!engine.lanes_run_for(&session));
+        session.file = Some(dir.path().join("s1.jsonl"));
+        assert!(engine.lanes_run_for(&session));
+        let denied = Engine::new(dir.path(), &view).with_role(denied_role());
+        assert!(!denied.lanes_run_for(&session));
+        // A child of an unsaved run has a file of its own, and its lanes stay closed all the same.
+        let sender = Arc::new(maho_ext_api::ExtensionApi::new(
+            maho_ext_api::LoadedExtension::new(
+                "<memory-test>",
+                dir.path().to_path_buf(),
+                maho_ext_api::SourceInfo::default(),
+            ),
+            maho_ext_api::ExtensionSessionProfile::default(),
+            maho_ext_api::EventBus::default(),
+            maho_ext_api::ExtensionRuntime::default(),
+        ));
+        engine.attach_sender(Arc::clone(&sender));
+        assert!(engine.lanes_run_for(&session), "a child of a saved session");
+        sender.set_flag(
+            maho_ext_api::NO_MEMORY_LANES_FLAG,
+            maho_ext_api::FlagValue::Boolean(true),
+        );
+        assert!(!engine.lanes_run_for(&session));
+    }
+
     #[test]
     fn resetting_notices_lets_the_next_projection_warn_again() {
         let dir = tempfile::tempdir().expect("dir");
@@ -2275,6 +2394,7 @@ mod tests {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+                ..ChildPermissions::default()
             },
         };
         let args: Vec<String> = launch

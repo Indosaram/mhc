@@ -1,5 +1,5 @@
 //! Concrete default factories shared by print, RPC and interactive startup.
-use maho_ext_api::{Extension, ExtensionActions, ExtensionFailure};
+use maho_ext_api::{Extension, ExtensionActions, ExtensionApi, ExtensionFailure};
 use maho_ext_host::loader::{NativeAsyncExtensionFactory, NativeExtensionFactory};
 use std::{rc::Rc, sync::Arc};
 
@@ -264,6 +264,58 @@ pub fn async_factories(factories: Vec<NativeExtensionFactory>) -> Vec<NativeAsyn
 /// and the delegation factories (`task` with its addons, the worker-side `workpool`).
 const SELECTABLE_MIT_IDS: &[&str] = &["codemode", "task", "workpool"];
 
+/// The long-term memory engine's builtin id. The denylist turns it off; an allowlist does not need
+/// to name it, because allowlists written while it was unselectable must not lose memory.
+const MEMORY_ID: &str = "memory";
+
+/// The builtins that connect to MCP servers or declare them: the client (configured, plugin, skill
+/// and `--mcp-config` servers), then the declarations of context7 and grep_app, ast_grep and git_bash.
+const MCP_IDS: &[&str] = &["mcp", "mcp-builtins", "ast-grep", "git-bash"];
+
+/// The launch flags that leave extensions out of one run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionSwitches {
+    /// `--no-extensions`: no extension discovery; builtins and `-e` paths stay.
+    pub no_extensions: bool,
+    /// `--no-memory`: no long-term memory engine.
+    pub no_memory: bool,
+    /// `--no-memory-lanes`: no memory lane reads this run or what it starts.
+    pub no_memory_lanes: bool,
+    /// `--no-mcp`: no MCP client and no builtin MCP server.
+    pub no_mcp: bool,
+}
+
+/// Puts `--no-memory` and `--no-mcp` on the extension runtime, where every session this one starts
+/// reads the mode it inherits (`ChildPermissions::read`), and marks each session that is not saved,
+/// so the sessions it starts, which have files of their own, start no memory lane either.
+struct InheritedSwitches(ExtensionSwitches);
+
+impl Extension for InheritedSwitches {
+    fn register(&self, api: &mut ExtensionApi) {
+        for (flag, set) in [
+            (maho_ext_api::NO_MEMORY_FLAG, self.0.no_memory),
+            (maho_ext_api::NO_MCP_FLAG, self.0.no_mcp),
+        ] {
+            if set {
+                api.set_flag(flag, maho_ext_api::FlagValue::Boolean(true));
+            }
+        }
+        // Decided at every start: `/resume` can replace an unsaved session by a saved one.
+        let (runtime, inherited) = (api.runtime.clone(), self.0.no_memory_lanes);
+        api.on(
+            maho_ext_api::EventKind::SessionStart,
+            Arc::new(move |_event, ctx| {
+                let unsaved = inherited || ctx.session_manager.session_file().is_none();
+                runtime.set_flag(
+                    maho_ext_api::NO_MEMORY_LANES_FLAG,
+                    maho_ext_api::FlagValue::Boolean(unsaved),
+                );
+                Box::pin(async { Ok(maho_ext_api::EventResult::None) })
+            }),
+        );
+    }
+}
+
 /// senpi `getActiveBuiltinExtensionIds` (`resource-loader.ts`): the settings allowlist
 /// (`enabledBuiltinExtensions`) and denylist (`disabledBuiltinExtensions`) over the pinned builtin
 /// ids and the bundled `codemode` extension.
@@ -281,8 +333,13 @@ impl BuiltinExtensionSelection {
     }
 
     /// Whether `id` loads; ids outside senpi's builtin and bundled sets are never filtered, except
-    /// the delegation factories `task` and `workpool` (task-integration.md §15).
+    /// the delegation factories `task` and `workpool` (task-integration.md §15) and, by the
+    /// denylist only, `memory`.
     pub fn is_active(&self, id: &str) -> bool {
+        let disabled = self.disabled.iter().any(|candidate| candidate == id);
+        if id == MEMORY_ID {
+            return !disabled;
+        }
         if !super::extension_registry::BUILTIN_EXTENSION_IDS.contains(&id)
             && !SELECTABLE_MIT_IDS.contains(&id)
         {
@@ -291,7 +348,7 @@ impl BuiltinExtensionSelection {
         self.enabled
             .as_ref()
             .is_none_or(|enabled| enabled.iter().any(|candidate| candidate == id))
-            && !self.disabled.iter().any(|candidate| candidate == id)
+            && !disabled
     }
 }
 
@@ -448,6 +505,22 @@ pub fn retain_no_extensions_factories(factories: &mut Vec<NativeAsyncExtensionFa
     });
 }
 
+/// Applies `--no-memory` and `--no-mcp`: the named builtins never mount, so nothing of theirs runs.
+fn apply_builtin_switches(
+    factories: &mut Vec<NativeAsyncExtensionFactory>,
+    switches: ExtensionSwitches,
+) {
+    factories.retain(|factory| {
+        !builtin_id(&factory.path).is_some_and(|id| {
+            (switches.no_memory && id == MEMORY_ID) || (switches.no_mcp && MCP_IDS.contains(&id))
+        })
+    });
+    factories.extend(async_factories(vec![factory(
+        "inherited-switches",
+        InheritedSwitches(switches),
+    )]));
+}
+
 /// senpi resource-loader order after the builtins: discovered user/settings/`-e` extensions are
 /// appended last. `--no-extensions` keeps only the `-e` paths (senpi `noExtensions` skips user and
 /// settings paths, never builtins; explicit `-e` entries, including `builtin:<id>` linked entries
@@ -459,7 +532,7 @@ pub async fn with_user_extensions(
     cwd: &str,
     agent_dir: &str,
     cli_extension_paths: &[String],
-    no_extensions: bool,
+    switches: ExtensionSwitches,
 ) -> Result<
     (
         Vec<NativeAsyncExtensionFactory>,
@@ -467,15 +540,16 @@ pub async fn with_user_extensions(
     ),
     String,
 > {
-    if no_extensions {
+    if switches.no_extensions {
         retain_no_extensions_factories(&mut factories);
     }
+    apply_builtin_switches(&mut factories, switches);
     let discovery = super::user_extensions::resolve_and_discover(
         settings,
         cwd,
         agent_dir,
         cli_extension_paths,
-        no_extensions,
+        switches.no_extensions,
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -514,7 +588,7 @@ pub fn reloading_runtime_factory(
     parent: TaskParent,
     mcp_registry: McpRegistryBinding,
     cli_extension_paths: Vec<String>,
-    no_extensions: bool,
+    switches: ExtensionSwitches,
     profile: maho_ext_api::ExtensionSessionProfile,
 ) -> maho_ext_host::runner::RuntimeFactory {
     Arc::new(move |context| {
@@ -542,7 +616,7 @@ pub fn reloading_runtime_factory(
                 &cwd,
                 &agent_dir,
                 &cli_extension_paths,
-                no_extensions,
+                switches,
             )
             .await
             .map_err(ExtensionFailure::new)?;
@@ -1119,7 +1193,10 @@ mod mcp_registry_tests {
             Arc::new(std::sync::OnceLock::new()),
             binding.clone(),
             Vec::new(),
-            true,
+            super::ExtensionSwitches {
+                no_extensions: true,
+                ..Default::default()
+            },
             maho_ext_api::ExtensionSessionProfile::default(),
         );
         let context = || {
@@ -1314,6 +1391,187 @@ mod mit_tests {
             disabled: Vec::new(),
         };
         assert!(default.is_active("task") && default.is_active("workpool"));
+    }
+
+    /// Issue #36: the denylist turns the memory engine off, and an allowlist that does not name it
+    /// still does not.
+    #[test]
+    fn the_denylist_turns_the_memory_engine_off() {
+        let disabled = super::BuiltinExtensionSelection {
+            enabled: None,
+            disabled: vec!["memory".into()],
+        };
+        assert!(!disabled.is_active("memory"));
+        assert!(disabled.is_active("task"));
+        let both = super::BuiltinExtensionSelection {
+            enabled: Some(vec!["memory".into()]),
+            disabled: vec!["memory".into()],
+        };
+        assert!(!both.is_active("memory"));
+    }
+
+    /// Issues #36 and #38: each switch leaves out exactly its own builtins, `--no-extensions` keeps
+    /// them all, and the two new switches reach the sessions this one starts.
+    #[tokio::test]
+    async fn the_memory_and_mcp_switches_unmount_their_builtins_and_are_inherited() {
+        let (widget_sender, _widget_requests) = tokio::sync::mpsc::unbounded_channel();
+        let mut all = super::factories(widget_sender, std::sync::Arc::default());
+        all.extend(super::async_factories(super::mit_config_factories()));
+        let memory = ["<builtin:memory>"];
+        let mcp = [
+            "<builtin:mcp>",
+            "<builtin:mcp-builtins>",
+            "<builtin:ast-grep>",
+            "<builtin:git-bash>",
+        ];
+        let paths = |factories: &[super::NativeAsyncExtensionFactory]| {
+            factories
+                .iter()
+                .map(|factory| factory.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let before = paths(&all);
+        for path in memory.iter().chain(&mcp) {
+            assert!(
+                before.iter().any(|known| known == path),
+                "{path} is mounted"
+            );
+        }
+        for (switches, removed) in [
+            (
+                super::ExtensionSwitches {
+                    no_extensions: true,
+                    ..Default::default()
+                },
+                Vec::new(),
+            ),
+            (
+                super::ExtensionSwitches {
+                    no_memory: true,
+                    ..Default::default()
+                },
+                memory.to_vec(),
+            ),
+            (
+                super::ExtensionSwitches {
+                    no_mcp: true,
+                    ..Default::default()
+                },
+                mcp.to_vec(),
+            ),
+        ] {
+            let mut kept = all.clone();
+            super::apply_builtin_switches(&mut kept, switches);
+            let after = paths(&kept);
+            let gone: Vec<_> = before
+                .iter()
+                .map(String::as_str)
+                .filter(|path| !after.iter().any(|kept| kept == path))
+                .collect();
+            let mut removed = removed;
+            removed.sort_unstable_by_key(|path| before.iter().position(|known| known == path));
+            assert_eq!(gone, removed, "{switches:?}");
+            // Only the factory the switches added is loaded: it hands them on.
+            let added: Vec<_> = kept
+                .into_iter()
+                .filter(|factory| !before.contains(&factory.path))
+                .collect();
+            let loaded = maho_ext_host::loader::load_extensions_async(
+                added,
+                std::path::Path::new("."),
+                Default::default(),
+            )
+            .await;
+            let inherited = maho_ext_api::ChildPermissions::read(&loaded.runtime).expect("live");
+            assert_eq!(
+                (inherited.no_memory, inherited.no_mcp),
+                (switches.no_memory, switches.no_mcp)
+            );
+        }
+    }
+
+    struct Saved(std::path::PathBuf);
+    impl maho_ext_api::ToolSessionManager for Saved {
+        fn session_id(&self) -> &str {
+            "saved"
+        }
+        fn session_file(&self) -> Option<&std::path::Path> {
+            Some(&self.0)
+        }
+    }
+    impl maho_ext_api::SessionManager for Saved {
+        fn get_entries(&self) -> Vec<maho_ext_api::SessionEntry> {
+            Vec::new()
+        }
+        fn get_branch(&self) -> Vec<maho_ext_api::SessionEntry> {
+            Vec::new()
+        }
+        fn get_leaf_id(&self) -> Option<String> {
+            None
+        }
+        fn get_session_name(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// What a session starts gets `--no-memory-lanes` when the session is not saved or was itself
+    /// started with it (a grandchild), and not from a saved session.
+    #[tokio::test]
+    async fn the_children_of_an_unsaved_session_start_no_memory_lane() {
+        use maho_core::project_trust::AppMode::Print;
+        for (saved, inherited, expected) in [
+            (true, false, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let mut factories = Vec::new();
+            super::apply_builtin_switches(
+                &mut factories,
+                super::ExtensionSwitches {
+                    no_memory_lanes: inherited,
+                    ..Default::default()
+                },
+            );
+            let mut context = crate::cli::project_trust::project_trust_extension_context_with(
+                ".",
+                ".",
+                Print,
+                std::sync::Arc::new(crate::cli::project_trust_headless::HeadlessProjectTrustUi {
+                    mode: Print,
+                }),
+                false,
+            );
+            if saved {
+                context.session_manager = std::sync::Arc::new(Saved("/s/a.jsonl".into()));
+            }
+            let mut runner = maho_ext_host::runner::ExtensionRunner::from_async_factories(
+                factories,
+                context,
+                maho_ext_api::ExtensionSessionProfile::default(),
+            )
+            .await
+            .expect("runner");
+            runner
+                .emit(maho_ext_api::ExtensionEvent::SessionStart(
+                    maho_ext_api::SessionStartEvent {
+                        sizes_only: false,
+                        reason: maho_ext_api::SessionReason::Startup,
+                        initial_model_provenance: None,
+                        previous_session_file: None,
+                        attended: None,
+                    },
+                ))
+                .await
+                .expect("session start");
+            let args = maho_ext_api::ChildPermissions::read(&runner.runtime)
+                .expect("live")
+                .args();
+            assert_eq!(
+                args.iter().any(|arg| arg == "--no-memory-lanes"),
+                expected,
+                "saved {saved}, inherited {inherited}"
+            );
+        }
     }
 
     #[test]

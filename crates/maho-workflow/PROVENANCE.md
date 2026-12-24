@@ -41,3 +41,10 @@
   resolver (D2).
 - Tests (`delta_d1_parent_model_survives_retry_and_recovery` in `tests/workflow.rs`, unit tests
   in `src/state.rs` and `src/skills.rs`) were written from the delta's test lists.
+
+## Issue #35 (dependency outputs)
+
+- mhc's own design, from the issue report and this crate's MIT code; specified in
+  `docs/cleanroom/specs/workflow-dag.md` D4. No upstream source was opened.
+- New: `src/handoff.rs`, its use in `src/scheduler.rs`, `src/scheduler_ops.rs` and `src/tool.rs`,
+  and `definition::reference_issues`.

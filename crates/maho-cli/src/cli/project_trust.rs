@@ -274,7 +274,7 @@ pub async fn load_project_trust_extensions(
     cwd: &str,
     agent_dir: &str,
     cli_extension_paths: &[String],
-    no_extensions: bool,
+    switches: super::default_extensions::ExtensionSwitches,
 ) -> maho_ext_host::loader::LoadExtensionsResult {
     let mut settings = maho_core::settings_manager::SettingsManager::create(
         cwd,
@@ -296,7 +296,7 @@ pub async fn load_project_trust_extensions(
         cwd,
         agent_dir,
         cli_extension_paths,
-        no_extensions,
+        switches,
     )
     .await
     {
@@ -342,7 +342,7 @@ pub async fn resolve_extension_project_trust(
     cwd: &str,
     agent_dir: &str,
     cli_extension_paths: &[String],
-    no_extensions: bool,
+    switches: super::default_extensions::ExtensionSwitches,
     mode: AppMode,
     ui: Arc<ProjectTrustUi>,
 ) -> ExtensionProjectTrust {
@@ -351,7 +351,7 @@ pub async fn resolve_extension_project_trust(
         cwd,
         agent_dir,
         cli_extension_paths,
-        no_extensions,
+        switches,
         mode,
         ui,
         has_ui,
@@ -364,13 +364,12 @@ pub async fn resolve_extension_project_trust_with(
     cwd: &str,
     agent_dir: &str,
     cli_extension_paths: &[String],
-    no_extensions: bool,
+    switches: super::default_extensions::ExtensionSwitches,
     mode: AppMode,
     ui: Arc<dyn ExtensionUi>,
     has_ui: bool,
 ) -> ExtensionProjectTrust {
-    let loaded =
-        load_project_trust_extensions(cwd, agent_dir, cli_extension_paths, no_extensions).await;
+    let loaded = load_project_trust_extensions(cwd, agent_dir, cli_extension_paths, switches).await;
     let load_warnings = loaded
         .errors
         .iter()

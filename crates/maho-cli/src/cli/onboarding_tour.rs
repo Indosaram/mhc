@@ -15,7 +15,7 @@ use maho_onboarding::tour::{
     ScanOptions, TourExtension, TourModel, TourSettings, UnderstandLimits, default_homes,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -26,19 +26,43 @@ const APPLY_ACTION: &str = "onboarding_memory_apply";
 /// session start from the effective session context (which already folds in a recorded policy or
 /// denying binding), so the shared applier can tell sessions apart.
 #[derive(Default)]
-struct SessionRoles(Mutex<HashMap<String, bool>>);
+struct SessionRoles {
+    denied: Mutex<HashMap<String, bool>>,
+    /// The started sessions that run without the memory engine (`--no-memory`, or the settings
+    /// denylist).
+    memory_off: Mutex<HashSet<String>>,
+}
 
 impl SessionRoles {
     fn record(&self, session_id: &str, memory_denied: bool) {
-        let mut roles = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut roles = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
         let denied = roles.entry(session_id.to_owned()).or_insert(memory_denied);
         // A restriction is never lifted for the same session.
         *denied |= memory_denied;
     }
 
+    fn record_memory_off(&self, session_id: &str, off: bool) {
+        let mut sessions = self
+            .memory_off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if off {
+            sessions.insert(session_id.to_owned());
+        } else {
+            sessions.remove(session_id);
+        }
+    }
+
+    fn memory_off(&self, session_id: &str) -> bool {
+        self.memory_off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session_id)
+    }
+
     /// `Ok` only for a session known to allow memory writes; an unknown session fails closed.
     fn write_gate(&self, session_id: &str) -> Result<(), String> {
-        let roles = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let roles = self.denied.lock().unwrap_or_else(PoisonError::into_inner);
         match roles.get(session_id) {
             Some(false) => Ok(()),
             Some(true) => Err(write_guard::refusal_text(APPLY_ACTION)),
@@ -63,6 +87,9 @@ impl FactApplier for MemoryFacts {
         facts: &[FactRecord],
     ) -> Result<ApplyOutcome, String> {
         self.roles.write_gate(session_id)?;
+        if self.roles.memory_off(session_id) {
+            return Ok(ApplyOutcome::MemoryOff);
+        }
         let view = maho_memory::engine::load_engine_view(cwd, &maho_config::process_env());
         if view.pointer("/memory/enabled").and_then(Value::as_bool) == Some(false) {
             return Ok(ApplyOutcome::MemoryOff);
@@ -147,7 +174,13 @@ impl Extension for OnboardingTour {
         let memory_denied = write_guard::denies_memory_writes(&api.profile);
         let roles = Arc::clone(&self.roles);
         let on_start: ExtensionHandler = Arc::new(move |_event, ctx| {
-            roles.record(ctx.session_manager.session_id(), memory_denied);
+            let session = ctx.session_manager.session_id();
+            roles.record(session, memory_denied);
+            let mounted = ctx
+                .loaded_extension_paths
+                .iter()
+                .any(|path| path == "<builtin:memory>");
+            roles.record_memory_off(session, !mounted);
             Box::pin(async { Ok(EventResult::None) })
         });
         api.on(EventKind::SessionStart, on_start);
@@ -229,6 +262,22 @@ mod tests {
         assert!(refused.starts_with("memory_write_denied: "), "{refused}");
         roles.record("s-recall", false);
         assert!(roles.write_gate("s-recall").is_err());
+    }
+
+    #[test]
+    fn a_session_without_the_memory_engine_applies_nothing() {
+        let roles = Arc::new(SessionRoles::default());
+        roles.record("s-off", false);
+        roles.record_memory_off("s-off", true);
+        let applier = MemoryFacts {
+            roles: Arc::clone(&roles),
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let outcome = applier.apply("s-off", dir.path(), &[]).expect("reported");
+        assert!(matches!(outcome, ApplyOutcome::MemoryOff));
+        // A reload that mounts the engine again lifts it.
+        roles.record_memory_off("s-off", false);
+        assert!(!roles.memory_off("s-off"));
     }
 
     #[test]

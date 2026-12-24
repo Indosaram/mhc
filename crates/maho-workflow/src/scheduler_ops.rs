@@ -1,8 +1,11 @@
 //! Run operations behind the `workflow` tool (spec §4) and the user-facing pause/resume control:
 //! ownership, attach, snapshot, wait, cancel, retry, send, amend, guide, cancel_node, resume.
-use crate::definition::{Limits, WorkflowDefinition, fingerprint, node_fingerprint, validate};
+use crate::definition::{
+    Limits, WorkflowDefinition, fingerprint, node_fingerprint, reference_issues, validate,
+};
 use crate::executor::SendOutcome;
 use crate::graph::{GraphInfo, dependency_map, downstream};
+use crate::handoff::{new_fence, report};
 use crate::scheduler::{LiveRun, Waker, WorkflowError, WorkflowScheduler, wave_order};
 use crate::skills::skill_prefix;
 use crate::state::{Guidance, NodeError, NodeRecord, NodeState, RunStatus, WorkflowRun, codes};
@@ -114,6 +117,22 @@ fn foreign_run() -> WorkflowError {
 fn node_missing(id: &str) -> WorkflowError {
     WorkflowError::new("node_not_found", format!("the run has no node \"{id}\""))
         .with_nodes(vec![id.to_owned()])
+}
+
+/// Counts one blocking wait on a run while it lives.
+struct BlockingWait(Arc<LiveRun>);
+
+impl BlockingWait {
+    fn new(live: &Arc<LiveRun>) -> Self {
+        live.blocking_waits.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for BlockingWait {
+    fn drop(&mut self) {
+        self.0.blocking_waits.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl WorkflowScheduler {
@@ -282,6 +301,8 @@ impl WorkflowScheduler {
                 notifier,
                 each_node,
             });
+            drop(waker);
+            self.notify_listeners();
         }
         Ok((self.snapshot_of(&run), active))
     }
@@ -309,10 +330,12 @@ impl WorkflowScheduler {
             notifier,
             each_node: true,
         });
+        self.notify_listeners();
         Ok(true)
     }
 
-    /// Blocks until the run settles; returns its per-node results.
+    /// Blocks until the run settles; returns its per-node results. They replace the settle notice
+    /// the session would get otherwise; dropping the future before that restores the notice.
     ///
     /// # Errors
     /// See [`Self::access`].
@@ -326,6 +349,11 @@ impl WorkflowScheduler {
             return Err(foreign_run());
         }
         let mut receiver = live.settled.subscribe();
+        let _blocking = {
+            // Under the run's lock, so a settle either sees this wait or happened before it.
+            let _run = lock(&live.run);
+            BlockingWait::new(&live)
+        };
         let _ = receiver.wait_for(|settled| *settled).await;
         let run = lock(&live.run).clone();
         let results = self.results_of(&run);
@@ -342,11 +370,20 @@ impl WorkflowScheduler {
                 attempt: node.attempt,
                 error: node.error.clone(),
                 output: (node.state == NodeState::Completed)
-                    .then(|| self.store.read_result(&run.run_id, &node.id))
+                    .then(|| self.store.read_result(&run.run_id, &node.id).ok())
                     .flatten(),
                 output_bytes: node.output_bytes,
             })
             .collect()
+    }
+
+    /// The text the parent reads about `results` of `run_id` once the run settled.
+    pub(crate) fn report_of(&self, run_id: &str, results: &[NodeResult]) -> String {
+        report(
+            results,
+            |node| self.store.result_path(run_id, node),
+            &new_fence(),
+        )
     }
 
     /// Cancels every running child; the run becomes `cancelled`.
@@ -391,20 +428,10 @@ impl WorkflowScheduler {
             status: RunStatus::Cancelled,
         });
         live.settled.send_replace(true);
-        let waker = lock(&live.waker).take();
+        // The session that cancels is the one a notice would wake, and it has the result.
+        lock(&live.waker).take();
         self.persist(&mut run);
-        let snapshot = run.clone();
-        drop(run);
-        if let Some(waker) = waker
-            && let Err(error) = (waker.notifier)(
-                crate::scheduler::NOTICE_TYPE,
-                &format!("Workflow {} ({run_id}) cancelled.", snapshot.name),
-                json!({"run_id": run_id, "status": "cancelled", "kind": "run_settled"}),
-            )
-        {
-            maho_ext_api::diagnostic(&format!("workflow cancel notice not delivered: {error}"));
-        }
-        Ok(snapshot)
+        Ok(run.clone())
     }
 
     fn reopen(self: &Arc<Self>, live: &Arc<LiveRun>, run: &mut WorkflowRun) {
@@ -418,7 +445,8 @@ impl WorkflowScheduler {
     /// Retries nodes of a settled run in place.
     ///
     /// # Errors
-    /// `invalid_arguments`, `run_still_active`, `node_not_found`, `node_not_retryable`.
+    /// `invalid_arguments`, `run_still_active`, `node_not_found`, `node_not_retryable`,
+    /// `invalid_definition` (a new `prompt` that names an undeclared dependency).
     pub fn retry(
         self: &Arc<Self>,
         caller: &Caller,
@@ -489,11 +517,20 @@ impl WorkflowScheduler {
             if let Some(prompt) = prompt
                 && let Some(id) = node_ids.as_ref().and_then(|ids| ids.first()).cloned()
             {
+                if let Some(index) = run.definition.nodes.iter().position(|n| n.id == id) {
+                    let mut spec = run.definition.nodes[index].clone();
+                    prompt.clone_into(&mut spec.prompt);
+                    let issues = reference_issues(&run.definition.nodes, &spec);
+                    if !issues.is_empty() {
+                        return Err(WorkflowError::invalid_definition(
+                            "the new prompt cannot be used; nothing was retried",
+                            issues,
+                        ));
+                    }
+                    run.definition.nodes[index] = spec;
+                }
                 if let Some(node) = run.nodes.get_mut(&id) {
                     node.prompt = format!("{}{prompt}", node.skill_prefix);
-                }
-                if let Some(spec) = run.definition.nodes.iter_mut().find(|n| n.id == id) {
-                    prompt.clone_into(&mut spec.prompt);
                 }
                 run.fingerprint = fingerprint(&run.definition);
             }
@@ -593,12 +630,10 @@ impl WorkflowScheduler {
                 },
             );
             if !issues.is_empty() {
-                let mut error = WorkflowError::new(
-                    "invalid_definition",
+                return Err(WorkflowError::invalid_definition(
                     format!("the amended definition has {} problem(s)", issues.len()),
-                );
-                error.errors = issues;
-                return Err(error);
+                    issues,
+                ));
             }
             let old: BTreeMap<&str, String> = run
                 .definition

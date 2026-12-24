@@ -210,6 +210,12 @@ pub async fn run_print_session(
             .write_all(format!("{WAKE_WAIT_EXPIRED}\n").as_bytes())
             .await?;
         1
+    } else if exit_code == 0 && session.agent().has_queued_messages() {
+        // A notice or message no turn could take (a wake turn whose compaction failed) went unread.
+        diagnostics
+            .write_all(format!("{QUEUED_INPUT_UNREAD}\n").as_bytes())
+            .await?;
+        1
     } else {
         exit_code
     };
@@ -217,11 +223,13 @@ pub async fn run_print_session(
     diagnostics.flush().await?;
     Ok(exit_code)
 }
-const WAKE_WAIT_EXPIRED: &str = "Stopped waiting for background terminal work: no progress within the turn inactivity limit (turn_inactivity_ms), so its result was not collected.";
+const QUEUED_INPUT_UNREAD: &str =
+    "The run ended with queued messages the model never read, so its result may be incomplete.";
+const WAKE_WAIT_EXPIRED: &str = "Stopped waiting for background work: no progress within the turn inactivity limit (turn_inactivity_ms), so its result was not collected.";
 /// What the session's wake sources say a print run must wait for: each source's `awaitedCount`
-/// from its `wake_source_state`. Only the terminal publishes one, counting live monitors and
-/// auto-detached commands while their notices wake the session; an explicit `run_in_background`
-/// session, a session with notify off, and every other source count zero.
+/// from its `wake_source_state`. The terminal counts live monitors and auto-detached commands while
+/// their notices wake the session (not an explicit `run_in_background` session or one with notify
+/// off); `omo-dag` counts workflow runs whose settle notice will. Every other source counts zero.
 #[derive(Default)]
 struct AwaitedWakes {
     counts: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,

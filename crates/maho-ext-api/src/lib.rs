@@ -30,10 +30,18 @@ pub const PERMISSION_RULES_FLAG: &str = "permission";
 pub const PERMISSION_PRESET_FLAG: &str = "permission-preset";
 /// The CLI option that keeps tools out of a session (`--exclude-tools a,b`); children inherit it.
 pub const EXCLUDE_TOOLS_OPTION: &str = "--exclude-tools";
+/// Runtime flag of a session started without the memory engine (`--no-memory`).
+pub const NO_MEMORY_FLAG: &str = "no-memory";
+/// Runtime flag of a session whose transcript no memory lane may read (`--no-memory-lanes`): it is
+/// not saved, or a session that is not saved started it.
+pub const NO_MEMORY_LANES_FLAG: &str = "no-memory-lanes";
+/// Runtime flag of a session started without MCP servers (`--no-mcp`).
+pub const NO_MCP_FLAG: &str = "no-mcp";
 
 /// The permission mode a session hands on to every session it starts (a delegated task, a memory
 /// lane worker, a thread, the delivery of a scheduled job): its `--permission-preset` and
-/// `--permission` values (`None` = not set there) and its `--exclude-tools` entries. A started
+/// `--permission` values (`None` = not set there), its `--exclude-tools` entries, and whether it runs
+/// without memory (`--no-memory`) or MCP servers (`--no-mcp`). A started
 /// session never runs with less restriction than the session that started it; with no UI to ask,
 /// a print-mode child's "ask" answers are denials.
 ///
@@ -59,6 +67,20 @@ pub struct ChildPermissions {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub exclude_tools: Vec<String>,
+    #[serde(
+        rename = "noMemory",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub no_memory: bool,
+    #[serde(
+        rename = "noMemoryLanes",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub no_memory_lanes: bool,
+    #[serde(rename = "noMcp", default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_mcp: bool,
 }
 
 impl ChildPermissions {
@@ -76,11 +98,14 @@ impl ChildPermissions {
             preset: text(PERMISSION_PRESET_FLAG),
             rules: text(PERMISSION_RULES_FLAG),
             exclude_tools,
+            no_memory: flags.get(NO_MEMORY_FLAG) == Some(&FlagValue::Boolean(true)),
+            no_memory_lanes: flags.get(NO_MEMORY_LANES_FLAG) == Some(&FlagValue::Boolean(true)),
+            no_mcp: flags.get(NO_MCP_FLAG) == Some(&FlagValue::Boolean(true)),
         })
     }
 
-    /// The mhc arguments that apply this mode: `--exclude-tools`, `--permission-preset`, then
-    /// `--permission`; none for a value that is not set.
+    /// The mhc arguments that apply this mode: `--exclude-tools`, `--permission-preset`,
+    /// `--permission`, `--no-memory`, `--no-memory-lanes`, then `--no-mcp`; none for a value that is not set.
     pub fn args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if !self.exclude_tools.is_empty() {
@@ -95,12 +120,21 @@ impl ChildPermissions {
             args.push(format!("--{PERMISSION_RULES_FLAG}"));
             args.push(rules.clone());
         }
+        for (flag, set) in [
+            (NO_MEMORY_FLAG, self.no_memory),
+            (NO_MEMORY_LANES_FLAG, self.no_memory_lanes),
+            (NO_MCP_FLAG, self.no_mcp),
+        ] {
+            if set {
+                args.push(format!("--{flag}"));
+            }
+        }
         args
     }
 
-    /// Whether no mode is set: no preset, no rules and no exclusions.
+    /// Whether no mode is set: every value is at its default.
     pub fn is_empty(&self) -> bool {
-        self.preset.is_none() && self.rules.is_none() && self.exclude_tools.is_empty()
+        *self == Self::default()
     }
 }
 

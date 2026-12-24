@@ -2,9 +2,12 @@
 //! (independent branches continue, dependents are skipped), settle, automatic infrastructure
 //! retries with exponential backoff, durability (journal + atomic record) and recovery of runs
 //! whose owning process ended. The remaining run operations live in [`crate::scheduler_ops`].
-use crate::definition::{Limits, WorkflowDefinition, fingerprint, validate};
-use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest};
+use crate::definition::{
+    Limits, ValidationIssue, WorkflowDefinition, WorkflowNode, fingerprint, validate,
+};
+use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest, StartError};
 use crate::graph::{dependency_map, downstream, wave_numbers};
+use crate::handoff::{NodeOutput, new_fence, render_prompt};
 use crate::settings::DagSettings;
 use crate::skills::{SkillResolver, skill_prefix};
 use crate::state::{
@@ -17,7 +20,7 @@ use maho_task::Notifier;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -71,6 +74,17 @@ impl WorkflowError {
             ..Self::default()
         }
     }
+    /// `invalid_definition` carrying `issues` and the nodes they name.
+    pub(crate) fn invalid_definition(
+        message: impl Into<String>,
+        issues: Vec<ValidationIssue>,
+    ) -> Self {
+        let ids: BTreeSet<String> = issues.iter().filter_map(|i| i.node_id.clone()).collect();
+        let mut error =
+            Self::new("invalid_definition", message).with_nodes(ids.into_iter().collect());
+        error.errors = issues;
+        error
+    }
     pub fn with_nodes(mut self, ids: Vec<String>) -> Self {
         self.node_ids = ids;
         self
@@ -106,6 +120,10 @@ pub struct LiveRun {
     pub(crate) run: Mutex<WorkflowRun>,
     pub(crate) settled: tokio::sync::watch::Sender<bool>,
     pub(crate) waker: Mutex<Option<Waker>>,
+    /// Settle notices taken from `waker` and not handed to the session yet.
+    notifying: AtomicUsize,
+    /// Tool calls blocked on the settle; their result replaces the settle notice.
+    pub(crate) blocking_waits: AtomicUsize,
     /// Driven (scheduled) by this process.
     pub(crate) driven: AtomicBool,
     ownership: Mutex<Option<std::fs::File>>,
@@ -165,7 +183,34 @@ impl WorkflowScheduler {
         })
     }
 
-    /// Adds a listener called after every saved run record (it only schedules work, see
+    /// Runs that will certainly wake `parent_session` when they settle, with their settled node
+    /// counts, in id order: driven here, able to progress, with a registered notifier whose
+    /// settle notice was not sent yet.
+    pub fn awaited_runs(&self, parent_session: &str) -> Vec<(String, usize)> {
+        if self.is_stopped() {
+            return Vec::new();
+        }
+        let lives: Vec<Arc<LiveRun>> = lock(&self.live).values().cloned().collect();
+        let mut awaited: Vec<(String, usize)> = lives
+            .iter()
+            .filter_map(|live| {
+                let run = lock(&live.run);
+                let progressing = matches!(run.status, RunStatus::Pending | RunStatus::Running)
+                    && live.driven.load(Ordering::SeqCst)
+                    && lock(&live.waker).is_some();
+                let notifying = live.notifying.load(Ordering::SeqCst) > 0;
+                (run.parent_session == parent_session && (progressing || notifying)).then(|| {
+                    let settled = run.nodes.values().filter(|n| n.state.is_terminal());
+                    (run.run_id.clone(), settled.count())
+                })
+            })
+            .collect();
+        awaited.sort();
+        awaited
+    }
+
+    /// Adds a listener called after every saved run record and every change of
+    /// [`Self::awaited_runs`] (it only schedules work, see
     /// [`maho_task::ChangeListener`]); returns its id for [`Self::remove_save_listener`].
     pub fn add_save_listener(&self, listener: maho_task::ChangeListener) -> u64 {
         let id = self.next_save_listener.fetch_add(1, Ordering::Relaxed);
@@ -201,6 +246,7 @@ impl WorkflowScheduler {
             let _run = lock(&live.run);
             lock(&live.ownership).take();
         }
+        self.notify_listeners();
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -238,6 +284,11 @@ impl WorkflowScheduler {
         for event in events {
             let _ = self.events.send(event);
         }
+        self.notify_listeners();
+    }
+
+    /// Tells the save listeners that what they report may have changed.
+    pub(crate) fn notify_listeners(&self) {
         let listeners: Vec<maho_task::ChangeListener> = lock(&self.save_listeners)
             .iter()
             .map(|(_, listener)| Arc::clone(listener))
@@ -275,6 +326,8 @@ impl WorkflowScheduler {
             settled: tokio::sync::watch::channel(terminal).0,
             run: Mutex::new(run),
             waker: Mutex::default(),
+            notifying: AtomicUsize::new(0),
+            blocking_waits: AtomicUsize::new(0),
             driven: AtomicBool::new(driven),
             ownership: Mutex::new(ownership),
         })
@@ -315,7 +368,7 @@ impl WorkflowScheduler {
         runs
     }
 
-    /// Spec §3.1: validate, reuse or reject by key, then create and start a run.
+    /// Spec §3.1: reuse by key, validate, reject a conflicting key, then create and start a run.
     ///
     /// # Errors
     /// `invalid_definition`, `invalid_arguments`, `definition_conflict`, `run_limit_exceeded`.
@@ -330,30 +383,6 @@ impl WorkflowScheduler {
                 "definition.key is required",
             ));
         }
-        let issues = validate(
-            &definition,
-            Limits {
-                max_nodes: self.settings.max_nodes_per_run,
-                max_prompt_bytes: self.settings.max_prompt_bytes,
-            },
-        );
-        if !issues.is_empty() {
-            let mut error = WorkflowError::new(
-                "invalid_definition",
-                format!(
-                    "the workflow definition has {} problem(s); no run was created",
-                    issues.len()
-                ),
-            );
-            error.node_ids = issues
-                .iter()
-                .filter_map(|i| i.node_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            error.errors = issues;
-            return Err(error);
-        }
         let print = fingerprint(&definition);
         let key_hash = WorkflowStore::key_hash(&caller.session_id, &definition.key);
         let _guard = self
@@ -365,28 +394,47 @@ impl WorkflowScheduler {
                     "another start with this key is in progress",
                 )
             })?;
-        if let Some(entry) = self.store.lookup_key(&caller.session_id, &definition.key) {
-            let existing = self
-                .live_run(&entry.run_id)
-                .map(|live| lock(&live.run).clone())
-                .or_else(|| self.store.load(&entry.run_id));
-            if let Some(existing) = existing {
-                if existing.fingerprint == print {
-                    return Ok(StartOutcome {
-                        warnings: existing.warnings.clone(),
-                        diagnostics: existing.diagnostics.clone(),
-                        run: existing,
-                        reused: true,
-                    });
-                }
-                return Err(WorkflowError::new(
-                    "definition_conflict",
-                    format!(
-                        "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
-                        definition.key, existing.run_id
-                    ),
-                ));
-            }
+        let existing = self
+            .store
+            .lookup_key(&caller.session_id, &definition.key)
+            .and_then(|entry| {
+                self.live_run(&entry.run_id)
+                    .map(|live| lock(&live.run).clone())
+                    .or_else(|| self.store.load(&entry.run_id))
+            });
+        // Before validation: a run accepted under earlier rules stays reusable.
+        if let Some(existing) = existing.as_ref().filter(|run| run.fingerprint == print) {
+            return Ok(StartOutcome {
+                warnings: existing.warnings.clone(),
+                diagnostics: existing.diagnostics.clone(),
+                run: existing.clone(),
+                reused: true,
+            });
+        }
+        let issues = validate(
+            &definition,
+            Limits {
+                max_nodes: self.settings.max_nodes_per_run,
+                max_prompt_bytes: self.settings.max_prompt_bytes,
+            },
+        );
+        if !issues.is_empty() {
+            return Err(WorkflowError::invalid_definition(
+                format!(
+                    "the workflow definition has {} problem(s); no run was created",
+                    issues.len()
+                ),
+                issues,
+            ));
+        }
+        if let Some(existing) = existing {
+            return Err(WorkflowError::new(
+                "definition_conflict",
+                format!(
+                    "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
+                    definition.key, existing.run_id
+                ),
+            ));
         }
         let count = self.runs_of(&caller.session_id).len();
         if count >= self.settings.max_runs_per_session {
@@ -475,6 +523,7 @@ impl WorkflowScheduler {
             return;
         }
         let mut notices: Vec<Notice> = Vec::new();
+        let mut run_notice = false;
         {
             let mut run = lock(&live.run);
             if run.status.is_terminal() || run.status == RunStatus::Paused {
@@ -532,15 +581,22 @@ impl WorkflowScheduler {
                     }
                 }
                 if run.nodes.values().all(|n| n.state.is_terminal()) {
-                    self.settle(live, &mut run, &mut notices);
+                    run_notice = self.settle(live, &mut run, &mut notices);
                 }
             }
             self.persist(&mut run);
         }
         deliver(notices);
+        if run_notice {
+            // Only now: a print run that sees no awaited run left exits.
+            live.notifying.fetch_sub(1, Ordering::SeqCst);
+            self.notify_listeners();
+        }
     }
 
-    pub(crate) fn settle(&self, live: &LiveRun, run: &mut WorkflowRun, notices: &mut Vec<Notice>) {
+    /// Settles the run; `true` when it queued a settle notice, counted in `live.notifying` until
+    /// the caller delivered it.
+    fn settle(&self, live: &LiveRun, run: &mut WorkflowRun, notices: &mut Vec<Notice>) -> bool {
         let order = wave_order(&run.definition);
         let first_error = order
             .iter()
@@ -566,7 +622,9 @@ impl WorkflowScheduler {
             status: run.status,
         });
         live.settled.send_replace(true);
-        if let Some(waker) = lock(&live.waker).take() {
+        let waker = lock(&live.waker).take();
+        if let Some(waker) = waker.filter(|_| live.blocking_waits.load(Ordering::SeqCst) == 0) {
+            live.notifying.fetch_add(1, Ordering::SeqCst);
             let (done, total, _, failed) = run.counts();
             let mut text = format!(
                 "Workflow {} ({}) {}: {done}/{total} nodes completed",
@@ -583,13 +641,47 @@ impl WorkflowScheduler {
                     error.code, error.message
                 ));
             }
-            text.push_str(". Use workflow action=snapshot for details.");
+            text.push_str(&format!(
+                ".\n{}",
+                self.report_of(&run.run_id, &self.results_of(run))
+            ));
             notices.push((
                 waker.notifier,
                 text,
                 json!({"run_id": run.run_id, "status": run.status.as_str(), "kind": "run_settled"}),
             ));
+            return true;
         }
+        false
+    }
+
+    /// The current outputs of `spec`'s direct dependencies, which have all completed.
+    fn upstream_outputs(
+        &self,
+        run_id: &str,
+        spec: &WorkflowNode,
+    ) -> Result<Vec<NodeOutput>, StartError> {
+        let ids: BTreeSet<&String> = spec.depends_on.iter().collect();
+        ids.into_iter()
+            .map(|id| {
+                let path = self.store.result_path(run_id, id);
+                let text = self
+                    .store
+                    .read_result(run_id, id)
+                    .map_err(|error| StartError {
+                        code: codes::START_FAILED.to_owned(),
+                        message: format!(
+                            "cannot read the result of dependency \"{id}\": {}: {error}",
+                            path.display()
+                        ),
+                    })?;
+                Ok(NodeOutput {
+                    id: id.clone(),
+                    path,
+                    text,
+                })
+            })
+            .collect()
     }
 
     fn dispatch(
@@ -607,25 +699,33 @@ impl WorkflowScheduler {
         let Some(node) = run.nodes.get_mut(id) else {
             return;
         };
-        let mut prompt = node.prompt.clone();
-        if !node.pending_guidance.is_empty() {
-            prompt.push_str("\n\n# Guidance from the user\n\n");
-            prompt.push_str(&node.pending_guidance.join("\n\n"));
-            node.pending_guidance.clear();
-        }
-        let request = NodeRequest {
-            run_id: run_id.clone(),
-            node_id: id.to_owned(),
-            attempt: node.attempt,
-            prompt,
-            category: spec.category.clone(),
-            subagent_type: spec.subagent_type.clone(),
-            model: spec.model.clone(),
-            label: spec.label.clone(),
-            parent_model,
-        };
+        let started = self.upstream_outputs(&run_id, &spec).and_then(|upstream| {
+            // Skill text may show template code; only the node's own prompt is rendered.
+            let body = node
+                .prompt
+                .strip_prefix(node.skill_prefix.as_str())
+                .unwrap_or(&node.prompt);
+            let prefix = &node.prompt[..node.prompt.len() - body.len()];
+            let mut prompt = format!("{prefix}{}", render_prompt(body, &upstream, &new_fence()));
+            if !node.pending_guidance.is_empty() {
+                prompt.push_str("\n\n# Guidance from the user\n\n");
+                prompt.push_str(&node.pending_guidance.join("\n\n"));
+                node.pending_guidance.clear();
+            }
+            self.executor.start(&NodeRequest {
+                run_id: run_id.clone(),
+                node_id: id.to_owned(),
+                attempt: node.attempt,
+                prompt,
+                category: spec.category.clone(),
+                subagent_type: spec.subagent_type.clone(),
+                model: spec.model.clone(),
+                label: spec.label.clone(),
+                parent_model,
+            })
+        });
         let now = now_ms();
-        match self.executor.start(&request) {
+        match started {
             Ok(task_id) => {
                 node.state = NodeState::Running;
                 node.task_id = Some(task_id.clone());

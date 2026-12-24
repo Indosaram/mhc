@@ -324,7 +324,7 @@ async fn acceptance_01_chain_runs_in_order() {
         .expect("snapshot");
     assert_eq!(snapshot.graph.waves.len(), 3);
     assert_eq!(
-        h.scheduler.store().read_result(&run, "c").as_deref(),
+        h.scheduler.store().read_result(&run, "c").ok().as_deref(),
         Some(format!("result of {}", c.task).as_str())
     );
 }
@@ -773,6 +773,145 @@ async fn acceptance_13_wait_detached_and_blocking() {
     );
 }
 
+/// Starts `definition` through the tool as a session `notifier` can wake; returns the run id.
+async fn start_notified(
+    h: &Harness,
+    definition: WorkflowDefinition,
+    notifier: maho_task::Notifier,
+) -> String {
+    let params = json!({"action": "start", "definition": definition});
+    let started = tool::run(&h.scheduler, &h.caller, &params, Some(notifier)).await;
+    assert!(!started.is_error, "{}", started.text);
+    started.details["run_id"]
+        .as_str()
+        .expect("run id")
+        .to_owned()
+}
+
+/// Resolves at the listener call after which no run of the session is awaited.
+async fn drained(h: &Harness, changes: &mut mpsc::UnboundedReceiver<()>) {
+    tokio::time::timeout(LIMIT, async {
+        while !h.scheduler.awaited_runs(&h.caller.session_id).is_empty() {
+            changes.recv().await.expect("listener");
+        }
+    })
+    .await
+    .expect("nothing awaited any more");
+}
+
+fn changes(h: &Harness) -> mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    h.scheduler.add_save_listener(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    rx
+}
+
+/// Issue #1: a run started in a session that can be woken is awaited until its one settle notice
+/// was sent, also when the session refuses that notice.
+#[tokio::test]
+async fn started_run_is_awaited_until_its_notice_was_sent() {
+    for answer in [Ok(()), Err("refused".to_owned())] {
+        let mut h = harness();
+        let mut changed = changes(&h);
+        let (tx, mut notices) = mpsc::unbounded_channel();
+        let scheduler = Arc::downgrade(&h.scheduler);
+        let session = h.caller.session_id.clone();
+        let notifier: maho_task::Notifier = Arc::new(move |_: &str, _: &str, details: Value| {
+            let scheduler = scheduler.upgrade().expect("scheduler");
+            let _ = tx.send((details, scheduler.awaited_runs(&session)));
+            answer.clone()
+        });
+        let definition = def("p", vec![node("a", &[]), node("b", &["a"])]);
+        let run = start_notified(&h, definition, notifier).await;
+        let awaited = |h: &Harness| h.scheduler.awaited_runs(&h.caller.session_id);
+        assert_eq!(awaited(&h), [(run.clone(), 0)]);
+        assert!(h.scheduler.awaited_runs("another").is_empty());
+        let a = h.next_start().await;
+        h.exec.complete(&a.task);
+        let b = h.next_start().await;
+        // A settled node is progress a reader of the state can see.
+        assert_eq!(awaited(&h), [(run.clone(), 1)]);
+        h.exec.complete(&b.task);
+        drained(&h, &mut changed).await;
+        let (details, during) = notices.try_recv().expect("sent before the count dropped");
+        assert_eq!(details["kind"], "run_settled");
+        assert_eq!(during, [(run, 2)]);
+        assert!(notices.try_recv().is_err(), "one notice");
+    }
+}
+
+#[tokio::test]
+async fn a_run_that_cannot_wake_the_session_is_not_awaited() {
+    let h = harness();
+    let session = h.caller.session_id.clone();
+    let awaited = || h.scheduler.awaited_runs(&session).len();
+    let (notifier, mut notices) = collector();
+    // No notifier: nothing would wake the session.
+    let silent = h
+        .scheduler
+        .start(&h.caller, def("silent", vec![node("a", &[])]))
+        .expect("start")
+        .run
+        .run_id;
+    assert_eq!(awaited(), 0);
+    let mut changed = changes(&h);
+    h.scheduler
+        .wait_detached(&h.caller, Some(&silent), Arc::clone(&notifier))
+        .expect("wait");
+    assert_eq!(awaited(), 1);
+    changed.try_recv().expect("a new waker is reported");
+    h.scheduler
+        .attach(&h.caller, Some(&silent), Some(Arc::clone(&notifier)))
+        .expect("attach");
+    changed.try_recv().expect("a new waker is reported");
+
+    h.scheduler
+        .user_pause(&h.caller, Some(&silent))
+        .expect("pause");
+    assert_eq!(awaited(), 0);
+    h.scheduler
+        .user_resume(&h.caller, Some(&silent))
+        .expect("resume");
+    assert_eq!(awaited(), 1);
+    h.scheduler.hold_pause(&h.caller);
+    assert_eq!(awaited(), 0);
+    h.scheduler.hold_release(&h.caller);
+    assert_eq!(awaited(), 1);
+    // The session that cancels has the result; no notice follows it.
+    let cancelled = h.tool(json!({"action": "cancel", "run_id": silent})).await;
+    assert!(!cancelled.is_error, "{}", cancelled.text);
+    assert_eq!(awaited(), 0);
+    assert!(notices.try_recv().is_err());
+
+    start_notified(&h, def("dies", vec![node("a", &[])]), notifier).await;
+    assert_eq!(awaited(), 1);
+    while changed.try_recv().is_ok() {}
+    h.scheduler.shutdown();
+    assert_eq!(awaited(), 0);
+    changed.try_recv().expect("the end is reported");
+}
+
+/// A blocking wait returns the outputs, so the settle notice would only repeat them.
+#[tokio::test]
+async fn blocking_wait_replaces_the_settle_notice() {
+    let mut h = harness();
+    let mut changed = changes(&h);
+    let (notifier, mut notices) = collector();
+    let run = start_notified(&h, def("block", vec![node("a", &[])]), notifier).await;
+    let a = h.next_start().await;
+    let wait = json!({"action": "wait", "run_id": run, "detach": false});
+    // `join!` polls the wait first, so it is registered before the child ends.
+    let (waited, ()) = tokio::time::timeout(LIMIT, async {
+        tokio::join!(h.tool(wait), async { h.exec.complete(&a.task) })
+    })
+    .await
+    .expect("settles");
+    assert_eq!(waited.details["status"], "completed");
+    drained(&h, &mut changed).await;
+    assert!(notices.try_recv().is_err());
+}
+
 #[tokio::test]
 async fn acceptance_14_send() {
     let mut h = harness();
@@ -891,6 +1030,287 @@ async fn acceptance_17_skills_prepended_once() {
     let record = h.scheduler.store().load(&out.run.run_id).expect("record");
     assert!(record.nodes["a"].prompt.contains("Use short names."));
     assert!(!record.nodes["a"].prompt.contains("Changed."));
+}
+
+/// Issue #35: the child gets the output; key reuse still sees the definition as submitted.
+#[tokio::test]
+async fn dependent_child_receives_upstream_output_and_stored_prompt_keeps_placeholder() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("handoff", vec![node("a", &[]), b]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    assert_eq!(a.prompt, "do a");
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .ends_with(&format!("\njoin result of {} {{{{ template }}}}", a.task)),
+        "{}",
+        b.prompt
+    );
+    let path = h.scheduler.store().result_path(&run, "a");
+    assert!(b.prompt.contains(&path.display().to_string()));
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.nodes["b"].prompt, "join {{a}} {{ template }}");
+    assert_eq!(record.definition, definition);
+    let again = h.scheduler.start(&h.caller, definition).expect("reuse");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, run);
+}
+
+/// Issue #35: recovery, retry and amend each hand over the upstream output of that moment.
+#[tokio::test]
+async fn recovered_retried_and_amended_dependents_get_the_current_output() {
+    let mut h = harness();
+    let mut b = node("b", &["a"]);
+    b.prompt = "join {{a}}".into();
+    let mut definition = def("again", vec![node("a", &[]), b]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let first = h.next_start().await;
+    // The owning process "dies" before `b` is dispatched.
+    h.scheduler.shutdown();
+    h.scheduler = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    h.events = h.scheduler.subscribe();
+    h.scheduler.recover(&h.caller.session_id);
+    h.exec.complete(&first.task);
+    let joined = format!("\njoin result of {}", first.task);
+    let b = h.next_start().await;
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    assert_eq!(h.settled(&run).await, RunStatus::Failed);
+
+    let retried = h.tool(json!({"action": "retry", "run_id": run})).await;
+    assert!(!retried.is_error, "{}", retried.text);
+    let b = h.next_start().await;
+    assert_eq!((b.node.as_str(), b.attempt), ("b", 2));
+    assert!(b.prompt.ends_with(&joined), "{}", b.prompt);
+    h.exec.complete(&b.task);
+    assert_eq!(h.settled(&run).await, RunStatus::Completed);
+
+    definition.nodes[0].prompt = "do a differently".into();
+    let amended = h
+        .tool(json!({"action": "amend", "run_id": run, "definition": definition}))
+        .await;
+    assert!(!amended.is_error, "{}", amended.text);
+    let second = h.next_start().await;
+    assert_eq!(second.node, "a");
+    h.exec.complete(&second.task);
+    let b = h.next_start().await;
+    assert!(
+        b.prompt
+            .ends_with(&format!("\njoin result of {}", second.task)),
+        "{}",
+        b.prompt
+    );
+}
+
+#[tokio::test]
+async fn dependent_is_not_started_without_a_readable_upstream_result() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(
+            &h.caller,
+            def("lost", vec![node("a", &[]), node("b", &["a"])]),
+        )
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    h.exec.complete(&a.task);
+    let b = h.next_start().await;
+    h.exec.finish(
+        &b.task,
+        ChildOutcome::Failed {
+            message: "boom".into(),
+            infrastructure: false,
+        },
+    );
+    h.settled(&run).await;
+    std::fs::remove_file(h.scheduler.store().result_path(&run, "a")).expect("remove");
+    h.tool(json!({"action": "retry", "run_id": run})).await;
+    h.no_pending_start();
+    let record = h.scheduler.store().load(&run).expect("record");
+    assert_eq!(record.status, RunStatus::Failed);
+    let error = record.nodes["b"].error.as_ref().expect("error");
+    assert_eq!(error.code, "start_failed");
+    let cause = h
+        .scheduler
+        .store()
+        .read_result(&run, "a")
+        .expect_err("gone");
+    assert!(error.message.contains(&cause.to_string()));
+}
+
+/// Issue #35: a large skill and many dependencies reach the child whole, with bounded framing.
+#[tokio::test]
+async fn large_skill_and_63_dependencies_keep_the_prompt_bounded() {
+    let mut h = harness();
+    let skill_dir = h.dir.path().join("skills").join("big");
+    std::fs::create_dir_all(&skill_dir).expect("mkdir");
+    let skill = "s".repeat(26_000);
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        format!("---\nname: big\n---\n{skill}"),
+    )
+    .expect("write");
+    let ids: Vec<String> = (0..63).map(|i| format!("n{i}")).collect();
+    let deps: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut nodes: Vec<WorkflowNode> = deps.iter().map(|id| node(id, &[])).collect();
+    let mut join = node("join", &deps);
+    join.load_skills = vec!["big".into()];
+    nodes.push(join);
+    let out = h
+        .scheduler
+        .start(&h.caller, def("wide", nodes))
+        .expect("start");
+    for _ in 0..63 {
+        let started = h.next_start().await;
+        h.exec.finish(
+            &started.task,
+            ChildOutcome::Completed {
+                output: "o".repeat(20_000),
+            },
+        );
+    }
+    let join = h.next_start().await;
+    assert_eq!(join.node, "join");
+    assert!(join.prompt.contains(&skill));
+    assert!(join.prompt.ends_with("do join"));
+    let store = h.scheduler.store();
+    let path = store.result_path(&out.run.run_id, "n62");
+    // The skill, the output bound, and per dependency its path twice and some framing.
+    let bound =
+        27_000 + maho_workflow::handoff::INLINE_BYTES + 63 * (2 * path.as_os_str().len() + 300);
+    assert!(join.prompt.len() <= bound, "{}", join.prompt.len());
+}
+
+/// A run stored before undeclared placeholders were rejected is still found by its definition;
+/// any other definition with one is refused.
+#[tokio::test]
+async fn identical_definition_stored_under_earlier_rules_is_reused() {
+    let mut h = harness();
+    let mut definition = def("old", vec![node("a", &[]), node("b", &[])]);
+    let out = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect("start");
+    h.next_start().await;
+    h.next_start().await;
+    h.scheduler.shutdown();
+    definition.nodes[1].prompt = "use {{a}}".into();
+    let mut record = h.scheduler.store().load(&out.run.run_id).expect("record");
+    record.fingerprint = maho_workflow::definition::fingerprint(&definition);
+    record.definition = definition.clone();
+    h.scheduler.store().save(&record).expect("seed");
+    let successor = scheduler_at(h.dir.path(), &h.exec, DagSettings::default());
+    let again = successor
+        .start(&h.caller, definition.clone())
+        .expect("reused");
+    assert!(again.reused);
+    assert_eq!(again.run.run_id, out.run.run_id);
+    h.no_pending_start();
+    definition.nodes[1].prompt = "now use {{a}}".into();
+    let changed = successor
+        .start(&h.caller, definition.clone())
+        .expect_err("changed");
+    assert_eq!(changed.code, "invalid_definition");
+    definition.key = "new".into();
+    let new = successor.start(&h.caller, definition).expect_err("new");
+    assert_eq!(new.code, "invalid_definition");
+}
+
+#[tokio::test]
+async fn placeholder_naming_an_undeclared_node_is_rejected_at_start() {
+    let h = harness();
+    let mut b = node("b", &[]);
+    b.prompt = "join {{a}} {{ template }}".into();
+    let definition = def("undeclared", vec![node("a", &[]), b]);
+    let error = h
+        .scheduler
+        .start(&h.caller, definition.clone())
+        .expect_err("rejected");
+    assert_eq!(error.code, "invalid_definition");
+    assert_eq!(error.errors.len(), 1);
+    assert_eq!(error.errors[0].code, "undeclared_dependency_reference");
+    assert_eq!(error.node_ids, ["b"]);
+    assert!(h.scheduler.list(&h.caller.session_id).is_empty());
+    // The model sees only the text: it carries the problem, not just a count.
+    let outcome = h
+        .tool(json!({"action": "start", "definition": definition}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    assert!(outcome.text.contains(&error.errors[0].message));
+}
+
+#[tokio::test]
+async fn retry_prompt_naming_an_undeclared_node_changes_nothing() {
+    let mut h = harness();
+    let run = failed_run(&mut h).await;
+    let before = h.scheduler.store().load(&run).expect("record");
+    let outcome = h
+        .tool(json!({"action": "retry", "run_id": run, "node_id": "b", "prompt": "use {{c}}"}))
+        .await;
+    assert_eq!(outcome.code(), Some("invalid_definition"));
+    h.no_pending_start();
+    assert_eq!(h.scheduler.store().load(&run).expect("record"), before);
+}
+
+/// Issue #35: a child that ends by saying it did nothing is still `completed`, so what it said
+/// has to be in the text the parent reads, whichever way the parent waits.
+#[tokio::test]
+async fn settled_run_text_carries_node_outputs() {
+    let mut h = harness();
+    let out = h
+        .scheduler
+        .start(&h.caller, def("said", vec![node("a", &[])]))
+        .expect("start");
+    let run = out.run.run_id.clone();
+    let a = h.next_start().await;
+    let (notifier, mut notices) = collector();
+    let wait = json!({"action": "wait", "run_id": run});
+    let detached = tool::run(&h.scheduler, &h.caller, &wait, Some(notifier)).await;
+    assert_eq!(detached.details["kind"], "detached");
+    let said = "The placeholders were never filled in; nothing was written.";
+    h.exec.finish(
+        &a.task,
+        ChildOutcome::Completed {
+            output: said.into(),
+        },
+    );
+    let notice = tokio::time::timeout(LIMIT, async {
+        loop {
+            let (text, details) = notices.recv().await.expect("open");
+            if details["kind"] == "run_settled" {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("run notice");
+    assert!(notice.contains(said), "{notice}");
+    let settled = h.tool(wait).await;
+    assert_eq!(settled.details["kind"], "waited");
+    assert!(settled.text.contains(said), "{}", settled.text);
+    let blocking = h
+        .tool(json!({"action": "wait", "run_id": run, "detach": false}))
+        .await;
+    assert!(blocking.text.contains(said), "{}", blocking.text);
 }
 
 #[tokio::test]

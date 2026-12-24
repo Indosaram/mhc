@@ -388,6 +388,7 @@ mod tests {
             preset: Some("read-only".to_owned()),
             rules: Some("bash=deny".to_owned()),
             exclude_tools: vec!["computer".to_owned(), "bash".to_owned()],
+            ..ChildPermissions::default()
         }
     }
 

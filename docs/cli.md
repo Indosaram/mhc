@@ -32,7 +32,7 @@ with a BOM or CP949; other text is read with replaced characters and a warning.
 | `mhc models discover` | Discover and test available model provider endpoints. |
 | `mhc senpi-install <install\|uninstall>` | Register (or unregister) the OmO JavaScript Senpi companion plugin in the `packages` list of the shared `settings.json`, backing it up first; prints one JSON line. The plugin is part of the OmO JavaScript distribution and is not shipped with mhc: point `OMO_SENPI_PLUGIN_PATH` at it (default `./packages/omo-senpi/plugin`). |
 | `mhc import-omo [--from <dir>] [--force]` | Copy `settings.json`, `models.json`, `keybindings.json`, `auth.json`, `sessions/` and linked user extension ports from an OmO/senpi agent directory into mhc's agent directory (new files are `0600`). mhc already reads `~/.omo/agent`, so without `--from` this is a no-op unless `MAHO_CODING_AGENT_DIR` points elsewhere. Existing entries are refused unless `--force`. |
-| `mhc memory <command>` | Long-term memory: `status`, `search`, `remember`, `forget`, `update`, `search-sessions`, `prune`, `import-legacy`, `run-lane`, `mcp`. `mhc memory help` prints the full usage. |
+| `mhc memory <command>` | Long-term memory: `status`, `search`, `remember`, `forget`, `update`, `search-sessions`, `prune`, `import-legacy`, `run-lane`, `mcp`, and the local sync port `sync-identities`, `sync-export`, `sync-apply`. `mhc memory help` prints the full usage. |
 | `mhc host <ensure\|status\|stop\|handoff\|shard-path\|gc>` | Get, inspect or end the shared RPC host daemon; `shard-path` derives a shard path without host contact, `gc` collects dead endpoint records. One JSON line per call. |
 | `mhc host session <open\|close\|unload\|model\|prompt\|steer\|abort\|read\|state\|list\|wait>` | Drive a session on that host from a short-lived client: open (optionally named, modelled and prompted), unload, close, prompt/steer/abort, read transcripts, change model, list sessions, or wait for idle/done. References accept a host session id, durable session id, path or name. |
 
@@ -60,7 +60,8 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |
-| MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)) |
+| MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)), `--no-mcp` (no MCP server at all for this run: configured, plugin, skill and built-in ones (`ast_grep`, `context7`, `grep_app`, `git_bash`) are neither started nor contacted; `--mcp-config` is unknown beside it) |
+| Memory | `--no-memory` (run without the long-term memory engine: no tools, no recall in the prompt, no background lanes), `--no-memory-lanes` (keep the tools, start no background lanes) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
 | Resources | `--extension` / `-e <path>`, `--no-extensions` / `-ne`, `--skill <path>`, `--no-skills` / `-ns`, `--prompt-template <path>`, `--no-prompt-templates` / `-np`, `--theme <path>`, `--use-theme <name>`, `--no-themes` |
 | RPC host | `--headless` (serves `<agent dir>/rpc/headless.sock` until it is stopped, or the `--listen` address), `--multi-session`, `--listen <stdio://\|unix://path>`, `--session-runtime in-process\|worker` |
@@ -69,7 +70,13 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 
 Extensions can register more flags; they are listed at the end of `mhc --help`. The delegation
 tools can also be removed in settings with `"disabledBuiltinExtensions": ["task"]` (and
-`"workpool"` for the worker side).
+`"workpool"` for the worker side), and the memory engine with `"disabledBuiltinExtensions": ["memory"]`.
+An `enabledBuiltinExtensions` list that does not name `memory` keeps it on.
+
+`--no-extensions` only turns off extension discovery, so memory and MCP servers stay; use
+`--no-memory` and `--no-mcp` for those. Delegated tasks, threads, memory lanes and scheduled jobs a
+session starts inherit both flags. A `--no-session` run never starts facts extraction, reflection or
+dreaming, `/reflect` and `/dream` included, and what it starts runs with `--no-memory-lanes`.
 
 ### Git Bash on Windows
 

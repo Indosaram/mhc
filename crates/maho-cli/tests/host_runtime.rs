@@ -242,6 +242,37 @@ fn config(parsed: &Args) -> CliRuntimeConfiguration {
     CliRuntimeConfiguration::from_parsed(parsed, project, agent, AppMode::Interactive)
 }
 
+/// A session worker re-reads its launch switches from the configuration it is sent, each on its own.
+#[test]
+fn a_worker_configuration_keeps_each_extension_switch() {
+    let mounted = |parsed: &Args| {
+        CliRuntimeConfiguration::from_worker_json(&config(parsed).to_worker_json())
+            .expect("worker configuration")
+            .extension_switches
+    };
+    for parsed in [
+        Args::default(),
+        Args {
+            no_extensions: true,
+            ..Default::default()
+        },
+        Args {
+            no_memory: true,
+            ..Default::default()
+        },
+        Args {
+            no_memory_lanes: true,
+            ..Default::default()
+        },
+        Args {
+            no_mcp: true,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(mounted(&parsed), parsed.extension_switches());
+    }
+}
+
 #[tokio::test]
 async fn a_mounted_session_is_bound_to_the_per_runtime_cwd() {
     let dir = tempfile::tempdir().expect("isolated mount");

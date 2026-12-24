@@ -37,3 +37,4 @@ Mock limitation: checks 2/3/9/10 model the spec's documented `start` idempotency
 
 ## Integrator edits
 - 2026-10-27: `SKILL.md` no longer points at `mass-ulw` for graph authoring (that skill was retired from the bundle); it now says to compose the graph with the `workflow` tool, or whatever graph-authoring skill the build ships.
+- 2026-12-24: the author rules in `SKILL.md` describe how the `workflow` tool hands dependency outputs to a node (issue #35).

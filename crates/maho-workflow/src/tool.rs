@@ -5,6 +5,7 @@ use crate::definition::WorkflowDefinition;
 use crate::executor::SendOutcome;
 use crate::scheduler::{WorkflowError, WorkflowScheduler};
 use crate::scheduler_ops::GuideOp;
+use crate::state::WorkflowRun;
 use maho_task::Notifier;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -72,8 +73,13 @@ impl ToolOutcome {
     }
 
     pub fn error(error: &WorkflowError) -> Self {
+        // The model reads only the text, so it has to name each problem.
+        let mut text = format!("{}: {}", error.code, error.message);
+        for issue in &error.errors {
+            text.push_str(&format!("\n- {}: {}", issue.code, issue.message));
+        }
         Self {
-            text: format!("{}: {}", error.code, error.message),
+            text,
             details: json!({
                 "kind": "error",
                 "code": error.code,
@@ -114,11 +120,11 @@ fn definition_param(params: &Value) -> Result<WorkflowDefinition, WorkflowError>
     })
 }
 
-fn snapshot_json(scheduler: &WorkflowScheduler, run: &crate::state::WorkflowRun) -> Value {
+fn snapshot_json(scheduler: &WorkflowScheduler, run: &WorkflowRun) -> Value {
     serde_json::to_value(scheduler.snapshot_of(run)).unwrap_or(Value::Null)
 }
 
-fn status_line(run: &crate::state::WorkflowRun) -> String {
+fn status_line(run: &WorkflowRun) -> String {
     let (done, total, running, failed) = run.counts();
     let mut line = format!(
         "{} ({}) {}: {done}/{total} done",
@@ -177,9 +183,9 @@ pub fn parameters() -> Value {
     })
 }
 
-pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` only orders nodes, it passes no data, so every prompt must stand alone (later nodes read earlier results from the workspace). \
+pub const DESCRIPTION: &str = "Run a dependency graph of delegated tasks. Each node is one subagent task (`category` or `subagent_type`); `dependsOn` orders nodes and gives a node the final outputs of its direct dependencies: `{{nodeId}}` in its prompt is replaced by that node's output, and dependencies the prompt does not reference are added in a section of their own (12 KiB inlined in all; the child also gets each result file's path). A `{{nodeId}}` missing from `dependsOn` is rejected; other `{{...}}` text stays as written. `completed` means the child ended normally, not that it did its task: read each node's output and check the deliverable before reporting success. \
 Nodes whose dependencies completed start in parallel; a failed node skips its dependents but not unrelated branches. \
-Actions: start (definition; same key + same definition reuses the run), attach, snapshot, wait (detach defaults to true: you are notified per settled node and when the run settles; detach=false blocks), cancel, retry (settled run; failed/cancelled/skipped nodes or node_id/node_ids, prompt only with one node), send (message to a node's child), amend (same key; changed nodes and their dependents re-run), guide / cancel_node (runs the user stopped), resume.";
+Actions: start (definition; same key + same definition reuses the run; you are notified once, with the nodes' outputs, when a run you started, retried or amended settles, so do not poll), attach, snapshot, wait (detach defaults to true: you are also notified per settled node; detach=false blocks and returns the outputs instead of the notice), cancel, retry (settled run; failed/cancelled/skipped nodes or node_id/node_ids, prompt only with one node), send (message to a node's child), amend (same key; changed nodes and their dependents re-run), guide / cancel_node (runs the user stopped), resume.";
 
 /// Runs one tool call.
 pub async fn run(
@@ -207,7 +213,7 @@ async fn dispatch(
         "start" => {
             let definition = definition_param(params)?;
             let outcome = scheduler.start(caller, definition)?;
-            let run = &outcome.run;
+            let run = &notify_on_settle(scheduler, caller, outcome.run, notifier);
             let text = if outcome.reused {
                 format!("Reused workflow {}", status_line(run))
             } else {
@@ -284,17 +290,8 @@ async fn dispatch(
                         json!({"kind": "detached", "run_id": snapshot.run_id, "snapshot": snapshot}),
                     ));
                 }
-                let live = scheduler.access(caller, run_id)?;
-                let run = crate::lock(&live.run).clone();
-                if !run.status.is_terminal() {
-                    // No notifier to wake this session later: block instead.
-                    return waited(scheduler, caller, run_id).await;
-                }
-                return Ok(ToolOutcome::ok(
-                    format!("Workflow {}", status_line(&run)),
-                    json!({"kind": "waited", "run_id": run.run_id, "status": run.status.as_str(), "results": scheduler.results_of(&run)}),
-                ));
             }
+            // Blocking, already settled, or no notifier to wake this session later.
             waited(scheduler, caller, run_id).await
         }
         "cancel" => {
@@ -326,6 +323,7 @@ async fn dispatch(
             };
             let (run, selected) =
                 scheduler.retry(caller, run_id, node_ids, str_param(params, "prompt"))?;
+            let run = notify_on_settle(scheduler, caller, run, notifier);
             Ok(ToolOutcome::ok(
                 format!(
                     "Retrying {} node(s) of workflow {} ({})",
@@ -358,6 +356,7 @@ async fn dispatch(
         "amend" => {
             let definition = definition_param(params)?;
             let (run, rerun) = scheduler.amend(caller, run_id, definition)?;
+            let run = notify_on_settle(scheduler, caller, run, notifier);
             Ok(ToolOutcome::ok(
                 format!(
                     "Amended workflow {} ({}); {} node(s) will run again",
@@ -439,22 +438,45 @@ async fn dispatch(
     }
 }
 
+/// Has the session woken once when `run`, just set going, settles (without a notifier nothing
+/// can wake it). Returns the run as it is then: one that settled meanwhile sends no notice, so the
+/// tool result has to say so. A run that cannot be followed says that in its diagnostics.
+fn notify_on_settle(
+    scheduler: &Arc<WorkflowScheduler>,
+    caller: &Caller,
+    mut run: WorkflowRun,
+    notifier: Option<Notifier>,
+) -> WorkflowRun {
+    let Some(notifier) = notifier else {
+        return run;
+    };
+    match scheduler.attach(caller, Some(&run.run_id), Some(notifier)) {
+        Ok(_) => match scheduler.live_run(&run.run_id) {
+            Some(live) => crate::lock(&live.run).clone(),
+            None => run,
+        },
+        Err(error) => {
+            run.diagnostics.push(format!(
+                "no notice will report the end of this run: {}",
+                error.message
+            ));
+            run
+        }
+    }
+}
+
 async fn waited(
     scheduler: &Arc<WorkflowScheduler>,
     caller: &Caller,
     run_id: Option<&str>,
 ) -> Result<ToolOutcome, WorkflowError> {
     let (run, results) = scheduler.wait_settled(caller, run_id).await?;
-    let mut lines = vec![format!("Workflow {}", status_line(&run))];
-    for result in &results {
-        let mut line = format!("- {}: {}", result.id, result.state.as_str());
-        if let Some(error) = &result.error {
-            line.push_str(&format!(" ({}: {})", error.code, error.message));
-        }
-        lines.push(line);
-    }
     Ok(ToolOutcome::ok(
-        lines.join("\n"),
+        format!(
+            "Workflow {}\n{}",
+            status_line(&run),
+            scheduler.report_of(&run.run_id, &results)
+        ),
         json!({"kind": "waited", "run_id": run.run_id, "status": run.status.as_str(), "results": results}),
     ))
 }

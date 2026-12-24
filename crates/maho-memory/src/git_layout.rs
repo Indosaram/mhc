@@ -99,12 +99,32 @@ pub fn resolve_linked_worktree_source(
     None
 }
 
-fn from_pointer_file(
+/// The common git directory of the repository `cwd` belongs to: the nearest `.git` directory, or
+/// for a linked worktree the common directory its verified pointer names. `None` outside a
+/// repository or behind a pointer that fails the checks of [`resolve_linked_worktree_source`].
+pub fn resolve_common_git_dir(cwd: &Path, probe: &dyn GitLayoutProbe) -> Option<PathBuf> {
+    let start = resolve_from(
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        cwd,
+    );
+    for dir in start.ancestors() {
+        let marker = dir.join(".git");
+        match probe.entry_kind(&marker) {
+            Some(GitEntryKind::Directory) => return Some(marker),
+            Some(GitEntryKind::File) => return linked_common_dir(&marker, dir, probe),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The common git directory a linked worktree's `.git` pointer file names, once the pointer, its
+/// `commondir` and the admin directory's back-pointer all check out.
+fn linked_common_dir(
     marker: &Path,
     checkout: &Path,
-    subpath: &Path,
     probe: &dyn GitLayoutProbe,
-) -> Option<LinkedWorktreeSource> {
+) -> Option<PathBuf> {
     let pointer = first_line(probe.read_text(marker))?;
     let target = pointer.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
@@ -117,7 +137,49 @@ fn from_pointer_file(
     if common.is_empty() || !points_back_to(&admin, marker, probe) {
         return None;
     }
-    let (root, slug) = main_working_tree(&resolve_from(&admin, Path::new(&common)), probe)?;
+    Some(resolve_from(&admin, Path::new(&common)))
+}
+
+/// The URL of `[remote "origin"]` in a git config file's text, when one is set.
+pub fn origin_url(config: &str) -> Option<String> {
+    let mut origin = false;
+    let mut url = None;
+    for line in config.lines().map(str::trim) {
+        if line.starts_with('[') {
+            let header = line.trim_start_matches('[');
+            let header = header.split(']').next().unwrap_or_default();
+            let (section, subsection) = header.split_once([' ', '\t']).unwrap_or((header, ""));
+            origin = section.eq_ignore_ascii_case("remote")
+                && subsection.trim().trim_matches('"') == "origin";
+            continue;
+        }
+        if !origin {
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("url") {
+            let raw = raw.split_once(" #").map_or(raw, |(a, _)| a);
+            let raw = raw.split_once(" ;").map_or(raw, |(a, _)| a);
+            let value = raw.trim().trim_matches('"').trim();
+            // Git uses the first `url` of a remote for fetching.
+            if url.is_none() && !value.is_empty() {
+                url = Some(value.to_owned());
+            }
+        }
+    }
+    url
+}
+
+fn from_pointer_file(
+    marker: &Path,
+    checkout: &Path,
+    subpath: &Path,
+    probe: &dyn GitLayoutProbe,
+) -> Option<LinkedWorktreeSource> {
+    let common = linked_common_dir(marker, checkout, probe)?;
+    let (root, slug) = main_working_tree(&common, probe)?;
     // `resolve_from` and not `join`: joining an empty subpath appends a separator, which would give the
     // main checkout's root a different hash than the same directory reached directly. The `join` form
     // is kept as the legacy source for an unset `memory.auto_identity`.
@@ -469,6 +531,36 @@ mod tests {
     fn core_config_keeps_a_hash_that_is_not_a_comment() {
         let (_, worktree) = read_core_config("[core]\nworktree = /a#b\n");
         assert_eq!(worktree.as_deref(), Some("/a#b"));
+    }
+
+    #[test]
+    fn the_origin_url_is_read_from_its_own_section() {
+        let config = "[core]\n\tbare = false\n[remote \"upstream\"]\n\turl = https://x/up.git\n[remote \"origin\"]\n\turl = git@github.com:Me/Repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n";
+        assert_eq!(
+            origin_url(config).as_deref(),
+            Some("git@github.com:Me/Repo.git")
+        );
+        assert_eq!(origin_url("[remote \"upstream\"]\nurl = x\n"), None);
+        assert_eq!(origin_url(""), None);
+    }
+
+    #[test]
+    fn a_linked_worktree_resolves_to_the_common_git_dir() {
+        assert_eq!(
+            resolve_common_git_dir(Path::new(&linked()), &linked_worktree_probe()),
+            Some(PathBuf::from(under("main/.git")))
+        );
+        let probe = FakeProbe::default().with_kind(&under(".git"), GitEntryKind::Directory);
+        assert_eq!(
+            resolve_common_git_dir(Path::new(&under("src")), &probe),
+            Some(PathBuf::from(under(".git")))
+        );
+        let mut forged = linked_worktree_probe();
+        forged.texts.insert(
+            normalize(Path::new(&format!("{}/gitdir", admin()))),
+            under("forged"),
+        );
+        assert_eq!(resolve_common_git_dir(Path::new(&linked()), &forged), None);
     }
 
     #[test]

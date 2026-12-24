@@ -52,6 +52,9 @@ pub struct Args {
     pub no_builtin_tools: bool,
     pub extensions: Vec<String>,
     pub no_extensions: bool,
+    pub no_memory: bool,
+    pub no_memory_lanes: bool,
+    pub no_mcp: bool,
     pub print: bool,
     pub export: Option<String>,
     pub no_skills: bool,
@@ -156,6 +159,14 @@ pub fn is_valid_thinking_level(value: &str) -> bool {
     )
 }
 impl Args {
+    pub fn extension_switches(&self) -> super::default_extensions::ExtensionSwitches {
+        super::default_extensions::ExtensionSwitches {
+            no_extensions: self.no_extensions,
+            no_memory: self.no_memory,
+            no_memory_lanes: self.no_memory_lanes,
+            no_mcp: self.no_mcp,
+        }
+    }
     fn diagnostic(&mut self, error: bool, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
             error,
@@ -234,6 +245,9 @@ fn recognized_option(arg: &str, grok_neo_enabled: bool) -> bool {
                 | "-nbt"
                 | "--no-extensions"
                 | "-ne"
+                | "--no-memory"
+                | "--no-memory-lanes"
+                | "--no-mcp"
                 | "--no-skills"
                 | "-ns"
                 | "--no-prompt-templates"
@@ -290,6 +304,9 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
             "--no-tools" | "-nt" => result.no_tools = true,
             "--no-builtin-tools" | "-nbt" => result.no_builtin_tools = true,
             "--no-extensions" | "-ne" => result.no_extensions = true,
+            "--no-memory" => result.no_memory = true,
+            "--no-memory-lanes" => result.no_memory_lanes = true,
+            "--no-mcp" => result.no_mcp = true,
             "--no-skills" | "-ns" => result.no_skills = true,
             "--no-prompt-templates" | "-np" => result.no_prompt_templates = true,
             "--no-themes" => result.no_themes = true,

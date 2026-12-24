@@ -41,12 +41,22 @@ fn node_counts(run: &WorkflowRun) -> BackgroundTaskStatus {
 
 /// One footer unit per run (its node counts) and one waiting child per active run. A run the user
 /// stopped explicitly stays in the footer but is not waited for: only the user's resume restarts
-/// it, so it must not keep the parent busy until then.
-pub fn dag_snapshot(runs: &[WorkflowRun]) -> ActivitySnapshot {
-    let mut snapshot = ActivitySnapshot::default();
+/// it, so it must not keep the parent busy until then. `awaited` holds the runs whose settle
+/// notice will wake the session with their settled node counts; such a run is waited for until
+/// that notice is sent, although its record already says it settled.
+pub fn dag_snapshot(runs: &[WorkflowRun], awaited: &[(String, usize)]) -> ActivitySnapshot {
+    let mut snapshot = ActivitySnapshot {
+        awaited: Some(
+            awaited
+                .iter()
+                .map(|(id, settled)| format!("{id}:{settled}"))
+                .collect(),
+        ),
+        ..ActivitySnapshot::default()
+    };
     for run in runs {
         let active = run_active(run.status);
-        if active && !run.user_paused {
+        if (active && !run.user_paused) || awaited.iter().any(|(id, _)| *id == run.run_id) {
             snapshot.waiting.push(WakeItem {
                 id: run.run_id.clone(),
                 description: run.name.clone(),
@@ -138,10 +148,15 @@ impl ActivitySource for DagActivity {
                     .map(|(scheduler, _)| Arc::clone(scheduler)),
             )
         };
-        // Without a scheduler in this process no run of the session is being driven.
-        scheduler.map_or_else(ActivitySnapshot::default, |scheduler| {
-            dag_snapshot(&scheduler.list(&session_id))
-        })
+        // Without a scheduler in this process no run of the session is being driven or awaited.
+        scheduler.map_or_else(
+            || dag_snapshot(&[], &[]),
+            |scheduler| {
+                // Runs first: a run that settles in between is then still listed as active.
+                let runs = scheduler.list(&session_id);
+                dag_snapshot(&runs, &scheduler.awaited_runs(&session_id))
+            },
+        )
     }
 }
 
@@ -154,7 +169,7 @@ mod tests {
     use maho_task::activity::{
         ActivityReporter, DAG_STATUS_KEY, DAG_WAKE_SOURCE, StatusWindow, TASK_STATUS_KEY,
         TASK_WAKE_SOURCE, TaskActivity, WAKE_SOURCE_STATE_EVENT, WAKE_SOURCE_STATE_REQUEST,
-        answer_requests, bus_wake_sink,
+        answer_requests, bus_wake_sink, wake_payload,
     };
     use maho_task::runner::BoxFuture;
     use maho_task::{CancelToken, RunOutcome, RunSpec, TaskExtension, TaskRunner};
@@ -211,7 +226,7 @@ mod tests {
                 ("c", NodeState::Blocked),
             ],
         )];
-        let snapshot = dag_snapshot(&runs);
+        let snapshot = dag_snapshot(&runs, &[]);
         let tally = StatusWindow::default()
             .update(&snapshot.units)
             .expect("tally");
@@ -239,7 +254,7 @@ mod tests {
                 ("f", NodeState::Cancelled),
             ],
         )];
-        let unit = &dag_snapshot(&runs).units[0];
+        let unit = &dag_snapshot(&runs, &[]).units[0];
         assert!(unit.active);
         assert_eq!(
             unit.counts,
@@ -257,7 +272,7 @@ mod tests {
             RunStatus::Completed,
             &[("a", NodeState::Completed)],
         )];
-        let snapshot = dag_snapshot(&settled);
+        let snapshot = dag_snapshot(&settled, &[]);
         assert!(!snapshot.units[0].active);
         assert!(snapshot.waiting.is_empty());
     }
@@ -275,7 +290,7 @@ mod tests {
             ],
         );
         held.held = true;
-        let snapshot = dag_snapshot(&[held]);
+        let snapshot = dag_snapshot(&[held], &[]);
         assert_eq!(snapshot.units[0].counts.paused, 2);
         assert_eq!(snapshot.units[0].counts.running, 0);
         assert_eq!(snapshot.waiting.len(), 1);
@@ -289,11 +304,30 @@ mod tests {
         let mut stopped = run("wf_4", RunStatus::Paused, &[("a", NodeState::Paused)]);
         stopped.user_paused = true;
         // When the snapshot is taken.
-        let snapshot = dag_snapshot(&[stopped]);
+        let snapshot = dag_snapshot(&[stopped], &[]);
         // Then its unit shows the paused node and nothing is waited for.
         assert!(snapshot.units[0].active);
         assert_eq!(snapshot.units[0].counts.paused, 1);
         assert!(snapshot.waiting.is_empty());
+    }
+
+    /// `awaitedCount` follows the runs that will wake the session, not the active ones; a run
+    /// whose notice is still being sent keeps the parent waiting on both counts.
+    #[test]
+    fn awaited_runs_are_published_apart_from_active_ones() {
+        let runs = [
+            run("wf_6", RunStatus::Running, &[("a", NodeState::Running)]),
+            run("wf_7", RunStatus::Completed, &[("a", NodeState::Completed)]),
+        ];
+        let counts = |awaited: &[(String, usize)]| {
+            let payload = wake_payload(DAG_WAKE_SOURCE, &dag_snapshot(&runs, awaited));
+            (
+                payload["activeCount"].clone(),
+                payload["awaitedCount"].clone(),
+            )
+        };
+        assert_eq!(counts(&[]), (json!(1), json!(0)));
+        assert_eq!(counts(&[("wf_7".to_owned(), 1)]), (json!(2), json!(1)));
     }
 
     struct IdleRunner;
@@ -363,5 +397,10 @@ mod tests {
             answered.iter().all(|payload| payload["activeCount"] == 0),
             "{answered:?}"
         );
+        // Only runs can hold a print run; a background task publishes no count.
+        for payload in &answered {
+            let expected = (payload["source"] == DAG_WAKE_SOURCE).then(|| json!(0));
+            assert_eq!(payload.get("awaitedCount"), expected.as_ref());
+        }
     }
 }

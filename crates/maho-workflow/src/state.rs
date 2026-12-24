@@ -112,7 +112,8 @@ pub struct NodeRecord {
     pub id: String,
     pub state: NodeState,
     pub attempt: u32,
-    /// The prompt dispatched to the child (skills prepended at creation, §3.2).
+    /// The node's prompt (skills prepended at creation, §3.2) with its `{{nodeId}}` placeholders;
+    /// [`crate::handoff`] fills them in the copy each dispatch sends to the child.
     pub prompt: String,
     /// The skill text prepended to `prompt` (kept so a retry with a new prompt keeps it).
     #[serde(default, skip_serializing_if = "String::is_empty")]

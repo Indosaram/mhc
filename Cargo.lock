@@ -4709,6 +4709,7 @@ dependencies = [
  "maho-support",
  "maho-task",
  "nix 0.30.1",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

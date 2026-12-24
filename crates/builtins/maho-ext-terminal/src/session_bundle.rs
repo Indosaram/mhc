@@ -603,18 +603,21 @@ impl TerminalSessionBundle {
             .expect("terminal backgrounds")
             .shift_remove(id)
             .is_some();
-        if removed && let Some(state) = &self.background_state {
-            state(&self.background_snapshot());
-        }
         if let Some(exit) = &self.background_exit {
             if let Some(view) = view {
                 exit(id, &view);
             }
-            return;
+        } else {
+            let mut parked = self.parked_exits.lock().expect("parked exits");
+            if parked.len() < 32 {
+                parked.insert(id.to_owned(), view);
+            }
         }
-        let mut parked = self.parked_exits.lock().expect("parked exits");
-        if parked.len() < 32 {
-            parked.insert(id.to_owned(), view);
+        // DIVERGENCE(terminal/session-bundle.ts): the state goes out after the notice. A print run
+        // ends once nothing is awaited and the session is idle, so dropping the count first let it
+        // exit before the notice had woken the session.
+        if removed && let Some(state) = &self.background_state {
+            state(&self.background_snapshot());
         }
     }
     pub fn park(&mut self) {
@@ -709,6 +712,47 @@ mod tests {
         });
         bundle.notify_background_exit("job");
         assert!(receiver.try_recv().unwrap());
+        bundle.teardown().unwrap();
+    }
+
+    /// A print run ends once nothing is awaited and the session is idle: the notice must have woken
+    /// the session before the exited job leaves the published state.
+    #[tokio::test]
+    async fn the_exit_notice_is_sent_before_the_background_state_drops_the_job() {
+        let mut bundle = TerminalSessionBundle::new(1);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (state_order, exit_order) = (order.clone(), order.clone());
+        bundle.bind_sinks(TerminalEventSinks {
+            on_monitor_event: Arc::new(|_| {}),
+            on_monitor_state: Arc::new(|_, _| {}),
+            on_monitor_ended: Arc::new(|_| {}),
+            on_background_state: Arc::new(move |snapshot| {
+                state_order
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{}", snapshot.len()));
+            }),
+            on_background_exit: Arc::new(move |_, _| {
+                exit_order.lock().unwrap().push("notice".to_owned());
+            }),
+            on_background_age: None,
+        });
+        bundle.notify_background_start_with_details(
+            "bash_1",
+            "build",
+            1.0,
+            BackgroundStartDetails {
+                command: None,
+                auto_reap_minutes: None,
+                auto_detached: true,
+            },
+        );
+        order.lock().unwrap().clear();
+        bundle.notify_background_exit_with_view(
+            "bash_1",
+            Some(TerminalExitView::new(None, String::new())),
+        );
+        assert_eq!(*order.lock().unwrap(), ["notice", "state:0"]);
         bundle.teardown().unwrap();
     }
 

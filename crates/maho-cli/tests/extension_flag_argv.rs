@@ -39,6 +39,15 @@ impl Run {
 
 /// Runs `mhc` against a loopback model in an isolated home with `args` placed before the prompt.
 async fn run_mhc(args: &[&str]) -> Run {
+    // Long-term memory off: these runs are about other switches.
+    run_mhc_with(args, "{\"memory\":{\"enabled\":false}}\n", "{}")
+        .await
+        .0
+}
+
+/// [`run_mhc`] with the home's `omo.jsonc` and `settings.json` text, and whether a memory lane read
+/// the run's transcript: each one first writes the session's reflection journal.
+async fn run_mhc_with(args: &[&str], omo_config: &str, settings: &str) -> (Run, bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind the loopback model");
@@ -47,15 +56,11 @@ async fn run_mhc(args: &[&str]) -> Run {
     std::fs::create_dir_all(dir.path().join(".omo")).expect("project state dir");
     std::fs::write(dir.path().join(".omo/onboarding-completed"), "{}\n")
         .expect("project onboarding marker");
-    // Long-term memory off: its detached `mhc memory run-lane` would outlive the run, send late
-    // requests and keep writing into the deleted home.
-    std::fs::write(
-        dir.path().join(".omo/omo.jsonc"),
-        "{\"memory\":{\"enabled\":false}}\n",
-    )
-    .expect("memory switched off");
+    std::fs::write(dir.path().join(".omo/omo.jsonc"), omo_config).expect("omo config");
+    let memory_root = dir.path().join("memory");
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(agent.join("omo-senpi/omo-native")).expect("agent state dir");
+    std::fs::write(agent.join("settings.json"), settings).expect("settings");
     std::fs::write(
         agent.join("omo-senpi/omo-native/onboarding-completed"),
         "{}\n",
@@ -80,6 +85,12 @@ async fn run_mhc(args: &[&str]) -> Run {
         .current_dir(dir.path())
         .env("HOME", dir.path())
         .env("MAHO_CODING_AGENT_DIR", &agent)
+        .env(
+            maho_memory::identity_layout::MEMORY_ROOT_ENV_VAR,
+            &memory_root,
+        )
+        .env_remove(maho_memory::engine::LANE_ENV)
+        .env_remove("MNEMOPI_DATA_DIR")
         .env_remove("__PI_INTERNAL_SPAWN")
         .env_remove("OMO_SENPI_DISABLED")
         .args([
@@ -114,12 +125,19 @@ async fn run_mhc(args: &[&str]) -> Run {
     while let Ok(request) = received.try_recv() {
         requests.push(request);
     }
-    Run {
+    let journaled = std::fs::read_dir(memory_root.join("agents")).is_ok_and(|stores| {
+        stores.flatten().any(|store| {
+            std::fs::read_dir(store.path().join("runtime/reflection-sessions"))
+                .is_ok_and(|mut journals| journals.next().is_some())
+        })
+    });
+    let run = Run {
         code: output.status.code(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         requests,
-    }
+    };
+    (run, journaled)
 }
 
 /// Reads one chat-completions request, records its body, then streams a fixed reply.
@@ -232,6 +250,32 @@ async fn the_task_switches_turn_off_from_the_command_line() {
     // Then the run succeeds without the hint
     assert_normal_reply(&run, "--no-omo-task-usage-hint");
     assert!(!run.sent(USAGE_HINT), "the usage hint was sent");
+}
+
+/// Issue #36: a `--no-session` run keeps the memory tools but no lane reads its transcript, and
+/// both `--no-memory` and the settings denylist leave the engine out.
+#[tokio::test]
+async fn an_unsaved_run_starts_no_memory_lane_and_memory_can_be_switched_off() {
+    const RECALL: &str = "\"name\":\"recall\"";
+    // Given memory on and the harness's --no-session
+    let (run, journaled) = run_mhc_with(&["-p", PROMPT], "{}", "{}").await;
+    // Then the engine is mounted and its lanes stay closed
+    assert_normal_reply(&run, "memory on");
+    assert!(run.sent(RECALL), "the recall tool is offered");
+    assert!(!journaled, "a memory lane read an unsaved session");
+
+    // When memory is switched off for the run, or in settings
+    let denylist = "{\"disabledBuiltinExtensions\":[\"memory\"]}";
+    for (args, settings) in [
+        (["-p", "--no-memory", PROMPT].as_slice(), "{}"),
+        (["-p", PROMPT].as_slice(), denylist),
+    ] {
+        let (run, journaled) = run_mhc_with(args, "{}", settings).await;
+        // Then the prompt is answered without the engine
+        assert_normal_reply(&run, settings);
+        assert!(!run.sent(RECALL), "{args:?} {settings}: recall was offered");
+        assert!(!journaled, "{args:?} {settings}: a memory lane ran");
+    }
 }
 
 /// The init-deep advisor, onboarding and fallback-architect legacy switches belong to their own

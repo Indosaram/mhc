@@ -26,7 +26,7 @@ pub fn help_flags_scope(
         cwd: cwd.to_owned(),
         agent_dir: agent_dir.to_owned(),
         cli_extension_paths: parsed.extensions.iter().map(PathBuf::from).collect(),
-        no_extensions: parsed.no_extensions,
+        switches: parsed.extension_switches(),
         project_trusted,
     }
 }

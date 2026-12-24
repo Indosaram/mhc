@@ -10,7 +10,9 @@ use std::path::Path;
 use maho_apply_patch::types::ParsedPatch;
 
 use crate::bm25::RecallDocument;
-use crate::engine::{EngineConfig, MemoryStore, is_content_path, restore_snapshot, snapshot_files};
+use crate::engine::{
+    EngineConfig, MemoryStore, WriterGuard, is_content_path, restore_snapshot, snapshot_files,
+};
 use crate::paths::{ValidateMemoryPathOptions, validate_memory_path, validate_repository_path};
 use crate::select::{SelectOptions, select_candidates};
 use crate::soul_paths::{MEMORY_SOUL_EDIT_RESULT_TOKEN, touches_soul_path};
@@ -272,9 +274,11 @@ fn finish_write(
 }
 
 /// Set (`Some(text)`) or remove (`None`) whole files with the same path, read-only, frontmatter,
-/// secret and persona rules as [`apply_patch`], then commit them in one commit.
+/// secret and persona rules as [`apply_patch`], then commit them in one commit. The caller holds the
+/// writer lock since before it read what it changes.
 pub fn write_files(
     store: &MemoryStore,
+    _writer: &WriterGuard,
     changes: &[(String, Option<String>)],
     message: Option<&str>,
 ) -> Result<PatchOutcome, String> {
@@ -301,7 +305,6 @@ pub fn write_files(
     if !errors.is_empty() {
         return Err(format!("Memory unchanged.\n{}", errors.join("\n")));
     }
-    let _guard = store.writer_lock("memory-write-files")?;
     let snapshot = snapshot_files(&repo, &touched);
     let mut failures = Vec::new();
     for (path, text) in &resolved {
@@ -389,6 +392,32 @@ mod tests {
             .expect("count")
             .trim()
             .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_patch_on_a_converted_checkout_commits_its_own_line_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = store(dir.path());
+        let path = "notes/x.md";
+        let target = store.paths.repo.join(path);
+        let note = "---\ndescription: x\n---\none\ntwo\n";
+        std::fs::create_dir_all(store.paths.repo.join("notes")).expect("dir");
+        std::fs::write(&target, note).expect("write");
+        store.commit_paths(&[path.to_owned()], "x").expect("commit");
+        std::fs::write(&target, note.replace('\n', "\r\n")).expect("write");
+        let patch =
+            "*** Begin Patch\n*** Update File: notes/x.md\n@@\n one\n+and a half\n*** End Patch";
+
+        apply_patch(&store, patch, None).await.expect("apply");
+
+        let changed = store
+            .git_ok(&store.paths.repo, &["diff", "--numstat", "HEAD~1", "HEAD"])
+            .expect("diff");
+        assert_eq!(changed.trim(), "1\t0\tnotes/x.md");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read"),
+            note.replace("one\n", "one\nand a half\n")
+        );
     }
 
     #[tokio::test]

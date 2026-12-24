@@ -230,6 +230,7 @@ fn memfs_status(store: &MemoryStore) -> Reply {
         ),
         None => "Mirror: not configured".to_owned(),
     });
+    lines.extend(crate::sync_port::status_lines(store));
     let text = lines.join("\n");
     if dirty.is_empty() {
         Reply::info(text)

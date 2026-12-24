@@ -586,7 +586,7 @@ pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> R
         &session_cwd,
         &agent_dir,
         &trust_config.resolved_extension_paths(),
-        parsed.no_extensions,
+        parsed.extension_switches(),
     )
     .await?;
     maho_core::timings::time(
@@ -897,7 +897,7 @@ pub async fn run(mut parsed: Args, input_end: maho_rpc::rpc_mode::InputEnd) -> R
             task_parent.clone(),
             mcp_registry,
             trust_config.resolved_extension_paths(),
-            parsed.no_extensions,
+            parsed.extension_switches(),
             reload_session_profile,
         ))
         .await;

@@ -88,6 +88,9 @@ this file disagree, this file wins. Defect ids refer to the regression list (A*,
 ## memory-surface.md
 - Q1 `auto_identity`: do NOT change the identity existing users get. When the key is unset, behave
   exactly as HEAD does today; honour `path`/`git` only when the user sets the key explicitly.
+  Superseded 2026-12-21 by the cross-device memory decision: an unset key means `remote`
+  (`memory-engine.md` §2.1); a repository without an origin keeps exactly the identity above, and
+  the content of an existing path-keyed store is adopted, never deleted (§2.5).
 - Q2: memory checks live at `/memory doctor`; the built-in `/doctor` shows a one-line memory summary.
 - Q3: `merge: integration` = keep the run branch for a manual merge, as the spec proposes.
 - Q4: dev installs show the ☕ badge.

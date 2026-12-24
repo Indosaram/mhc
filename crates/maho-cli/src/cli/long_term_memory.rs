@@ -7,7 +7,7 @@
 use maho_memory::banks::{DEFAULT_BANK, Scoping};
 use maho_memory::legacy::{ImportOptions, default_root, import};
 use maho_memory::{MemoryContext, MemoryExtension, ServerConfig};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The options of `mhc memory run-lane`.
@@ -16,8 +16,8 @@ struct RunLane {
     identity: String,
     cwd: PathBuf,
     facts_session: Option<PathBuf>,
-    /// The launching session's `--exclude-tools`, `--permission-preset` and `--permission`,
-    /// passed on to every model session the lane starts.
+    /// The launching session's `--exclude-tools`, `--permission-preset`, `--permission` and
+    /// `--no-mcp`, passed on to every model session the lane starts.
     permissions: maho_ext_api::ChildPermissions,
 }
 
@@ -57,12 +57,13 @@ impl RunLane {
                     let rules = iter.next().ok_or("--permission needs rules")?;
                     permissions.rules = Some(rules.clone());
                 }
+                "--no-mcp" => permissions.no_mcp = true,
                 other => return Err(format!("unknown run-lane option: {other}")),
             }
         }
         let identity = identity.ok_or_else(|| {
             "usage: mhc memory run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] \
-             [--exclude-tools <a,b>] [--permission-preset <name>] [--permission <rules>]"
+             [--exclude-tools <a,b>] [--permission-preset <name>] [--permission <rules>] [--no-mcp]"
                 .to_string()
         })?;
         Ok(Self {
@@ -82,7 +83,7 @@ const USAGE: &str = "Usage: mhc memory <command>
 Commands:
   status                         Memory engine identity, then banks for this directory and their sizes
   run-lane --identity <id> [--cwd <dir>] [--facts-session <file>] [--exclude-tools <a,b>]
-           [--permission-preset <name>] [--permission <rules>]
+           [--permission-preset <name>] [--permission <rules>] [--no-mcp]
                                  Extract facts from a handed-off session file (when given), then
                                  run the identity's reserved reflection run (and any run it queues)
                                  in the foreground; one line per run: id, trigger, outcome. The
@@ -100,6 +101,13 @@ Commands:
                                  Import the legacy Markdown memory store (default:
                                  $MAHO_MEMORY_HOME or ~/.omo/memory) into the global bank
   mcp [--bank <name>]            Serve the memory MCP server on stdio
+  sync-identities [--json]       Memory identities enabled for sync, with their store paths
+  sync-export --identity-key <k> [--since <cursor>] [--json]
+                                 Rows of identity <k> changed since <cursor> (all rows when the
+                                 cursor is not the store's current one), plus the next cursor
+  sync-apply [--identity-key <k>] [--json]
+                                 Apply the rows on stdin (a sync-export document or a row array)
+                                 under the memory writer lock
 
 Data directory: $MNEMOPI_DATA_DIR, else <agent dir>/memories/mnemopi.
 Scoping: $MAHO_MEMORY_SCOPING = per-project-tagged (default) | per-project | global.
@@ -134,9 +142,7 @@ pub fn legacy_root() -> PathBuf {
 }
 
 fn scoping() -> Scoping {
-    non_empty_env("MAHO_MEMORY_SCOPING")
-        .and_then(|value| Scoping::parse(&value))
-        .unwrap_or(Scoping::PerProjectTagged)
+    Scoping::from_env()
 }
 
 /// The memory extension for this process.
@@ -242,6 +248,115 @@ fn print(text: &str) {
     maho_core::output_guard::maho_write_stdout(&format!("{}\n", text.trim_end()));
 }
 
+/// The flags of a `mhc memory sync-*` command.
+#[derive(Default)]
+struct SyncArgs {
+    identity: Option<String>,
+    since: Option<String>,
+    json: bool,
+}
+
+impl SyncArgs {
+    fn parse(command: &str, rest: &[String]) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--json" => parsed.json = true,
+                "--identity-key" if command != "sync-identities" => {
+                    parsed.identity =
+                        Some(iter.next().ok_or("--identity-key needs a key")?.clone());
+                }
+                "--since" if command == "sync-export" => {
+                    parsed.since = Some(iter.next().ok_or("--since needs a cursor")?.clone());
+                }
+                other => return Err(format!("unknown {command} option: {other}")),
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// `mhc memory sync-identities|sync-export|sync-apply` (memory-engine.md §3.6).
+fn run_sync_command(command: &str, rest: &[String], cwd: &Path) -> Result<i32, String> {
+    use maho_memory::sync_port;
+    let args = SyncArgs::parse(command, rest)?;
+    let env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    let root = maho_memory::identity_layout::resolve_memory_root(&env, cwd);
+    let ctx = sync_port::SyncContext {
+        machine: sync_port::machine_id(&root)?,
+        root,
+        data_dir: data_dir(),
+    };
+    let value = match command {
+        "sync-identities" => {
+            let view = maho_memory::engine::load_engine_view(cwd, &maho_config::process_env());
+            let listed = sync_port::identities(&ctx, &view)?;
+            if !args.json {
+                for entry in &listed.identities {
+                    print(&format!("{} {}", entry.identity_key, entry.repo));
+                }
+                return Ok(0);
+            }
+            serde_json::to_value(listed)
+        }
+        "sync-export" => {
+            let identity = args.identity.ok_or(
+                "usage: mhc memory sync-export --identity-key <k> [--since <cursor>] [--json]",
+            )?;
+            let exported = sync_port::export(&ctx, &identity, args.since.as_deref())?;
+            if !args.json {
+                print(&format!(
+                    "{} rows{}, cursor {}",
+                    exported.rows.len(),
+                    if exported.full { " (full)" } else { "" },
+                    exported.cursor
+                ));
+                return Ok(0);
+            }
+            serde_json::to_value(exported)
+        }
+        _ => {
+            let mut input = String::new();
+            std::io::stdin()
+                .lock()
+                .take(sync_port::MAX_INPUT_BYTES as u64 + 1)
+                .read_to_string(&mut input)
+                .map_err(|error| format!("reading stdin: {error}"))?;
+            let (named, rows) = sync_port::parse_input(&input)?;
+            let identity = match (args.identity, named) {
+                (Some(flag), Some(named)) if flag != named => {
+                    return Err(format!(
+                        "--identity-key {flag} does not match the input's identity_key {named}"
+                    ));
+                }
+                (Some(key), _) | (None, Some(key)) => key,
+                (None, None) => {
+                    return Err(
+                        "sync-apply needs --identity-key or an identity_key in the input".into(),
+                    );
+                }
+            };
+            let applied = sync_port::apply(&ctx, &identity, rows)?;
+            if !args.json {
+                print(&format!(
+                    "{}: {} of {} rows applied, {} refused, {} conflicts",
+                    applied.status,
+                    applied.applied,
+                    applied.rows,
+                    applied.refused.len(),
+                    applied.conflicts.len()
+                ));
+                return Ok(0);
+            }
+            serde_json::to_value(applied)
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    print(&serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?);
+    Ok(0)
+}
+
 /// `mhc memory ...`; returns the exit code.
 pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
@@ -258,8 +373,19 @@ pub fn run_memory_command(args: &[String]) -> Result<i32, String> {
                 maho_support::utf8_env().into_iter().collect();
             let root = maho_memory::identity_layout::resolve_memory_root(&env, &cwd);
             print(&maho_memory::engine::status_line(&root, &view, &cwd));
+            let store = maho_memory::engine::MemoryStore::new(
+                &root,
+                &maho_memory::engine::identity_for(&view, &cwd),
+            );
+            if store.paths.repo.join(".git").exists() {
+                print(&maho_memory::sync_port::status_lines(&store).join("\n"));
+            }
             print(&memory.status_text());
             Ok(0)
+        }
+        Some("sync-export" | "sync-apply" | "sync-identities") => {
+            let command = args.first().map(String::as_str).unwrap_or_default();
+            run_sync_command(command, rest, &cwd)
         }
         Some("run-lane") => {
             let lane = RunLane::parse(rest, &cwd)?;
@@ -510,6 +636,7 @@ mod tests {
                 "read-only",
                 "--permission",
                 "bash=deny",
+                "--no-mcp",
             ]),
             std::path::Path::new("/p"),
         )
@@ -522,6 +649,8 @@ mod tests {
                 preset: Some("read-only".to_owned()),
                 rules: Some("bash=deny".to_owned()),
                 exclude_tools: vec!["computer".to_owned(), "computer_*".to_owned()],
+                no_mcp: true,
+                ..maho_ext_api::ChildPermissions::default()
             }
         );
     }
