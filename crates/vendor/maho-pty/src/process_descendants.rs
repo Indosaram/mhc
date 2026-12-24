@@ -73,11 +73,7 @@ fn descendants_of(
 
 /// Signal each process that is still the recorded one, except the members of signalled_group, which
 /// a group signal already reached. Returns the first refusal.
-pub fn signal_known(
-    processes: &[KnownProcess],
-    signalled_group: Option<i32>,
-    signal: i32,
-) -> io::Result<()> {
+pub fn signal_known(processes: &[KnownProcess], signalled_group: Option<i32>, signal: i32) -> io::Result<()> {
     let mut outcome = Ok(());
     for process in processes.iter().filter(|process| process.is_running()) {
         let Ok(pid) = i32::try_from(process.pid) else {
