@@ -49,6 +49,8 @@ pub enum HostRequest {
     Handoff {
         target: HostTarget,
         options: Box<crate::host_handoff::HandoffOptions>,
+        /// Consent to a successor whose engine is older than the host's, or cannot be compared with it.
+        allow_downgrade: bool,
         env_keys: Vec<String>,
         /// The conditional form (`--when idle`): the running host hands over at its next safe idle point.
         handover: Option<crate::host_handover_request::IdleHandoverTerms>,
@@ -154,11 +156,21 @@ pub async fn run_host_request(request: HostRequest) -> std::io::Result<HostOutco
         HostRequest::Handoff {
             target,
             options,
+            allow_downgrade,
             env_keys,
             handover,
             client_runtime_build_id,
         } => match handover {
-            None => handoff_outcome(&target.socket, &target.agent_dir, *options, &env_keys).await,
+            None => {
+                handoff_outcome(
+                    &target.socket,
+                    &target.agent_dir,
+                    *options,
+                    allow_downgrade,
+                    &env_keys,
+                )
+                .await
+            }
             Some(terms) => {
                 crate::host_handover_request::idle_handover_outcome(
                     &target.socket,
@@ -311,10 +323,15 @@ pub async fn handoff_outcome(
     socket: &str,
     agent_dir: &std::path::Path,
     options: crate::host_handoff::HandoffOptions,
+    allow_downgrade: bool,
     env_keys: &[String],
 ) -> std::io::Result<HostOutcome> {
     let before = crate::host_probe::probe_protocol_info(socket, 10000).await;
-    match crate::host_handoff::handoff_host(socket, agent_dir, options).await? {
+    let engine = crate::host_handoff::HandoffEngineOptions {
+        allow_downgrade,
+        ..Default::default()
+    };
+    match crate::host_handoff::handoff_host_with_engine(socket, agent_dir, options, engine).await? {
         Err(result) => Ok(refusal(
             false,
             before.as_ref(),

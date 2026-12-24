@@ -793,7 +793,9 @@ mod not_utf8 {
         let home = tempfile::tempdir().expect("home");
         std::fs::create_dir(home.path().join("agent")).expect("agent folder");
         let started = environments(&host(home.path(), &["ensure"]).await);
-        let replaced = environments(&host(home.path(), &["handoff"]).await);
+        // A development build has no engine version that could be ordered against the running host's.
+        let handoff = host(home.path(), &["handoff", "--allow-downgrade"]).await;
+        let replaced = environments(&handoff);
         // Before any check, so that a failed one leaves no host behind.
         let stopped = host(home.path(), &["stop", "--force"]).await;
         for environments in [started, replaced] {

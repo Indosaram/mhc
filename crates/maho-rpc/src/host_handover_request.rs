@@ -31,6 +31,8 @@ pub struct IdleHandoverTerms {
     pub if_instance_id: String,
     pub if_generation: u64,
     pub target_runtime_build_id: String,
+    /// The caller consents to an engine older than the host's (`--allow-downgrade`).
+    pub allow_downgrade: bool,
 }
 
 async fn probe(socket: &str) -> (Option<HostProtocolInfo>, Option<String>) {
@@ -59,22 +61,11 @@ fn serving_pid(socket: &str, agent_dir: &std::path::Path) -> u32 {
         .flatten()
         .map_or(0, |registered| registered.pid)
 }
-#[cfg(all(test, unix))]
 fn begin_handover_command(
     agent_dir: &std::path::Path,
     options: &crate::host_handoff::HandoffOptions,
     terms: &IdleHandoverTerms,
     mcp_presenter_enforcement: bool,
-) -> std::io::Result<Value> {
-    begin_handover_command_with(agent_dir, options, terms, mcp_presenter_enforcement, false)
-}
-
-fn begin_handover_command_with(
-    agent_dir: &std::path::Path,
-    options: &crate::host_handoff::HandoffOptions,
-    terms: &IdleHandoverTerms,
-    mcp_presenter_enforcement: bool,
-    allow_downgrade: bool,
 ) -> std::io::Result<Value> {
     let platform = if cfg!(windows) {
         "win32"
@@ -90,7 +81,7 @@ fn begin_handover_command_with(
     let launch = crate::host_launch::default_host_launch(&[])?;
     let engine = maho_core::engine_build_identity::engine_build_identity();
     let mut command = json!({"type":BEGIN_HANDOVER_COMMAND,"operation_id":terms.operation_id,"if_instance_id":terms.if_instance_id,"if_generation":terms.if_generation,"target_runtime_build_id":terms.target_runtime_build_id,"target_engine":{"text":engine.text,"ordinal":engine.ordinal},"launch":{"command":launch.command,"args":launch.args,"reports_startup":true},"host_args":options.host_args,"env":env});
-    if allow_downgrade {
+    if terms.allow_downgrade {
         command["allow_downgrade"] = true.into();
     }
     // The host refuses a request naming another agent dir than its own (#3560).
@@ -280,7 +271,7 @@ pub async fn idle_handover_outcome_with(
     .handover_reply;
     let reply = crate::host_probe::request_on_socket(
         socket,
-        &begin_handover_command_with(agent_dir, options, terms, mcp_presenter_enforcement, false)?,
+        &begin_handover_command(agent_dir, options, terms, mcp_presenter_enforcement)?,
         timeout_ms,
     )
     .await;
@@ -353,6 +344,7 @@ mod tests {
             if_instance_id: "i".into(),
             if_generation: 1,
             target_runtime_build_id: "new".into(),
+            allow_downgrade: false,
         }
     }
     #[tokio::test]
@@ -413,5 +405,14 @@ mod tests {
         assert_eq!(command["policy"]["coldStart"], "transient");
         assert_eq!(command["agent_dir"], "/agent");
         assert!(command.get("mcp_presenter_enforcement").is_none());
+        assert!(command.get("allow_downgrade").is_none());
+        let consent = IdleHandoverTerms {
+            allow_downgrade: true,
+            ..terms()
+        };
+        let command =
+            begin_handover_command(std::path::Path::new("/agent"), &options, &consent, false)
+                .unwrap();
+        assert_eq!(command["allow_downgrade"], true);
     }
 }

@@ -65,14 +65,6 @@ pub fn downgrade_refusal(
     })
 }
 
-pub async fn handoff_host(
-    socket: &str,
-    agent_dir: &std::path::Path,
-    options: HandoffOptions,
-) -> std::io::Result<Result<crate::host_successor::RunningSuccessor, HandoffRefusal>> {
-    handoff_host_with_engine(socket, agent_dir, options, HandoffEngineOptions::default()).await
-}
-
 pub async fn handoff_host_with_engine(
     socket: &str,
     agent_dir: &std::path::Path,

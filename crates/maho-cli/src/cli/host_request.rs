@@ -279,12 +279,14 @@ pub fn build_host_request(
                     if_generation: terms.if_generation,
                     target_runtime_build_id: terms.target_runtime_build_id.clone(),
                 }
+                    allow_downgrade: parsed.allow_downgrade,
             });
             // mhc has no runtime build id function yet: `None` makes an idle handoff refuse (target_build_mismatch).
             Ok(HostRequest::Handoff {
                 target,
                 options: Box::new(options),
                 env_keys,
+                allow_downgrade: parsed.allow_downgrade,
                 handover,
                 client_runtime_build_id: None,
             })
