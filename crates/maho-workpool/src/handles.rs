@@ -211,8 +211,13 @@ impl PoolHandles {
     ) -> Result<EvalHandleCancelReceipt, ExtensionFailure> {
         let owner = &context.owner_session_id;
         let record = Self::record(&self.engine, &reference, owner)?;
-        if let State::Settled(phase, _) = Self::state(&record)
-            && phase != EvalHandlePhase::Pending
+        let settled = match Self::state(&record) {
+            State::Settled(phase, _) if phase != EvalHandlePhase::Pending => Some(phase),
+            _ => None,
+        };
+        // A cancelled pool may have workers that refused: those are tried again.
+        if let Some(phase) = settled
+            && phase != EvalHandlePhase::Cancelled
         {
             return Ok(EvalHandleCancelReceipt {
                 reference,
@@ -220,12 +225,19 @@ impl PoolHandles {
                 phase,
             });
         }
-        self.engine
+        let (_, refused) = self
+            .engine
             .cancel(owner, &reference.id)
             .map_err(|error| ExtensionFailure::new(error.to_string()))?;
+        if !refused.is_empty() {
+            return Err(ExtensionFailure::new(format!(
+                "The pool is cancelled, but: {}",
+                refused.join("; ")
+            )));
+        }
         Ok(EvalHandleCancelReceipt {
             reference,
-            cancelled: true,
+            cancelled: settled.is_none(),
             phase: EvalHandlePhase::Cancelled,
         })
     }

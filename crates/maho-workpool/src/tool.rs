@@ -319,14 +319,16 @@ fn dispatch(engine: &PoolEngine, caller: &Caller, params: &Value) -> Result<Valu
         "close" | "cancel" => {
             fields(params, &op, &["pool_id"], &[])?;
             let id = pool_id(params)?;
-            let record = if op == "close" {
-                engine.close(session, &id)?
+            let (record, refused) = if op == "close" {
+                (engine.close(session, &id)?, Vec::new())
             } else {
                 engine.cancel(session, &id)?
             };
-            Ok(
-                json!({"pool_id": id, "status": record.status.as_str(), "generation": record.generation}),
-            )
+            let mut answer = json!({"pool_id": id, "status": record.status.as_str(), "generation": record.generation});
+            if !refused.is_empty() {
+                answer["not_stopped"] = json!(refused);
+            }
+            Ok(answer)
         }
         _ => {
             fields(params, "inspect", &["pool_id"], &[])?;
