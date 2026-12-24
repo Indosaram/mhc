@@ -291,6 +291,18 @@ pub fn transcript_entries(entries: &[Value]) -> Vec<TranscriptEntry> {
         .collect()
 }
 
+/// The part of `entry` that [`transcript_entries`] and the facts lane read, its user or assistant
+/// text, as an entry that gives the same turn; `None` when it has none.
+pub(crate) fn conversation_entry(entry: &Value) -> Option<Value> {
+    let turn = transcript_entries(std::slice::from_ref(entry)).pop()?;
+    Some(serde_json::json!({
+        "type": "message",
+        "id": turn.source_message_id,
+        "timestamp": turn.captured_at,
+        "message": {"role": turn.kind, "content": turn.text},
+    }))
+}
+
 fn journal_path(store: &MemoryStore, session: &str) -> PathBuf {
     store.paths.reflection_sessions.join(format!(
         "{}.json",
@@ -1960,6 +1972,22 @@ mod tests {
             serde_json::json!({"type": "message", "id": "u1", "message": {"role": "user", "content": "Please always run the tests before committing."}}),
             serde_json::json!({"type": "message", "id": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "Understood, I will."}]}}),
         ]
+    }
+
+    #[test]
+    fn conversation_entries_give_the_same_transcript_without_tool_output() {
+        let mut history = entries();
+        history[0]["timestamp"] = "2026-01-01T00:00:00.000Z".into();
+        history.push(serde_json::json!({"type": "message", "id": "a2", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "one"}, {"type": "toolCall", "id": "c1", "name": "read", "arguments": {}}, {"type": "text", "text": "two"}
+        ]}}));
+        history.push(serde_json::json!({"type": "message", "id": "t1", "message": {"role": "toolResult", "content": [{"type": "text", "text": "tool output"}]}}));
+        history.push(
+            serde_json::json!({"type": "custom", "id": "n1", "customType": "note", "data": {}}),
+        );
+        let kept: Vec<Value> = history.iter().filter_map(conversation_entry).collect();
+        assert_eq!(transcript_entries(&kept), transcript_entries(&history));
+        assert_eq!(kept.len(), 3);
     }
 
     fn branches(store: &MemoryStore) -> String {

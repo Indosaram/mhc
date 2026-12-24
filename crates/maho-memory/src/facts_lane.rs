@@ -1066,12 +1066,30 @@ pub(crate) async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Se
     }
 }
 
+/// The entries an extraction reads, and how many the session's history held when they were read:
+/// the `end_snapshot_line` its watermark records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conversation {
+    pub entries: Vec<Value>,
+    pub history_len: usize,
+}
+
+impl From<Vec<Value>> for Conversation {
+    /// A whole history.
+    fn from(entries: Vec<Value>) -> Self {
+        Self {
+            history_len: entries.len(),
+            entries,
+        }
+    }
+}
+
 /// One extraction for `session` (§7.2-§7.4).
 pub async fn extract(
     store: &MemoryStore,
     config: &EngineConfig,
     session: &str,
-    entries: Vec<Value>,
+    conversation: impl Into<Conversation>,
     model: &dyn TextModel,
     trigger: &str,
     lock_wait: Duration,
@@ -1081,7 +1099,10 @@ pub async fn extract(
     // run on tokio's blocking pool, so the current-thread runtime keeps drawing the TUI while the
     // settle extraction works. The facts-runs lock is still taken first, held across the model
     // call, and released after the receipts; the writer lock is still taken only after the call.
-    let entry_count = entries.len();
+    let Conversation {
+        entries,
+        history_len: entry_count,
+    } = conversation.into();
     let prepared = {
         let (store, config, session) = (store.clone(), config.clone(), session.to_owned());
         off_runtime(move || prepare(&store, &config, &session, &entries, lock_wait)).await

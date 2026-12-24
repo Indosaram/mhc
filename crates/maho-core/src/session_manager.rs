@@ -725,36 +725,49 @@ pub(crate) fn load_entries_from_file_prepared(
     file_path: &str,
     prepare: &mut dyn FnMut(&mut Value),
 ) -> Vec<Value> {
+    let mut entries = Vec::new();
+    visit_entries_in_file(file_path, &mut |mut entry| {
+        prepare(&mut entry);
+        entries.push(entry);
+        std::ops::ControlFlow::Continue(())
+    });
+    entries
+}
+
+/// Visits the entries `load_entries_from_file` returns (header first, none when the file does not
+/// start with a session header), each parsed only for its own visit, until `visit` breaks.
+fn visit_entries_in_file(
+    file_path: &str,
+    visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
+) {
     let resolved = normalize_path(file_path, &PathInputOptions::default());
     let Ok(file) = std::fs::File::open(&resolved) else {
-        return Vec::new();
+        return;
     };
     let mut reader = BufReader::with_capacity(SESSION_READ_BUFFER_SIZE, file);
-    let mut entries = Vec::new();
+    let mut header_seen = false;
     let mut buffer: Vec<u8> = Vec::new();
     loop {
         buffer.clear();
         match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buffer);
-                if let Some(mut entry) =
-                    parse_session_entry_line(line.trim_end_matches(['\n', '\r']))
-                {
-                    prepare(&mut entry);
-                    entries.push(entry);
-                }
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = String::from_utf8_lossy(&buffer);
+        let Some(entry) = parse_session_entry_line(line.trim_end_matches(['\n', '\r'])) else {
+            continue;
+        };
+        if !header_seen {
+            if entry_type(&entry) != "session" || entry.get("id").and_then(Value::as_str).is_none()
+            {
+                return;
             }
-            Err(_) => break,
+            header_seen = true;
+        }
+        if visit(entry).is_break() {
+            return;
         }
     }
-    let Some(header) = entries.first() else {
-        return entries;
-    };
-    if entry_type(header) != "session" || header.get("id").and_then(Value::as_str).is_none() {
-        return Vec::new();
-    }
-    entries
 }
 
 enum HeaderProbe {
@@ -1904,6 +1917,7 @@ impl SessionManager {
                 self.rewrite_file();
             }
             self.build_index();
+            self.pack_superseded_entries();
             self.flushed = true;
         } else {
             // A caller-chosen id (or the id the file name carries) is already held in the caller's own
@@ -1919,6 +1933,39 @@ impl SessionManager {
             }
         }
         Ok(())
+    }
+
+    /// Packs (`pack_entry`) the loaded entries before the kept window of the latest compaction on
+    /// the current branch. No context reads them again while the leaf stays after that window, but
+    /// the branch, tree, export and state-restoring readers do, so they are packed, not dropped.
+    // PERF-DIVERGENCE(senpi session-manager.ts): upstream keeps every loaded entry as an object;
+    // here the entries a compaction superseded are held as JSON text until they are read. Same
+    // values.
+    fn pack_superseded_entries(&mut self) {
+        let context = context_entry_refs(self.resident_path_refs(self.leaf_id.as_deref()));
+        let [compaction, first_kept, ..] = context[..] else {
+            return;
+        };
+        if entry_type(compaction) != "compaction" {
+            return;
+        }
+        let Some(kept_from) = first_kept
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| self.by_id.get(id).copied())
+        else {
+            return;
+        };
+        for entry in &mut self.file_entries[..kept_from] {
+            crate::session_resident_store::pack_entry(entry);
+        }
+    }
+
+    /// Undoes `pack_superseded_entries` before the leaf moves to where packed entries may be context.
+    fn unpack_entries(&mut self) {
+        self.file_entries
+            .iter_mut()
+            .for_each(crate::session_resident_store::unpack_entry);
     }
 
     pub fn new_session(&mut self, options: Option<NewSessionOptions>) -> Option<String> {
@@ -2022,7 +2069,8 @@ impl SessionManager {
             self.settled_cache = crate::session_settled::NOT_SETTLED;
             self.usage_totals = UsageTotals::default();
         }
-        let entries = self.file_entries.clone();
+        // Nothing below reads the mirror, so it is lent to the loop instead of cloned.
+        let entries = std::mem::take(&mut self.file_entries);
         let mut full_entry_count = 0;
         for (order, entry) in entries.iter().enumerate() {
             if entry_type(entry) == "session" {
@@ -2035,8 +2083,9 @@ impl SessionManager {
             self.by_id.insert(id.clone(), order);
             self.leaf_id = Some(id.clone());
             if !self.mirror_trimmed {
-                self.accumulate_usage(entry);
-                self.note_session_flags(entry);
+                let entry = crate::session_resident_store::unpacked_entry(entry);
+                self.accumulate_usage(&entry);
+                self.note_session_flags(&entry);
             }
             if entry_type(entry) == "session_info" {
                 // A name of 1 KiB or more is a resident-store token at this point; caching the token
@@ -2074,6 +2123,7 @@ impl SessionManager {
                 }
             }
         }
+        self.file_entries = entries;
         // A trimmed mirror cannot replace the full-history count.
         if !self.mirror_trimmed {
             self.full_entry_count = full_entry_count;
@@ -3586,13 +3636,41 @@ impl SessionManager {
     }
 
     fn load_full_history_entries(&self) -> Vec<Value> {
+        let mut entries = Vec::new();
+        self.visit_full_history(&mut |entry| {
+            entries.push(entry);
+            std::ops::ControlFlow::Continue(())
+        });
+        entries
+    }
+
+    /// Visits the whole persisted history (header included) until `visit` breaks, holding one entry
+    /// at a time.
+    fn visit_full_history(&self, visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>) {
         match &self.session_file {
-            Some(session_file) => load_entries_from_file(session_file)
-                .into_iter()
-                .map(|entry| self.call_keys.strip(entry))
-                .collect(),
-            None => self.file_entries.clone(),
+            Some(session_file) => visit_entries_in_file(session_file, &mut |entry| {
+                visit(self.call_keys.strip(entry))
+            }),
+            None => {
+                let _ = self
+                    .file_entries
+                    .iter()
+                    .try_for_each(|entry| visit(entry.clone()));
+            }
         }
+    }
+
+    /// The first entry of the persisted history whose `id` is `id`, without holding the others.
+    fn find_in_full_history(&self, id: &Value) -> Option<Value> {
+        let mut found = None;
+        self.visit_full_history(&mut |entry| {
+            if entry.get("id") == Some(id) {
+                found = Some(entry);
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        found
     }
 
     /// Materializes an entry for a write, recovering from the JSONL when the store no longer holds a
@@ -3633,22 +3711,18 @@ impl SessionManager {
             }),
         );
         // The resident store is a bounded cache; the JSONL stays authoritative for an evicted blob.
-        if missing.get() && self.session_file.is_some() {
-            let id = entry.get("id");
-            if let Some(persisted) = self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| id.is_some() && candidate.get("id") == id)
-            {
-                return persisted;
-            }
+        if missing.get()
+            && self.session_file.is_some()
+            && let Some(persisted) = entry.get("id").and_then(|id| self.find_in_full_history(id))
+        {
+            return persisted;
         }
         materialized
     }
 
     /// The resident mirror's entries, materialized; after a compaction trim this is the bounded
     /// post-compaction view rather than the full history.
-    /// Materialized once per mutation and shared; readers borrow the same `Arc`.
+    /// Materialized once per mutation and shared by `get_tree` calls, which borrow the same `Arc`.
     fn compact_entries(&self) -> Arc<Vec<Value>> {
         let mut cache = self
             .entries_cache
@@ -3751,11 +3825,12 @@ impl SessionManager {
     /// (`type`, `customType`, `id`, `message.role`).
     pub fn for_each_entry(&self, keep: &dyn Fn(&Value) -> bool, visit: &mut dyn FnMut(Value)) {
         if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+            self.visit_full_history(&mut |entry| {
                 if entry_type(&entry) != "session" && keep(&entry) {
                     visit(self.resident_store.materialize(&entry));
                 }
-            }
+                std::ops::ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
@@ -3774,11 +3849,15 @@ impl SessionManager {
         visit: &mut dyn FnMut(Value) -> std::ops::ControlFlow<()>,
     ) {
         if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries().iter().rev() {
-                if entry_type(entry) != "session"
-                    && keep(entry)
-                    && visit(self.resident_store.materialize(entry)).is_break()
-                {
+            let mut kept = Vec::new();
+            self.visit_full_history(&mut |entry| {
+                if entry_type(&entry) != "session" && keep(&entry) {
+                    kept.push(entry);
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            while let Some(entry) = kept.pop() {
+                if visit(self.resident_store.materialize(&entry)).is_break() {
                     return;
                 }
             }
@@ -3813,24 +3892,46 @@ impl SessionManager {
                 .map(|entry| self.resident_store.materialize(&entry))
                 .collect();
         }
-        self.compact_entries().as_ref().clone()
+        // PERF-DIVERGENCE(senpi session-manager.ts): upstream copies a list of shared entry objects;
+        // the port filled the shared materialized view and cloned it, leaving a second full history
+        // resident until the next append. The caller gets the only copy.
+        self.materialize_refs(
+            self.file_entries
+                .iter()
+                .filter(|entry| entry_type(entry) != "session"),
+        )
     }
 
     /// Visits the same entries as `entries()`, in the same order, without materializing them:
     /// resident entries keep their spilled-string tokens. For readers that never look at large
     /// string content (types, roles, usage), so a footer refresh does not rehydrate the history.
     pub fn visit_history_unmaterialized(&self, visit: &mut dyn FnMut(&Value)) {
+        self.visit_history_fields(None, visit);
+    }
+
+    /// `visit_history_unmaterialized` for a visitor that reads only short scalar fields (`type`,
+    /// `customType`, `message.role`, ...) and the message fields named in `fields`: any other object
+    /// or array may still be a packed token, so old entries are not parsed again for it. `None`
+    /// restores every field.
+    pub fn visit_history_fields(&self, fields: Option<&[&str]>, visit: &mut dyn FnMut(&Value)) {
         if self.mirror_trimmed && self.session_file.is_some() {
-            for entry in self.load_full_history_entries() {
+            self.visit_full_history(&mut |entry| {
                 if entry_type(&entry) != "session" {
                     visit(&entry);
                 }
-            }
+                std::ops::ControlFlow::Continue(())
+            });
             return;
         }
         for entry in &self.file_entries {
             if entry_type(entry) != "session" {
-                visit(entry);
+                let entry = match fields {
+                    Some(fields) => {
+                        crate::session_resident_store::with_unpacked_fields(entry, fields)
+                    }
+                    None => crate::session_resident_store::unpacked_entry(entry),
+                };
+                visit(&entry);
             }
         }
     }
@@ -3839,7 +3940,7 @@ impl SessionManager {
     /// entries (`type` and `customType` are short fields), so the history is not copied.
     pub fn has_custom_entry(&self, custom_type: &str) -> bool {
         let mut found = false;
-        self.visit_history_unmaterialized(&mut |entry| {
+        self.visit_history_fields(Some(&[]), &mut |entry| {
             found = found
                 || (entry_type(entry) == "custom"
                     && entry.get("customType").and_then(Value::as_str) == Some(custom_type));
@@ -3892,9 +3993,7 @@ impl SessionManager {
         }
         if self.mirror_trimmed && self.session_file.is_some() {
             return self
-                .load_full_history_entries()
-                .into_iter()
-                .find(|candidate| candidate.get("id").and_then(Value::as_str) == Some(id))
+                .find_in_full_history(&Value::from(id))
                 .map(|persisted| self.resident_store.materialize(&persisted));
         }
         None
@@ -3912,7 +4011,7 @@ impl SessionManager {
                 entry_type(entry) != "session"
                     && entry.get("parentId").and_then(Value::as_str) == Some(parent_id)
             })
-            .cloned()
+            .map(|entry| crate::session_resident_store::unpacked_entry(entry).into_owned())
             .collect()
     }
 
@@ -4104,7 +4203,7 @@ impl SessionManager {
             return false;
         };
         for entry in self.resident_ancestors(self.file_entries.get(order)) {
-            if stop(entry) {
+            if stop(&crate::session_resident_store::unpacked_entry(entry)) {
                 break;
             }
         }
@@ -4201,10 +4300,12 @@ impl SessionManager {
         };
         let mut tail = Vec::new();
         for entry in self.resident_ancestors(self.file_entries.get(order)) {
-            if !keep(entry) {
+            // Callers read block fields in `keep` too, so it never sees the packed form.
+            let entry = crate::session_resident_store::unpacked_entry(entry);
+            if !keep(&entry) {
                 continue;
             }
-            let materialized = self.materialize_entry(entry);
+            let materialized = self.materialize_entry(&entry);
             let done = satisfied(&materialized);
             tail.push(materialized);
             if done {
@@ -4288,7 +4389,7 @@ impl SessionManager {
         {
             return build_session_path(&self.entries(), leaf_id);
         }
-        build_session_path(&self.compact_entries(), leaf_id)
+        self.materialize_refs(self.resident_path_refs(leaf_id))
     }
 
     /// senpi `getFullBranch(leafId)`: the root-to-`leaf_id` path over the whole persisted history,
@@ -4427,13 +4528,13 @@ impl SessionManager {
         };
         if self.mirror_trimmed && self.session_file.is_some() {
             let full = self.load_full_history_entries();
-            for entry in build_session_path(&full, Some(leaf_id)) {
-                visit(&entry);
+            for entry in session_path_refs(&full, Some(leaf_id)) {
+                visit(entry);
             }
             return;
         }
         for entry in self.resident_path_refs(Some(leaf_id)) {
-            visit(entry);
+            visit(&crate::session_resident_store::unpacked_entry(entry));
         }
     }
 
@@ -4558,6 +4659,7 @@ impl SessionManager {
         if !self.by_id.contains_key(id) {
             return Err(format!("Entry {id} not found"));
         }
+        self.unpack_entries();
         self.leaf_id = Some(id.to_owned());
         self.journal_leaf();
         Ok(())
@@ -4585,6 +4687,7 @@ impl SessionManager {
             return Err(format!("Entry {id} not found"));
         }
         let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".to_owned());
+        self.unpack_entries();
         self.leaf_id = branch_from_id.map(str::to_owned);
         Ok(self.append_branch_summary(&from_id, summary, details, usage, from_hook))
     }
@@ -7932,6 +8035,122 @@ mod tests {
             .expect("reload trimmed history");
         assert_eq!(manager.leaf_id(), Some(first_id.as_str()));
         assert_eq!(manager.file_entries.len(), 7);
+    }
+
+    #[test]
+    fn whole_history_reads_leave_no_second_copy_resident() {
+        let mut manager = SessionManager::in_memory("/tmp", None, None);
+        manager.append_message(json!({ "role": "user", "content": "a", "timestamp": 1 }));
+        assert_eq!(manager.entries(), manager.branch(None));
+        assert_eq!(manager.current_branch().len(), 1);
+        assert!(manager.entries_cache.0.lock().expect("cache").is_none());
+    }
+
+    #[test]
+    fn a_reopened_compacted_session_packs_old_entries_and_reads_them_unchanged() {
+        let is_packed =
+            |entry: &Value| crate::session_resident_store::unpacked_entry(entry).as_ref() != entry;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().to_string_lossy().into_owned();
+        let mut manager = SessionManager::create(&dir, Some(&dir), None);
+        manager.append_message(json!({ "role": "user", "content": "old", "timestamp": 1 }));
+        let call = manager.append_message(json!({
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "t".repeat(4 * 1024) },
+                { "type": "toolCall", "id": "c1", "name": "todo", "arguments": { "z": 1, "a": 0.1 } }
+            ],
+            "provider": "p",
+            "model": "m",
+            "usage": { "input": 3, "output": 2, "cost": { "total": 0.3 } }
+        }));
+        let call_id = call["id"].as_str().expect("call id").to_owned();
+        manager.append_message(json!({
+            "role": "toolResult", "toolCallId": "c1", "toolName": "todo",
+            "content": [{ "type": "text", "text": "ok" }], "details": { "phases": [] }
+        }));
+        manager.append_custom("note", Some(json!({ "n": 1 })));
+        // An abandoned branch stays readable too.
+        manager.set_leaf(Some(&call_id)).expect("leaf");
+        manager.append_message(json!({ "role": "user", "content": "retry", "timestamp": 2 }));
+        let kept =
+            manager.append_message(json!({ "role": "user", "content": "kept", "timestamp": 3 }));
+        manager.append_message(json!({
+            "role": "assistant", "content": [{ "type": "text", "text": "reply" }],
+            "provider": "p", "model": "m"
+        }));
+        manager.append_compaction(
+            "digest",
+            kept["id"].as_str().expect("kept id"),
+            10,
+            None,
+            None,
+            None,
+        );
+        let path = manager.session_file().expect("session file").to_owned();
+        drop(manager);
+
+        let bytes = std::fs::read(&path).expect("session bytes");
+        let mut reopened = SessionManager::open(&path, Some(&dir), None, None).expect("open");
+        let packed: Vec<&str> = reopened
+            .file_entries
+            .iter()
+            .filter(|entry| is_packed(entry))
+            .map(|entry| entry["message"]["role"].as_str().unwrap_or("custom"))
+            .collect();
+        assert_eq!(packed, ["assistant", "toolResult", "custom"]);
+
+        let history: Vec<Value> = load_entries_from_file(&path)
+            .into_iter()
+            .map(|entry| reopened.call_keys.strip(entry))
+            .filter(|entry| entry_type(entry) != "session")
+            .collect();
+        assert_eq!(reopened.entries(), history);
+        assert_eq!(
+            reopened.current_branch(),
+            build_session_path(&history, reopened.leaf_id())
+        );
+        assert_eq!(reopened.entry(&call_id).as_ref(), Some(&history[1]));
+        assert_eq!(reopened.usage_totals().input, 3);
+        assert_eq!(
+            reopened.find_latest_custom_data("note", &mut |data: &Value| Some(data.clone())),
+            Some(json!({ "n": 1 }))
+        );
+        // Readers of the resident form see the blocks, not the packed text.
+        let has_call = |entry: &Value| entry["message"]["content"][1]["name"] == "todo";
+        let (mut in_history, mut in_branch) = (0, 0);
+        reopened
+            .visit_history_unmaterialized(&mut |entry| in_history += usize::from(has_call(entry)));
+        reopened
+            .visit_branch_unmaterialized(&mut |entry| in_branch += usize::from(has_call(entry)));
+        assert_eq!((in_history, in_branch), (1, 1));
+        // A visitor that names its fields gets those, and leaves the rest packed.
+        let mut calls = Vec::new();
+        reopened.visit_history_fields(Some(&["usage"]), &mut |entry| {
+            if entry["id"] == history[1]["id"] {
+                calls.push(entry["message"].clone());
+            }
+        });
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["usage"], history[1]["message"]["usage"]);
+        assert_eq!(calls[0]["model"], "m");
+        assert!(calls[0]["content"].is_string());
+        assert!(reopened.has_custom_entry("note"));
+        assert_eq!(
+            reopened.current_branch_tail_where(&has_call, &mut |_| true),
+            vec![history[1].clone()]
+        );
+
+        reopened.rewrite_file();
+        assert_eq!(std::fs::read(&path).expect("rewritten bytes"), bytes);
+
+        // Moving the leaf back into the packed range puts those entries in context again.
+        reopened.set_leaf(Some(&call_id)).expect("old leaf");
+        assert!(!reopened.file_entries.iter().any(is_packed));
+        assert_eq!(
+            reopened.current_context().messages,
+            [history[0]["message"].clone(), history[1]["message"].clone()]
+        );
     }
 
     #[test]
