@@ -122,10 +122,10 @@ fn snapshot_and_patched_trees() {
     let dir = repo();
     let repo = Git::new(dir.path());
     let scratch = tempfile::tempdir().expect("scratch");
-    let base = repo.snapshot_tree(scratch.path()).expect("snapshot");
+    let base = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
     std::fs::write(dir.path().join("a.rs"), "changed\n").expect("write");
     std::fs::write(dir.path().join("untracked.txt"), "u\n").expect("write");
-    let after = repo.snapshot_tree(scratch.path()).expect("snapshot");
+    let after = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
     assert_ne!(base, after);
     // The real index is untouched.
     assert!(repo.changed_files(true).expect("cached").is_empty());
@@ -134,4 +134,57 @@ fn snapshot_and_patched_trees() {
         .patched_tree(&base, &patch, scratch.path())
         .expect("patched");
     assert_eq!(patched, after);
+}
+
+#[test]
+fn a_snapshot_leaves_out_the_given_paths_literally() {
+    let dir = repo();
+    let repo = Git::new(dir.path());
+    let scratch = tempfile::tempdir().expect("scratch");
+    std::fs::write(dir.path().join(".gitignore"), "ignored/\n").expect("write");
+    let base = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
+    for name in ["l[i]nk", "ignored", "sub"] {
+        std::fs::create_dir_all(dir.path().join(name)).expect("mkdir");
+        std::fs::write(dir.path().join(name).join("f.txt"), "f\n").expect("write");
+    }
+    std::fs::write(dir.path().join("link"), "a file\n").expect("write");
+    let leave_out = ["l[i]nk", "ignored"].map(str::to_owned);
+    let after = repo
+        .snapshot_tree(scratch.path(), &leave_out)
+        .expect("snapshot");
+    let names = repo
+        .text(&["diff", "--name-only", &base, &after])
+        .expect("diff");
+    assert_eq!(names, "link\nsub/f.txt\n");
+}
+
+#[test]
+fn a_snapshot_accepts_paths_to_leave_out_inside_a_submodule() {
+    let dir = repo();
+    let dep = dir.path().join("dep");
+    std::fs::create_dir_all(dep.join("link")).expect("mkdir");
+    std::fs::write(dep.join("link/f.txt"), "f\n").expect("write");
+    git(&dep, &["init", "-q"]);
+    let repo = Git::new(dir.path());
+    Git::new(&dep)
+        .run_committing(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-m",
+            "dep",
+        ])
+        .expect("commit");
+    git(dir.path(), &["add", "dep"]);
+    git(dir.path(), &["commit", "-q", "-m", "submodule"]);
+    let scratch = tempfile::tempdir().expect("scratch");
+    let base = repo.snapshot_tree(scratch.path(), &[]).expect("snapshot");
+    std::fs::create_dir(dir.path().join("link")).expect("mkdir");
+    std::fs::write(dir.path().join("link/f.txt"), "f\n").expect("write");
+    let leave_out = ["dep/link", "link"].map(str::to_owned);
+    let after = repo
+        .snapshot_tree(scratch.path(), &leave_out)
+        .expect("snapshot");
+    assert_eq!(base, after);
 }

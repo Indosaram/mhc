@@ -6,7 +6,7 @@
 //! unavailable, as upstream `ensureIsolation` walks its candidates.
 use crate::iso::{self, IsoError};
 use crate::settings::BackendChoice;
-use crate::tree;
+use crate::tree::{self, Roots};
 use maho_git::{ApplyOptions, Git};
 use std::path::Path;
 
@@ -201,8 +201,12 @@ pub fn start(kind: BackendKind, root: &Path, merged: &Path) -> Result<(), String
                 );
             }
             let target = merged.to_string_lossy().into_owned();
+            // Forced twice: an interrupted cleanup leaves the path registered, an interrupted
+            // `worktree add` leaves it registered and locked. Nothing is at the path any more.
             source
-                .run(&["worktree", "add", "--detach", &target, "HEAD"])
+                .run(&[
+                    "worktree", "add", "--force", "--force", "--detach", &target, "HEAD",
+                ])
                 .map_err(|e| e.to_string())?;
             seed_dirty_state(root, merged)
         }
@@ -222,7 +226,7 @@ fn seed_dirty_state(root: &Path, merged: &Path) -> Result<(), String> {
     let source = Git::new(root);
     let target = Git::new(merged);
     let staged = source
-        .run(&["diff", "--binary", "--no-color", "--cached"])
+        .diff_patch(&["--cached"])
         .map_err(|e| e.to_string())?;
     if !staged.is_empty() {
         target
@@ -235,16 +239,18 @@ fn seed_dirty_state(root: &Path, merged: &Path) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
     }
-    let unstaged = source
-        .run(&["diff", "--binary", "--no-color"])
-        .map_err(|e| e.to_string())?;
+    let unstaged = source.diff_patch(&[]).map_err(|e| e.to_string())?;
     if !unstaged.is_empty() {
         target
             .apply(&unstaged, ApplyOptions::default())
             .map_err(|e| e.to_string())?;
     }
+    let roots = Roots {
+        from: root,
+        to: merged,
+    };
     for rel in source.untracked().map_err(|e| e.to_string())? {
-        tree::copy_path(&root.join(&rel), &merged.join(&rel))
+        tree::copy_path(&root.join(&rel), &merged.join(&rel), roots)
             .map_err(|e| format!("copy {rel}: {e}"))?;
     }
     Ok(())
@@ -256,12 +262,9 @@ pub fn stop(kind: BackendKind, root: &Path, merged: &Path) {
     if let BackendKind::Cow(cow) = kind {
         let _ = iso::backend(cow).stop(merged);
     }
-    if kind == BackendKind::Worktree {
-        let target = merged.to_string_lossy().into_owned();
-        let _ = Git::new(root).run(&["worktree", "remove", "--force", &target]);
-    }
-    let _ = tree::remove_existing(merged);
-    if kind == BackendKind::Worktree {
+    // Never `git worktree remove`: Git for Windows deletes the files that a junction leads to.
+    let removed = tree::remove_existing(merged).is_ok();
+    if removed && kind == BackendKind::Worktree {
         let _ = Git::new(root).run(&["worktree", "prune"]);
     }
 }

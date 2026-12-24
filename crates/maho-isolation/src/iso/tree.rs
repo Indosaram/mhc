@@ -10,6 +10,7 @@ use std::{
 };
 
 use crate::iso::{IsoError, IsoResult};
+use crate::tree::Roots;
 
 /// Resolves `path` against the current directory, checks that it is a
 /// directory, and canonicalizes it when possible. `what` names the source in
@@ -53,46 +54,15 @@ pub fn prepare_destination(
     })
 }
 
-/// Removes the directory tree, file, or symlink at `path`; a missing path is
-/// not an error.
-pub fn remove_existing(path: &Path) -> io::Result<()> {
-    let result = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(err) => Err(err),
-    };
-    match result {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-/// Recreates the symlink `src` at `dst` with the same target. `file_type` is
-/// `src`'s own (unfollowed) type; Windows needs it to pick a directory or
-/// file link.
-pub fn copy_symlink(src: &Path, dst: &Path, file_type: FileType) -> IsoResult<()> {
-    let target = fs::read_link(src)
-        .map_err(|err| IsoError::other(format!("read_link {}: {err}", src.display())))?;
-    #[cfg(unix)]
-    let res = {
-        let _ = file_type;
-        std::os::unix::fs::symlink(target, dst)
-    };
-    #[cfg(windows)]
-    let res = if std::os::windows::fs::FileTypeExt::is_symlink_dir(&file_type) {
-        std::os::windows::fs::symlink_dir(target, dst)
-    } else {
-        std::os::windows::fs::symlink_file(target, dst)
-    };
-    #[cfg(not(any(unix, windows)))]
-    let res: io::Result<()> = {
-        let _ = (target, file_type);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "symlink copy unsupported on this platform",
-        ))
-    };
-    res.map_err(|err| IsoError::other(format!("symlink {}: {err}", dst.display())))
+/// [`crate::tree::copy_symlink`] with this module's error type.
+pub fn copy_symlink(
+    src: &Path,
+    dst: &Path,
+    file_type: FileType,
+    roots: Roots<'_>,
+) -> IsoResult<()> {
+    crate::tree::copy_symlink(src, dst, file_type, roots)
+        .map_err(|err| IsoError::other(format!("symlink {}: {err}", dst.display())))
 }
 
 /// Per-entry actions of [`copy_dir_contents`].

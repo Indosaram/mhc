@@ -134,6 +134,61 @@ async fn worktree_mirrors_live_state_and_patch_applies_back() {
     assert_eq!(patches.len(), 1);
 }
 
+/// Settings that change what a plain `git diff` prints neither lose the parent's changes on the way
+/// in nor the child's on the way back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_users_diff_settings_do_not_reach_the_patches() {
+    for (key, value) in [
+        ("diff.noprefix", "true"),
+        ("diff.context", "0"),
+        ("diff.external", "echo"),
+        ("diff.conv.textconv", "git hash-object"),
+        ("diff.submodule", "log"),
+    ] {
+        let repo = repo();
+        let wt = tempfile::tempdir().expect("wt");
+        // A submodule entry without a checkout, moved to another commit in the index.
+        let point_submodule_at_head = || {
+            let entry = format!("160000,{},dep", git(repo.path(), &["rev-parse", "HEAD"]));
+            git(
+                repo.path(),
+                &["update-index", "--add", "--cacheinfo", &entry],
+            );
+        };
+        std::fs::create_dir(repo.path().join("dep")).expect("mkdir");
+        point_submodule_at_head();
+        git(repo.path(), &["commit", "-q", "-m", "submodule"]);
+        point_submodule_at_head();
+        std::fs::write(repo.path().join("a.txt"), "one\ntwo\nstaged\n").expect("write");
+        git(repo.path(), &["add", "a.txt"]);
+        std::fs::write(repo.path().join("sub/b.txt"), "b\nunstaged\n").expect("write");
+        let info = repo.path().join(".git/info");
+        std::fs::create_dir_all(&info).expect("mkdir");
+        std::fs::write(info.join("attributes"), "*.txt diff=conv\n").expect("write");
+        git(repo.path(), &["config", key, value]);
+
+        let iso = backend(wt.path(), IsolationSettings::default());
+        let ws = iso
+            .prepare("Config", repo.path())
+            .await
+            .unwrap_or_else(|error| panic!("{key}: {error}"));
+        let read = |path: std::path::PathBuf| std::fs::read_to_string(path).expect("read");
+        assert_eq!(read(ws.cwd.join("a.txt")), "one\ntwo\nstaged\n", "{key}");
+        assert_eq!(read(ws.cwd.join("sub/b.txt")), "b\nunstaged\n", "{key}");
+        let index = ["ls-files", "--stage"];
+        assert_eq!(git(&ws.cwd, &index), git(repo.path(), &index), "{key}");
+
+        std::fs::write(ws.cwd.join("a.txt"), "one\nchild\nstaged\n").expect("write");
+        let note = iso.finish(&ws, true).await.expect("finish").expect("note");
+        assert!(note.contains("applied 1 changed file "), "{key}: {note}");
+        assert_eq!(
+            read(repo.path().join("a.txt")),
+            "one\nchild\nstaged\n",
+            "{key}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failure_keeps_a_patch_and_no_changes_is_reported() {
     let repo = repo();
