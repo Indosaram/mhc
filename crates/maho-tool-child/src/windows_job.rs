@@ -109,6 +109,17 @@ impl WindowsJob {
         )
     }
 
+    /// [`create`](Self::create) with the running process `pid` in the job. A refused process, for example one that
+    /// already exited, leaves no job behind.
+    pub fn holding(kernel: Arc<dyn Kernel32Job>, pid: u32) -> Result<WindowsJob, WindowsJobError> {
+        let job = Self::create(kernel)?;
+        if let Err(error) = job.assign(pid) {
+            job.close();
+            return Err(error);
+        }
+        Ok(job)
+    }
+
     /// A job that holds only the processes assigned to it: whatever they start is outside without asking.
     pub fn create_without_children(
         kernel: Arc<dyn Kernel32Job>,
@@ -539,6 +550,21 @@ mod tests {
         let result = WindowsJob::create(kernel.clone()).unwrap().assign(42);
         assert_eq!(result.unwrap_err().step, "IsProcessInJob");
         assert_eq!(kernel.calls().last().unwrap(), "Close:1042");
+    }
+
+    #[test]
+    fn a_job_for_a_running_process_holds_it_or_is_closed_again() {
+        let kernel = Recorded::new();
+        WindowsJob::holding(kernel.clone(), 42).unwrap();
+        assert_eq!(kernel.calls().last().unwrap(), "Close:1042");
+
+        let refusing = with(|k| k.in_job = Some(0));
+        let error = WindowsJob::holding(refusing.clone(), 42).err().unwrap();
+        assert_eq!(error.step, "IsProcessInJob");
+        assert_eq!(
+            refusing.calls().last().unwrap().as_str(),
+            format!("Close:{JOB}")
+        );
     }
 
     #[test]

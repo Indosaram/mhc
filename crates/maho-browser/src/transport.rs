@@ -98,14 +98,7 @@ impl Drop for BrowserProcess {
 #[cfg(windows)]
 fn browser_job(pid: u32) -> Option<maho_tool_child::windows_job::WindowsJob> {
     use maho_tool_child::windows_job::{WindowsJob, load_kernel32_job};
-    let assigned = WindowsJob::create(load_kernel32_job()?).and_then(|job| match job.assign(pid) {
-        Ok(()) => Ok(job),
-        Err(error) => {
-            job.close();
-            Err(error)
-        }
-    });
-    assigned
+    WindowsJob::holding(load_kernel32_job()?, pid)
         .inspect_err(|error| {
             maho_ext_api::diagnostic(&format!(
                 "browser: process {pid} runs without a job object: {error}"
