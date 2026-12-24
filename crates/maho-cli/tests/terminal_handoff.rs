@@ -24,6 +24,12 @@ read -r _
 fg
 printf '\nENDED %s;\n' "$?"
 "#;
+/// The bash 3.2 that is `/bin/sh` on macOS does not notice a stopped job when it runs a script.
+const JOB_CONTROL_SH: &str = if cfg!(target_os = "macos") {
+    "/bin/dash"
+} else {
+    "/bin/sh"
+};
 
 /// `program` in `home`, with nothing of the user's environment but `PATH`.
 fn isolated(program: &str, home: &Path) -> CommandBuilder {
@@ -52,7 +58,7 @@ struct Session {
 
 impl Session {
     fn start(home: &Path, editor: &str) -> Self {
-        let mut command = isolated("/bin/sh", home);
+        let mut command = isolated(JOB_CONTROL_SH, home);
         command.env("VISUAL", editor);
         command.args(["-c", JOB_SHELL, "sh", env!("CARGO_BIN_EXE_mhc")]);
         command.args(["--offline", "--no-session", "--no-approve"]);
