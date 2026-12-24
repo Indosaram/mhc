@@ -9,11 +9,17 @@ use std::time::Duration;
 
 use crate::connection::serve_connection;
 use crate::engine::Engine;
+use crate::termination::Termination;
 
 /// # Errors
 /// The endpoint cannot be created or accepting a client failed.
-pub async fn run_serve(engine: Arc<Engine>, endpoint: &str, idle: Duration) -> io::Result<()> {
-    let served = listen(&engine, endpoint, idle).await;
+pub async fn run_serve(
+    engine: Arc<Engine>,
+    endpoint: &str,
+    idle: Duration,
+    mut termination: Termination,
+) -> io::Result<()> {
+    let served = listen(&engine, endpoint, idle, &mut termination).await;
     engine.shutdown().await;
     served
 }
@@ -28,17 +34,30 @@ fn client_failed(error: &io::Error) {
 }
 
 #[cfg(unix)]
-async fn listen(engine: &Arc<Engine>, endpoint: &str, idle: Duration) -> io::Result<()> {
+async fn listen(
+    engine: &Arc<Engine>,
+    endpoint: &str,
+    idle: Duration,
+    termination: &mut Termination,
+) -> io::Result<()> {
     let listener = tokio::net::UnixListener::bind(endpoint)?;
     listening(endpoint);
     let served = async {
-        while let Ok(accepted) = tokio::time::timeout(idle, listener.accept()).await {
+        loop {
+            let accepted = tokio::select! {
+                accepted = tokio::time::timeout(idle, listener.accept()) => accepted,
+                () = termination.requested() => return Ok(()),
+            };
+            let Ok(accepted) = accepted else {
+                return Ok(());
+            };
             let (reader, writer) = accepted?.0.into_split();
-            if let Err(error) = serve_connection(Arc::clone(engine), reader, writer).await {
+            let served =
+                serve_connection(Arc::clone(engine), reader, writer, termination.clone()).await;
+            if let Err(error) = served {
                 client_failed(&error);
             }
         }
-        Ok(())
     }
     .await;
     let removed = std::fs::remove_file(endpoint);
@@ -46,26 +65,44 @@ async fn listen(engine: &Arc<Engine>, endpoint: &str, idle: Duration) -> io::Res
 }
 
 #[cfg(windows)]
-async fn listen(engine: &Arc<Engine>, endpoint: &str, idle: Duration) -> io::Result<()> {
+async fn listen(
+    engine: &Arc<Engine>,
+    endpoint: &str,
+    idle: Duration,
+    termination: &mut Termination,
+) -> io::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
         .create(endpoint)?;
     listening(endpoint);
-    while let Ok(connected) = tokio::time::timeout(idle, server.connect()).await {
+    loop {
+        let connected = tokio::select! {
+            connected = tokio::time::timeout(idle, server.connect()) => connected,
+            () = termination.requested() => return Ok(()),
+        };
+        let Ok(connected) = connected else {
+            return Ok(());
+        };
         connected?;
         let client = std::mem::replace(&mut server, ServerOptions::new().create(endpoint)?);
         let (reader, writer) = tokio::io::split(client);
-        if let Err(error) = serve_connection(Arc::clone(engine), reader, writer).await {
+        let served =
+            serve_connection(Arc::clone(engine), reader, writer, termination.clone()).await;
+        if let Err(error) = served {
             client_failed(&error);
         }
     }
-    Ok(())
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn listen(_engine: &Arc<Engine>, endpoint: &str, _idle: Duration) -> io::Result<()> {
+async fn listen(
+    _engine: &Arc<Engine>,
+    endpoint: &str,
+    _idle: Duration,
+    _termination: &mut Termination,
+) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         format!("--serve {endpoint}: local sockets are unsupported on this platform"),
