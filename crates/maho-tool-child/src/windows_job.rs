@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+pub const JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000;
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 pub const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 pub const JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS: i32 = 3;
@@ -77,9 +78,8 @@ impl WindowsJobError {
     }
 }
 
-pub fn extended_limit_information() -> Vec<u8> {
+pub fn extended_limit_information(flags: u32) -> Vec<u8> {
     let mut info = vec![0u8; EXTENDED_LIMIT_INFORMATION_BYTES];
-    let flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     info[LIMIT_FLAGS_OFFSET..LIMIT_FLAGS_OFFSET + 4].copy_from_slice(&flags.to_le_bytes());
     info
 }
@@ -99,7 +99,28 @@ impl WindowsJob {
         }
     }
 
+    /// A job that also holds what its members start, unless a launch asks to leave it.
     pub fn create(kernel: Arc<dyn Kernel32Job>) -> Result<WindowsJob, WindowsJobError> {
+        Self::create_with(
+            kernel,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        )
+    }
+
+    /// A job that holds only the processes assigned to it: whatever they start is outside without asking.
+    pub fn create_without_children(
+        kernel: Arc<dyn Kernel32Job>,
+    ) -> Result<WindowsJob, WindowsJobError> {
+        Self::create_with(
+            kernel,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        )
+    }
+
+    fn create_with(
+        kernel: Arc<dyn Kernel32Job>,
+        flags: u32,
+    ) -> Result<WindowsJob, WindowsJobError> {
         let handle = kernel.create_job_object_w();
         if handle == 0 {
             return Err(WindowsJobError::new(
@@ -107,7 +128,7 @@ impl WindowsJob {
                 kernel.get_last_error(),
             ));
         }
-        let info = extended_limit_information();
+        let info = extended_limit_information(flags);
         if kernel.set_information_job_object(
             handle,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
@@ -390,6 +411,17 @@ mod tests {
         fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
+        fn limit_flags(&self) -> u32 {
+            let limits = self.limits.lock().expect("limits lock");
+            let info = limits.as_ref().expect("the limits were set");
+            assert_eq!(info.len(), 144);
+            u32::from_le_bytes([
+                info[LIMIT_FLAGS_OFFSET],
+                info[LIMIT_FLAGS_OFFSET + 1],
+                info[LIMIT_FLAGS_OFFSET + 2],
+                info[LIMIT_FLAGS_OFFSET + 3],
+            ])
+        }
     }
 
     const JOB: usize = 7;
@@ -476,15 +508,14 @@ mod tests {
                 ),
             ]
         );
-        let info = kernel.limits.lock().unwrap().clone().unwrap();
-        assert_eq!(info.len(), 144);
-        let flags = u32::from_le_bytes([
-            info[LIMIT_FLAGS_OFFSET],
-            info[LIMIT_FLAGS_OFFSET + 1],
-            info[LIMIT_FLAGS_OFFSET + 2],
-            info[LIMIT_FLAGS_OFFSET + 3],
-        ]);
-        assert_eq!(flags, 0x2800);
+        assert_eq!(kernel.limit_flags(), 0x2800);
+    }
+
+    #[test]
+    fn a_job_without_children_lets_them_leave_silently_and_still_ends_its_members_on_close() {
+        let kernel = Recorded::new();
+        WindowsJob::create_without_children(kernel.clone()).unwrap();
+        assert_eq!(kernel.limit_flags(), 0x3000);
     }
 
     #[test]
