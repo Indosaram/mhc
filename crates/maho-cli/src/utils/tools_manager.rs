@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 #[derive(Clone, Copy)]
 pub enum Tool {
@@ -17,8 +18,67 @@ impl Tool {
             Self::Rg => "BurntSushi/ripgrep",
         }
     }
+    /// The release mhc installs.
+    pub const fn version(self) -> &'static str {
+        match self {
+            Self::Fd => "10.5.2",
+            Self::Rg => "16.0.0",
+        }
+    }
 }
-pub fn asset_name(tool: Tool, version: &str, platform: &str, architecture: &str) -> Option<String> {
+/// SHA-256 of every fd/rg release archive mhc may install, keyed by asset name. Bumping
+/// `Tool::version` needs new rows here; an archive without a row is never installed.
+const ASSET_SHA256: [(&str, &str); 12] = [
+    (
+        "fd-v10.5.2-aarch64-apple-darwin.tar.gz",
+        "81bf98a16d3d7230e4a9123fcede243d71ea31a577113476ed43f1cdf4773162",
+    ),
+    (
+        "fd-v10.5.2-aarch64-pc-windows-msvc.zip",
+        "0ee570ad513e6e1909642dbd79bf7177cf3457652e912c27726582c0f49df86e",
+    ),
+    (
+        "fd-v10.5.2-aarch64-unknown-linux-musl.tar.gz",
+        "63ea52cb31586e6d98efa2f06d73d542f16c7d0c4af0f07b579aaf9714cf907a",
+    ),
+    (
+        "fd-v10.5.2-x86_64-apple-darwin.tar.gz",
+        "0f02e6000a8c896cd254cf4dccc7da1e604e77a32c6783609eed5e4cb07785e3",
+    ),
+    (
+        "fd-v10.5.2-x86_64-pc-windows-msvc.zip",
+        "7edac75ef96b7e9a01ebb251a21ee86ea365a09adcfb865f1ec3346a906153b6",
+    ),
+    (
+        "fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz",
+        "7e2d07fa2b8807642aaec67b7e2972a9fbe4db26fcb340a7372392db42b26694",
+    ),
+    (
+        "ripgrep-16.0.0-aarch64-apple-darwin.tar.gz",
+        "5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1",
+    ),
+    (
+        "ripgrep-16.0.0-aarch64-pc-windows-msvc.zip",
+        "3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a",
+    ),
+    (
+        "ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz",
+        "374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110",
+    ),
+    (
+        "ripgrep-16.0.0-x86_64-apple-darwin.tar.gz",
+        "aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa",
+    ),
+    (
+        "ripgrep-16.0.0-x86_64-pc-windows-msvc.zip",
+        "f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931",
+    ),
+    (
+        "ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+        "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+    ),
+];
+pub fn asset_name(tool: Tool, platform: &str, architecture: &str) -> Option<String> {
     let arch = if architecture == "arm64" {
         "aarch64"
     } else {
@@ -34,7 +94,16 @@ pub fn asset_name(tool: Tool, version: &str, platform: &str, architecture: &str)
         Tool::Fd => "fd-v",
         Tool::Rg => "ripgrep-",
     };
-    Some(format!("{prefix}{version}-{arch}-{target}.{extension}"))
+    Some(format!(
+        "{prefix}{}-{arch}-{target}.{extension}",
+        tool.version()
+    ))
+}
+pub fn asset_sha256(asset: &str) -> Option<&'static str> {
+    ASSET_SHA256
+        .iter()
+        .find(|(name, _)| *name == asset)
+        .map(|(_, sha256)| *sha256)
 }
 pub fn get_tool_path_in(
     tool: Tool,
@@ -106,55 +175,18 @@ pub fn get_tool_path(tool: Tool) -> Option<String> {
         },
     )
 }
-pub fn release_version_from_redirect(
-    repo: &str,
-    status: u16,
-    location: Option<&str>,
-) -> Result<String, String> {
-    let location = location
-        .filter(|_| (300..400).contains(&status))
-        .ok_or_else(|| {
-            format!("Failed to resolve latest {repo} release: HTTP {status} without redirect")
-        })?;
-    let url = url::Url::parse("https://github.com")
-        .map_err(|error| error.to_string())?
-        .join(location)
-        .map_err(|error| error.to_string())?;
-    let tag = url.path().rsplit('/').next().unwrap_or_default();
-    if tag.is_empty() || !location.contains("/releases/tag/") {
-        return Err(format!(
-            "Failed to resolve latest {repo} release: unexpected redirect to {location}"
-        ));
-    }
-    let bytes = tag.as_bytes();
-    if bytes.iter().enumerate().any(|(index, byte)| {
-        *byte == b'%'
-            && !bytes
-                .get(index + 1..index + 3)
-                .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
-    }) {
-        return Err("Invalid release tag encoding".to_owned());
-    }
-    let tag = percent_encoding::percent_decode_str(tag)
-        .decode_utf8()
-        .map_err(|error| error.to_string())?;
-    Ok(tag.strip_prefix('v').unwrap_or(&tag).to_owned())
-}
 /// One HTTP request the tool installer makes (senpi `fetchWithRetry(url, init, { timeoutMs })`).
 pub struct ToolFetchRequest {
     pub url: String,
-    pub follow_redirects: bool,
-    pub user_agent: Option<String>,
     pub timeout_ms: u64,
 }
 pub type ToolFetchError = Box<dyn std::error::Error + Send + Sync>;
 pub type ToolFetchBody = futures::stream::BoxStream<'static, Result<Vec<u8>, ToolFetchError>>;
 pub struct ToolFetchResponse {
     pub status: u16,
-    pub location: Option<String>,
     pub body: ToolFetchBody,
 }
-/// The HTTP seam under `getLatestVersion`/`downloadTool` (upstream tests stub the global `fetch`).
+/// The HTTP seam under `downloadTool` (upstream tests stub the global `fetch`).
 pub trait ToolFetch: Send + Sync {
     fn fetch(
         &self,
@@ -169,19 +201,11 @@ impl ToolFetch for ReqwestToolFetch {
         request: ToolFetchRequest,
     ) -> futures::future::BoxFuture<'_, Result<ToolFetchResponse, ToolFetchError>> {
         Box::pin(async move {
-            let client = if request.follow_redirects {
-                maho_ai::utils::http_client::client()
-            } else {
-                maho_ai::utils::http_client::client_builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|error| error.to_string())?
-            };
-            let mut builder = client.get(&request.url);
-            if let Some(user_agent) = &request.user_agent {
-                builder = builder.header("User-Agent", user_agent);
-            }
-            let built = builder.build().map_err(|error| error.to_string())?;
+            let client = maho_ai::utils::http_client::client();
+            let built = client
+                .get(&request.url)
+                .build()
+                .map_err(|error| error.to_string())?;
             let response = super::management_http::fetch_with_retry(
                 &client,
                 built,
@@ -192,11 +216,6 @@ impl ToolFetch for ReqwestToolFetch {
                 },
             )
             .await?;
-            let location = response
-                .headers()
-                .get("location")
-                .and_then(|location| location.to_str().ok())
-                .map(str::to_owned);
             let status = response.status().as_u16();
             use futures::StreamExt;
             let body = futures::stream::unfold(Some(response), |response| async move {
@@ -208,38 +227,9 @@ impl ToolFetch for ReqwestToolFetch {
                 }
             })
             .boxed();
-            Ok::<_, ToolFetchError>(ToolFetchResponse {
-                status,
-                location,
-                body,
-            })
+            Ok::<_, ToolFetchError>(ToolFetchResponse { status, body })
         })
     }
-}
-pub async fn get_latest_version(repo: &str) -> Result<String, String> {
-    get_latest_version_with(&ReqwestToolFetch, repo)
-        .await
-        .map_err(|error| error.to_string())
-}
-pub async fn get_latest_version_with(
-    fetch: &dyn ToolFetch,
-    repo: &str,
-) -> Result<String, ToolFetchError> {
-    let response = fetch
-        .fetch(ToolFetchRequest {
-            url: format!("https://github.com/{repo}/releases/latest"),
-            follow_redirects: false,
-            user_agent: Some("mhc-coding-agent".to_owned()),
-            timeout_ms: 10000,
-        })
-        .await?;
-    // Only the status and headers matter here; discard the body.
-    drop(response.body);
-    Ok(release_version_from_redirect(
-        repo,
-        response.status,
-        response.location.as_deref(),
-    )?)
 }
 async fn extraction_command(command: &str, args: &[&str]) -> Result<(), String> {
     let output = tokio::process::Command::new(command)
@@ -361,6 +351,9 @@ pub async fn install_archive(
     }
     result
 }
+// SAFETY-DIVERGENCE(packages/coding-agent/src/utils/tools-manager.ts): installs whatever archive the
+// latest GitHub release serves; mhc installs one pinned release and refuses an archive whose SHA-256
+// is not the recorded one.
 async fn download_tool(
     fetch: &dyn ToolFetch,
     tool: Tool,
@@ -368,43 +361,52 @@ async fn download_tool(
     platform: &str,
     architecture: &str,
 ) -> Result<String, ToolFetchError> {
-    let version = if matches!(tool, Tool::Fd) && platform == "darwin" && architecture == "x64" {
-        "10.3.0".to_owned()
-    } else {
-        get_latest_version_with(fetch, tool.repo()).await?
-    };
-    let asset = asset_name(tool, &version, platform, architecture)
+    let asset = asset_name(tool, platform, architecture)
         .ok_or_else(|| format!("Unsupported platform: {platform}/{architecture}"))?;
+    let expected = asset_sha256(&asset).ok_or_else(|| format!("No checksum for {asset}"))?;
     std::fs::create_dir_all(bin).map_err(|error| error.to_string())?;
     let prefix = if matches!(tool, Tool::Fd) { "v" } else { "" };
     let url = format!(
-        "https://github.com/{}/releases/download/{prefix}{version}/{asset}",
-        tool.repo()
+        "https://github.com/{}/releases/download/{prefix}{}/{asset}",
+        tool.repo(),
+        tool.version()
     );
     let mut response = fetch
         .fetch(ToolFetchRequest {
             url: url.clone(),
-            follow_redirects: true,
-            user_agent: None,
             timeout_ms: 120000,
         })
         .await?;
     if !(200..300).contains(&response.status) {
         return Err(format!("Download failed with HTTP {}: {url}", response.status).into());
     }
-    let archive = bin.join(&asset);
+    // A directory of its own, so another mhc cannot replace the archive between check and extraction.
+    let download = tempfile::Builder::new()
+        .prefix("download_tmp_")
+        .tempdir_in(bin)
+        .map_err(|error| error.to_string())?;
+    let archive = download.path().join(&asset);
     let mut file = tokio::fs::File::create(&archive)
         .await
         .map_err(|error| error.to_string())?;
+    let mut hasher = Sha256::new();
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
     while let Some(chunk) = response.body.next().await {
-        file.write_all(&chunk?)
+        let chunk = chunk?;
+        hasher.update(&chunk);
+        file.write_all(&chunk)
             .await
             .map_err(|error| error.to_string())?;
     }
     file.shutdown().await.map_err(|error| error.to_string())?;
     drop(file);
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected {
+        return Err(
+            format!("Checksum mismatch for {asset}: expected {expected}, got {actual}").into(),
+        );
+    }
     let binary = format!(
         "{}{}",
         tool.binary(),
