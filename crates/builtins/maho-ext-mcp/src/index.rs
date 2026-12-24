@@ -131,6 +131,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
     let attached_contexts: Arc<Mutex<BTreeSet<String>>> = Arc::default();
     let scope_attaches: Arc<Mutex<BTreeMap<String, ScopeAttachRx>>> = Arc::default();
     let scope_tasks: Arc<Mutex<BTreeMap<String, tokio::task::AbortHandle>>> = Arc::default();
+    let reported_servers: Arc<Mutex<BTreeSet<String>>> = Arc::default();
 
     // Input: rebind presentation for this scope and reveal `/skill:<name>` if present.
     {
@@ -329,6 +330,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
         let start_session_flag = session_started.clone();
         let start_attach_flag = attach_started.clone();
         let start_runtime = flag_runtime.clone();
+        let start_reported = reported_servers.clone();
         api.on(
             EventKind::SessionStart,
             Arc::new(move |event, ctx| {
@@ -364,6 +366,7 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 let tool_search = start_search.clone();
                 let events = start_events.clone();
                 let attach_publisher = start_publisher.clone();
+                let reported = start_reported.clone();
                 let ctx = ctx.clone();
                 // Read on every attach, so /new, a switch, fork or resume keep the session's servers.
                 let mcp_config = session_mcp_config(&start_runtime);
@@ -392,9 +395,13 @@ pub fn register_mcp_lifecycle_with_tool_search(
                     if ctx.mode != maho_ext_api::ExtensionMode::Rpc {
                         // Non-RPC sessions still publish the settled snapshot after the deferred race settles.
                         let publish_service = service_handle.clone();
+                        let print_text = ctx.mode == maho_ext_api::ExtensionMode::Print;
                         let publisher = tokio::spawn(async move {
                             wait_for_startup_registration(&publish_service).await;
                             let service = publish_service.lock().await;
+                            if print_text {
+                                report_unavailable_servers(&service, &reported).await;
+                            }
                             let snapshot = service.wire_status_snapshot().await;
                             // Dropped by design when the runtime went stale before the attach settled.
                             let _stale = publish_wire_status(&events, &snapshot);
@@ -424,9 +431,10 @@ pub fn register_mcp_lifecycle_with_tool_search(
     {
         let shutdown = service.clone();
         let shutdown_tasks = scope_tasks.clone();
+        let shutdown_reported = reported_servers;
         api.on(
             EventKind::SessionShutdown,
-            Arc::new(move |_, _| {
+            Arc::new(move |_, ctx| {
                 if let Some(forwarder) = inventory
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -452,10 +460,14 @@ pub fn register_mcp_lifecycle_with_tool_search(
                 // server round trip; the dispose below would otherwise queue behind it.
                 background_cancel.cancel_all();
                 let service = shutdown.clone();
+                let print_text = ctx.mode == maho_ext_api::ExtensionMode::Print;
+                let reported = shutdown_reported.clone();
                 Box::pin(async move {
+                    let mut service = service.lock().await;
+                    if print_text {
+                        report_unavailable_servers(&service, &reported).await;
+                    }
                     service
-                        .lock()
-                        .await
                         .dispose()
                         .await
                         .map_err(|error| ExtensionFailure::new(error.to_string()))?;
@@ -726,6 +738,21 @@ fn report_mcp_lifecycle_error(agent_dir: &std::path::Path, scope: &str, message:
         maho_ext_api::diagnostic(&format!(
             "MCP {scope} logger failed; suppressed async error details"
         ));
+    }
+}
+
+/// A text `-p` run has no `/mcp`, so stderr names each server that could not start, once: when the
+/// startup connects have settled, and at the end of the run for one that failed later.
+async fn report_unavailable_servers(service: &McpService, reported: &Mutex<BTreeSet<String>>) {
+    for snapshot in service.server_snapshots().await {
+        if let Some(line) = crate::status::format_unavailable_server(&snapshot)
+            && reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(snapshot.name)
+        {
+            maho_ext_api::diagnostic(&line);
+        }
     }
 }
 
