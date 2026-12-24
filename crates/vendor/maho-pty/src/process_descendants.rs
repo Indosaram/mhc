@@ -128,12 +128,21 @@ fn process_parents() -> BTreeMap<u32, u32> {
 
 #[cfg(target_os = "macos")]
 fn parent_of(pid: i32) -> Option<u32> {
+    /// Without it the system also hides a live process while that one starts another program (exec).
+    const INCLUDE_ZOMBIES: u64 = 1;
     let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     // SAFETY: `info` is a live, writable buffer of exactly `size` bytes, and the call writes at most
     // that many.
-    let written =
-        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            INCLUDE_ZOMBIES,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
     // SAFETY: the struct holds only integers and integer arrays, was zeroed, and the kernel filled all
     // of it when it reports the full size.
     (written == size).then(|| unsafe { info.assume_init() }.pbi_ppid)
@@ -213,6 +222,28 @@ mod tests {
             .into_iter()
             .find(|process| process.pid == pid)
             .expect("the child is a descendant of this process")
+    }
+
+    /// A kill right after a command started its program must not miss it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_parent_is_known_while_a_process_starts_another_program() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"[ "$1" = 0 ] || exec /bin/sh -c "$0" "$0" $(($1 - 1))"#])
+            .args([r#"[ "$1" = 0 ] || exec /bin/sh -c "$0" "$0" $(($1 - 1))"#, "1000"])
+            .spawn()
+            .unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+
+        let (mut looks, mut missed) = (0_u64, 0_u64);
+        while child.try_wait().unwrap().is_none() {
+            looks += 1;
+            // Not waited for yet, so the pid is the child's even if it exited since.
+            missed += u64::from(parent_of(pid) != Some(std::process::id()));
+        }
+
+        assert!(looks > 0);
+        assert_eq!(missed, 0, "of {looks} looks");
     }
 
     #[cfg(not(target_os = "macos"))]
