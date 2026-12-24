@@ -118,6 +118,24 @@ async fn print_runner_drives_real_session_and_drains_native_json_events() {
     assert!(records.iter().any(|record| record["type"] == "message_end"
         && record["message"]["content"][0]["text"] == "native json"));
     assert!(records.iter().any(|record| record["type"] == "agent_idle"));
+    // A message no turn read fails the run, whatever the last answer was.
+    session
+        .follow_up("unread", None, Default::default())
+        .await
+        .unwrap();
+    assert!(session.agent().has_queued_messages());
+    let code = maho_rpc::print_mode::run_print_session(
+        &session,
+        false,
+        None,
+        &[],
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 1);
+    session.clear_queue(false);
     {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let (client, host) = tokio::net::UnixStream::pair().unwrap();
