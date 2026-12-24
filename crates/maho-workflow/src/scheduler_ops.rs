@@ -119,6 +119,22 @@ fn node_missing(id: &str) -> WorkflowError {
         .with_nodes(vec![id.to_owned()])
 }
 
+/// Counts one blocking wait on a run while it lives.
+struct BlockingWait(Arc<LiveRun>);
+
+impl BlockingWait {
+    fn new(live: &Arc<LiveRun>) -> Self {
+        live.blocking_waits.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(live))
+    }
+}
+
+impl Drop for BlockingWait {
+    fn drop(&mut self) {
+        self.0.blocking_waits.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 impl WorkflowScheduler {
     /// The run `run_id` as seen by `caller` (spec "Run ownership").
     ///
@@ -285,6 +301,8 @@ impl WorkflowScheduler {
                 notifier,
                 each_node,
             });
+            drop(waker);
+            self.notify_listeners();
         }
         Ok((self.snapshot_of(&run), active))
     }
@@ -312,10 +330,12 @@ impl WorkflowScheduler {
             notifier,
             each_node: true,
         });
+        self.notify_listeners();
         Ok(true)
     }
 
-    /// Blocks until the run settles; returns its per-node results.
+    /// Blocks until the run settles; returns its per-node results. They replace the settle notice
+    /// the session would get otherwise; dropping the future before that restores the notice.
     ///
     /// # Errors
     /// See [`Self::access`].
@@ -329,6 +349,11 @@ impl WorkflowScheduler {
             return Err(foreign_run());
         }
         let mut receiver = live.settled.subscribe();
+        let _blocking = {
+            // Under the run's lock, so a settle either sees this wait or happened before it.
+            let _run = lock(&live.run);
+            BlockingWait::new(&live)
+        };
         let _ = receiver.wait_for(|settled| *settled).await;
         let run = lock(&live.run).clone();
         let results = self.results_of(&run);
@@ -403,20 +428,10 @@ impl WorkflowScheduler {
             status: RunStatus::Cancelled,
         });
         live.settled.send_replace(true);
-        let waker = lock(&live.waker).take();
+        // The session that cancels is the one a notice would wake, and it has the result.
+        lock(&live.waker).take();
         self.persist(&mut run);
-        let snapshot = run.clone();
-        drop(run);
-        if let Some(waker) = waker
-            && let Err(error) = (waker.notifier)(
-                crate::scheduler::NOTICE_TYPE,
-                &format!("Workflow {} ({run_id}) cancelled.", snapshot.name),
-                json!({"run_id": run_id, "status": "cancelled", "kind": "run_settled"}),
-            )
-        {
-            maho_ext_api::diagnostic(&format!("workflow cancel notice not delivered: {error}"));
-        }
-        Ok(snapshot)
+        Ok(run.clone())
     }
 
     fn reopen(self: &Arc<Self>, live: &Arc<LiveRun>, run: &mut WorkflowRun) {

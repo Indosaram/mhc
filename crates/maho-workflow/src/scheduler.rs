@@ -20,7 +20,7 @@ use maho_task::Notifier;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -120,6 +120,10 @@ pub struct LiveRun {
     pub(crate) run: Mutex<WorkflowRun>,
     pub(crate) settled: tokio::sync::watch::Sender<bool>,
     pub(crate) waker: Mutex<Option<Waker>>,
+    /// Settle notices taken from `waker` and not handed to the session yet.
+    notifying: AtomicUsize,
+    /// Tool calls blocked on the settle; their result replaces the settle notice.
+    pub(crate) blocking_waits: AtomicUsize,
     /// Driven (scheduled) by this process.
     pub(crate) driven: AtomicBool,
     ownership: Mutex<Option<std::fs::File>>,
@@ -179,7 +183,34 @@ impl WorkflowScheduler {
         })
     }
 
-    /// Adds a listener called after every saved run record (it only schedules work, see
+    /// Runs that will certainly wake `parent_session` when they settle, with their settled node
+    /// counts, in id order: driven here, able to progress, with a registered notifier whose
+    /// settle notice was not sent yet.
+    pub fn awaited_runs(&self, parent_session: &str) -> Vec<(String, usize)> {
+        if self.is_stopped() {
+            return Vec::new();
+        }
+        let lives: Vec<Arc<LiveRun>> = lock(&self.live).values().cloned().collect();
+        let mut awaited: Vec<(String, usize)> = lives
+            .iter()
+            .filter_map(|live| {
+                let run = lock(&live.run);
+                let progressing = matches!(run.status, RunStatus::Pending | RunStatus::Running)
+                    && live.driven.load(Ordering::SeqCst)
+                    && lock(&live.waker).is_some();
+                let notifying = live.notifying.load(Ordering::SeqCst) > 0;
+                (run.parent_session == parent_session && (progressing || notifying)).then(|| {
+                    let settled = run.nodes.values().filter(|n| n.state.is_terminal());
+                    (run.run_id.clone(), settled.count())
+                })
+            })
+            .collect();
+        awaited.sort();
+        awaited
+    }
+
+    /// Adds a listener called after every saved run record and every change of
+    /// [`Self::awaited_runs`] (it only schedules work, see
     /// [`maho_task::ChangeListener`]); returns its id for [`Self::remove_save_listener`].
     pub fn add_save_listener(&self, listener: maho_task::ChangeListener) -> u64 {
         let id = self.next_save_listener.fetch_add(1, Ordering::Relaxed);
@@ -215,6 +246,7 @@ impl WorkflowScheduler {
             let _run = lock(&live.run);
             lock(&live.ownership).take();
         }
+        self.notify_listeners();
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
@@ -252,6 +284,11 @@ impl WorkflowScheduler {
         for event in events {
             let _ = self.events.send(event);
         }
+        self.notify_listeners();
+    }
+
+    /// Tells the save listeners that what they report may have changed.
+    pub(crate) fn notify_listeners(&self) {
         let listeners: Vec<maho_task::ChangeListener> = lock(&self.save_listeners)
             .iter()
             .map(|(_, listener)| Arc::clone(listener))
@@ -289,6 +326,8 @@ impl WorkflowScheduler {
             settled: tokio::sync::watch::channel(terminal).0,
             run: Mutex::new(run),
             waker: Mutex::default(),
+            notifying: AtomicUsize::new(0),
+            blocking_waits: AtomicUsize::new(0),
             driven: AtomicBool::new(driven),
             ownership: Mutex::new(ownership),
         })
@@ -484,6 +523,7 @@ impl WorkflowScheduler {
             return;
         }
         let mut notices: Vec<Notice> = Vec::new();
+        let mut run_notice = false;
         {
             let mut run = lock(&live.run);
             if run.status.is_terminal() || run.status == RunStatus::Paused {
@@ -541,15 +581,22 @@ impl WorkflowScheduler {
                     }
                 }
                 if run.nodes.values().all(|n| n.state.is_terminal()) {
-                    self.settle(live, &mut run, &mut notices);
+                    run_notice = self.settle(live, &mut run, &mut notices);
                 }
             }
             self.persist(&mut run);
         }
         deliver(notices);
+        if run_notice {
+            // Only now: a print run that sees no awaited run left exits.
+            live.notifying.fetch_sub(1, Ordering::SeqCst);
+            self.notify_listeners();
+        }
     }
 
-    pub(crate) fn settle(&self, live: &LiveRun, run: &mut WorkflowRun, notices: &mut Vec<Notice>) {
+    /// Settles the run; `true` when it queued a settle notice, counted in `live.notifying` until
+    /// the caller delivered it.
+    fn settle(&self, live: &LiveRun, run: &mut WorkflowRun, notices: &mut Vec<Notice>) -> bool {
         let order = wave_order(&run.definition);
         let first_error = order
             .iter()
@@ -575,7 +622,9 @@ impl WorkflowScheduler {
             status: run.status,
         });
         live.settled.send_replace(true);
-        if let Some(waker) = lock(&live.waker).take() {
+        let waker = lock(&live.waker).take();
+        if let Some(waker) = waker.filter(|_| live.blocking_waits.load(Ordering::SeqCst) == 0) {
+            live.notifying.fetch_add(1, Ordering::SeqCst);
             let (done, total, _, failed) = run.counts();
             let mut text = format!(
                 "Workflow {} ({}) {}: {done}/{total} nodes completed",
@@ -601,7 +650,9 @@ impl WorkflowScheduler {
                 text,
                 json!({"run_id": run.run_id, "status": run.status.as_str(), "kind": "run_settled"}),
             ));
+            return true;
         }
+        false
     }
 
     /// The current outputs of `spec`'s direct dependencies, which have all completed.

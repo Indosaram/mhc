@@ -274,6 +274,9 @@ toggle key) and see the task's spend and the tasks total.
 stays in the `omo-dag` footer value as `paused` but is not counted here: only the user's resume
 restarts it, so it must not keep the parent busy (Stop hook held, ferryx "working") until then.
 Runs held by §6 stay counted, like held tasks.
+`omo-dag` also publishes `awaitedCount`, the runs a print run (`mhc -p`) stays up for
+(`workflow-dag.md` D5), and emits when one of them settles a node. `senpi-task` publishes none: a
+background task does not hold a print run.
 
 A drain (`activeCount` becoming 0) must be emitted **after** the completion message that wakes
 the parent has been handed to `send_message` (§4), so consumers that wait for a drain never see an

@@ -262,6 +262,17 @@ An mhc decision, not an upstream one; it replaces the earlier "edges carry no da
 - The run-settled notice and the text of `wait` on a settled run carry each node's output under the
   same bound and say that `completed` does not prove the task was done.
 
+### D5. Runs wake the session that set them going (mhc issue #1, 2026-12-24)
+
+An mhc decision, not an upstream one.
+
+- `start`, `retry` and `amend` called from a session that can be woken register it for one notice
+  when the run settles. A detached `wait` adds the notices per node; it does not add a second
+  settle notice. A blocking `wait` returns the outputs instead of that notice. `cancel` sends none:
+  the cancelling session has the result.
+- A run counts as awaited while it is driven in this process, neither paused nor held, and has a
+  registered notifier; the count drops only after the notice was handed over (or refused).
+
 ### D3. Mapping
 
 | census row | delta § | APPLIES/N-A | reason |
