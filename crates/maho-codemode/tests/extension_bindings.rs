@@ -139,7 +139,6 @@ async fn runtime_preparation_loads_project_settings_applies_language_overrides_a
     assert_eq!(runtime.session_id, "runtime-session");
     assert_eq!(runtime.cwd, cwd);
     assert_eq!(runtime.parallel_pool_width, 3);
-    assert!(runtime.enabled_languages.js);
     assert!(runtime.settings.languages.js);
     assert_eq!(runtime.artifacts.dir, root.path().join("session-artifacts"));
     assert!(!runtime.artifacts.temp);

@@ -286,6 +286,110 @@ async fn registered_callable_enforces_configured_detached_capacity() {
     assert_eq!(second["cells"][0]["status"], "cancelled");
 }
 
+/// Set in the copy of this test binary that runs without Bun: its project folder.
+const WITHOUT_BUN: &str = "MAHO_CODEMODE_WITHOUT_BUN";
+
+/// Does nothing unless [`a_missing_bun_is_named_once_and_by_the_cell`] started it.
+#[tokio::test]
+async fn without_bun_probe() {
+    let Some(root) = std::env::var_os(WITHOUT_BUN).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let host = Arc::new(Host::default());
+    let runtime = ExtensionRuntime::default();
+    runtime.bind(host.clone());
+    runtime.bind_session_actions(host.clone());
+    let mut api = ExtensionApi::new(
+        LoadedExtension::new("codemode", root.clone(), SourceInfo::default()),
+        ExtensionSessionProfile::default(),
+        EventBus::default(),
+        runtime,
+    );
+    maho_codemode::register(
+        &mut api,
+        maho_codemode::CodemodeExtensionOptions {
+            image_sdk: Arc::new(Images),
+            complete: Arc::new(|_, _| Box::pin(async { panic!("no completion is requested") })),
+            home_dir: root.clone(),
+            environment: Default::default(),
+            js_runtime: maho_codemode::tool::types::EvalRuntimeInfo {
+                name: "node".into(),
+                version: String::new(),
+                path: None,
+                isolation: None,
+            },
+            env_passthrough: None,
+        },
+    )
+    .unwrap();
+    let ctx = context(&root);
+    let mut start = ExtensionEvent::SessionStart(SessionStartEvent {
+        sizes_only: false,
+        reason: SessionReason::Startup,
+        initial_model_provenance: None,
+        previous_session_file: None,
+        attended: None,
+    });
+    (api.registered.handlers[&EventKind::SessionStart][0])(&mut start, &ctx)
+        .await
+        .expect("the session starts without Bun");
+    let execute = host
+        .tools
+        .lock()
+        .unwrap()
+        .last()
+        .expect("eval is registered")
+        .definition
+        .execute
+        .clone();
+    let answer = execute(maho_tools::definition::ToolCall {
+        id: "without-bun",
+        params: serde_json::json!({"language":"js","code":"1","summary":"no Bun","on_timeout":"error"}),
+        signal: Default::default(),
+        on_update: None,
+        context: Some(&ctx),
+    })
+    .await;
+    // stdout, because the parent counts the warnings on stderr.
+    println!("ANSWER {answer:?}");
+    let mut shutdown = ExtensionEvent::SessionShutdown(SessionShutdownEvent {
+        reason: SessionReason::Quit,
+        target_session_file: None,
+        signal: None,
+    });
+    (api.registered.handlers[&EventKind::SessionShutdown][0])(&mut shutdown, &ctx)
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_missing_bun_is_named_once_and_by_the_cell() {
+    let root = tempfile::tempdir().unwrap();
+    let programs = root.path().join("no-programs");
+    std::fs::create_dir(&programs).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "extension_factory::without_bun_probe",
+            "--nocapture",
+        ])
+        .env(WITHOUT_BUN, root.path())
+        .env("PATH", &programs)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    let advice = "Install it from https://bun.sh";
+    assert_eq!(stderr.matches(advice).count(), 1, "{stderr}");
+    let answer = stdout
+        .lines()
+        .find(|line| line.contains("ANSWER "))
+        .expect("the cell answers");
+    assert!(answer.contains(advice), "{answer}");
+}
+
 #[tokio::test]
 async fn registered_callable_schema_uses_resolved_language_settings() {
     let root = tempfile::tempdir().unwrap();

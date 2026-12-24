@@ -71,6 +71,17 @@ fn credential_env(credential: &Value) -> Option<HashMap<String, String>> {
     )
 }
 
+/// Why the stored key of `credential` has no value when its command ran into the deadline.
+pub(crate) fn stored_key_timeout(credential: &Value) -> Option<String> {
+    let key = credential.get("key")?.as_str()?;
+    if !crate::resolve_config_value::is_command_config_value(key) {
+        return None;
+    }
+    let env = credential_env(credential);
+    crate::resolve_config_command::command_timeout_report(key, env.as_ref())
+        .map(|report| format!("Failed to resolve the stored API key from shell command: {report}"))
+}
+
 /// auth.json is trusted user configuration, so a reference resolves against the file that declares it.
 fn resolve_stored_reference(
     reference: &Value,

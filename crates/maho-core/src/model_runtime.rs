@@ -532,8 +532,20 @@ impl ModelsAuth for RuntimeAuth {
                 &signal,
             )
             .await
-            .map_err(models_error)?;
-            Ok(result.map(|result| AuthResolution {
+            .map_err(models_error);
+            // Only the use of the provider reports this. For the list of models it has no key, which
+            // must not take the other providers away.
+            if !matches!(result, Ok(Some(_)))
+                && !signal.aborted()
+                && overrides.api_key.is_none()
+                && let Some(report) = self
+                    .credentials
+                    .get(provider.id())
+                    .and_then(|stored| crate::auth_credential_values::stored_key_timeout(&stored))
+            {
+                return Err(ModelsError::new(ModelsErrorCode::Auth, report));
+            }
+            Ok(result?.map(|result| AuthResolution {
                 ambient: result.ambient,
                 auth: crate::provider_api_key_auth::model_auth_to_result(result.auth),
                 env: result.env,
@@ -1324,6 +1336,10 @@ impl ModelRuntime {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .revision
+    }
+    /// Why the provider has no key when the command stored for it ran into the deadline.
+    pub(crate) fn stored_key_timeout(&self, provider_id: &str) -> Option<String> {
+        crate::auth_credential_values::stored_key_timeout(&self.credentials.get(provider_id)?)
     }
     pub fn has_configured_auth(&self, provider_id: &str) -> bool {
         self.availability_state()
@@ -3980,6 +3996,47 @@ mod tests {
                 .iter()
                 .any(|p| p.id == "p")
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_key_command_is_reported_on_use_and_leaves_the_other_providers() {
+        let (_dir, runtime) = configured_runtime(
+            r#"{"providers":{
+                "hangs":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"one"}]},
+                "works":{"api":"openai-completions","baseUrl":"http://localhost/v1","models":[{"id":"two"}]}}}"#,
+        );
+        let command = if cfg!(windows) {
+            "!ping -n 60 127.0.0.1"
+        } else {
+            "!sleep 60"
+        };
+        for (provider, key) in [("hangs", command), ("works", "fixture-key")] {
+            runtime
+                .credentials
+                .set(
+                    provider,
+                    Some(serde_json::json!({"type": "api_key", "key": key})),
+                )
+                .expect("set");
+        }
+        // The clock is paused, so it jumps to the deadline.
+        let (models, _) = runtime
+            .models
+            .get_available_with_auth(None, None)
+            .await
+            .expect("the list does not fail");
+        let models: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(models, ["two"]);
+        assert!(runtime.get_auth("works").await.expect("resolve").is_some());
+        let error = runtime.get_auth("hangs").await.expect_err("no key");
+        assert!(
+            error.message.contains("did not finish within 30 s"),
+            "{}",
+            error.message
+        );
+        assert_eq!(runtime.stored_key_timeout("hangs"), Some(error.message));
+        let none = crate::auth_guidance::format_no_models_available_message();
+        assert!(none.contains("did not finish within 30 s"), "{none}");
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 //! Port of cli/args.ts. Unknown long flags remain available to native extensions.
+use maho_ext_permission_system::cli::combine_permission_flag;
 use std::collections::BTreeMap;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -90,6 +91,8 @@ pub struct Args {
     pub messages: Vec<String>,
     pub file_args: Vec<String>,
     pub unknown_flags: BTreeMap<String, FlagValue>,
+    /// Why repeated permission flags cannot be combined; mhc then stops with exit code 2.
+    pub permission_conflict: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 /// On/off flags of the compiled-in extensions. The parser runs before any extension loads, so
@@ -172,6 +175,31 @@ impl Args {
             error,
             message: message.into(),
         });
+    }
+    /// Keeps a flag for the extensions. The last value wins, as upstream, except for the permission
+    /// flags, where a dropped value could be a deny rule.
+    fn extension_flag(&mut self, name: &str, value: FlagValue) {
+        let earlier = self.unknown_flags.get(name).filter(|_| {
+            matches!(
+                name,
+                maho_ext_api::PERMISSION_RULES_FLAG | maho_ext_api::PERMISSION_PRESET_FLAG
+            )
+        });
+        let value = match (earlier, value) {
+            (Some(FlagValue::String(earlier)), FlagValue::String(later)) => {
+                match combine_permission_flag(name, earlier, &later) {
+                    Ok(combined) => FlagValue::String(combined),
+                    Err(message) => {
+                        self.permission_conflict = Some(message);
+                        return;
+                    }
+                }
+            }
+            // The missing value stays an error.
+            (Some(FlagValue::Boolean(_)), _) => return,
+            (_, value) => value,
+        };
+        self.unknown_flags.insert(name.to_owned(), value);
     }
 }
 fn positional(result: &mut Args, value: &str) {
@@ -513,24 +541,16 @@ pub fn parse_args(args: &[String], grok_neo_enabled: bool) -> Result<Args, Strin
             _ if arg.starts_with("--") => {
                 let name = &arg[2..];
                 if let Some((name, value)) = name.split_once('=') {
-                    result
-                        .unknown_flags
-                        .insert(name.to_owned(), FlagValue::String(value.to_owned()));
+                    result.extension_flag(name, FlagValue::String(value.to_owned()));
                 } else if is_known_boolean_flag(name) {
-                    result
-                        .unknown_flags
-                        .insert(name.to_owned(), FlagValue::Boolean(true));
+                    result.extension_flag(name, FlagValue::Boolean(true));
                 } else if let Some(value) =
                     next.filter(|v| !v.starts_with('-') && !v.starts_with('@'))
                 {
-                    result
-                        .unknown_flags
-                        .insert(name.to_owned(), FlagValue::String(value.to_owned()));
+                    result.extension_flag(name, FlagValue::String(value.to_owned()));
                     i += 1;
                 } else {
-                    result
-                        .unknown_flags
-                        .insert(name.to_owned(), FlagValue::Boolean(true));
+                    result.extension_flag(name, FlagValue::Boolean(true));
                 }
             }
             "-" => result.read_stdin = true,

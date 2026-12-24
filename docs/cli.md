@@ -60,6 +60,7 @@ untrusted until a decision is saved, `--approve` is passed or `defaultProjectTru
 | Mode | `--print` / `-p` (one shot), `--mode text\|json\|rpc`, `--tui-mode regular\|fullscreen`, `--offline` |
 | Sessions | `--continue` / `-c`, `--resume` / `-r`, `--session <path\|id>`, `--session-id <id>`, `--fork <path\|id>`, `--session-dir <dir>`, `--no-session`, `--name` / `-n <name>`, `--export <file> [out.html]` |
 | Tools | `--tools` / `-t <list>` (allowlist), `--exclude-tools` / `-xt <list>`, `--no-tools` / `-nt`, `--no-builtin-tools` / `-nbt` |
+| Permissions | `--permission <rules>` (`tool=action` or `tool:pattern=action`, separated by commas; repeatable, see [Permission flags](#permission-flags)), `--permission-preset <name>` |
 | MCP | `--mcp-config <file>` (MCP servers for this session only, from one JSON file; see [Session MCP servers](#session-mcp-servers)), `--no-mcp` (no MCP server at all for this run: configured, plugin, skill and built-in ones (`ast_grep`, `context7`, `grep_app`, `git_bash`) are neither started nor contacted; `--mcp-config` is unknown beside it) |
 | Memory | `--no-memory` (run without the long-term memory engine: no tools, no recall in the prompt, no background lanes), `--no-memory-lanes` (keep the tools, start no background lanes) |
 | Prompt | `--system-prompt <text>`, `--append-system-prompt <text\|file>` (repeatable), `--no-context-files` / `-nc` (skip `AGENTS.md` / `CLAUDE.md`) |
@@ -77,6 +78,21 @@ An `enabledBuiltinExtensions` list that does not name `memory` keeps it on.
 `--no-memory` and `--no-mcp` for those. Delegated tasks, threads, memory lanes and scheduled jobs a
 session starts inherit both flags. A `--no-session` run never starts facts extraction, reflection or
 dreaming, `/reflect` and `/dream` included, and what it starts runs with `--no-memory-lanes`.
+
+### Permission flags
+
+Every `--permission` on the command line counts, in order, as if the rules stood in one value; the
+last matching rule wins. A later flag can add rules, also an exception to an earlier one
+(`--permission bash=deny --permission "bash:git status=allow"`), but it never lifts an earlier deny:
+
+- When it contradicts the deny (`--permission bash=deny --permission bash=allow`), or when
+  `--permission-preset` names two different modes, mhc says so and stops with exit code 2.
+- When it is not certain to be an exception, the deny stays. That is so for every deny of a path, as one
+  file has many spellings: after `--permission read:secret=deny`, `--permission read:./secret=allow` does
+  not open the file.
+
+A preset does not lift a `--permission` rule, wherever it stands. To make an exception to the deny of a
+path, write both rules in one value, separated by a comma.
 
 ### Git Bash on Windows
 
