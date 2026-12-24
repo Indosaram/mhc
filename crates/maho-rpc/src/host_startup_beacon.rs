@@ -11,6 +11,7 @@ use crate::host_startup_wire::{
     MAX_STARTUP_EVENT_BYTES, StartupHandOff, StartupMilestone, StartupProducerRole,
     encode_startup_hand_off, parse_startup_hand_off, relay_startup_line, startup_event_line,
 };
+use crate::jsonl::{JsonlLineReader, LineRecord};
 use serde_json::Value;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -99,8 +100,8 @@ impl StartupReporter {
         self.release_own();
     }
 
-    /// Reads an async host startup stream and feeds each line (truncating over-limit lines so the
-    /// launcher rejects them) into the shared reporter.
+    /// Reads an async host startup stream and feeds each line into the shared reporter. An
+    /// over-limit line is replaced by an over-limit filler, which the launcher rejects.
     pub fn relay_stream<R>(reporter: Arc<Mutex<Self>>, mut stream: R) -> tokio::task::JoinHandle<()>
     where
         R: AsyncRead + Unpin + Send + 'static,
@@ -110,33 +111,22 @@ impl StartupReporter {
             .unwrap_or_else(PoisonError::into_inner)
             .start_relay();
         tokio::spawn(async move {
-            let mut pending = String::new();
+            let mut lines = JsonlLineReader::new(MAX_STARTUP_EVENT_BYTES)
+                .expect("nonzero startup record limit");
             let mut buf = [0u8; 4096];
             loop {
                 match stream.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
                     Ok(count) => {
-                        pending.push_str(&String::from_utf8_lossy(&buf[..count]));
-                        while let Some(newline) = pending.find('\n') {
-                            let record = pending[..newline].to_owned();
-                            pending.drain(..=newline);
+                        for record in lines.push(&buf[..count]) {
+                            let record = match record {
+                                LineRecord::Line(line) => line,
+                                LineRecord::Oversized => "x".repeat(MAX_STARTUP_EVENT_BYTES + 1),
+                            };
                             reporter
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .push_relayed_record(record);
-                        }
-                        if pending.len() > MAX_STARTUP_EVENT_BYTES {
-                            let cut = pending
-                                .char_indices()
-                                .map(|(i, _)| i)
-                                .find(|&i| i > MAX_STARTUP_EVENT_BYTES)
-                                .unwrap_or(pending.len());
-                            let truncated = pending[..cut].to_owned();
-                            pending.clear();
-                            reporter
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .push_relayed_record(truncated);
                         }
                     }
                 }
@@ -383,7 +373,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn relay_stream_truncates_oversized_record_and_releases_on_eof() {
+    async fn relay_stream_marks_oversized_record_and_releases_on_eof() {
         let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = emitted.clone();
         let mut reporter = StartupReporter::new(move |line| {
@@ -421,6 +411,41 @@ mod tests {
         assert_eq!(
             frame["line"].as_str().map(str::len),
             Some(MAX_STARTUP_EVENT_BYTES + 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relayed_record_split_inside_a_character_arrives_whole() {
+        let emitted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = emitted.clone();
+        let mut reporter = StartupReporter::new(move |line| {
+            sink.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line);
+        });
+        reporter.report("setup\n".into(), StartupMilestone::SupervisorSetup);
+        let line = startup_event_line(
+            &StartupBinding {
+                endpoint: "/tmp/한글.sock".into(),
+                ..binding()
+            },
+            StartupProducerRole::Host,
+            1,
+            StartupMilestone::HostBootstrap,
+        );
+        let inside = line.find('글').expect("character") + 1;
+        let (first, second) = line.as_bytes().split_at(inside);
+        let stream =
+            std::io::Cursor::new(first.to_vec()).chain(std::io::Cursor::new(second.to_vec()));
+        StartupReporter::relay_stream(Arc::new(Mutex::new(reporter)), stream)
+            .await
+            .expect("join");
+        assert_eq!(
+            emitted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(1),
+            Some(&relay_startup_line(line.trim_end()))
         );
     }
 

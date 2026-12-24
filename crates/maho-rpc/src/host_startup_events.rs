@@ -8,6 +8,7 @@ use crate::host_startup_wire::{
     MAX_STARTUP_EVENT_BYTES, STARTUP_EVENT_PROTOCOL_VERSION, StartupBinding, StartupBindingKind,
     StartupMilestone, StartupProducerRole,
 };
+use crate::jsonl::{JsonlLineReader, LineRecord};
 use serde_json::Value;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -83,9 +84,13 @@ impl StartupEventIngress {
         StartupIngressResult::ProtocolFailure
     }
 
+    fn fail_oversized(&self) -> StartupIngressResult {
+        self.fail_protocol("record exceeds 4096 bytes")
+    }
+
     pub fn push_line(&mut self, line: &str) -> StartupIngressResult {
         if line.len() > MAX_STARTUP_EVENT_BYTES {
-            return self.fail_protocol("record exceeds 4096 bytes");
+            return self.fail_oversized();
         }
         let Some(record) = parse_record(line) else {
             return self.fail_protocol("malformed record");
@@ -166,7 +171,7 @@ where
     let mut host = StartupEventIngress::new(controller.clone(), binding, StartupProducerRole::Host);
     let max_line = 2 * MAX_STARTUP_EVENT_BYTES + 64;
     tokio::spawn(async move {
-        let mut pending = String::new();
+        let mut lines = JsonlLineReader::new(max_line).expect("nonzero startup line limit");
         let mut buf = [0u8; 4096];
         while let Ok(count) = stream.read(&mut buf).await {
             if count == 0 {
@@ -175,21 +180,17 @@ where
             if controller.terminal().is_some() {
                 continue;
             }
-            pending.push_str(&String::from_utf8_lossy(&buf[..count]));
-            while let Some(newline) = pending.find('\n') {
-                let line = pending[..newline].to_owned();
-                pending.drain(..=newline);
-                if let Some(relayed) = unwrap_startup_relay(&line) {
-                    host.push_line(&relayed);
-                } else {
-                    supervisor.push_line(&line);
-                }
+            for record in lines.push(&buf[..count]) {
+                match record {
+                    LineRecord::Line(line) => match unwrap_startup_relay(&line) {
+                        Some(relayed) => host.push_line(&relayed),
+                        None => supervisor.push_line(&line),
+                    },
+                    LineRecord::Oversized => supervisor.fail_oversized(),
+                };
                 if controller.terminal().is_some() {
                     break;
                 }
-            }
-            if controller.terminal().is_none() && pending.len() > max_line {
-                supervisor.push_line(&pending);
             }
         }
     })
@@ -352,6 +353,45 @@ mod tests {
         let mut sup2 = StartupEventIngress::new(ctrl2, b, StartupProducerRole::Supervisor);
         let huge = "x".repeat(MAX_STARTUP_EVENT_BYTES + 1);
         assert_eq!(sup2.push_line(&huge), StartupIngressResult::ProtocolFailure);
+    }
+
+    #[tokio::test]
+    async fn an_event_split_inside_a_character_belongs_to_its_attempt() {
+        let ctrl = start_startup_controller(StartupLaunchKind::Initial, VirtualClock::new(), None);
+        let b = StartupBinding {
+            endpoint: "/tmp/한글.sock".into(),
+            ..binding()
+        };
+        let line = startup_event_line(
+            &b,
+            StartupProducerRole::Supervisor,
+            1,
+            StartupMilestone::SupervisorBootstrap,
+        );
+        let inside = line.find('글').expect("character") + 1;
+        let (first, second) = line.as_bytes().split_at(inside);
+        let stream =
+            std::io::Cursor::new(first.to_vec()).chain(std::io::Cursor::new(second.to_vec()));
+        attach_startup_events(stream, ctrl.clone(), b)
+            .await
+            .expect("join");
+        assert_eq!(
+            ctrl.phase(),
+            crate::host_startup_policy::StartupPhase::SupervisorSetup
+        );
+    }
+
+    #[tokio::test]
+    async fn a_line_beyond_the_frame_limit_fails_the_attempt() {
+        let ctrl = start_startup_controller(StartupLaunchKind::Initial, VirtualClock::new(), None);
+        let endless = std::io::Cursor::new(vec![b'x'; 3 * MAX_STARTUP_EVENT_BYTES]);
+        attach_startup_events(endless, ctrl.clone(), binding())
+            .await
+            .expect("join");
+        assert!(matches!(
+            ctrl.terminal(),
+            Some(StartupOutcome::Failed { .. })
+        ));
     }
 
     #[tokio::test]
