@@ -1643,13 +1643,24 @@ impl InteractiveMode {
             self.install_native_tool_renderers(name, renderers);
         }
     }
-    pub(crate) fn set_terminal_dimensions(&self, columns: usize, rows: usize) {
-        self.terminal_dimensions.set((
-            u16::try_from(columns).unwrap_or(u16::MAX),
-            u16::try_from(rows).unwrap_or(u16::MAX),
-        ));
+    pub fn set_terminal_dimensions(&self, columns: u16, rows: u16) {
+        self.terminal_dimensions.set((columns, rows));
     }
-    pub(crate) fn set_mounted_renderer(
+    /// The columns a mounted, visible side column leaves for the transcript and the dock.
+    fn transcript_width(&self, terminal: usize) -> usize {
+        let fullscreen = self
+            .mounted_renderer
+            .as_ref()
+            .and_then(std::rc::Weak::upgrade)
+            .is_some_and(|renderer| !renderer.borrow().is_regular());
+        match &self.side_column {
+            Some(column) if fullscreen && terminal >= column.min_columns => terminal
+                .saturating_sub((column.width)(terminal))
+                .max(column.min_transcript_columns.min(terminal)),
+            _ => terminal,
+        }
+    }
+    pub fn set_mounted_renderer(
         &mut self,
         renderer: Rc<RefCell<crate::tui_renderer::InteractiveTui>>,
     ) {
@@ -16419,12 +16430,14 @@ impl InteractiveMode {
         self.drain_events();
         self.tick(self.clock.elapsed().as_secs_f64() * 1000.0);
         self.reuse_cached_document = false;
+        let width = self.transcript_width(width);
         let rendered = (self.render_document(width), self.render_dock(width));
         self.finish_render_frame();
         rendered
     }
     pub fn render_dialog_dock_if_cached(&mut self, width: usize) -> Option<(usize, Vec<String>)> {
         let reuse = std::mem::take(&mut self.reuse_cached_document);
+        let width = self.transcript_width(width);
         let (cached_width, doc_len) = self.cached_document_meta?;
         if !reuse
             || cached_width != width

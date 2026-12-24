@@ -109,10 +109,9 @@ impl InteractiveTerminal {
         if !self.started {
             return;
         }
-        self.mode.borrow().set_terminal_dimensions(
-            usize::from(terminal.columns()),
-            usize::from(terminal.rows()),
-        );
+        self.mode
+            .borrow()
+            .set_terminal_dimensions(terminal.columns(), terminal.rows());
         self.mode.borrow_mut().drain_events();
         self.mode.borrow_mut().tick_now();
         self.mode
