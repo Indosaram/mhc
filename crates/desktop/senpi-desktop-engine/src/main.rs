@@ -140,6 +140,11 @@ where
             return ExitCode::from(USAGE_ERROR);
         }
     };
+    // Without it chords use the US positions; the engine works otherwise.
+    #[cfg(target_os = "macos")]
+    if let Err(error) = senpi_desktop_backend_macos::read_keyboard_layout() {
+        eprintln!("senpi-desktop-engine: {error}");
+    }
     match Engine::start(config) {
         Ok(engine) => block_on(serve(Arc::new(engine))),
         Err(error) => fail(&error.to_string()),

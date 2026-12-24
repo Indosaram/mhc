@@ -31,6 +31,7 @@ use held::{Held, KeyRoute};
 
 pub(crate) use self::canary::CANARY_STOP_REASON;
 pub use self::canary::{CanaryMode, CanaryResult};
+pub use self::cgevent::read_keyboard_layout;
 pub(crate) use self::cgevent::{event_source, modifier_flags, mouse_event, probe_event};
 pub(crate) use self::keys::{active_layout, key_code, update_modifier, LayoutChar};
 pub(crate) use self::release::post_helper_release;

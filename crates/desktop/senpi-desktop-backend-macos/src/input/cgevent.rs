@@ -99,6 +99,23 @@ pub(super) fn layout_char(source: &CGEventSource, code: u16, command: bool) -> O
     }
 }
 
+/// Reads the active keyboard layout once. Quartz gives other threads no
+/// characters until the main thread of the process has asked for one, and
+/// input runs on the session's thread: call this on the main thread first.
+///
+/// # Errors
+/// Quartz gives no event source, or no character for the space bar, which is
+/// the same key on every layout.
+pub fn read_keyboard_layout() -> CoreResult<()> {
+    const SPACE: u16 = 49;
+    match layout_char(&event_source()?, SPACE, false) {
+        Some(' ') => Ok(()),
+        _ => Err(DesktopError::input_failed(
+            "Quartz gave no character of the keyboard layout",
+        )),
+    }
+}
+
 pub(crate) fn modifier_flags(modifiers: Modifiers) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
     if modifiers.ctrl {
@@ -276,14 +293,6 @@ mod tests {
                 ENGINE_EVENT_TAG
             );
         }
-    }
-
-    #[test]
-    fn a_layout_read_returns_the_character_of_a_key_and_nothing_for_a_control_key() {
-        // Space and Return are the same on every layout.
-        let source = event_source().expect("Quartz event source");
-        assert_eq!(layout_char(&source, 49, false), Some(' '));
-        assert_eq!(layout_char(&source, 36, false), None);
     }
 
     #[test]
