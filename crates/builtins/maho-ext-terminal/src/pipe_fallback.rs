@@ -62,12 +62,15 @@ fn signalled(
 }
 
 /// The child of a session as a kill finds it: with everything it started.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ChildTree {
     pid: u32,
     /// Tells the child from a later process with its pid.
     #[cfg(windows)]
     created: Option<u64>,
+    /// What refused a kill so far, for the next one.
+    #[cfg(windows)]
+    refused: Arc<Mutex<Vec<(u32, u64)>>>,
 }
 
 impl ChildTree {
@@ -76,26 +79,32 @@ impl ChildTree {
             pid: child.id(),
             #[cfg(windows)]
             created: maho_pty::creation_time(child.id()),
+            #[cfg(windows)]
+            refused: Arc::default(),
         }
     }
 
     /// A process that is already gone is a success; one that refuses is an error.
     #[cfg(unix)]
-    fn terminate(self, signal: &str) -> PtyResult<()> {
+    fn terminate(&self, signal: &str) -> PtyResult<()> {
         terminate_child_tree(self.pid, signal).map(|_| ())
     }
 
     /// Windows has no softer end, so every signal is a forced kill. A process that is already gone is
     /// a success; one that refuses is an error.
     #[cfg(windows)]
-    fn terminate(self, _signal: &str) -> PtyResult<()> {
+    fn terminate(&self, _signal: &str) -> PtyResult<()> {
         let created = self.created.ok_or_else(|| {
             PtyError::from(std::io::Error::other(format!(
                 "process {} was not killed: the system does not tell when it started",
                 self.pid
             )))
         })?;
-        maho_pty::terminate_process_tree(self.pid, created).map_err(PtyError::from)
+        let mut refused = self
+            .refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        maho_pty::terminate_process_tree(self.pid, created, &mut refused).map_err(PtyError::from)
     }
 }
 
@@ -203,6 +212,7 @@ impl PipeFallbackSession {
         let finished = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
         let timeout_cancel = options.timeout.map(|timeout| {
+            let tree = tree.clone();
             let (sender, receiver) = std::sync::mpsc::channel::<()>();
             let finished = Arc::clone(&finished);
             let timed_out = Arc::clone(&timed_out);
