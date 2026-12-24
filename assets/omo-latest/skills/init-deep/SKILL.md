@@ -66,7 +66,7 @@ todowrite([
 
 ### 1.1 Measure in ONE code-execution step
 
-Run the script; do not estimate by hand:
+Run the script; do not estimate by hand. If `python3` is missing or opens the Microsoft Store (common on Windows), use `python`, or `uv run --no-project --python 3.12 python`, in its place. This applies to every script of this skill:
 
 ```bash
 python3 <skill-dir>/scripts/size_route.py --max-depth=3 --max-nodes=64

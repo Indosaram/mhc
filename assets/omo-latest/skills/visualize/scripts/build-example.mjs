@@ -4,6 +4,7 @@
 // Usage: node build-example.mjs <data.csv> <out.html> [--empty]
 // The figure is static SVG + HTML (works with scripts off); a tiny script only adds hover titles.
 import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
 
 const [csvPath, outPath, flag] = process.argv.slice(2);
 if (!csvPath || !outPath) {
@@ -12,7 +13,7 @@ if (!csvPath || !outPath) {
 }
 
 // 1. Compute (reproducible; this exact text is printed in the "how computed" block).
-const METHOD = `rows = csv(${csvPath.split("/").pop()}); keep week, median_build_s;
+const METHOD = `rows = csv(${basename(csvPath)}); keep week, median_build_s;
 change = (mean(last 3 weeks) - mean(first 3 weeks)) / mean(first 3 weeks)`;
 const rows = flag === "--empty" ? [] : readFileSync(csvPath, "utf8").trim().split(/\r?\n/).slice(1).map((l) => {
 	const [week, v] = l.split(",");

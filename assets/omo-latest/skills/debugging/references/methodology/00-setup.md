@@ -93,6 +93,7 @@ Goal: <one-sentence user request>
      BEFORE it is created. The rule is journal-then-modify. -->
 - [ ] `src/foo.py` — added `breakpoint()` on 2 lines. Revert: `git checkout src/foo.py`
 - [ ] tmux session `debug-server`. Kill: `tmux kill-session -t debug-server`
+- [ ] debugger process 48213 (`dlv`). Stop: `kill 48213`
 - [ ] `/tmp/debug-payload.json`. Remove: `rm /tmp/debug-payload.json`
 - [ ] env var in current shell: `FOO_BASE_URL=...`. Unset when done.
 - [ ] GDB session save: `~/ghidra-projects/scratch.gzf`. Remove if not promoting.

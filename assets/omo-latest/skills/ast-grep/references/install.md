@@ -4,7 +4,7 @@ The skill ships an `install.sh` (POSIX) and `install.ps1` (Windows) that try eve
 
 ```bash
 bash install.sh                        # macOS / Linux / WSL / Git Bash
-pwsh -File install.ps1                 # Windows PowerShell
+powershell -ExecutionPolicy Bypass -File install.ps1   # Windows (5.1 or newer)
 ```
 
 This page exists for the (rare) case the installer cannot find a working method, or you want to install ast-grep manually.
