@@ -762,6 +762,139 @@ fn wait_for_console_input(timeout: std::time::Duration) -> Result<bool, Terminal
     }
 }
 
+/// Reports console input without reading any, so that an async loop need not block on the console.
+///
+/// A thread waits on the handle. The handle stays signalled until the queued records are read, so the
+/// thread reports once and waits again only after the next [`arm`](Self::arm). Mouse, focus and size
+/// records count as input too: read them all, or the next wait ends at once.
+#[cfg(windows)]
+pub struct ConsoleInputWatch {
+    handles: Arc<WatchHandles>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+struct WatchHandles {
+    input: std::os::windows::io::OwnedHandle,
+    /// Stays set once the watch ends.
+    cancel: std::os::windows::io::OwnedHandle,
+    /// Reset by the wait it ends.
+    arm: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl ConsoleInputWatch {
+    /// Fails when `input` cannot be waited on.
+    pub fn start(
+        input: std::os::windows::io::OwnedHandle,
+        on_input: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Threading::INFINITE;
+        wait_for_any([&input], 0)?;
+        let handles = Arc::new(WatchHandles {
+            input,
+            cancel: create_event(true)?,
+            arm: create_event(false)?,
+        });
+        let watched = Arc::clone(&handles);
+        let thread = std::thread::Builder::new()
+            .name("console-input".into())
+            .spawn(move || {
+                let WatchHandles { input, cancel, arm } = &*watched;
+                while let Ok(Some(1)) = wait_for_any([cancel, arm], INFINITE) {
+                    match wait_for_any([cancel, input], INFINITE) {
+                        Ok(Some(0)) => break,
+                        // A failed wait counts as input: the read that follows gets the error.
+                        _ => on_input(),
+                    }
+                }
+            })?;
+        Ok(Self {
+            handles,
+            thread: Some(thread),
+        })
+    }
+
+    /// Whether there is something to read right now; an error counts, so that the read reports it.
+    pub fn has_input(&self) -> bool {
+        !matches!(wait_for_any([&self.handles.input], 0), Ok(None))
+    }
+
+    /// Asks for one report of the next input.
+    pub fn arm(&self) -> std::io::Result<()> {
+        set_event(&self.handles.arm)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleInputWatch {
+    fn drop(&mut self) {
+        // Without the event the thread would never end, and neither would the join.
+        if set_event(&self.handles.cancel).is_ok()
+            && let Some(thread) = self.thread.take()
+        {
+            // It can only have panicked in `on_input`, and the panic hook reported that.
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The index of the first signalled handle; `Ok(None)` when none is within `millis`.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn wait_for_any<const N: usize>(
+    handles: [&std::os::windows::io::OwnedHandle; N],
+    millis: u32,
+) -> std::io::Result<Option<usize>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+
+    let raw = handles.map(|handle| handle.as_raw_handle());
+    // SAFETY: `raw` holds N handles, and `handles` borrows their owners, so they stay open.
+    match unsafe { WaitForMultipleObjects(N as u32, raw.as_ptr(), 0, millis) } {
+        WAIT_TIMEOUT => Ok(None),
+        WAIT_FAILED => Err(std::io::Error::last_os_error()),
+        signalled => Ok(Some((signalled - WAIT_OBJECT_0) as usize)),
+    }
+}
+
+/// An unnamed event that is not set.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn create_event(manual_reset: bool) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    // SAFETY: both pointers may be null: default security, no name.
+    let event = unsafe {
+        CreateEventW(
+            std::ptr::null(),
+            i32::from(manual_reset),
+            0,
+            std::ptr::null(),
+        )
+    };
+    if event.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the call above returned this handle, and nothing else owns it.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn set_event(event: &std::os::windows::io::OwnedHandle) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::SetEvent;
+
+    // SAFETY: `event` is borrowed, so the handle stays open during the call.
+    if unsafe { SetEvent(event.as_raw_handle()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Resolution of a [\`ProcessTerminal::query_cursor_position\`] call.
 #[derive(Clone, Default)]
 pub struct CursorQueryTicket(Rc<RefCell<Option<Option<CursorPosition>>>>);

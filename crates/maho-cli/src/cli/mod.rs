@@ -59,6 +59,7 @@ pub mod project_context;
 pub mod project_trust;
 pub mod project_trust_headless;
 pub mod prompt_size_inventory;
+pub mod quit_signals;
 pub mod reasoning_host;
 pub mod runtime;
 pub mod session_gateway;
