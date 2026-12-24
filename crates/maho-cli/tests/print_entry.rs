@@ -223,14 +223,17 @@ async fn a_failing_proxy_is_named_in_the_error_of_every_api() {
     tokio::spawn(async move {
         loop {
             let (mut client, _) = refusing.accept().await.expect("accept");
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(client.read_u8().await.expect("request head"));
-            }
-            client
-                .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
-                .await
-                .expect("refuse");
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    // An mhc that ends may leave a connection without a whole request.
+                    let Ok(byte) = client.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let _ = client.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            });
         }
     });
     let dir = tempfile::tempdir().expect("home");
