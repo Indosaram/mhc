@@ -1033,6 +1033,29 @@ async fn a_server_that_never_answers_ends_the_attempt_at_the_health_threshold() 
 }
 
 #[tokio::test]
+async fn a_proxy_that_never_answers_is_named() {
+    let (silent, _contacted) = start_silent_server().await;
+    let proxy = silent.strip_prefix("http://").expect("http URL");
+    let options = CursorAgentOptions {
+        stream_health_fail_threshold_ms: Some(100),
+        stream_stall_max_retries: Some(0),
+        ..options_through(proxy.parse().expect("address"))
+    };
+    let (_events, message) = tokio::time::timeout(
+        Duration::from_secs(10),
+        collect("https://cursor.invalid", options, hello_context()),
+    )
+    .await
+    .expect("the attempt ended");
+    assert_eq!(
+        message.error_message,
+        Some(format!(
+            "Cursor connection through the proxy http://{proxy} timed out after 100ms"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn an_abort_ends_a_connection_the_server_never_answers() {
     let (base_url, contacted) = start_silent_server().await;
     let controller = maho_ai::utils::abort::AbortController::new();

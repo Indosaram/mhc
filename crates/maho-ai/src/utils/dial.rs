@@ -87,13 +87,19 @@ pub async fn connect(
                 target: address,
                 source,
             })?,
-        None => tcp(&address).await?,
+        None => tcp(&*address).await?,
     };
     if matches!(target.scheme(), "https" | "wss") {
         Ok(start_tls(stream, target, alpn).await?)
     } else {
         Ok(stream)
     }
+}
+
+/// The proxy [`connect`] would use for `target`, without its credentials.
+pub fn proxy_in_use(target: &str, env: Option<&ProviderEnv>) -> Option<String> {
+    let proxy = proxy_for(&Url::parse(target).ok()?, env).ok()??;
+    Some(proxy_name(&proxy))
 }
 
 /// `host:port`, with an IPv6 host in brackets.
@@ -117,7 +123,14 @@ fn proxy_for(target: &Url, env: Option<&ProviderEnv>) -> Result<Option<Url>, Pro
     resolve_http_proxy_url_for_target(&target, env)
 }
 
-async fn tcp(address: &str) -> io::Result<BoxedStream> {
+/// A name lookup fails with no error kind of its own. A name server may answer a moment later.
+async fn lookup(address: &str) -> io::Result<impl Iterator<Item = SocketAddr>> {
+    lookup_host(address)
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::HostUnreachable, error.to_string()))
+}
+
+async fn tcp(address: impl tokio::net::ToSocketAddrs) -> io::Result<BoxedStream> {
     let stream = TcpStream::connect(address).await?;
     // Only a latency hint: a connection that already failed reports that at its first read.
     let _ = stream.set_nodelay(true);
@@ -141,7 +154,8 @@ async fn start_tls(stream: BoxedStream, url: &Url, alpn: &[&[u8]]) -> io::Result
 /// Asks `proxy` for a connection to `target`, a `host:port`.
 async fn tunnel(proxy: &Url, target: &str) -> io::Result<BoxedStream> {
     let address = address(proxy).ok_or(io::ErrorKind::InvalidInput)?;
-    let mut stream = tcp(&address).await.map_err(|error| {
+    let addresses: Vec<SocketAddr> = lookup(&address).await?.collect();
+    let mut stream = tcp(&addresses[..]).await.map_err(|error| {
         if error.kind() == io::ErrorKind::ConnectionRefused {
             io::Error::new(error.kind(), PROXY_NOT_LISTENING)
         } else {
@@ -201,8 +215,8 @@ async fn connect_handshake(
         .ok_or_else(not_http)?;
     match code {
         200..=299 => Ok(()),
-        // The proxy tried and could not reach the target.
-        500..=599 => Err(io::Error::new(
+        // The proxy is busy, or tried and could not reach the target.
+        408 | 429 | 500..=599 => Err(io::Error::new(
             io::ErrorKind::HostUnreachable,
             format!("the proxy answered {status}"),
         )),
@@ -229,7 +243,7 @@ async fn socks_destination(target: &str, resolve_here: bool) -> io::Result<Vec<u
     let address = match target.parse::<SocketAddr>() {
         Ok(address) => Some(address),
         Err(_) if resolve_here => Some(
-            lookup_host(target)
+            lookup(target)
                 .await?
                 .min_by_key(SocketAddr::is_ipv6)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))?,
@@ -483,6 +497,11 @@ mod tests {
                 true,
             ),
             (
+                "HTTP/1.1 429 Too Many Requests",
+                "the proxy answered 429 Too Many Requests",
+                true,
+            ),
+            (
                 "SSH-2.0-server",
                 "the proxy did not answer as an HTTP proxy",
                 false,
@@ -502,6 +521,17 @@ mod tests {
             );
             assert_eq!(error.may_pass(), may_pass, "{answer}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_name_that_does_not_resolve_may_do_so_later() {
+        let env = env(&[("HTTPS_PROXY", "http://proxy.invalid:3128".to_owned())]);
+        let error = connect(&url("https://origin.invalid/"), &[], Some(&env))
+            .await
+            .err()
+            .expect("no such name");
+        assert!(error.to_string().contains("proxy.invalid:3128"), "{error}");
+        assert!(error.may_pass(), "{error}");
     }
 
     #[tokio::test]

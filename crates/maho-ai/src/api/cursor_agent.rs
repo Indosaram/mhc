@@ -48,7 +48,7 @@ use crate::utils::abort::AbortSignal;
 use crate::utils::block_symbols::StreamingBlockState;
 use crate::utils::cursor_context_limit::record_cursor_context_limit;
 use crate::utils::diagnostics::now_ms;
-use crate::utils::dial::connect;
+use crate::utils::dial::{connect, proxy_in_use};
 use crate::utils::event_stream::AssistantMessageEventStream;
 use crate::utils::headers::provider_headers_to_record;
 use crate::utils::json_parse::{parse_json_with_repair, parse_streaming_json};
@@ -6216,8 +6216,13 @@ async fn run_attempt(ctx: &mut AttemptContext<'_>) -> Result<AttemptOutcome, Str
             return Err(StreamFailure { message: "Request was aborted".to_owned(), retryable: None });
         }
         () = tokio::time::sleep(Duration::from_millis(health_fail_threshold_ms)) => {
+            let through = proxy_in_use(&base_url, ctx.options.base.request.env.as_ref())
+                .map(|proxy| format!(" through the proxy {proxy}"))
+                .unwrap_or_default();
             return Err(StreamFailure {
-                message: format!("Cursor connection timed out after {health_fail_threshold_ms}ms"),
+                message: format!(
+                    "Cursor connection{through} timed out after {health_fail_threshold_ms}ms"
+                ),
                 retryable: Some(CursorStreamRetryCause::Connect),
             });
         }
