@@ -1,6 +1,7 @@
 //! Port of senpi `packages/agent/src/execution/prepared/executor-body.ts`.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use maho_ai::types::{AssistantMessage, ContentBlock};
 use maho_ai::utils::abort::AbortSignal;
@@ -13,6 +14,11 @@ use crate::types::{
 };
 
 use super::executor_types::PreparationPipeline;
+
+/// How long an aborted tool keeps running, after its call has settled, to see the abort and end the
+/// processes it started: longer than the interrupt grace of an eval kernel. Upstream's
+/// `Promise.race` lets the losing tool run without a limit.
+const ABORT_CLEANUP: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct PreparedBody {
@@ -65,17 +71,17 @@ pub async fn run_body(
         }
     });
 
-    let execution = invoke_with_input(body.input.clone(), || {
+    let mut execution = Box::pin(invoke_with_input(body.input.clone(), || {
         (body.tool.execute)(
             body.tool_call.id.clone(),
             body.args.clone(),
             signal.clone(),
             Some(wrapped_update),
         )
-    });
+    }));
 
     let outcome = tokio::select! {
-        settled = execution => {
+        settled = &mut execution => {
             let is_error = settled.is_error == Some(true);
             BodyOutcome { result: settled, is_error }
         }
@@ -85,6 +91,11 @@ pub async fn run_body(
                 None => std::future::pending::<()>().await,
             }
         } => {
+            // Dropped here, a tool that waits for its signal would never see the abort and its
+            // children would run on. The call settles now; the tool cleans up behind it.
+            maho_ai::wasm_rt::spawn_detached(async move {
+                let _ = maho_ai::wasm_rt::timeout(ABORT_CLEANUP, execution).await;
+            });
             BodyOutcome {
                 result: error_result("Tool execution aborted"),
                 is_error: true,

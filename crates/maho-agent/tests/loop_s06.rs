@@ -28,7 +28,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::support::{
-    assistant, message_stream, scripted_stream_fn, test_model, text_block, tool_call, user_message,
+    assistant, message_stream, result_tool, scripted_stream_fn, test_model, text_block, tool_call,
+    user_message,
 };
 
 fn event_kind(event: &AgentEvent) -> &'static str {
@@ -683,4 +684,87 @@ async fn stream_keepalive_extends_silence_window_on_activity_and_caps_keepalive_
     );
 
     let _ = StreamError::new("unused");
+}
+
+fn aborted_tool_agent(execute: maho_agent::AgentToolExecute) -> Arc<Agent> {
+    let mut tool = result_tool("wait", AgentToolResult::text("unused"));
+    tool.execute = execute;
+    Arc::new(Agent::new(AgentOptions {
+        initial_state: Some(PartialAgentState {
+            model: Some(test_model()),
+            tools: Some(vec![tool]),
+            ..Default::default()
+        }),
+        stream_fn: Some(scripted_stream_fn(vec![
+            assistant(
+                vec![tool_call("call-1", "wait", json!({}))],
+                StopReason::ToolUse,
+            ),
+            assistant(vec![text_block("done")], StopReason::Stop),
+        ])),
+        ..Default::default()
+    }))
+}
+
+/// The turn ends at once, and the tool that waits for its signal still gets to end its children.
+#[tokio::test]
+async fn aborted_tool_cleans_up_without_holding_the_turn() {
+    let (started, mut starts) = tokio::sync::mpsc::channel(1);
+    let (cleaned, mut cleanups) = tokio::sync::mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = release.clone();
+    let agent = aborted_tool_agent(Arc::new(move |_, _, signal, _| {
+        let (started, cleaned, gate) = (started.clone(), cleaned.clone(), gate.clone());
+        Box::pin(async move {
+            started.send(()).await.expect("started");
+            signal.expect("signal").cancelled().await;
+            gate.notified().await;
+            cleaned.send(()).await.expect("cleaned");
+            AgentToolResult::text("too late")
+        })
+    }));
+    let runner = agent.clone();
+    let turn = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("run")).await });
+    let limit = std::time::Duration::from_secs(5);
+    tokio::time::timeout(limit, starts.recv())
+        .await
+        .expect("tool started")
+        .expect("start event");
+    agent.abort(None);
+    tokio::time::timeout(limit, turn)
+        .await
+        .expect("the turn does not wait for the cleanup")
+        .expect("join");
+    assert!(cleanups.try_recv().is_err());
+    release.notify_one();
+    tokio::time::timeout(limit, cleanups.recv())
+        .await
+        .expect("cleanup finished")
+        .expect("cleanup event");
+}
+
+/// A tool that ignores the abort is dropped after a bounded time.
+#[tokio::test(start_paused = true)]
+async fn aborted_tool_that_ignores_its_signal_is_dropped() {
+    let (started, mut starts) = tokio::sync::mpsc::channel(1);
+    let (alive, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+    let alive = std::sync::Mutex::new(Some(alive));
+    let agent = aborted_tool_agent(Arc::new(move |_, _, _, _| {
+        let started = started.clone();
+        let alive = alive.lock().expect("alive").take();
+        Box::pin(async move {
+            let _alive = alive;
+            started.send(()).await.expect("started");
+            std::future::pending().await
+        })
+    }));
+    let runner = agent.clone();
+    let turn = tokio::spawn(async move { runner.prompt(AgentPromptInput::text("run")).await });
+    starts.recv().await.expect("start event");
+    agent.abort(None);
+    turn.await.expect("join");
+    let end = tokio::time::timeout(std::time::Duration::from_secs(60), dropped.recv())
+        .await
+        .expect("tool dropped");
+    assert!(end.is_none());
 }
