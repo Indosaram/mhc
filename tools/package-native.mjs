@@ -1384,6 +1384,8 @@ async function selfTest() {
 		const realOverlay = await readLatestOverlay(join(realRepo, LATEST_ASSETS_DIR));
 		check("the repository overlay declares a selection of skills", realOverlay.names.length > 0 && realOverlay.names.length === Object.keys(realOverlay.declared).length);
 		check("the repository overlay selects the browser skill it declares a runtime for", realOverlay.browserRuntime === null || realOverlay.names.includes(realOverlay.browserRuntime.skill));
+		const staleOverlay = await resolveLatestSkillSources(realOverlay).then(() => "", (error) => ` (${error.message})`);
+		check(`the repository overlay declares the bytes of every skill file${staleOverlay}`, staleOverlay === "");
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

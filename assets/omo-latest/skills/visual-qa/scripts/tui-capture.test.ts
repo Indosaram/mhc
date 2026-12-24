@@ -76,6 +76,24 @@ test("spawned command in a PTY resolves the wait on its output", async () => {
 	expect(meta.teardown.signal).toBe("SIGTERM")
 })
 
+test("--offline-model points every home variable at the scratch home", async () => {
+	const program = join(scratch, "homes.mjs")
+	// Reading stdin keeps the program alive until teardown.
+	writeFileSync(
+		program,
+		`const { HOME, USERPROFILE, MAHO_CODING_AGENT_DIR } = process.env
+console.log(HOME === USERPROFILE && MAHO_CODING_AGENT_DIR.startsWith(HOME) ? "HOMES_MATCH" : "HOMES_DIFFER")
+process.stdin.resume()
+`,
+	)
+	const out = join(scratch, "offline")
+	const real = join(scratch, "realhome")
+	const r = await run(["--command", `bun "${program}"`, "--offline-model", "--wait-for", "HOMES_(MATCH|DIFFER)", "--evidence-dir", out, "--no-png", "--timeout", "10000"], { env: { USERPROFILE: real } })
+	expect(r.stderr).toBe("")
+	expect(r.code).toBe(0)
+	expect(readFileSync(join(out, "terminal.txt"), "utf8")).toContain("HOMES_MATCH")
+})
+
 test("a missing @xterm/headless exits 2 naming the module", async () => {
 	const cwd = mkdtempSync(join(scratch, "nodeps-"))
 	const home = mkdtempSync(join(scratch, "emptyhome-"))

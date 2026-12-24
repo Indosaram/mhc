@@ -190,7 +190,7 @@ function startOfflineModel() {
 	writeFileSync(join(cwd, ".maho/onboarding-completed"), "");
 	return {
 		server, home, cwd,
-		env: { HOME: home, MAHO_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local/share"), PI_OFFLINE: "1", DO_NOT_TRACK: "1" },
+		env: { HOME: home, USERPROFILE: home, MAHO_CODING_AGENT_DIR: agent, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local/share"), PI_OFFLINE: "1", DO_NOT_TRACK: "1" },
 	};
 }
 

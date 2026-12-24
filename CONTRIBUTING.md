@@ -51,10 +51,18 @@ suite on your own machine; GitHub Actions is disabled for this repository (see [
   generator that produced it was removed with the OmO composition root, so it is not regenerated in
   this repository; `bun tools/package-native.mjs --schema <path>` stages a replacement for a build
   that has one.
-- TUI visual QA: the builtin skills (`ultrawork`, `visual-qa`, `ulw-loop`, `ulw-execute`) refer to
-  `script/qa/web-terminal-visual-qa.mjs`. That script lives in the oh-my-openagent checkout, not in
-  this repository (the skills under `assets/omo-latest` are byte-exact upstream copies), so run it as
-  `bun "$OMO_SRC/script/qa/web-terminal-visual-qa.mjs" --title <surface> --command <cmd> --evidence-dir <dir>`.
+- Builtin skills live in `assets/omo-latest/skills` and carry mhc's own changes: list a change to a skill
+  taken from upstream in [MIT-SKILLS.md](assets/omo-latest/MIT-SKILLS.md). `assets/omo-latest/manifest.json`
+  records the size and sha256 of every shipped skill file. Update its entry when you change a file;
+  otherwise `bun tools/package-native.mjs --self-test` and packaging fail.
+- The skill script tests need Node.js and [uv](https://docs.astral.sh/uv/) besides Bun:
+  `node --test tools/ulw-bench/skill-scripts.test.mjs`,
+  `uv run --no-project --python 3.12 --with typer python -B tools/ulw-bench/skill_scripts_test.py`,
+  `uv run --no-project --python 3.12 --with cryptography python -B tools/ulw-bench/cookie_scripts_test.py` and
+  `bun test assets/omo-latest/skills/visual-qa/scripts`.
+- TUI visual QA uses the script of the `visual-qa` skill (it needs `@xterm/headless`, which
+  `bun install` in `tools/golden` provides):
+  `bun assets/omo-latest/skills/visual-qa/scripts/tui-capture.mjs --title <surface> --command <cmd> --evidence-dir <dir>`.
 
 ## Commits
 
