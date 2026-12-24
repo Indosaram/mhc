@@ -2,9 +2,12 @@
 //! (independent branches continue, dependents are skipped), settle, automatic infrastructure
 //! retries with exponential backoff, durability (journal + atomic record) and recovery of runs
 //! whose owning process ended. The remaining run operations live in [`crate::scheduler_ops`].
-use crate::definition::{Limits, WorkflowDefinition, fingerprint, validate};
-use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest};
+use crate::definition::{
+    Limits, ValidationIssue, WorkflowDefinition, WorkflowNode, fingerprint, validate,
+};
+use crate::executor::{ChildOutcome, ChildProbe, NodeExecutor, NodeRequest, StartError};
 use crate::graph::{dependency_map, downstream, wave_numbers};
+use crate::handoff::{NodeOutput, new_fence, render_prompt};
 use crate::settings::DagSettings;
 use crate::skills::{SkillResolver, skill_prefix};
 use crate::state::{
@@ -70,6 +73,17 @@ impl WorkflowError {
             message: message.into(),
             ..Self::default()
         }
+    }
+    /// `invalid_definition` carrying `issues` and the nodes they name.
+    pub(crate) fn invalid_definition(
+        message: impl Into<String>,
+        issues: Vec<ValidationIssue>,
+    ) -> Self {
+        let ids: BTreeSet<String> = issues.iter().filter_map(|i| i.node_id.clone()).collect();
+        let mut error =
+            Self::new("invalid_definition", message).with_nodes(ids.into_iter().collect());
+        error.errors = issues;
+        error
     }
     pub fn with_nodes(mut self, ids: Vec<String>) -> Self {
         self.node_ids = ids;
@@ -315,7 +329,7 @@ impl WorkflowScheduler {
         runs
     }
 
-    /// Spec §3.1: validate, reuse or reject by key, then create and start a run.
+    /// Spec §3.1: reuse by key, validate, reject a conflicting key, then create and start a run.
     ///
     /// # Errors
     /// `invalid_definition`, `invalid_arguments`, `definition_conflict`, `run_limit_exceeded`.
@@ -330,30 +344,6 @@ impl WorkflowScheduler {
                 "definition.key is required",
             ));
         }
-        let issues = validate(
-            &definition,
-            Limits {
-                max_nodes: self.settings.max_nodes_per_run,
-                max_prompt_bytes: self.settings.max_prompt_bytes,
-            },
-        );
-        if !issues.is_empty() {
-            let mut error = WorkflowError::new(
-                "invalid_definition",
-                format!(
-                    "the workflow definition has {} problem(s); no run was created",
-                    issues.len()
-                ),
-            );
-            error.node_ids = issues
-                .iter()
-                .filter_map(|i| i.node_id.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            error.errors = issues;
-            return Err(error);
-        }
         let print = fingerprint(&definition);
         let key_hash = WorkflowStore::key_hash(&caller.session_id, &definition.key);
         let _guard = self
@@ -365,28 +355,47 @@ impl WorkflowScheduler {
                     "another start with this key is in progress",
                 )
             })?;
-        if let Some(entry) = self.store.lookup_key(&caller.session_id, &definition.key) {
-            let existing = self
-                .live_run(&entry.run_id)
-                .map(|live| lock(&live.run).clone())
-                .or_else(|| self.store.load(&entry.run_id));
-            if let Some(existing) = existing {
-                if existing.fingerprint == print {
-                    return Ok(StartOutcome {
-                        warnings: existing.warnings.clone(),
-                        diagnostics: existing.diagnostics.clone(),
-                        run: existing,
-                        reused: true,
-                    });
-                }
-                return Err(WorkflowError::new(
-                    "definition_conflict",
-                    format!(
-                        "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
-                        definition.key, existing.run_id
-                    ),
-                ));
-            }
+        let existing = self
+            .store
+            .lookup_key(&caller.session_id, &definition.key)
+            .and_then(|entry| {
+                self.live_run(&entry.run_id)
+                    .map(|live| lock(&live.run).clone())
+                    .or_else(|| self.store.load(&entry.run_id))
+            });
+        // Before validation: a run accepted under earlier rules stays reusable.
+        if let Some(existing) = existing.as_ref().filter(|run| run.fingerprint == print) {
+            return Ok(StartOutcome {
+                warnings: existing.warnings.clone(),
+                diagnostics: existing.diagnostics.clone(),
+                run: existing.clone(),
+                reused: true,
+            });
+        }
+        let issues = validate(
+            &definition,
+            Limits {
+                max_nodes: self.settings.max_nodes_per_run,
+                max_prompt_bytes: self.settings.max_prompt_bytes,
+            },
+        );
+        if !issues.is_empty() {
+            return Err(WorkflowError::invalid_definition(
+                format!(
+                    "the workflow definition has {} problem(s); no run was created",
+                    issues.len()
+                ),
+                issues,
+            ));
+        }
+        if let Some(existing) = existing {
+            return Err(WorkflowError::new(
+                "definition_conflict",
+                format!(
+                    "key \"{}\" already belongs to run {} with a different definition; use amend or a new key",
+                    definition.key, existing.run_id
+                ),
+            ));
         }
         let count = self.runs_of(&caller.session_id).len();
         if count >= self.settings.max_runs_per_session {
@@ -583,13 +592,45 @@ impl WorkflowScheduler {
                     error.code, error.message
                 ));
             }
-            text.push_str(". Use workflow action=snapshot for details.");
+            text.push_str(&format!(
+                ".\n{}",
+                self.report_of(&run.run_id, &self.results_of(run))
+            ));
             notices.push((
                 waker.notifier,
                 text,
                 json!({"run_id": run.run_id, "status": run.status.as_str(), "kind": "run_settled"}),
             ));
         }
+    }
+
+    /// The current outputs of `spec`'s direct dependencies, which have all completed.
+    fn upstream_outputs(
+        &self,
+        run_id: &str,
+        spec: &WorkflowNode,
+    ) -> Result<Vec<NodeOutput>, StartError> {
+        let ids: BTreeSet<&String> = spec.depends_on.iter().collect();
+        ids.into_iter()
+            .map(|id| {
+                let path = self.store.result_path(run_id, id);
+                let text = self
+                    .store
+                    .read_result(run_id, id)
+                    .map_err(|error| StartError {
+                        code: codes::START_FAILED.to_owned(),
+                        message: format!(
+                            "cannot read the result of dependency \"{id}\": {}: {error}",
+                            path.display()
+                        ),
+                    })?;
+                Ok(NodeOutput {
+                    id: id.clone(),
+                    path,
+                    text,
+                })
+            })
+            .collect()
     }
 
     fn dispatch(
@@ -607,25 +648,33 @@ impl WorkflowScheduler {
         let Some(node) = run.nodes.get_mut(id) else {
             return;
         };
-        let mut prompt = node.prompt.clone();
-        if !node.pending_guidance.is_empty() {
-            prompt.push_str("\n\n# Guidance from the user\n\n");
-            prompt.push_str(&node.pending_guidance.join("\n\n"));
-            node.pending_guidance.clear();
-        }
-        let request = NodeRequest {
-            run_id: run_id.clone(),
-            node_id: id.to_owned(),
-            attempt: node.attempt,
-            prompt,
-            category: spec.category.clone(),
-            subagent_type: spec.subagent_type.clone(),
-            model: spec.model.clone(),
-            label: spec.label.clone(),
-            parent_model,
-        };
+        let started = self.upstream_outputs(&run_id, &spec).and_then(|upstream| {
+            // Skill text may show template code; only the node's own prompt is rendered.
+            let body = node
+                .prompt
+                .strip_prefix(node.skill_prefix.as_str())
+                .unwrap_or(&node.prompt);
+            let prefix = &node.prompt[..node.prompt.len() - body.len()];
+            let mut prompt = format!("{prefix}{}", render_prompt(body, &upstream, &new_fence()));
+            if !node.pending_guidance.is_empty() {
+                prompt.push_str("\n\n# Guidance from the user\n\n");
+                prompt.push_str(&node.pending_guidance.join("\n\n"));
+                node.pending_guidance.clear();
+            }
+            self.executor.start(&NodeRequest {
+                run_id: run_id.clone(),
+                node_id: id.to_owned(),
+                attempt: node.attempt,
+                prompt,
+                category: spec.category.clone(),
+                subagent_type: spec.subagent_type.clone(),
+                model: spec.model.clone(),
+                label: spec.label.clone(),
+                parent_model,
+            })
+        });
         let now = now_ms();
-        match self.executor.start(&request) {
+        match started {
             Ok(task_id) => {
                 node.state = NodeState::Running;
                 node.task_id = Some(task_id.clone());

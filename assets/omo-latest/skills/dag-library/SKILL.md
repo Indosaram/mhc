@@ -65,12 +65,15 @@ Any string in the definition may contain:
 - `{{date}}` → UTC `YYYYMMDD`
 - `{{datetime}}` → UTC `YYYYMMDD-HHmmss`
 
-Substitution happens after rotation, so `{{key}}` is the final key.
+Substitution happens after rotation, so `{{key}}` is the final key. `{{nodeId}}` placeholders are left for the `workflow` tool (see `dependsOn` below).
 
 Rules for authors:
 
 - Put `{{key}}` in every output path a node writes (`reports/{{key}}/findings.md`). Otherwise the next run overwrites the last one.
-- `dependsOn` orders nodes; it does **not** move data. Nodes hand results to each other through files, and each prompt must make sense to a reader who has seen nothing else.
+- `dependsOn` orders nodes and gives each node its direct dependencies' final outputs. When a node starts, `{{nodeId}}` in its prompt is replaced by the output of that direct dependency; outputs the prompt does not reference come in an "Upstream results" section before the task. At most 12 KiB is inlined per node, shared by its dependencies; a cut output says so, and every dependency is listed with the path of its full result file. For anything long, let the node write a file and name that file in the next prompt.
+- A `{{nodeId}}` that names a node missing from this node's `dependsOn` is rejected at start. Any other `{{...}}` text reaches the child as written, and placeholders inside an output are never expanded.
+- Do not give a node the id `key`, `date` or `datetime`: `load` fills those three before the graph starts, so they never mean a node.
+- `completed` means a node's child ended normally, not that it did its task. Read the outputs that `wait` returns and check the real deliverable.
 - Prompts must be English, and should carry the markers `TASK:`, `DELIVERABLE:`, `SCOPE:`, `VERIFY:`, `STOP WHEN`. Graphs with two or more nodes should include a node whose id or prompt is about verifying/auditing. Without these, `start` returns lint warnings.
 
 A complete example lives at `references/example-nightly-check.json`.

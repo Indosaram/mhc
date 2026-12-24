@@ -7,6 +7,7 @@
 //! - [`state`]: run and node states, node error codes, the persisted run record.
 //! - [`store`]: the `workflows/` directory (key index, run records, journals, results, leases)
 //!   and the retention sweep.
+//! - [`handoff`]: dependency outputs in a child's prompt, node outputs in the parent's report.
 //! - [`executor`]: how a node's child task is started, awaited, steered and cancelled.
 //! - [`scheduler`]: the frontier scheduler, start, settle, retries, durability and recovery.
 //! - [`scheduler_ops`]: snapshot, attach, wait, cancel, retry, send, amend, guidance and the
@@ -23,6 +24,7 @@ pub mod dag;
 pub mod definition;
 pub mod executor;
 pub mod graph;
+pub mod handoff;
 pub mod rpc;
 pub mod scheduler;
 pub mod scheduler_ops;
