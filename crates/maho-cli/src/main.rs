@@ -927,13 +927,17 @@ fn run(mut argv: Vec<String>) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    let result = runtime.block_on(maho_cli::cli::runtime::run(
+    let run = maho_cli::cli::runtime::run(
         parsed,
         maho_cli::cli::session_gateway::input_end(&startup_env),
-    ));
-    // senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for
-    // `spawn_blocking` closures, so a memory settle save that outlived its deadline kept mhc alive
-    // after the TUI had already stopped and printed its resume hint. Bound that wait here.
+    );
+    run_to_the_end(runtime, run)
+}
+/// senpi returns as soon as `dispose()` resolves; Rust's `Runtime::drop` waits forever for `spawn_blocking`
+/// closures, so a memory settle save that outlived its deadline kept mhc alive after the TUI had already stopped and
+/// printed its resume hint. Bound that wait here, also after a panic: nothing reports it before the runtime is gone.
+fn run_to_the_end<T>(runtime: tokio::runtime::Runtime, run: impl Future<Output = T>) -> T {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run)));
     let draining_at = std::time::Instant::now();
     runtime.shutdown_timeout(POST_SESSION_BLOCKING_GRACE);
     if draining_at.elapsed() >= POST_SESSION_BLOCKING_GRACE {
@@ -941,7 +945,7 @@ fn run(mut argv: Vec<String>) -> Result<(), String> {
             "post-session blocking work overran {POST_SESSION_BLOCKING_GRACE:?}; exited without it"
         ));
     }
-    result
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 /// senpi main.ts:1032-1034: the startup-cwd settings diagnostics precede the help, list-tips and
 /// list-models answers.
@@ -1038,6 +1042,40 @@ fn run_rpc_session_worker_entry() -> Result<(), String> {
     )))
 }
 
+#[cfg(test)]
+mod exit_tests {
+    /// Blocking work that never ends must not keep the panic from the caller, which reports it.
+    #[test]
+    fn a_panic_leaves_the_runtime_although_blocking_work_goes_on() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (reported, report) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::run_to_the_end(runtime, async move {
+                    let (running, started) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        running.send(()).expect("the run waits for the start");
+                        let _ = released.recv();
+                    });
+                    started.await.expect("the blocking work runs");
+                    panic!("render boom")
+                })
+            }));
+            reported.send(unwound.map(|(): ()| ()))
+        });
+        let unwound = report
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the panic comes through while the work still runs");
+        assert_eq!(
+            unwound.expect_err("a panic").downcast_ref(),
+            Some(&"render boom")
+        );
+        drop(release);
+    }
+}
 #[cfg(test)]
 mod metadata_tests {
     use super::root_metadata_output;
