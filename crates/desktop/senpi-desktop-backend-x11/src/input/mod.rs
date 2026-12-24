@@ -230,6 +230,7 @@ impl<S: InputServer> X11Input<S> {
         Ok(Layout {
             keymap: self.server.keymap()?,
             group: self.server.active_group()?,
+            groups: self.server.group_count()?,
             modifiers: self.server.modifier_map()?,
         })
     }

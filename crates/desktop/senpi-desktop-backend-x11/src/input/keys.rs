@@ -120,6 +120,8 @@ pub struct Layout {
     pub keymap: Keymap,
     /// The active layout group, from 0.
     pub group: u8,
+    /// How many groups the widest key has.
+    pub groups: u8,
     /// Every keycode of the server's modifier map with the bit it holds.
     pub modifiers: Vec<Stroke>,
 }
@@ -198,9 +200,10 @@ impl Layout {
     /// the active group, where the core map tells; `None` for an empty column.
     ///
     /// The core map holds two groups of two levels, then the other two levels
-    /// of the first group. Where later levels and groups start depends on the
-    /// widest key of the map, which the core protocol does not report, so
-    /// those are never guessed: their characters go through a spare keycode.
+    /// of the first group - or the third group, when there is one. Where later
+    /// levels and groups start depends on the widest key of the map, which the
+    /// core protocol does not report, so those are never guessed: their
+    /// characters go through a spare keycode.
     fn symbol(&self, row: &[u32], level: usize) -> Option<u32> {
         // A key without second-group keysyms types its first group there.
         let second = row
@@ -208,10 +211,15 @@ impl Layout {
             .skip(2)
             .take(2)
             .any(|&keysym| keysym != Keysym::NoSymbol.raw());
-        let columns: &[usize] = match self.group {
-            0 => &[0, 1, 4, 5],
+        let first: &[usize] = if self.groups > 2 {
+            &[0, 1]
+        } else {
+            &[0, 1, 4, 5]
+        };
+        let columns = match self.group {
+            0 => first,
             1 if second => &[2, 3],
-            1 => &[0, 1, 4, 5],
+            1 => first,
             _ => &[],
         };
         columns

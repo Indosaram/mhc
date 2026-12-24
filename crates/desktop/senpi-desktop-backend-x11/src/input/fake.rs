@@ -80,6 +80,23 @@ pub fn wide_keymap() -> Keymap {
     }
 }
 
+/// The same six columns from a keyboard with three layouts, where the last two
+/// hold the third group: Latin Q, Hangul, Cyrillic short I.
+pub fn three_group_keymap() -> Keymap {
+    let mut keymap = wide_keymap();
+    let start = usize::from(KEY_Q - keymap.min_keycode) * 6;
+    let row = [
+        Keysym::q,
+        Keysym::Q,
+        Keysym::Hangul_Pieub,
+        Keysym::Hangul_SsangPieub,
+        Keysym::Cyrillic_shorti,
+        Keysym::Cyrillic_SHORTI,
+    ];
+    keymap.keysyms[start..start + 6].copy_from_slice(&row.map(Keysym::raw));
+    keymap
+}
+
 /// The modifier map of both keymaps: Shift, Control, Mod1 and Mod5.
 fn modifiers() -> Vec<Stroke> {
     [
@@ -135,6 +152,7 @@ pub struct FakeInputServer {
     properties: HashSet<(Window, &'static str)>,
     pub keymap: RefCell<Keymap>,
     pub group: Cell<u8>,
+    pub groups: Cell<u8>,
     pub modifiers: RefCell<Vec<Stroke>>,
     /// The 0-based index of the keymap change that fails.
     pub fail_change_at: Cell<Option<usize>>,
@@ -164,6 +182,7 @@ impl FakeInputServer {
             properties: HashSet::new(),
             keymap: RefCell::new(keymap()),
             group: Cell::new(0),
+            groups: Cell::new(2),
             modifiers: RefCell::new(modifiers()),
             fail_change_at: Cell::new(None),
             changes: Cell::new(0),
@@ -237,6 +256,10 @@ impl InputServer for FakeInputServer {
 
     fn active_group(&self) -> CoreResult<u8> {
         Ok(self.group.get())
+    }
+
+    fn group_count(&self) -> CoreResult<u8> {
+        Ok(self.groups.get())
     }
 
     fn modifier_map(&self) -> CoreResult<Vec<Stroke>> {

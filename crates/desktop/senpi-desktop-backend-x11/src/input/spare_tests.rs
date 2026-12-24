@@ -8,7 +8,10 @@ use senpi_desktop_core::error::{CoreResult, DesktopError, ErrorCode};
 use senpi_desktop_core::types::Target;
 use xkeysym::Keysym;
 
-use super::fake::{wide_keymap, Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1, SPARE_2};
+use super::fake::{
+    three_group_keymap, wide_keymap, Call, FakeInputServer, KEY_A, KEY_LEVEL3, KEY_Q, SPARE_1,
+    SPARE_2,
+};
 use super::keys::Stroke;
 use super::server::{FakeInput, SentEvent};
 use super::tests::fake_key;
@@ -83,6 +86,34 @@ fn hangul_is_bound_typed_and_taken_off_again() {
         ]
     );
     assert_keymap_restored(&input);
+}
+
+/// M-57: with three layouts `AltGr` types nothing of the third one.
+#[test]
+fn a_third_layout_character_is_bound_or_refused_never_mistyped() {
+    let mut input = input();
+    input.server.keymap.replace(three_group_keymap());
+    input.server.groups.set(3);
+
+    type_text(&mut input, "\u{439}").unwrap();
+
+    let calls = input.server.calls();
+    assert_eq!(typed(&calls), "\u{439}");
+    assert!(!calls.contains(&fake_key(KEY_LEVEL3, true)), "{calls:?}");
+    assert_eq!(*input.server.keymap.borrow(), three_group_keymap());
+
+    // Without a spare keycode there is no way to type it.
+    let mut full = three_group_keymap();
+    for code in [SPARE_1, SPARE_2] {
+        full.keysyms[usize::from(code - full.min_keycode) * 6] = Keysym::F1.raw();
+    }
+    input.server.keymap.replace(full);
+    input.server.calls.borrow_mut().clear();
+
+    let error = type_text(&mut input, "\u{439}").unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::InvalidKey);
+    assert_eq!(input.server.calls(), []);
 }
 
 #[test]

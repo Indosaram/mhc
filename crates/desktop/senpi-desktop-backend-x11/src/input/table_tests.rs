@@ -7,8 +7,8 @@ use senpi_desktop_core::keys::KeyName;
 use xkeysym::Keysym;
 
 use super::fake::{
-    keymap, wide_keymap, KEY_A, KEY_ALT_L, KEY_ESCAPE, KEY_LEVEL3, KEY_Q, KEY_SHIFT_L, SPARE_1,
-    SPARE_2,
+    keymap, three_group_keymap, wide_keymap, KEY_A, KEY_ALT_L, KEY_ESCAPE, KEY_LEVEL3, KEY_Q,
+    KEY_SHIFT_L, SPARE_1, SPARE_2,
 };
 use super::held::{Held, HeldButton, HeldKey, Route};
 use super::keys::{
@@ -87,7 +87,17 @@ fn layout(group: u8) -> Layout {
     Layout {
         keymap: wide_keymap(),
         group,
+        groups: 2,
         modifiers: vec![LEVEL3],
+    }
+}
+
+/// The three-layout keymap with `group` active and `AltGr` on Mod5.
+fn three_groups(group: u8) -> Layout {
+    Layout {
+        keymap: three_group_keymap(),
+        groups: 3,
+        ..layout(group)
     }
 }
 
@@ -116,6 +126,26 @@ fn characters_on_the_altgr_columns_are_typed_with_the_level_three_key() {
         layout.text_key('\u{3a9}').unwrap(),
         TextKey::Mapped(vec![LEVEL3, SHIFT, Q])
     );
+}
+
+#[test]
+fn the_third_group_is_not_read_as_altgr_levels() {
+    let short_i = '\u{439}';
+
+    assert_eq!(
+        three_groups(0).text_key(short_i).unwrap(),
+        TextKey::Missing(0x0100_0439),
+        "AltGr+Q types a plain Q with this keyboard"
+    );
+    let mut korean = three_groups(1);
+    let q = usize::from(KEY_Q - korean.keymap.min_keycode) * 6;
+    korean.keymap.keysyms[q + 2..q + 4].fill(Keysym::NoSymbol.raw());
+    assert_eq!(
+        korean.text_key(short_i).unwrap(),
+        TextKey::Missing(0x0100_0439),
+        "a key that types its first group in the second one has no AltGr levels either"
+    );
+    assert_eq!(korean.text_key('q').unwrap(), TextKey::Mapped(vec![Q]));
 }
 
 #[test]

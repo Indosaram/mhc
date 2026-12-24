@@ -105,6 +105,43 @@ impl InputServer for X11InputConnection {
             .map_err(failed)
     }
 
+    fn group_count(&self) -> CoreResult<u8> {
+        if !self.xkb {
+            return Ok(1);
+        }
+        let reply = self
+            .conn
+            .xkb_get_map(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                xkb::VMod::default(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .map_err(failed)?
+            .reply()
+            .map_err(failed)?;
+        // The low four bits of `groupInfo` are the key's number of groups.
+        let widest = reply
+            .map
+            .syms_rtrn
+            .and_then(|keys| keys.iter().map(|key| key.group_info & 0x0f).max());
+        Ok(widest.unwrap_or(1).max(1))
+    }
+
     fn modifier_map(&self) -> CoreResult<Vec<Stroke>> {
         let reply = self
             .conn

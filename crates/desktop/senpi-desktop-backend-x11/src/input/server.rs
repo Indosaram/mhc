@@ -48,6 +48,8 @@ pub trait InputServer {
     fn keymap(&self) -> CoreResult<Keymap>;
     /// The keyboard group (layout) in effect, from 0.
     fn active_group(&self) -> CoreResult<u8>;
+    /// How many groups the widest key of the keyboard has, at least 1.
+    fn group_count(&self) -> CoreResult<u8>;
     /// Every keycode of the modifier map with the modifier bit it holds.
     fn modifier_map(&self) -> CoreResult<Vec<Stroke>>;
     /// Replaces the keysyms of `code`; in effect once this returns.
