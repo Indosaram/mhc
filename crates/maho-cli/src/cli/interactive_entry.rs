@@ -275,6 +275,7 @@ pub async fn run(
         mut transcript,
     } = mount_screen(
         &session,
+        &mode.extension_ui.sender,
         if fullscreen {
             TuiMode::Fullscreen
         } else {
@@ -646,7 +647,7 @@ pub async fn run(
                     screen.after_terminal_stop(&mut terminal, true);
                     screen.base_mut().reset_for_stop();
                     mouse_enabled = next_mouse_enabled;
-                    let mounted = mount_screen(&session, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
+                    let mounted = mount_screen(&session, &mode.extension_ui.sender, next_mode, mode.active_theme().clone(), screen.base().get_show_hardware_cursor(), &right_click_paste, &document_lines, &dock_lines, &rendered);
                     (screen, component, transcript) = (mounted.screen, mounted.component, mounted.transcript);
                     fullscreen = next_mode == TuiMode::Fullscreen;
                     screen.base_mut().prepare_start();
@@ -863,7 +864,7 @@ pub async fn run(
         screen.base_mut().finish_stop_output(&mut terminal, true);
         screen.after_terminal_stop(&mut terminal, true);
         screen.base_mut().reset_for_stop();
-        screen = mount_screen(&session, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
+        screen = mount_screen(&session, &mode.extension_ui.sender, TuiMode::Regular, mode.active_theme().clone(), show_hardware_cursor, &right_click_paste, &document_lines, &dock_lines, &rendered).screen;
         screen.base_mut().set_clear_on_shrink(clear_on_shrink);
         fullscreen = false;
         rendered.borrow_mut().0 = mode.render(usize::from(terminal.columns()));
@@ -1030,6 +1031,9 @@ fn fullscreen_scrollbar(
 #[allow(clippy::too_many_arguments)]
 fn mount_screen(
     session: &maho_core::agent_session::AgentSession,
+    ui_requests: &tokio::sync::mpsc::UnboundedSender<
+        maho_interactive::interactive_extension_ui::UiRequest,
+    >,
     tui_mode: maho_interactive::tui_renderer::TuiMode,
     theme: maho_interactive::theme::Theme,
     show_hardware_cursor: bool,
@@ -1059,18 +1063,27 @@ fn mount_screen(
         })));
         let paste = right_click_paste.clone();
         alt.set_on_right_click_paste(Some(Rc::new(move || paste.set(true))));
-        alt.set_copy_selection(Some(Rc::new(|text: String| {
+        let ui_requests = ui_requests.clone();
+        alt.set_copy_selection_with_error(Some(Rc::new(move |text: String| {
             let (sender, receiver) = std::sync::mpsc::channel();
+            let ui_requests = ui_requests.clone();
             std::thread::spawn(move || {
                 let copied = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .is_ok_and(|runtime| {
-                        runtime
-                            .block_on(crate::utils::clipboard::copy_to_clipboard(&text))
-                            .is_ok()
+                    .map_err(|error| error.to_string())
+                    .and_then(|runtime| runtime.block_on(crate::utils::clipboard::copy_text(&text)))
+                    .and_then(|copy| {
+                        maho_interactive::interactive_extension_ui::hand_copy_to_terminal(
+                            &copy,
+                            &ui_requests,
+                        )
                     });
-                let _ = sender.send(copied);
+                // The flash says "Copied!" for `Ok` only; a notice replaces that claim.
+                let _ = sender.send(match copied {
+                    Ok(None) => Ok(()),
+                    Ok(Some(message)) | Err(message) => Err(message),
+                });
             });
             receiver
         })));

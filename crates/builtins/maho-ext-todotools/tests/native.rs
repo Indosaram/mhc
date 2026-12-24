@@ -35,7 +35,7 @@ fn native_todo_factory_registers_state_command_renderers_and_cleanup() {
             source_info: Default::default(),
             extension: Box::new(maho_ext_todotools::index::NativeTodotoolsExtension {
                 actions: std::sync::Arc::new(Actions),
-                copy_markdown: std::sync::Arc::new(|_| Box::pin(async { Ok(()) })),
+                copy_markdown: std::sync::Arc::new(|_| Box::pin(async { Ok(None) })),
                 widget_sender: tokio::sync::mpsc::unbounded_channel().0,
             }),
         }],

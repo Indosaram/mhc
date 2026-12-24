@@ -328,13 +328,8 @@ enum CopyFlash {
     },
 }
 
-enum PasteOutcome {
-    Image(maho_ai::types::ImageContent),
-    Text(Option<String>),
-}
-
 enum CopyOutcome {
-    Copied(Option<String>),
+    Copied(maho_core::utils::clipboard::TextCopy),
     Empty,
 }
 
@@ -1361,6 +1356,8 @@ pub struct InteractiveMode {
     pending_keybindings_edit: Option<(std::path::PathBuf, String)>,
     /// Test override for the `/keybindings` editor command. Production uses `$VISUAL` / `$EDITOR`.
     keybindings_editor_override: Option<String>,
+    /// The clipboard and terminal that copies and pastes go through.
+    clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
     /// Right-click paste text, set when the parked clipboard read settles. `None` until then.
     parked_clipboard_text: Option<Option<String>>,
     /// Tree-copy clipboard work is parked; do not start the next editor submission until it settles.
@@ -3407,6 +3404,7 @@ impl InteractiveMode {
             write_worker: None,
             pending_keybindings_edit: None,
             keybindings_editor_override: None,
+            clipboard: Arc::new(maho_core::utils::clipboard_command::ProcessClipboardIo),
             parked_clipboard_text: None,
             clipboard_blocks_submission: false,
             parked_submit_error: None,
@@ -6184,8 +6182,8 @@ impl InteractiveMode {
         Rc::make_mut(&mut *self.pending_images.borrow_mut()).insert(id, image);
     }
 
-    /// senpi's `handleClipboardPaste`: attach a clipboard bitmap behind an atomic marker, else fall
-    /// through to the plain-text clipboard path.
+    /// senpi's `handleClipboardPaste`: insert the paths of copied files, attach a clipboard bitmap
+    /// behind an atomic marker, else fall through to the plain-text clipboard path.
     pub async fn handle_clipboard_paste(&mut self) {
         self.park_clipboard_paste(false);
     }
@@ -6787,6 +6785,15 @@ impl InteractiveMode {
     #[doc(hidden)]
     pub fn arm_keybindings_editor_for_test(&mut self, command: String) {
         self.keybindings_editor_override = Some(command);
+    }
+
+    /// Test seam: copies and pastes use `clipboard` instead of the machine's.
+    #[doc(hidden)]
+    pub fn set_clipboard_for_test(
+        &mut self,
+        clipboard: Arc<dyn maho_core::utils::clipboard_command::ClipboardIo>,
+    ) {
+        self.clipboard = clipboard;
     }
 
     /// Test seam: queue a tree-copy the way the selector's copy key does.
@@ -8648,21 +8655,27 @@ impl InteractiveMode {
     }
 
     fn park_text_copy(&mut self, text: String, flash: CopyFlash) {
+        let clipboard = self.clipboard.clone();
         self.park_action(
-            async move { crate::interactive_clipboard::copy(&text).await },
+            async move { copy_to_clipboard(&text, clipboard.as_ref()).await },
             move |mode, result| mode.finish_text_copy(result, flash),
         );
     }
 
-    fn finish_text_copy(&mut self, result: Result<Option<String>, String>, flash: CopyFlash) {
+    fn finish_text_copy(
+        &mut self,
+        result: Result<maho_core::utils::clipboard::TextCopy, String>,
+        flash: CopyFlash,
+    ) {
         match result {
-            Ok(sequence) => {
-                if let Some(sequence) = sequence {
-                    maho_tui::process_stdio::stdout_write(&sequence);
+            Ok(copy) => {
+                if let Some(sequence) = copy.osc52() {
+                    maho_tui::process_stdio::stdout_write(sequence);
                 }
-                match flash {
-                    CopyFlash::Status(message) => self.show_status(message),
-                    CopyFlash::Fullscreen { renderer, now_ms } => {
+                match (copy.notice(), flash) {
+                    (Some(notice), _) => self.show_status(notice.to_owned()),
+                    (None, CopyFlash::Status(message)) => self.show_status(message),
+                    (None, CopyFlash::Fullscreen { renderer, now_ms }) => {
                         renderer.borrow_mut().flash("Copied!", now_ms);
                     }
                 }
@@ -8675,20 +8688,19 @@ impl InteractiveMode {
         let auto_resize = self
             .session
             .with_settings_manager(|settings| settings.get_image_auto_resize());
+        let clipboard = self.clipboard.clone();
         self.park_independent_action(
             async move {
-                if !text_only
-                    && let Some((bytes, mime_type)) =
-                        crate::interactive_clipboard::read_image().await
-                    && let Some(image) =
-                        crate::interactive_clipboard::process_image(&bytes, &mime_type, auto_resize)
-                            .await
-                {
-                    return PasteOutcome::Image(image);
-                }
-                PasteOutcome::Text(crate::interactive_clipboard::read_text().await)
+                crate::interactive_clipboard::read_paste(clipboard.as_ref(), text_only, auto_resize)
+                    .await
             },
-            move |mode, outcome| mode.apply_clipboard_paste(outcome, text_only),
+            move |mode, outcome| match outcome {
+                Ok(pasted) => mode.apply_clipboard_paste(pasted, text_only),
+                Err(error) => mode.show_status(format!(
+                    "Clipboard paste failed: {}",
+                    crate::extension_error_format::sanitize_tui_error_message(&error)
+                )),
+            },
         );
     }
 
@@ -8709,15 +8721,29 @@ impl InteractiveMode {
         );
     }
 
-    fn apply_clipboard_paste(&mut self, outcome: PasteOutcome, text_only: bool) {
-        match outcome {
-            PasteOutcome::Image(image) => {
-                if !text_only {
-                    self.attach_clipboard_image(image);
+    fn apply_clipboard_paste(
+        &mut self,
+        pasted: crate::interactive_clipboard::Pasted,
+        text_only: bool,
+    ) {
+        use crate::interactive_clipboard::Pasted;
+        match pasted {
+            Pasted::Files { paths, image } => {
+                let blocked = self
+                    .session
+                    .with_settings_manager(|settings| settings.get_block_images());
+                match image {
+                    Some(image) if !blocked => {
+                        self.attach_clipboard_image(image);
+                    }
+                    _ => self.insert_clipboard_paths(&paths),
                 }
             }
-            PasteOutcome::Text(None) => {}
-            PasteOutcome::Text(Some(text)) => {
+            Pasted::Image(image) => {
+                self.attach_clipboard_image(image);
+            }
+            Pasted::Text(None) => {}
+            Pasted::Text(Some(text)) => {
                 if text_only {
                     if let Some(editor) = &mut self.custom_editor {
                         editor.insert_text_at_cursor(&text);
@@ -8728,6 +8754,34 @@ impl InteractiveMode {
                 }
             }
         }
+    }
+
+    /// The copied-files half of senpi's `handleClipboardPaste`: one path per line, or quoted
+    /// arguments in bash mode, set apart from the text around the cursor.
+    fn insert_clipboard_paths(&mut self, paths: &[String]) {
+        let editor = &mut self.editor.editor;
+        let paths = if editor.get_text().trim_start().starts_with('!') {
+            let quoted: Vec<String> = paths.iter().map(|path| quote_if_needed(path)).collect();
+            quoted.join(" ")
+        } else {
+            paths.join("\n")
+        };
+        let (line, column) = editor.get_cursor();
+        let lines = editor.get_lines();
+        let (before, after) = lines
+            .get(line)
+            .and_then(|line| line.split_at_checked(column))
+            .unwrap_or_default();
+        let gap = |neighbor: Option<char>| {
+            if neighbor.is_some_and(|character| !character.is_whitespace()) {
+                " "
+            } else {
+                ""
+            }
+        };
+        let leading = gap(before.chars().next_back());
+        let trailing = gap(after.chars().next());
+        editor.insert_text_at_cursor(&format!("{leading}{paths}{trailing}"));
     }
 
     /// Park a clipboard read started by the frame loop (right-click). The text is applied on a later frame.
@@ -8750,12 +8804,13 @@ impl InteractiveMode {
             return false;
         }
         self.clipboard_blocks_submission = true;
+        let clipboard = self.clipboard.clone();
         self.park_action(
             async move {
                 let mut applied = Vec::new();
                 for copy in copies {
                     applied.push(match copy.filter(|text| !text.is_empty()) {
-                        Some(text) => crate::interactive_clipboard::copy(&text)
+                        Some(text) => copy_to_clipboard(&text, clipboard.as_ref())
                             .await
                             .map(CopyOutcome::Copied),
                         None => Ok(CopyOutcome::Empty),
@@ -8767,12 +8822,10 @@ impl InteractiveMode {
                 mode.clipboard_blocks_submission = false;
                 for result in applied {
                     match result {
-                        Ok(CopyOutcome::Copied(sequence)) => {
-                            if let Some(sequence) = sequence {
-                                maho_tui::process_stdio::stdout_write(&sequence);
-                            }
-                            mode.show_status("Copied selected message to clipboard".into());
-                        }
+                        Ok(CopyOutcome::Copied(copy)) => mode.finish_text_copy(
+                            Ok(copy),
+                            CopyFlash::Status("Copied selected message to clipboard".into()),
+                        ),
                         Ok(CopyOutcome::Empty) => {
                             mode.show_error("Selected entry has no text to copy")
                         }
@@ -14071,6 +14124,9 @@ impl InteractiveMode {
                 NotificationStyle::Warning => self.show_warning(&text),
                 NotificationStyle::Info => self.show_status(text),
             },
+            UiRequest::ClipboardSequence(sequence) => {
+                maho_tui::process_stdio::stdout_write(&sequence);
+            }
             UiRequest::Title(title) => self.terminal_title = Some(title),
             // senpi `themeController.setThemeInstance`: auto-sync stops and the instance is applied.
             UiRequest::ThemeInstance(theme) => {
@@ -16835,6 +16891,19 @@ pub(crate) fn format_debug_log(
     }
     data.push('\n');
     data
+}
+
+async fn copy_to_clipboard(
+    text: &str,
+    clipboard: &dyn maho_core::utils::clipboard_command::ClipboardIo,
+) -> Result<maho_core::utils::clipboard::TextCopy, String> {
+    maho_core::utils::clipboard::copy_text_with(
+        text,
+        &maho_core::utils::clipboard_command::clipboard_env(),
+        maho_tui::native_platform::node_platform(),
+        clipboard,
+    )
+    .await
 }
 
 fn quote_if_needed(value: &str) -> String {

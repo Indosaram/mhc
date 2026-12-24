@@ -1,327 +1,60 @@
-use base64::Engine;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+//! What a paste brings into the editor. The clipboard itself is `maho_core::utils::clipboard`.
 
-pub async fn read_text() -> Option<String> {
-    if cfg!(target_os = "linux") {
-        let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
-        if std::env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()) {
-            commands.push(("termux-clipboard-get", vec![]));
-        }
-        if std::env::var("WAYLAND_DISPLAY").is_ok_and(|value| !value.is_empty()) {
-            commands.push(("wl-paste", vec!["--no-newline", "--type", "text"]));
-        }
-        if std::env::var("DISPLAY").is_ok_and(|value| !value.is_empty()) {
-            commands.extend([
-                ("xclip", vec!["-selection", "clipboard", "-out"]),
-                ("xsel", vec!["--clipboard", "--output"]),
-            ]);
-        }
-        for (command, args) in commands {
-            let Ok(mut child) = tokio::process::Command::new(command)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-            else {
-                continue;
-            };
-            let transfer = async {
-                let mut bytes = Vec::new();
-                child
-                    .stdout
-                    .take()?
-                    .take(50 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .ok()?;
-                if bytes.len() > 50 * 1024 * 1024 {
-                    return None;
+use maho_core::utils::clipboard::{read_clipboard_file_paths, read_clipboard_text_with};
+use maho_core::utils::clipboard_command::{ClipboardIo, clipboard_env};
+use maho_core::utils::clipboard_image::read_clipboard_image_with;
+use std::path::{Path, PathBuf};
+
+/// The content a clipboard paste found.
+pub enum Pasted {
+    /// Copied files; `image` holds the content when they are one image file.
+    Files {
+        paths: Vec<String>,
+        image: Option<maho_ai::types::ImageContent>,
+    },
+    Image(maho_ai::types::ImageContent),
+    Text(Option<String>),
+}
+
+/// The reading half of senpi's `handleClipboardPaste`: copied files, else a bitmap, else text.
+/// `text_only` skips the first two.
+pub async fn read_paste(
+    io: &dyn ClipboardIo,
+    text_only: bool,
+    auto_resize: bool,
+) -> Result<Pasted, String> {
+    let env = clipboard_env();
+    let platform = maho_tui::native_platform::node_platform();
+    let mut image_error = None;
+    if !text_only {
+        // Files come first: with them a file manager also copies their names and icons.
+        if let Some(paths) = read_clipboard_file_paths(io)? {
+            let image = match paths.as_slice() {
+                [path] if is_image_file(Path::new(path)) => {
+                    read_image_file(Path::new(path), auto_resize).await
                 }
-                if child.wait().await.ok()?.success() {
-                    Some(String::from_utf8_lossy(&bytes).into_owned())
-                } else {
-                    None
+                _ => None,
+            };
+            return Ok(Pasted::Files { paths, image });
+        }
+        match read_clipboard_image_with(&env, platform, io).await {
+            Ok(Some(image)) => {
+                if let Some(image) =
+                    process_image(&image.bytes, &image.mime_type, auto_resize).await
+                {
+                    return Ok(Pasted::Image(image));
                 }
-            };
-            if let Ok(Some(text)) =
-                tokio::time::timeout(std::time::Duration::from_secs(5), transfer).await
-            {
-                return (!text.is_empty()).then_some(text);
             }
+            Ok(None) => {}
+            Err(error) => image_error = Some(error),
         }
     }
-    maho_tui::native_platform::get_native_clipboard()?
-        .get_text()
-        .ok()
-        .flatten()
-        .filter(|text| !text.is_empty())
-}
-
-fn is_remote_session() -> bool {
-    ["SSH_CONNECTION", "SSH_CLIENT", "MOSH_CONNECTION"]
-        .iter()
-        .any(|key| std::env::var(key).is_ok_and(|value| !value.is_empty()))
-}
-fn encode_osc52(text: &str) -> Result<String, String> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
-    if encoded.len() > 100_000 {
-        return Err("Clipboard unavailable: text exceeds the OSC 52 size limit".into());
+    let text = read_clipboard_text_with(&env, platform, io).await;
+    match image_error {
+        // An unreadable image must not hide the text copied along with it.
+        Some(error) if text.is_none() => Err(error),
+        _ => Ok(Pasted::Text(text)),
     }
-    Ok(format!("\x1b]52;c;{encoded}\x07"))
-}
-
-pub async fn copy(text: &str) -> Result<Option<String>, String> {
-    let mut copied = false;
-    if !cfg!(target_os = "linux")
-        && let Some(clipboard) = maho_tui::native_platform::get_native_clipboard()
-    {
-        copied = clipboard
-            .set_text(text)
-            .is_some_and(|result| result.is_ok());
-    }
-    if !copied {
-        let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
-        if cfg!(target_os = "macos") {
-            commands.push(("pbcopy", vec![]));
-        } else if cfg!(target_os = "windows") {
-            commands.push(("clip", vec![]));
-        } else {
-            if std::env::var_os("TERMUX_VERSION").is_some() {
-                commands.push(("termux-clipboard-set", vec![]));
-            }
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                commands.push(("wl-copy", vec![]));
-            }
-            if std::env::var_os("DISPLAY").is_some() {
-                commands.extend([
-                    ("xclip", vec!["-selection", "clipboard"]),
-                    ("xsel", vec!["--clipboard", "--input"]),
-                ]);
-            }
-        }
-        for (command, args) in commands {
-            let Ok(mut child) = tokio::process::Command::new(command)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-            else {
-                continue;
-            };
-            let transfer = async {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes()).await;
-                }
-                child.wait().await.is_ok_and(|status| status.success())
-            };
-            if tokio::time::timeout(std::time::Duration::from_secs(5), transfer)
-                .await
-                .unwrap_or(false)
-            {
-                copied = true;
-                break;
-            }
-        }
-    }
-    let headless = cfg!(target_os = "linux")
-        && std::env::var_os("DISPLAY").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
-        && std::env::var_os("TERMUX_VERSION").is_none();
-    let use_wsl_osc52 = cfg!(target_os = "linux")
-        && std::env::var_os("WSL_INTEROP").is_some()
-        && std::env::var_os("WT_SESSION").is_some();
-    if !copied && use_wsl_osc52 {
-        return encode_osc52(text).map(Some);
-    }
-    if !copied && (is_remote_session() || headless) {
-        return encode_osc52(text).map(Some);
-    }
-    if copied {
-        return Ok(None);
-    }
-    if cfg!(target_os = "linux") {
-        if std::env::var_os("TERMUX_VERSION").is_some() {
-            return Err(
-                "Clipboard unavailable: install the Termux:API app and `termux-api` package".into(),
-            );
-        }
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            return Err(
-                "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access"
-                    .into(),
-            );
-        }
-        if std::env::var_os("DISPLAY").is_some() {
-            return Err(
-                "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access".into(),
-            );
-        }
-    }
-    Err("Clipboard unavailable".into())
-}
-
-#[cfg(test)]
-mod clipboard_fallback_tests {
-    use super::*;
-    #[test]
-    fn osc52_enforces_encoded_size_limit() {
-        let encoded = encode_osc52("hello").expect("small clipboard text");
-        assert!(encoded.starts_with("\x1b]52;c;"));
-        assert!(encoded.ends_with('\u{7}'));
-        let large = "x".repeat(75_001);
-        assert!(encode_osc52(&large).is_err());
-    }
-}
-
-// ---- senpi `utils/clipboard-image.ts` --------------------------------------------------------
-
-const SUPPORTED_IMAGE_MIME_TYPES: [&str; 4] =
-    ["image/png", "image/jpeg", "image/webp", "image/gif"];
-
-/// senpi `baseMimeType`.
-fn base_mime_type(mime_type: &str) -> String {
-    mime_type
-        .split(';')
-        .next()
-        .unwrap_or(mime_type)
-        .trim()
-        .to_ascii_lowercase()
-}
-
-/// senpi `selectPreferredImageMimeType`: the first supported type, else any `image/*`.
-fn select_preferred_image_mime_type(types: &[String]) -> Option<String> {
-    for preferred in SUPPORTED_IMAGE_MIME_TYPES {
-        if let Some(found) = types
-            .iter()
-            .find(|value| base_mime_type(value) == preferred)
-        {
-            return Some(found.clone());
-        }
-    }
-    types
-        .iter()
-        .find(|value| base_mime_type(value).starts_with("image/"))
-        .cloned()
-}
-
-/// Run a clipboard helper and capture stdout, bounded like the text path (5 s, 50 MiB).
-async fn run_capture(command: &str, args: &[&str]) -> Option<Vec<u8>> {
-    let mut child = tokio::process::Command::new(command)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let transfer = async {
-        let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()?
-            .take(50 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .await
-            .ok()?;
-        if bytes.len() > 50 * 1024 * 1024 {
-            return None;
-        }
-        child.wait().await.ok()?.success().then_some(bytes)
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(5), transfer)
-        .await
-        .ok()
-        .flatten()
-}
-
-fn listed_types(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .map(|line| line.trim().to_owned())
-        .filter(|line| !line.is_empty())
-        .collect()
-}
-
-/// senpi `readClipboardImageViaWlPaste`.
-async fn read_image_via_wl_paste() -> Option<(Vec<u8>, String)> {
-    let types = listed_types(&run_capture("wl-paste", &["--list-types"]).await?);
-    let selected = select_preferred_image_mime_type(&types)?;
-    let data = run_capture("wl-paste", &["--type", &selected, "--no-newline"]).await?;
-    if data.is_empty() {
-        return None;
-    }
-    Some((data, base_mime_type(&selected)))
-}
-
-/// senpi `readClipboardImageViaXclip`.
-async fn read_image_via_xclip() -> Option<(Vec<u8>, String)> {
-    let targets = run_capture("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"]).await;
-    let candidate_types = targets.map_or_else(Vec::new, |bytes| listed_types(&bytes));
-    let mut try_types: Vec<String> = select_preferred_image_mime_type(&candidate_types)
-        .into_iter()
-        .collect();
-    try_types.extend(
-        SUPPORTED_IMAGE_MIME_TYPES
-            .iter()
-            .map(|value| (*value).to_owned()),
-    );
-    for mime_type in try_types {
-        if let Some(data) = run_capture(
-            "xclip",
-            &["-selection", "clipboard", "-t", &mime_type, "-o"],
-        )
-        .await
-            && !data.is_empty()
-        {
-            return Some((data, base_mime_type(&mime_type)));
-        }
-    }
-    None
-}
-
-/// senpi `readClipboardImageViaNativeClipboard`.
-fn read_image_via_native() -> Option<(Vec<u8>, String)> {
-    let bytes = maho_tui::native_platform::get_native_clipboard()?
-        .get_image()
-        .ok()
-        .flatten()?;
-    if bytes.is_empty() {
-        return None;
-    }
-    let mime_type = maho_tools::read::detect_supported_image_mime_type(&bytes)
-        .unwrap_or("application/octet-stream");
-    Some((bytes, mime_type.to_owned()))
-}
-
-/// senpi `readClipboardImage`: the platform clipboard bitmap as (bytes, mimeType), or `None`.
-///
-/// An unsupported format (BMP, TIFF, ...) is returned as-is; [`process_image`] converts it to PNG.
-/// The WSL PowerShell backend is omitted.
-pub async fn read_image() -> Option<(Vec<u8>, String)> {
-    if std::env::var("TERMUX_VERSION").is_ok_and(|value| !value.is_empty()) {
-        return None;
-    }
-    let mut image = None;
-    if cfg!(target_os = "linux") {
-        let wayland = std::env::var("WAYLAND_DISPLAY").is_ok_and(|value| !value.is_empty())
-            || std::env::var("XDG_SESSION_TYPE").is_ok_and(|value| value == "wayland");
-        if wayland {
-            image = read_image_via_wl_paste().await;
-        }
-        if image.is_none() {
-            image = read_image_via_xclip().await;
-        }
-        if image.is_none() {
-            image = read_image_via_native();
-        }
-    } else {
-        image = read_image_via_native();
-    }
-    image
 }
 
 /// senpi `processImage`: convert an unsupported format to PNG, then (unless disabled) resize it
@@ -352,7 +85,7 @@ const MAX_PASTED_IMAGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
 /// Terminals that cannot forward a bitmap (Ferryx remote panes, drag-and-drop) save the image and
 /// paste its path, optionally shell-quoted and followed by a space. Such a paste is attached as an
 /// image instead of inserted as text.
-pub fn pasted_image_path(pasted: &str) -> Option<std::path::PathBuf> {
+pub fn pasted_image_path(pasted: &str) -> Option<PathBuf> {
     let trimmed = pasted.trim();
     if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
         return None;
@@ -368,31 +101,60 @@ pub fn pasted_image_path(pasted: &str) -> Option<std::path::PathBuf> {
     {
         inner.to_owned()
     } else {
-        trimmed.replace("\\ ", " ")
+        unescape_shell(trimmed)
     };
-    let unquoted = unquoted.strip_prefix("file://").unwrap_or(&unquoted);
-    let path = match unquoted.strip_prefix("~/") {
-        Some(rest) => maho_core::config::home_dir_path().join(rest),
-        None => std::path::PathBuf::from(unquoted),
+    // A name can contain what looks like an escape, so the text itself is the second choice.
+    let candidates = match unquoted.strip_prefix("file://") {
+        Some(rest) => [
+            maho_tools::path_utils::expand_path(&unquoted, Path::new("")),
+            PathBuf::from(rest),
+        ],
+        None => [
+            maho_tools::path_utils::expand_shell_path(&unquoted),
+            maho_tools::path_utils::expand_shell_path(trimmed),
+        ],
     };
-    if !path.is_absolute() {
-        return None;
+    candidates.into_iter().find(|path| is_image_file(path))
+}
+
+/// A dropped path as the terminal escaped it for the shell. A Windows path keeps its separators.
+fn unescape_shell(text: &str) -> String {
+    if cfg!(windows) {
+        return text.replace("\\ ", " ");
     }
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(
-        extension.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff"
-    ) {
-        return None;
+    let mut unescaped = String::with_capacity(text.len());
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        // A backslash at the end escapes nothing.
+        let escaped = (character == '\\').then(|| characters.next()).flatten();
+        unescaped.push(escaped.unwrap_or(character));
     }
-    let metadata = std::fs::metadata(&path).ok()?;
-    (metadata.is_file() && metadata.len() > 0 && metadata.len() <= MAX_PASTED_IMAGE_FILE_BYTES)
-        .then_some(path)
+    unescaped
+}
+
+/// Whether `path` names an existing image file of a size a paste may attach.
+fn is_image_file(path: &Path) -> bool {
+    let known_extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff"
+            )
+        });
+    known_extension
+        && path.is_absolute()
+        && std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.is_file()
+                && metadata.len() > 0
+                && metadata.len() <= MAX_PASTED_IMAGE_FILE_BYTES
+        })
 }
 
 /// Read and process the image file [`pasted_image_path`] found. `None` when it does not decode.
 pub async fn read_image_file(
-    path: &std::path::Path,
+    path: &Path,
     auto_resize: bool,
 ) -> Option<maho_ai::types::ImageContent> {
     let bytes = tokio::fs::read(path).await.ok()?;
@@ -404,36 +166,6 @@ pub async fn read_image_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preferred_image_mime_type_prefers_the_supported_order() {
-        assert_eq!(
-            select_preferred_image_mime_type(&[
-                "text/html".into(),
-                "image/webp".into(),
-                "image/png".into()
-            ])
-            .as_deref(),
-            Some("image/png"),
-            "png outranks webp in the supported order"
-        );
-        assert_eq!(
-            select_preferred_image_mime_type(&["image/bmp".into()]).as_deref(),
-            Some("image/bmp"),
-            "an unsupported image type is still selected for the codec path"
-        );
-        assert_eq!(
-            select_preferred_image_mime_type(&["text/plain".into()]),
-            None
-        );
-        assert_eq!(select_preferred_image_mime_type(&[]), None);
-    }
-
-    #[test]
-    fn base_mime_type_normalizes_parameters() {
-        assert_eq!(base_mime_type("image/png;charset=binary"), "image/png");
-        assert_eq!(base_mime_type("IMAGE/PNG"), "image/png");
-    }
 
     /// A 1x1 RGBA PNG.
     const TINY_PNG: [u8; 70] = [
@@ -500,5 +232,51 @@ mod tests {
             "a relative path is text"
         );
         assert_eq!(pasted_image_path(""), None);
+    }
+
+    #[test]
+    fn pasted_image_path_reads_file_urls() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for (name, encoded) in [
+            ("a b.png", "a%20b.png"),
+            (
+                "Screenshot (1) & 2.png",
+                "Screenshot%20%281%29%20%26%202.png",
+            ),
+            ("한글.png", "%ED%95%9C%EA%B8%80.png"),
+        ] {
+            let image = directory.path().join(name);
+            std::fs::write(&image, TINY_PNG).expect("write image");
+            let parent = directory.path().display().to_string().replace('\\', "/");
+            let root = if parent.starts_with('/') { "" } else { "/" };
+            let pasted = format!("file://{root}{parent}/{encoded}");
+            assert_eq!(pasted_image_path(&pasted), Some(image), "{pasted}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn pasted_image_path_undoes_shell_escapes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        for (name, escaped) in [
+            ("Screenshot (1).png", "Screenshot\\ \\(1\\).png"),
+            ("this & that.png", "this\\ \\&\\ that.png"),
+            ("한글 스크린샷.png", "한글\\ 스크린샷.png"),
+            ("back\\slash.png", "back\\\\slash.png"),
+            // A terminal that pastes the name as it is.
+            ("raw\\name.png", "raw\\name.png"),
+        ] {
+            let image = directory.path().join(name);
+            std::fs::write(&image, TINY_PNG).expect("write image");
+            let pasted = format!("{}/{escaped}", directory.path().display());
+            assert_eq!(pasted_image_path(&pasted), Some(image), "{pasted}");
+        }
+        let image = directory.path().join("100%.png");
+        std::fs::write(&image, TINY_PNG).expect("write image");
+        assert_eq!(
+            pasted_image_path(&format!("file://{}", image.display())),
+            Some(image),
+            "a file URL the terminal did not encode"
+        );
     }
 }

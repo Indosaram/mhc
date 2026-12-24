@@ -1,4 +1,7 @@
-use super::clipboard_command::{ClipboardCommandOptions, run_clipboard_command};
+use super::clipboard_command::{
+    ClipboardCommandOptions, ClipboardIo, ProcessClipboardIo, powershell_literal, run_powershell,
+    wsl_windows_path,
+};
 use std::collections::BTreeMap;
 pub struct ClipboardImage {
     pub bytes: Vec<u8>,
@@ -48,48 +51,18 @@ pub fn select_preferred_image_mime_type(types: &[String]) -> Option<String> {
         .find(|value| base_mime_type(value).starts_with("image/"))
         .map(str::to_owned)
 }
-/// The commands and native clipboard `readClipboardImage` reads through (senpi `runClipboardCommand`
-/// and `getNativeClipboard`), injectable so the backend order can be tested without a desktop.
-pub trait ClipboardIo: Send + Sync {
-    fn run_command<'a>(
-        &'a self,
-        command: &'a str,
-        args: &'a [&'a str],
-        timeout_ms: Option<u64>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>>;
-    /// `None` when there is no native helper; otherwise its `getImage` answer.
-    fn native_image(&self) -> Option<Result<Option<Vec<u8>>, String>>;
-    /// senpi `isWSL`: the WSL env markers, else `/proc/version`.
-    fn is_wsl(&self, env: &BTreeMap<String, String>) -> bool {
-        ["WSL_DISTRO_NAME", "WSL_INTEROP", "WSLENV"]
-            .into_iter()
-            .any(|key| env.get(key).is_some_and(|value| !value.is_empty()))
-            || std::fs::read_to_string("/proc/version").is_ok_and(|release| {
-                let release = release.to_lowercase();
-                release.contains("microsoft") || release.contains("wsl")
-            })
-    }
-}
-struct ProcessClipboardIo;
-impl ClipboardIo for ProcessClipboardIo {
-    fn run_command<'a>(
-        &'a self,
-        command: &'a str,
-        args: &'a [&'a str],
-        timeout_ms: Option<u64>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>> {
-        Box::pin(run_clipboard_command(
-            command,
-            args,
-            ClipboardCommandOptions {
-                timeout_ms,
-                ..Default::default()
-            },
-        ))
-    }
-    fn native_image(&self) -> Option<Result<Option<Vec<u8>>, String>> {
-        maho_tui::native_platform::get_native_clipboard().map(|clipboard| clipboard.get_image())
-    }
+/// [`ClipboardIo::run_command`] without input.
+async fn capture(
+    io: &dyn ClipboardIo,
+    command: &str,
+    args: &[&str],
+    timeout_ms: Option<u64>,
+) -> Option<Vec<u8>> {
+    let options = ClipboardCommandOptions {
+        timeout_ms,
+        ..Default::default()
+    };
+    io.run_command(command, args, options).await
 }
 fn lines(bytes: &[u8]) -> Vec<String> {
     String::from_utf8_lossy(bytes)
@@ -101,19 +74,13 @@ fn lines(bytes: &[u8]) -> Vec<String> {
 // Unavailable means the backend failed; Empty means it has no image. An empty Wayland clipboard must
 // not fall through to stale X11 clipboard contents.
 async fn wayland(io: &dyn ClipboardIo) -> BackendResult {
-    let Some(list) = io
-        .run_command("wl-paste", &["--list-types"], Some(1000))
-        .await
-    else {
+    let Some(list) = capture(io, "wl-paste", &["--list-types"], Some(1000)).await else {
         return BackendResult::Unavailable;
     };
     let Some(mime) = select_preferred_image_mime_type(&lines(&list)) else {
         return BackendResult::Empty;
     };
-    match io
-        .run_command("wl-paste", &["--type", &mime, "--no-newline"], None)
-        .await
-    {
+    match capture(io, "wl-paste", &["--type", &mime, "--no-newline"], None).await {
         None => BackendResult::Unavailable,
         Some(bytes) if bytes.is_empty() => BackendResult::Empty,
         Some(bytes) => BackendResult::Image(ClipboardImage {
@@ -125,26 +92,26 @@ async fn wayland(io: &dyn ClipboardIo) -> BackendResult {
 // senpi `readClipboardImageViaXclip`: only the advertised type is read; a failed TARGETS listing
 // probes nothing (#9786).
 async fn xclip(io: &dyn ClipboardIo) -> BackendResult {
-    let Some(targets) = io
-        .run_command(
-            "xclip",
-            &["-selection", "clipboard", "-t", "TARGETS", "-o"],
-            Some(1000),
-        )
-        .await
+    let Some(targets) = capture(
+        io,
+        "xclip",
+        &["-selection", "clipboard", "-t", "TARGETS", "-o"],
+        Some(1000),
+    )
+    .await
     else {
         return BackendResult::Unavailable;
     };
     let Some(mime) = select_preferred_image_mime_type(&lines(&targets)) else {
         return BackendResult::Empty;
     };
-    match io
-        .run_command(
-            "xclip",
-            &["-selection", "clipboard", "-t", &mime, "-o"],
-            None,
-        )
-        .await
+    match capture(
+        io,
+        "xclip",
+        &["-selection", "clipboard", "-t", &mime, "-o"],
+        None,
+    )
+    .await
     {
         None => BackendResult::Unavailable,
         Some(bytes) if bytes.is_empty() => BackendResult::Empty,
@@ -165,7 +132,7 @@ fn native_result(result: Result<Option<Vec<u8>>, String>) -> Result<BackendResul
         None => BackendResult::Empty,
         Some(bytes) if bytes.is_empty() => BackendResult::Empty,
         Some(bytes) => {
-            let mime_type = super::mime::detect_supported_image_mime_type(&bytes)
+            let mime_type = maho_tools::read::detect_supported_image_mime_type(&bytes)
                 .unwrap_or("application/octet-stream")
                 .to_owned();
             BackendResult::Image(ClipboardImage { bytes, mime_type })
@@ -179,23 +146,11 @@ async fn powershell(io: &dyn ClipboardIo) -> Option<ClipboardImage> {
         .tempfile()
         .ok()?;
     let path = temporary.path().to_str()?;
-    let windows_path = io.run_command("wslpath", &["-w", path], Some(1000)).await?;
-    let windows_path = String::from_utf8_lossy(&windows_path);
-    let windows_path = windows_path.trim();
-    if windows_path.is_empty() {
-        return None;
-    }
-    let quoted = windows_path.replace('\'', "''");
+    let quoted = powershell_literal(&wsl_windows_path(io, path).await?);
     let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $path = '{quoted}'; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) {{ $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' }} else {{ Write-Output 'empty' }}"
+        "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $path = {quoted}; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($img) {{ $img.Save($path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' }} else {{ Write-Output 'empty' }}"
     );
-    let output = io
-        .run_command(
-            "powershell.exe",
-            &["-NoProfile", "-Command", &script],
-            Some(5000),
-        )
-        .await?;
+    let output = run_powershell(io, &script).await?;
     if String::from_utf8_lossy(&output).trim() != "ok" {
         return None;
     }
@@ -253,10 +208,13 @@ pub async fn read_clipboard_image_with(
             if SUPPORTED.contains(&base_mime_type(&image.mime_type).as_str()) {
                 Some(image)
             } else {
-                std::panic::catch_unwind(|| {
-                    photon_rs::PhotonImage::new_from_byteslice(image.bytes).get_bytes()
+                // The interactive UI polls this on its render loop.
+                tokio::task::spawn_blocking(move || {
+                    super::image_convert::convert_image_bytes_to_png(&image.bytes)
                 })
+                .await
                 .ok()
+                .flatten()
                 .map(|bytes| ClipboardImage {
                     bytes,
                     mime_type: "image/png".to_owned(),

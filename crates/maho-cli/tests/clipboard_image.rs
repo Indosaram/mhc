@@ -20,6 +20,7 @@ async fn termux_returns_without_reading_desktop_clipboard() {
 
 // senpi clipboard-image.test.ts: backend order through the ClipboardIo seam.
 mod upstream {
+    use maho_cli::utils::clipboard_command::{ClipboardCommandOptions, ClipboardIo};
     use maho_cli::utils::clipboard_image::*;
     use std::{collections::BTreeMap, sync::Mutex};
 
@@ -73,7 +74,7 @@ mod upstream {
             &'a self,
             command: &'a str,
             args: &'a [&'a str],
-            _timeout_ms: Option<u64>,
+            _options: ClipboardCommandOptions<'a>,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>>
         {
             self.calls.lock().expect("calls").push((
@@ -87,6 +88,18 @@ mod upstream {
             let native = self.native.as_ref()?;
             *self.native_reads.lock().expect("native reads") += 1;
             Some(native())
+        }
+        fn native_text(&self) -> Option<Result<Option<String>, String>> {
+            panic!("an image read must not read text")
+        }
+        fn native_file_paths(&self) -> Option<Result<Option<Vec<String>>, String>> {
+            panic!("an image read must not read files")
+        }
+        fn set_native_text(&self, _text: &str) -> Option<Result<(), String>> {
+            panic!("an image read must not write")
+        }
+        fn stdout_is_terminal(&self) -> bool {
+            panic!("an image read must not use the terminal")
         }
         fn is_wsl(&self, _env: &BTreeMap<String, String>) -> bool {
             self.wsl
@@ -355,6 +368,305 @@ mod upstream {
                     .expect("converted image");
             assert_eq!(image.mime_type, "image/png", "{platform}");
             assert_eq!(image.bytes[..4], [0x89, 0x50, 0x4e, 0x47], "{platform}");
+        }
+    }
+}
+
+// The text half: senpi `copyToClipboard` with the platform passed as a value.
+mod text_copy {
+    use maho_cli::utils::clipboard::{
+        TextCopy, copy_text_with, osc52_sequence, read_clipboard_file_paths,
+        read_clipboard_text_with,
+    };
+    use maho_cli::utils::clipboard_command::{ClipboardCommandOptions, ClipboardIo};
+    use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
+
+    const TEXT: &str = "한글 복사 🚀 it's";
+
+    type Programs = &'static [&'static str];
+    const NONE: Programs = &[];
+    const POWERSHELL: Programs = &["powershell.exe"];
+    const WL_COPY: Programs = &["wl-copy"];
+    const XSEL: Programs = &["xsel"];
+    const PBCOPY: Programs = &["pbcopy"];
+
+    #[derive(Default)]
+    struct FakeIo {
+        /// The commands that exist and succeed.
+        working: Programs,
+        /// `None`: no native helper that can write.
+        native_write: Option<Result<(), String>>,
+        native_text: Option<String>,
+        files: Option<Vec<String>>,
+        terminal: bool,
+        wsl: bool,
+        /// Every command, with its standard input.
+        calls: Mutex<Vec<(String, Option<String>)>>,
+        /// What the private file held when PowerShell ran, and where it was.
+        handed_over: Mutex<Option<(PathBuf, String)>>,
+    }
+    impl FakeIo {
+        fn names(&self) -> Vec<String> {
+            let calls = self.calls.lock().expect("calls");
+            calls.iter().map(|(name, _)| name.clone()).collect()
+        }
+        /// The text PowerShell was given; fails unless its file is gone again.
+        fn removed_file_text(&self) -> String {
+            let handed_over = self.handed_over.lock().expect("handed over");
+            let (path, text) = handed_over.as_ref().expect("PowerShell ran");
+            assert!(!path.exists(), "{} was left behind", path.display());
+            text.clone()
+        }
+        fn read_handed_over(&self, script: &str) {
+            let literal = script
+                .split_once("ReadAllText('")
+                .and_then(|(_, rest)| rest.split_once("', [System.Text.Encoding]::UTF8"))
+                .map(|(literal, _)| literal.replace("''", "'"))
+                .expect("the script reads a UTF-8 file");
+            let path = PathBuf::from(literal.strip_prefix("WIN:").unwrap_or(&literal));
+            assert_eq!(literal.starts_with("WIN:"), self.wsl, "{script}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path)
+                    .expect("text file")
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o077, 0, "the text is private");
+            }
+            let text = std::fs::read_to_string(&path).expect("UTF-8 text file");
+            *self.handed_over.lock().expect("handed over") = Some((path, text));
+        }
+    }
+    impl ClipboardIo for FakeIo {
+        fn run_command<'a>(
+            &'a self,
+            command: &'a str,
+            args: &'a [&'a str],
+            options: ClipboardCommandOptions<'a>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>>
+        {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push((command.to_owned(), options.input.map(str::to_owned)));
+            if command == "powershell.exe" {
+                self.read_handed_over(args.last().expect("script"));
+            }
+            let answer = if command == "wslpath" {
+                Some(format!("WIN:{}\n", args.last().expect("path")).into_bytes())
+            } else {
+                self.working.contains(&command).then(Vec::new)
+            };
+            Box::pin(async move { answer })
+        }
+        fn native_image(&self) -> Option<Result<Option<Vec<u8>>, String>> {
+            None
+        }
+        fn native_text(&self) -> Option<Result<Option<String>, String>> {
+            Some(Ok(self.native_text.clone()))
+        }
+        fn native_file_paths(&self) -> Option<Result<Option<Vec<String>>, String>> {
+            Some(Ok(self.files.clone()))
+        }
+        fn set_native_text(&self, _text: &str) -> Option<Result<(), String>> {
+            self.native_write.clone()
+        }
+        fn stdout_is_terminal(&self) -> bool {
+            self.terminal
+        }
+        fn is_wsl(&self, _env: &BTreeMap<String, String>) -> bool {
+            self.wsl
+        }
+    }
+    fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn without_a_tool_the_terminal_copy_is_not_called_a_success() {
+        for (session, hints) in [
+            ("WAYLAND_DISPLAY", ["wl-clipboard", "wl-copy"]),
+            ("DISPLAY", ["xclip", "xsel"]),
+            ("NO_DISPLAY", ["wl-clipboard", "xclip"]),
+            ("TERMUX_VERSION", ["Termux:API", "termux-api"]),
+        ] {
+            let env = env(&[(session, "1")]);
+            let io = FakeIo {
+                terminal: true,
+                ..Default::default()
+            };
+            let copy = copy_text_with(TEXT, &env, "linux", &io)
+                .await
+                .expect("sent to the terminal");
+            assert_eq!(copy.osc52(), osc52_sequence(TEXT).as_deref());
+            let notice = copy.notice().expect("an unconfirmed copy has a notice");
+            assert!(
+                notice.starts_with("Sent to the terminal clipboard"),
+                "{notice}"
+            );
+            let error = copy_text_with(TEXT, &env, "linux", &FakeIo::default())
+                .await
+                .expect_err("nothing can copy");
+            for hint in hints {
+                assert!(notice.contains(hint), "{notice}");
+                assert!(error.contains(hint), "{error}");
+            }
+        }
+    }
+    #[tokio::test]
+    async fn a_remote_session_is_not_told_to_install_a_display_tool() {
+        let io = FakeIo {
+            terminal: true,
+            ..Default::default()
+        };
+        for name in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "MOSH_CONNECTION"] {
+            let copy = copy_text_with(TEXT, &env(&[(name, "1")]), "linux", &io)
+                .await
+                .expect("sent to the terminal");
+            let notice = copy.notice().expect("notice");
+            assert!(!notice.contains("install"), "{name}: {notice}");
+        }
+    }
+    #[tokio::test]
+    async fn a_confirmed_copy_also_reaches_the_terminal_that_shows_it() {
+        for (platform, terminal) in [
+            ("darwin", true),
+            ("darwin", false),
+            ("win32", true),
+            ("win32", false),
+        ] {
+            let io = FakeIo {
+                native_write: Some(Ok(())),
+                terminal,
+                ..Default::default()
+            };
+            let copy = copy_text_with(TEXT, &env(&[("SSH_TTY", "/dev/ttys001")]), platform, &io)
+                .await
+                .expect("copied");
+            let osc52 = terminal.then(|| osc52_sequence(TEXT)).flatten();
+            assert_eq!(copy, TextCopy::Copied { osc52 }, "{platform} {terminal}");
+            assert!(io.names().is_empty(), "the native helper is enough");
+        }
+    }
+    #[tokio::test]
+    async fn the_first_working_tool_gets_the_text() {
+        let desktop = [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")];
+        for (working, platform, tried) in [
+            (WL_COPY, "linux", vec!["wl-copy"]),
+            (XSEL, "linux", vec!["wl-copy", "xclip", "xsel"]),
+            (PBCOPY, "darwin", vec!["pbcopy"]),
+        ] {
+            let io = FakeIo {
+                working,
+                wsl: true,
+                ..Default::default()
+            };
+            let copy = copy_text_with(TEXT, &env(&desktop), platform, &io)
+                .await
+                .expect("copied");
+            assert_eq!(copy, TextCopy::Copied { osc52: None });
+            assert_eq!(io.names(), tried);
+            let calls = io.calls.lock().expect("calls");
+            assert!(
+                calls
+                    .iter()
+                    .all(|(_, input)| input.as_deref() == Some(TEXT))
+            );
+        }
+    }
+    #[tokio::test]
+    async fn wsl_copies_through_powershell_and_removes_the_file() {
+        for windows_terminal in [None, Some(("WT_SESSION", "1"))] {
+            let pairs: Vec<_> = [("WSL_INTEROP", "/run/WSL/1")]
+                .into_iter()
+                .chain(windows_terminal)
+                .collect();
+            for working in [POWERSHELL, NONE] {
+                let io = FakeIo {
+                    working,
+                    wsl: true,
+                    terminal: true,
+                    ..Default::default()
+                };
+                let copy = copy_text_with(TEXT, &env(&pairs), "linux", &io)
+                    .await
+                    .expect("copied or sent to the terminal");
+                assert_eq!(io.names(), ["wslpath", "powershell.exe"]);
+                assert_eq!(io.removed_file_text(), TEXT);
+                assert_eq!(copy.notice().is_none(), !working.is_empty(), "{copy:?}");
+                assert_eq!(copy.osc52(), osc52_sequence(TEXT).as_deref());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn windows_falls_back_to_powershell_and_never_to_clip() {
+        for native_write in [None, Some(Err("The clipboard is busy".to_owned()))] {
+            for working in [POWERSHELL, NONE] {
+                let io = FakeIo {
+                    working,
+                    native_write: native_write.clone(),
+                    ..Default::default()
+                };
+                let copy = copy_text_with(TEXT, &env(&[]), "win32", &io).await;
+                assert_eq!(copy.is_ok(), !working.is_empty(), "{copy:?}");
+                assert_eq!(io.names(), ["powershell.exe"]);
+                assert_eq!(io.removed_file_text(), TEXT);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn a_text_too_large_for_the_terminal_is_an_error() {
+        let io = FakeIo {
+            terminal: true,
+            ..Default::default()
+        };
+        let error = copy_text_with(&"x".repeat(75_001), &env(&[]), "linux", &io)
+            .await
+            .expect_err("nothing took the text");
+        assert!(error.contains("size limit"), "{error}");
+    }
+    #[tokio::test]
+    async fn text_comes_from_the_first_tool_that_answers() {
+        let io = FakeIo {
+            working: &["wl-paste"],
+            native_text: Some(TEXT.to_owned()),
+            ..Default::default()
+        };
+        let wayland = env(&[("WAYLAND_DISPLAY", "wayland-0")]);
+        // An empty clipboard is an answer: nothing older is pasted instead.
+        assert_eq!(read_clipboard_text_with(&wayland, "linux", &io).await, None);
+        for (env, platform) in [(env(&[("DISPLAY", ":0")]), "linux"), (wayland, "win32")] {
+            assert_eq!(
+                read_clipboard_text_with(&env, platform, &io)
+                    .await
+                    .as_deref(),
+                Some(TEXT)
+            );
+        }
+    }
+    #[test]
+    fn copied_files_with_control_characters_are_refused() {
+        for (files, expected) in [
+            (None, Ok(None)),
+            (Some(Vec::new()), Ok(None)),
+            (
+                Some(vec!["/tmp/a b.txt".to_owned()]),
+                Ok(Some(vec!["/tmp/a b.txt".to_owned()])),
+            ),
+            (
+                Some(vec!["/tmp/a\u{1b}]0;x\u{7}.png".to_owned()]),
+                Err("Clipboard file path contains control characters".to_owned()),
+            ),
+        ] {
+            let io = FakeIo {
+                files,
+                ..Default::default()
+            };
+            assert_eq!(read_clipboard_file_paths(&io), expected);
         }
     }
 }
