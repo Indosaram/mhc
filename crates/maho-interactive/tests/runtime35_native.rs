@@ -7177,11 +7177,11 @@ async fn r10_tree_navigate_parks_the_host_call() {
 #[allow(clippy::unused_async)]
 async fn r11_paste_and_tree_copy_park_the_clipboard() {
     use maho_tui::tui::Component;
-    // Clipboard helpers are free functions with no seam to substitute a pending future. The
-    // regression is the side effect a8ac6196 has already applied when the dispatch poll returns:
-    // an immediately-ready copy (OSC 52 on a headless or SSH session) has already shown its status,
-    // and a paste that returned text has already landed in the editor.
+    // The regression is the side effect a8ac6196 has already applied when the dispatch poll returns:
+    // an immediately-ready copy has already shown its status, and a paste that returned text has
+    // already landed in the editor. The fake clipboard answers at once.
     let (mut mode, _directory) = native_mode();
+    mode.set_clipboard_for_test(std::sync::Arc::new(FakeClipboard::default()));
     mode.enqueue_submission(
         &maho_interactive::interactive_mode::internal_command("/paste-clipboard"),
         None,
@@ -7196,6 +7196,7 @@ async fn r11_paste_and_tree_copy_park_the_clipboard() {
     );
 
     let (mut mode, _directory) = native_mode();
+    mode.set_clipboard_for_test(std::sync::Arc::new(FakeClipboard::default()));
     mode.queue_tree_copy_for_test(Some("copied-row".into()));
     mode.enqueue_submission("after-copy", None);
     assert!(
@@ -7218,25 +7219,70 @@ async fn r11_paste_and_tree_copy_park_the_clipboard() {
     );
 }
 
-#[tokio::test]
-async fn pasted_image_path_attaches_the_image() {
-    // A terminal that saves the clipboard bitmap to a file pastes its shell-quoted path.
-    let (mut mode, directory) = native_mode();
-    let image = directory.path().join("clip board.png");
-    std::fs::write(
-        &image,
-        [
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
-            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-        ],
-    )
-    .expect("write image");
-    let pasted = format!("\x1b[200~'{}' \x1b[201~", image.display());
-    mode.handle_runtime_input(&pasted, 0).await.expect("paste");
-    assert!(mode.has_parked_action_for_test(), "the file read is parked");
+const TINY_PNG: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+    0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// A clipboard holding a bitmap, text and maybe copied files, on Linux behind WSL's PowerShell.
+#[derive(Default)]
+struct FakeClipboard {
+    files: Option<Vec<String>>,
+    image_error: bool,
+    terminal: bool,
+    image_path: std::sync::Mutex<Option<String>>,
+}
+impl maho_core::utils::clipboard_command::ClipboardIo for FakeClipboard {
+    fn run_command<'a>(
+        &'a self,
+        command: &'a str,
+        args: &'a [&'a str],
+        _options: maho_core::utils::clipboard_command::ClipboardCommandOptions<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<u8>>> + Send + 'a>> {
+        let mut image_path = self.image_path.lock().expect("image path");
+        let answer = match command {
+            "wslpath" => {
+                *image_path = args.last().map(|path| (*path).to_owned());
+                Some(b"C:\\clip.png\n".to_vec())
+            }
+            "powershell.exe" if !self.image_error && args[2].contains("GetImage()") => {
+                let path = image_path.as_ref().expect("wslpath runs first");
+                std::fs::write(path, TINY_PNG).expect("write the bitmap");
+                Some(b"ok\n".to_vec())
+            }
+            _ => None,
+        };
+        Box::pin(async move { answer })
+    }
+    fn native_image(&self) -> Option<Result<Option<Vec<u8>>, String>> {
+        Some(if self.image_error {
+            Err("unsupported bitmap".into())
+        } else {
+            Ok(Some(TINY_PNG.to_vec()))
+        })
+    }
+    fn native_text(&self) -> Option<Result<Option<String>, String>> {
+        Some(Ok(Some("copied text".into())))
+    }
+    fn native_file_paths(&self) -> Option<Result<Option<Vec<String>>, String>> {
+        Some(Ok(self.files.clone()))
+    }
+    fn set_native_text(&self, _text: &str) -> Option<Result<(), String>> {
+        None
+    }
+    fn stdout_is_terminal(&self) -> bool {
+        self.terminal
+    }
+    fn is_wsl(&self, _env: &std::collections::BTreeMap<String, String>) -> bool {
+        true
+    }
+}
+
+/// Paints until no parked work is left.
+async fn settle_parked(mode: &mut maho_interactive::interactive_mode::InteractiveMode) {
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         std::future::poll_fn(|context| {
@@ -7249,7 +7295,125 @@ async fn pasted_image_path_attaches_the_image() {
         }),
     )
     .await
-    .expect("the parked read settles");
+    .expect("the parked work settles");
+}
+
+/// The editor text and the screen after pasting `clipboard` at the end of `draft`.
+async fn paste_into(draft: &str, clipboard: FakeClipboard) -> (String, String) {
+    use maho_tui::tui::Component;
+    let (mut mode, _directory) = native_mode();
+    mode.set_clipboard_for_test(std::sync::Arc::new(clipboard));
+    mode.editor.editor.set_text(draft);
+    mode.handle_clipboard_paste().await;
+    settle_parked(&mut mode).await;
+    let screen = maho_tools::ansi::strip_ansi(&mode.render(160).join("\n"));
+    (mode.editor.editor.get_text(), screen)
+}
+
+#[tokio::test]
+async fn a_paste_reads_the_image_through_the_shared_clipboard() {
+    // On Linux only WSL's PowerShell has the bitmap here; elsewhere the native helper does.
+    let (text, _) = paste_into("", FakeClipboard::default()).await;
+    assert_eq!(text, "[Image #1]");
+}
+
+#[tokio::test]
+async fn an_unreadable_image_does_not_hide_the_copied_text() {
+    let clipboard = FakeClipboard {
+        image_error: true,
+        ..Default::default()
+    };
+    assert_eq!(paste_into("", clipboard).await.0, "copied text");
+}
+
+#[tokio::test]
+async fn copied_files_are_pasted_as_paths_and_one_image_is_attached() {
+    let directory = tempfile::tempdir().expect("directory");
+    let image = directory.path().join("shot one.png");
+    std::fs::write(&image, TINY_PNG).expect("write image");
+    let broken = directory.path().join("broken.png");
+    std::fs::write(&broken, b"not an image").expect("write broken image");
+    let [image, broken] = [image, broken].map(|path| path.display().to_string());
+    for (draft, files, expected) in [
+        (
+            "",
+            vec!["/tmp/a.png", "/tmp/My Photos/b.png"],
+            "/tmp/a.png\n/tmp/My Photos/b.png",
+        ),
+        (
+            "!ls",
+            vec!["/tmp/a.png", "/tmp/My Photos/b.png"],
+            "!ls /tmp/a.png '/tmp/My Photos/b.png'",
+        ),
+        ("see", vec!["/tmp/notes.txt"], "see /tmp/notes.txt"),
+        ("see ", vec![image.as_str()], "see [Image #1]"),
+        ("", vec![broken.as_str()], broken.as_str()),
+    ] {
+        let clipboard = FakeClipboard {
+            files: Some(files.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
+        };
+        assert_eq!(paste_into(draft, clipboard).await.0, expected);
+    }
+}
+
+#[tokio::test]
+async fn copied_files_with_control_characters_are_refused() {
+    let clipboard = FakeClipboard {
+        files: Some(vec!["/tmp/a\u{1b}]0;x\u{7}.png".into()]),
+        ..Default::default()
+    };
+    let (text, screen) = paste_into("", clipboard).await;
+    assert_eq!(text, "");
+    assert!(
+        screen.contains("Clipboard paste failed: Clipboard file path contains control characters"),
+        "{screen}"
+    );
+}
+
+#[tokio::test]
+async fn an_unconfirmed_copy_is_not_reported_as_copied() {
+    use maho_tui::tui::Component;
+    for (terminal, expected) in [
+        (true, "Sent to the terminal clipboard; if paste is empty"),
+        (false, "Clipboard unavailable: "),
+    ] {
+        let written = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = written.clone();
+        let previous =
+            maho_tui::process_stdio::set_stdout_writer(std::sync::Arc::new(move |text: &str| {
+                sink.lock().expect("written").push_str(text);
+            }));
+        let (mut mode, _directory) = native_mode();
+        mode.set_clipboard_for_test(std::sync::Arc::new(FakeClipboard {
+            terminal,
+            ..Default::default()
+        }));
+        mode.queue_tree_copy_for_test(Some("copied row".into()));
+        assert!(poll_dispatch(&mut mode).is_ready());
+        settle_parked(&mut mode).await;
+        maho_tui::process_stdio::set_stdout_writer(previous);
+        let screen = maho_tools::ansi::strip_ansi(&mode.render(200).join("\n"));
+        assert!(screen.contains(expected), "{screen}");
+        assert!(!screen.contains("Copied selected message"), "{screen}");
+        let sequence = maho_core::utils::clipboard::osc52_sequence("copied row").expect("small");
+        assert_eq!(
+            written.lock().expect("written").contains(&sequence),
+            terminal
+        );
+    }
+}
+
+#[tokio::test]
+async fn pasted_image_path_attaches_the_image() {
+    // A terminal that saves the clipboard bitmap to a file pastes its shell-quoted path.
+    let (mut mode, directory) = native_mode();
+    let image = directory.path().join("clip board.png");
+    std::fs::write(&image, TINY_PNG).expect("write image");
+    let pasted = format!("\x1b[200~'{}' \x1b[201~", image.display());
+    mode.handle_runtime_input(&pasted, 0).await.expect("paste");
+    assert!(mode.has_parked_action_for_test(), "the file read is parked");
+    settle_parked(&mut mode).await;
     assert_eq!(mode.editor.editor.get_text(), "[Image #1]");
 }
 

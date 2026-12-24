@@ -1050,13 +1050,21 @@ struct Todo(
 );
 impl Extension for Todo {
     fn register(&self, api: &mut maho_ext_api::ExtensionApi) {
+        let ui_requests = self.0.clone();
         maho_ext_todotools::index::NativeTodotoolsExtension {
             actions: Arc::new(RuntimeActions(api.runtime.clone())),
             widget_sender: self.0.clone(),
-            copy_markdown: Arc::new(|text| {
+            copy_markdown: Arc::new(move |text| {
+                let ui_requests = ui_requests.clone();
                 Box::pin(async move {
-                    super::super::utils::clipboard::copy_to_clipboard(&text)
+                    super::super::utils::clipboard::copy_text(&text)
                         .await
+                        .and_then(|copy| {
+                            maho_interactive::interactive_extension_ui::hand_copy_to_terminal(
+                                &copy,
+                                &ui_requests,
+                            )
+                        })
                         .map_err(ExtensionFailure::new)
                 })
             }),

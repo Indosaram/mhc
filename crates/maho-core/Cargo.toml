@@ -42,6 +42,7 @@ gethostname = { workspace = true }
 jiff = { workspace = true }
 photon-rs = { version = "=0.3.3", default-features = false }
 unicode-normalization = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "=0.28.0", features = ["signal", "process", "user", "feature", "fs"] }
@@ -57,7 +58,6 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Stor
 winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "kernel"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 flate2 = { workspace = true }
 maho-ext-recommended-models = { path = "../builtins/maho-ext-recommended-models" }

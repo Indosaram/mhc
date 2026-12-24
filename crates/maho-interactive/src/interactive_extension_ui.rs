@@ -93,6 +93,9 @@ pub enum UiRequest {
         private: PrivateDialog,
     },
     Notify(String, NotificationType),
+    /// The OSC 52 sequence of a copy that ran off the render loop, which alone may write to the
+    /// terminal. See [`hand_copy_to_terminal`].
+    ClipboardSequence(String),
     Widget(String, Option<WidgetContent>, ExtensionWidgetOptions),
     Header(Option<ComponentFactory>),
     Footer(Option<ComponentFactory>),
@@ -137,6 +140,20 @@ pub enum UiRequest {
     /// senpi `resetExtensionUI`, queued by the before-session-invalidate hook so it lands ahead of
     /// the replacement session's own UI registrations.
     ResetExtensionUi,
+}
+
+/// Finishes a copy made off the render loop: queues its terminal half and returns the notice to
+/// show instead of a success message, if there is one.
+pub fn hand_copy_to_terminal(
+    copy: &maho_core::utils::clipboard::TextCopy,
+    requests: &tokio::sync::mpsc::UnboundedSender<UiRequest>,
+) -> Result<Option<String>, String> {
+    if let Some(sequence) = copy.osc52() {
+        requests
+            .send(UiRequest::ClipboardSequence(sequence.to_owned()))
+            .map_err(|_| "Interactive UI request channel is closed".to_owned())?;
+    }
+    Ok(copy.notice().map(str::to_owned))
 }
 
 pub struct InteractiveExtensionUi {
@@ -823,6 +840,41 @@ impl ExtensionUiActions for InteractiveExtensionUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_made_off_the_render_loop_queues_its_terminal_half() {
+        use maho_core::utils::clipboard::TextCopy;
+        let osc52 = "\u{1b}]52;c;aGk=\u{7}".to_owned();
+        for (copy, notice, queued) in [
+            (TextCopy::Copied { osc52: None }, None, false),
+            (
+                TextCopy::Copied {
+                    osc52: Some(osc52.clone()),
+                },
+                None,
+                true,
+            ),
+            (
+                TextCopy::SentToTerminal {
+                    osc52: osc52.clone(),
+                    notice: "Sent".into(),
+                },
+                Some("Sent".to_owned()),
+                true,
+            ),
+        ] {
+            let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(hand_copy_to_terminal(&copy, &sender), Ok(notice));
+            match requests.try_recv() {
+                Ok(UiRequest::ClipboardSequence(sequence)) => {
+                    assert!(queued, "{copy:?}");
+                    assert_eq!(sequence, osc52);
+                }
+                Ok(_) => panic!("{copy:?} queued another request"),
+                Err(_) => assert!(!queued, "{copy:?}"),
+            }
+        }
+    }
 
     #[test]
     fn extension_theme_emits_the_ansi_prefixes_consumers_apply() {
