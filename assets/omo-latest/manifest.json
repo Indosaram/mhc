@@ -7167,6 +7167,6 @@
     "files": 665,
     "declaredSha256": 665,
     "unbound": 0,
-    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared sha256 is checked against the overlay bytes before staging."
+    "mechanism": "The skills map declares each selected skill's complete file set; staging refuses a set that differs (a missing or extra file is `latest overlay is incomplete`). Every staged file is hashed into the package manifest at stage time, and every declared size and sha256 is checked against the overlay files before staging."
   }
 }

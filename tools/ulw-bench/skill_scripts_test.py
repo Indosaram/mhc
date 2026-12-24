@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Tests for the shipped Python skill scripts in a system whose text encoding is not UTF-8.
 
-Run: uv run --python 3.12 --with typer python -B tools/ulw-bench/skill_scripts_test.py
+Run: uv run --no-project --python 3.12 --with typer python -B tools/ulw-bench/skill_scripts_test.py
 """
 from __future__ import annotations
 
