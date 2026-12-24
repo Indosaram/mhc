@@ -698,8 +698,11 @@ fn detached_holder() {
     }
     // SAFETY: setsid takes nothing; it fails for a group leader, which a shell's child is not.
     assert_ne!(unsafe { libc::setsid() }, -1);
-    println!("holder={}", std::process::id());
-    let error = std::process::Command::new("sleep").arg("300").exec();
+    // The shell reports the pid: this is not the main thread, and macOS loses a SIGKILL that comes
+    // while such a thread starts another program.
+    let error = std::process::Command::new("sh")
+        .args(["-c", "echo \"holder=$$\"; exec sleep 300"])
+        .exec();
     panic!("{error}");
 }
 
