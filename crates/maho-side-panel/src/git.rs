@@ -14,18 +14,31 @@ pub const DIFF_LINE_CAP: usize = 5_000;
 /// Untracked files listed for an untracked directory.
 pub const UNTRACKED_DIR_CAP: usize = 50;
 
-/// Arguments of the status command (porcelain v1, NUL separated, untracked files normal).
+/// Keeps `git diff` from rewriting the index when a file was touched but not changed. That write
+/// takes `.git/index.lock` whatever `--no-optional-locks` says, so a git command of the user or
+/// the agent could fail on the lock.
+const NO_INDEX_REFRESH: [&str; 2] = ["-c", "diff.autoRefreshIndex=false"];
+
+/// Arguments of the status command (porcelain v1, NUL separated, untracked files normal), which
+/// reads the index without locking it.
 pub fn status_args() -> Vec<String> {
-    ["status", "--porcelain=v1", "-z", "--untracked-files=normal"]
-        .map(String::from)
-        .to_vec()
+    [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=normal",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// Arguments of the numstat commands: staged then unstaged.
 pub fn numstat_args(staged: bool) -> Vec<String> {
-    let mut args: Vec<String> = ["diff", "--numstat", "-z", "-M"].map(String::from).to_vec();
+    let mut args = NO_INDEX_REFRESH.map(String::from).to_vec();
+    args.extend(["diff", "--numstat", "-z", "-M"].map(String::from));
     if staged {
-        args.insert(1, "--cached".into());
+        args.push("--cached".into());
     }
     args
 }
@@ -194,9 +207,8 @@ pub fn diff_args(file: &ChangedFile) -> Vec<String> {
             .map(String::from)
             .to_vec();
     }
-    let mut args: Vec<String> = ["--literal-pathspecs", "diff", "HEAD", "-M", "--"]
-        .map(String::from)
-        .to_vec();
+    let mut args = NO_INDEX_REFRESH.map(String::from).to_vec();
+    args.extend(["--literal-pathspecs", "diff", "HEAD", "-M", "--"].map(String::from));
     if let Some(from) = &file.from {
         args.push(from.clone());
     }
