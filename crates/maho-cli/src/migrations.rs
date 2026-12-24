@@ -136,10 +136,11 @@ fn read_auth_source(path: &Path) -> std::io::Result<Option<Value>> {
 ///
 /// Runs on every start, whether or not there is an `auth.json`: any command creates an empty one, also when
 /// a source could not be read, and a repaired source must still be moved. A credential `auth.json` already
-/// has for a provider wins, and an API key leaves `settings.json` only when `auth.json` holds that key.
+/// has for a provider wins, and the legacy one goes to [`DISPLACED`]. A credential never stays in its source:
+/// signing out only empties `auth.json`, and the next start would sign in again with what is left there.
 ///
-/// A source that cannot be read, or a store that cannot be written, gives a warning and changes no
-/// credential file: the next start tries again.
+/// A source that cannot be read or changed, or a store that cannot be written, gives a warning and the next
+/// start tries again.
 pub fn migrate_auth_to_auth_json(
     agent: &Path,
     warnings: &mut Vec<String>,
@@ -149,7 +150,17 @@ pub fn migrate_auth_to_auth_json(
     let pending = agent.join(".auth-migration-in-progress");
     let oauth = agent.join("oauth.json");
     let settings = agent.join("settings.json");
+    let mut providers = Vec::new();
+    let mut displaced = Vec::new();
+    let mut step = |found: Vec<Legacy>, clean: &dyn Fn() -> std::io::Result<()>| {
+        move_credentials(agent, found, clean, &mut displaced).map(|added| providers.extend(added))
+    };
     let half_finished = auth.try_exists()? && pending.try_exists()?;
+    let mut moved = if agent.join(MOVING).try_exists()? {
+        step(Vec::new(), &|| Ok(()))
+    } else {
+        Ok(())
+    };
     let (oauth_data, settings_data) = match (read_auth_source(&oauth), read_auth_source(&settings))
     {
         (Ok(oauth_data), Ok(settings_data)) => (oauth_data, settings_data),
@@ -164,124 +175,171 @@ pub fn migrate_auth_to_auth_json(
                     maho_core::config::app_command()
                 ));
             }
-            remove_mark(&pending)?;
-            return Ok(Vec::new());
+            (None, None)
         }
     };
-    let oauth_credentials = match oauth_data {
-        Some(Value::Object(data)) => Some(data),
-        _ => None,
-    };
-    let api_keys: Vec<(String, Value)> = settings_data
+    // OAuth goes first: it is authoritative for its provider, as in the legacy lookup.
+    if moved.is_ok()
+        && let Some(Value::Object(data)) = oauth_data
+    {
+        let found = data.into_iter().map(|(provider, credential)| {
+            let mut entry = Map::new();
+            entry.insert("type".to_owned(), Value::String("oauth".to_owned()));
+            if let Value::Object(credential) = credential {
+                entry.extend(credential);
+            }
+            Legacy {
+                provider,
+                credential: Value::Object(entry),
+            }
+        });
+        moved = step(found.collect(), &|| {
+            match maho_support::rename_over(&oauth, &agent.join("oauth.json.migrated")) {
+                // Another start was faster.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        });
+    }
+    let api_keys: Vec<Legacy> = settings_data
         .as_ref()
-        .and_then(|settings| settings.get("apiKeys"))
-        .and_then(Value::as_object)
+        .and_then(|settings| settings.get("apiKeys")?.as_object())
         .into_iter()
         .flatten()
         .filter(|(_, key)| key.is_string())
-        .map(|(provider, key)| (provider.clone(), key.clone()))
+        .map(|(provider, key)| Legacy {
+            provider: provider.clone(),
+            credential: serde_json::json!({"type":"api_key", "key":key}),
+        })
         .collect();
-    // OAuth goes first: it is authoritative for its provider, as in the legacy lookup.
-    let mut found: Vec<(String, Value)> = Vec::new();
-    for (provider, credential) in oauth_credentials.iter().flatten() {
-        let mut entry = Map::new();
-        entry.insert("type".to_owned(), Value::String("oauth".to_owned()));
-        if let Value::Object(credential) = credential {
-            entry.extend(credential.clone());
-        }
-        found.push((provider.clone(), Value::Object(entry)));
+    if moved.is_ok() && !api_keys.is_empty() {
+        moved = step(api_keys, &|| remove_api_keys(&settings));
     }
-    for (provider, key) in &api_keys {
-        let entry = serde_json::json!({"type":"api_key", "key":key});
-        found.push((provider.clone(), entry));
-    }
-    let (stored, providers) = if found.is_empty() {
-        (Map::new(), Vec::new())
-    } else {
-        match add_credentials(&auth, found) {
-            Ok(added) => added,
-            Err(error) => {
-                warnings.push(format!(
-                    "Skipped credential migration to {}: {error}. The next start tries again.",
-                    auth.display()
-                ));
-                return Ok(Vec::new());
-            }
-        }
-    };
-    let moved = |provider: &str, key: &Value| {
-        stored
-            .get(provider)
-            .is_some_and(|credential| credential.get("key") == Some(key))
-    };
-    if let Some(mut value) = settings_data
-        && api_keys.iter().any(|(provider, key)| moved(provider, key))
-        && let Some(keys) = value.get_mut("apiKeys").and_then(Value::as_object_mut)
-    {
-        keys.retain(|provider, key| !moved(provider, key));
-        if keys.is_empty()
-            && let Some(object) = value.as_object_mut()
-        {
-            object.remove("apiKeys");
-        }
-        if let Err(error) =
-            maho_support::replace_file(&settings, &serde_json::to_vec_pretty(&value)?, None)
-        {
-            warnings.push(format!(
-                "The API keys in {} are in {} now, but could not be removed there: {error}",
-                settings.display(),
-                auth.display()
-            ));
-        }
-    }
-    if oauth_credentials.is_some()
-        && let Err(error) = maho_support::rename_over(&oauth, &agent.join("oauth.json.migrated"))
-    {
+    if let Err(error) = moved {
         warnings.push(format!(
-            "The credentials in {} are in {} now, but it could not be renamed: {error}",
-            oauth.display(),
+            "Skipped credential migration to {}: {error}. The next start tries again.",
             auth.display()
         ));
     }
-    remove_mark(&pending)?;
-    Ok(providers)
-}
-
-fn remove_mark(mark: &Path) -> std::io::Result<()> {
-    match fs::remove_file(mark) {
+    if !displaced.is_empty() {
+        warnings.push(format!(
+            "{} already has a credential for {}. The older one is kept in {} and is not used.",
+            auth.display(),
+            displaced.join(", "),
+            agent.join(DISPLACED).display()
+        ));
+    }
+    match fs::remove_file(&pending) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+        _ => Ok(providers),
     }
 }
 
-/// Adds the credentials of the providers `auth` has none for, under its lock. Returns everything the store
-/// then holds and the providers that were added.
-fn add_credentials(
-    auth: &Path,
-    found: Vec<(String, Value)>,
-) -> Result<(Map<String, Value>, Vec<String>), String> {
-    maho_core::auth_storage::FileAuthStorageBackend::new(&auth.to_string_lossy()).with_lock(
-        |current| {
-            let mut stored: Map<String, Value> = match current.map(str::trim) {
-                None | Some("") => Map::new(),
-                Some(text) => serde_json::from_str(text).map_err(|error| error.to_string())?,
-            };
-            let mut added = Vec::new();
-            for (provider, credential) in found {
-                if !stored.contains_key(&provider) {
-                    stored.insert(provider.clone(), credential);
-                    added.push(provider);
+/// Legacy credentials that lost against the one in `auth.json`. Nothing reads them back.
+const DISPLACED: &str = "legacy-credentials.json";
+/// Credentials that left their source and may not have reached `auth.json` yet.
+const MOVING: &str = ".legacy-credentials-moving.json";
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Legacy {
+    provider: String,
+    credential: Value,
+}
+
+fn read_legacy(path: &Path) -> Result<Vec<Legacy>, String> {
+    let failed = |error: String| format!("{}: {error}", path.display());
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| failed(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(failed(error.to_string())),
+    }
+}
+
+/// Readable by the owner only, like `auth.json`.
+fn write_legacy(path: &Path, legacy: &[Legacy]) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(legacy).map_err(|error| error.to_string())?;
+    maho_core::auth_storage::write_auth_file(&path.to_string_lossy(), &text)
+}
+
+/// Moves the credentials `found` in one source, and those an interrupted start left in [`MOVING`]. `clean` takes
+/// them out of the source. Everything happens under the lock of `auth.json` and each credential is written to
+/// its next place before it leaves the last one. Returns the providers added.
+fn move_credentials(
+    agent: &Path,
+    found: Vec<Legacy>,
+    clean: &dyn Fn() -> std::io::Result<()>,
+    displaced: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let auth = agent.join("auth.json");
+    let moving = agent.join(MOVING);
+    let storage = maho_core::auth_storage::FileAuthStorageBackend::new(&auth.to_string_lossy());
+    let added = storage.with_lock(|current| {
+        let mut stored: Map<String, Value> = match current.map(str::trim) {
+            None | Some("") => Map::new(),
+            Some(text) => serde_json::from_str(text).map_err(|error| error.to_string())?,
+        };
+        let left = read_legacy(&moving)?;
+        let mut kept = read_legacy(&agent.join(DISPLACED))?;
+        let kept_before = kept.len();
+        let mut added = Vec::new();
+        for legacy in left.iter().cloned().chain(found) {
+            match stored.get(&legacy.provider) {
+                None => {
+                    stored.insert(legacy.provider.clone(), legacy.credential.clone());
+                    added.push(legacy);
+                }
+                Some(winner) if *winner == legacy.credential => {}
+                Some(_) => {
+                    displaced.push(legacy.provider.clone());
+                    if !kept.contains(&legacy) {
+                        kept.push(legacy);
+                    }
                 }
             }
-            let next = if added.is_empty() {
-                None
-            } else {
-                Some(serde_json::to_string_pretty(&stored).map_err(|error| error.to_string())?)
-            };
-            Ok(((stored, added), next))
-        },
-    )
+        }
+        if kept.len() > kept_before {
+            write_legacy(&agent.join(DISPLACED), &kept)?;
+        }
+        if added != left {
+            write_legacy(&moving, &added)?;
+        }
+        if let Err(error) = clean() {
+            // Still in the source, so it must not become active: signing out could not remove it.
+            write_legacy(&moving, &left)?;
+            return Err(error.to_string());
+        }
+        let next = if added.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string_pretty(&stored).map_err(|error| error.to_string())?)
+        };
+        let added = added.into_iter().map(|legacy| legacy.provider).collect();
+        Ok((added, next))
+    })?;
+    match fs::remove_file(&moving) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {error}", moving.display()))
+        }
+        _ => Ok(added),
+    }
 }
+
+fn remove_api_keys(settings: &Path) -> std::io::Result<()> {
+    let Some(mut value) = read_auth_source(settings)? else {
+        return Ok(());
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(keys) = object.get_mut("apiKeys").and_then(Value::as_object_mut) {
+        keys.retain(|_, key| !key.is_string());
+        if keys.is_empty() {
+            object.remove("apiKeys");
+        }
+    }
+    maho_support::replace_file(settings, &serde_json::to_vec_pretty(&value)?, None)
+}
+
 pub fn migrate_sessions_from_agent_root(agent: &Path) -> std::io::Result<()> {
     let entries = match fs::read_dir(agent) {
         Ok(entries) => entries,
@@ -488,15 +546,16 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// A legacy credential that lost must not come back when the user signs out of the one that won.
     #[test]
-    fn a_stored_credential_wins_and_a_key_it_displaces_stays_in_the_settings() {
+    fn a_displaced_credential_is_kept_aside_and_stays_unused_after_a_sign_out() {
         let agent = tempfile::tempdir().expect("agent dir");
         let path = |name: &str| agent.path().join(name);
-        let stored = serde_json::json!({
-            "openai": {"type": "api_key", "key": "new"},
-            "groq": {"type": "api_key", "key": "same"},
-        });
-        fs::write(path("auth.json"), stored.to_string()).expect("auth.json");
+        fs::write(
+            path("auth.json"),
+            r#"{"openai":{"type":"api_key","key":"new"},"groq":{"type":"api_key","key":"same"}}"#,
+        )
+        .expect("auth.json");
         fs::write(
             path("oauth.json"),
             r#"{"anthropic":{"access":"a","refresh":"r","expires":1}}"#,
@@ -504,25 +563,102 @@ mod tests {
         .expect("oauth.json");
         fs::write(
             path("settings.json"),
-            r#"{"apiKeys":{"openai":"old","groq":"same","anthropic":"key"}}"#,
+            r#"{"apiKeys":{"openai":"old","groq":"same","anthropic":"key"},"theme":"dark"}"#,
         )
         .expect("settings.json");
 
-        for added in [&["anthropic"][..], &[]] {
+        let (result, warnings) = migrate(agent.path());
+        assert_eq!(result.expect("migrated"), ["anthropic"]);
+        let backup = path("legacy-credentials.json");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("for openai, anthropic."),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains(&backup.display().to_string()));
+        let auth = read_json(&path("auth.json")).expect("auth.json");
+        assert_eq!(auth["openai"]["key"], "new");
+        assert_eq!(auth["anthropic"]["access"], "a");
+        assert_eq!(
+            read_json(&backup).expect("backup"),
+            serde_json::json!([
+                {"provider": "openai", "credential": {"type": "api_key", "key": "old"}},
+                {"provider": "anthropic", "credential": {"type": "api_key", "key": "key"}},
+            ])
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&backup).expect("backup").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(
+            read_json(&path("settings.json")).expect("settings.json"),
+            serde_json::json!({"theme": "dark"})
+        );
+
+        // What /logout leaves.
+        fs::write(path("auth.json"), "{}").expect("signed out");
+        let (result, warnings) = migrate(agent.path());
+        assert!(result.expect("nothing left").is_empty());
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            fs::read_to_string(path("auth.json")).expect("auth.json"),
+            "{}"
+        );
+    }
+
+    /// The start ended after the credential was noted down, before or after it left the settings.
+    #[test]
+    fn an_interrupted_move_is_finished_once() {
+        for in_settings in [true, false] {
+            let agent = tempfile::tempdir().expect("agent dir");
+            let path = |name: &str| agent.path().join(name);
+            fs::write(path("auth.json"), "{}").expect("auth.json");
+            let moving = vec![Legacy {
+                provider: "groq".to_owned(),
+                credential: serde_json::json!({"type": "api_key", "key": "gsk"}),
+            }];
+            write_legacy(&path(MOVING), &moving).expect("note");
+            let settings = if in_settings {
+                r#"{"apiKeys":{"groq":"gsk"}}"#
+            } else {
+                "{}"
+            };
+            fs::write(path("settings.json"), settings).expect("settings.json");
+
             let (result, warnings) = migrate(agent.path());
-            assert_eq!(result.expect("migrated"), added);
+            assert_eq!(result.expect("finished"), ["groq"]);
             assert!(warnings.is_empty(), "{warnings:?}");
-            let auth = read_json(&path("auth.json")).expect("auth.json");
-            assert_eq!(auth["openai"], stored["openai"]);
-            assert_eq!(auth["groq"], stored["groq"]);
-            assert_eq!(auth["anthropic"]["access"], "a");
+            assert_eq!(
+                read_json(&path("auth.json")).expect("auth.json")["groq"]["key"],
+                "gsk"
+            );
             assert_eq!(
                 read_json(&path("settings.json")).expect("settings.json"),
-                serde_json::json!({"apiKeys": {"openai": "old", "anthropic": "key"}})
+                serde_json::json!({})
             );
-            assert!(path("oauth.json.migrated").exists());
-            assert!(!path("oauth.json").exists());
+            fs::write(path("auth.json"), "{}").expect("signed out");
+            assert!(migrate(agent.path()).0.expect("nothing left").is_empty());
         }
+    }
+
+    /// A key that stays in its source would sign the user in again after every sign-out.
+    #[test]
+    fn a_source_that_cannot_be_changed_does_not_become_active() {
+        let agent = tempfile::tempdir().expect("agent dir");
+        let mut displaced = Vec::new();
+        let legacy = Legacy {
+            provider: "groq".to_owned(),
+            credential: serde_json::json!({"type": "api_key", "key": "gsk"}),
+        };
+        let refuse = || Err(std::io::Error::other("read-only"));
+        assert!(move_credentials(agent.path(), vec![legacy], &refuse, &mut displaced).is_err());
+        assert!(migrate(agent.path()).0.expect("nothing noted").is_empty());
+        assert_eq!(
+            read_json(&agent.path().join("auth.json")).expect("auth.json"),
+            serde_json::json!({})
+        );
     }
 
     #[test]
