@@ -1,16 +1,13 @@
 #[cfg(not(windows))]
 mod unix_scope_registry_tests {
-    use maho_machine_ops::process::exec::{KillTreeFn, curated_env};
+    use maho_machine_ops::process::exec::curated_env;
     use maho_machine_ops::process::in_process_holder::create_in_process_holder_link;
-    use maho_machine_ops::process::scopes::{SCOPE_ENV, ScopeRegistry, StartTimeLookup};
+    use maho_machine_ops::process::scopes::SCOPE_ENV;
     use maho_machine_ops::{
         AbortSignal, DEFAULT_LIMITS, EnvMode, ExecRequest, LocalMachineOpsOptions, OpContext,
         OpPrincipal, OpScope, PolicyHooks, PrincipalKind, create_local_machine_ops,
     };
     use std::collections::BTreeMap;
-    use std::process::Stdio;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn ctx() -> OpContext {
         OpContext {
@@ -28,14 +25,6 @@ mod unix_scope_registry_tests {
             audit: None,
             path_lock: None,
         }
-    }
-
-    fn process_gone(pid: u32) -> bool {
-        use nix::errno::Errno;
-        use nix::sys::signal::kill;
-        use nix::unistd::Pid;
-        let raw = i32::try_from(pid).unwrap_or(i32::MAX);
-        matches!(kill(Pid::from_raw(raw), None), Err(Errno::ESRCH))
     }
 
     async fn env_keys(ops: &dyn maho_machine_ops::MachineOps) -> Vec<String> {
@@ -175,64 +164,144 @@ mod unix_scope_registry_tests {
             serde_json::from_slice(&again.stdout).expect("parse scope json");
         assert_eq!(parsed["token"].as_str(), again.scope_token.as_deref());
     }
+}
 
-    async fn spawn_own_group_leader() -> tokio::process::Child {
-        let mut cmd = tokio::process::Command::new("sleep");
-        cmd.arg("30")
-            .stdin(Stdio::null())
+mod scope_leader_tests {
+    use maho_machine_ops::process::exec::{KillTreeFn, default_kill_tree};
+    use maho_machine_ops::process::scopes::{ScopeRegistry, StartTimeLookup};
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::process::{Child, ChildStdin, Command};
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// A child that runs until its input closes. The input is returned apart, because `Child::wait` closes it.
+    fn spawn_leader() -> (Child, ChildStdin, u32) {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = Command::new("cat");
+            cmd.process_group(0);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("findstr");
+            cmd.arg("x");
+            cmd
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .process_group(0);
-        cmd.spawn().expect("spawn sleep")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn leader");
+        let stdin = child.stdin.take().expect("leader input");
+        let pid = child.id().expect("leader pid");
+        (child, stdin, pid)
+    }
+
+    /// Records the pids that a sweep hands over instead of ending them.
+    fn recording_kill() -> (KillTreeFn, Arc<Mutex<Vec<u32>>>) {
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let kill: KillTreeFn = {
+            let killed = Arc::clone(&killed);
+            Arc::new(move |pid| killed.lock().expect("killed pids").push(pid))
+        };
+        (kill, killed)
     }
 
     #[tokio::test]
-    async fn does_not_signal_group_when_leader_start_time_mismatches() {
+    async fn sweep_ends_a_leader_with_the_recorded_start() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let mut child = spawn_own_group_leader().await;
-        let pid = child.id().expect("child pid");
+        let (mut child, _stdin, pid) = spawn_leader();
+        let registry =
+            ScopeRegistry::new(temp.path().join("state"), Arc::new(default_kill_tree), None);
+        registry
+            .record("token-live", "test", "leader")
+            .await
+            .expect("record");
+        registry.attach("token-live", pid);
 
+        let tokens = ["token-live".to_owned()];
+        let (status, ()) = tokio::time::timeout(LIMIT, async {
+            tokio::join!(child.wait(), registry.sweep(&tokens))
+        })
+        .await
+        .expect("the sweep ends the leader");
+
+        let status = status.expect("wait for the leader");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                status.signal(),
+                Some(nix::sys::signal::Signal::SIGHUP as i32)
+            );
+        }
+        #[cfg(windows)]
+        assert!(!status.success(), "{status}");
+        assert!(!registry.token_path("token-live").exists());
+    }
+
+    #[tokio::test]
+    async fn sweep_spares_a_process_whose_start_differs() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (mut child, stdin, pid) = spawn_leader();
         let reads = Arc::new(AtomicUsize::new(0));
         let lookup: StartTimeLookup = {
             let reads = Arc::clone(&reads);
-            Arc::new(move |_pid: u32| {
-                let n = reads.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async move {
-                    if n == 0 {
-                        Some("start-recorded".to_owned())
-                    } else {
-                        Some("start-of-a-reused-pid".to_owned())
-                    }
-                })
+            Arc::new(move |_pid| {
+                let start = match reads.fetch_add(1, Ordering::SeqCst) {
+                    0 => "start-recorded",
+                    _ => "start-of-a-reused-pid",
+                };
+                Box::pin(std::future::ready(Some(start.to_owned())))
             })
         };
-        let noop_kill: KillTreeFn = Arc::new(|_| {});
-        let registry = ScopeRegistry::new(temp.path().join("state"), noop_kill, Some(lookup));
-        registry.attach("token-a", pid);
-        registry.sweep(&["token-a".to_owned()]).await;
+        let (kill, killed) = recording_kill();
+        let registry = ScopeRegistry::new(temp.path().join("state"), kill, Some(lookup));
+        registry.attach("token-reused", pid);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "attach reads the start before it returns"
+        );
+        registry.sweep(&["token-reused".to_owned()]).await;
 
-        assert!(!process_gone(pid));
-        assert!(child.try_wait().expect("try_wait").is_none());
         assert!(reads.load(Ordering::SeqCst) > 1);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        assert_eq!(*killed.lock().expect("killed pids"), Vec::<u32>::new());
+        // Only the end of its input ends the child, so a signal would show in the status. `findstr` answers 1 when
+        // nothing matched.
+        drop(stdin);
+        let status = tokio::time::timeout(LIMIT, child.wait())
+            .await
+            .expect("the child ends with its input")
+            .expect("wait for the child");
+        assert_eq!(status.code(), Some(if cfg!(windows) { 1 } else { 0 }));
     }
 
     #[tokio::test]
-    async fn sweeps_group_whose_leader_start_time_matches() {
+    async fn sweep_removes_a_scope_whose_leader_exited() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let mut child = spawn_own_group_leader().await;
-        let pid = child.id().expect("child pid");
-        let noop_kill: KillTreeFn = Arc::new(|_| {});
-        let registry = ScopeRegistry::new(temp.path().join("state"), noop_kill, None);
-        registry.attach("token-b", pid);
-        registry.sweep(&["token-b".to_owned()]).await;
+        let (mut child, stdin, pid) = spawn_leader();
+        let (kill, killed) = recording_kill();
+        let registry = ScopeRegistry::new(temp.path().join("state"), kill, None);
+        registry
+            .record("token-dead", "test", "leader")
+            .await
+            .expect("record");
+        registry.attach("token-dead", pid);
+        drop(stdin);
+        tokio::time::timeout(LIMIT, child.wait())
+            .await
+            .expect("the leader ends with its input")
+            .expect("wait for the leader");
+        registry.sweep(&["token-dead".to_owned()]).await;
 
-        let status = child.wait().await.expect("wait swept child");
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(
-            status.signal(),
-            Some(nix::sys::signal::Signal::SIGHUP as i32)
-        );
+        assert_eq!(*killed.lock().expect("killed pids"), Vec::<u32>::new());
+        assert!(!registry.token_path("token-dead").exists());
     }
 }
