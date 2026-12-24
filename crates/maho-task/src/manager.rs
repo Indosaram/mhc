@@ -757,8 +757,12 @@ impl TaskManager {
                     _ = check.tick() => {}
                     () = cancel.cancelled() => {
                         stopping = true;
-                        if let Some(pid) = record.pid {
-                            terminate(pid);
+                        if let Some(pid) = record.pid
+                            && let Err(error) = terminate(pid)
+                        {
+                            maho_ext_api::diagnostic(&format!(
+                                "the process {pid} of task {id} was not stopped: {error}"
+                            ));
                         }
                     }
                 }
@@ -1708,41 +1712,67 @@ impl TaskManager {
     }
 
     /// Cancels `job_id` when it is one of [`Self::background_jobs_of`] `session_id`; `false`
-    /// otherwise.
+    /// otherwise, and when it could not be stopped.
     pub fn stop_background_job(&self, session_id: &str, job_id: &str) -> bool {
         let owned = self
             .background_jobs_of(session_id, 0)
             .iter()
             .any(|record| record.id == job_id);
-        if owned {
-            self.cancel(job_id);
-        }
-        owned
+        owned && self.try_cancel(job_id).is_ok()
     }
 
     /// Cancels `id`: a run owned here is stopped through its token; an orphaned running child
     /// (owned by an ended process) is signalled directly. Returns a status message.
     pub fn cancel(&self, id: &str) -> String {
+        self.try_cancel(id).unwrap_or_else(|refused| refused)
+    }
+
+    /// [`Self::cancel`], with the status message of a run that could not be cancelled as the error.
+    fn try_cancel(&self, id: &str) -> Result<String, String> {
         if let Some(live) = lock(&self.live).get(id) {
             live.cancel.cancel();
-            return format!("Cancelling task {id}");
+            return Ok(format!("Cancelling task {id}"));
         }
         let Some(record) = self.options.state.load(id) else {
-            return unknown_task(id);
+            return Ok(unknown_task(id));
         };
         if !record.status.is_active() {
-            return format!("Task {id} is already {}", record.status.as_str());
+            return Ok(format!("Task {id} is already {}", record.status.as_str()));
         }
-        // Signal only a pid that is still this task's child (task.md Delta D8).
-        if let Some(pid) = record.pid.filter(|_| is_task_child(&record)) {
-            terminate(pid);
+        match self.cancel_orphan(&record, None, terminate) {
+            Ok(_) => Ok(format!("Cancelled task {id}")),
+            Err(error) => Err(format!("Task {id} could not be cancelled: {error}")),
         }
-        let _ = self.update(id, |record| {
-            record.status = TaskStatus::Cancelled;
-            record.pending_messages.clear();
-            record.finished_at_ms = Some(now_ms());
-        });
-        format!("Cancelled task {id}")
+    }
+
+    /// Cancels a run owned by another process (running) or by none (interrupted), ending its child
+    /// through `end`. The pid is signalled only while it is still this task's child (task.md Delta
+    /// D8). Returns the number of dropped messages and whether a child was signalled.
+    ///
+    /// # Errors
+    /// The child was not ended: the record stays as it is, so a later cancel tries again. Or the
+    /// record could not be saved.
+    pub(crate) fn cancel_orphan(
+        &self,
+        record: &TaskRecord,
+        reason: Option<String>,
+        end: impl FnOnce(u32) -> std::io::Result<()>,
+    ) -> Result<(usize, bool), String> {
+        let child = record
+            .pid
+            .filter(|_| record.status == TaskStatus::Running && is_task_child(record));
+        if let Some(pid) = child {
+            end(pid).map_err(|error| format!("its process {pid} was not stopped: {error}"))?;
+        }
+        let (_, dropped) = self.update(&record.id, |stored| {
+            let dropped = stored.pending_messages.len();
+            stored.pending_messages.clear();
+            stored.status = TaskStatus::Cancelled;
+            stored.error = reason;
+            stored.finished_at_ms = Some(now_ms());
+            dropped
+        })?;
+        Ok((dropped, child.is_some()))
     }
 }
 
@@ -1803,28 +1833,42 @@ fn prepare_next_run(record: &mut TaskRecord, background: bool) {
 
 /// Tells process `pid` to stop. On Unix a child mhc then stops its own commands and servers; on
 /// Windows the whole tree is ended here, and the call returns when that is done.
+///
+/// # Errors
+/// The system refused. A process that is already gone is a success.
 #[cfg(unix)]
-pub(crate) fn terminate(pid: u32) {
-    if let Ok(raw) = i32::try_from(pid) {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(raw),
-            nix::sys::signal::Signal::SIGTERM,
-        );
+pub(crate) fn terminate(pid: u32) -> std::io::Result<()> {
+    let raw = i32::try_from(pid).map_err(std::io::Error::other)?;
+    match nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(raw),
+        nix::sys::signal::Signal::SIGTERM,
+    ) {
+        Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[cfg(windows)]
-pub(crate) fn terminate(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
+pub(crate) fn terminate(pid: u32) -> std::io::Result<()> {
+    use maho_support::process_probe::{ProcessProbe, probe};
+    let status = std::process::Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .status()?;
+    // taskkill also fails for a process that is gone.
+    if status.success() || probe(pid) == ProcessProbe::Dead {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("taskkill failed: {status}")))
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn terminate(_pid: u32) {}
+pub(crate) fn terminate(_pid: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(test)]
 mod tests {
@@ -2297,6 +2341,53 @@ mod tests {
         let mut isolated = request(dir.path(), "x", false);
         isolated.isolated = true;
         assert!(manager.start(isolated).is_err());
+    }
+
+    /// The child is a real one, so that the cancel gets as far as ending it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_kill_leaves_the_task_running() {
+        use std::io::BufRead;
+        let dir = tempfile::tempdir().expect("tmp");
+        let (manager, _runner) = manager(dir.path(), 1);
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "echo ready; read _", "--session-id", "refused"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh");
+        // The line proves that the command line is the one of the shell.
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("ready");
+        let mut record = crate::record::sample("Refused");
+        record.session_id = "refused".into();
+        record.set_child(Some(&ChildProcess::started_now(child.id())));
+        manager.state().save(&record).expect("save");
+
+        let refused = manager.cancel_orphan(&record, None, |_| {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        let kept = manager.get("Refused").expect("record");
+        let cancelled = manager.cancel_orphan(&record, None, terminate);
+        // Ended before the assertions, so that a failing one leaves no process.
+        drop(child.stdin.take());
+        child.wait().expect("wait");
+
+        assert_eq!(
+            refused,
+            Err(format!(
+                "its process {} was not stopped: permission denied",
+                child.id()
+            ))
+        );
+        assert_eq!(kept.status, TaskStatus::Running);
+        assert_eq!(cancelled, Ok((0, true)));
+        assert_eq!(
+            manager.get("Refused").expect("record").status,
+            TaskStatus::Cancelled
+        );
     }
 
     #[tokio::test]

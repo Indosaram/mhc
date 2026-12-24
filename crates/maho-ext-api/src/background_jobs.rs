@@ -19,7 +19,8 @@ pub struct BackgroundJob {
 pub trait BackgroundJobs: Send + Sync {
     /// Running jobs that `session_id` started at or after `since_ms`.
     fn running(&self, session_id: &str, since_ms: u64) -> Vec<BackgroundJob>;
-    /// Stops job `job_id` of `session_id`; `false` when it is not a running job of that session.
+    /// Stops job `job_id` of `session_id`; `false` when it is not a running job of that session or
+    /// could not be stopped.
     fn stop(&self, session_id: &str, job_id: &str) -> bool;
 }
 
