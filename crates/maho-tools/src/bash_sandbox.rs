@@ -12,6 +12,7 @@
 //!   `/private/var/folders` are not writable; tools use `TMPDIR=<private_tmp>`.
 //! - Windows / tool missing: `Auto` runs unwrapped with a warning, `Required` fails closed.
 use crate::{bash::BashSpawnContext, definition::ToolError};
+use maho_support::{ProgramSearch, find_program};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,10 +65,12 @@ const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// Finds an executable on `PATH`; an absolute path is only checked.
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    let search = ProgramSearch {
+        env: &|variable: &str| std::env::var_os(variable),
+        cwd: Path::new(""),
+        windows: cfg!(windows),
+    };
+    find_program(name, &search)
 }
 
 /// Creates `<agent_dir>/tmp/bash-<session-id>` (0700) plus the writable agent subdirectories, so
@@ -317,6 +320,18 @@ mod tests {
             cwd: "/work/proj".into(),
             env: BTreeMap::new(),
             non_utf8_env: Vec::new(),
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_named_by_its_path_must_be_an_executable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tool");
+        std::fs::write(&tool, "").unwrap();
+        for (mode, expected) in [(0o644, None), (0o755, Some(tool.clone()))] {
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(find_in_path(tool.to_str().unwrap()), expected, "{mode:o}");
         }
     }
     fn found(name: &str) -> Option<PathBuf> {

@@ -152,7 +152,8 @@ fn has_spawnable_extension(path: &Path) -> bool {
     })
 }
 
-fn is_executable_file(path: &Path) -> bool {
+/// Whether `path` is a regular file, on Unix with an execute bit.
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
