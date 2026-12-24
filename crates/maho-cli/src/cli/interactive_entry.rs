@@ -441,7 +441,7 @@ pub async fn run(
             let had_input = input_has_content(&chunks);
             for chunk in chunks {
                 let routed = route_terminal_input(
-                    &mut screen.borrow_mut(),
+                    &screen,
                     &mut terminal,
                     &mut mode,
                     &component,
@@ -637,7 +637,7 @@ pub async fn run(
             let chunks = std::mem::take(&mut *input.borrow_mut());
             let had_input = input_has_content(&chunks);
             for chunk in chunks {
-                let routed = route_terminal_input(&mut screen.borrow_mut(), &mut terminal, &mut mode, &component, &chunk, now);
+                let routed = route_terminal_input(&screen, &mut terminal, &mut mode, &component, &chunk, now);
                 if let Some(data) = routed {
                     let copy_available = !screen.borrow().get_copy_on_select() && screen.borrow().has_active_selection();
                     mode.set_selection_copy_available(copy_available);
@@ -656,9 +656,8 @@ pub async fn run(
                     screen.borrow_mut().base_mut().request_render(false, now);
                 }
             }
-            if right_click_paste.replace(false)
-                && let Some(target) = screen.borrow().base().get_focused_component()
-            {
+            let pressed_on = right_click_paste.replace(false).then(|| screen.borrow().base().get_focused_component()).flatten();
+            if let Some(target) = pressed_on {
                 right_click_target = Some(target);
                 mode.park_external_clipboard_text(crate::utils::clipboard::read_clipboard_text());
             }
@@ -1238,31 +1237,36 @@ fn mount_screen(
 /// focus delivery whichever component is focused, Shift+Ctrl+D writes the debug log
 /// (`ui.onDebug = handleDebugCommand`), overlay focus is restored, and input for a focused overlay
 /// is delivered through the renderer. Returns the (listener-filtered) input for the interactive
-/// mode when the mounted root holds focus.
+/// mode when the mounted root holds focus. The screen is borrowed per step: the mode renders for the
+/// debug log, and rendering reaches the shared screen.
 fn route_terminal_input(
-    screen: &mut maho_interactive::tui_renderer::InteractiveTui,
+    screen: &RefCell<maho_interactive::tui_renderer::InteractiveTui>,
     terminal: &mut dyn Terminal,
     mode: &mut maho_interactive::interactive_mode::InteractiveMode,
     root: &Rc<RefCell<dyn Component>>,
     chunk: &str,
     now_ms: u64,
 ) -> Option<String> {
-    let data = screen.base_mut().consume_terminal_protocol_input(chunk)?;
-    if screen.handle_mouse_input(&data, i64::try_from(now_ms).unwrap_or(i64::MAX), terminal) {
-        return None;
-    }
     let root_focused = |screen: &maho_interactive::tui_renderer::InteractiveTui| {
         screen
             .base()
             .get_focused_component()
             .is_some_and(|focused| Rc::ptr_eq(&focused, root))
     };
-    if root_focused(&*screen)
-        && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
-        && alt.handle_viewport_input(&data, maho_tui::keys::is_key_release(&data))
-    {
-        return None;
-    }
+    let data = {
+        let mut screen = screen.borrow_mut();
+        let data = screen.base_mut().consume_terminal_protocol_input(chunk)?;
+        if screen.handle_mouse_input(&data, i64::try_from(now_ms).unwrap_or(i64::MAX), terminal) {
+            return None;
+        }
+        if root_focused(&screen)
+            && let maho_interactive::tui_renderer::InteractiveTui::Fullscreen(alt) = &mut *screen
+            && alt.handle_viewport_input(&data, maho_tui::keys::is_key_release(&data))
+        {
+            return None;
+        }
+        data
+    };
     let data = mode.filter_terminal_input(&data)?;
     if data.is_empty() {
         return None;
@@ -1271,8 +1275,9 @@ fn route_terminal_input(
         mode.handle_debug_command();
         return None;
     }
+    let mut screen = screen.borrow_mut();
     screen.base_mut().apply_input_focus_rules();
-    if root_focused(&*screen) {
+    if root_focused(&screen) {
         // senpi `handleTerminalInput`: key release events reach the focused component only when it
         // opts in with `wantsKeyRelease`.
         if maho_tui::keys::is_key_release(&data) && !root.borrow().wants_key_release() {
