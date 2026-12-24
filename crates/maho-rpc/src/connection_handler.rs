@@ -3361,7 +3361,7 @@ impl RpcConnectionHandler {
 }
 
 /// A bare in-memory session for tests outside this module.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod test_support {
     pub(crate) fn session() -> super::AgentSession {
         super::new_session_tests::session()
