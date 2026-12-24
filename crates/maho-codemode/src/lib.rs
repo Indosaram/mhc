@@ -550,11 +550,6 @@ fn install_eval(
         config::settings::resolve_run_budget_seconds(&settings, &options.environment);
     settings.hard_limit_seconds =
         config::settings::resolve_hard_limit_seconds(&settings, &options.environment);
-    if let Some(runtime) = runtime {
-        settings.languages = runtime.enabled_languages.clone();
-    } else {
-        settings.languages = config::settings::Languages { js: true };
-    }
     let catalog_host = Arc::downgrade(host);
     let catalog = Arc::new(move || {
         catalog_host

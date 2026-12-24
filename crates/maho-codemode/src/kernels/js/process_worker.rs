@@ -56,7 +56,10 @@ pub async fn spawn_process_worker(
         &env,
         &non_utf8_env,
         Some(token.clone()),
-    )?;
+    )
+    .map_err(|error| {
+        crate::interpreters::resolve_command::bun_start_error(error, &env, options.cwd)
+    })?;
     process.send_token(&token).await?;
     Ok(WorkerHost::from_process(process))
 }
