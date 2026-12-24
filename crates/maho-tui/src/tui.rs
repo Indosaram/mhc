@@ -357,10 +357,7 @@ pub fn render_diagnostic_lines_scanned_for_test() -> Option<u64> {
 /// senpi `defaultDiagnosticLogDirectory`: `~/.senpi/agent`. `os.homedir()` honors `HOME`, read
 /// through [`crate::process_env`] so tests can redirect it per thread.
 fn default_diagnostic_log_directory() -> std::path::PathBuf {
-    crate::process_env::var("HOME")
-        .filter(|home| !home.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::home_dir)
+    crate::process_env::home_dir()
         .map(|home| home.join(".senpi").join("agent"))
         .unwrap_or_else(|| std::path::PathBuf::from(".senpi/agent"))
 }

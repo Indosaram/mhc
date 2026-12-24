@@ -25,6 +25,20 @@ pub fn var(name: &str) -> Option<String> {
     }
 }
 
+/// The user's home directory ([`maho_support::home_dir`]) with `HOME` and `USERPROFILE` read through
+/// [`var`].
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        maho_support::home_dir_from(|name| var(name).map(Into::into), maho_support::account_home)
+    }
+    // The browser build has no user account, and maho-support does not build there.
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
 pub fn with_overrides<R>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> R) -> R {
     struct Pop;
     impl Drop for Pop {

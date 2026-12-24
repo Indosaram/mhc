@@ -1471,7 +1471,12 @@ impl ConfigSelectorComponent {
         for (scope, resolved) in &resolved_paths {
             groups_by_scope.insert(
                 *scope,
-                build_groups(resolved, agent_dir, &home_dir(), config_dir_name),
+                build_groups(
+                    resolved,
+                    agent_dir,
+                    &maho_core::config::home_dir(),
+                    config_dir_name,
+                ),
             );
         }
         let header =
@@ -1567,10 +1572,6 @@ impl Focusable for ConfigSelectorComponent {
         self.focused = value;
         self.resource_list.set_focused(value);
     }
-}
-
-fn home_dir() -> String {
-    std::env::var("HOME").unwrap_or_default()
 }
 
 #[cfg(test)]
